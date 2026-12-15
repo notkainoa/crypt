@@ -1320,78 +1320,225 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     if c.files_wait.is_some() {
         writing = writing.child(row().key("compose-files-wait").w_full().h(36.0).center_y().child(text("Getting the files from the forwarded message…").font(ty::UI).color(i.muted).role("status")));
     }
-    // Replies keep their quoted history under the hood (no ••• toggle to clutter or accidentally
-    // edit); Forwards show an embedded preview card that expands to edit with Reset + ⌘Z undo.
-    if fwd && (!c.quote.text.is_empty() || !f.given_quote.is_empty()) {
+    // Forwards show an embedded preview card; Replies show a persistent `[•••]` / `[••• ⌃]` toggle
+    // with an editable quoted block and a quiet Reset button whenever modified (with full ⌘Z undo).
+    if !c.quote.text.is_empty() || !f.given_quote.is_empty() {
         let open = f.show_quote;
         let live_quote = &c.quote.text;
         let orig_quote = if !f.given_quote.is_empty() { &f.given_quote } else { &f.quote };
         let edited = !orig_quote.is_empty() && live_quote != orig_quote;
-        let (who, snippet) = {
-            let (w, sn) = forwarded_summary(live_quote);
-            if w == "Forwarded message" && !orig_quote.is_empty() {
-                let (ow, _) = forwarded_summary(orig_quote);
-                (ow, sn)
+        if fwd {
+            let (who, snippet) = {
+                let (w, sn) = forwarded_summary(live_quote);
+                if w == "Forwarded message" && !orig_quote.is_empty() {
+                    let (ow, _) = forwarded_summary(orig_quote);
+                    (ow, sn)
+                } else {
+                    (w, sn)
+                }
+            };
+            let words = if open { "Hide forwarded message" } else { "Show forwarded message" };
+            let (card_fill, card_edge, card_hov) = if k.dark {
+                (rune::oklcha(1.0, 0.0, 0.0, 0.038), rune::oklcha(1.0, 0.0, 0.0, 0.065), rune::oklcha(1.0, 0.0, 0.0, 0.065))
             } else {
-                (w, sn)
+                (rune::oklcha(1.0, 1.0, 1.0, 0.65), rune::oklcha(0.16, 0.0, 0.0, 0.08), rune::oklcha(1.0, 1.0, 1.0, 0.85))
+            };
+            let chev = if open { &rune_kit::glyphs::CHEVRON_UP } else { &icons::CHEVRON_DOWN };
+            if open {
+                let quote = rune::text_input(&c.quote, look.body)
+                    .key("compose-quote")
+                    .w_full()
+                    .color(i.muted)
+                    .caret(i.text, k.selection())
+                    .label("Forwarded message")
+                    .spellcheck(false)
+                    .on_edit(|s: &mut S| s.compose_edit(Field::Quote))
+                    .on_input_change(|s: &mut S, tx: &mut Tx| s.compose_edited(Field::Quote, tx))
+                    .on_input_key(keys::<S>(Field::Quote))
+                    .on_submit(new_line::<S>(Field::Quote))
+                    .on_input_paste(attachment_paste::<S>)
+                    .dir_by_paragraph();
+                let toggle_lead = row()
+                    .key("compose-quote-toggle")
+                    .role("button")
+                    .label(words)
+                    .help(words)
+                    .expanded(true)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .px(14.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(icon(&crate::parts::thread::FORWARD, 15.0).color(i.faint).a11y_hidden())
+                    .child(text(who).font(weight(ty::UI, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
+                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        s.compose_toggle(false);
+                        tx.scroll_into_view(AREA_KEY);
+                    });
+                let reset_btn = edited.then(|| {
+                    let original = orig_quote.clone();
+                    k.interactive(
+                        row()
+                            .key("compose-quote-reset")
+                            .role("button")
+                            .label("Reset forwarded message")
+                            .help("Restore original forwarded message")
+                            .h(28.0)
+                            .px(8.0)
+                            .gap(5.0)
+                            .center_y()
+                            .radius(7.0)
+                            .focusable(true)
+                            .focus_ring(2.0, 1.0, i.accent)
+                            .hover(i.hover)
+                            .press(i.pressed)
+                            .hover_group()
+                            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                            .cursor(rune::Cursor::Pointer)
+                            .child(icon(&icons::RETRY, 14.0).color(i.muted).group_color(i.text).a11y_hidden())
+                            .child(text("Reset").font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden())
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                // Select-all + insert pushes onto TextEdit's undo stack so ⌘Z can
+                                // undo even a Reset if clicked by accident.
+                                let edit = s.compose_edit(Field::Quote);
+                                let len = edit.text.len();
+                                edit.set_selection(0, len);
+                                edit.insert(&original);
+                                edit.set_selection(0, 0);
+                                s.compose_edited(Field::Quote, tx);
+                                focus_field(s, Field::Quote);
+                                tx.focus("compose-quote".to_owned(), true);
+                            }),
+                    )
+                });
+                let collapse_chev = row()
+                    .key("compose-quote-chev")
+                    .role("button")
+                    .label(words)
+                    .help(words)
+                    .size(28.0, 28.0)
+                    .mr(8.0)
+                    .center()
+                    .radius(7.0)
+                    .tab_index(-1)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover_group()
+                    .cursor(rune::Cursor::Pointer)
+                    .child(icon(chev, 15.0).color(i.faint).group_color(i.text).a11y_hidden())
+                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        s.compose_toggle(false);
+                        tx.scroll_into_view(AREA_KEY);
+                    });
+                let header_bar = row()
+                    .w_full()
+                    .gap(4.0)
+                    .center_y()
+                    .child(toggle_lead)
+                    .children(reset_btn)
+                    .child(collapse_chev);
+                let embed = col()
+                    .key("compose-quote-card")
+                    .w_full()
+                    .radius(8.0)
+                    .fill(card_fill)
+                    .border(1.0, card_edge)
+                    .child(header_bar)
+                    .child(el().w_full().h(1.0).fill(card_edge).a11y_hidden())
+                    .child(col().w_full().px(14.0).py(11.0).child(quote.min_h(3.0 * look.body.line_px()).animate_edit_layout()));
+                writing = writing.child(embed);
+            } else {
+                let head = row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&crate::parts::thread::FORWARD, 15.0).color(i.faint).a11y_hidden())
+                    .child(text(who).font(weight(ty::UI, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
+                    .child(el().grow(1.0).min_w(6.0).a11y_hidden())
+                    .child(icon(chev, 15.0).color(i.faint).a11y_hidden());
+                let preview_line = if !snippet.is_empty() {
+                    Some(text(snippet).font(look.body).color(i.faint).wrap().w_full().a11y_hidden())
+                } else if edited {
+                    Some(text("Cleared — click to restore").font(look.body).color(i.faint).a11y_hidden())
+                } else {
+                    None
+                };
+                let embed = k.interactive(
+                    col()
+                        .key("compose-quote-toggle")
+                        .role("button")
+                        .label(words)
+                        .help("Click to expand or edit forwarded message")
+                        .expanded(false)
+                        .w_full()
+                        .px(14.0)
+                        .py(11.0)
+                        .gap(5.0)
+                        .radius(8.0)
+                        .fill(card_fill)
+                        .border(1.0, card_edge)
+                        .hover(card_hov)
+                        .focusable(true)
+                        .focus_ring(2.0, 1.0, i.accent)
+                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                        .cursor(rune::Cursor::Pointer)
+                        .child(head)
+                        .children(preview_line)
+                        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                            s.compose_toggle(false);
+                            tx.scroll_into_view(AREA_KEY);
+                        }),
+                );
+                writing = writing.child(embed);
             }
-        };
-        let words = if open { "Hide forwarded message" } else { "Show forwarded message" };
-        let (card_fill, card_edge, card_hov) = if k.dark {
-            (rune::oklcha(1.0, 0.0, 0.0, 0.038), rune::oklcha(1.0, 0.0, 0.0, 0.065), rune::oklcha(1.0, 0.0, 0.0, 0.065))
         } else {
-            (rune::oklcha(1.0, 1.0, 1.0, 0.65), rune::oklcha(0.16, 0.0, 0.0, 0.08), rune::oklcha(1.0, 1.0, 1.0, 0.85))
-        };
-        let chev = if open { &rune_kit::glyphs::CHEVRON_UP } else { &icons::CHEVRON_DOWN };
-        if open {
-            let quote = rune::text_input(&c.quote, look.body)
-                .key("compose-quote")
-                .w_full()
-                .color(i.muted)
-                .caret(i.text, k.selection())
-                .label("Forwarded message")
-                .spellcheck(false)
-                .on_edit(|s: &mut S| s.compose_edit(Field::Quote))
-                .on_input_change(|s: &mut S, tx: &mut Tx| s.compose_edited(Field::Quote, tx))
-                .on_input_key(keys::<S>(Field::Quote))
-                .on_submit(new_line::<S>(Field::Quote))
-                .on_input_paste(attachment_paste::<S>)
-                .dir_by_paragraph();
-            let toggle_lead = row()
+            // Reply: quiet `•••` when closed (no background or chevron), expanding in place to
+            // `[••• ⌃]` at the exact same position and height so clicking again always closes it.
+            // When open and modified, a quiet `↺ Reset` button appears beside it.
+            let words = if open { "Hide quoted text" } else { "Show quoted text" };
+            let toggle_el = row()
                 .key("compose-quote-toggle")
                 .role("button")
                 .label(words)
                 .help(words)
-                .expanded(true)
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
+                .expanded(open)
+                .h(22.0)
+                .px(8.0)
+                .gap(4.0)
                 .center_y()
-                .px(14.0)
-                .py(10.0)
-                .radius(8.0)
+                .radius(6.0)
+                .press(i.pressed)
+                .hover_group()
                 .focusable(true)
                 .focus_ring(2.0, 1.0, i.accent)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
-                .child(icon(&crate::parts::thread::FORWARD, 15.0).color(i.faint).a11y_hidden())
-                .child(text(who).font(weight(ty::UI, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
+                .child(icon(&crate::parts::thread::MORE, 14.0).color(if open { i.text } else { i.faint }).group_color(i.text).a11y_hidden())
+                .children(open.then(|| icon(&rune_kit::glyphs::CHEVRON_UP, 10.5).color(i.muted).group_color(i.text).a11y_hidden()))
                 .on_press_tx(|s: &mut S, tx: &mut Tx| {
                     s.compose_toggle(false);
                     tx.scroll_into_view(AREA_KEY);
                 });
-            let reset_btn = edited.then(|| {
+            let toggle_el = if open { toggle_el.fill(i.selected).hover(i.list_cursor) } else { toggle_el.hover(i.chip) };
+            let toggle = k.interactive(toggle_el);
+            let reset_btn = (open && edited).then(|| {
                 let original = orig_quote.clone();
                 k.interactive(
                     row()
                         .key("compose-quote-reset")
                         .role("button")
-                        .label("Reset forwarded message")
-                        .help("Restore original forwarded message")
-                        .h(28.0)
-                        .px(8.0)
-                        .gap(5.0)
+                        .label("Reset quoted text")
+                        .help("Restore original quoted text")
+                        .h(22.0)
+                        .px(7.0)
+                        .gap(4.0)
                         .center_y()
-                        .radius(7.0)
+                        .radius(6.0)
                         .focusable(true)
                         .focus_ring(2.0, 1.0, i.accent)
                         .hover(i.hover)
@@ -1399,102 +1546,51 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                         .hover_group()
                         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                         .cursor(rune::Cursor::Pointer)
-                        .child(icon(&icons::RETRY, 14.0).color(i.muted).group_color(i.text).a11y_hidden())
-                        .child(text("Reset").font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden())
+                        .child(icon(&icons::RETRY, 12.0).color(i.muted).group_color(i.text).a11y_hidden())
+                        .child(text("Reset").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            // Select-all + insert pushes onto TextEdit's undo stack so ⌘Z can
-                            // undo even a Reset if clicked by accident.
                             let edit = s.compose_edit(Field::Quote);
                             let len = edit.text.len();
                             edit.set_selection(0, len);
                             edit.insert(&original);
                             edit.set_selection(0, 0);
                             s.compose_edited(Field::Quote, tx);
-                            focus_field(s, Field::Quote);
-                            tx.focus("compose-quote".to_owned(), true);
+                            if open {
+                                focus_field(s, Field::Quote);
+                                tx.focus("compose-quote".to_owned(), true);
+                            }
                         }),
                 )
             });
-            let collapse_chev = row()
-                .key("compose-quote-chev")
-                .role("button")
-                .label(words)
-                .help(words)
-                .size(28.0, 28.0)
-                .mr(8.0)
-                .center()
-                .radius(7.0)
-                .tab_index(-1)
-                .focusable(true)
-                .focus_ring(2.0, 1.0, i.accent)
-                .hover_group()
-                .cursor(rune::Cursor::Pointer)
-                .child(icon(chev, 15.0).color(i.faint).group_color(i.text).a11y_hidden())
-                .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                    s.compose_toggle(false);
-                    tx.scroll_into_view(AREA_KEY);
-                });
-            let header_bar = row()
+            let bar = row()
                 .w_full()
-                .gap(4.0)
+                .gap(6.0)
                 .center_y()
-                .child(toggle_lead)
-                .children(reset_btn)
-                .child(collapse_chev);
-            let embed = col()
-                .key("compose-quote-card")
-                .w_full()
-                .radius(8.0)
-                .fill(card_fill)
-                .border(1.0, card_edge)
-                .child(header_bar)
-                .child(el().w_full().h(1.0).fill(card_edge).a11y_hidden())
-                .child(col().w_full().px(14.0).py(11.0).child(quote.min_h(3.0 * look.body.line_px()).animate_edit_layout()));
-            writing = writing.child(embed);
-        } else {
-            let head = row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&crate::parts::thread::FORWARD, 15.0).color(i.faint).a11y_hidden())
-                .child(text(who).font(weight(ty::UI, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
-                .child(el().grow(1.0).min_w(6.0).a11y_hidden())
-                .children(edited.then(|| text("Edited").font(ty::UI).color(i.faint).mr(2.0).a11y_hidden()))
-                .child(icon(chev, 15.0).color(i.faint).a11y_hidden());
-            let preview_line = if !snippet.is_empty() {
-                Some(text(snippet).font(look.body).color(i.faint).wrap().w_full().a11y_hidden())
-            } else if edited {
-                Some(text("Cleared — click to restore").font(look.body).color(i.faint).a11y_hidden())
-            } else {
-                None
-            };
-            let embed = k.interactive(
-                col()
-                    .key("compose-quote-toggle")
-                    .role("button")
-                    .label(words)
-                    .help("Click to expand or edit forwarded message")
-                    .expanded(false)
+                .child(toggle)
+                .children(reset_btn);
+            writing = writing.child(bar);
+            if open {
+                let quote_font = if look.body.size < theme::reading::BODY.size { theme::reading::QUOTE_NARROW } else { theme::reading::QUOTE };
+                let quote = rune::text_input(&c.quote, quote_font)
+                    .key("compose-quote")
                     .w_full()
-                    .px(14.0)
-                    .py(11.0)
-                    .gap(5.0)
-                    .radius(8.0)
-                    .fill(card_fill)
-                    .border(1.0, card_edge)
-                    .hover(card_hov)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(head)
-                    .children(preview_line)
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                        s.compose_toggle(false);
-                        tx.scroll_into_view(AREA_KEY);
-                    }),
-            );
-            writing = writing.child(embed);
+                    .color(i.muted)
+                    .caret(i.text, k.selection())
+                    .label("Quoted text")
+                    .spellcheck(false)
+                    .on_edit(|s: &mut S| s.compose_edit(Field::Quote))
+                    .on_input_change(|s: &mut S, tx: &mut Tx| s.compose_edited(Field::Quote, tx))
+                    .on_input_key(keys::<S>(Field::Quote))
+                    .on_submit(new_line::<S>(Field::Quote))
+                    .on_input_paste(attachment_paste::<S>)
+                    .dir_by_paragraph();
+                writing = writing.child(
+                    row()
+                        .w_full()
+                        .child(el().w(2.0).h_full().fill(i.rule).mr(12.0).a11y_hidden())
+                        .child(col().grow(1.0).min_w(0.0).child(quote.min_h(3.0 * quote_font.line_px()).animate_edit_layout())),
+                );
+            }
         }
     }
     // A reply is a card in the conversation's column, under the message it answers: a hairline

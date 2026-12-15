@@ -3303,6 +3303,7 @@ impl App {
                 let who = if who.eq_ignore_ascii_case(&from) || from.is_empty() { who } else { format!("{who} <{from}>") };
                 format!("On {when}, {who} wrote:\n{}", text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"))
             };
+            f.given_quote = f.quote.clone();
         }
         // The From's signature under the words to come (a new message's text, a reply's above
         // its quote): put once, here, so reopening a draft never doubles it.

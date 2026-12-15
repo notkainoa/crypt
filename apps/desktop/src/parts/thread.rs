@@ -2242,7 +2242,9 @@ fn prose<S: Host>(k: &Kit, blocks: &[Block], refs: &[(String, String)], body: Te
     c
 }
 
-/// The control that unfolds what a message folds, and what it folds once it's open.
+/// The control that unfolds what a message folds: quiet `•••` at rest (no background or chevron),
+/// staying at the exact same position and height as `[••• ⌃]` once open so clicking again always
+/// folds it back without shifting.
 fn fold_control<S: Host>(k: &Kit, id: &str, fold: Fold, open: bool) -> El {
     let i = theme::ink(k.dark);
     let what = match fold {
@@ -2252,36 +2254,30 @@ fn fold_control<S: Host>(k: &Kit, id: &str, fold: Fold, open: bool) -> El {
     };
     let said = format!("{} {what}", if open { "Hide" } else { "Show" });
     let target = id.to_owned();
-    // A glyph on the text's edge; its fill shows under the pointer.
-    let glyph = row()
-        .h(20.0)
-        .w(32.0)
-        .center()
-        .radius(6.0)
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(6.0).fill(i.hover).group_opacity(0.0, 1.0))
-        .child(icon(&MORE, 14.0).color(i.faint).group_color(i.text).a11y_hidden());
-    let target_el = row()
+    let mut target_el = row()
         .key("quoted-toggle")
         .role("button")
         .label(said.clone())
         .help(said)
         .expanded(open)
-        .h(28.0)
-        .w(40.0)
-        .ml(-13.0)
-        .my(-4.0)
-        .center()
-        .radius(8.0)
+        .h(22.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .radius(6.0)
+        .press(i.pressed)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_group()
         .cursor(rune::Cursor::Pointer)
-        .child(glyph)
+        .child(icon(&MORE, 14.0).color(if open { i.text } else { i.faint }).group_color(i.text).a11y_hidden())
+        .children(open.then(|| icon(&glyphs::CHEVRON_UP, 10.5).color(i.muted).group_color(i.text).a11y_hidden()))
         // It opens in one frame, as an unfolding message does: nothing fades in over what moves.
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             s.send(Event::ToggleQuoted(target.clone()), tx);
         });
+    target_el = if open { target_el.fill(i.selected).hover(i.list_cursor) } else { target_el.hover(i.chip) };
     row().child(target_el)
 }
 
@@ -3981,8 +3977,12 @@ pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: 
     let mut body = col().w_full().gap((look.body.line_height * 0.6).round()).child(shown.key("out-body"));
     if split.fold.is_some() && !muted {
         // The copy's "…" (`fold_control`), drawn alone: nothing here unfolds yet.
-        let glyph = row().h(20.0).w(32.0).center().child(icon(&MORE, 14.0).color(i.muted));
-        body = body.child(row().a11y_hidden().child(row().h(28.0).w(40.0).ml(-13.0).my(-4.0).center().child(glyph)));
+        let pill = row()
+            .h(22.0)
+            .px(8.0)
+            .center_y()
+            .child(icon(&MORE, 14.0).color(i.faint));
+        body = body.child(row().a11y_hidden().child(pill));
     }
     let message = col().key(format!("out-{id}")).w_full().gap(14.0).child(header).child(body).children(under);
     // One of the person's own, on its way: their tint, as its sent copy will have.
