@@ -1327,13 +1327,13 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         let live_quote = &c.quote.text;
         let orig_quote = if !f.given_quote.is_empty() { &f.given_quote } else { &f.quote };
         let edited = !orig_quote.is_empty() && live_quote != orig_quote;
-        let (who, date, snippet) = {
-            let (w, dt, sn) = forwarded_summary(live_quote);
+        let (who, snippet) = {
+            let (w, sn) = forwarded_summary(live_quote);
             if w == "Forwarded message" && !orig_quote.is_empty() {
-                let (ow, odt, _) = forwarded_summary(orig_quote);
-                (ow, odt, sn)
+                let (ow, _) = forwarded_summary(orig_quote);
+                (ow, sn)
             } else {
-                (w, dt, sn)
+                (w, sn)
             }
         };
         let words = if open { "Hide forwarded message" } else { "Show forwarded message" };
@@ -1357,33 +1357,28 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 .on_submit(new_line::<S>(Field::Quote))
                 .on_input_paste(attachment_paste::<S>)
                 .dir_by_paragraph();
-            let toggle_lead = k.interactive(
-                row()
-                    .key("compose-quote-toggle")
-                    .role("button")
-                    .label(words)
-                    .help(words)
-                    .expanded(true)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .px(14.0)
-                    .py(10.0)
-                    .radius(8.0)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .hover(card_hov)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(icon(&crate::parts::thread::FORWARD, 15.0).color(i.faint).a11y_hidden())
-                    .child(text(who).font(weight(ty::UI, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
-                    .children(date.map(|d| text(format!("· {d}")).font(ty::UI).color(i.faint).a11y_hidden()))
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                        s.compose_toggle(false);
-                        tx.scroll_into_view(AREA_KEY);
-                    }),
-            );
+            let toggle_lead = row()
+                .key("compose-quote-toggle")
+                .role("button")
+                .label(words)
+                .help(words)
+                .expanded(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .px(14.0)
+                .py(10.0)
+                .radius(8.0)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .cursor(rune::Cursor::Pointer)
+                .child(icon(&crate::parts::thread::FORWARD, 15.0).color(i.faint).a11y_hidden())
+                .child(text(who).font(weight(ty::UI, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
+                .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                    s.compose_toggle(false);
+                    tx.scroll_into_view(AREA_KEY);
+                });
             let reset_btn = edited.then(|| {
                 let original = orig_quote.clone();
                 k.interactive(
@@ -1420,29 +1415,25 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                         }),
                 )
             });
-            let collapse_chev = k.interactive(
-                row()
-                    .key("compose-quote-chev")
-                    .role("button")
-                    .label(words)
-                    .help(words)
-                    .size(28.0, 28.0)
-                    .mr(8.0)
-                    .center()
-                    .radius(7.0)
-                    .tab_index(-1)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .hover(i.hover)
-                    .hover_group()
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(icon(chev, 15.0).color(i.faint).group_color(i.text).a11y_hidden())
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                        s.compose_toggle(false);
-                        tx.scroll_into_view(AREA_KEY);
-                    }),
-            );
+            let collapse_chev = row()
+                .key("compose-quote-chev")
+                .role("button")
+                .label(words)
+                .help(words)
+                .size(28.0, 28.0)
+                .mr(8.0)
+                .center()
+                .radius(7.0)
+                .tab_index(-1)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_group()
+                .cursor(rune::Cursor::Pointer)
+                .child(icon(chev, 15.0).color(i.faint).group_color(i.text).a11y_hidden())
+                .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                    s.compose_toggle(false);
+                    tx.scroll_into_view(AREA_KEY);
+                });
             let header_bar = row()
                 .w_full()
                 .gap(4.0)
@@ -1467,7 +1458,6 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 .center_y()
                 .child(icon(&crate::parts::thread::FORWARD, 15.0).color(i.faint).a11y_hidden())
                 .child(text(who).font(weight(ty::UI, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
-                .children(date.map(|d| text(format!("· {d}")).font(ty::UI).color(i.faint).a11y_hidden()))
                 .child(el().grow(1.0).min_w(6.0).a11y_hidden())
                 .children(edited.then(|| text("Edited").font(ty::UI).color(i.faint).mr(2.0).a11y_hidden()))
                 .child(icon(chev, 15.0).color(i.faint).a11y_hidden());
@@ -1992,11 +1982,10 @@ fn forward_collapse_button<S: Host>(k: &Kit) -> El {
     .tab_index(-1)
 }
 
-/// Extracts `(sender, short_date, snippet)` from a forwarded-message quote block for the inline
+/// Extracts `(sender, snippet)` from a forwarded-message quote block for the inline
 /// embedded preview card.
-fn forwarded_summary(quote: &str) -> (String, Option<String>, String) {
+fn forwarded_summary(quote: &str) -> (String, String) {
     let mut from: Option<String> = None;
-    let mut date: Option<String> = None;
     let body = if quote.starts_with(crate::compose::FORWARD_MARK) {
         let mut lines = quote.lines().skip(1);
         for line in lines.by_ref() {
@@ -2010,12 +1999,6 @@ fn forwarded_summary(quote: &str) -> (String, Option<String>, String) {
                 if !name.trim().is_empty() {
                     from = Some(name);
                 }
-            } else if let Some(rest) = trimmed.strip_prefix("Date:") {
-                let raw = rest.trim();
-                if !raw.is_empty() {
-                    let short = raw.split(" at ").next().unwrap_or(raw).trim();
-                    date = Some(short.to_owned());
-                }
             }
         }
         lines.collect::<Vec<_>>().join(" ")
@@ -2028,7 +2011,7 @@ fn forwarded_summary(quote: &str) -> (String, Option<String>, String) {
     } else {
         collapsed
     };
-    (from.unwrap_or_else(|| "Forwarded message".to_owned()), date, snippet)
+    (from.unwrap_or_else(|| "Forwarded message".to_owned()), snippet)
 }
 
 /// Return in the message or the quoted text: a line break where the caret is.
