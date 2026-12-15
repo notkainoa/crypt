@@ -7218,10 +7218,11 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.sync_notice();
     if std::mem::take(&mut s.composer.glide_end) && s.composer.draft.is_some() {
         tx.animated();
-        // Only as far as the reply needs to show whole: where it fits under the conversation the
-        // page stays where it is (its title and messages in sight).
-        tx.scroll_into_view(crate::parts::compose::AREA_KEY);
-        s.composer.gliding_until = now + 0.4;
+        // Scroll all the way to the bottom so the full compose card lands docked at the foot
+        // (not sticky over the conversation); wake once the glide finishes to arm sticky_bottom.
+        tx.scroll_to_bottom(crate::parts::thread::KEY);
+        s.composer.gliding_until = now + 0.55;
+        tx.wake_at(now + 0.56);
     }
     if std::mem::take(&mut s.composer.reveal) {
         s.reveal_composer(tx);

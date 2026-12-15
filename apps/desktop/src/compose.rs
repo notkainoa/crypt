@@ -3381,7 +3381,7 @@ impl Composer {
 
     /// The conversation is gliding to a reply just opened (`glide_began`, for about its spring).
     pub fn gliding(&self) -> bool {
-        self.glide_began.is_some_and(|at| at.elapsed() < Duration::from_millis(450))
+        self.glide_end || self.glide_began.is_some_and(|at| at.elapsed() < Duration::from_millis(550))
     }
 
     /// Shows `d` in the fields, caret and all.

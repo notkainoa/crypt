@@ -1605,6 +1605,19 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         Some((_, false)) if short => (c.line.as_ref(), None),
         other => (None, other),
     };
+    // Cap the inline reply/forward writing area so a long draft or expanded quote scrolls inside
+    // the sticky compose card instead of covering the conversation above it.
+    let writing = if card {
+        let cap = (theme::frame::body() * 0.42).max(150.0);
+        col()
+            .key("compose-writing-scroll")
+            .w_full()
+            .max_h(cap)
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(writing)
+    } else {
+        writing
+    };
     let doc = doc.children(server_bar::<S>(k, d)).children(line_top.map(|(line, _)| text(line.clone()).key("compose-line").font(ty::META).color(i.muted).wrap().w_full().pb(6.0))).child(fields).child(rule()).child(writing);
     // Send stays with the writing, just under it as it grows, and holds to the pane's foot once
     // the message reaches it.
@@ -1655,12 +1668,17 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 .child(send_button::<S>(k, d.mode).ml(6.0)),
         )
         .children(line);
-    // Held to the pane's foot once the message reaches it, but not while the conversation glides
-    // to a reply just opened: the foot alone showed at the window's edge with the card under it.
-    // On a new message's card its tone is see-through: the foot stands on the page's own ground
-    // under it, so the words it holds over as they scroll don't show through.
-    let foot = if mail.composing_new() { col().key("compose-foot-ground").w_full().fill(i.page).child(foot) } else { foot };
-    let foot = if c.gliding() { foot } else { foot.sticky_bottom(0.0) };
+    // Held to the pane's foot on a new-message page once the message reaches it. For an inline
+    // reply/forward card, the whole card itself sticks to the viewport's bottom (`thread.rs`) with
+    // `writing` capped above `foot`, so `foot` stays visible without nested sticky.
+    let foot = if mail.composing_new() {
+        let foot = col().key("compose-foot-ground").w_full().fill(i.page).child(foot);
+        if c.gliding() { foot } else { foot.sticky_bottom(0.0) }
+    } else if card || c.gliding() {
+        foot
+    } else {
+        foot.sticky_bottom(0.0)
+    };
     // The composer's end, below the foot: brought into view while writing at the message's end,
     // so the last line shows above the foot held at the pane's edge.
     let end = el().key(END_KEY).w_full().h(0.0).a11y_hidden();

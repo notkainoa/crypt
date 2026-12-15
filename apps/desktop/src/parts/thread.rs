@@ -3385,11 +3385,12 @@ fn reply_name(name: &str, address: Option<&str>) -> String {
     if name.is_empty() { address.unwrap_or("").to_owned() } else { name.to_owned() }
 }
 
-/// A conversation's foot, inside the bottom of the last message card: writing back on the left
-/// (Reply / Follow up / Continue in a recessed inset button, plus flat Reply all when the thread
-/// reaches others and Forward) and quiet triage icons on the right (Later, Done, More).
+/// A conversation's foot, inside the bottom of the last message card (sticking to the viewport's
+/// bottom when scrolled up): writing back on the left (Reply / Follow up / Continue in a recessed
+/// inset button, plus icon-only Reply all when the thread reaches others and Forward) and quiet
+/// triage icons on the right (Later, More, Done).
 #[allow(clippy::too_many_arguments)]
-fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_draft: bool, no_reply: bool, own_last: bool, group: bool, can_reply: bool, can_remind: bool, can_archive: bool, compact: bool, measure: f32) -> El {
+fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_draft: bool, no_reply: bool, own_last: bool, group: bool, can_reply: bool, can_remind: bool, can_archive: bool, measure: f32) -> El {
     let i = theme::ink(k.dark);
     let words = draft.map(|b| b.split_whitespace().take(12).collect::<Vec<_>>().join(" ")).filter(|w| !w.is_empty());
     let spoken = match (&words, has_draft, to.is_empty(), no_reply) {
@@ -3456,43 +3457,12 @@ fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_dra
         k.interactive(theme::craft::press(b))
     });
     let card_hov = card_hover(k.dark);
-    let ghost = |id: &str, label: &str, help: &str, hint: &str, glyph: &'static Icon, event: Event| -> El {
-        let mut b = row()
-            .key(id.to_owned())
-            .role("button")
-            .label(label.to_owned())
-            .help(help.to_owned())
-            .shortcut_hint(hint)
-            .h(30.0)
-            .center_y()
-            .radius(theme::craft::CELL)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover(card_hov)
-            .press(i.pressed)
-            .hover_group()
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
-        if compact {
-            b = b.w(30.0).center().child(icon(glyph, 15.0).color(i.muted).group_color(i.text).a11y_hidden());
-        } else {
-            b = b
-                .px(8.0)
-                .gap(5.0)
-                .child(icon(glyph, 14.0).color(i.muted).group_color(i.text).a11y_hidden())
-                .child(text(label.to_owned()).font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden());
-        }
-        k.interactive(theme::craft::press(b))
-    };
-    let reply_all = (can_reply && group && !has_draft).then(|| ghost("reply-all", "Reply all", "Reply all (A)", "A", &actions::REPLY_ALL, Event::Compose(crate::compose::Mode::ReplyAll)));
-    let forward = (can_reply && !has_draft).then(|| ghost("reply-forward", "Forward", "Forward (F)", "F", &FORWARD, Event::Compose(crate::compose::Mode::Forward)));
-    let triage = |id: &str, label: &str, help: &str, hint: &str, glyph: &'static Icon, event: Event| -> El {
+    let icon_btn = |id: &str, label: &str, hint: &str, glyph: &'static Icon, event: Event| -> El {
         let b = row()
             .key(id.to_owned())
             .role("button")
             .label(label.to_owned())
-            .help(help.to_owned())
+            .help(label.to_owned())
             .shortcut_hint(hint)
             .size(30.0, 30.0)
             .center()
@@ -3508,8 +3478,10 @@ fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_dra
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
         k.interactive(theme::craft::press(b))
     };
-    let later = can_remind.then(|| triage("reply-later", "Remind me later", "Remind me later (H)", "H", &icons::CLOCK, Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())));
-    let done = can_archive.then(|| triage("reply-done", "Done", "Done (E)", "E", &icons::ARCHIVE, Event::Archive));
+    let reply_all = (can_reply && group && !has_draft).then(|| icon_btn("reply-all", "Reply all", "A", &actions::REPLY_ALL, Event::Compose(crate::compose::Mode::ReplyAll)));
+    let forward = (can_reply && !has_draft).then(|| icon_btn("reply-forward", "Forward", "F", &FORWARD, Event::Compose(crate::compose::Mode::Forward)));
+    let later = can_remind.then(|| icon_btn("reply-later", "Remind me later", "H", &icons::CLOCK, Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())));
+    let done = can_archive.then(|| icon_btn("reply-done", "Done", "E", &icons::ARCHIVE, Event::Archive));
     // Everything else done to the conversation: its menu.
     let target = key.clone();
     let more = k.interactive(theme::craft::press(
@@ -3543,8 +3515,8 @@ fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_dra
         .children(forward)
         .child(el().grow(1.0).min_w(8.0).a11y_hidden())
         .children(later)
-        .children(done)
         .child(more)
+        .children(done)
 }
 
 /// The foot's More, which its menu drops from.
@@ -4102,12 +4074,88 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .and_then(|p| p.messages.last())
             .is_some_and(|m| is_me(mail, m));
     let group = reaches_others(mail, key);
-    let compact = look.measure < 560.0;
-    let bar_v = show_bar.then(|| hash64(&(&to, draft_words, (has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, has_outgoing, compact), theme::look(), look.measure.to_bits())));
-    let messages_v = hash64(&(&version, bar_v));
+    let whole = crate::mail::key_str(key);
+    let has_last_open = mail
+        .reader()
+        .page
+        .as_ref()
+        .filter(|p| p.key == *key)
+        .is_some_and(|p| {
+            p.messages
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, m)| !(composing && is_draft(mail, m)))
+                .is_some_and(|(idx, _)| mail.shows_in_full(p, idx))
+        });
+    let docked_in_card = has_outgoing || (shield::failed(&whole).is_none() && has_last_open);
+    let messages_v = hash64(&(&version, show_bar && !has_outgoing && docked_in_card));
     // A first open (launch, or the reader opening from nothing) shows its page whole or not at
     // all while its hold lasts: no title over loading lines in the first frame.
     let unseen = !ready && !composing && !mail.reader_stepped() && (mail.reader_holding() || mail.reader_holding_local()) && mail.reader().failed.is_none();
+    let (_, col_w) = column_edges(look, pane);
+    let sticky_bar = show_bar.then(|| {
+        const PAD_X: f32 = 10.0;
+        const PAD_Y: f32 = 8.0;
+        const BAR_H: f32 = 30.0;
+        let inner = reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, look.measure);
+        // Floating pill surface that stays completely invisible while docked inside the last card
+        // (`shift == 0`), fading in smoothly over the first 16pt once stuck to the viewport bottom.
+        let float_bg = theme::depth::float(
+            el().key("reply-bar-float").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).a11y_hidden(),
+            k.dark,
+            theme::depth::FLOAT,
+        )
+        .stuck_reveal(16.0);
+        let mut dock = row()
+            .key("reply-bar-dock")
+            .w((col_w - 2.0 * (INSET - PAD_X)).max(0.0))
+            .ml(INSET - PAD_X)
+            .px(PAD_X)
+            .py(PAD_Y)
+            .center_y()
+            .on_press(|_: &mut S| {})
+            .child(float_bg)
+            .child(inner);
+        dock = if docked_in_card {
+            dock.mt(-(BAR_H + MESSAGE_PAD + PAD_Y)).mb(MESSAGE_PAD - PAD_Y)
+        } else {
+            dock.mt(SPACE + 6.0 - PAD_Y)
+        };
+        // While a compose card is open, the compose card owns the sticky bottom slot so the two
+        // never stack on top of each other when scrolling up.
+        if show_composer || composer.gliding() { dock } else { dock.sticky_bottom(12.0 + theme::frame::safe()[2]) }
+    });
+    let sticky_composer = show_composer.then(|| {
+        let i = theme::ink(k.dark);
+        // Translucent `i.page` backing + borderless `i.well` (~30% pass-through, blur 15):
+        // composites to the exact same solid tone over bare `i.page` at rest, while cards
+        // scrolling behind gently frost through.
+        let back = el()
+            .key("reply-well-back")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(CARD_R)
+            .fill(i.page.alpha(if k.dark { 0.53 } else { 0.68 }))
+            .backdrop_blur(15.0)
+            .a11y_hidden();
+        let well = col()
+            .key("reply-well")
+            .w_full()
+            .radius(CARD_R)
+            .fill(i.well)
+            .pt(4.0)
+            .pb(4.0)
+            .child(crate::parts::compose::area::<S>(k, mail, composer, look));
+        let dock = card_slot(look)
+            .0
+            .key("reply-well-dock")
+            .radius(CARD_R)
+            .mt(SPACE)
+            .on_press(|_: &mut S| {})
+            .child(back)
+            .child(well);
+        if composer.gliding() { dock } else { dock.sticky_bottom(12.0 + theme::frame::safe()[2]) }
+    });
     let doc = col()
         .key("page")
         .w_full()
@@ -4122,8 +4170,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         .child(rune::memo("messages", messages_v, || {
             // Past the per-message boundaries, the conversation's own parts (its title, the
             // earlier-messages row): one that fails says so, and the app goes on.
-            let whole = crate::mail::key_str(key);
-            let foot = (show_bar && !has_outgoing).then(|| reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, compact, look.measure));
+            let foot = (show_bar && !has_outgoing && docked_in_card).then(|| el().key("card-foot-slot").w_full().h(30.0).a11y_hidden());
             let drawn = shield::failed(&whole).is_none().then(|| shield::run(&whole, "draw", || page::<S>(k, mail, html, key, summary, look, foot))).flatten();
             drawn.unwrap_or_else(|| col().key("page-failed").w_full().px(INSET).child(status_line(k, "failed", "This conversation couldn't be shown.".to_owned())))
         }))
@@ -4132,15 +4179,11 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             mail,
             outgoing_list,
             look,
-            (show_bar && has_outgoing).then(|| reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, compact, look.measure)),
+            (show_bar && has_outgoing).then(|| el().key("card-foot-slot").w_full().h(30.0).a11y_hidden()),
         ))
+        .children(sticky_bar)
         .children((!composing && show_bar && can_reply).then(|| crate::parts::chips::line::<S>(k, mail).map(|l| col().w_full().pt(SPACE).child(card_slot(look).0.px(INSET).child(l)))).flatten())
-        .children(show_composer.then(|| {
-            // The reply in a well cut into the page, as tall as its words (not down to the
-            // pane's foot).
-            let well = theme::craft::well(col().key("reply-well").w_full().radius(CARD_R).pt(4.0).pb(4.0).child(crate::parts::compose::area::<S>(k, mail, composer, look)), k.dark);
-            col().w_full().child(el().key("reply-rule").h(SPACE).a11y_hidden()).child(card_slot(look).0.child(well))
-        }));
+        .children(sticky_composer);
     let width = look.measure;
     let title = summary.map(|s| s.facts.subject.clone()).unwrap_or_default();
     let viewport = col()
@@ -4240,7 +4283,9 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         })
         // Text arriving above what's on screen doesn't move it.
         .scroll_anchor()
-        .scroll_edge_fade(24.0)
+        // While composing, keep the scroll layer's full height at alpha=1 (no bottom fade) so
+        // `backdrop_blur` on the sticky compose card never averages transparent edge pixels.
+        .scroll_edge_fade(if show_composer { 0.0 } else { 24.0 })
         // One conversation's page, keyed by it: moving to another (J and K over the list, a
         // preview becoming the next) is a cut, with nothing of the last one fading over the
         // new one, nothing under its title springing, at any key-repeat rate.
@@ -4248,7 +4293,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         // always drawn whole and where it ends up.
         // The notice's room goes under the page, not on the reader's frame: the viewport's
         // height stays put as the notice comes and goes, and the page still scrolls clear of it.
-        .child(col().key(format!("conversation-{shown_key}")).w_full().pb(room).transition(rune::Transition::none()).instant_changes().child({
+        .child(col().key(format!("conversation-{shown_key}")).w_full().min_h(theme::frame::body()).fill(theme::ink(k.dark).page).pb(room).transition(rune::Transition::none()).instant_changes().child({
             // The column at its leading edge (`lead`), the pane's gutter kept past it.
             let (at, _) = column_edges(look, pane);
             row().w_full().pl(at).pr(margin(pane)).child(doc.w_full().max_w(width + 24.0)).child(el().grow(1.0).a11y_hidden())
