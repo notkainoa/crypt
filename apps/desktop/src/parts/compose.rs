@@ -1809,7 +1809,7 @@ pub fn scheduled_page<S: Host>(k: &Kit, mail: &Mail, o: &Outgoing, look: ReaderL
         .pb(if short() { 16.0 } else { foot() })
         .gap(if short() { 10.0 } else { 28.0 })
         .child(col().w_full().px(12.0).child(text(title).font(look.title).color(i.text).wrap().role("heading")))
-        .children(outgoing::<S>(k, mail, vec![o], look));
+        .children(outgoing::<S>(k, mail, vec![o], look, None));
     col()
         .key(crate::parts::thread::KEY)
         .label(crate::words::SCHEDULED)
@@ -1865,9 +1865,11 @@ pub fn hold_words(mail: &Mail, o: &Outgoing, now_ms: i64) -> Option<String> {
 /// The person's messages on their way in this conversation, after its messages: each drawn as
 /// the message its sent copy will be (`thread::outgoing_card`), so the copy takes its place
 /// with nothing moving (W5).
-pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: ReaderLook) -> Vec<El> {
+pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: ReaderLook, mut foot: Option<El>) -> Vec<El> {
+    let last = list.len().saturating_sub(1);
     list.into_iter()
-        .map(|o| {
+        .enumerate()
+        .map(|(idx, o)| {
             let f = &o.draft.fields;
             // Who it goes to as the person chose them, as the copy's header will name them.
             let people = |list: &[String]| list.iter().map(|t| inbox_api::mail::Person { name: crate::compose::display_name(t).unwrap_or_default(), address: Some(address_of(t).to_owned()) }).collect::<Vec<_>>();
@@ -1912,7 +1914,8 @@ pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: Reade
             if matches!(o.state, SendState::Unclear | SendState::NotFound) {
                 under.push(row().gap(4.0).ml(-10.0).child(button::<S>(k, "check-again", "Check again", false, None, Event::CheckAgain(o.id))).children(again.then(|| button::<S>(k, "send-again", "Send again", false, None, Event::SendAgain(o.id)))));
             }
-            crate::parts::thread::outgoing_card::<S>(k, mail, &o.draft.account, look, o.id, &f.from, &people(&f.to), &people(&f.cc), &f.body, &f.quote, state, problem, muted, under)
+            let card_foot = (idx == last).then(|| foot.take()).flatten();
+            crate::parts::thread::outgoing_card::<S>(k, mail, &o.draft.account, look, o.id, &f.from, &people(&f.to), &people(&f.cc), &f.body, &f.quote, state, problem, muted, under, card_foot)
         })
         .collect()
 }

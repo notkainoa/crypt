@@ -162,7 +162,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
                 s.send(event.clone(), tx);
             });
         let b = if active { b.fill(i.selected) } else { b };
-        r = r.child(k.interactive(theme::craft::press(b)));
+        r = r.child(k.interactive(b));
     }
     Some(r)
 }
@@ -750,23 +750,24 @@ fn reader_actions(s: &App, k: &Kit) -> Option<El> {
 pub(super) fn reader_actions_for(s: &App, k: &Kit, key: &inbox_api::Key, steps: bool) -> Option<El> {
     let mail = &s.mail;
     mail.summary(key)?;
-    let mut b = row().key("reader-bar").role("toolbar").label("Conversation").gap(KEY_GAP).center_y().transition(turn::reader_actions());
     // The agents' commands for this conversation (OpenCode), where the list's rows laid them
     // over their time under the pointer.
-    b = b.children(crate::parts::agents::hover_buttons::<App>(k, mail, key));
-    // Done and More are at the conversation's foot now (parts/thread.rs `reply_box`), beside
-    // Reply and Later; E, ⌘K and the keys still do them from anywhere.
-    // A phone's width has room for Done alone (it has no E); the rest is in More.
-    if f::width() >= 440.0 && mail.can_remind(key) {
-        b = b.child(glyph_button(k, "reader-remind", &icons::CLOCK, crate::words::REMIND, Some("H".into()), false, Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())));
+    let agents = crate::parts::agents::hover_buttons::<App>(k, mail, key);
+    let step_el = if steps { actions::step_buttons::<App>(k, mail) } else { None };
+    if agents.is_none() && step_el.is_none() {
+        return None;
     }
-
+    let has_agents = agents.is_some();
+    let mut b = row().key("reader-bar").role("toolbar").label("Conversation").gap(KEY_GAP).center_y().transition(turn::reader_actions());
+    b = b.children(agents);
+    // Later (Clock), Done and More live in the last card's footer (parts/thread.rs `reply_box`);
+    // H, E, ⌘K and the keys still do them from anywhere.
     // Previous and next; where it stands ("7 of 30") is in their names, not beside them.
-    if steps {
-        b = b.child(el().w(STEP_GAP - 2.0 * KEY_GAP).a11y_hidden());
-        if let Some(p) = actions::step_buttons::<App>(k, mail) {
-            b = b.child(p);
+    if let Some(p) = step_el {
+        if has_agents {
+            b = b.child(el().w(STEP_GAP - 2.0 * KEY_GAP).a11y_hidden());
         }
+        b = b.child(p);
     }
     Some(b)
 }

@@ -35,8 +35,7 @@ use crate::mail::quote::{self, Block, Fold, Kind, Split};
 use crate::mail::{Event, Mail, Reply, files, has_html};
 use crate::parts::actions;
 use crate::mail::shield;
-use crate::parts::notice;
-use crate::theme::Craft as _;
+use crate::parts::{keycap, notice};
 use crate::theme::{self, reading, ty, weight};
 
 /// A conversation between people as turns (the default; `Mail::turns`).
@@ -3389,11 +3388,11 @@ fn reply_name(name: &str, address: Option<&str>) -> String {
     if name.is_empty() { address.unwrap_or("").to_owned() } else { name.to_owned() }
 }
 
-/// A conversation's foot, where a reply box was: Reply (or Continue draft) on the left, the one
-/// solid key, with room after it for actions suggested for this conversation (to come: Add to
-/// calendar, …); Later and Done quiet on the right. A press on Reply, or R, opens the composer
-/// in the bar's place.
-fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_draft: bool, no_reply: bool, can_remind: bool, can_archive: bool) -> El {
+/// A conversation's foot, inside the bottom of the last message card: writing back on the left
+/// (Reply / Follow up / Continue in a recessed inset button, plus flat Reply all when the thread
+/// reaches others and Forward) and quiet triage icons on the right (Later, Done, More).
+#[allow(clippy::too_many_arguments)]
+fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_draft: bool, no_reply: bool, own_last: bool, group: bool, can_reply: bool, can_remind: bool, can_archive: bool, compact: bool, measure: f32) -> El {
     let i = theme::ink(k.dark);
     let words = draft.map(|b| b.split_whitespace().take(12).collect::<Vec<_>>().join(" ")).filter(|w| !w.is_empty());
     let spoken = match (&words, has_draft, to.is_empty(), no_reply) {
@@ -3401,93 +3400,150 @@ fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_dra
         (Some(w), true, ..) => format!("Continue your draft: {w}"),
         (None, true, true, _) => "Continue your draft".to_owned(),
         (None, true, false, _) => format!("Continue your draft to {to}"),
+        (_, false, true, _) if own_last => "Follow up".to_owned(),
         (_, false, true, _) => "Reply".to_owned(),
+        (_, false, false, false) if own_last => format!("Follow up with {to}"),
         (_, false, false, false) => format!("Reply to {to}"),
         (_, false, false, true) => format!("Reply to {to}, a no-reply address"),
     };
-    let reply = row()
-        .key("reply-closed")
-        .role("button")
-        .label(spoken.clone())
-        .help(spoken)
-        .shortcut_hint("R")
-        .h(36.0)
-        .pl(14.0)
-        .pr(10.0)
-        .gap(8.0)
-        .center_y()
-        .radius(theme::craft::KEY)
-        .craft_primary(k.dark)
-        .focusable(true)
-        .focus_ring(2.0, 2.0, i.accent)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(icon(&icons::REPLY, 14.0).color(i.on_primary).a11y_hidden())
-        .child(text(if has_draft { "Continue draft" } else { "Reply" }).font(weight(ty::CONTROL, 600.0)).color(i.on_primary).a11y_hidden())
-        .children((!theme::frame::touch()).then(|| text("R").font(ty::META).color(k.alpha(i.on_primary, 0.6)).ml(2.0).a11y_hidden()))
-        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenReply, tx));
-    // What the reply would say about itself: a kept draft's first words, or that the sender takes
-    // no replies.
-    let note = match (&words, no_reply) {
-        (Some(w), _) if has_draft => Some(w.clone()),
-        (_, true) => Some("No-reply address".to_owned()),
-        _ => None,
+    let (reply_fill, reply_hover, reply_rim) = if k.dark {
+        (rune::oklcha(0.0, 0.0, 0.0, 0.24), rune::oklcha(0.0, 0.0, 0.0, 0.34), rune::oklcha(1.0, 0.0, 0.0, 0.08))
+    } else {
+        (rune::oklcha(0.16, 0.0, 0.0, 0.045), rune::oklcha(0.16, 0.0, 0.0, 0.08), rune::oklcha(0.16, 0.0, 0.0, 0.09))
     };
-    let quiet = |key: &str, label: &str, help: &str, content: El, event: Event| -> El {
-        let b = row()
-            .key(key.to_owned())
+    let show_cap = !theme::frame::touch() && !no_reply;
+    let reply = can_reply.then(|| {
+        let mut b = row()
+            .key("reply-closed")
+            .role("button")
+            .label(spoken.clone())
+            .help(spoken)
+            .shortcut_hint("R")
+            .h(30.0)
+            .pl(10.0)
+            .pr(if show_cap { 7.0 } else { 10.0 })
+            .gap(6.0)
+            .center_y()
+            .radius(theme::craft::KEY)
+            .fill(reply_fill)
+            .border(1.0, reply_rim)
+            .hover(reply_hover)
+            .press(i.pressed)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenReply, tx));
+        if has_draft {
+            b = b
+                .min_w(0.0)
+                .shrink()
+                .max_w((measure * 0.62).max(200.0))
+                .child(icon(&icons::REPLY, 14.0).color(i.text).a11y_hidden())
+                .child(text("Continue").font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+                .children(words.as_ref().map(|w| text(format!("· {w}")).font(ty::UI).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden()));
+        } else if no_reply {
+            b = b
+                .opacity(0.72)
+                .child(icon(&NO_REPLY_ICON, 14.0).color(i.muted).a11y_hidden())
+                .child(text("No-reply").font(ty::UI_MEDIUM).color(i.muted).a11y_hidden());
+        } else {
+            let word = if own_last { "Follow up" } else { "Reply" };
+            b = b
+                .child(icon(&icons::REPLY, 14.0).color(i.text).a11y_hidden())
+                .child(text(word).font(ty::UI_MEDIUM).color(i.text).a11y_hidden());
+        }
+        if show_cap {
+            b = b.child(keycap::chip(k, "R").ml(2.0));
+        }
+        k.interactive(theme::craft::press(b))
+    });
+    let card_hov = card_hover(k.dark);
+    let ghost = |id: &str, label: &str, help: &str, hint: &str, glyph: &'static Icon, event: Event| -> El {
+        let mut b = row()
+            .key(id.to_owned())
             .role("button")
             .label(label.to_owned())
             .help(help.to_owned())
-            .h(36.0)
-            .min_w(36.0)
-            .px(10.0)
-            .center()
-            .radius(theme::craft::KEY)
+            .shortcut_hint(hint)
+            .h(30.0)
+            .center_y()
+            .radius(theme::craft::CELL)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
-            .hover(i.hover)
+            .hover(card_hov)
             .press(i.pressed)
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(content)
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
-        k.interactive(b)
+        if compact {
+            b = b.w(30.0).center().child(icon(glyph, 15.0).color(i.muted).group_color(i.text).a11y_hidden());
+        } else {
+            b = b
+                .px(8.0)
+                .gap(5.0)
+                .child(icon(glyph, 14.0).color(i.muted).group_color(i.text).a11y_hidden())
+                .child(text(label.to_owned()).font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden());
+        }
+        k.interactive(theme::craft::press(b))
     };
-    let later = can_remind.then(|| quiet("reply-later", "Later", "Remind me later (H)", text("Later").font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden(), Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())));
-    let done = can_archive.then(|| quiet("reply-done", "Done", "Done (E)", icon(&icons::ARCHIVE, 16.0).color(i.muted).group_color(i.text).a11y_hidden(), Event::Archive).px(0.0).w(36.0));
-    // Everything else done to the conversation (the band's More, moved here): its menu.
+    let reply_all = (can_reply && group && !has_draft).then(|| ghost("reply-all", "Reply all", "Reply all (A)", "A", &actions::REPLY_ALL, Event::Compose(crate::compose::Mode::ReplyAll)));
+    let forward = (can_reply && !has_draft).then(|| ghost("reply-forward", "Forward", "Forward (F)", "F", &FORWARD, Event::Compose(crate::compose::Mode::Forward)));
+    let triage = |id: &str, label: &str, help: &str, hint: &str, glyph: &'static Icon, event: Event| -> El {
+        let b = row()
+            .key(id.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .help(help.to_owned())
+            .shortcut_hint(hint)
+            .size(30.0, 30.0)
+            .center()
+            .radius(theme::craft::CELL)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(card_hov)
+            .press(i.pressed)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(glyph, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
+        k.interactive(theme::craft::press(b))
+    };
+    let later = can_remind.then(|| triage("reply-later", "Remind me later", "Remind me later (H)", "H", &icons::CLOCK, Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())));
+    let done = can_archive.then(|| triage("reply-done", "Done", "Done (E)", "E", &icons::ARCHIVE, Event::Archive));
+    // Everything else done to the conversation: its menu.
     let target = key.clone();
-    let more = k.interactive(
+    let more = k.interactive(theme::craft::press(
         row()
             .key(REPLY_MORE)
             .role("button")
             .label("More actions")
             .help("More actions")
-            .size(36.0, 36.0)
+            .size(30.0, 30.0)
             .center()
-            .radius(theme::craft::KEY)
+            .radius(theme::craft::CELL)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
-            .hover(i.hover)
+            .hover(card_hov)
             .press(i.pressed)
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(icon(&MORE, 16.0).color(i.muted).group_color(i.text).a11y_hidden())
+            .child(icon(&MORE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| crate::parts::list::open_menu::<S>(s.mail(), &target, REPLY_MORE.into(), tx)),
-    );
+    ));
     row()
         .key("reply-bar")
         .role("toolbar")
         .label("Conversation")
         .w_full()
-        .gap(8.0)
+        .gap(4.0)
         .center_y()
-        .child(k.interactive(reply))
-        // Suggested actions for this conversation go here, after Reply (not yet).
-        .children(note.map(|n| text(n).font(ty::UI).color(i.faint).truncate().shrink().min_w(0.0).ml(4.0).a11y_hidden()))
+        .children(reply)
+        .children(reply_all)
+        .children(forward)
         .child(el().grow(1.0).min_w(8.0).a11y_hidden())
         .children(later)
         .children(done)
@@ -3529,8 +3585,9 @@ pub fn reaches_others(mail: &Mail, key: &Key) -> bool {
     })
 }
 
-/// The title, its byline and the messages.
-fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&Summary>, look: ReaderLook) -> El {
+/// The title, its byline and the messages. `foot` is placed inside the last expanded message
+/// card (falling back below the messages if every card is folded).
+fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&Summary>, look: ReaderLook, mut foot: Option<El>) -> El {
     let i = theme::ink(k.dark);
     let reader = mail.reader();
     let page = reader.page.as_ref().filter(|p| p.key == *key);
@@ -3629,7 +3686,14 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     let outer = doc;
     // A conversation between people: as turns (turns.rs).
     if mail.turns() {
-        let doc = col().w_full().children(earlier_row::<S>(k, mail, key)).child(turns::messages::<S>(k, mail, html, key, page, look));
+        let doc = col()
+            .w_full()
+            .children(earlier_row::<S>(k, mail, key))
+            .child(turns::messages::<S>(k, mail, html, key, page, look))
+            .children(foot.take().map(|f| {
+                let (slot, pad) = card_slot(look);
+                col().w_full().child(el().key("reply-rule").h(SPACE + 6.0).a11y_hidden()).child(slot.px(pad).child(f))
+            }));
         return outer.child(if ready || mail.reader_stepped() { doc } else { doc.opacity(0.0).a11y_hidden() });
     }
     let mut doc = col().key("conversation-messages").w_full();
@@ -3676,6 +3740,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     doc = doc.children(earlier_row::<S>(k, mail, key));
     // While the composer is open here, it is the draft: the kept draft steps out of its way.
     let composing = matches!(mail.reply(), Reply::Open { thread } if thread == key);
+    let last_open = page.messages.iter().enumerate().rev().find(|(_, m)| !(composing && is_draft(mail, m))).map(|(idx, _)| idx).filter(|&idx| mail.shows_in_full(page, idx));
     for (idx, m) in page.messages.iter().enumerate() {
         let id = &m.header.id;
         if composing && is_draft(mail, m) {
@@ -3705,13 +3770,21 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
             let wide = html.view(id).filter(|_| shows_html(mail, m)).map(|v| message_widths(look, None)(v.design_width_pt()));
             let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
             let ground = own_tint(k, mail, m).unwrap_or_else(|| card_ink(k.dark));
-            doc = doc.child(flip_in(full_card(k, id, look, reach, marker, shown, after, ground), mail.flipped(id)));
+            let card_foot = (Some(idx) == last_open).then(|| foot.take()).flatten();
+            doc = doc.child(flip_in(full_card(k, id, look, reach, marker, shown, card_foot, after, ground), mail.flipped(id)));
             after = true;
         } else {
             run.push(m);
         }
     }
     let doc = close_run(doc, &mut run, &mut after);
+    let doc = match foot {
+        Some(f) => {
+            let (slot, pad) = card_slot(look);
+            doc.child(el().key("reply-rule").h(SPACE + 6.0).a11y_hidden()).child(slot.px(pad).child(f))
+        }
+        None => doc,
+    };
     // A first open waits unseen for its formatting; a step shows what's here with the quiet
     // loading state for what isn't.
     outer.child(if ready || mail.reader_stepped() { doc } else { doc.opacity(0.0).a11y_hidden() })
@@ -3768,8 +3841,18 @@ Some(k.interactive(b))
 /// it, a hairline between them; "New" over it where the person's new mail starts. No bar or other
 /// mark on the message the keys act on (no focus bars).
 #[allow(clippy::too_many_arguments)]
-fn full_card(_k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, after: bool, ground: rune::Color) -> El {
-    let card = col().key(format!("card-{id}")).w(reach_width(look, reach)).ml(-reach).px(INSET + reach).pt(MESSAGE_PAD).pb(MESSAGE_PAD).radius(CARD_R).fill(ground).child(shown);
+fn full_card(_k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, foot: Option<El>, after: bool, ground: rune::Color) -> El {
+    let card = col()
+        .key(format!("card-{id}"))
+        .w(reach_width(look, reach))
+        .ml(-reach)
+        .px(INSET + reach)
+        .pt(MESSAGE_PAD)
+        .pb(MESSAGE_PAD)
+        .radius(CARD_R)
+        .fill(ground)
+        .child(shown)
+        .children(foot.map(|f| row().key("card-foot").w_full().pt(14.0).child(f)));
     col()
         .key(format!("full-{id}"))
         .w_full()
@@ -3860,7 +3943,7 @@ pub(crate) fn card_slot(look: ReaderLook) -> (El, f32) {
 /// words in the secondary tone while they wait to go; `under` is what it offers meanwhile (Edit,
 /// Try now). Its words are keyed `out-{id}/out-body` (`Tx::launch` from the card).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: ReaderLook, id: u64, from: &str, to: &[inbox_api::mail::Person], cc: &[inbox_api::mail::Person], words: &str, quote_text: &str, when: String, problem: bool, muted: bool, under: Vec<El>) -> El {
+pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: ReaderLook, id: u64, from: &str, to: &[inbox_api::mail::Person], cc: &[inbox_api::mail::Person], words: &str, quote_text: &str, when: String, problem: bool, muted: bool, under: Vec<El>, foot: Option<El>) -> El {
     let i = theme::ink(k.dark);
     // "Me", and which of the person's addresses it's from where they have several (`header`).
     let from = from.trim();
@@ -3903,7 +3986,7 @@ pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: 
     let message = col().key(format!("out-{id}")).w_full().gap(14.0).child(header).child(body).children(under);
     // One of the person's own, on its way: their tint, as its sent copy will have.
     let key = if from.is_empty() { mail.directory().account(account).map(|a| a.info.owner.clone()).unwrap_or_default() } else { from.to_owned() };
-    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message, true, own_ground(k.dark, &key.to_lowercase()))
+    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message, foot, true, own_ground(k.dark, &key.to_lowercase()))
 }
 
 thread_local! {
@@ -3992,7 +4075,8 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // open, always shows. It waits as the keys step too: a page still drawing its body's loading
     // lines is a guess at its height, and a box under it would move when the body lands.
     let ready = page_ready(mail, html, key, look);
-    let boxed = can_reply && (composing || (ready && !last_draft && !mail.on_feed()));
+    let show_bar = !composing && ready && !last_draft;
+    let show_composer = can_reply && composing;
     // The page follows the cursor in the frame it moves: the title, sender and date from what
     // the list has, the body as soon as it's here (read and formatted ahead for the next ones).
     let shown_key = crate::mail::key_str(key);
@@ -4000,10 +4084,26 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     let line = look.body.line_height;
     let draft_words = composer.outbox.draft_for(key).map(|d| d.fields.body.as_str());
     let has_draft = mail.has_draft(key) || draft_words.is_some();
-    let messages_v = hash64(&version);
     let can_remind = mail.can_remind(key);
     let can_archive = mail.rights(key).archive;
-    let box_v = (boxed && !composing).then(|| hash64(&(&to, draft_words, has_draft, no_reply, can_remind, can_archive, theme::look(), look.measure.to_bits())));
+    let outgoing_list: Vec<_> = composer
+        .outbox
+        .outgoing_for(key, crate::compose::now_ms())
+        .filter(|o| !(o.draft.engine && o.state == crate::compose::SendState::Sent && has_copy(mail, key, o)))
+        .collect();
+    let has_outgoing = !outgoing_list.is_empty();
+    let own_last = has_outgoing
+        || mail
+            .reader()
+            .page
+            .as_ref()
+            .filter(|p| p.key == *key)
+            .and_then(|p| p.messages.last())
+            .is_some_and(|m| is_me(mail, m));
+    let group = reaches_others(mail, key);
+    let compact = look.measure < 560.0;
+    let bar_v = show_bar.then(|| hash64(&(&to, draft_words, (has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, has_outgoing, compact), theme::look(), look.measure.to_bits())));
+    let messages_v = hash64(&(&version, bar_v));
     // A first open (launch, or the reader opening from nothing) shows its page whole or not at
     // all while its hold lasts: no title over loading lines in the first frame.
     let unseen = !ready && !composing && !mail.reader_stepped() && (mail.reader_holding() || mail.reader_holding_local()) && mail.reader().failed.is_none();
@@ -4022,23 +4122,23 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             // Past the per-message boundaries, the conversation's own parts (its title, the
             // earlier-messages row): one that fails says so, and the app goes on.
             let whole = crate::mail::key_str(key);
-            let drawn = shield::failed(&whole).is_none().then(|| shield::run(&whole, "draw", || page::<S>(k, mail, html, key, summary, look))).flatten();
+            let foot = (show_bar && !has_outgoing).then(|| reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, compact, look.measure));
+            let drawn = shield::failed(&whole).is_none().then(|| shield::run(&whole, "draw", || page::<S>(k, mail, html, key, summary, look, foot))).flatten();
             drawn.unwrap_or_else(|| col().key("page-failed").w_full().px(INSET).child(status_line(k, "failed", "This conversation couldn't be shown.".to_owned())))
         }))
-        .children(crate::parts::compose::outgoing::<S>(k, mail, composer.outbox.outgoing_for(key, crate::compose::now_ms()).filter(|o| !(o.draft.engine && o.state == crate::compose::SendState::Sent && has_copy(mail, key, o))).collect(), look))
-        .children(boxed.then(|| {
-            // On the page under the conversation, as its messages are: the same hairline above it.
-            if composing {
-                // In the closed box's own well, open: the same fill, corners and edge round what's
-                // being written, so the box the person pressed is the one they type in.
-                // The reply in a well cut into the page, as tall as its words (not down to the
-                // pane's foot).
-                let well = theme::craft::well(col().key("reply-well").w_full().radius(theme::craft::KEY).pt(4.0).pb(10.0).child(crate::parts::compose::area::<S>(k, mail, composer, look)), k.dark);
-                col().w_full().child(el().key("reply-rule").h(SPACE).a11y_hidden()).child(card_slot(look).0.child(well))
-            } else {
-                // Its words on the text's edge, its fill past it.
-                col().w_full().child(el().key("reply-rule").h(SPACE + 14.0).a11y_hidden()).child(card_slot(look).0.child(rune::memo("reply-closed", box_v.unwrap_or(0), || reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, can_remind, can_archive)))).children(crate::parts::chips::line::<S>(k, mail).map(|l| l.px(INSET)))
-            }
+        .children(crate::parts::compose::outgoing::<S>(
+            k,
+            mail,
+            outgoing_list,
+            look,
+            (show_bar && has_outgoing).then(|| reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, compact, look.measure)),
+        ))
+        .children((show_bar && can_reply).then(|| crate::parts::chips::line::<S>(k, mail).map(|l| col().w_full().pt(SPACE).child(card_slot(look).0.px(INSET).child(l)))).flatten())
+        .children(show_composer.then(|| {
+            // The reply in a well cut into the page, as tall as its words (not down to the
+            // pane's foot).
+            let well = theme::craft::well(col().key("reply-well").w_full().radius(CARD_R).pt(4.0).pb(4.0).child(crate::parts::compose::area::<S>(k, mail, composer, look)), k.dark);
+            col().w_full().child(el().key("reply-rule").h(SPACE).a11y_hidden()).child(card_slot(look).0.child(well))
         }));
     let width = look.measure;
     let title = summary.map(|s| s.facts.subject.clone()).unwrap_or_default();
@@ -4385,4 +4485,10 @@ pub static MORE: Icon = Icon {
     name: "inbox-more",
     view: 16.0,
     body: r#"<circle cx="3.5" cy="8" r="1.15" fill="currentColor"/><circle cx="8" cy="8" r="1.15" fill="currentColor"/><circle cx="12.5" cy="8" r="1.15" fill="currentColor"/>"#,
+};
+/// Circle with a slash: a no-reply sender in the card footer.
+static NO_REPLY_ICON: Icon = Icon {
+    name: "inbox-no-reply",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M4.2 4.2L11.8 11.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
