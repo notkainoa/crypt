@@ -126,6 +126,9 @@ pub struct Fields {
     /// has changed it, never in the original's words.
     #[serde(default)]
     pub given_subject: String,
+    /// The original forwarded/quoted block as it was filled in, so Forward can offer Reset.
+    #[serde(default)]
+    pub given_quote: String,
 }
 
 /// A file going with a draft. One on this computer is named by its path and never copied (a
@@ -464,6 +467,7 @@ fn from_engine(d: inbox_api::Draft, beside: Option<&Draft>) -> Draft {
     if let Some(b) = beside {
         fields.signature = b.fields.signature.clone();
         fields.given_subject = b.fields.given_subject.clone();
+        fields.given_quote = b.fields.given_quote.clone();
         fields.typing = b.fields.typing.clone();
         fields.caret = b.fields.caret;
         fields.show_cc = b.fields.show_cc;
@@ -1336,6 +1340,8 @@ struct Local {
     signature: String,
     #[serde(default)]
     given_subject: String,
+    #[serde(default)]
+    given_quote: String,
 }
 /// Where pasted pictures are written, in the profile.
 pub const PASTED_DIR: &str = "compose-files";
@@ -1433,7 +1439,7 @@ impl Outbox {
         if !d.engine {
             return;
         }
-        let now = Local { attachments: d.fields.attachments.iter().filter(|a| a.engine.is_none() && a.token.is_none()).cloned().collect(), begun_in: d.begun_in.clone(), signature: d.fields.signature.clone(), given_subject: d.fields.given_subject.clone() };
+        let now = Local { attachments: d.fields.attachments.iter().filter(|a| a.engine.is_none() && a.token.is_none()).cloned().collect(), begun_in: d.begun_in.clone(), signature: d.fields.signature.clone(), given_subject: d.fields.given_subject.clone(), given_quote: d.fields.given_quote.clone() };
         if self.files.get(&d.id).unwrap_or(&Local::default()) == &now {
             return;
         }
@@ -1472,6 +1478,9 @@ impl Outbox {
             }
             if d.fields.given_subject.is_empty() {
                 d.fields.given_subject = l.given_subject.clone();
+            }
+            if d.fields.given_quote.is_empty() {
+                d.fields.given_quote = l.given_quote.clone();
             }
         }
         d
@@ -3254,6 +3263,7 @@ impl Composer {
             && !d.fields.quote.starts_with(FORWARD_MARK)
         {
             d.fields.quote = b.clone();
+            d.fields.given_quote = b.clone();
             self.quote.replace_text(b);
         }
         let added = d.fields.attachments.len() - before;
@@ -3388,6 +3398,9 @@ impl Composer {
         // A draft saved before recipients were a set (or by another app) may name someone twice.
         let fl = &mut d.fields;
         one_each(&mut fl.to, &mut fl.cc, &mut fl.bcc);
+        if fl.given_quote.is_empty() && !fl.quote.is_empty() {
+            fl.given_quote = fl.quote.clone();
+        }
         let f = &d.fields;
         self.to = TextEdit::new(f.typing[0].clone());
         self.cc = TextEdit::new(f.typing[1].clone());
@@ -3467,6 +3480,9 @@ impl Composer {
                 _ => f.quote.clone(),
             };
             cur.fields.quote = quote.clone();
+            if cur.fields.given_quote.is_empty() {
+                cur.fields.given_quote = quote.clone();
+            }
             self.quote.replace_text(quote);
         }
         if !self.body.text.trim().is_empty() {
@@ -3697,7 +3713,8 @@ impl Composer {
         for g in [Field::To, Field::Cc, Field::Bcc, Field::Subject, Field::Body, Field::Quote] {
             self.edit(g).focused = g == f;
         }
-        if Field::RECIPIENTS.contains(&f) {
+        let is_fwd = self.draft.as_ref().is_some_and(|d| d.mode == Mode::Forward);
+        if (is_fwd && matches!(f, Field::Cc | Field::Bcc | Field::Subject)) || (!is_fwd && Field::RECIPIENTS.contains(&f)) {
             self.recipients_open = true;
         }
         self.revision += 1;

@@ -119,6 +119,23 @@ fn open_recipients<S: Host>(s: &mut S) {
     }
 }
 
+/// Whether a forward hides Cc, Bcc and Subject behind a right-aligned down chevron on To:
+/// opened on demand (chevron press, ⇧⌘O, ⌥⌘C, ⌥⌘B, ⌘S) or whenever Cc/Bcc/Subject is active.
+fn forward_folded(c: &Composer) -> bool {
+    let Some(d) = &c.draft else { return false };
+    d.mode == Mode::Forward
+        && !c.recipients_open
+        && !d.fields.show_cc
+        && d.fields.cc.is_empty()
+        && d.fields.bcc.is_empty()
+        && c.cc.text.trim().is_empty()
+        && c.bcc.text.trim().is_empty()
+        && !c.subject.focused
+        && !c.cc.focused
+        && !c.bcc.focused
+        && c.note.as_ref().is_none_or(|(f, _)| !matches!(f, Field::Cc | Field::Bcc | Field::Subject))
+}
+
 /// Whether the recipients show as one line: a reply (or reply all) going to someone, nothing
 /// typed or wrong in its fields, none of them with the keys, and not opened (a press, ⇧⌘O).
 fn recipients_folded(c: &Composer) -> bool {
@@ -163,7 +180,12 @@ fn superhuman_keys<S: Host>(s: &mut S, k: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if k.is_command('o') {
-        focus_field(s, Field::To);
+        if s.composer().draft.as_ref().is_some_and(|d| d.mode == Mode::Forward) {
+            open_forward_fields(s, tx);
+            focus_field(s, Field::Cc);
+        } else {
+            focus_field(s, Field::To);
+        }
         tx.scroll_into_view(AREA_KEY);
         return true;
     }
@@ -219,8 +241,10 @@ fn keys<S: Host>(f: Field) -> impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'sta
         if s.opener_blocks(k, tx) || (tx.key_repeat() && (k.key == RKey::Escape || (k.key == RKey::Enter && k.mods.cmd))) {
             return true;
         }
-        // A key in To, Cc or Bcc keeps a reply's rows out of their one-line summary.
-        if Field::RECIPIENTS.contains(&f) && !s.composer().recipients_open {
+        // A key in To, Cc or Bcc keeps a reply's rows out of their one-line summary (a forward's
+        // To stays visible without popping open Cc/Bcc/Subject until asked).
+        let is_fwd = s.composer().draft.as_ref().is_some_and(|d| d.mode == Mode::Forward);
+        if !is_fwd && Field::RECIPIENTS.contains(&f) && !s.composer().recipients_open {
             open_recipients(s);
         }
         if is_attach(k) {
@@ -396,7 +420,9 @@ fn bcc_shown(d: &crate::compose::Draft) -> bool {
 /// shown (From is out of the Tab order).
 fn last_header_stop<S: Host>(s: &S) -> Option<&'static str> {
     let d = s.composer().draft.as_ref()?;
-    Some(if matches!(d.mode, Mode::New | Mode::Forward) {
+    Some(if d.mode == Mode::Forward && forward_folded(s.composer()) {
+        "compose-field-To"
+    } else if matches!(d.mode, Mode::New | Mode::Forward) {
         "compose-field-subject"
     } else if recipients_folded(s.composer()) {
         RECIPIENTS_KEY
@@ -537,19 +563,22 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, hint: Option<&
     })
 }
 
-/// Send: the one solid control, in the ink on the page (the page's colour on it), with its keys.
-fn send_button<S: Host>(k: &Kit) -> El {
+/// Send (or Forward): the one solid control, in the ink on the page (the page's colour on it),
+/// with its keys.
+fn send_button<S: Host>(k: &Kit, mode: Mode) -> El {
     let i = theme::ink(k.dark);
+    let forward = mode == Mode::Forward;
+    let word = if forward { "Forward" } else { "Send" };
     let b = row()
         .key("compose-send")
         .role("button")
-        .label("Send")
-        .help("Send")
+        .label(word)
+        .help(word)
         .shortcut_hint(crate::words::send_key_hint())
         .h(if theme::frame::touch() { theme::frame::target() } else { 36.0 })
-        .pl(18.0)
+        .pl(if forward { 14.0 } else { 18.0 })
         .pr(if theme::frame::touch() { 18.0 } else { 14.0 })
-        .gap(10.0)
+        .gap(if forward { 8.0 } else { 10.0 })
         .center_y()
         .radius(theme::craft::KEY)
         // The surface's one solid action, the same design in both themes (100): ink in light,
@@ -559,7 +588,8 @@ fn send_button<S: Host>(k: &Kit) -> El {
         .focusable(true)
         .focus_ring(2.0, 2.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-        .child(text("Send").font(weight(ty::CONTROL, 600.0)).color(i.on_primary).a11y_hidden())
+        .children(forward.then(|| icon(&crate::parts::thread::FORWARD, 14.0).color(i.on_primary).a11y_hidden()))
+        .child(text(word).font(weight(ty::CONTROL, 600.0)).color(i.on_primary).a11y_hidden())
         .children((!theme::frame::touch()).then(|| text(crate::words::send_key_hint()).font(ty::META).color(k.alpha(i.on_primary, 0.72)).a11y_hidden()))
         .on_press_tx(|s: &mut S, tx: &mut Tx| {
             s.send(Event::SendMessage, tx)
@@ -943,9 +973,16 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     let i = theme::ink(k.dark);
     let Some(d) = &c.draft else { return el() };
     let f = &d.fields;
-    // Between the fields, and between them and the message, there's only space.
+    // Label-indented 1px hairline between recipient rows (To / Cc / Bcc) and above the subject;
+    // no line under the subject so title and body flow together cleanly.
     let rule = || el().h(0.0).a11y_hidden();
-    let more = (!f.show_cc).then(|| {
+    let inset_rule = || {
+        let line = if k.dark { rune::oklcha(1.0, 0.0, 0.0, 0.065) } else { rune::oklcha(0.16, 0.0, 0.0, 0.07) };
+        row().w_full().pl(LABEL_W + 8.0).child(el().w_full().h(1.0).fill(line)).a11y_hidden()
+    };
+    let fwd = d.mode == Mode::Forward;
+    let fwd_folded = forward_folded(c);
+    let more = (!f.show_cc && !fwd_folded).then(|| {
         // In the Tab order after To, with Mail's keys; it opens on Cc with the keyboard there.
         let b = row()
             .key("compose-show-cc")
@@ -1031,8 +1068,17 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     };
     let mut fields = col().key("compose-fields").w_full();
     // A reply's rows, opened from its "Reply to" line: a chevron at To's end folds them back.
+    // A forward's To row carries a right-aligned chevron to reveal/hide Cc, Bcc and Subject.
     let reply = matches!(d.mode, Mode::Reply | Mode::ReplyAll) && d.thread.is_some() && !f.to.is_empty();
-    let fold = (reply && c.recipients_open).then(|| collapse_button::<S>(k));
+    let fold = if reply && c.recipients_open {
+        Some(collapse_button::<S>(k))
+    } else if fwd && fwd_folded {
+        Some(forward_expand_button::<S>(k))
+    } else if fwd && f.cc.is_empty() && f.bcc.is_empty() && c.cc.text.trim().is_empty() && c.bcc.text.trim().is_empty() {
+        Some(forward_collapse_button::<S>(k))
+    } else {
+        None
+    };
     let trailing = |more: Option<El>, from: Option<El>| -> Option<El> {
         match (trailing(more, from), fold.clone()) {
             (None, None) => None,
@@ -1069,10 +1115,10 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         });
         fields = fields
             .child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)))
-            .child(rule())
+            .child(inset_rule())
             .child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc));
         if bcc {
-            fields = fields.child(rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None));
+            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None));
         }
     } else {
         fields = fields.child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)));
@@ -1170,10 +1216,12 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     let spell = mail.settings().spellcheck;
     // An opened reply says the subject it goes with ("Re: …"): it keeps its conversation's.
     if reply && !recipients_folded(c) && !f.subject.trim().is_empty() {
-        fields = fields.child(row().key("compose-reply-subject").w_full().pt(if short { 4.0 } else { 10.0 }).child(text(f.subject.clone()).font(weight(ty::ROW, 600.0)).color(i.text).truncate().role("heading").label(format!("Subject: {}", f.subject))));
+        fields = fields
+            .child(inset_rule())
+            .child(row().key("compose-reply-subject").w_full().pt(if short { 4.0 } else { 8.0 }).child(text(f.subject.clone()).font(weight(ty::ROW, 600.0)).color(i.text).truncate().role("heading").label(format!("Subject: {}", f.subject))));
     }
-    // A new message and a forward name their subject; a reply keeps its conversation's.
-    if matches!(d.mode, Mode::New | Mode::Forward) {
+    // A new message and an expanded forward name their subject; a reply keeps its conversation's.
+    if d.mode == Mode::New || (fwd && !fwd_folded) {
         // As tall as its row, so the field's bounds are the row's.
         let subject = rune::text_input(&c.subject, SUBJECT)
             .key("compose-field-subject")
@@ -1194,7 +1242,9 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
             .on_input_paste(attachment_paste::<S>)
             // An Arabic or Hebrew subject reads right to left (one line: its first strong letter).
             .dir_by_paragraph();
-        fields = fields.child(row().key("compose-subject").role("presentation").w_full().pt(if short { 2.0 } else { 10.0 }).child(subject));
+        fields = fields
+            .child(inset_rule())
+            .child(row().key("compose-subject").role("presentation").w_full().pt(if short { 2.0 } else { 4.0 }).child(subject));
     }
     let body = rune::text_input(&c.body, look.body)
         .key(BODY_KEY)
@@ -1222,12 +1272,22 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         // Each paragraph in its own direction, as the system's text fields do: a reply written
         // in Arabic or Hebrew lines up on the right, a Latin line under it on the left.
         .dir_by_paragraph();
+    let card = d.thread.is_some() && !mail.composing_new();
     // The message grows with its text, with no viewport of its own: the reader (or the new
     // message's page) scrolls to follow the caret, as a browser does for a growing textarea.
-    // Short: five lines to start (the field brought into view with the keys leaves four above
-    // the foot held at the pane's edge), the message closer under the rule (73).
-    let min_lines = if short { 5 } else { min_lines.max(3) };
-    let mut writing = col().key("compose-writing").w_full().gap(14.0).pt(if short { 6.0 } else { 14.0 }).child(body.min_h(min_lines as f32 * look.body.line_px()).animate_edit_layout());
+    // An inline reply starts compact (~1.5 lines) so there isn't excess void above the quote
+    // toggle; a new message keeps its taller page room.
+    let body_min_h = if card {
+        (if short { 2.0 } else { 1.5 }) * look.body.line_px()
+    } else {
+        (if short { 5 } else { min_lines.max(3) }) as f32 * look.body.line_px()
+    };
+    let mut writing = col()
+        .key("compose-writing")
+        .w_full()
+        .gap(if card { 8.0 } else { 14.0 })
+        .pt(if short { 6.0 } else if card { 10.0 } else { 14.0 })
+        .child(body.min_h(body_min_h).animate_edit_layout());
     // In a short window the files are one line beside Send ("3 files") until it's pressed (73).
     let files_folded = short && !f.attachments.is_empty() && !c.files_all;
     if !f.attachments.is_empty() && !files_folded {
@@ -1237,37 +1297,29 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     if c.files_wait.is_some() {
         writing = writing.child(row().key("compose-files-wait").w_full().h(36.0).center_y().child(text("Getting the files from the forwarded message…").font(ty::UI).color(i.muted).role("status")));
     }
-    let mut quote_in_foot = None;
-    if !f.quote.is_empty() {
+    // Replies keep their quoted history under the hood (no ••• toggle to clutter or accidentally
+    // edit); Forwards show an embedded preview card that expands to edit with Reset + ⌘Z undo.
+    if fwd && (!c.quote.text.is_empty() || !f.given_quote.is_empty()) {
         let open = f.show_quote;
-        let words = if open { "Hide quoted text" } else { "Show quoted text" };
-        // The original folded behind one quiet "•••", as mail apps fold it; its name in the
-        // tooltip and to VoiceOver.
-        let toggle = row()
-            .key("compose-quote-toggle")
-            .role("button")
-            .label(words)
-            .help(words)
-            .expanded(open)
-            .h(18.0)
-            .px(8.0)
-            .center()
-            .radius(9.0)
-            .fill(i.chip)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-            .child(text("•••").font(weight(ty::KEY, 700.0)).color(i.muted).a11y_hidden())
-            .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                s.compose_toggle(false);
-                tx.scroll_into_view(AREA_KEY);
-            });
-        // Short (6R6): the toggle rides in the foot beside Discard, where Send never covers it.
-        if short {
-            quote_in_foot = Some(k.interactive(toggle));
+        let live_quote = &c.quote.text;
+        let orig_quote = if !f.given_quote.is_empty() { &f.given_quote } else { &f.quote };
+        let edited = !orig_quote.is_empty() && live_quote != orig_quote;
+        let (who, date, snippet) = {
+            let (w, dt, sn) = forwarded_summary(live_quote);
+            if w == "Forwarded message" && !orig_quote.is_empty() {
+                let (ow, odt, _) = forwarded_summary(orig_quote);
+                (ow, odt, sn)
+            } else {
+                (w, dt, sn)
+            }
+        };
+        let words = if open { "Hide forwarded message" } else { "Show forwarded message" };
+        let (card_fill, card_edge, card_hov) = if k.dark {
+            (rune::oklcha(1.0, 0.0, 0.0, 0.038), rune::oklcha(1.0, 0.0, 0.0, 0.065), rune::oklcha(1.0, 0.0, 0.0, 0.065))
         } else {
-            writing = writing.child(row().child(k.interactive(toggle)));
-        }
+            (rune::oklcha(1.0, 1.0, 1.0, 0.65), rune::oklcha(0.16, 0.0, 0.0, 0.08), rune::oklcha(1.0, 1.0, 1.0, 0.85))
+        };
+        let chev = if open { &rune_kit::glyphs::CHEVRON_UP } else { &icons::CHEVRON_DOWN };
         if open {
             let quote_font = if look.body.size < theme::reading::BODY.size { theme::reading::QUOTE_NARROW } else { theme::reading::QUOTE };
             let quote = rune::text_input(&c.quote, quote_font)
@@ -1275,7 +1327,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 .w_full()
                 .color(i.muted)
                 .caret(i.text, k.selection())
-                .label("Quoted text")
+                .label("Forwarded message")
                 .spellcheck(false)
                 .on_edit(|s: &mut S| s.compose_edit(Field::Quote))
                 .on_input_change(|s: &mut S, tx: &mut Tx| s.compose_edited(Field::Quote, tx))
@@ -1283,7 +1335,154 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 .on_submit(new_line::<S>(Field::Quote))
                 .on_input_paste(attachment_paste::<S>)
                 .dir_by_paragraph();
-            writing = writing.child(row().w_full().child(el().w(2.0).h_full().fill(i.rule).mr(14.0).a11y_hidden()).child(col().grow(1.0).min_w(0.0).child(quote.min_h(3.0 * quote_font.line_px()).animate_edit_layout())));
+            let toggle_lead = k.interactive(
+                row()
+                    .key("compose-quote-toggle")
+                    .role("button")
+                    .label(words)
+                    .help(words)
+                    .expanded(true)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .px(12.0)
+                    .py(8.0)
+                    .radius(8.0)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover(card_hov)
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(icon(&crate::parts::thread::FORWARD, 13.0).color(i.faint).a11y_hidden())
+                    .child(text(who).font(weight(ty::META, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
+                    .children(date.map(|d| text(format!("· {d}")).font(ty::META).color(i.faint).a11y_hidden()))
+                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        s.compose_toggle(false);
+                        tx.scroll_into_view(AREA_KEY);
+                    }),
+            );
+            let reset_btn = edited.then(|| {
+                let original = orig_quote.clone();
+                k.interactive(
+                    row()
+                        .key("compose-quote-reset")
+                        .role("button")
+                        .label("Reset forwarded message")
+                        .help("Restore original forwarded message")
+                        .h(24.0)
+                        .px(7.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(6.0)
+                        .focusable(true)
+                        .focus_ring(2.0, 1.0, i.accent)
+                        .hover(i.hover)
+                        .press(i.pressed)
+                        .hover_group()
+                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                        .cursor(rune::Cursor::Pointer)
+                        .child(icon(&icons::RETRY, 11.5).color(i.muted).group_color(i.text).a11y_hidden())
+                        .child(text("Reset").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            // Select-all + insert pushes onto TextEdit's undo stack so ⌘Z can
+                            // undo even a Reset if clicked by accident.
+                            let edit = s.compose_edit(Field::Quote);
+                            let len = edit.text.len();
+                            edit.set_selection(0, len);
+                            edit.insert(&original);
+                            edit.set_selection(0, 0);
+                            s.compose_edited(Field::Quote, tx);
+                            focus_field(s, Field::Quote);
+                            tx.focus("compose-quote".to_owned(), true);
+                        }),
+                )
+            });
+            let collapse_chev = k.interactive(
+                row()
+                    .key("compose-quote-chev")
+                    .role("button")
+                    .label(words)
+                    .help(words)
+                    .size(24.0, 24.0)
+                    .mr(6.0)
+                    .center()
+                    .radius(6.0)
+                    .tab_index(-1)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover(i.hover)
+                    .hover_group()
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(icon(chev, 11.0).color(i.faint).group_color(i.text).a11y_hidden())
+                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        s.compose_toggle(false);
+                        tx.scroll_into_view(AREA_KEY);
+                    }),
+            );
+            let header_bar = row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(toggle_lead)
+                .children(reset_btn)
+                .child(collapse_chev);
+            let embed = col()
+                .key("compose-quote-card")
+                .w_full()
+                .radius(8.0)
+                .fill(card_fill)
+                .border(1.0, card_edge)
+                .child(header_bar)
+                .child(el().w_full().h(1.0).fill(card_edge).a11y_hidden())
+                .child(col().w_full().px(12.0).py(9.0).child(quote.min_h(3.0 * quote_font.line_px()).animate_edit_layout()));
+            writing = writing.child(embed);
+        } else {
+            let head = row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&crate::parts::thread::FORWARD, 13.0).color(i.faint).a11y_hidden())
+                .child(text(who).font(weight(ty::META, 600.0)).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
+                .children(date.map(|d| text(format!("· {d}")).font(ty::META).color(i.faint).a11y_hidden()))
+                .child(el().grow(1.0).min_w(6.0).a11y_hidden())
+                .children(edited.then(|| text("Edited").font(ty::META).color(i.faint).mr(2.0).a11y_hidden()))
+                .child(icon(chev, 11.0).color(i.faint).a11y_hidden());
+            let preview_line = if !snippet.is_empty() {
+                Some(text(snippet).font(ty::UI).color(i.faint).wrap().w_full().a11y_hidden())
+            } else if edited {
+                Some(text("Cleared — click to restore").font(ty::UI).color(i.faint).a11y_hidden())
+            } else {
+                None
+            };
+            let embed = k.interactive(
+                col()
+                    .key("compose-quote-toggle")
+                    .role("button")
+                    .label(words)
+                    .help("Click to expand or edit forwarded message")
+                    .expanded(false)
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(4.0)
+                    .radius(8.0)
+                    .fill(card_fill)
+                    .border(1.0, card_edge)
+                    .hover(card_hov)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(head)
+                    .children(preview_line)
+                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        s.compose_toggle(false);
+                        tx.scroll_into_view(AREA_KEY);
+                    }),
+            );
+            writing = writing.child(embed);
         }
     }
     // A reply is a card in the conversation's column, under the message it answers: a hairline
@@ -1291,7 +1490,6 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     // at its foot. It is there in the frame it's asked for, as Superhuman's inline reply (no
     // expand), the conversation gliding to show it (`App::glide_to_reply`). A new message has a
     // page of its own and no card.
-    let card = d.thread.is_some() && !mail.composing_new();
     let doc = col().key("compose").role("group").label(d.mode.name()).w_full();
     // What the person should know before sending that isn't a problem ("…will go as a new
     // message"): in a short window, once above the fields, not as a second foot under Send.
@@ -1323,8 +1521,8 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     let foot = col()
         .key("compose-foot")
         .w_full()
-        .pt(if short { 8.0 } else { 12.0 })
-        .pb(if short { 8.0 } else { 12.0 })
+        .pt(if short { 6.0 } else if card { 8.0 } else { 12.0 })
+        .pb(if short { 6.0 } else if card { 8.0 } else { 12.0 })
         .gap(8.0)
         .fill(ground)
         .children((d.engine && c.later_open).then(|| later_row::<S>(k, mail, c)))
@@ -1341,13 +1539,12 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 .center_y()
                 .child(attach_button::<S>(k).ml(-8.0))
                 .children(d.engine.then(|| later_button::<S>(k, c.later_open)))
-                .children(quote_in_foot)
                 .children(crate::parts::followup::compose_word::<S>(k, mail, c))
                 .child(el().grow(1.0))
                 .children(saved_word)
                 .children(files_folded.then(|| files_line::<S>(k, f.attachments.len())))
                 .child(discard_button::<S>(k))
-                .child(send_button::<S>(k).ml(6.0)),
+                .child(send_button::<S>(k, d.mode).ml(6.0)),
         )
         .children(line);
     // Held to the pane's foot once the message reaches it, but not while the conversation glides
@@ -1373,7 +1570,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     let filler = (room > 0.0).then(|| el().grow(1.0).cursor(rune::Cursor::Text).on_press_tx(|s: &mut S, _tx: &mut Tx| s.compose_edit(Field::Body).focused = true).a11y_hidden());
     let mut writing_area = col()
         .key(CARD_KEY)
-        .gap(10.0)
+        .gap(if card { 6.0 } else { 10.0 })
         .grow(if room > 0.0 { 1.0 } else { 0.0 })
         .child(doc)
         .children(filler)
@@ -1398,16 +1595,16 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         writing_area = writing_area
             .w_full()
             .px(crate::parts::thread::card_slot(look).1)
-            .pt(if short { 6.0 } else { 8.0 })
-            .pb(4.0)
-            .mt(4.0)
+            .pt(if short || card { 6.0 } else { 8.0 })
+            .pb(if card { 0.0 } else { 4.0 })
+            .mt(if card { 0.0 } else { 4.0 })
             .fill(ground);
         // A new message on a card, as a conversation's messages are (Cards); a reply in its well.
         if mail.composing_new() {
             writing_area = writing_area.radius(12.0).pt(14.0).pb(6.0);
         }
         if c.drop_over {
-            writing_area = writing_area.radius(10.0).border(1.5, i.accent);
+            writing_area = writing_area.radius(12.0).border(1.5, i.accent);
         }
     } else {
         writing_area = writing_area.w_full();
@@ -1724,6 +1921,87 @@ fn collapse_button<S: Host>(k: &Kit) -> El {
         focus_field(s, Field::Body);
         tx.focus(BODY_KEY.to_owned(), true);
     })
+}
+
+/// Reveals Cc, Bcc and editable Subject on a Forward card.
+fn open_forward_fields<S: Host>(s: &mut S, tx: &mut Tx) {
+    if !s.composer().draft.as_ref().is_some_and(|d| d.fields.show_cc) {
+        s.compose_toggle(true);
+    }
+    open_recipients(s);
+    tx.scroll_into_view(AREA_KEY);
+}
+
+/// Right-aligned down chevron on a collapsed Forward To row: opens Cc, Bcc and Subject.
+fn forward_expand_button<S: Host>(k: &Kit) -> El {
+    foot_icon::<S>(k, "compose-fwd-expand", "Show Cc, Bcc and subject", "Show Cc, Bcc and subject (⇧⌘O)", &icons::CHEVRON_DOWN, |s: &mut S, tx: &mut Tx| {
+        open_forward_fields(s, tx);
+    })
+    .tab_index(-1)
+}
+
+/// Right-aligned up chevron on an expanded Forward To row: folds empty Cc, Bcc and Subject back.
+fn forward_collapse_button<S: Host>(k: &Kit) -> El {
+    foot_icon::<S>(k, "compose-fwd-fold", "Hide Cc, Bcc and subject", "Hide Cc, Bcc and subject", &rune_kit::glyphs::CHEVRON_UP, |s: &mut S, tx: &mut Tx| {
+        let should_hide_cc = s.composer().draft.as_ref().is_some_and(|d| d.fields.show_cc && d.fields.cc.is_empty() && d.fields.bcc.is_empty());
+        if should_hide_cc {
+            s.compose_toggle(true);
+        }
+        let c = s.compose_mut();
+        c.recipients_open = false;
+        if let Some(d) = c.draft.as_mut() {
+            d.fields.show_bcc = false;
+        }
+        c.revision += 1;
+        let to_empty = s.composer().draft.as_ref().is_some_and(|d| d.fields.to.is_empty());
+        if to_empty {
+            focus_field(s, Field::To);
+            tx.focus("compose-field-To".to_owned(), true);
+        } else {
+            focus_field(s, Field::Body);
+            tx.focus(BODY_KEY.to_owned(), true);
+        }
+    })
+    .tab_index(-1)
+}
+
+/// Extracts `(sender, short_date, snippet)` from a forwarded-message quote block for the inline
+/// embedded preview card.
+fn forwarded_summary(quote: &str) -> (String, Option<String>, String) {
+    let mut from: Option<String> = None;
+    let mut date: Option<String> = None;
+    let body = if quote.starts_with(crate::compose::FORWARD_MARK) {
+        let mut lines = quote.lines().skip(1);
+        for line in lines.by_ref() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("From:") {
+                let raw = rest.trim();
+                let name = crate::compose::display_name(raw).unwrap_or_else(|| address_of(raw).to_owned());
+                if !name.trim().is_empty() {
+                    from = Some(name);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("Date:") {
+                let raw = rest.trim();
+                if !raw.is_empty() {
+                    let short = raw.split(" at ").next().unwrap_or(raw).trim();
+                    date = Some(short.to_owned());
+                }
+            }
+        }
+        lines.collect::<Vec<_>>().join(" ")
+    } else {
+        quote.to_owned()
+    };
+    let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet = if collapsed.chars().count() > 160 {
+        format!("{}…", collapsed.chars().take(160).collect::<String>().trim_end())
+    } else {
+        collapsed
+    };
+    (from.unwrap_or_else(|| "Forwarded message".to_owned()), date, snippet)
 }
 
 /// Return in the message or the quoted text: a line break where the caret is.
