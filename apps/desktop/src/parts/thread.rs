@@ -3686,7 +3686,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
         let mut rows: Vec<El> = Vec::new();
         let fold_row = |m: &ReaderMessage| {
             let id = &m.header.id;
-            let row = shield::failed(id).is_none().then(|| shield::run(id, "draw", || folded::<S>(k, mail, &key.account, m, look))).flatten().map(|r| flip_in(r, mail.flipped(id)));
+            let row = shield::failed(id).is_none().then(|| shield::run(id, "draw", || folded::<S>(k, mail, &key.account, m, look))).flatten();
             [row.unwrap_or_else(|| unshowable_row(k, id))]
         };
         if msgs.len() >= LONG_RUN && !mail.run_shown(&msgs[1].header.id) {
@@ -3749,7 +3749,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
             let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
             let ground = own_tint(k, mail, m).unwrap_or_else(|| card_ink(k.dark));
             let card_foot = (Some(idx) == last_open).then(|| foot.take()).flatten();
-            doc = doc.child(flip_in(full_card(k, id, look, reach, marker, shown, card_foot, after, ground), mail.flipped(id)));
+            doc = doc.child(full_card(k, id, look, reach, marker, shown, card_foot, after, ground));
             after = true;
         } else {
             run.push(m);
@@ -3864,17 +3864,6 @@ fn own_ground(dark: bool, key: &str) -> rune::Color {
     let c = theme::turn_tint(dark, turns::hue_of(key));
     rune::Color { a: (c.a * 1.8).min(1.0), ..c }
 }
-
-/// A card opened or folded by hand fades into its new shape (a few points down, on the page's
-/// curve), where everything else in the reader lands at once: a press gets an answer the eye can
-/// follow, a conversation opening stays a cut.
-fn flip_in(e: El, flipped: bool) -> El {
-    // Keyframed on the render clock: a card usually opens in the frame its words arrive, which
-    // lands at once, where a transition wouldn't play.
-    if flipped { e.sequence(rune::Sequence::new(&FLIP_IN)) } else { e }
-}
-
-const FLIP_IN: [rune::Beat; 2] = [rune::Beat::new(0.0).opacity(0.0).scale(0.985), rune::Beat::new(0.16).opacity(1.0).scale(1.0).easing(rune::Easing::EASE_OUT)];
 
 /// Whose initials a face shows: the account's owner for the person's own ("Me" would be "M").
 fn face_name(mail: &Mail, account: &str, me: bool, who: &str) -> String {

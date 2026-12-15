@@ -2599,9 +2599,6 @@ pub struct Mail {
     notice: Notice,
     reply: Reply,
     expanded: Vec<String>,
-    /// The message last opened or folded by hand: its card fades into its new shape (thread.rs),
-    /// where a conversation opening lands whole.
-    flipped: Option<String>,
     /// Messages the person folded by key (Enter or O on an open one).
     folded: Vec<String>,
     quoted: Vec<String>,
@@ -3060,7 +3057,6 @@ impl Mail {
             notice: Notice::None,
             reply: Reply::Closed,
             expanded: Vec::new(),
-            flipped: None,
             folded: Vec::new(),
             quoted: Vec::new(),
             turn_originals: Vec::new(),
@@ -4386,11 +4382,6 @@ impl Mail {
         Some(Effect::QuickLook { files: out, at: at?, part: format!("{message}/{part}") })
     }
 
-    /// Whether message `id` was the last one opened or folded by hand (its card fades in).
-    pub fn flipped(&self, id: &str) -> bool {
-        self.flipped.as_deref() == Some(id)
-    }
-
     pub fn is_expanded(&self, id: &str) -> bool {
         self.expanded.iter().any(|x| x == id)
     }
@@ -4398,15 +4389,24 @@ impl Mail {
     /// Whether the reader shows a message in full rather than folded to a line: the newest once
     /// every header is in, the one the engine reads first, and any the person unfolded.
     pub fn shows_in_full(&self, page: &ReaderPage, index: usize) -> bool {
-        let n = page.messages.len();
         let id = &page.messages[index].header.id;
         // The newest, the one read first, every unread one, and what the person unfolded.
-        // What the person folded stays folded, whatever else would open it.
+        // What the person folded stays folded, whatever else would open it; the newest never folds.
         // The engine's "read first" opens a message only where nothing is new (a search's hit in
         // an old thread): with new mail, that's what's open and everything before it is folded.
         let any_new = page.messages.iter().any(|m| self.was_unread(m));
         let focus = self.reader.focus.as_deref() == Some(id.as_str()) && !any_new;
-        !self.folded.contains(id) && (((page.total == n || self.reader.windowed) && index + 1 == n) || focus || self.was_unread(&page.messages[index]) || self.is_expanded(id))
+        self.is_newest(page, index) || (!self.folded.contains(id) && (focus || self.was_unread(&page.messages[index]) || self.is_expanded(id)))
+    }
+    /// Whether the message at `index` is the conversation's newest (once every header is in, or
+    /// in a windowed reader): it always shows in full, and never folds.
+    pub fn is_newest(&self, page: &ReaderPage, index: usize) -> bool {
+        let n = page.messages.len();
+        (page.total == n || self.reader.windowed) && index + 1 == n
+    }
+    /// Whether message `id` is the open conversation's newest, which can't be folded.
+    pub fn is_newest_id(&self, id: &str) -> bool {
+        self.reader.page.as_ref().and_then(|p| p.messages.iter().position(|m| m.header.id == id).map(|i| self.is_newest(p, i))).unwrap_or(false)
     }
     /// The invitation message m carries, as far as it's known (mail/invite.rs): the engine's
     /// facts for a debug build's samples, else main's few (a title, a time, a place).
@@ -8974,8 +8974,6 @@ impl Mail {
     /// treats as reading it now (fetching its text first, and marking it read where the account
     /// allows); otherwise it's a preview (Shelf's cursor), which only reads what's there.
     fn open_reader(&mut self, key: Key, open: bool) {
-        // Another conversation lands whole: no card of it fades in.
-        self.flipped = None;
         // Opening a result reads it: the engine's word that it changed is this search's own.
         if let Some(f) = &mut self.finder {
             f.touched.insert(key.clone());
@@ -10371,7 +10369,6 @@ impl Mail {
                 }
             }
             Event::ToggleMessage(id) => {
-                self.flipped = Some(id.clone());
                 if self.folded.contains(&id) {
                     self.folded.retain(|x| *x != id);
                     if !self.expanded.contains(&id) {
@@ -10466,8 +10463,9 @@ impl Mail {
                 self.revs.reader += 1;
                 self.want_bodies();
             }
+            // The newest message stays open: only the ones before it fold.
+            Event::FlipMessage(id) if self.is_newest_id(&id) => {}
             Event::FlipMessage(id) => {
-                self.flipped = Some(id.clone());
                 let open = self.reader.page.as_ref().and_then(|p| p.messages.iter().position(|m| m.header.id == id).map(|i| self.shows_in_full(p, i))).unwrap_or(false);
                 if open {
                     self.expanded.retain(|x| *x != id);
@@ -10485,9 +10483,12 @@ impl Mail {
             }
             Event::ToggleAt => {
                 if let Some(id) = self.message_at().map(|m| m.header.id.clone()) {
-                    // An open message folds (even the newest or an unread one); a folded one opens.
+                    // An open message folds (an unread one too, but never the newest); a folded
+                    // one opens.
                     let open = self.reader.page.as_ref().and_then(|p| p.messages.iter().position(|m| m.header.id == id).map(|i| self.shows_in_full(p, i))).unwrap_or(false);
-                    if open {
+                    if open && self.is_newest_id(&id) {
+                        // The newest stays open.
+                    } else if open {
                         self.expanded.retain(|x| *x != id);
                         if !self.folded.contains(&id) {
                             self.folded.push(id.clone());
