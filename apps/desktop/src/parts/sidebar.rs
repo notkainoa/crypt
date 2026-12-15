@@ -99,7 +99,7 @@ fn nav_row(k: &Kit, key: String, lead: El, label: &str, current: bool, trailing:
         .press(i.pressed)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .child(row().key("lead").size(18.0, 18.0).center().child(lead).a11y_hidden())
-        .child(text(label.to_owned()).key("label").font(if current { ty::NAV_CURRENT } else { ty::NAV }).color(i.text).truncate().grow(1.0).shrink().a11y_hidden())
+        .child(text(label.to_owned()).key("label").font(ty::NAV).color(i.text).truncate().grow(1.0).shrink().a11y_hidden())
         .children(trailing);
     if current {
         r = r.checked(true);
@@ -226,7 +226,14 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
                 _ => {}
             });
         });
-    let r = if active { r.fill(i.selected) } else { r };
+    let switcher_open = matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. });
+    let r = if active || (current && !switcher_open) {
+        r.fill(i.selected).hover(i.selected)
+    } else if current {
+        r.fill(i.hover)
+    } else {
+        r
+    };
     // A chevron stands in the keys' column like the keys, at the same edge (on a phone, its end).
     let r = if e.kids && theme::frame::touch() { r.pr(4.0) } else { r };
     let r = r.on_layout_tx(move |_s: &mut S, rect, tx: &mut Tx| {
@@ -1302,7 +1309,7 @@ fn tab_rows<S: Host>(k: &Kit, mail: &Mail) -> Option<(El, bool)> {
                 }
                 s.send(event.clone(), tx);
             });
-        c = c.child(if here { r.fill(i.hover) } else { r });
+        c = c.child(if here { r.fill(i.selected).hover(i.selected) } else { r });
     }
     let x = theme::frame::dot_x() - theme::frame::inset() - 0.5;
     Some((c.child(el().key("nav-tabs-line").pin(Some(x), Some(4.0), None, Some(4.0)).w(1.0).fill(i.rule).a11y_hidden()), any))

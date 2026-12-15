@@ -146,12 +146,12 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             .radius(8.0)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
-            .hover(i.hover)
+            .hover(if active { i.selected } else { i.hover })
             .press(i.pressed)
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text(t.name).font(if active { weight(ty::UI, 560.0) } else { ty::UI }).color(if active { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
+            .child(text(t.name).font(PILL_FONT).color(if active { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                 if reading(&s.mail) {
                     s.send(Event::Back, tx);
