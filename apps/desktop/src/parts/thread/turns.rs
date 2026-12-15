@@ -628,7 +628,7 @@ fn original<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMes
     let shown = drawn.unwrap_or_else(|| unshowable::<S>(k, mail, m, look));
     let wide = html.view(id).filter(|_| shows_html(mail, m)).map(|v| message_widths(look, None)(v.design_width_pt()));
     let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
-    full_card(k, id, look, reach, None, shown, None, false, rune::Color::TRANSPARENT)
+    full_card(k, id, look, reach, None, shown, None, false, rune::Color::TRANSPARENT, false)
 }
 
 /// A message with nothing of its own to show as words but its formatting (HTML only).
@@ -719,7 +719,7 @@ pub(super) fn messages<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, pa
         let parent = page.messages[..idx].iter().rev().find(|x| !is_draft(mail, x)).map(|x| x.header.id.clone());
         let id = m.header.id.clone();
         let drawn = shield::failed(&id).is_none().then(|| shield::run(&id, "draw", || draft_message::<S>(k, mail, m, look, parent).mx(0.0).px(0.0))).flatten();
-        doc = doc.child(full_card(k, &id, look, bleed(look, 0.0), None, drawn.unwrap_or_else(|| unshowable::<S>(k, mail, m, look)), None, true, rune::Color::TRANSPARENT));
+        doc = doc.child(full_card(k, &id, look, bleed(look, 0.0), None, drawn.unwrap_or_else(|| unshowable::<S>(k, mail, m, look)), None, true, rune::Color::TRANSPARENT, false));
     }
     doc.pt(8.0).pb(8.0)
 }

@@ -3793,7 +3793,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
             let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
             let ground = own_tint(k, mail, m).unwrap_or_else(|| card_ink(k.dark));
             let card_foot = (Some(idx) == last_open).then(|| foot.take()).flatten();
-            doc = doc.child(full_card(k, id, look, reach, marker, shown, card_foot, after, ground));
+            doc = doc.child(full_card(k, id, look, reach, marker, shown, card_foot, after, ground, mail.was_unread(m)));
             after = true;
         } else {
             run.push(m);
@@ -3857,16 +3857,17 @@ fn earlier_row<S: Host>(k: &Kit, mail: &Mail, key: &Key) -> Option<El> {
 Some(k.interactive(b))
 }
 
-/// A message shown in full: its card, lifted a step above the folded ones, standing in a second
-/// card behind it (the stack). The back card is the folded cards' ground (the person's own tint
-/// on their own messages), reaching `SHELL` past the front card, which sits exactly where a folded
-/// card would, so its text stays on the column's text edges and opening or folding a message moves
-/// nothing but its text. The front card is a shade lighter with a hairline catching the light.
-/// `after` something above it, air between them (the back card taking its share). A transparent
-/// `ground` (Turns) draws no card at all. No bar or other mark on the message the keys act on.
+/// A message shown in full: its card, on `ground` (the folded cards' own, the person's tint on
+/// their own messages), its text on the column's text edges, its slot reaching `reach` past them.
+/// A message `new` to the person (unread when the conversation opened) stands out from the rest:
+/// its card a shade lighter with a hairline catching the light, standing in a second card behind
+/// it (the stack) on the ground, reaching `SHELL` past it. The front card sits exactly where a
+/// folded card would, so opening or folding a message moves nothing but its text. `after`
+/// something above it, air between them (the back card taking its share). A transparent `ground`
+/// (Turns) draws no card at all. No bar or other mark on the message the keys act on.
 #[allow(clippy::too_many_arguments)]
-fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, foot: Option<El>, after: bool, ground: rune::Color) -> El {
-    let stacked = ground.a > 0.0;
+fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, foot: Option<El>, after: bool, ground: rune::Color, new: bool) -> El {
+    let stacked = new && ground.a > 0.0;
     // Where the margin beside the column is too narrow for the back card to reach past the
     // front one, the front card steps in instead (its text staying put).
     let out = if stacked { shell_reach(look, reach) } else { 0.0 };
@@ -4040,7 +4041,7 @@ pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: 
     let message = col().key(format!("out-{id}")).w_full().gap(14.0).child(header).child(body).children(under);
     // One of the person's own, on its way: their tint, as its sent copy will have.
     let key = if from.is_empty() { mail.directory().account(account).map(|a| a.info.owner.clone()).unwrap_or_default() } else { from.to_owned() };
-    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message, foot, true, own_ground(k.dark, &key.to_lowercase()))
+    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message, foot, true, own_ground(k.dark, &key.to_lowercase()), false)
 }
 
 thread_local! {
