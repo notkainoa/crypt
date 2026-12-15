@@ -351,9 +351,9 @@ impl OpenMotion {
 #[serde(rename_all = "lowercase")]
 pub enum ReaderStyle {
     /// Each person's own words under their face and name, a run from one person as one turn.
-    #[default]
     Turns,
-    /// Every message with its header, earlier ones folded to a line.
+    /// Every message with its header, earlier ones folded to a line: the default.
+    #[default]
     Classic,
 }
 
@@ -423,7 +423,7 @@ impl Default for Settings {
             trusted_senders: std::collections::BTreeSet::new(),
             snippets: Vec::new(),
             morning_brief: false,
-            reader: ReaderStyle::Turns,
+            reader: ReaderStyle::Classic,
             contact_pictures: false,
             gravatar: false,
             open_motion: OpenMotion::Instant,

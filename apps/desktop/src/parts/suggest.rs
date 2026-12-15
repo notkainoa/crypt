@@ -34,7 +34,7 @@ fn act(k: &Kit, key: String, words: &'static str, event: Event) -> El {
 fn suggest_row(k: &Kit, mail: &Mail, n: usize, r: &Recommendation) -> El {
     let i = theme::ink(k.dark);
     let cursor = n == mail.suggest_at();
-    let height = crate::parts::rows::column::row_height(inbox_core::Density::Default, f::phone());
+    let height = crate::parts::rows::column::row_height(inbox_core::Density::Roomy, f::phone());
     use crate::parts::rows::column::{ROW_TEXT, SENDER_READ};
 
     let who = text(r.name.clone())

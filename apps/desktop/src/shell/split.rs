@@ -21,15 +21,13 @@
 //! `theme::depth`'s tray and `theme::craft`'s keys), so a new look reaches it without a change
 //! here.
 
-use inbox_core::settings::{SPLIT_FROM, SPLIT_WIDTH, SPLIT_WIDTH_MAX, SPLIT_WIDTH_MIN, ViewLayout};
+use inbox_core::settings::{SPLIT_FROM, SPLIT_WIDTH, SPLIT_WIDTH_MAX, SPLIT_WIDTH_MIN};
 use rune::{El, Tx, col, el, text};
 use rune_kit::Kit;
 
-use super::places::glyph_button;
 use super::{Chrome, zen};
 use crate::app::App;
 use crate::host::Host as _;
-use crate::icons;
 use crate::layout::Layout;
 use crate::mail::Event;
 use crate::parts::{compose, thread};
@@ -49,8 +47,9 @@ const GRIP: f32 = 4.0;
 const EDGE: f32 = 1.0;
 
 /// Split view is what the window shows this frame.
+/// Only while a conversation is shown: with nothing chosen the window is Zen's full-width list.
 pub fn active(s: &App) -> bool {
-    s.mail.split_on()
+    s.mail.split_on() && s.mail.split_key().is_some()
 }
 
 /// The window is wide enough for Split view (the frame's width, text size counted).
@@ -63,7 +62,7 @@ pub fn fits(width: f32) -> bool {
 /// springing across.
 pub fn resized(s: &mut App, width: f32, tx: &mut Tx) {
     let fits = fits(width);
-    if s.split_fits.replace(Some(fits)) != Some(fits) && s.mail.settings().view_layout == ViewLayout::Split {
+    if s.split_fits.replace(Some(fits)) != Some(fits) {
         tx.instant();
     } else {
         tx.live_only();
@@ -89,22 +88,10 @@ pub fn reader_width(s: &App, window: f32) -> f32 {
     (held_width(s, window) - list_width(s, window) - EDGE).max(1.0)
 }
 
-/// What a notice, the floating bar and the coach centre over: the list's column, in the window.
-pub fn foot_region(s: &App, window: f32) -> (f32, f32) {
-    (theme::depth::gutter() + EDGE, list_width(s, window))
-}
-
-/// The band's view key: Split's glyph on a key like the band's others (`craft::key`), latched
-/// down into a well while Split is chosen. Not in a window too narrow for Split, where it would
-/// do nothing to see.
-pub fn toggle(s: &App, k: &Kit) -> Option<El> {
-    let mail = &s.mail;
-    if !fits(s.window_width.get()) || f::touch() || mail.directory().none() {
-        return None;
-    }
-    let split = mail.settings().view_layout == ViewLayout::Split;
-    let words = if split { crate::words::TO_ZEN } else { crate::words::TO_SPLIT };
-    Some(glyph_button(k, TOGGLE_KEY, &icons::SPLIT_VIEW, words, Some("\\".into()), split, Event::ToggleViewLayout).focus_selected(split))
+/// The band's view key: gone. Split shows itself whenever a conversation is open; the band's
+/// last control is the search bar instead (dock::search_bar).
+pub fn toggle(_s: &App, _k: &Kit) -> Option<El> {
+    None
 }
 
 /// What ends the list's band: in Split view the actions of the conversation beside the list
@@ -116,9 +103,17 @@ pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
     {
         out.extend(zen::reader_actions_for(s, k, key, false));
     }
-    // After the conversation's keys the view key stands a step off, as Zen's steps do.
-    let after = !out.is_empty();
-    out.extend(toggle(s, k).map(|b| if after { b.ml(zen::STEP_GAP) } else { b }));
+    // After the conversation's keys the search bar stands a step off, as Zen's steps do.
+    if !f::touch() && !s.mail.directory().none() {
+        let after = !out.is_empty();
+        // Compose before search: its glyph and its word, bare (no key round it).
+        let bar = super::dock::search_bar(k, after);
+        out.push(if after { bar.ml(zen::STEP_GAP) } else { bar });
+        // New message after search: the pencil in an outline, search's height and corners.
+        if crate::parts::sidebar::can_compose(&s.mail) {
+            out.push(compose_button(k).ml(8.0));
+        }
+    }
     out
 }
 
@@ -159,6 +154,8 @@ fn reader(s: &App, k: &Kit, x: f32, width: f32) -> El {
         .min_h(0.0)
         .transition(rune::Transition::none())
         .instant_changes()
+        // The band gone (the docked sidebar out): Back and the conversation's actions at its top.
+        .children(zen::reader_top(s, k, true).filter(|_| mail.split_key().is_some() || mail.composing_new()))
         .child(col().key("reader-body").w_full().grow(1.0).min_h(0.0).child_exit(rune::Transition::none()).child(body))
 }
 
@@ -214,8 +211,8 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     // The reader is laid out for the column it has this frame.
     thread::set_pane_now(Some(reader_w));
     // Zen's band over both columns, first in the tree for the keys and painted over the panes.
-    let band = zen::list_band_for(s, k, a, chrome).absolute(0.0, 0.0).paint_order(1);
-    let (head, _) = zen::head(chrome.height);
+    let band = zen::band_over(zen::list_band_for(s, k, a, chrome)).map(|b| zen::place_band(b, a.main, &s.mail).paint_order(1));
+    let head = zen::tray_top(chrome.height);
     let gutter = theme::depth::gutter();
     // The tray (tier 1) and what it holds, clipped a hair inside its hairline, as zen::view has
     // them.
@@ -228,7 +225,35 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
         .child(list)
         .child(reader(s, k, list_w + EDGE, reader_w))
         .child(divider(k, chrome, list_w));
-    let main = el().key("main").w(a.main).h_full().min_w(0.0).child(band).child(ground).child(held);
+    let main = el().key("main").w(a.main).h_full().min_w(0.0).children(band).child(ground).child(held);
     // The canvas (tier 0) is the window's own fill (shell/mod.rs).
     rune::row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).child(main)
 }
+
+/// New message in the band, after search: the pencil in a hairline outline as tall as the
+/// search field and with its corners, so the two read as one group; a quiet fill under the
+/// pointer (C, as the menus have it).
+pub(super) fn compose_button(k: &Kit) -> El {
+    let i = crate::theme::ink(k.dark);
+    let b = rune::row()
+        .key("band-compose")
+        .role("button")
+        .label("Compose")
+        .help(if f::touch() { String::new() } else { "New message".to_owned() })
+        .shortcut_hint("C".to_owned())
+        .size(f::target(), f::target())
+        .center()
+        .radius(crate::theme::craft::WELL)
+        .border(1.0, i.edge)
+        .hover(i.hover)
+        .press(i.pressed)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_group()
+        .hover_motion(crate::theme::motion::HOVER_IN, crate::theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(rune::icon(&crate::icons::COMPOSE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Compose(crate::compose::Mode::New), tx));
+    k.interactive(crate::theme::craft::press(b))
+}
+

@@ -653,7 +653,7 @@ fn sending_rows(s: &App, k: &Kit, holding: bool) -> Vec<El> {
 
 /// A row's height here, as the list's.
 fn line_height() -> f32 {
-    crate::parts::rows::column::row_height(inbox_core::Density::Default, f::phone())
+    crate::parts::rows::column::row_height(inbox_core::Density::Roomy, f::phone())
 }
 
 /// A row set as the list's are: who, then the subject and how it starts, and what it ends with;

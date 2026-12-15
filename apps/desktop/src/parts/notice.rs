@@ -38,11 +38,6 @@ pub const LAYER: &str = "notice-layer";
 /// scrolled clear of a notice (of two lines) and a notice coming or going moves nothing.
 pub const LIST_ROOM: f32 = 88.0;
 
-/// How far it stands from the window's foot (clear of a phone's home indicator).
-fn foot() -> f32 {
-    16.0_f32.max(crate::theme::frame::safe()[2] + 8.0)
-}
-
 /// Its left edge in its pane: on the rows' fill.
 fn left() -> f32 {
     f::inset()
@@ -196,7 +191,7 @@ fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>
 pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, region: (f32, f32), entering: bool) -> Option<El> {
     let (x, w) = region;
     // Over the floating bar at the list's foot, never across it (shell/dock.rs).
-    let layer = col().key(LAYER).role("region").label("Notifications").absolute(x, 0.0).w(w).h_full().justify_end().items_start().pl(left()).pb(foot() + crate::shell::dock::reach(mail));
+    let layer = col().key(LAYER).role("region").label("Notifications").absolute(x, 0.0).w(w).h_full().justify_end().items_center().pb(crate::shell::dock::notice_foot() + crate::shell::dock::reach(mail));
     // Under a sheet or the drawer it isn't drawn over their words (it waits: Mail::present).
     if mail.notice_covered() || entering {
         return Some(layer);

@@ -3558,7 +3558,8 @@ impl Composer {
         if Field::RECIPIENTS.contains(&f) {
             let text = self.edit_ref(f).text.clone();
             let (new, rest) = split_typing(&text);
-            if !new.is_empty() {
+            // A comma after something that isn't an address leaves it as typed (`settle`).
+            if !new.is_empty() && new.iter().all(|t| valid(address_of(t))) {
                 self.add_tokens(f, new);
                 self.edit(f).replace_text(rest);
             } else if text.starts_with(char::is_whitespace) {
@@ -3583,14 +3584,27 @@ impl Composer {
 
     /// Whatever's typed in the recipient fields becomes tokens (on Enter, on leaving, before
     /// sending).
+    /// Only complete addresses become tokens: what isn't one stays typed in its field, as the
+    /// person wrote it, its note under the field saying why (`loose`), never a red token.
     pub fn settle(&mut self) {
         for f in Field::RECIPIENTS {
             let text = std::mem::take(&mut self.edit(f).text);
-            let new = tokens(&text);
-            self.edit(f).replace_text(String::new());
-            self.add_tokens(f, new);
+            let (good, bad): (Vec<String>, Vec<String>) = tokens(&text).into_iter().partition(|t| valid(address_of(t)));
+            let left = bad.join(", ");
+            let end = left.len();
+            self.edit(f).replace_text(left);
+            self.edit(f).set_selection(end, end);
+            self.add_tokens(f, good);
         }
         self.revision += 1;
+    }
+
+    /// What's still typed in a recipient field once the person has left it: not an address
+    /// (`settle` makes the rest tokens). None while they're typing there.
+    pub fn loose(&self, f: Field) -> Option<String> {
+        let e = self.edit_ref(f);
+        let t = e.text.trim();
+        (!t.is_empty() && !e.focused).then(|| t.to_owned())
     }
 
     /// Adds tokens to a recipient field, leaving out addresses it already has.
@@ -3667,6 +3681,10 @@ impl Composer {
             return Some((Field::To, "Add someone to send it to.".to_owned()));
         }
         for f in Field::RECIPIENTS {
+            let typed = self.edit_ref(f).text.trim();
+            if !typed.is_empty() {
+                return Some((f, crate::words::not_an_address(&shortened(typed))));
+            }
             if let Some(t) = self.incomplete(f).first() {
                 return Some((f, crate::words::not_an_address(&shortened(address_of(t)))));
             }

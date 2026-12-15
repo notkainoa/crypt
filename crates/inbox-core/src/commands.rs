@@ -180,7 +180,7 @@ pub(crate) fn build(s: &Inbox) -> Vec<Command> {
         let route = s.route();
         let current = &route.scope;
         let here = !route.all && route.stack.is_none();
-        out.push(choice(GoTo, "All inboxes", Event::SetScope(MailScope::Inboxes), here && *current == MailScope::Inboxes));
+        out.push(choice(GoTo, "Inbox", Event::SetScope(MailScope::Inboxes), here && *current == MailScope::Inboxes));
         out.push(choice(GoTo, "Starred", Event::SetScope(MailScope::Starred), *current == MailScope::Starred));
         for a in s.directory().accounts() {
             let id = crate::model::MailboxId::new(format!("{}:inbox", a.id));

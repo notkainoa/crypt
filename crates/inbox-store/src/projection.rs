@@ -84,6 +84,9 @@ const PROJECTION_SCHEMA: i64 = 3;
 const DRAFTS_IN_PLACE: i64 = 4;
 /// Mail in Trash or Spam is listed in no label it keeps.
 const LABELS_LIVE: i64 = 5;
+/// Archive: Gmail's All mail without its inbox (and without what was only sent), and every
+/// folder account's Archive, listed together as `@archive`.
+const ARCHIVE_SCOPE: i64 = 6;
 pub struct Catalog {
     pub accounts: Vec<AccountInfo>,
     pub boxes: Vec<BoxInfo>,
@@ -94,12 +97,13 @@ pub struct Catalog {
     pub starred: Count,
 }
 /// Unified role scopes: ID, display name and the collection role they gather.
-pub const UNIFIED: [(&str, &str, &str); 7] = [
+pub const UNIFIED: [(&str, &str, &str); 8] = [
     (INBOXES, "Inbox", "inbox"),
     (STARRED, "Starred", "flagged"),
     ("@drafts", "Drafts", "drafts"),
     ("@sent", "Sent", "sent"),
     ("@live", "All mail", "all"),
+    ("@archive", "Archive", "archive"),
     ("@junk", "Spam", "junk"),
     ("@trash", "Trash", "trash"),
 ];
@@ -441,6 +445,10 @@ impl Store {
             }
             boxes.extend(arrange(&a.kind, own));
         }
+        // Archive: any account's Archive folder, or Gmail's All mail without its inbox.
+        if roles.contains("archive") || roles.contains("all") {
+            roles.insert("archive".into());
+        }
         // Folder accounts have no "All mail" collection, but the unified scope still lists.
         roles.extend(["inbox".into(), "flagged".into(), "all".into()]);
         let local_total: usize = accounts.iter().map(|a| local.get(&a.id).copied().unwrap_or(0)).sum();
@@ -641,8 +649,8 @@ impl Store {
       {edges}
       SELECT e.id FROM d e WHERE EXISTS(
        SELECT 1 FROM scope_slot x WHERE(x.scope,x.a,x.id)=(?1,e.a,e.conversation)) AND (
-       EXISTS(SELECT 1 FROM edge m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND (m.box=?1 OR (?1='@inboxes' AND b.role='inbox') OR (?1 IN ('@sent','@drafts','@junk','@trash') AND b.role=substr(?1,2))))
-       OR ((?1='@live' OR ?1='@starred' AND {starred} OR EXISTS(SELECT 1 FROM collections b JOIN accounts a ON a.id=b.a WHERE b.a=?2 AND b.id=?1 AND b.role='all' AND a.filing='labels'))
+       EXISTS(SELECT 1 FROM edge m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND (m.box=?1 OR (?1='@inboxes' AND b.role='inbox') OR (?1 IN ('@sent','@drafts','@junk','@trash','@archive') AND b.role=substr(?1,2))))
+       OR ((?1='@live' OR ?1='@starred' AND {starred} OR ?1='@archive' AND EXISTS(SELECT 1 FROM accounts a WHERE a.id=?2 AND a.filing='labels') OR EXISTS(SELECT 1 FROM collections b JOIN accounts a ON a.id=b.a WHERE b.a=?2 AND b.id=?1 AND b.role='all' AND a.filing='labels'))
        AND NOT EXISTS(SELECT 1 FROM edge m JOIN collections b ON(b.a,b.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND (b.role IN ('junk','trash') OR b.id=(SELECT trash FROM write_policy p WHERE p.a=b.a))))) ORDER BY e.id"
         );
         Ok(sql)
@@ -861,6 +869,15 @@ impl Store {
             tx.execute("UPDATE projection_schema SET v=?1", [LABELS_LIVE])?;
             tx.commit()?;
         }
+        // Version 6: Archive (`@archive`, and a labels account's All mail as its archive): the
+        // conversations of labels accounts and those in an Archive folder, once.
+        if self.db.query_row("SELECT v FROM projection_schema", [], |r| r.get::<_, i64>(0))? < ARCHIVE_SCOPE {
+            let tx = self.db.transaction()?;
+            tx.execute("INSERT INTO projection_dirty SELECT a,id FROM conversations WHERE a IN (SELECT id FROM accounts WHERE filing='labels') ON CONFLICT DO NOTHING", [])?;
+            tx.execute("INSERT INTO projection_dirty SELECT DISTINCT e.a,e.conversation FROM collections b CROSS JOIN memberships m ON (m.a,m.box)=(b.a,b.id) CROSS JOIN entries e ON (e.a,e.id)=(m.a,m.entry) WHERE b.role='archive' ON CONFLICT DO NOTHING", [])?;
+            tx.execute("UPDATE projection_schema SET v=?1", [ARCHIVE_SCOPE])?;
+            tx.commit()?;
+        }
         self.indexed = true;
         self.reset_fresh(None)?;
         self.refresh_projection()
@@ -921,13 +938,15 @@ impl Store {
       {edges},
       m AS MATERIALIZED(SELECT *,max(role IN ('junk','trash')) OVER (PARTITION BY a,id) gone FROM (SELECT d.*,b.id box,CASE WHEN b.id=(SELECT trash FROM write_policy p WHERE p.a=b.a) THEN 'trash' ELSE b.role END role FROM d CROSS JOIN edge ON(edge.a,edge.entry)=(d.a,d.id) CROSS JOIN collections b ON(b.a,b.id)=(edge.a,edge.box))),
       live AS MATERIALIZED(SELECT * FROM d WHERE (a,id) NOT IN(SELECT a,id FROM m WHERE role IN ('junk','trash'))),
+      arch AS MATERIALIZED(SELECT l.* FROM live l CROSS JOIN accounts ac ON ac.id=l.a AND ac.filing='labels'
+       WHERE (l.a,l.conversation) NOT IN(SELECT a,conversation FROM m WHERE role='inbox' AND NOT gone) AND (l.a,l.id) NOT IN(SELECT a,id FROM m WHERE role IN ('sent','drafts'))),
       slots(scope,a,id,u,f,at) AS (
        SELECT box,a,conversation,unread,starred,CASE WHEN role='drafts' THEN date_ms ELSE 0 END FROM m WHERE role IN ('junk','trash') OR NOT gone UNION ALL SELECT '@inboxes',a,conversation,unread,starred,0 FROM m WHERE role='inbox' AND NOT gone
        UNION ALL SELECT '@live',a,conversation,unread,starred,0 FROM live UNION ALL SELECT '@starred',a,conversation,unread,starred,0 FROM live WHERE starred
        UNION ALL SELECT '@'||role,a,conversation,unread,starred,CASE WHEN role='drafts' THEN date_ms ELSE 0 END FROM m WHERE role IN ('sent','drafts') AND NOT gone
        UNION ALL SELECT '@'||role,a,conversation,unread,starred,0 FROM m WHERE role IN ('junk','trash')
-       UNION ALL SELECT b.id,l.a,l.conversation,l.unread,l.starred,0 FROM live l CROSS JOIN accounts ac ON ac.id=l.a AND ac.filing='labels'
-        CROSS JOIN collections b ON b.a=l.a AND b.role='all')
+       UNION ALL SELECT '@archive',a,conversation,unread,starred,0 FROM arch UNION ALL SELECT '@archive',a,conversation,unread,starred,0 FROM m WHERE role='archive' AND NOT gone
+       UNION ALL SELECT b.id,l.a,l.conversation,l.unread,l.starred,0 FROM arch l CROSS JOIN collections b ON b.a=l.a AND b.role='all')
       INSERT INTO scope_slot SELECT x.scope,x.a,x.id,coalesce((SELECT bundle FROM filing_override fo WHERE (fo.a,fo.conversation)=(c.a,c.id)),(SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category),c.team,
        EXISTS(SELECT 1 FROM entries e CROSS JOIN invites i ON (i.a,i.entry)=(e.a,e.id) WHERE e.a=x.a AND e.conversation=x.id),max(x.u),max(x.f),CASE WHEN max(x.at)>0 THEN max(x.at) ELSE max(c.last_ms,coalesce((SELECT returned_ms FROM snoozes z WHERE (z.a,z.conversation)=(c.a,c.id) AND z.state='returned'),0)) END
        FROM slots x CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) GROUP BY x.scope,x.a,x.id"),[])?;

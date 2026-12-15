@@ -13,7 +13,7 @@ use inbox_api::ReaderPage;
 use inbox_api::mail::FileInfo;
 
 /// A face's size on the name's line, and the room between it and the name.
-const FACE: f32 = 20.0;
+pub(super) const FACE: f32 = 20.0;
 const FACE_GAP: f32 = 8.0;
 /// A turn's words fold under "Show more" only past this many characters, after about SHOWN of
 /// them, at a paragraph's end.
@@ -216,14 +216,14 @@ fn tracked<S: Host>(e: El, id: &str) -> El {
 }
 
 /// A person's hue: the same every time for their address.
-fn hue_of(key: &str) -> f32 {
+pub(super) fn hue_of(key: &str) -> f32 {
     let h = key.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
     (h % 360) as f32
 }
 
 /// A person's face: their picture (mail/faces.rs: Contacts, a brand's logo, BIMI, Gravatar when
 /// it's on), else their initials on their own colour (theme::face).
-fn face(k: &Kit, mail: &Mail, account: &str, address: &str, initials: &str, hue: f32) -> El {
+pub(super) fn face(k: &Kit, mail: &Mail, account: &str, address: &str, initials: &str, hue: f32) -> El {
     use crate::mail::faces::Face;
     let round = |e: El| e.size(FACE, FACE).radius(FACE / 2.0).clip_rounded(FACE / 2.0).center().a11y_hidden();
     match crate::mail::faces::face(mail, account, address) {
@@ -475,7 +475,10 @@ fn turn<S: Host>(k: &Kit, mail: &Mail, c: &Ctx, run: &[&ReaderMessage]) -> El {
             }),
     );
     let last = run.last().copied().unwrap_or(first);
-    let head = row().w_full().min_h(FACE).center_y().child(who_line).child(el().grow(1.0)).children((last.header.id == c.newest).then(|| message_actions::<S>(k, mail, c.key, last, false, false)));
+    // No reply, forward or ⋯ on the turn: the conversation's foot has them (Reply, Done, ⋯), as
+    // in Classic.
+    let _ = last;
+    let head = row().w_full().min_h(FACE).center_y().child(who_line).child(el().grow(1.0));
     let mut body = col().w(c.text_w).gap(sp.head_gap).child(head);
     for (x, m) in run.iter().enumerate() {
         let id = m.header.id.clone();
@@ -625,7 +628,7 @@ fn original<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMes
     let shown = drawn.unwrap_or_else(|| unshowable::<S>(k, mail, m, look));
     let wide = html.view(id).filter(|_| shows_html(mail, m)).map(|v| message_widths(look, None)(v.design_width_pt()));
     let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
-    full_card(k, id, look, reach, None, shown, false)
+    full_card(k, id, look, reach, None, shown, false, rune::Color::TRANSPARENT)
 }
 
 /// A message with nothing of its own to show as words but its formatting (HTML only).
@@ -662,7 +665,7 @@ fn formatted_only(m: &ReaderMessage) -> bool {
 /// turn, a message the person asked to see as it came in its place, and the person's draft as
 /// the reader draws it.
 pub(super) fn messages<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, page: &ReaderPage, look: ReaderLook) -> El {
-    let i = theme::ink(k.dark);
+    let _i = theme::ink(k.dark);
     let sp = space(look);
     let (_, col_w) = column_edges(look, pane());
     let composing = matches!(mail.reply(), Reply::Open { thread } if thread == key);
@@ -693,9 +696,8 @@ pub(super) fn messages<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, pa
         doc = doc.child(digest::<S>(k, mail, &c, &all[..gathered]));
     }
     for run in &all[gathered..] {
-        if run.iter().any(|m| first_new.as_deref() == Some(m.header.id.as_str())) {
-            doc = doc.child(row().key("new-marker").w_full().pl(INSET).mb(-sp.between + 6.0).a11y_hidden().child(text("New").font(ty::META).color(i.faint)));
-        }
+        // No "New" over the first new turn, as in Classic: the turns say it themselves.
+        let _ = &first_new;
         // A message shown as it came splits its run around it.
         let mut part: Vec<&ReaderMessage> = Vec::new();
         for m in run {
@@ -717,7 +719,7 @@ pub(super) fn messages<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, pa
         let parent = page.messages[..idx].iter().rev().find(|x| !is_draft(mail, x)).map(|x| x.header.id.clone());
         let id = m.header.id.clone();
         let drawn = shield::failed(&id).is_none().then(|| shield::run(&id, "draw", || draft_message::<S>(k, mail, m, look, parent).mx(0.0).px(0.0))).flatten();
-        doc = doc.child(full_card(k, &id, look, bleed(look, 0.0), None, drawn.unwrap_or_else(|| unshowable::<S>(k, mail, m, look)), true));
+        doc = doc.child(full_card(k, &id, look, bleed(look, 0.0), None, drawn.unwrap_or_else(|| unshowable::<S>(k, mail, m, look)), true, rune::Color::TRANSPARENT));
     }
     doc.pt(8.0).pb(8.0)
 }

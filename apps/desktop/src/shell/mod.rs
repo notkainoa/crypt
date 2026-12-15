@@ -29,11 +29,9 @@ pub struct Chrome {
 
 /// Where the notice centres, as (left edge, width): the list, or what took its place.
 pub fn notice_region(s: &App, width: f32) -> (f32, f32) {
-    // Split view: over the list's column, the tray's leading part (shell/split.rs).
-    if split::active(s) {
-        return split::foot_region(s, width);
-    }
-    (theme::depth::gutter(), zen::arrange(s, width).main)
+    // Always the whole tray, Split view's too: a notice centres on the window, where the search
+    // bar used to float at its foot.
+    (crate::parts::sidebar::shown_width(&s.mail).round() + theme::depth::gutter(), zen::arrange(s, width).main)
 }
 
 /// The reader is drawn this frame: in the list's place (Zen), or beside it (Split view).
@@ -70,7 +68,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     theme::frame::set_safe(safe);
     #[cfg(target_arch = "wasm32")]
     theme::frame::set_caret(if cx.touch_controls() { cx.caret(crate::parts::compose::AREA_KEY).map(|r| r.map(|n| n / zoom)) } else { None });
-    let width = width - safe[1] - safe[3];
+    // The docked sidebar's room comes off the window's (sidebar::docked): what's beside it is
+    // laid out as a window that much narrower.
+    let side = crate::parts::sidebar::shown_width(mail).round();
+    let width = width - safe[1] - safe[3] - side;
     theme::frame::set_touch(cx.hover_none());
     // Split view where it's chosen and the window has its room; narrower, Zen (shell/split.rs).
     mail.set_split_wide(split::fits(width) && !cx.hover_none());
@@ -82,8 +83,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // The traffic lights have a strip of their own over the band's row of controls; a short
     // window's band is one row with them in its middle.
     let (head, top) = zen::head(height);
+    // Docked and out, the sidebar holds what the band had (search, the tabs): the band goes, and
+    // the tray rises to the window's top, both on the way while the sidebar comes or goes. Not
+    // while searching or browsing files (the band has their fields). Reading in the list's
+    // place, Back and the steps stand at the conversation's own top instead (zen::reader_top).
+    let band_goes = (zen::NO_BAND || crate::parts::sidebar::docked(mail)) && mail.finder().is_none() && mail.browse_place().is_none();
+    zen::set_band(if !band_goes { 1.0 } else if zen::NO_BAND { 0.0 } else { 1.0 - side / crate::parts::sidebar::PINNED });
     // The tray's height: under the band, over the canvas's gutter at the foot.
-    theme::frame::set_body(height - head - theme::depth::gutter());
+    theme::frame::set_body(height - zen::tray_top(height) - theme::depth::gutter());
     // Where a first click into the window, which only brings it forward, may still drag it.
     inbox_mac::set_first_click_strip(head * zoom);
     // Windows caption buttons keep their 46 × 32 window points, independent of text zoom.
@@ -91,7 +98,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         let strip = if top < 20.0 { head } else { theme::LIGHTS } * zoom;
         cx.set_titlebar(rune::Titlebar::new(strip).traffic_lights(18.0, ((strip - 14.0) / 2.0).round()));
     }
-    let chrome = Chrome { lights: if test_full_screen() { 0.0 } else { cx.titlebar_inset() }, trailing: cx.chrome_insets().trailing, width, height };
+    let lights = if test_full_screen() { 0.0 } else { cx.titlebar_inset() };
+    // The traffic lights stand over the pinned sidebar's head, not the band.
+    // While the band fades in or out with the sidebar it's laid out where it lands, past the
+    // lights (zen::place_band).
+    let fading = side > 0.0 && zen::band_shown() > 0.0 && zen::band_shown() < 1.0;
+    let chrome = Chrome { lights: if side > 0.0 && !fading { 0.0 } else { lights }, trailing: cx.chrome_insets().trailing, width, height };
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
     s.window_height.set((height - head - theme::depth::gutter()).max(1.0));
@@ -99,6 +111,26 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Motion (turn.rs).
     turn::begin(cx, settings.open_motion);
     let body = zen::view(s, &k, chrome);
+    // The pinned sidebar beside it, in a slot that opens and shuts on the layout's spring, the
+    // tray moving over with it (sidebar::docked).
+    let lead = theme::depth::gutter() + zen::lights_lead(Chrome { lights, ..chrome }).max(theme::frame::dot_x() - theme::frame::target() / 2.0);
+    let body = if crate::parts::sidebar::docked(mail) {
+        // What the band said of the mail, in the sidebar while the band is gone.
+        let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b))).collect() } else { Vec::new() };
+        // The sidebar rides the slot's end, so it comes in from the window's edge as the slot opens.
+        let slot = col().key("sidebar-slot").w(side).h_full().min_w(0.0).clip_rounded(0.0).transition(rune::Transition::none()).instant_changes().children((side > 0.0).then(|| crate::parts::sidebar::pinned::<App>(&k, mail, &s.accounts, crate::native::update_state(s) == crate::native::Update::Ready, head, lead, extras).ml(side - crate::parts::sidebar::PINNED)));
+        rune::row().key("with-sidebar").w_full().h_full().child(slot).child(col().key("beside-sidebar").grow(1.0).min_w(0.0).h_full().child(body))
+    } else {
+        body
+    };
+    // The toggle, the window's own: where the band's first control is, the same place whether
+    // the sidebar is out or away, so it never moves as the sidebar comes and goes.
+    // Where the band has gone (zen::NO_BAND) it stands there whatever the sidebar is: the toggle,
+    // or the drawer's three lines.
+    let button_shown = (crate::parts::sidebar::docked(mail) || (zen::NO_BAND && zen::band_shown() == 0.0)) && !mail.directory().none() && s.fault.filter(|_| !mail.ready()).is_none();
+    // It stands over the tray only where the band has gone; with the band it's in the band.
+    zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::gutter() + theme::frame::target() } else { 0.0 });
+    let toggle = button_shown.then(|| zen::sidebar_button(&k, mail).transition(rune::Transition::none()).absolute(lead, top + (head - top - theme::frame::target()) / 2.0).paint_order(3));
     let mut layer = Vec::new();
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
     crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
@@ -159,7 +191,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             crate::native::window_focus(s, focused);
         })
         // The window crossing Split view's width lands its other arrangement in one frame.
-        .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| split::resized(s, r[2], tx))
+        .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
+            let side = crate::parts::sidebar::shown_width(&s.mail).round();
+            split::resized(s, r[2] - side, tx)
+        })
         .on_drop_files(crate::app::dropped_files)
         .on_key_up(crate::app::on_key_up)
         .children(s.warming_gpu().then(|| {
@@ -174,7 +209,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .child(rune::text("\u{034F}\u{2500}\u{2728}\u{1F384}\u{FE0F}🎉∑中あ한Аب").font(crate::parts::rows::column::ROW_TEXT).color(rune::Color::TRANSPARENT))
                 .a11y_hidden()
         }))
-        .child(body);
+        .child(body)
+        .children(toggle);
     rune_kit::root(root, layer)
 }
 

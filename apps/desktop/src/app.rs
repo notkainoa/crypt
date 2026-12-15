@@ -484,6 +484,8 @@ impl App {
         app.sync_drafts();
         if let Some(frame) = frame {
             app.mail.set_nav_hidden(frame.nav_hidden);
+            app.mail.set_sidebar_pinned(frame.sidebar);
+            app.mail.set_sidebar_docked(frame.sidebar_docked);
             app.mail.set_bundles(frame.bundles);
             app.mail.set_recent(frame.recent.clone());
             app.mail.set_labels(frame.labels.clone());
@@ -600,7 +602,7 @@ impl App {
 
     /// Keeps the frame as the person left it (store::Frame).
     pub fn save_panes(&self) {
-        self.store.save_frame(crate::store::Frame { nav_hidden: self.mail.nav_hidden(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached });
+        self.store.save_frame(crate::store::Frame { nav_hidden: self.mail.nav_hidden(), sidebar: self.mail.sidebar_pinned(), sidebar_docked: self.mail.sidebar_docked(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached });
     }
 
     /// A notice that came where none was up isn't drawn until the next frame (`notice_entering`).
@@ -7215,7 +7217,9 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.sync_notice();
     if std::mem::take(&mut s.composer.glide_end) && s.composer.draft.is_some() {
         tx.animated();
-        tx.scroll_to_with(thread::KEY, 0.0, END_OF_PAGE, REPLY_SCROLL);
+        // Only as far as the reply needs to show whole: where it fits under the conversation the
+        // page stays where it is (its title and messages in sight).
+        tx.scroll_into_view(crate::parts::compose::AREA_KEY);
         s.composer.gliding_until = now + 0.4;
     }
     if std::mem::take(&mut s.composer.reveal) {
@@ -7268,7 +7272,9 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // goes in this change, which draws it (shell/turn.rs).
     let reader = crate::shell::turn::tend_reader(s, tx);
     s.place_reader(tx);
-    changed || picture_landed || entered || reader || before != (s.mail.revisions(), s.accounts.revision)
+    // The sidebar coming or going: the window laid out again for this frame of it.
+    let sliding = crate::parts::sidebar::step(&s.mail, now, tx);
+    changed || sliding || picture_landed || entered || reader || before != (s.mail.revisions(), s.accounts.revision)
 }
 
 /// INBOX_FIXTURE_BROWSER: the folder a test's stand-in browser watches. Read only for fixture

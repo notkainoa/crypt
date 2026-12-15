@@ -1351,7 +1351,7 @@ pub fn no_place(key: char) -> Option<&'static str> {
         'o' => "There's no Other here.",
         'd' => "There are no drafts here.",
         't' => "There's no Sent here.",
-        'e' => "There's no All mail or Done here.",
+        'e' => "There's no Archive here.",
         '!' => "There's no Spam here.",
         '#' => "There's no Trash here.",
         _ => return None,

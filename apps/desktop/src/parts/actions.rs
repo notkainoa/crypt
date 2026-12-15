@@ -93,7 +93,8 @@ pub fn position(mail: &Mail) -> Option<(usize, usize)> {
     if let Some(p) = mail.search_position() {
         return Some(p);
     }
-    let open = mail.open_key()?;
+    // The conversation open, in the list's place or beside it (Split view).
+    let open = mail.open_key().or_else(|| mail.split_key())?;
     if mail.in_drafts() {
         return mail.draft_open_at().map(|n| (n + 1, mail.draft_rows().len()));
     }

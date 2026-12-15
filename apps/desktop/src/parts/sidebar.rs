@@ -123,10 +123,11 @@ fn in_scope(mail: &Mail, e: &SwitchEntry) -> bool {
     e.scope == MailScope::Inboxes && mail.directory().accounts.len() == 1 && matches!(here, MailScope::Mailbox(id) if mail.directory().inbox_of(&mail.directory().accounts[0].info.id).is_some_and(|b| b.id == id.as_str()))
 }
 
-fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: bool, chord: Option<&'static str>) -> El {
+fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: bool, chord: Option<&'static str>, quiet: bool) -> El {
     let i = theme::ink(k.dark);
     let active = matches!(mail.overlay(), crate::mail::Overlay::Switcher { active } if *active == n);
-    let current = is_here(mail, e);
+    // `quiet`: one of its tabs under it is where the list is, and has the mark instead.
+    let current = is_here(mail, e) && !quiet;
     // Labels and folders are words alone: thirty of the same glyph would only be noise.
     let lead = match e.glyph {
         Glyph::Account | Glyph::Label | Glyph::Folder => el(),
@@ -189,9 +190,11 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
         MailScope::Mailbox(id) if mail.can_pin(id.as_str()) => Some((id.as_str().to_owned(), mail.is_pinned(id.as_str()))),
         _ => None,
     };
+    // A label or folder sits under the Labels row, in from it.
+    let under = if e.role == Some(crate::mail::dir::Role::Other) && e.id.is_some() { SECTION_IN } else { 0.0 };
     let r = nav_row(k, format!("nav-{n}"), lead, &e.label, current, trailing)
         .label(label)
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST)
+        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST + under)
         // As ↩ does: the drawer goes with the chosen place's rows (N8).
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SwitcherPick(n), tx))
         .on_secondary_press(move |_s: &mut S, p, tx| {
@@ -347,10 +350,152 @@ fn more_labels<S: Host>(k: &Kit, n: usize, hidden: usize, all: bool, folders: bo
         .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ToggleAllLabels, tx))
 }
 
-/// A group's name over its rows ("Labels", "Folders").
+/// An account's name over its labels, under the Labels row in All accounts.
 fn group(k: &Kit, name: &str) -> El {
     let i = theme::ink(k.dark);
-    row().h(30.0).pl(theme::frame::text_x() - theme::frame::inset()).items_end().pb(7.0).child(text(name.to_owned()).font(ty::META).color(i.faint)).role("heading").label(name.to_owned())
+    row().h(28.0).pl(theme::frame::text_x() - theme::frame::inset() + SECTION_IN).items_end().pb(6.0).child(text(name.to_owned()).font(ty::META).color(i.faint)).role("heading").label(name.to_owned())
+}
+
+/// A disclosure's spring: the Labels row's chevron turning and its labels folding open or shut.
+const DISCLOSE: rune::Spring = rune::Spring::new(0.18, 0.0);
+
+/// A label coming in under the Labels row as it opens: fading in a few points above its place;
+/// gone quicker as it shuts.
+fn label_in() -> rune::Transition {
+    rune::Transition::offset(0.0, -4.0).combined(rune::Transition::opacity()).springs(rune::SpringPair::new(crate::shell::turn::OPEN_IN, crate::shell::turn::OPEN_OUT))
+}
+
+/// How far a label's words sit in from the Labels row's.
+const SECTION_IN: f32 = 6.0;
+
+/// The Labels (or Folders) row: a place like the others, its chevron after its name; a press
+/// opens its labels under it, or closes them.
+fn section_row<S: Host>(k: &Kit, word: &str, open: bool) -> El {
+    let i = theme::ink(k.dark);
+    let lead = icon(if word == "Folders" { &glyphs::FOLDER } else { &icons::TAG }, 16.0).color(i.muted);
+    row()
+        .key("nav-labels-row")
+        .role("button")
+        .label(word.to_owned())
+        .expanded(open)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, i.accent)
+        .w_full()
+        .h(theme::frame::target())
+        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0)
+        .pr(12.0)
+        .gap((theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0))
+        .center_y()
+        .radius(theme::depth::row())
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(row().key("lead").size(18.0, 18.0).center().child(lead).a11y_hidden())
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(text(word.to_owned()).key("label").font(ty::NAV).color(i.text).truncate().shrink().a11y_hidden())
+                // One chevron, turning down as the labels open (`DISCLOSE`).
+                .child(icon(&icons::CHEVRON_RIGHT, 10.0).key("nav-labels-chevron").color(i.faint).rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 }).rotate_motion(DISCLOSE).a11y_hidden()),
+        )
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ToggleLabelSection, tx))
+}
+
+/// The picker's key, which its menu drops from.
+const ACCOUNT_PICKER: &str = "nav-account-picker";
+
+/// An account's SF Symbol in the native menu: its initial in a filled circle, as an avatar.
+fn initial_symbol(name: &str) -> String {
+    let c = name.chars().find(|c| c.is_ascii_alphanumeric()).map_or('a', |c| c.to_ascii_lowercase());
+    format!("{c}.circle.fill")
+}
+
+/// A name with its unread count, as the menu says it: "Personal (25)".
+fn with_unread(name: &str, n: usize) -> String {
+    if n > 0 { format!("{name} ({})", crate::mail::dir::grouped(n)) } else { name.to_owned() }
+}
+
+/// The sidebar's top: which account it shows, a pop-up button over the native menu. All
+/// accounts (the default) shows the cross-account places; an account its own inbox, places and
+/// labels. Choosing one goes to its inbox (All accounts: Inbox), the drawer staying open.
+fn account_picker<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
+    let dir = mail.directory();
+    if dir.accounts.is_empty() {
+        return None;
+    }
+    let i = theme::ink(k.dark);
+    let many = dir.accounts.len() > 1;
+    let current = if many { dir.account_of(&mail.route().scope).map(|a| a.info.id.clone()) } else { Some(dir.accounts[0].info.id.clone()) };
+    let name = current.as_deref().and_then(|id| dir.account(id)).map_or_else(|| "All accounts".to_owned(), |a| a.info.name.clone());
+    // The menu: All accounts, each account (its initial as an avatar, its unread, ⌘1, ⌘2…),
+    // then Add Account… and Manage Accounts….
+    let mut items: Vec<(String, String, String, Option<char>)> = Vec::new();
+    let mut scopes: Vec<(String, MailScope)> = Vec::new();
+    for (n, scope, _, _) in crate::mail::commands::account_choices(mail) {
+        let digit = char::from_digit(n as u32 + 1, 10).filter(|_| n < 9);
+        let (id, title, symbol) = if n == 0 {
+            ("@all".to_owned(), with_unread("All accounts", dir.shown_unread(&MailScope::Inboxes)), "person.2.circle.fill".to_owned())
+        } else {
+            let a = &dir.accounts[n - 1];
+            (a.info.id.clone(), with_unread(&a.info.name, dir.shown_unread(&scope)), initial_symbol(&a.info.name))
+        };
+        scopes.push((id.clone(), scope));
+        items.push((id, title, symbol, digit));
+    }
+    if !many {
+        let a = &dir.accounts[0];
+        items.push((a.info.id.clone(), with_unread(&a.info.name, dir.shown_unread(&MailScope::Inboxes)), initial_symbol(&a.info.name), None));
+    }
+    let selected = current.unwrap_or_else(|| "@all".to_owned());
+    let b = row()
+        .key(ACCOUNT_PICKER)
+        .role("button")
+        .label(format!("Account: {name}"))
+        .focusable(true)
+        .focus_ring(2.0, 0.0, i.accent)
+        .w_full()
+        .h(theme::frame::target())
+        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0)
+        .pr(10.0)
+        .gap((theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0))
+        .center_y()
+        .radius(theme::depth::row())
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(row().size(18.0, 18.0).center().child(icon(if selected == "@all" { &icons::ACCOUNTS } else { &icons::ACCOUNT }, 16.0).color(i.muted)).a11y_hidden())
+        .child(text(name).font(ty::NAV_CURRENT).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+        .child(icon(&icons::SELECTOR, 14.0).color(i.faint).group_color(i.muted).a11y_hidden())
+        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            let mut menu = rune::PopupMenu::new().selected(&selected);
+            for (id, title, symbol, digit) in &items {
+                let mut item = rune::PopupItem::new(id.clone(), title.clone()).checked(*id == selected).symbol(symbol.clone());
+                if let Some(shortcut) = digit.and_then(|d| format!("mod+{d}").parse::<rune::Shortcut>().ok()) {
+                    item = item.key_equivalent(shortcut);
+                }
+                menu = menu.item(item);
+            }
+            menu = menu.separator().item(rune::PopupItem::new("@add", "Add Account…").symbol("plus")).item(rune::PopupItem::new("@manage", "Manage Accounts…").symbol("gearshape"));
+            let scopes = scopes.clone();
+            tx.popup_menu(menu, ACCOUNT_PICKER, move |s: &mut S, picked, tx| match picked {
+                Some("@add") => s.send(Event::AddAccount, tx),
+                Some("@manage") => s.send(Event::OpenSettings, tx),
+                Some(id) => {
+                    if let Some((_, scope)) = scopes.iter().find(|(a, _)| a == id) {
+                        s.send(Event::SetScope(scope.clone()), tx);
+                    }
+                }
+                None => {}
+            });
+        });
+    // A well in the sheet, as search's and the splits' are: it reads as a control, not a place.
+    Some(k.interactive(theme::craft::well(b, k.dark)))
 }
 
 /// Whether any account can write (a read-only Google account offers it, and asks to allow
@@ -362,9 +507,12 @@ pub fn can_compose(mail: &Mail) -> bool {
 
 /// The drawer: the places, over the list from the left, as tall as the tray; `top` is where the
 /// tray starts under the band. Esc, ← or a press outside closes it.
-pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, top: f32, update: bool) -> El {
+/// The places, then the labels under their row, in their scroll: the drawer's, and the pinned
+/// sidebar's (`keys`: the drawer's, which the arrows move in and which takes the keys as it opens).
+fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
     let i = theme::ink(k.dark);
-    let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(16.0);
+    // A growth stack, so the Labels row's labels fold open and shut (`fold_glide`).
+    let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(16.0).growth(rune::GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK });
     let entries = mail.switcher_entries();
     let places = mail.go_places();
     let seen = shown(mail, &entries);
@@ -372,23 +520,50 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
     let seen_now: std::collections::HashSet<usize> = seen.iter().filter_map(|s| if let Shown::Entry(n, _) = s { Some(*n) } else { None }).collect();
     NAV_RECTS.with_borrow_mut(|m| m.retain(|n, _| seen_now.contains(n)));
     let mut mores = 0;
+    let mut tabs_done = false;
+    // The labels and folders, gathered under the Labels row.
+    let mut labels = col().key("nav-labels").w_full();
     for show in seen {
         let (n, open) = match show {
             Shown::Entry(n, open) => (n, open),
             Shown::More { hidden, all, folders } => {
-                body = body.child(more_labels::<S>(k, mores, hidden, all, folders));
+                labels = labels.child(more_labels::<S>(k, mores, hidden, all, folders).pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + SECTION_IN).transition(label_in()));
                 mores += 1;
                 continue;
             }
         };
         let e = &entries[n];
-        if let Some(g) = &e.group {
-            body = body.child(el().h(14.0)).child(group(k, g));
-        } else if e.group_start && n > 0 {
-            body = body.child(el().h(14.0));
-        }
         let chord = places.iter().find(|(_, p)| p.scope == e.scope).map(|(c, _)| crate::mail::commands::place_chord(*c));
-        body = body.child(entry_row::<S>(k, mail, n, e, open, chord));
+        if e.role == Some(crate::mail::dir::Role::Other) && e.id.is_some() {
+            if let Some(g) = &e.group {
+                labels = labels.children((e.group_start && mores + n > 0).then(|| el().key(format!("nav-group-gap-{n}")).h(4.0))).child(group(k, g).key(format!("nav-group-{n}")).transition(label_in()));
+            }
+            labels = labels.child(entry_row::<S>(k, mail, n, e, open, chord, false).transition(label_in()));
+            continue;
+        }
+        // Docked, the inbox's tabs (Important, Feed, Other, the person's own) stand under its
+        // row, as the band had them.
+        let inbox = e.scope == MailScope::Inboxes || e.role == Some(crate::mail::dir::Role::Inbox);
+        let tabs = if (docked(mail) || crate::shell::zen::NO_BAND) && !crate::shell::zen::TABS_IN_LIST && inbox && !tabs_done { tab_rows::<S>(k, mail) } else { None };
+        tabs_done |= tabs.is_some();
+        let quiet = tabs.as_ref().is_some_and(|(_, any)| *any);
+        body = body.child(entry_row::<S>(k, mail, n, e, open, chord, quiet));
+        if let Some((rows, _)) = tabs {
+            body = body.child(rows);
+        }
+    }
+    if let Some((word, open)) = mail.labels_section() {
+        body = body.child(section_row::<S>(k, word, open));
+        // Its labels fold open under it and shut into it: the row's room glides (a disclosure's
+        // spring), the labels fade in a few points down from their places as it opens.
+        let labels = if open {
+            // A hairline down from the row's glyph, along its labels.
+            let x = theme::frame::dot_x() - theme::frame::inset() - 0.5;
+            labels.pt(2.0).pb(2.0).child(el().key("nav-labels-line").pin(Some(x), Some(4.0), None, Some(4.0)).w(1.0).fill(i.rule).transition(label_in()).a11y_hidden())
+        } else {
+            labels
+        };
+        body = body.child(labels.clip_rounded(0.0).fold_glide(DISCLOSE));
     }
     let scroll = col()
         .key("nav-scroll")
@@ -397,8 +572,9 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         // The row the arrows are on, for a screen reader: the keys stay here as they move.
         .active_descendant(match mail.overlay() { crate::mail::Overlay::Switcher { active } => format!("nav-{active}"), _ => String::new() })
         .focusable(true)
-        .no_focus_ring()
-        .autofocus()
+        .no_focus_ring();
+    let scroll = if keys { scroll.autofocus() } else { scroll };
+    let scroll = scroll
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -406,6 +582,12 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         .scroll_edge_fade(16.0)
         .scroll_margin(20.0)
         .child(body);
+    scroll
+}
+
+pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, top: f32, update: bool) -> El {
+    let i = theme::ink(k.dark);
+    let scroll = nav_scroll::<S>(k, mail, true);
     // A sheet (tier 3) floating over the tray it came out across, on the tray's own top edge and
     // a gutter in from the window's side and foot: the tray's corners, so the two register, and
     // the sheet's edge, light and shadow (theme::depth). Its first row keeps a row's inset from
@@ -419,7 +601,20 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         .radius(theme::depth::TRAY)
         .fill(i.raised)
         .border(1.0, i.edge)
-        .child(col().key("nav-held").w_full().h_full().min_h(0.0).pt(theme::frame::inset()).clip_rounded(theme::depth::TRAY).child(k.scroll_bar(scroll)).child(foot::<S>(k, mail, accounts, WIDTH, update)));
+        .child(
+            col()
+                .key("nav-held")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .pt(theme::frame::inset())
+                .clip_rounded(theme::depth::TRAY)
+                // The account picker stands over the places, still as they scroll.
+                .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(theme::frame::inset()).pb(6.0).child(p)))
+                .child(k.scroll_bar(scroll))
+                .child(foot::<S>(k, mail, accounts, WIDTH, update))
+
+        );
     let sheet = k.elevate(sheet, &k.elevation.overlay);
     col()
         .key("nav")
@@ -438,6 +633,10 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
 /// press outside closes. Rows being dragged open it too, to drop on (not modal then: the drag
 /// keeps the pointer).
 pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, top: f32, update: bool, layer: &mut Vec<El>) {
+    // Pinned, the sidebar is in the window itself (`pinned`): no drawer over it.
+    if pinned_width(mail) > 0.0 {
+        return;
+    }
     let dragging = mail.row_drag().is_some();
     if !dragging && !matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. }) {
         return;
@@ -908,4 +1107,228 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
         Some(d) => col().key("nav-foot-all").w_full().child(d).child(foot),
         None => col().key("nav-foot-all").w_full().child(foot),
     }
+}
+
+/// The sidebar docked in the window, a toggle at the band's start opening and closing it, rather
+/// than the drawer that slides over the list (Settings › Appearance › Sidebar).
+pub fn docked(mail: &Mail) -> bool {
+    mail.sidebar_docked()
+}
+
+thread_local! {
+    /// The sidebar on its way out or away: (where it started, when, how wide it is this frame).
+    /// None at rest.
+    static SLIDE: std::cell::Cell<Option<(f32, f64, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// How long the sidebar takes to come or go: the drawer's time.
+const SLIDE_SECS: f64 = 0.22;
+
+/// The sidebar starts coming or going from where it is now (`now` on the window's clock).
+pub fn begin_slide(mail: &Mail, now: f64) {
+    let from = shown_width(mail);
+    SLIDE.set(Some((from, now, from)));
+}
+
+/// One frame of the slide: how wide the sidebar is now, eased out as the drawer comes (fast,
+/// then settling), the window laid out again around it as if it were being resized, so
+/// everything beside it (the band's tabs and search, the rows' times and marks) moves with it
+/// and nothing jumps. True while it's moving; it asks for the next frame. Reduce Motion: there.
+pub fn step(mail: &Mail, now: f64, tx: &mut Tx) -> bool {
+    let Some((from, start, _)) = SLIDE.get() else { return false };
+    let to = pinned_width(mail);
+    let t = if crate::shell::turn::reduced() { 1.0 } else { ((now - start) / SLIDE_SECS).clamp(0.0, 1.0) as f32 };
+    if t >= 1.0 {
+        SLIDE.set(None);
+        return true;
+    }
+    let eased = 1.0 - (1.0 - t).powi(3);
+    SLIDE.set(Some((from, start, from + (to - from) * eased)));
+    tx.wake_after(std::time::Duration::ZERO);
+    true
+}
+
+/// How wide the sidebar is this frame: on its way, or where it rests.
+pub fn shown_width(mail: &Mail) -> f32 {
+    SLIDE.get().map_or_else(|| pinned_width(mail), |(_, _, w)| w)
+}
+
+/// The pinned sidebar's width.
+pub const PINNED: f32 = 260.0;
+
+/// How much of the window the pinned sidebar takes: none while it's put away.
+pub fn pinned_width(mail: &Mail) -> f32 {
+    if docked(mail) && mail.sidebar_pinned() { PINNED } else { 0.0 }
+}
+
+/// The sidebar's toggle: a window with its sidebar, at the band's start while it's away and at
+/// the same place in the sidebar's head while it's out.
+pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
+    let i = theme::ink(k.dark);
+    let on = mail.sidebar_pinned();
+    let words = if on { "Hide Sidebar" } else { "Show Sidebar" };
+    let b = row()
+        .key(crate::shell::zen::FOLDERS_KEY)
+        .role("button")
+        .label(words)
+        .help(if theme::frame::touch() { String::new() } else { words.to_owned() })
+        .size(theme::frame::target(), theme::frame::target())
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::SIDEBAR, 17.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ToggleSidebar, tx));
+    k.interactive(theme::craft::press(b))
+}
+
+/// The pinned sidebar: on the window's own ground beside the tray, the toggle in its head where
+/// the band has it (`lead`, from the window's edge, past the traffic lights), then the account
+/// picker, the places and labels, and the foot, as the drawer has them.
+#[allow(clippy::too_many_arguments)]
+pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, update: bool, head: f32, lead: f32, extras: Vec<El>) -> El {
+    shown_this_frame();
+    let g = theme::depth::gutter();
+    let scroll = nav_scroll::<S>(k, mail, false);
+    col()
+        .key("nav-pinned")
+        // It rides its slot's end as the slot opens and shuts (`step`): in from the leading edge.
+        .transition(rune::Transition::none())
+        .w(PINNED)
+        .h_full()
+        .min_h(0.0)
+        .pl(theme::frame::safe()[3])
+        .pb(g + theme::frame::safe()[2].min(g))
+        // The toggle stands over this head, still, the window's own (shell/mod.rs `toggle_at`).
+        // Search and New message at its end, glyphs alone, on the toggle's line.
+        .child(
+            row()
+                .key("nav-pinned-head")
+                .w_full()
+                .h(head)
+                .pl(lead + theme::frame::target() + 8.0)
+                .pr(theme::frame::inset())
+                .gap(2.0)
+                .center_y()
+                .justify_end()
+                .window_drag()
+                .child(bare_button::<S>(k, "nav-search", &glyphs::SEARCH, "Search", "⌘K", Event::ToggleCommands))
+                .children(can_compose(mail).then(|| bare_button::<S>(k, "nav-compose", &icons::COMPOSE, "New message", "C", Event::Compose(crate::compose::Mode::New)))),
+        )
+        .child(
+            col()
+                .key("nav-held")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .pl(g)
+                // What the band said of the mail (new senders, away, the first download).
+                .children(extras.into_iter().map(|e| row().w_full().px(theme::frame::inset() + 4.0).pb(8.0).min_w(0.0).child(e)))
+                .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(theme::frame::inset()).pb(6.0).child(p)))
+                .child(k.scroll_bar(scroll))
+                .child(foot::<S>(k, mail, accounts, PINNED - g, update)),
+        )
+}
+
+/// Search, at the docked sidebar's top: the band's search well, as wide as the sidebar. A press
+/// opens the command menu, as ⌘K does.
+fn search<S: Host>(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let hotkey = inbox_core::Hotkey::primary(inbox_core::Key::Char('k'));
+    // One key for the shortcut ("⌘K"), so "Search" keeps its room beside the toggle.
+    let caps = row().key("nav-search-caps").center_y().a11y_hidden().child(keycap::chip(k, &crate::keys::keycaps(&hotkey).join("")));
+    let b = row()
+        .key("nav-search")
+        .role("button")
+        .label("Search or run a command")
+        .shortcut_hint(crate::keys::label(&hotkey))
+        .w_full()
+        .h(theme::frame::target())
+        .pl(9.0)
+        .pr(5.0)
+        .gap(7.0)
+        .center_y()
+        .radius(theme::craft::WELL)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
+        .child(text("Search").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+        .children((!theme::frame::touch()).then_some(caps))
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ToggleCommands, tx));
+    k.interactive(theme::craft::well(b, k.dark))
+}
+
+/// The inbox's tabs under its row in the docked sidebar: its splits (Important, Feed, Other and
+/// the person's own), along a hairline as the labels are, the one in view marked. From another
+/// place they're the way back to that split. With whether one of them is where the list is.
+fn tab_rows<S: Host>(k: &Kit, mail: &Mail) -> Option<(El, bool)> {
+    let i = theme::ink(k.dark);
+    let live: Vec<crate::mail::strip::Tabbed> = mail.tabs().into_iter().filter(|t| t.key.starts_with("split-")).collect();
+    let tabs: Vec<(String, String, bool, usize, Event)> = if live.is_empty() {
+        inbox_core::views::PresetId::Splits.spec().sections.iter().map(|s| (format!("split-{}", s.id), s.name.to_owned(), false, 0, Event::SetTab(s.id))).collect()
+    } else {
+        live.into_iter().map(|t| (t.key, t.name, t.active, t.unread, t.event)).collect()
+    };
+    if tabs.is_empty() {
+        return None;
+    }
+    let in_inbox = mail.finder().is_none() && mail.splits_here() && !mail.composing_new();
+    let any = in_inbox && tabs.iter().any(|t| t.2);
+    let mut c = col().key("nav-tabs").w_full().pt(2.0).pb(2.0).role("tablist").label("Inbox");
+    for (key, name, active, unread, event) in tabs {
+        let here = in_inbox && active;
+        let trailing = (unread > 0).then(|| count(k, unread, false));
+        let label = if unread > 0 { format!("{name}, {unread} unread") } else { name.clone() };
+        let r = nav_row(k, format!("nav-{key}"), el(), &name, here, trailing)
+            .role("tab")
+            .label(label)
+            .focus_selected(here)
+            .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + SECTION_IN)
+            .pr(12.0 + KEYS_W + 10.0)
+            // As the band's pills did: over an open conversation, back to the list on this split.
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                if crate::shell::zen::reading(s.mail()) {
+                    s.send(Event::Back, tx);
+                    if here {
+                        return;
+                    }
+                }
+                s.send(event.clone(), tx);
+            });
+        c = c.child(if here { r.fill(i.hover) } else { r });
+    }
+    let x = theme::frame::dot_x() - theme::frame::inset() - 0.5;
+    Some((c.child(el().key("nav-tabs-line").pin(Some(x), Some(4.0), None, Some(4.0)).w(1.0).fill(i.rule).a11y_hidden()), any))
+}
+
+/// A glyph alone, no key round it, a quiet fill under the pointer: the sidebar's toggle, search
+/// and New message, and the band's New message.
+pub fn bare_button<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, hint: &str, event: Event) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .help(if theme::frame::touch() { String::new() } else { label.to_owned() })
+        .shortcut_hint(hint.to_owned())
+        .size(theme::frame::target(), theme::frame::target())
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(glyph, 16.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
+    k.interactive(theme::craft::press(b))
 }

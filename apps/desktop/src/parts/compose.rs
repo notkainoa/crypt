@@ -575,17 +575,17 @@ fn later_button<S: Host>(k: &Kit, open: bool) -> El {
         .key(LATER_KEY)
         .role("button")
         .label("Send later")
-        .help("Send later")
+        .help(format!("Send later ({})", crate::words::send_later_key_hint()))
         .shortcut_hint(crate::words::send_later_key_hint())
         .expanded(open)
-        .h(if theme::frame::touch() { theme::frame::target() } else { 34.0 })
-        .px(10.0)
-        .center_y()
+        .size(if theme::frame::touch() { theme::frame::target() } else { 32.0 }, if theme::frame::touch() { theme::frame::target() } else { 32.0 })
+        .center()
         .radius(8.0)
+        .fill(if open { i.hover } else { rune::Color::TRANSPARENT })
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-        .child(text("Later").font(ty::UI).color(i.muted).a11y_hidden())
+        .child(icon(&icons::CLOCK, 15.0).color(if open { i.text } else { i.muted }).a11y_hidden())
         .on_press_tx(|s: &mut S, tx: &mut Tx| {
             if s.composer().later_open {
                 s.compose_later_open(false);
@@ -709,8 +709,8 @@ fn recipients_line<S: Host>(k: &Kit, mail: &Mail, d: &crate::compose::Draft, tra
     let f = &d.fields;
     let names = |list: &[String]| list.iter().map(|t| crate::compose::own_name(mail.directory(), address_of(t), &d.account).or_else(|| crate::compose::display_name(t)).unwrap_or_else(|| address_of(t).to_owned())).collect::<Vec<_>>().join(", ");
     let to = names(&f.to);
-    let mut spoken = format!("To {to}");
-    let mut words = row().grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().child(text(to).font(ty::ROW).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden());
+    let mut spoken = format!("Reply to {to}");
+    let mut words = row().shrink().min_w(0.0).gap(6.0).center_y().child(text("Reply to").font(ty::ROW).color(i.muted).a11y_hidden()).child(text(to).font(ty::ROW).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden());
     for (word, list) in [("Cc", &f.cc), ("Bcc", &f.bcc)] {
         if !list.is_empty() {
             let who = names(list);
@@ -718,7 +718,14 @@ fn recipients_line<S: Host>(k: &Kit, mail: &Mail, d: &crate::compose::Draft, tra
             words = words.child(text(word).font(ty::UI).color(i.muted).ml(8.0).a11y_hidden()).child(text(who).font(ty::ROW).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden());
         }
     }
+    // Opened, every row shows (To, Cc, Bcc), as the collapsed line stood for them all.
     let open = |s: &mut S, tx: &mut Tx| {
+        if !s.composer().draft.as_ref().is_some_and(|d| d.fields.show_cc) {
+            s.compose_toggle(true);
+        }
+        if !s.composer().draft.as_ref().is_some_and(bcc_shown) {
+            s.compose_show_bcc();
+        }
         focus_field(s, Field::To);
         let end = s.composer().edit_ref(Field::To).text.len();
         s.compose_edit(Field::To).set_selection(end, end);
@@ -732,21 +739,21 @@ fn recipients_line<S: Host>(k: &Kit, mail: &Mail, d: &crate::compose::Draft, tra
         .description("Change recipients")
         .help(if crate::keys::mac() { "Change recipients (⇧⌘O)" } else { "Change recipients (Ctrl+Shift+O)" })
         .h(h)
-        .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .pr(8.0)
-        .ml(-8.0)
-        .pl(8.0)
+        .pr(10.0)
+        .ml(-10.0)
+        .pl(10.0)
         .gap(8.0)
         .center_y()
-        .radius(7.0)
+        .radius(theme::craft::CELL)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
+        // A quiet pill under the pointer says it opens.
+        .hover(i.hover)
+        .press(i.pressed)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Text)
-        // "To" where the open rows have their labels, the names where their tokens start.
-        .child(text("To").font(ty::UI).color(i.muted).w(LABEL_W).min_w(LABEL_W).a11y_hidden())
+        .cursor(rune::Cursor::Pointer)
         .child(words)
         .on_press_tx(open)
         .on_key(move |s: &mut S, k: &KeyEvent, tx: &mut Tx| {
@@ -757,7 +764,7 @@ fn recipients_line<S: Host>(k: &Kit, mail: &Mail, d: &crate::compose::Draft, tra
             }
             false
         });
-    row().key("compose-recipients-row").role("presentation").w_full().min_h(h).gap(4.0).center_y().child(k.interactive(line)).children(trailing.map(|t| row().h(h).center_y().child(t)))
+    row().key("compose-recipients-row").role("presentation").w_full().min_h(h).gap(4.0).center_y().child(k.interactive(line)).child(el().grow(1.0).a11y_hidden()).children(trailing.map(|t| row().h(h).center_y().child(t)))
 }
 
 /// A recipient field: its tokens, then what's being typed, and floating under it the people
@@ -790,14 +797,15 @@ fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str
             .focus_ring(2.0, 1.0, i.accent)
             .on_key(token_keys::<S>(f, n))
             .help(address_of(t).to_owned())
-            // A name in the line; its fill and its mark come under the pointer or the keys.
+            // A name on a chip, its × beside it; the × brightens under the pointer.
             .h(28.0)
-            .pl(8.0)
-            .ml(-8.0)
+            .pl(10.0)
+            .pr(2.0)
             .gap(2.0)
             .center_y()
-            .radius(7.0)
-            .fill(if ok { rune::Color::TRANSPARENT } else { k.alpha(k.c.danger.icon, 0.12) })
+            .radius(theme::craft::CELL)
+            .fill(if ok { i.chip } else { k.alpha(k.c.danger.icon, 0.12) })
+            .hover(if ok { i.hover } else { k.alpha(k.c.danger.icon, 0.18) })
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
             // However long (a 10,000-character paste), a token stays inside the composer (4N6).
@@ -807,7 +815,7 @@ fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str
             .min_w(0.0)
             .shrink()
             .child(text(shown).font(ty::ROW).color(if ok { i.text } else { k.c.danger.fg }).truncate().shrink().min_w(0.0).a11y_hidden())
-            .child(row().size(20.0, 20.0).center().child(icon(&icons::CLOSE, 11.0).color(i.muted)).group_opacity(0.0, 1.0).a11y_hidden())
+            .child(row().size(20.0, 20.0).center().child(icon(&icons::CLOSE, 11.0).color(i.faint).group_color(i.text)).a11y_hidden())
             .on_press_tx(move |s: &mut S, _tx: &mut Tx| s.compose_remove(f, n));
         line = line.child(k.interactive(tok));
     }
@@ -815,7 +823,7 @@ fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str
     // first token that isn't an address.
     let note = match &c.note {
         Some((nf, why)) if *nf == f => Some(why.clone()),
-        _ => c.incomplete(f).first().map(|t| crate::words::not_an_address(&crate::compose::shortened(address_of(t)))),
+        _ => c.loose(f).map(|t| crate::words::not_an_address(&crate::compose::shortened(&t))).or_else(|| c.incomplete(f).first().map(|t| crate::words::not_an_address(&crate::compose::shortened(address_of(t))))),
     };
     // None while an overlay (⌘K, Settings, a drawer) is open over the composer: the list paints
     // above the whole window, so it would sit over the overlay.
@@ -1022,10 +1030,19 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         }
     };
     let mut fields = col().key("compose-fields").w_full();
+    // A reply's rows, opened from its "Reply to" line: a chevron at To's end folds them back.
+    let reply = matches!(d.mode, Mode::Reply | Mode::ReplyAll) && d.thread.is_some() && !f.to.is_empty();
+    let fold = (reply && c.recipients_open).then(|| collapse_button::<S>(k));
+    let trailing = |more: Option<El>, from: Option<El>| -> Option<El> {
+        match (trailing(more, from), fold.clone()) {
+            (None, None) => None,
+            (t, f) => Some(row().gap(4.0).center_y().min_w(0.0).shrink().children(t).children(f)),
+        }
+    };
     if recipients_folded(c) {
-        // A reply: who it goes to on one line, a press (or ⇧⌘O, or Tab to it and Return) opens
-        // the rows. Cc Bcc and From stay at its end.
-        fields = fields.child(recipients_line::<S>(k, mail, d, trailing(more, pick_inline)));
+        // A reply: "Reply to …" on one line, a press (or ⇧⌘O, or Tab to it and Return) opens
+        // the rows. From stays at its end; Cc and Bcc come with the rows.
+        fields = fields.child(recipients_line::<S>(k, mail, d, pick_inline));
     } else if f.show_cc {
         // Bcc on its own row once asked for (or holding someone); beside a Cc a reply all
         // brought, a quiet "Bcc" at the end of Cc's row asks for it (out of the Tab order, as
@@ -1151,6 +1168,10 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     // what was filled in ("Fwd: …"); never in addresses or the quoted original. The fields' menu
     // turns it off and on.
     let spell = mail.settings().spellcheck;
+    // An opened reply says the subject it goes with ("Re: …"): it keeps its conversation's.
+    if reply && !recipients_folded(c) && !f.subject.trim().is_empty() {
+        fields = fields.child(row().key("compose-reply-subject").w_full().pt(if short { 4.0 } else { 10.0 }).child(text(f.subject.clone()).font(weight(ty::ROW, 600.0)).color(i.text).truncate().role("heading").label(format!("Subject: {}", f.subject))));
+    }
     // A new message and a forward name their subject; a reply keeps its conversation's.
     if matches!(d.mode, Mode::New | Mode::Forward) {
         // As tall as its row, so the field's bounds are the row's.
@@ -1295,23 +1316,45 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     };
     // On a phone the buttons fill their line: it goes over them.
     let (saved_over, saved_word) = if theme::frame::phone() { (saved_word, None) } else { (None, saved_word) };
+    // A reply stands in the thread's well (thread.rs): its parts show the well through them; a new
+    // message keeps the page's ground.
+    // A new message's card: the same quiet tone as a conversation's message cards.
+    let ground = if mail.composing_new() { crate::parts::thread::card_ink(k.dark) } else { rune::Color::TRANSPARENT };
     let foot = col()
         .key("compose-foot")
         .w_full()
         .pt(if short { 8.0 } else { 12.0 })
         .pb(if short { 8.0 } else { 12.0 })
         .gap(8.0)
-        .fill(i.page)
+        .fill(ground)
         .children((d.engine && c.later_open).then(|| later_row::<S>(k, mail, c)))
         .children(crate::parts::write::line::<S>(k, mail, c))
         .children(crate::parts::snippets::offer::<S>(k, mail, c))
         .children(saved_over)
-        // Superhuman's foot: Send, the one solid control, and Later as words on the left; quiet
-        // icons on the right, Attach then Discard last.
-        .child(row().w_full().gap(6.0).center_y().child(send_button::<S>(k)).children(d.engine.then(|| later_button::<S>(k, c.later_open))).children(quote_in_foot).children(crate::parts::followup::compose_word::<S>(k, mail, c)).child(el().grow(1.0)).children(saved_word).children(files_folded.then(|| files_line::<S>(k, f.attachments.len()))).child(attach_button::<S>(k)).child(discard_button::<S>(k)))
+        // The tools quiet on the left (Attach, Send later where the account can hold one, the
+        // quoted text's toggle, a follow-up), then Discard as words and Send, the one solid
+        // control, with its keys, at the right.
+        .child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(attach_button::<S>(k).ml(-8.0))
+                .children(d.engine.then(|| later_button::<S>(k, c.later_open)))
+                .children(quote_in_foot)
+                .children(crate::parts::followup::compose_word::<S>(k, mail, c))
+                .child(el().grow(1.0))
+                .children(saved_word)
+                .children(files_folded.then(|| files_line::<S>(k, f.attachments.len())))
+                .child(discard_button::<S>(k))
+                .child(send_button::<S>(k).ml(6.0)),
+        )
         .children(line);
     // Held to the pane's foot once the message reaches it, but not while the conversation glides
     // to a reply just opened: the foot alone showed at the window's edge with the card under it.
+    // On a new message's card its tone is see-through: the foot stands on the page's own ground
+    // under it, so the words it holds over as they scroll don't show through.
+    let foot = if mail.composing_new() { col().key("compose-foot-ground").w_full().fill(i.page).child(foot) } else { foot };
     let foot = if c.gliding() { foot } else { foot.sticky_bottom(0.0) };
     // The composer's end, below the foot: brought into view while writing at the message's end,
     // so the last line shows above the foot held at the pane's edge.
@@ -1358,7 +1401,11 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
             .pt(if short { 6.0 } else { 8.0 })
             .pb(4.0)
             .mt(4.0)
-            .fill(i.page);
+            .fill(ground);
+        // A new message on a card, as a conversation's messages are (Cards); a reply in its well.
+        if mail.composing_new() {
+            writing_area = writing_area.radius(12.0).pt(14.0).pb(6.0);
+        }
         if c.drop_over {
             writing_area = writing_area.radius(10.0).border(1.5, i.accent);
         }
@@ -1643,9 +1690,40 @@ fn attach_button<S: Host>(k: &Kit) -> El {
     foot_icon::<S>(k, "compose-attach", "Attach a file", if crate::keys::mac() { "Attach a file (⇧⌘A)" } else { "Attach a file (Ctrl+Shift+A)" }, &icons::PAPERCLIP, |s: &mut S, tx: &mut Tx| attach_dialog(s, tx))
 }
 
-/// Discard: the draft goes (Undo in the notice brings it back).
+/// Discard, as a quiet word before Send: the draft goes (Undo in the notice brings it back).
 fn discard_button<S: Host>(k: &Kit) -> El {
-    foot_icon::<S>(k, "compose-discard", "Discard", if crate::keys::mac() { "Discard draft (⇧⌘,)" } else { "Discard draft (Ctrl+Shift+,)" }, &icons::TRASH, |s: &mut S, tx: &mut Tx| s.send(Event::DiscardDraft, tx))
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("compose-discard")
+        .role("button")
+        .label("Discard")
+        .help(if crate::keys::mac() { "Discard draft (⇧⌘,)" } else { "Discard draft (Ctrl+Shift+,)" })
+        .h(if theme::frame::touch() { theme::frame::target() } else { 34.0 })
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text("Discard").font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::DiscardDraft, tx));
+    k.interactive(b)
+}
+
+/// At the end of an opened reply's To row: fold the rows back to "Reply to …", the keys going
+/// to the message.
+fn collapse_button<S: Host>(k: &Kit) -> El {
+    foot_icon::<S>(k, "compose-fold", "Hide recipients", "Hide recipients", &rune_kit::glyphs::CHEVRON_UP, |s: &mut S, tx: &mut Tx| {
+        let c = s.compose_mut();
+        c.recipients_open = false;
+        c.revision += 1;
+        focus_field(s, Field::Body);
+        tx.focus(BODY_KEY.to_owned(), true);
+    })
 }
 
 /// Return in the message or the quoted text: a line break where the caret is.
@@ -1843,3 +1921,4 @@ pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: Reade
 pub fn draft_word(k: &Kit) -> El {
     text("Draft").key("draft-mark").font(weight(ty::META, 560.0)).color(theme::ink(k.dark).muted)
 }
+

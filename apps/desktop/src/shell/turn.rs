@@ -482,6 +482,11 @@ pub fn row() -> Transition {
 
 /// The folders drawer: out of the leading edge its control is on, and gone at once as it closes
 /// (a place chosen shows under it in the same frame: acceptance O9).
+/// Reduce Motion is on: what slides lands at once.
+pub fn reduced() -> bool {
+    REDUCED.with(Cell::get)
+}
+
 pub fn drawer() -> Transition {
     // A floating sheet (theme::depth): it slides out of the leading edge and fades in on the same
     // curve, so its shadow never pops in ahead of it.

@@ -64,7 +64,7 @@ fn sender_row(k: &Kit, mail: &Mail, n: usize, g: &SenderGroup, screener: bool, a
         (n == mail.clean_at(), Event::Clean(Act::At(n)), |n, at| Event::Clean(Act::Point(n, at)))
     };
     let i = theme::ink(k.dark);
-    let height = crate::parts::rows::column::row_height(inbox_core::Density::Default, f::phone());
+    let height = crate::parts::rows::column::row_height(inbox_core::Density::Roomy, f::phone());
     let count = count_words(g.conversations.len());
     let unread = if g.unread > 0 { format!(", {} unread", g.unread) } else { String::new() };
     let when = mail.clock().list_date(g.latest_ms);

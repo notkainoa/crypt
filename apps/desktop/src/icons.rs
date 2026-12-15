@@ -120,6 +120,41 @@ pub static MENU: Icon = Icon {
     body: r#"<path d="M2 5H14M2 11H14" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
 };
 
+/// Up and down chevrons: a pop-up button's (the sidebar's account picker).
+pub static SELECTOR: Icon = Icon {
+    name: "inbox-selector",
+    view: 16.0,
+    body: r#"<path d="M5 6.25L8 3.5L11 6.25M5 9.75L8 12.5L11 9.75" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Two people, one behind the other: every account at once (the sidebar's All accounts).
+pub static ACCOUNTS: Icon = Icon {
+    name: "inbox-accounts",
+    view: 16.0,
+    body: r#"<circle cx="6" cy="5.5" r="2.4" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M1.75 13.25C1.75 10.9 3.65 9.25 6 9.25C8.35 9.25 10.25 10.9 10.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M10.4 3.4C11.55 3.55 12.4 4.45 12.4 5.55C12.4 6.65 11.55 7.55 10.4 7.7" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M12.1 9.55C13.4 10.05 14.25 11.25 14.25 12.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// One person: a single account chosen in the sidebar.
+pub static ACCOUNT: Icon = Icon {
+    name: "inbox-account",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="5.5" r="2.6" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M3.25 13.5C3.25 11 5.35 9.25 8 9.25C10.65 9.25 12.75 11 12.75 13.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// A window with its sidebar: the band's sidebar toggle (sidebar::docked).
+pub static SIDEBAR: Icon = Icon {
+    name: "inbox-sidebar",
+    view: 16.0,
+    body: r#"<rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M6.25 2.75V13.25" stroke="currentColor" stroke-width="1.25"/><path d="M3.6 5.5H4.6M3.6 7.5H4.6" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>"#,
+};
+
+/// Three lines: the folders' button at the band's start.
+pub static LINES: Icon = Icon {
+    name: "inbox-lines",
+    view: 16.0,
+    body: r#"<path d="M2.5 4H13.5M2.5 8H13.5M2.5 12H13.5" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round"/>"#,
+};
+
 pub static PIN: Icon = Icon {
     name: "inbox-pin",
     view: 16.0,

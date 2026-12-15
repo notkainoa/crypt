@@ -119,7 +119,7 @@ impl Directory {
     /// The list's title for a navigator scope.
     pub fn scope_title(&self, scope: &MailScope) -> String {
         match scope {
-            MailScope::Inboxes => "All inboxes".into(),
+            MailScope::Inboxes => "Inbox".into(),
             MailScope::Starred => "Starred".into(),
             MailScope::Mailbox(id) => match self.mailbox(id) {
                 Some(m) if m.role == MailboxRole::Inbox => {

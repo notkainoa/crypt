@@ -57,6 +57,160 @@ pub fn reader_visible(s: &App) -> bool {
     thread::ready_to_show(mail, &s.html, key, look)
 }
 
+/// Experiment: no band at all. The tray reaches the window's top; the sidebar's button stands
+/// at its top left and search at its top right, on the traffic lights' line; the tabs are in the
+/// sidebar (or the drawer). Searching and browsing files keep the band (their fields are in it).
+/// false puts the band back as it was.
+pub const NO_BAND: bool = false;
+
+thread_local! {
+    /// How much of the band shows: all of it (1), or none where the docked sidebar is out and
+    /// holds what the band had (search, the tabs); between while the sidebar comes or goes.
+    static BAND: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// The tray's own top row's height where the band has gone, and how far in from the tray's
+    /// edge the window's sidebar button reaches over it (0: it isn't over the tray).
+    static TOP_ROW: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((40.0, 0.0)) };
+}
+
+/// The top row where the band has gone: centred on the band's line (the traffic lights'), from
+/// the tray's top.
+pub fn top_row_h(height: f32) -> f32 {
+    let (h, top) = head(height);
+    (2.0 * (top + (h - top) / 2.0 - theme::depth::gutter())).max(f::target() + 2.0).round()
+}
+
+pub fn set_top_row(h: f32, toggle_reach: f32) {
+    TOP_ROW.set((h, toggle_reach));
+}
+
+/// Experiment (with NO_BAND): the inbox's tabs at the list's own top, over its first day's
+/// heading and still as it scrolls, rather than in the sidebar. false puts them under Inbox.
+pub const TABS_IN_LIST: bool = false;
+
+/// The list's own top row where the band has gone: past the window's sidebar button, the tabs
+/// (TABS_IN_LIST) or the place's name; search at its end while no sidebar is out. Outside the
+/// list's scroll, so it stays as the rows scroll under it.
+fn list_top(s: &App, k: &Kit) -> Option<El> {
+    let mail = &s.mail;
+    if band_shown() > 0.0 || mail.directory().none() {
+        return None;
+    }
+    let sidebar_out = crate::parts::sidebar::shown_width(mail) > 0.0;
+    let lead = if TABS_IN_LIST { Some(list_tabs(k, mail).unwrap_or_else(|| place(k, mail).ml(12.0))) } else { None };
+    if sidebar_out && lead.is_none() {
+        return None;
+    }
+    let (h, reach) = TOP_ROW.get();
+    // Past the sidebar's button where it stands over the list; else the first tab's words on the
+    // rows' text.
+    let start = if reach > 0.0 { reach + 10.0 } else { (f::text_x() - f::inset() - 12.0).max(8.0) };
+    let compact = super::split::active(s);
+    let search = (!sidebar_out).then(|| if compact { search_glyph(k) } else { super::dock::search_bar(k, false) });
+    Some(
+        row()
+            .key("list-top")
+            .w_full()
+            .h(h)
+            .pl(start)
+            .pr(8.0)
+            .gap(8.0)
+            .center_y()
+            .transition(rune::Transition::none())
+            .children(lead.map(|l| row().key("list-top-lead").grow(1.0).min_w(0.0).shrink().clip_rounded(0.0).child(l)))
+            .children(search),
+    )
+}
+
+/// The inbox's tabs at the list's top: their names, the one in view on a quiet pill (no well).
+/// Pressed over an open conversation they go back to the list on that tab, as the band's did.
+fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
+    let tabs = mail.tabs();
+    if tabs.is_empty() {
+        return None;
+    }
+    let i = theme::ink(k.dark);
+    let mut r = row().key("list-tabs").role("tablist").label("Inbox").gap(2.0).center_y();
+    for t in tabs {
+        // Writing a new message is on none of them.
+        let active = t.active && !mail.composing_new();
+        let event = t.event.clone();
+        let label = if t.unread > 0 { format!("{}, {} unread", t.name, t.unread) } else { t.name.clone() };
+        let b = row()
+            .key(format!("list-{}", t.key))
+            .role("tab")
+            .label(label)
+            .focus_selected(active)
+            .h(30.0)
+            .px(12.0)
+            .center_y()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(t.name).font(if active { weight(ty::UI, 560.0) } else { ty::UI }).color(if active { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                if reading(&s.mail) {
+                    s.send(Event::Back, tx);
+                    if active {
+                        return;
+                    }
+                }
+                s.send(event.clone(), tx);
+            });
+        let b = if active { b.fill(i.selected) } else { b };
+        r = r.child(k.interactive(theme::craft::press(b)));
+    }
+    Some(r)
+}
+
+/// Search as its glyph alone, where the list's column is narrow (Split view).
+fn search_glyph(k: &Kit) -> El {
+    glyph_button(k, "list-search", &rune_kit::glyphs::SEARCH, "Search or run a command", Some(crate::keys::label(&inbox_core::Hotkey::primary(inbox_core::Key::Char('k')))), false, Event::ToggleCommands)
+}
+
+/// The window's sidebar button where the band has gone: the docked sidebar's toggle, or the
+/// three lines that open the drawer.
+pub fn sidebar_button(k: &Kit, mail: &Mail) -> El {
+    if crate::parts::sidebar::docked(mail) { crate::parts::sidebar::toggle::<App>(k, mail) } else { unread_button(k, mail) }
+}
+
+/// How much of the band shows this frame (shell/mod.rs sets it).
+pub fn set_band(shown: f32) {
+    BAND.set(shown.clamp(0.0, 1.0));
+}
+
+pub fn band_shown() -> f32 {
+    BAND.get()
+}
+
+/// Where the tray starts: under the band, or a gutter from the window's top where the band has
+/// gone (the docked sidebar out), on the way between as it comes or goes.
+pub fn tray_top(height: f32) -> f32 {
+    let (h, _) = head(height);
+    let g = theme::depth::gutter();
+    (g + (h - g) * BAND.get()).round()
+}
+
+/// The band over the tray: as much of it as shows (`band_shown`), fading with it; none once
+/// it's gone.
+/// The band over the tray, set where it lands: while the docked sidebar comes or goes and the
+/// band with it, at the place it has with the sidebar away, its words still as they fade (the
+/// tray moving under them), not riding the tray's edge in from the side.
+pub fn place_band(band: El, main: f32, mail: &Mail) -> El {
+    let side = crate::parts::sidebar::shown_width(mail).round();
+    let shown = band_shown();
+    if side > 0.0 && shown > 0.0 && shown < 1.0 { band.absolute(-side, 0.0).w(main + side) } else { band.absolute(0.0, 0.0) }
+}
+
+pub fn band_over(band: El) -> Option<El> {
+    let shown = BAND.get();
+    (shown > 0.0).then(|| if shown < 1.0 { band.opacity(shown * shown) } else { band })
+}
+
 /// The band's height, and how far down its row of controls sits.
 pub fn head(height: f32) -> (f32, f32) {
     // One row on the canvas, in a Mac's window, a browser's tab and full screen alike: a control
@@ -84,7 +238,7 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
 
 /// The traffic lights' room at the band's start, from the tray's edge (the band is laid out on
 /// the tray's edges, a gutter in from the window's), with air after them.
-fn lights_lead(chrome: Chrome) -> f32 {
+pub(super) fn lights_lead(chrome: Chrome) -> f32 {
     if chrome.lights > 0.0 { (chrome.lights + LIGHTS_AIR - theme::depth::gutter()).max(0.0) } else { 0.0 }
 }
 
@@ -118,45 +272,44 @@ fn caption_trail(chrome: Chrome) -> f32 {
 /// words, the stronger tone where only the person can fix it. A press opens the folders drawer
 /// as the glyph did (← and G still do), where each account's line has its action (Ryan,
 /// 2026-12-02: "get rid of the two dots here… show like how many unread").
-/// The unread count's figures: the labels' type, with even-width digits so a rolling one never
-/// moves its neighbours.
-const UNREAD_FONT: rune::TextStyle = rune::TextStyle::new(13.5, 400.0).lh(19.0).features("'tnum' 1");
+
+/// What starts the band: the sidebar's toggle while the sidebar is away (none while it's out:
+/// its head has it), else the three lines that open the drawer.
+fn lead_button(k: &Kit, mail: &Mail) -> Option<El> {
+    if crate::parts::sidebar::docked(mail) {
+        // Its room: the toggle itself stands over it, still, as the sidebar comes and goes
+        // (shell/mod.rs).
+        let _ = k;
+        (!mail.sidebar_pinned()).then(|| el().key("sidebar-toggle-room").size(f::target(), f::target()).a11y_hidden())
+    } else {
+        Some(unread_button(k, mail))
+    }
+}
 
 fn unread_button(k: &Kit, mail: &Mail) -> El {
+    // Three lines, where the unread count was: the folders drawer, as ← and G open it. A bare
+    // glyph in the band's muted ink, no key round it; only the pointer gives it a quiet fill.
     let i = theme::ink(k.dark);
-    // The split on screen's unread, where the inbox has splits (Ryan, 2026-12-02: "this number
-    // needs to reflect the currently selected category"); else the place's.
-    let n = mail.tabs().into_iter().find(|t| t.active).map_or_else(|| mail.band_unread(), |t| t.unread);
-    let count = if n > 0 { format!("{} unread", crate::mail::dir::grouped(n)) } else { "Nothing unread".to_owned() };
     let open = matches!(mail.overlay(), Overlay::Switcher { .. });
-    let label = format!("{count}. Folders");
-    // The number rolls digit by digit as it changes (a split stepped to, mail read), and what's
-    // after it slides with its width.
-    let said = if n > 0 {
-        row().key("band-unread").gap(5.0).center_y().child(turn::digits("band-unread", n, UNREAD_FONT, i.muted)).child(text("unread").key("band-unread-word").font(ty::UI).color(i.muted).group_color(i.text))
-    } else {
-        row().key("band-unread-none").center_y().child(text("Nothing unread").font(ty::UI).color(i.muted).group_color(i.text))
-    };
-    let words = row().center_y().min_w(0.0).clip_rounded(0.0).animated_changes().child(said.a11y_hidden());
     let b = row()
         .key(FOLDERS_KEY)
         .role("button")
-        .label(label)
+        .label("Folders")
         .help(if open || f::touch() { String::new() } else { "Folders".to_owned() })
         .shortcut_hint(if open { "Esc".to_owned() } else { "←".to_owned() })
-        .h(f::target())
-        .px(8.0)
-        .min_w(0.0)
-        .center_y()
+        .size(f::target(), f::target())
+        .center()
         .radius(8.0)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
         .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(words)
+        .child(icon(&icons::LINES, 16.0).color(if open { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleSwitcher, tx));
-    k.interactive(b)
+    k.interactive(theme::craft::press(b))
 }
 
 /// Where the folders' sheet starts: under the band, on the tray's own top edge, so it floats over
@@ -230,72 +383,18 @@ fn pill_wide(name: &str) -> f32 {
 /// tab on a layout spring: a press mid-slide retargets it from where it is, at the speed it
 /// has, and the names over it stay readable the whole way (a shared-element flight drew it
 /// above the names, blanking them as it passed).
+/// The tabs coming into the band: fading in over the page's time, as the band's end does.
+const TABS_IN: [rune::Beat; 2] = [rune::Beat::new(0.0).opacity(0.0), rune::Beat::new(0.18).opacity(1.0).easing(rune::Easing::EASE_OUT)];
+
 fn tabs(k: &Kit, mail: &Mail) -> Option<El> {
-    let tabs = mail.tabs();
-    if tabs.is_empty() {
-        return None;
-    }
-    let i = theme::ink(k.dark);
-    let widths: Vec<f32> = tabs.iter().map(|t| pill_wide(&t.name)).collect();
-    // A well cut into the canvas; the chosen split is a key in it (theme::craft), its corners
-    // concentric with the well's.
-    let mut r = theme::craft::well(row().key("tabs-row").h(PILL_H + 2.0 * TRACK_INSET).padding(TRACK_INSET).gap(PILL_GAP).center_y().radius(theme::craft::WELL), k.dark);
-    if let Some(at) = tabs.iter().position(|t| t.active) {
-        let x = TRACK_INSET + widths[..at].iter().sum::<f32>() + PILL_GAP * at as f32;
-        r = r.child(turn::tab_pill(k, [x, TRACK_INSET, widths[at], PILL_H]));
-    }
-    for (t, w) in tabs.into_iter().zip(widths) {
-        let color = if t.active { i.text } else { i.muted };
-        let label = if t.unread > 0 { format!("{}, {} unread", t.name, t.unread) } else { t.name.clone() };
-        // Its name alone: how many are unread is said once, at the band's start, for the split on
-        // screen (Ryan, 2026-12-02: "get rid of these numbers, they don't make sense").
-        let words = text(t.name).font(PILL_FONT).color(color).group_color(i.text).a11y_hidden();
-        let event = t.event;
-        let active = t.active;
-        r = r.child(
-            row()
-                .key(t.key)
-                .role("tab")
-                .label(label)
-                .focus_selected(t.active)
-                .w(w)
-                .h(PILL_H)
-                .center()
-                .radius(theme::craft::CELL)
-                .focusable(true)
-                .focus_ring(2.0, 1.0, i.accent)
-                .hover_group()
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                .cursor(rune::Cursor::Pointer)
-                .child(words)
-                // Over an open conversation the pills are still the way between the splits: a
-                // press goes back to the list, onto the split pressed.
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                    if reading(&s.mail) {
-                        s.send(Event::Back, tx);
-                        if active {
-                            return;
-                        }
-                    }
-                    s.send(event.clone(), tx);
-                }),
-        );
-    }
-    // The band lands its changes at once; the tabs' pill moves.
-    let r = r.animated_changes();
-    // Where the command palette grows out of the track (turn::PaletteMotion::Morph), the track is
-    // that shape: while the palette is open its room stays, empty, so nothing in the band moves,
-    // and it flies back out of the palette as it closes.
-    let r = if turn::palette_motion() == turn::PaletteMotion::Morph {
-        if matches!(mail.overlay(), Overlay::Commands { .. }) {
-            el().key("tabs-row-room").w(tabs_wide(mail)).h(PILL_H + 2.0 * TRACK_INSET).a11y_hidden()
-        } else {
-            r.matched(turn::PALETTE_SURFACE).matched_crop().motion(turn::LIFT)
-        }
-    } else {
-        r
-    };
-    Some(row().key("tabs").role("tablist").label("Inbox").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).child(r))
+    // Their names, the one in view on a quiet pill (no well round them), as the list's own top
+    // has them (list_tabs).
+    let r = list_tabs(k, mail)?;
+    // They come and go as the band's end does (its search, a conversation's actions): fading in
+    // on the page's curve, out quicker, inside a band whose other changes land at once.
+    // (A keyframed fade on the render clock: the tabs usually arrive with the inbox's rows, in a
+    // frame that lands at once, where a transition wouldn't play.)
+    Some(row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).animated_changes().transition(turn::reader_actions()).child(r.sequence(rune::Sequence::new(&TABS_IN))))
 }
 
 /// The band's end, clipped to its region beside the pills so nothing in it runs under them. The
@@ -391,7 +490,7 @@ pub fn settings_glyph(k: &Kit, mail: &Mail, update: bool) -> El {
 }
 
 /// The service is away (more than 3 s): said in the band, before what ends it.
-fn away(s: &App, k: &Kit) -> Option<El> {
+pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
     let words = s.link_line()?;
     Some(text(words).key("link-line").font(ty::META).color(theme::ink(k.dark).muted).truncate().shrink().min_w(0.0).mr(10.0).role("status").label(words))
 }
@@ -454,37 +553,18 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         // nothing in the band runs under the pills at any width (Ryan, 2026-12-02: an account's
         // error ran under them).
         Some(tabs) => {
-            let side = side_room(mail, chrome);
-            let start = row().key("band-start").w(side).min_w(0.0).center_y().clip_rounded(0.0).pl(lead).child(turn::lead_slot(unread_button(k, mail).shrink().min_w(0.0))).children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
-            let end = clip_side(end, side);
-            b.child(start).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(tabs.mx(12.0)).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(end)
+            // The tabs at the band's start, just after the sidebar's button (Ryan's reference:
+            // left-aligned, not centred), then what's newly arrived.
+            let start = row().key("band-start").min_w(0.0).shrink().center_y().clip_rounded(0.0).pl(lead).children(lead_button(k, mail).map(|b| turn::lead_slot(b.min_w(0.0)))).child(tabs.ml(6.0)).children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
+            b.child(start).child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden()).child(end)
         }
         // Elsewhere (Sent, a label, cleanup) the place's name opens the drawer, in the glyph's
         // place. Account problems are the drawer's account lines', never the band's.
+        // The sidebar's button, then the place's name as words beside it (Starred, a label,
+        // cleanup), as the inbox has its button and then its tabs.
         None => {
             let name = title.unwrap_or_else(|| place(k, mail));
-            let i = theme::ink(k.dark);
-            let label = format!("{}. Folders", mail.title());
-            let start = k.interactive(
-                row()
-                    .key(FOLDERS_KEY)
-                    .role("button")
-                    .label(label)
-                    .help(if f::touch() { String::new() } else { "Folders".to_owned() })
-                    .shortcut_hint("←".to_owned())
-                    .h(f::target())
-                    .px(8.0)
-                    .gap(8.0)
-                    .min_w(0.0)
-                    .center_y()
-                    .radius(8.0)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .cursor(rune::Cursor::Pointer)
-                    .clip_rounded(0.0)
-                    .child(name)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleSwitcher, tx)),
-            );
+            let start = row().key("band-place").h(f::target()).gap(4.0).min_w(0.0).center_y().children(lead_button(k, mail)).child(row().px(8.0).min_w(0.0).shrink().center_y().clip_rounded(0.0).child(name));
             b.child(row().key("band-start").center_y().min_w(0.0).shrink().pl(lead).child(turn::lead_slot(start)))
                 .children(arrived(k, mail).map(|e| e.ml(14.0)))
                 .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
@@ -519,12 +599,15 @@ fn find_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
 fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
     let (b, gap) = band("files-bar", chrome, a.side == 0.0);
-    b.child(actions::back_glyph::<App>(k, &mail.browse_back_name()))
-        .child(el().w((gap - 8.0).max(0.0)).a11y_hidden())
-        .child(crate::parts::browse::title(k, mail))
+    // Back as the rest of the app has it ("‹ Inbox", no key round it), then the files' title;
+    // at the end their search and Compose, bare and outlined as the list's band has them.
+    let _ = (gap, a);
+    b.child(back_named(k, mail.browse_back_name(), lit(chrome)))
+        .child(crate::parts::browse::title(k, mail).ml(10.0))
         .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
         .children(away(s, k))
-        .child(band_end(s, k, a))
+        .child(crate::parts::sidebar::bare_button::<App>(k, "open-find", &glyphs::SEARCH, "Search files", "/", Event::FindOpen))
+        .children(sidebar::can_compose(mail).then(|| super::split::compose_button(k).ml(6.0)))
 }
 
 /// The list's band for what's on screen: search's field while searching, the attachment
@@ -586,7 +669,7 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     // The main landmark: F6 goes from the list to the morning brief and the panes beside it, and
     // comes back to the list it left. The band stands over its top (view), in its own layer.
     let _ = chrome;
-    let pane = col().key("list-pane").role("main").label("Mail").w_full().h_full().min_h(0.0).transition(rune::Transition::none()).child(turn::pages(page));
+    let pane = col().key("list-pane").role("main").label("Mail").w_full().h_full().min_h(0.0).transition(rune::Transition::none()).children(list_top(s, k)).child(turn::pages(page));
     let pane = turn::list_fade(pane, covered);
     if covered { pane.inert().a11y_hidden() } else { pane }
 }
@@ -603,7 +686,7 @@ fn actions_wide(mail: &Mail) -> f32 {
     let agents = if agents > 0.0 { agents + 4.0 } else { 0.0 };
     // Keys, 6 pt apart (reader_actions), a wider gap, and the pair of steps; then the view key
     // after another (shell/split.rs).
-    agents + 3.0 * t + 2.0 * KEY_GAP + STEP_GAP + 2.0 * t + KEY_GAP + STEP_GAP + t
+    agents + t + STEP_GAP + 2.0 * t + KEY_GAP + STEP_GAP + t
 }
 
 /// Whether the band over a conversation keeps the pills, centred, with the conversation's actions
@@ -617,8 +700,12 @@ fn pills_stay(s: &App, chrome: Chrome) -> bool {
 /// Back, where the unread count was and in its words' type: "‹ Important", the list's name,
 /// the chevron over the rows' unread dots and the name where the count's first figure stood.
 fn back_button(k: &Kit, mail: &Mail, lit: bool) -> El {
+    back_named(k, mail.list_name(), lit)
+}
+
+/// "‹ Place": Back, named for where it goes.
+fn back_named(k: &Kit, place: String, lit: bool) -> El {
     let i = theme::ink(k.dark);
-    let place = mail.list_name();
     // The chevron's room before the name, beyond the 8 pt the count's button has.
     const CHEVRON: f32 = 14.0;
     const GAP: f32 = 4.0;
@@ -655,7 +742,7 @@ fn back_button(k: &Kit, mail: &Mail, lit: bool) -> El {
 /// they had of their own before the band stayed (polish gate's opencode check).
 fn reader_actions(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
-    let key = mail.open_key().filter(|_| !mail.composing_new())?;
+    let key = mail.open_key().or_else(|| mail.split_key()).filter(|_| !mail.composing_new())?;
     reader_actions_for(s, k, key, true)
 }
 
@@ -663,22 +750,18 @@ fn reader_actions(s: &App, k: &Kit) -> Option<El> {
 /// after them (not in Split view, where the list they step through is beside it).
 pub(super) fn reader_actions_for(s: &App, k: &Kit, key: &inbox_api::Key, steps: bool) -> Option<El> {
     let mail = &s.mail;
-    let summary = mail.summary(key)?;
-    let can_write = crate::compose::can_compose(mail.directory(), &key.account) != crate::compose::Can::No;
-    let acts = actions::reading_actions(summary, mail.rights(key), can_write, thread::reaches_others(mail, key));
+    mail.summary(key)?;
     let mut b = row().key("reader-bar").role("toolbar").label("Conversation").gap(KEY_GAP).center_y().transition(turn::reader_actions());
     // The agents' commands for this conversation (OpenCode), where the list's rows laid them
     // over their time under the pointer.
     b = b.children(crate::parts::agents::hover_buttons::<App>(k, mail, key));
-    // What's dealt with at a glance; everything else is a key, ⌘K or More.
-    for a in acts.iter().filter(|a| matches!(a.event, Event::Archive)) {
-        b = b.child(glyph_button(k, "reader-archive", a.icon, a.label, Some(keys::label(&a.key)), false, a.event.clone()));
-    }
+    // Done and More are at the conversation's foot now (parts/thread.rs `reply_box`), beside
+    // Reply and Later; E, ⌘K and the keys still do them from anywhere.
     // A phone's width has room for Done alone (it has no E); the rest is in More.
     if f::width() >= 440.0 && mail.can_remind(key) {
         b = b.child(glyph_button(k, "reader-remind", &icons::CLOCK, crate::words::REMIND, Some("H".into()), false, Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())));
     }
-    b = b.child(places::more_button(k, key.clone()));
+
     // Previous and next; where it stands ("7 of 30") is in their names, not beside them.
     if steps {
         b = b.child(el().w(STEP_GAP - 2.0 * KEY_GAP).a11y_hidden());
@@ -703,9 +786,9 @@ fn reading_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let end = row().key("band-end").center_y().justify_end().animated_changes().children(away(s, k)).children(reader_actions(s, k)).children(super::split::toggle(s, k).map(|b| b.ml(STEP_GAP)));
     match tabs(k, mail).filter(|_| pills_stay(s, chrome)) {
         Some(tabs) => {
-            let side = side_room(mail, chrome);
-            let start = row().key("band-start").w(side).min_w(0.0).center_y().clip_rounded(0.0).pl(lead).child(turn::lead_slot(back.shrink().min_w(0.0)));
-            b.child(start).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(tabs.mx(12.0)).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(clip_side(end, side))
+            // Back, then the tabs beside it, as the list's band has them after its button.
+            let start = row().key("band-start").min_w(0.0).shrink().center_y().clip_rounded(0.0).pl(lead).child(turn::lead_slot(back.min_w(0.0))).child(tabs.ml(6.0));
+            b.child(start).child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden()).child(end)
         }
         None => {
             let subject = mail.open_key().filter(|_| chrome.height < SHORT && !mail.composing_new()).map(|key| thread::conversation_title(mail, key, mail.summary(key)));
@@ -745,7 +828,72 @@ fn reader_pane(s: &App, k: &Kit, chrome: Chrome) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
+        .children(reader_top(s, k, false))
         .child(col().key("reader-body").w_full().grow(1.0).min_h(0.0).child(body))
+}
+
+/// Where the band has gone (the docked sidebar out): Back at the conversation's top left and its
+/// actions (Remind me, the steps up and down) at its top right, still as it scrolls under them.
+/// Close (×), bare: no key round it, a quiet fill under the pointer, as the sidebar's toggle.
+fn close_button(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("reader-close")
+        .role("button")
+        .label("Close")
+        .help(if f::touch() { String::new() } else { "Close".to_owned() })
+        .shortcut_hint("Esc".to_owned())
+        .size(f::target(), f::target())
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::CLOSE, 16.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Back, tx));
+    k.interactive(theme::craft::press(b))
+}
+
+/// The air between the page's top row of controls (Back, ×, the steps) and the tray's edges.
+const READER_TOP_IN: f32 = 10.0;
+
+/// `beside`: the list is beside it (Split view): a close (×) rather than Back, and no steps, the
+/// list they'd step through being there.
+pub(super) fn reader_top(s: &App, k: &Kit, beside: bool) -> Option<El> {
+    // In the list's place a conversation or a new message has its Back at its own top whether
+    // the band shows or not; beside the list (Split view) only where the band has gone.
+    if band_shown() > 0.0 && beside {
+        return None;
+    }
+    let mail = &s.mail;
+    let lead = if beside { close_button(k) } else { back_button(k, mail, true) };
+    let actions = if beside {
+        mail.split_key().filter(|_| !mail.composing_new()).and_then(|key| reader_actions_for(s, k, key, false))
+    } else {
+        reader_actions(s, k)
+    };
+    // The same air above, before and after its controls: Back in the page's top left corner and
+    // the steps in its top right, each `READER_TOP_IN` from the tray's edges. Where the window's
+    // sidebar button stands over the page (the band gone), Back comes after it.
+    let (_, reach) = TOP_ROW.get();
+    let start = if beside || reach == 0.0 { READER_TOP_IN } else { reach + 8.0 };
+    Some(
+        row()
+            .key("reader-top")
+            .w_full()
+            .h(f::target() + 2.0 * READER_TOP_IN)
+            .pl(start)
+            .pr(READER_TOP_IN)
+            .center_y()
+            .transition(rune::Transition::none())
+            .child(lead)
+            .child(el().grow(1.0).min_w(12.0).a11y_hidden())
+            .children(actions),
+    )
 }
 
 pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
@@ -765,8 +913,12 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     // One band over the list and the conversation alike, so what's in it stays put as a
     // conversation opens and closes (reading_band). First in the tree, for the keys, and
     // painted over the panes.
-    let band = if shown { reading_band(s, k, a, chrome) } else { list_band_for(s, k, a, chrome) };
-    let (head, _) = head(chrome.height);
+    // Reading or writing in the list's place keeps the list's band (the sidebar's button, the
+    // tabs, Compose and Search) where it was; Back and the steps are at the page's own top
+    // (reader_top).
+    let _ = reading_band;
+    let band = list_band_for(s, k, a, chrome);
+    let head = tray_top(chrome.height);
     let gutter = theme::depth::gutter();
     // The tray (tier 1): its ground and hairline, then what it holds, clipped a hair inside the
     // hairline so nothing in it (a day's heading held at the top, a designed message's own
@@ -777,7 +929,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     if shown {
         held = held.child(reader_pane(s, k, chrome));
     }
-    let main = el().key("main").w(a.main).h_full().min_w(0.0).child(band.absolute(0.0, 0.0).paint_order(1)).child(ground).child(held);
+    let main = el().key("main").w(a.main).h_full().min_w(0.0).children(band_over(band).map(|b| place_band(b, a.main, &s.mail).paint_order(1))).child(ground).child(held);
     // The canvas (tier 0) is the window's own fill (shell/mod.rs): the tray stands a gutter in
     // from its sides and foot, under the band.
     let split = row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).child(main);

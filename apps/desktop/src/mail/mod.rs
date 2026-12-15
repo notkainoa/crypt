@@ -16,6 +16,10 @@ pub mod shield;
 pub mod person;
 pub mod pick;
 pub mod strip;
+
+/// Every conversation reads as Cards (parts/thread.rs): Turns is no longer a choice in
+/// Settings, whatever an earlier one said; its code is kept.
+pub const CARDS_ONLY: bool = true;
 mod followup;
 pub mod quiet;
 pub mod know;
@@ -219,6 +223,9 @@ pub struct LabelFold {
     /// Every label shows (More labels was chosen).
     #[serde(default)]
     pub all: bool,
+    /// The sidebar's Labels (or Folders) row is open, its labels under it.
+    #[serde(default)]
+    pub section: bool,
     /// Labels pinned to the tabs, in the order they were.
     #[serde(default)]
     pub pinned: Vec<String>,
@@ -724,6 +731,9 @@ pub enum Event {
     OpenReply,
     CloseReply,
     ToggleMessage(String),
+    /// Fold an open message to its line (even the newest or an unread one), or open a folded one
+    /// (a press on its card's header, Cards).
+    FlipMessage(String),
     ToggleQuoted(String),
     /// The keyboard focus is inside message `.0` (a file row, a link in it).
     KeysIn(String),
@@ -915,6 +925,12 @@ pub enum Event {
     ToggleLabel(String),
     /// Show every label in the sidebar, or only those in use.
     ToggleAllLabels,
+    /// Open or close the sidebar's Labels (or Folders) row.
+    ToggleLabelSection,
+    /// Keep the sidebar open beside the list, or put it away.
+    ToggleSidebar,
+    /// Settings › Appearance › Sidebar: docked in the window (true), or a drawer.
+    SetSidebarDocked(bool),
     /// Escape, or "Clear": nothing picked.
     ClearPicks,
     /// A conversation by its account and ID, read (a server draft that couldn't be continued).
@@ -2583,6 +2599,9 @@ pub struct Mail {
     notice: Notice,
     reply: Reply,
     expanded: Vec<String>,
+    /// The message last opened or folded by hand: its card fades into its new shape (thread.rs),
+    /// where a conversation opening lands whole.
+    flipped: Option<String>,
     /// Messages the person folded by key (Enter or O on an open one).
     folded: Vec<String>,
     quoted: Vec<String>,
@@ -2743,6 +2762,10 @@ pub struct Mail {
     rows_window: Range<usize>,
     /// The right column, hidden by the person (it also hides in a narrow window).
     nav_hidden: bool,
+    /// The sidebar stays open beside the list.
+    sidebar_pinned: bool,
+    /// The sidebar is docked (a toggle), not a drawer.
+    sidebar_docked: bool,
     /// While the cursor moves, a preview shows what's on this computer and fetches nothing;
     /// once it has rested here (seconds on the frame clock), the preview fetches what's missing.
     preview_rests_at: Option<f64>,
@@ -3037,6 +3060,7 @@ impl Mail {
             notice: Notice::None,
             reply: Reply::Closed,
             expanded: Vec::new(),
+            flipped: None,
             folded: Vec::new(),
             quoted: Vec::new(),
             turn_originals: Vec::new(),
@@ -3117,6 +3141,8 @@ impl Mail {
             rows_sent: HashMap::new(),
             rows_window: 0..0,
             nav_hidden: false,
+            sidebar_pinned: false,
+            sidebar_docked: false,
             preview_rests_at: None,
             bundles: false,
             finder: None,
@@ -4057,6 +4083,25 @@ impl Mail {
         self.revs.list += 1;
     }
 
+    /// The sidebar stays open beside the list (sidebar::docked).
+    pub fn sidebar_pinned(&self) -> bool {
+        self.sidebar_pinned
+    }
+
+    pub fn set_sidebar_pinned(&mut self, on: bool) {
+        self.sidebar_pinned = on;
+    }
+
+    /// The sidebar is docked in the window, a toggle opening and closing it (Settings ›
+    /// Appearance › Sidebar), rather than a drawer that slides over the list.
+    pub fn sidebar_docked(&self) -> bool {
+        self.sidebar_docked
+    }
+
+    pub fn set_sidebar_docked(&mut self, on: bool) {
+        self.sidebar_docked = on;
+    }
+
     /// The person hid the right column.
     pub fn nav_hidden(&self) -> bool {
         self.nav_hidden
@@ -4077,7 +4122,7 @@ impl Mail {
         }
         let dir = &self.dir;
         match &self.route.scope {
-            MailScope::Inboxes if dir.accounts.len() > 1 => "All inboxes".into(),
+            MailScope::Inboxes if dir.accounts.len() > 1 => "Inbox".into(),
             MailScope::Mailbox(id) if id.as_str() == SCHEDULED_PLACE => crate::words::SCHEDULED.into(),
             MailScope::Mailbox(id) => match dir.mailbox(id) {
                 // An account's inbox by the account's name alone, as the sidebar names it ("jordan@…
@@ -4341,6 +4386,11 @@ impl Mail {
         Some(Effect::QuickLook { files: out, at: at?, part: format!("{message}/{part}") })
     }
 
+    /// Whether message `id` was the last one opened or folded by hand (its card fades in).
+    pub fn flipped(&self, id: &str) -> bool {
+        self.flipped.as_deref() == Some(id)
+    }
+
     pub fn is_expanded(&self, id: &str) -> bool {
         self.expanded.iter().any(|x| x == id)
     }
@@ -4352,7 +4402,11 @@ impl Mail {
         let id = &page.messages[index].header.id;
         // The newest, the one read first, every unread one, and what the person unfolded.
         // What the person folded stays folded, whatever else would open it.
-        !self.folded.contains(id) && (((page.total == n || self.reader.windowed) && index + 1 == n) || self.reader.focus.as_deref() == Some(id.as_str()) || self.was_unread(&page.messages[index]) || self.is_expanded(id))
+        // The engine's "read first" opens a message only where nothing is new (a search's hit in
+        // an old thread): with new mail, that's what's open and everything before it is folded.
+        let any_new = page.messages.iter().any(|m| self.was_unread(m));
+        let focus = self.reader.focus.as_deref() == Some(id.as_str()) && !any_new;
+        !self.folded.contains(id) && (((page.total == n || self.reader.windowed) && index + 1 == n) || focus || self.was_unread(&page.messages[index]) || self.is_expanded(id))
     }
     /// The invitation message m carries, as far as it's known (mail/invite.rs): the engine's
     /// facts for a debug build's samples, else main's few (a title, a time, a place).
@@ -5168,7 +5222,9 @@ impl Mail {
     /// person (no list, bulk or automated mail, nothing filed as a program's). Campaigns,
     /// newsletters, notifications and single messages read as they always have.
     pub fn turns(&self) -> bool {
-        if self.settings.reader != inbox_core::settings::ReaderStyle::Turns {
+        // Every conversation reads as its messages with their headers (thread.rs `page`): turns
+        // are off whatever the setting says, their code kept.
+        if CARDS_ONLY || self.settings.reader != inbox_core::settings::ReaderStyle::Turns {
             return false;
         }
         let Some(page) = self.reader.page.as_ref() else { return false };
@@ -5366,29 +5422,28 @@ impl Mail {
             Role::Other => Glyph::Folder,
         };
         let mut out = Vec::new();
+        // The account the sidebar's picker has chosen (the one the list is in): with several
+        // accounts, its own places stand in for the cross-account ones; with none chosen, All
+        // accounts, the cross-account places alone.
+        let current = dir.account_of(&self.route.scope).map(|a| a.info.id.clone());
+        let one_account = many && current.is_some();
         // Scheduled, only while something is: under Sent, its count a plain number as Drafts'.
         let waiting = self.scheduled().len();
         let mut scheduled = (waiting > 0).then(|| SwitchEntry { unread: waiting, ..entry(MailScope::Mailbox(m::MailboxId::new(SCHEDULED_PLACE.to_owned())), crate::words::SCHEDULED.to_owned(), Glyph::Scheduled) });
         // The cross-account places; a directory from before them falls back to inbox and starred.
-        if dir.unified.is_empty() {
-            out.push(SwitchEntry { unread: dir.shown_unread(&MailScope::Inboxes), strong: true, ..entry(MailScope::Inboxes, if many { "All inboxes".into() } else { "Inbox".into() }, Glyph::Inbox) });
+        if dir.unified.is_empty() && !one_account {
+            out.push(SwitchEntry { unread: dir.shown_unread(&MailScope::Inboxes), strong: true, ..entry(MailScope::Inboxes, "Inbox".into(), Glyph::Inbox) });
             out.push(entry(MailScope::Starred, "Starred".into(), Glyph::Starred));
         }
-        for (n, b) in dir.unified.iter().enumerate() {
+        for b in dir.unified.iter().filter(|_| !one_account) {
             let role = Role::of(&b.role);
-            // "All mail" is Gmail's place: with no Gmail account it isn't listed. One folder
-            // account shows its own Archive folder there instead (round 18: the special folders
-            // under their plain names); with several, each has its Archive among its own places.
-            if role == Role::All && !dir.any_labels() {
-                if !many
-                    && let Some(archive) = dir.accounts.first().and_then(|a| dir.boxes_of(&a.info.id).find(|x| !x.hidden && Role::of(&x.role) == Role::Archive))
-                {
-                    out.push(SwitchEntry { account: Some(archive.account.clone()), role: Some(Role::Archive), ..entry(scope_of(archive), nav_name(archive).to_owned(), Glyph::Archive) });
-                }
+            // No All mail: Archive stands for it in every kind of account (Gmail's All mail
+            // without its inbox, a folder account's Archive), so the sidebar reads the same.
+            if role == Role::All {
                 continue;
             }
             let label = match role {
-                Role::Inbox if many => "All inboxes".to_owned(),
+                Role::Inbox => "Inbox".to_owned(),
                 _ => nav_name(b).to_owned(),
             };
             let (unread, strong) = match role {
@@ -5396,34 +5451,50 @@ impl Mail {
                 Role::Drafts => (b.count.total, false),
                 _ => (0, false),
             };
-            out.push(SwitchEntry { role: Some(role), unread, strong, group_start: n == 2, ..entry(scope_of(b), label, glyph_of(role, false)) });
+            out.push(SwitchEntry { role: Some(role), unread, strong, ..entry(scope_of(b), label, glyph_of(role, false)) });
             if role == Role::Sent {
                 out.extend(scheduled.take());
             }
         }
         // No cross-account Sent to sit under: after the cross-account places.
-        out.extend(scheduled.take());
-        let current = dir.account_of(&self.route.scope).map(|a| a.info.id.clone());
+        if !one_account {
+            out.extend(scheduled.take());
+        }
         let mut labels_of: Vec<SwitchEntry> = Vec::new();
-        for (i, a) in dir.accounts.iter().enumerate() {
+        // Labels and folders show under the sidebar's Labels row while it's open (G L opens it).
+        let section = self.labels.section || self.all_labels;
+        for a in dir.accounts.iter() {
             let read_only = Rights::of(a).read_only();
             let id = a.info.id.clone();
             let labels = !dir::folders(a);
             let visible: Vec<&inbox_api::BoxInfo> = dir.boxes_of(&id).filter(|b| !b.hidden).collect();
             if many {
-                if let Some(inbox) = visible.iter().find(|b| Role::of(&b.role) == Role::Inbox) {
-                    out.push(SwitchEntry { account: Some(id.clone()), role: Some(Role::Inbox), unread: dir.shown_unread(&scope_of(inbox)), strong: true, group_start: i == 0, read_only, ..entry(scope_of(inbox), a.info.name.clone(), Glyph::Account) });
-                }
+                // Accounts aren't rows any more: the picker at the sidebar's top chooses one.
                 let open = current.as_deref() == Some(id.as_str());
-                if !open && !self.all_labels {
+                // All accounts: no account's own places; its labels only where every account's
+                // are shown (as before the picker).
+                if !open && (current.is_some() || !section) {
                     continue;
                 }
-                // The account in view opens to its own places, under its inbox.
+                // The chosen account's own places, where the cross-account ones stand for All
+                // accounts: its inbox first, then the rest in the engine's order.
+                if let Some(inbox) = visible.iter().find(|b| open && Role::of(&b.role) == Role::Inbox) {
+                    out.push(SwitchEntry { account: Some(id.clone()), role: Some(Role::Inbox), unread: dir.shown_unread(&scope_of(inbox)), strong: true, read_only, ..entry(scope_of(inbox), "Inbox".to_owned(), Glyph::Inbox) });
+                }
                 for b in visible.iter().filter(|b| open && !matches!(Role::of(&b.role), Role::Inbox | Role::Other)) {
                     let role = Role::of(&b.role);
                     let unread = if role == Role::Drafts { b.count.total } else { 0 };
-                    out.push(SwitchEntry { account: Some(id.clone()), role: Some(role), unread, read_only, depth: 1, ..entry(scope_of(b), nav_name(b).to_owned(), glyph_of(role, labels)) });
+                    out.push(SwitchEntry { account: Some(id.clone()), role: Some(role), unread, read_only, ..entry(scope_of(b), nav_name(b).to_owned(), glyph_of(role, labels)) });
+                    if role == Role::Sent {
+                        out.extend(scheduled.take());
+                    }
                 }
+                if open {
+                    out.extend(scheduled.take());
+                }
+            }
+            if !section {
+                continue;
             }
             // Gmail's are labels, every other account's folders (the glossary; round 18).
             let mut first = true;
@@ -5468,7 +5539,9 @@ impl Mail {
                     group_start: first,
                     read_only,
                     depth,
-                    group: first.then(|| crate::words::mailboxes_group(!labels, many.then_some(a.info.name.as_str()))),
+                    // Under the Labels row: each account's under its name in All accounts, none
+                    // where one account is chosen (the picker names it).
+                    group: (first && many && current.is_none()).then(|| a.info.name.clone()),
                     ..entry(scope_of(b), if b.name == REMINDERS { nav_name(b).to_owned() } else { leaf }, glyph_of(Role::Other, labels))
                 });
                 first = false;
@@ -5476,6 +5549,27 @@ impl Mail {
         }
         out.extend(labels_of);
         out
+    }
+
+    /// The sidebar's Labels row, where the accounts in view have labels or folders: its word
+    /// ("Labels", "Folders", or both where they're mixed) and whether it's open.
+    pub fn labels_section(&self) -> Option<(&'static str, bool)> {
+        use dir::Role;
+        let dir = &self.dir;
+        let current = dir.account_of(&self.route.scope).filter(|_| dir.accounts.len() > 1).map(|a| a.info.id.clone());
+        let mut kinds = (false, false);
+        for a in dir.accounts.iter().filter(|a| current.as_deref().is_none_or(|c| c == a.info.id)) {
+            if dir.boxes_of(&a.info.id).any(|b| !b.hidden && Role::of(&b.role) == Role::Other) {
+                if dir::folders(a) { kinds.1 = true } else { kinds.0 = true }
+            }
+        }
+        let word = match kinds {
+            (true, false) => "Labels",
+            (false, true) => "Folders",
+            (true, true) => "Labels & folders",
+            (false, false) => return None,
+        };
+        Some((word, self.labels.section || self.all_labels))
     }
 
     /// More than one tab is in sight.
@@ -8501,7 +8595,7 @@ impl Mail {
     }
 
     fn bodies_needed(&self, page: &ReaderPage) -> Vec<String> {
-        let turns_mode = self.settings.reader == inbox_core::settings::ReaderStyle::Turns && page.messages.len() >= 2;
+        let turns_mode = !CARDS_ONLY && self.settings.reader == inbox_core::settings::ReaderStyle::Turns && page.messages.len() >= 2;
         (0..page.messages.len())
             .filter(|&i| {
                 self.shows_in_full(page, i)
@@ -8880,6 +8974,8 @@ impl Mail {
     /// treats as reading it now (fetching its text first, and marking it read where the account
     /// allows); otherwise it's a preview (Shelf's cursor), which only reads what's there.
     fn open_reader(&mut self, key: Key, open: bool) {
+        // Another conversation lands whole: no card of it fades in.
+        self.flipped = None;
         // Opening a result reads it: the engine's word that it changed is this search's own.
         if let Some(f) = &mut self.finder {
             f.touched.insert(key.clone());
@@ -9822,6 +9918,29 @@ impl Mail {
                 self.labels.all = !self.labels.all;
                 fx.push(Effect::SavePanes);
             }
+            Event::SetSidebarDocked(on) => {
+                self.sidebar_docked = on;
+                // Docked, it comes out open: the choice shows what it does at once.
+                if on {
+                    self.sidebar_pinned = true;
+                }
+                self.revs.settings += 1;
+                fx.push(Effect::SavePanes);
+            }
+            Event::ToggleSidebar => {
+                // The sidebar slides from where it is now (sidebar::step lays the window out
+                // again each frame on the way).
+                crate::parts::sidebar::begin_slide(self, now);
+                self.sidebar_pinned = !self.sidebar_pinned;
+                if matches!(self.overlay, Overlay::Switcher { .. }) {
+                    self.set_overlay(Overlay::None);
+                }
+                fx.push(Effect::SavePanes);
+            }
+            Event::ToggleLabelSection => {
+                self.labels.section = !self.labels.section;
+                fx.push(Effect::SavePanes);
+            }
             Event::SetScope(scope) => {
                 // A label gone to is one in use: it keeps its place in the folded sidebar.
                 if let MailScope::Mailbox(id) = &scope
@@ -10252,6 +10371,7 @@ impl Mail {
                 }
             }
             Event::ToggleMessage(id) => {
+                self.flipped = Some(id.clone());
                 if self.folded.contains(&id) {
                     self.folded.retain(|x| *x != id);
                     if !self.expanded.contains(&id) {
@@ -10343,6 +10463,23 @@ impl Mail {
             Event::ToggleAll if self.turns() => {
                 self.set_overlay(Overlay::None);
                 self.turns_whole = !self.turns_whole;
+                self.revs.reader += 1;
+                self.want_bodies();
+            }
+            Event::FlipMessage(id) => {
+                self.flipped = Some(id.clone());
+                let open = self.reader.page.as_ref().and_then(|p| p.messages.iter().position(|m| m.header.id == id).map(|i| self.shows_in_full(p, i))).unwrap_or(false);
+                if open {
+                    self.expanded.retain(|x| *x != id);
+                    if !self.folded.contains(&id) {
+                        self.folded.push(id.clone());
+                    }
+                } else {
+                    self.folded.retain(|x| *x != id);
+                    if !self.expanded.contains(&id) {
+                        self.expanded.push(id.clone());
+                    }
+                }
                 self.revs.reader += 1;
                 self.want_bodies();
             }
@@ -10817,8 +10954,10 @@ impl Mail {
                     // Labels have no one place: the drawer, at the first of them.
                     let label = |m: &Self| crate::parts::sidebar::visible(m).into_iter().find(|n| m.switcher_entries().get(*n).is_some_and(|e| e.role == Some(dir::Role::Other)));
                     let first = label(self).or_else(|| {
-                        // No account in view: each account's, under its name.
+                        // Closed, or no account in view: the Labels row opens, each account's
+                        // under its name.
                         self.all_labels = true;
+                        self.labels.section = true;
                         label(self)
                     });
                     if let Some(active) = first {
@@ -13627,8 +13766,9 @@ pub fn nav_name(b: &inbox_api::BoxInfo) -> &str {
         "inbox" => "Inbox",
         "drafts" => "Drafts",
         "sent" => "Sent",
-        "all" => "All mail",
-        "archive" => "Done",
+        // Gmail's All mail lists what's out of the inbox here: its archive.
+        "all" => "Archive",
+        "archive" => "Archive",
         "junk" => "Spam",
         "trash" => "Trash",
         "flagged" => "Starred",

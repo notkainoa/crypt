@@ -261,7 +261,10 @@ impl View {
             NavigatorRule::Always => true,
             NavigatorRule::Optional => c.navigator.unwrap_or(spec.navigator),
         };
-        View { spec, density: c.density.unwrap_or(spec.density), reader, navigator }
+        // One density, Roomy, whatever a layout or an earlier choice says: it's no longer a
+        // setting.
+        let _ = c.density;
+        View { spec, density: Density::Roomy, reader, navigator }
     }
 }
 

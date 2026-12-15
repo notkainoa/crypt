@@ -13,7 +13,7 @@
 //! one Tab stop, the swatches included, moved through with the arrow keys, which pick as they
 //! go; Escape closes.
 
-use inbox_core::{Accent, Appearance, Density, PresetId, TextSize, Theme, ThemeId};
+use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
 use rune::{El, Span, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
@@ -165,7 +165,7 @@ fn this_mac<S: Host>(k: &Kit, mac: &MacState) -> El {
     use inbox_mac::{LoginItem, Permission};
     let mut c = col().key("mac-settings").w_full();
     c = c.child(heading(k, "mac-heading", crate::words::GENERAL));
-    c = c.child(setting(k, "notify", "New mail", mac_segments::<S, Notify>(k, "New mail", &Notify::ALL, mac.prefs.notify, Notify::name, MacChange::Notify)));
+    c = c.child(setting(k, "notify", "Notifications", mac_segments::<S, Notify>(k, "Notifications", &Notify::ALL, mac.prefs.notify, Notify::name, MacChange::Notify)));
     #[cfg(target_os = "macos")]
     if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
         c = c.child(mac_note::<S>(k, "notify-off", "Notifications for Crypt are off in System Settings.", Some(("Open System Settings", MacChange::OpenNotificationSettings))));
@@ -537,17 +537,14 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     body = body.child(setting(k, "mode", "Mode", segments::<S, Appearance>(k, "Mode", &Appearance::ALL, settings.appearance, Appearance::name, Event::SetAppearance)));
     body = body.child(theme_setting(k, themes::<S>(k, &settings.theme))).child(theme_notes::<S>(k));
     body = body.child(setting(k, "accent", "Accent", accents::<S>(k, settings.accent)));
-    body = body.child(setting(k, "density", "Density", segments::<S, Density>(k, "Density", &Density::ALL, view.density, Density::name, Event::SetDensity)));
+    // Density: always Roomy, no longer a setting.
     body = body.child(setting(k, "text-size", "Text size", text_sizes::<S>(k, settings.text_size)));
-    // How a conversation between people reads (parts/thread/turns.rs): turns, or every message
-    // with its header.
-    use inbox_core::settings::ReaderStyle;
-    let style = segments::<S, ReaderStyle>(k, "Conversations", &[ReaderStyle::Turns, ReaderStyle::Classic], settings.reader, |r| if r == ReaderStyle::Turns { "Turns" } else { "Classic" }, Event::SetReaderStyle);
-    body = body.child(setting(k, "conversations", "Conversations", style));
-    // How the window lays out the list and a conversation (shell/split.rs): Zen, or Split.
-    use inbox_core::settings::ViewLayout;
-    let layout = segments::<S, ViewLayout>(k, crate::words::VIEW, &ViewLayout::ALL, settings.view_layout, ViewLayout::name, Event::SetViewLayout);
-    body = body.child(setting(k, "view-layout", crate::words::VIEW, layout));
+    // Conversations read as Cards (parts/thread.rs), no longer a choice: Turns' code is kept
+    // (mail::CARDS_ONLY).
+    // The sidebar: a drawer over the list, or docked in the window with a toggle (parts/
+    // sidebar.rs), each drawn as it looks. (Zen or Split is no longer a choice: a conversation
+    // opens beside the list wherever the window has room.)
+    body = body.child(sidebar_setting::<S>(k, mail.sidebar_docked()));
     // How a conversation opens and closes (shell/turn.rs): a cut, or a cross-fade.
     use inbox_core::settings::OpenMotion;
     let opening = segments::<S, OpenMotion>(k, crate::words::OPENING, &OpenMotion::ALL, settings.open_motion, OpenMotion::name, Event::SetOpenMotion);
@@ -1181,4 +1178,126 @@ fn mail_links<S: Host>(k: &Kit, links: &inbox_mac::MailLinks) -> Option<El> {
         r = r.child(k.interactive(b));
     }
     Some(r)
+}
+
+/// Settings › Appearance › Sidebar: two cards, each a small drawing of the window as it looks
+/// that way, the chosen one ringed. Drawer: the band over the list, the folders sliding over it
+/// from the three lines. Docked: the sidebar beside the list with search and the inbox's tabs in
+/// it, the list up to the window's top.
+fn sidebar_setting<S: Host>(k: &Kit, docked: bool) -> El {
+    let i = theme::ink(k.dark);
+    let gap = 10.0;
+    let w = if theme::frame::phone() { control_w() } else { ((SHEET_W - 48.0 - gap) / 2.0).floor() };
+    let options = [(false, "Drawer", "Slides over your mail from ☰"), (true, "Docked", "Beside your mail, with search and tabs")];
+    let mut cards = row().key("sidebar-choices").w_full().gap(gap).role("radiogroup").label("Sidebar").focus_group();
+    for (at, (value, name, about)) in options.into_iter().enumerate() {
+        let on = docked == value;
+        let (font, color) = chosen_style(on);
+        let picture = if value { docked_picture(k, w - 16.0) } else { drawer_picture(k, w - 16.0) };
+        let mut c = col()
+            .key(format!("sidebar-{name}"))
+            .role("radio")
+            .label(format!("{name}: {about}"))
+            .checked(on)
+            .position_in_set(at + 1, 2)
+            .w(w)
+            .padding(8.0)
+            .gap(8.0)
+            .radius(12.0)
+            .border(1.0, i.edge)
+            .focusable(true)
+            .focus_selected(on)
+            .focus_ring(2.0, 0.0, i.accent)
+            .hover(i.hover)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(picture)
+            .child(col().px(2.0).gap(2.0).child(text(name).font(font).color(color).a11y_hidden()).child(text(about).font(ty::META).color(i.muted).wrap().w_full().a11y_hidden()))
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SetSidebarDocked(value), tx));
+        if on {
+            c = c.fill(i.chosen).border(1.5, i.accent);
+        }
+        cards = cards.child(k.interactive(c));
+    }
+    let i2 = theme::ink(k.dark);
+    col()
+        .key("sidebar-setting")
+        .w_full()
+        .px(24.0)
+        .py(8.0)
+        .gap(10.0)
+        .child(text("Sidebar").font(ty::CONTROL).color(i2.text).a11y_hidden())
+        .child(cards)
+}
+
+/// The tiny window both pictures share: the canvas, with what's on it.
+fn mini_window(k: &Kit, w: f32) -> El {
+    let i = theme::ink(k.dark);
+    el().w(w).h((w * 0.6).round()).radius(7.0).fill(i.canvas).border(1.0, i.edge).clip_rounded(7.0).a11y_hidden()
+}
+
+/// A line of a row in the pictures.
+fn mini_line(k: &Kit, x: f32, y: f32, w: f32, strong: bool) -> El {
+    let i = theme::ink(k.dark);
+    el().absolute(x, y).w(w).h(3.0).radius(1.5).fill(if strong { i.muted } else { i.rule })
+}
+
+fn mini_lights(k: &Kit) -> Vec<El> {
+    let _ = k;
+    ["#FF5F57", "#FEBC2E", "#28C840"].into_iter().filter_map(rune::color::hex).enumerate().map(|(n, c)| el().absolute(6.0 + n as f32 * 6.0, 6.0).size(4.0, 4.0).radius(2.0).fill(c)).collect()
+}
+
+/// Drawer: the band (☰, the tabs, search) over the list, and the folders' sheet over it.
+fn drawer_picture(k: &Kit, w: f32) -> El {
+    let i = theme::ink(k.dark);
+    let h = (w * 0.6).round();
+    let tray = el().absolute(5.0, 17.0).w(w - 10.0).h(h - 22.0).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
+    let mut rows = Vec::new();
+    for n in 0..5 {
+        let y = 26.0 + n as f32 * 11.0;
+        rows.push(mini_line(k, w * 0.36, y, w * 0.22, true));
+        rows.push(mini_line(k, w * 0.36, y + 4.5, w * 0.48, false));
+    }
+    let band = vec![
+        // ☰
+        el().absolute(26.0, 6.0).w(7.0).h(1.5).fill(i.muted),
+        el().absolute(26.0, 9.0).w(7.0).h(1.5).fill(i.muted),
+        el().absolute(26.0, 12.0).w(7.0).h(1.5).fill(i.muted),
+        // The tabs, centred, and search at the end.
+        el().absolute(w / 2.0 - 18.0, 5.0).w(36.0).h(8.0).radius(4.0).fill(i.well),
+        el().absolute(w / 2.0 - 17.0, 6.0).w(12.0).h(6.0).radius(3.0).fill(i.raised),
+        el().absolute(w - 34.0, 5.0).w(28.0).h(8.0).radius(4.0).fill(i.well),
+    ];
+    let sheet = el().absolute(7.0, 19.0).w(w * 0.3).h(h - 26.0).radius(5.0).fill(i.raised).border(1.0, i.edge).shadow(2.0, 8.0, rune::Color::BLACK.alpha(0.18));
+    let sheet_rows: Vec<El> = (0..5).map(|n| mini_line(k, 13.0, 27.0 + n as f32 * 8.0, w * 0.16 - if n % 2 == 1 { 6.0 } else { 0.0 }, n == 0)).collect();
+    mini_window(k, w).children(mini_lights(k)).children(band).child(tray).children(rows).child(sheet).children(sheet_rows)
+}
+
+/// Docked: the sidebar beside the list, search at its top and the tabs under Inbox; the list up
+/// to the window's top.
+fn docked_picture(k: &Kit, w: f32) -> El {
+    let i = theme::ink(k.dark);
+    let h = (w * 0.6).round();
+    let side = (w * 0.3).round();
+    let tray = el().absolute(side, 5.0).w(w - side - 5.0).h(h - 10.0).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
+    let mut rows = Vec::new();
+    for n in 0..6 {
+        let y = 12.0 + n as f32 * 11.0;
+        rows.push(mini_line(k, side + 8.0, y, w * 0.2, true));
+        rows.push(mini_line(k, side + 8.0, y + 4.5, w * 0.42, false));
+    }
+    let mut nav = vec![
+        // Search, then Inbox with its tabs along a hairline, then the rest.
+        el().absolute(6.0, 16.0).w(side - 12.0).h(8.0).radius(4.0).fill(i.well),
+        mini_line(k, 8.0, 30.0, side * 0.42, true),
+        el().absolute(9.5, 35.0).w(1.0).h(17.0).fill(i.rule),
+        el().absolute(12.0, 35.0).w(side - 18.0).h(6.0).radius(3.0).fill(i.hover),
+    ];
+    for (n, wd) in [0.34, 0.24, 0.28].iter().enumerate() {
+        nav.push(mini_line(k, 15.0, 36.5 + n as f32 * 6.0, side * wd, n == 0));
+    }
+    for n in 0..3 {
+        nav.push(mini_line(k, 8.0, 58.0 + n as f32 * 8.0, side * (0.4 - n as f32 * 0.05), false));
+    }
+    mini_window(k, w).children(mini_lights(k)).children(nav).child(tray).children(rows)
 }

@@ -14,7 +14,6 @@
 
 use std::cell::Cell;
 
-use inbox_core::settings::ViewLayout;
 
 use super::{Effect, Effects, Event, Item, Key, LAND_SECS, Mail, Overlay, Reply, Selection};
 
@@ -58,8 +57,9 @@ impl Mail {
     /// list. Search, the attachment browser, cleanup, the screener, Drafts and Scheduled take the
     /// whole window as they do in Zen.
     pub fn split_on(&self) -> bool {
-        self.settings.view_layout == ViewLayout::Split
-            && self.split.wide.get()
+        // Split is how a conversation reads whenever the window has room: the list is Zen's,
+        // full width, until a conversation is open (shell/split.rs `active`).
+        self.split.wide.get()
             && self.finder.is_none()
             && self.browse.place.is_none()
             && !self.cleaning()
@@ -108,9 +108,15 @@ impl Mail {
             return before;
         }
         before.hint = match event {
-            Event::Move(_) if !self.split.resting && self.overlay == Overlay::None => Hint::Choose,
+            // The keys step the conversation beside the list only while one is shown; on Zen's
+            // full-width list they move the cursor and nothing opens.
+            Event::Move(_) if !self.split.resting && self.overlay == Overlay::None && self.split.shown => Hint::Choose,
             Event::SplitShow(_) | Event::Activate(_) | Event::OpenCursor => Hint::Choose,
-            Event::Back if !matches!(self.selection, Selection::Reading { .. }) && self.overlay == Overlay::None && self.reply == Reply::Closed && !self.picking() => Hint::PutAway,
+            // Back from a conversation goes back to Zen's list, whether the keys were in it or not.
+            Event::Back if self.overlay == Overlay::None && self.reply == Reply::Closed && !self.picking() => Hint::PutAway,
+            // The tab already in view, pressed while a conversation is beside its list: back to
+            // that tab's list, as Back does (another tab goes to its own list anyway).
+            Event::SetTab(t) if self.split.shown && self.overlay == Overlay::None && self.reply == Reply::Closed && !self.picking() && self.splits_here() && self.page() == format!("split-{t}") => Hint::PutAway,
             _ => Hint::None,
         };
         before.apart = self.split_beside().filter(|k| !matches!(&self.selection, Selection::Cursor(Item::Thread(c)) if c == *k)).cloned();

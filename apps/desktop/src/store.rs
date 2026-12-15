@@ -41,6 +41,13 @@ pub struct Saved {
 pub struct Frame {
     #[serde(default)]
     pub nav_hidden: bool,
+    /// The sidebar stays open beside the list (sidebar::docked).
+    #[serde(default)]
+    pub sidebar: bool,
+    /// The sidebar is docked in the window (a toggle opens and closes it), not a drawer that
+    /// slides over the list.
+    #[serde(default)]
+    pub sidebar_docked: bool,
     /// Bundled mail collects into rows in the inbox.
     #[serde(default)]
     pub bundles: bool,

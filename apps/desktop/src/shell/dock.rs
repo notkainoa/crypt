@@ -48,10 +48,17 @@ pub fn shown(mail: &Mail) -> bool {
     *mail.overlay() == Overlay::None && (mail.split_on() || !super::zen::reading(mail)) && !mail.directory().none() && !mail.browsing()
 }
 
+/// Where a notice sits from the window's foot: centred on the line the floating search bar's
+/// middle was on.
+pub fn notice_foot() -> f32 {
+    FOOT + f::safe()[2] + ((HEIGHT - crate::parts::notice::HEIGHT) / 2.0).max(0.0)
+}
+
 /// How far the bar and the room round it reach up from the window's foot, for what else stands
 /// there (the notice) to keep clear of it.
 pub fn reach(mail: &Mail) -> f32 {
-    if shown(mail) { HEIGHT + FOOT } else { 0.0 }
+    // Only the picks' actions float there now; search moved to the band's end (search_bar).
+    if shown(mail) && mail.picking() { HEIGHT + FOOT } else { 0.0 }
 }
 
 /// The bar, centred over `region` (left edge, width) at the window's foot, for the window's top
@@ -73,9 +80,13 @@ pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
     let k = &kit;
     let content = match super::places::selection_bar(s, k) {
         Some(picks) => picks,
+        // At rest nothing floats at the foot (search is the band's, top right; notices take this
+        // place), unless a new version is ready to restart into.
         None => {
-            let update = crate::native::update_state(s) == crate::native::Update::Ready;
-            row().key("dock-rest").gap(4.0).center_y().transition(fade()).child(ask(k)).children(agents(k, mail)).children(update.then(|| restart(k)))
+            if crate::native::update_state(s) != crate::native::Update::Ready {
+                return None;
+            }
+            row().key("dock-rest").gap(4.0).center_y().transition(fade()).child(restart(k))
         }
     };
     let bar = row()
@@ -99,7 +110,43 @@ pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
     Some(if covered { room.inert().a11y_hidden() } else { room })
 }
 
+/// Search at the band's end, where the view key was: a well like the splits' track and search's
+/// field, "Search" and ⌘K in it, a press opening the command menu as the keys do. `compact`: a
+/// conversation's actions stand before it, so it gives them room.
+pub fn search_bar(k: &Kit, compact: bool) -> El {
+    let i = theme::ink(k.dark);
+    let words = "Search or run a command";
+    let hotkey = inbox_core::Hotkey::primary(inbox_core::Key::Char('k'));
+    let mut caps = row().key("band-search-caps").gap(3.0).center_y().a11y_hidden();
+    for cap in crate::keys::keycaps(&hotkey) {
+        caps = caps.child(keycap::chip(k, &cap));
+    }
+    let b = row()
+        .key("band-search")
+        .role("button")
+        .label(words)
+        .help(String::new())
+        .shortcut_hint(crate::keys::label(&hotkey))
+        .h(f::target())
+        .w(if compact { 150.0 } else { 220.0 })
+        .pl(10.0)
+        .pr(5.0)
+        .gap(8.0)
+        .center_y()
+        .radius(theme::craft::WELL)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
+        .child(text("Search").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+        .child(caps)
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleCommands, tx));
+    k.interactive(theme::craft::well(b, k.dark))
+}
+
 /// "Search or run a command", with ⌘K at its end: a press opens the command menu as the keys do.
+#[allow(dead_code)]
 fn ask(k: &Kit) -> El {
     let i = theme::ink(k.dark);
     let words = "Search or run a command";
@@ -165,6 +212,7 @@ fn restart(k: &Kit) -> El {
 /// The agents' commands (OpenCode) for the conversation under the keys, after a quiet rule: they
 /// were laid over the row's time under the pointer (parts/agents.rs `hover_buttons`). None
 /// while no row is under the keys, or no agent has a command for one.
+#[allow(dead_code)]
 fn agents(k: &Kit, mail: &Mail) -> Option<El> {
     if !mail.keys_driving() {
         return None;

@@ -613,6 +613,13 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
             }
         }
     }
+    // The sidebar's accounts, ⌘1 for All accounts and ⌘2 on for each in order (as its picker
+    // shows them).
+    for (n, scope, words, on) in account_choices(s) {
+        if let Some(digit) = char::from_digit(n as u32 + 1, 10).filter(|_| n < 9) {
+            out.push(Command { checked: Some(on), ..cmd(GoTo, words, Event::SetScope(scope), vec![Hotkey::primary(Key::Char(digit))]) });
+        }
+    }
     // The default layout's list is already all of the mailbox.
     if spec.all_view && !s.plain() {
         out.push(choice(GoTo, "All mail", Event::SetAll(true), s.route().all));
@@ -639,9 +646,7 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     if s.plain() {
         let bundles = if s.bundles() { "Turn bundles off" } else { "Turn bundles on" };
         out.push(cmd(Layout, bundles, Event::SetBundles(!s.bundles()), NO_KEYS));
-        // Zen or Split view: the one it would switch to (shell/split.rs).
-        let split = s.settings().view_layout == inbox_core::settings::ViewLayout::Split;
-        out.push(cmd(Layout, if split { w::TO_ZEN } else { w::TO_SPLIT }, Event::ToggleViewLayout, VIEW_LAYOUT));
+        // No Zen/Split switch: a conversation reads in Split whenever the window has room.
         // No right column to show or hide (shell/zen.rs, 2026-12-02).
     } else if spec.navigator_rule == NavigatorRule::Optional {
         let label = if view.navigator { "Hide sidebar" } else { "Show sidebar" };
@@ -651,9 +656,7 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     if !s.picking() && s.morning().is_some() {
         out.push(cmd(Layout, w::HIDE_BRIEF, Event::Know(super::know::KnowEvent::PutAway), NO_KEYS));
     }
-    for d in inbox_core::Density::ALL {
-        out.push(choice(Group::Density, d.name(), Event::SetDensity(d), view.density == d));
-    }
+    // Density is always Roomy: no choice of it here.
     let settings = s.settings();
     for a in inbox_core::Appearance::ALL {
         out.push(choice(Group::Appearance, a.name(), Event::SetAppearance(a), settings.appearance == a));
@@ -836,7 +839,7 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
         line("Starred", go('s')),
         line("Drafts", go('d')),
         line("Sent", go('t')),
-        line("All mail or Done", or(&go('e'), "G A")),
+        line("Archive", or(&go('e'), "G A")),
         line(w::REMINDERS, go('h')),
         line(w::SNIPPETS, go(';')),
         line("Spam", go('!')),
@@ -1490,4 +1493,22 @@ impl Mail {
             (key == Hotkey::plain(Key::Escape) && matches!(self.notice(), super::Notice::Shown { .. }) && !self.notice_covered()).then_some(Event::DismissNotice)
         })
     }
+}
+
+/// The accounts to switch between, in the sidebar picker's order: All accounts, then each
+/// account's inbox; with whether it's the one shown. None with a single account.
+pub fn account_choices(s: &Mail) -> Vec<(usize, MailScope, String, bool)> {
+    let dir = s.directory();
+    if dir.accounts.len() < 2 {
+        return Vec::new();
+    }
+    let here = dir.account_of(&s.route().scope).map(|a| a.info.id.clone());
+    let mut out = vec![(0, MailScope::Inboxes, "Show all accounts".to_owned(), here.is_none())];
+    for (i, a) in dir.accounts.iter().enumerate() {
+        if let Some(b) = dir.inbox_of(&a.info.id) {
+            let scope = MailScope::Mailbox(inbox_core::model::MailboxId::new(b.id.clone()));
+            out.push((i + 1, scope, format!("Show {}", a.info.name), here.as_deref() == Some(a.info.id.as_str())));
+        }
+    }
+    out
 }

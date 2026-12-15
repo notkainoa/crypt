@@ -22,9 +22,9 @@ impl Notify {
 
     pub fn name(self) -> &'static str {
         match self {
-            Notify::All => "All mail",
+            Notify::All => "Everything",
             Notify::People => "People",
-            Notify::Watched => "Watched only",
+            Notify::Watched => "Watched",
             Notify::Off => "Off",
         }
     }
