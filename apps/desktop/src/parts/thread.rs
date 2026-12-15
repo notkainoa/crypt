@@ -1078,7 +1078,32 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
     }
     let address = m.header.from.address.clone().unwrap_or_default();
     let face_key = if address.is_empty() { who.to_lowercase() } else { address.to_lowercase() };
-    r = r.child(turns::face(k, mail, account, &address, &inbox_core::format::initials(&face_name(mail, account, me, &who)), turns::hue_of(&face_key)));
+    // The face is part of the name: hovering either lights the name's pill, and a press on
+    // either opens the message with its details.
+    let who_key = format!("who-{}", m.header.id);
+    let who_tip = match m.header.from.address.as_deref().filter(|_| !me) {
+        Some(a) => format!("{who}\n{a}"),
+        None => who.clone(),
+    };
+    let open_details = {
+        let id = id.clone();
+        move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            s.send(Event::FlipMessage(id.clone()), tx);
+            if !s.mail().shows_details(&id) {
+                s.send(Event::ToggleDetails(id.clone()), tx);
+            }
+        }
+    };
+    r = r.child(
+        el().key("folded-face")
+            .child(turns::face(k, mail, account, &address, &inbox_core::format::initials(&face_name(mail, account, me, &who)), turns::hue_of(&face_key)))
+            .hover_group_shared(who_key.clone())
+            .help(who_tip.clone())
+            .cursor(rune::Cursor::Pointer)
+            .on_press_tx(open_details.clone())
+            .a11y_hidden(),
+    );
     // The keys' message: the cursor's fill, as the list's cursor row has.
     if at {
         r = r.fill(i.cursor);
@@ -1104,27 +1129,15 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
                 .pr(4.0)
                 .radius(theme::craft::CELL)
                 .hover(i.hover)
-                .hover_group()
+                .hover_group_shared(who_key)
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                .help(match m.header.from.address.as_deref().filter(|_| !me) {
-                    Some(a) => format!("{who}\n{a}"),
-                    None => who.clone(),
-                })
+                .help(who_tip)
                 .child(text(shown_who).font(name_font).color(if me { i.muted } else { i.text }).truncate().shrink().min_w(0.0).a11y_hidden())
                 .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(i.faint).group_color(i.muted).a11y_hidden())
                 .cursor(rune::Cursor::Pointer)
                 // A press on the name opens the message with its details (From, To, Subject,
                 // Date) showing, as the name of an open one does.
-                .on_press_tx({
-                    let id = id.clone();
-                    move |s: &mut S, tx: &mut Tx| {
-                        tx.instant();
-                        s.send(Event::FlipMessage(id.clone()), tx);
-                        if !s.mail().shows_details(&id) {
-                            s.send(Event::ToggleDetails(id.clone()), tx);
-                        }
-                    }
-                })
+                .on_press_tx(open_details)
                 .a11y_hidden(),
         )
         // A preview that would show only a few words (a narrow pane, large text) is left out
@@ -2432,7 +2445,7 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)
         .press(i.pressed)
-        .hover_group()
+        .hover_group_shared(format!("who-{}", h.id))
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .fill(if open { i.hover } else { rune::Color::TRANSPARENT })
@@ -2446,6 +2459,22 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     // Their face before the name, as Turns has it (Cards).
     let face_key = h.from.address.clone().map(|a| a.to_lowercase()).unwrap_or_else(|| who_said.to_lowercase());
     let face = turns::face(k, mail, &key.account, h.from.address.as_deref().unwrap_or(""), &inbox_core::format::initials(&face_name(mail, &key.account, me, &who_said)), turns::hue_of(&face_key));
+    // 12 from the face to the name, as on the folded line.
+    // The face is part of the name: hovering it lights the name's pill, and a press on it shows
+    // or hides the details as the name does.
+    let face_id = id.clone();
+    let face = el()
+        .key("face-toggle")
+        .child(face)
+        .mr(4.0)
+        .hover_group_shared(format!("who-{}", h.id))
+        .help(name_tip)
+        .cursor(rune::Cursor::Pointer)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            s.send(Event::ToggleDetails(face_id.clone()), tx);
+        })
+        .a11y_hidden();
     let mut name = row().gap(8.0).center_y().min_w(0.0).shrink().child(face).child(k.interactive(name_button));
     // Each message is a heading (who wrote it, whether it's new, the exact time), so a screen
     // reader moves message by message; its actions are beside the heading, not in it.
