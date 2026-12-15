@@ -2259,7 +2259,7 @@ fn fold_control<S: Host>(k: &Kit, id: &str, fold: Fold, open: bool) -> El {
         .center()
         .radius(6.0)
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(6.0).fill(i.hover).group_opacity(0.0, 1.0))
-        .child(icon(&MORE, 14.0).color(i.muted).group_color(i.text).a11y_hidden());
+        .child(icon(&MORE, 14.0).color(i.faint).group_color(i.text).a11y_hidden());
     let target_el = row()
         .key("quoted-toggle")
         .role("button")
@@ -2275,6 +2275,7 @@ fn fold_control<S: Host>(k: &Kit, id: &str, fold: Fold, open: bool) -> El {
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_group()
+        .cursor(rune::Cursor::Pointer)
         .child(glyph)
         // It opens in one frame, as an unfolding message does: nothing fades in over what moves.
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -4075,15 +4076,15 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // open, always shows. It waits as the keys step too: a page still drawing its body's loading
     // lines is a guess at its height, and a box under it would move when the body lands.
     let ready = page_ready(mail, html, key, look);
-    let show_bar = !composing && ready && !last_draft;
+    let show_bar = ready && (!last_draft || composing);
     let show_composer = can_reply && composing;
     // The page follows the cursor in the frame it moves: the title, sender and date from what
     // the list has, the body as soon as it's here (read and formatted ahead for the next ones).
     let shown_key = crate::mail::key_str(key);
     let room = notice_room(mail, &shown_key, composing);
     let line = look.body.line_height;
-    let draft_words = composer.outbox.draft_for(key).map(|d| d.fields.body.as_str());
-    let has_draft = mail.has_draft(key) || draft_words.is_some();
+    let draft_words = (!composing).then(|| composer.outbox.draft_for(key).map(|d| d.fields.body.as_str())).flatten();
+    let has_draft = !composing && (mail.has_draft(key) || draft_words.is_some());
     let can_remind = mail.can_remind(key);
     let can_archive = mail.rights(key).archive;
     let outgoing_list: Vec<_> = composer
@@ -4133,7 +4134,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             look,
             (show_bar && has_outgoing).then(|| reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, compact, look.measure)),
         ))
-        .children((show_bar && can_reply).then(|| crate::parts::chips::line::<S>(k, mail).map(|l| col().w_full().pt(SPACE).child(card_slot(look).0.px(INSET).child(l)))).flatten())
+        .children((!composing && show_bar && can_reply).then(|| crate::parts::chips::line::<S>(k, mail).map(|l| col().w_full().pt(SPACE).child(card_slot(look).0.px(INSET).child(l)))).flatten())
         .children(show_composer.then(|| {
             // The reply in a well cut into the page, as tall as its words (not down to the
             // pane's foot).
