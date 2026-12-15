@@ -105,7 +105,8 @@ fn focus_field<S: Host>(s: &mut S, f: Field) {
     for g in FIELDS {
         s.compose_edit(g).focused = g == f;
     }
-    if Field::RECIPIENTS.contains(&f) {
+    let is_fwd = s.composer().draft.as_ref().is_some_and(|d| d.mode == Mode::Forward);
+    if (is_fwd && matches!(f, Field::Cc | Field::Bcc | Field::Subject)) || (!is_fwd && Field::RECIPIENTS.contains(&f)) {
         open_recipients(s);
     }
 }
