@@ -278,7 +278,14 @@ pub fn conversation_menu(mail: &Mail, key: &inbox_api::Key) -> rune::PopupMenu {
         menu = menu.item(keyed(PopupItem::new("open", w::title(w::OPEN, false)), "enter")).separator();
     }
     if crate::compose::can_compose(mail.directory(), &key.account) != crate::compose::Can::No {
-        menu = menu.item(keyed(PopupItem::new("reply", w::title(w::REPLY, false)), "r")).item(keyed(PopupItem::new("reply-all", w::title(w::REPLY_ALL, false)), "a")).item(keyed(PopupItem::new("forward", w::title(w::FORWARD, false)), "f")).separator();
+        menu = menu.item(keyed(PopupItem::new("reply", w::title(w::REPLY, false)), "r"));
+        // Reply all only where it reaches someone Reply doesn't: from every message of the open
+        // conversation, else from the row (its senders and newest message's To and Cc).
+        let group = if mail.open_key() == Some(key) { crate::parts::thread::reaches_others(mail, key) } else { t.reply_all };
+        if group {
+            menu = menu.item(keyed(PopupItem::new("reply-all", w::title(w::REPLY_ALL, false)), "a"));
+        }
+        menu = menu.item(keyed(PopupItem::new("forward", w::title(w::FORWARD, false)), "f")).separator();
     }
     if rights.archive {
         menu = menu.item(keyed(PopupItem::new("archive", w::title(w::ARCHIVE, false)), "e"));

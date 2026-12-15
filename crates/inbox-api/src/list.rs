@@ -176,6 +176,14 @@ pub struct Summary {
     /// Watched by the user: new replies always notify even when general notifications are muted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watched: bool,
+    /// Reply all reaches someone Reply doesn't: more than one person besides the account's own
+    /// addresses among the senders and the newest message's To and Cc. True from an engine
+    /// that doesn't say, so Reply all stays offered.
+    #[serde(default = "offered")]
+    pub reply_all: bool,
+}
+fn offered() -> bool {
+    true
 }
 /// What the engine read of a fresh sign-in message beyond the row's own words: its link (https,
 /// on the sender's own domain) and when it says it stops working.

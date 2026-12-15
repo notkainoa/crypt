@@ -200,6 +200,12 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
     } else {
         a.from.iter().map(|p| person(p, true)).collect()
     };
+    // Everyone but the person among the senders and the newest message's To and Cc: Reply all
+    // reaches someone Reply doesn't when that's more than one.
+    let mut others: Vec<String> = a.from.iter().chain(&a.to).filter(|p| !mine(p)).filter_map(|p| p.address.as_deref()).map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect();
+    others.sort();
+    others.dedup();
+    let reply_all = others.len() > 1;
     people.truncate(8);
     let lead = people
         .iter()
@@ -239,6 +245,7 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
         signin,
         pinned,
         watched,
+        reply_all,
     })
 }
 #[allow(clippy::large_enum_variant, reason = "short-lived values of a list page, built and consumed once")]
