@@ -72,9 +72,17 @@ pub const FIND_FIELD_KEY: &str = "thread-find-field";
 /// The document's inner inset: text sits this far in from the column's edge, so folded rows
 /// and fills can reach past it without pulling anything out of line.
 const INSET: f32 = 12.0;
-/// How far a message's card (and a folded row's fill) reaches past the column's edge: with the
-/// inset, Superhuman's 2rem between a card's edge and its text (its card is 640 + 4rem wide).
+/// How far a message's card (and a folded row's fill) reaches past the column's edge (its card
+/// is 640 + 4rem wide, as Superhuman's).
 const CARD_BLEED: f32 = 20.0;
+/// From a card's (or a folded row's) side and bottom edges to its contents, so its text runs
+/// wider than the column it reaches past.
+const CARD_PAD: f32 = 20.0;
+/// A card's side padding when it reaches `reach` past the column: `CARD_PAD`, plus whatever a
+/// wide card reaches further than the usual bleed.
+fn card_pad(look: ReaderLook, reach: f32) -> f32 {
+    CARD_PAD + (reach - bleed(look, 0.0)).max(0.0)
+}
 
 /// The card's reach past the column for a pane this wide: `CARD_BLEED`, less where the margin
 /// beside the column is narrower than that and a little air.
@@ -1039,7 +1047,7 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
     let id = m.header.id.clone();
     let unread = mail.was_unread(m);
     let draft = is_draft(mail, m);
-    let h = 46.0;
+    let h = FOLDED_H;
     let name_w = (look.measure * 0.24).clamp(92.0, 168.0).round();
     // Read as a heading would be, message by message: who, whether it's new, when, how it starts.
     let start: String = m.header.preview.split_whitespace().take(14).collect::<Vec<_>>().join(" ");
@@ -1055,7 +1063,7 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
         .w(reach_width(look, reach))
         .h(h)
         .ml(-reach)
-        .px(INSET + reach)
+        .px(card_pad(look, reach))
         .gap(12.0)
         .center_y()
         // A card, as an open message is, one line high (Cards).
@@ -1066,7 +1074,7 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer);
     if unread {
-        r = r.child(unread_dot(k, h / 2.0 - 3.0).ml(INSET + reach));
+        r = r.child(unread_dot(k, h / 2.0 - 3.0).ml(card_pad(look, reach)));
     }
     let address = m.header.from.address.clone().unwrap_or_default();
     let face_key = if address.is_empty() { who.to_lowercase() } else { address.to_lowercase() };
@@ -1153,7 +1161,7 @@ fn more_row<S: Host>(k: &Kit, mail: &Mail, account: &str, hidden: &[&ReaderMessa
         .w(reach_width(look, bleed(look, 0.0)))
         .h(40.0)
         .ml(-bleed(look, 0.0))
-        .px(INSET + bleed(look, 0.0))
+        .px(CARD_PAD)
         .gap(12.0)
         .center_y()
         .radius(10.0)
@@ -2408,9 +2416,10 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
         .role("button")
         .label(if open { format!("{who_said}, hide details") } else { format!("{who_said}, show details") })
         .expanded(open)
-        .help(name_tip)
-        .h(look.sender.line_height + 8.0)
-        .my(-4.0)
+        .help(name_tip.clone())
+        // The folded line's pill: 28 high, so the name sits on the same pixel row.
+        .h(28.0)
+        .my(-3.5)
         .pl(8.0)
         .ml(-8.0)
         .pr(4.0)
@@ -2427,8 +2436,9 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .fill(if open { i.hover } else { rune::Color::TRANSPARENT })
-        .child(text(who).truncate().shrink().min_w(0.0).font(look.sender).color(if me { i.muted } else { i.text }).a11y_hidden())
-        .child(icon(if open { &glyphs::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.0).color(i.faint).group_color(i.muted).a11y_hidden())
+        // In the folded line's type, so the name doesn't change as the message opens.
+        .child(text(who).truncate().shrink().min_w(0.0).font(weight(reading::FOLDED, if me { 400.0 } else { 510.0 })).color(if me { i.muted } else { i.text }).a11y_hidden())
+        .child(icon(if open { &glyphs::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 10.0).color(i.faint).group_color(i.muted).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             s.send(Event::ToggleDetails(toggle_id.clone()), tx);
@@ -2536,8 +2546,11 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     // Each message is a heading (who wrote it and when), so a screen reader moves message by
     // message.
     // A press on the header (not its name, which opens the details) folds the message to its line.
+    // The newest message never folds, so its header takes no press.
     let fold_id = h.id.clone();
-    let top = row().key("header").w_full().gap(12.0).items_start().cursor(rune::Cursor::Pointer).on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::FlipMessage(fold_id.clone()), tx));
+    // Its first line centred where the folded line's middle is, from the card's top.
+    let top = row().key("header").w_full().gap(12.0).items_start().mt(FOLDED_H / 2.0 - MESSAGE_PAD - look.sender.line_height / 2.0);
+    let top = if mail.is_newest_id(&h.id) { top } else { top.cursor(rune::Cursor::Pointer).on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::FlipMessage(fold_id.clone()), tx)) };
     // The date in the list's short form ("9:16 PM", "Sat", "28 Nov"), as Superhuman's "JUN 13";
     // the exact time under the pointer and in the details.
     let when = mail.clock().list_date(h.date);
@@ -2550,7 +2563,7 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     // starts. A row of glyphs on every header beside the action line's was the densest thing
     // left at 640 wide.
     let folded = look.measure < reading::NARROW || name_room < look.sender.size * 0.58 * (who_said.chars().count().min(10) as f32);
-    let date = row().key("date").h(look.sender.line_height).center_y().help(exact(mail, h.date)).child(text(when).font(ty::UI).color(i.muted).a11y_hidden());
+    let date = row().key("date").h(look.sender.line_height).center_y().help(exact(mail, h.date)).child(text(when).font(ty::META).color(i.faint).a11y_hidden());
     // Who (and to whom, where there's room), then the recipients where there isn't, then the notes.
     let (beside, under) = if narrow { (None, to_el) } else { (to_el, None) };
     let first = row().w_full().gap(8.0).min_w(0.0).center_y().h(look.sender.line_height).child(name).children(beside);
@@ -3230,7 +3243,9 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
                 tx.live_only();
             }
         })
-        .child(header::<S>(k, mail, html, key, m, look, in_html));
+        // 12 under the header (the column's 8 and 4 more): with the body's leading, about 20 to
+        // the eye, as the card's edges are.
+        .child(header::<S>(k, mail, html, key, m, look, in_html).mb(4.0));
     // A sign of impersonation the engine found speaks first (parts/impostor.rs).
     if let Some(line) = crate::parts::impostor::line(k, m) {
         c = c.child(line);
@@ -3242,7 +3257,7 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
     }
     if mail.shows_details(&h.id) {
         // Out to the card's edges, its hairlines with it; its words on the text's edge.
-        let pad = INSET + bleed(look, 0.0);
+        let pad = CARD_PAD;
         c = c.child(details(k, mail, m, pad));
     }
     c.child(body)
@@ -3824,9 +3839,9 @@ fn full_card(_k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El
         .key(format!("card-{id}"))
         .w(reach_width(look, reach))
         .ml(-reach)
-        .px(INSET + reach)
+        .px(card_pad(look, reach))
         .pt(MESSAGE_PAD)
-        .pb(MESSAGE_PAD)
+        .pb(CARD_PAD)
         .radius(CARD_R)
         .fill(ground)
         .child(shown)
@@ -3842,6 +3857,9 @@ fn full_card(_k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El
 
 /// Above and below a message's words, inside its slot.
 const MESSAGE_PAD: f32 = 16.0;
+/// A folded message's line. An open message's face, name and date sit where they do on it, so
+/// opening or folding one moves nothing but its text.
+const FOLDED_H: f32 = 60.0;
 /// Between a message and what's next to it (folded ones, the next open one, the reply's foot):
 /// air, no line.
 const SPACE: f32 = 8.0;
@@ -3899,7 +3917,7 @@ fn has_copy(mail: &Mail, key: &Key, o: &crate::compose::Outgoing) -> bool {
 /// than the messages above it).
 pub(crate) fn card_slot(look: ReaderLook) -> (El, f32) {
     let reach = bleed(look, 0.0);
-    (row().w(reach_width(look, reach)).ml(-reach), INSET + reach)
+    (row().w(reach_width(look, reach)).ml(-reach), CARD_PAD)
 }
 
 /// One of the person's messages on its way (parts/compose.rs `outgoing`), drawn as the message
@@ -4117,10 +4135,13 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .fill(i.well)
             .stuck_reveal(16.0)
             .a11y_hidden();
+        // Its buttons on the cards' text edge: CARD_PAD in from a card that reaches the bleed past
+        // the column.
+        let text_x = CARD_PAD - bleed(look, 0.0);
         let mut dock = row()
             .key("reply-bar-dock")
-            .w((col_w - 2.0 * (INSET - PAD_X)).max(0.0))
-            .ml(INSET - PAD_X)
+            .w((col_w - 2.0 * (text_x - PAD_X)).max(0.0))
+            .ml(text_x - PAD_X)
             .px(PAD_X)
             .py(PAD_Y)
             .center_y()
@@ -4129,7 +4150,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .child(frost_well)
             .child(inner);
         dock = if docked_in_card {
-            dock.mt(-(BAR_H + MESSAGE_PAD + PAD_Y)).mb(MESSAGE_PAD - PAD_Y)
+            dock.mt(-(BAR_H + CARD_PAD + PAD_Y)).mb(CARD_PAD - PAD_Y)
         } else {
             dock.mt(SPACE + 6.0 - PAD_Y)
         };
