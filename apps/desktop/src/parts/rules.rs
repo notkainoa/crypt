@@ -427,9 +427,9 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32) -> El {
         row().w_full().px(24.0).child(
             col()
                 .w_full()
-                .min_h(56.0)
+                .min_h(44.0)
                 .px(12.0)
-                .py(8.0)
+                .py(12.0)
                 .radius(8.0)
                 .border(1.0, i.edge)
                 .fill(i.page)

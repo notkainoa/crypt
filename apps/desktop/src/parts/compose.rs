@@ -1369,7 +1369,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                     .gap(8.0)
                     .center_y()
                     .px(14.0)
-                    .py(10.0)
+                    .py(14.0)
                     .radius(8.0)
                     .focusable(true)
                     .focus_ring(2.0, 1.0, i.accent)
@@ -1450,7 +1450,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                     .border(1.0, card_edge)
                     .child(header_bar)
                     .child(el().w_full().h(1.0).fill(card_edge).a11y_hidden())
-                    .child(col().w_full().px(14.0).py(11.0).child(quote.min_h(3.0 * look.body.line_px()).animate_edit_layout()));
+                    .child(col().w_full().px(14.0).py(14.0).child(quote.min_h(3.0 * look.body.line_px()).animate_edit_layout()));
                 writing = writing.child(embed);
             } else {
                 let head = row()
@@ -1477,7 +1477,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                         .expanded(false)
                         .w_full()
                         .px(14.0)
-                        .py(11.0)
+                        .py(14.0)
                         .gap(5.0)
                         .radius(8.0)
                         .fill(card_fill)
@@ -1643,7 +1643,8 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         .key("compose-foot")
         .w_full()
         .pt(if short { 6.0 } else if card { 8.0 } else { 12.0 })
-        .pb(if short { 6.0 } else if card { 8.0 } else { 12.0 })
+        // 16 under the buttons in a card (with the well's 4, 20: the sides' inset).
+        .pb(if short { 6.0 } else if card { 16.0 } else { 12.0 })
         .gap(8.0)
         .fill(ground)
         .children((d.engine && c.later_open).then(|| later_row::<S>(k, mail, c)))

@@ -190,7 +190,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
                     s.send(Event::Snippet(Act::Edited), tx);
                 })
                 .dir_by_paragraph();
-            let boxed = |f: El, key: &str| col().key(key.to_owned()).w_full().px(12.0).py(8.0).radius(8.0).border(1.0, i.edge).fill(i.page).child(f);
+            let boxed = |f: El, key: &str| col().key(key.to_owned()).w_full().px(12.0).py(12.0).radius(8.0).border(1.0, i.edge).fill(i.page).child(f);
             item = item.child(
                 col().w_full().px(12.0).pt(4.0).pb(10.0).gap(8.0)
                     .child(boxed(name_field, "snippet-name-box"))

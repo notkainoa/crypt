@@ -961,7 +961,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                 // A signature in Arabic or Hebrew lines up on the right, paragraph by paragraph.
                 .dir_by_paragraph();
             // A well: where the signature is typed (theme::craft).
-            let boxed = col().w_full().px(12.0).py(8.0).radius(theme::craft::KEY).craft_well(k.dark).child(field);
+            let boxed = col().w_full().px(12.0).py(12.0).radius(theme::craft::KEY).craft_well(k.dark).child(field);
             let done = row()
                 .key(format!("signature-done-{key}"))
                 .role("button")
