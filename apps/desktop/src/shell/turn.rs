@@ -342,8 +342,9 @@ fn slot_at(e: El, order: usize) -> El {
     })
 }
 thread_local! {
-    /// The page last drawn, and the way the last turn went along the tabs.
-    static PAGE: RefCell<(String, i32)> = const { RefCell::new((String::new(), 1)) };
+    /// The page last drawn, the way the last turn went along the tabs or sidebar, and whether it
+    /// moved vertically (sidebar order) or horizontally (top-bar tabs).
+    static PAGE: RefCell<(String, i32, bool)> = const { RefCell::new((String::new(), 1, false)) };
     /// The page the frame last tended.
     static SHOWN: RefCell<String> = const { RefCell::new(String::new()) };
     /// Until when a tab's list lands whole, its key held down.
@@ -369,17 +370,44 @@ pub fn stepping(tx: &mut Tx) -> bool {
 /// How long after a repeat its tab's list still lands whole.
 const HELD_SECS: f64 = 0.15;
 
+/// Direction and axis (`(dir, vertical)`) for a page change from `last` to `page`.
+/// When the docked sidebar is open, navigation items are stacked top-to-bottom so every move
+/// between them slides vertically (`vertical = true`). When the sidebar is closed, switching
+/// between horizontal top-bar tabs slides horizontally (`vertical = false`), while switching
+/// to/from sidebar places (Starred, Archive, Trash, etc.) slides vertically in sidebar order.
+fn nav_step(mail: &crate::mail::Mail, last: &str, page: &str) -> Option<(i32, bool)> {
+    if last.is_empty() || last == page {
+        return None;
+    }
+    let sidebar_open = crate::parts::sidebar::docked(mail) && mail.sidebar_pinned();
+    if !sidebar_open {
+        let tabs = mail.tabs();
+        let at = |k: &str| tabs.iter().position(|t| t.key == k);
+        if let (Some(a), Some(b)) = (at(last), at(page))
+            && a != b
+        {
+            return Some((if b > a { 1 } else { -1 }, false));
+        }
+    }
+    let order = crate::parts::sidebar::page_order(mail);
+    let at = |k: &str| order.iter().position(|p| p == k);
+    if let (Some(a), Some(b)) = (at(last), at(page))
+        && a != b
+    {
+        return Some((if b > a { 1 } else { -1 }, true));
+    }
+    None
+}
+
 /// Each frame and each event: the page on screen changed (a tab's list landed, often in a frame
-/// no input caused, or a place or split was left at a press). From one tab to another the change
-/// moves (unless the key is held down), the page has its own scroll back and the keys are on its
-/// list, in the change that brings it.
+/// no input caused, or a place or split was left at a press). From one tab or sidebar place to
+/// another the change moves (unless the key is held down), the page has its own scroll back and
+/// the keys are on its list, in the change that brings it.
 pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
     let page = mail.page();
     let page = page.as_str();
     let Some(last) = SHOWN.with_borrow_mut(|s| (s != page).then(|| std::mem::replace(s, page.to_owned()))) else { return };
-    let tabs = mail.tabs();
-    let tab = |k: &str| tabs.iter().any(|t| t.key == k);
-    if tab(&last) && tab(page) && tx.clock() >= HELD_UNTIL.with(Cell::get) {
+    if nav_step(mail, &last, page).is_some() && tx.clock() >= HELD_UNTIL.with(Cell::get) {
         tx.animated();
     }
     // The keys stay with the list, or a split's results: the new page's, in the change that
@@ -397,22 +425,22 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
     }
 }
 
-/// A tab's page: whole the frame it lands, nudged in from the side its tab is on (`tabs`, the
-/// band's tabs' keys in order).
-pub fn page(page: &str, tabs: &[String], content: El) -> El {
-    let d = PAGE.with_borrow_mut(|(last, dir)| {
+/// A tab's or sidebar place's page: whole the frame it lands, nudged in horizontally from the
+/// side its top-bar tab is on when the sidebar is closed, or vertically matching the sidebar's
+/// top-to-bottom order when the sidebar is open or switching between sidebar places.
+pub fn page(mail: &crate::mail::Mail, page: &str, content: El) -> El {
+    let (d, vertical) = PAGE.with_borrow_mut(|(last, dir, vert)| {
         if last != page {
-            let at = |k: &str| tabs.iter().position(|t| t == k);
-            if let (Some(a), Some(b)) = (at(last), at(page))
-                && a != b
-            {
-                *dir = if b > a { 1 } else { -1 };
+            if let Some((new_dir, new_vert)) = nav_step(mail, last, page) {
+                *dir = new_dir;
+                *vert = new_vert;
             }
             page.clone_into(last);
         }
-        *dir as f32
+        (*dir as f32, *vert)
     });
-    content.key(format!("list-page-{page}")).transition(Transition::asymmetric(Transition::offset(d * TURN_BY, 0.0), Transition::none()).springs(SpringPair::new(TURN, Spring::NONE)))
+    let enter = if vertical { Transition::offset(0.0, d * TURN_BY) } else { Transition::offset(d * TURN_BY, 0.0) };
+    content.key(format!("list-page-{page}")).transition(Transition::asymmetric(enter, Transition::none()).springs(SpringPair::new(TURN, Spring::NONE)))
 }
 
 /// Where the pages are: the one left is gone the frame the next one lands, so the two never

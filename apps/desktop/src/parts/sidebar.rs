@@ -1272,6 +1272,52 @@ fn search<S: Host>(k: &Kit) -> El {
     k.interactive(theme::craft::well(b, k.dark))
 }
 
+/// Every sidebar destination's page key (`Mail::page`) in the exact top-to-bottom order shown
+/// in the sidebar: places first (with the inbox's splits directly under Inbox), then labels
+/// and folders under the Labels section. Used by `shell::turn` for vertical page transitions.
+pub fn page_order(mail: &Mail) -> Vec<String> {
+    let entries = mail.switcher_entries();
+    let mut top = Vec::new();
+    let mut labels = Vec::new();
+    let mut tabs_done = false;
+    let key_for = |scope: &MailScope| match scope {
+        MailScope::Mailbox(id) if mail.is_pinned(id.as_str()) => format!("pin-{}", id.as_str()),
+        _ => format!("place-{}-", scope.mailbox_id()),
+    };
+    for e in &entries {
+        if e.role == Some(crate::mail::dir::Role::Other) && e.id.is_some() {
+            labels.push(key_for(&e.scope));
+            continue;
+        }
+        let inbox = e.scope == MailScope::Inboxes || e.role == Some(crate::mail::dir::Role::Inbox);
+        top.push(key_for(&e.scope));
+        if e.scope == MailScope::Inboxes && mail.directory().accounts.len() == 1
+            && let Some(b) = mail.directory().inbox_of(&mail.directory().accounts[0].info.id)
+        {
+            top.push(format!("place-{}-", b.id));
+        }
+        if inbox && !tabs_done {
+            tabs_done = true;
+            top.push("split-inbox".to_owned());
+            let live: Vec<crate::mail::strip::Tabbed> = mail.tabs().into_iter().filter(|t| t.key.starts_with("split-") || t.key.starts_with("own-")).collect();
+            if live.is_empty() {
+                for s in inbox_core::views::PresetId::Splits.spec().sections {
+                    top.push(format!("split-{}", s.id));
+                }
+                for s in mail.own_splits() {
+                    top.push(format!("own-{}", s.id));
+                }
+            } else {
+                for t in live {
+                    top.push(t.key);
+                }
+            }
+        }
+    }
+    top.extend(labels);
+    top
+}
+
 /// The inbox's tabs under its row in the docked sidebar: its splits (Important, Feed, Other and
 /// the person's own), along a hairline as the labels are, the one in view marked. From another
 /// place they're the way back to that split. With whether one of them is where the list is.

@@ -663,9 +663,8 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     }
     // An account whose mail isn't coming in is a notice once, then its own line's (Mail::present,
     // app::tend_troubles): nothing between the band and the list moves it.
-    // The tab's page: what's under the band that belongs to the list on screen, the brief with it.
-    let tabs: Vec<String> = mail.tabs().into_iter().map(|t| t.key).collect();
-    let page = turn::page(&page, &tabs, crate::parts::brief::page(s, k, body));
+    // The tab's or place's page: what's under the band that belongs to the list on screen, the brief with it.
+    let page = turn::page(mail, &page, crate::parts::brief::page(s, k, body));
     // The main landmark: F6 goes from the list to the morning brief and the panes beside it, and
     // comes back to the list it left. The band stands over its top (view), in its own layer.
     let _ = chrome;
