@@ -3857,31 +3857,58 @@ fn earlier_row<S: Host>(k: &Kit, mail: &Mail, key: &Key) -> Option<El> {
 Some(k.interactive(b))
 }
 
-/// A message shown in full, straight on the page: no card, edge or corners of its own (Ryan,
-/// 2026-12-01: four surfaces fought, the page, the card's edge, its fill and the mail's own), its
-/// text on the column's text edges, its slot reaching `reach` past them. `after` something above
-/// it, a hairline between them; "New" over it where the person's new mail starts. No bar or other
-/// mark on the message the keys act on (no focus bars).
+/// A message shown in full: its card, lifted a step above the folded ones, standing in a second
+/// card behind it (the stack). The back card is the folded cards' ground (the person's own tint
+/// on their own messages), reaching `SHELL` past the front card, which sits exactly where a folded
+/// card would, so its text stays on the column's text edges and opening or folding a message moves
+/// nothing but its text. The front card is a shade lighter with a hairline catching the light.
+/// `after` something above it, air between them (the back card taking its share). A transparent
+/// `ground` (Turns) draws no card at all. No bar or other mark on the message the keys act on.
 #[allow(clippy::too_many_arguments)]
-fn full_card(_k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, foot: Option<El>, after: bool, ground: rune::Color) -> El {
-    let card = col()
+fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, foot: Option<El>, after: bool, ground: rune::Color) -> El {
+    let stacked = ground.a > 0.0;
+    // Where the margin beside the column is too narrow for the back card to reach past the
+    // front one, the front card steps in instead (its text staying put).
+    let out = if stacked { shell_reach(look, reach) } else { 0.0 };
+    let tuck = if stacked { SHELL - out } else { 0.0 };
+    let front = col()
         .key(format!("card-{id}"))
-        .w(reach_width(look, reach))
-        .ml(-reach)
-        .px(card_pad(look, reach))
+        .w(reach_width(look, reach) - 2.0 * tuck)
+        .px(card_pad(look, reach) - tuck)
         .pt(MESSAGE_PAD)
         .pb(CARD_PAD)
         .radius(CARD_R)
-        .fill(ground)
         .child(shown)
         .children(foot.map(|f| row().key("card-foot").w_full().pt(14.0).child(f)));
+    let card = if stacked {
+        col()
+            .key(format!("stack-{id}"))
+            .w(reach_width(look, reach) + 2.0 * out)
+            .ml(-reach - out)
+            .px(SHELL)
+            .py(SHELL)
+            .radius(CARD_R + SHELL)
+            .fill(ground)
+            .child(front.fill(card_lift(k.dark)).border(1.0, card_lift_edge(k.dark)))
+    } else {
+        front.ml(-reach).fill(ground)
+    };
     col()
         .key(format!("full-{id}"))
         .w_full()
         .children(marker)
-        .child(el().key(format!("rule-{id}")).h(if after { SPACE } else { 0.0 }).a11y_hidden())
+        .child(el().key(format!("rule-{id}")).h(if after { (SPACE - if stacked { SHELL } else { 0.0 }).max(0.0) } else { 0.0 }).a11y_hidden())
         .child(card)
         .hover_group()
+}
+
+/// How far an open message's back card shows round its front one (`full_card`).
+const SHELL: f32 = 4.0;
+/// How far the back card reaches past a front card that reaches `reach` past the column: `SHELL`,
+/// less where the margin beside the column hasn't the room.
+fn shell_reach(look: ReaderLook, reach: f32) -> f32 {
+    let (at, _) = column_edges(look, pane());
+    SHELL.min((at - reach - 4.0).max(0.0)).floor()
 }
 
 /// Above and below a message's words, inside its slot.
@@ -3922,6 +3949,15 @@ fn face_name(mail: &Mail, account: &str, me: bool, who: &str) -> String {
 }
 pub(crate) fn card_ink(dark: bool) -> rune::Color {
     if dark { rune::oklcha(0.86, 0.0, 0.0, 0.055) } else { rune::oklcha(0.45, 0.0, 0.0, 0.045) }
+}
+/// An open message's front card, over its back card's ground: a step lighter in dark, near the
+/// page's own white in light, so it reads as the card on top.
+fn card_lift(dark: bool) -> rune::Color {
+    if dark { rune::oklcha(0.9, 0.0, 0.0, 0.032) } else { rune::oklcha(1.0, 0.0, 0.0, 0.8) }
+}
+/// The front card's hairline: the light its edge catches.
+fn card_lift_edge(dark: bool) -> rune::Color {
+    if dark { rune::oklcha(0.95, 0.0, 0.0, 0.016) } else { rune::oklcha(0.45, 0.0, 0.0, 0.05) }
 }
 /// Under the pointer, a folded message's card a step stronger.
 fn card_hover(dark: bool) -> rune::Color {
@@ -4179,7 +4215,9 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .child(frost_well)
             .child(inner);
         dock = if docked_in_card {
-            dock.mt(-(BAR_H + CARD_PAD + PAD_Y)).mb(CARD_PAD - PAD_Y)
+            // Inside the front card, over its foot's slot: past the card's own bottom padding
+            // and the back card's edge under it.
+            dock.mt(-(BAR_H + CARD_PAD + SHELL + PAD_Y)).mb(CARD_PAD + SHELL - PAD_Y)
         } else {
             dock.mt(SPACE + 6.0 - PAD_Y)
         };
