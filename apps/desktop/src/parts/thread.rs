@@ -2651,13 +2651,19 @@ fn details(k: &Kit, mail: &Mail, m: &ReaderMessage, pad: f32) -> El {
         Some(a) => a.to_owned(),
         None => name.to_owned(),
     };
+    // The values in the folded messages' grey; their labels ("From:", "To:") a little darker
+    // than it, in either mode.
+    let label_ink = {
+        let [l, a, b, alpha] = i.muted.to_oklab();
+        rune::Color::from_oklab([l - 0.07, a, b, alpha])
+    };
     let line = |label: &str, value: String| {
         row()
             .w_full()
             .gap(14.0)
             .items_start()
-            .child(text(format!("{label}:")).font(ty::UI).color(i.muted).w(78.0).min_w(78.0))
-            .child(text(value).font(ty::UI).color(i.text).wrap().shrink().grow(1.0).selectable(true).selection_color(k.selection()))
+            .child(text(format!("{label}:")).font(ty::UI).color(label_ink).w(78.0).min_w(78.0))
+            .child(text(value).font(ty::UI).color(i.muted).wrap().shrink().grow(1.0).selectable(true).selection_color(k.selection()))
     };
     let list = |ps: Vec<(&str, Option<&str>)>| ps.into_iter().map(|(n, a)| full(n, a)).collect::<Vec<_>>().join(", ");
     let mut c = col().key("details").w_full().gap(10.0).py(16.0).selection_group(true).child(line("From", full(&h.from.name, h.from.address.as_deref())));
@@ -2686,7 +2692,10 @@ fn details(k: &Kit, mail: &Mail, m: &ReaderMessage, pad: f32) -> El {
     }
     // Between hairlines across the whole card (the caller reaches it out to the card's edges,
     // its words staying on the text's).
-    let rule = || el().w_full().h(1.0).fill(i.edge).a11y_hidden();
+    // At half the hairline's strength: the details are already in the quiet grey, so the rules
+    // only need to part them from the body, not frame them.
+    let rule_ink = rune::Color { a: i.edge.a * 0.5, ..i.edge };
+    let rule = || el().w_full().h(1.0).fill(rule_ink).a11y_hidden();
     col().key("details-frame").self_stretch().mx(-pad).my(6.0).child(rule()).child(c.px(pad).child(line("Date", exact(mail, h.date)))).child(rule())
 }
 
