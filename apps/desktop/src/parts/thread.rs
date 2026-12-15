@@ -4094,19 +4094,31 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // all while its hold lasts: no title over loading lines in the first frame.
     let unseen = !ready && !composing && !mail.reader_stepped() && (mail.reader_holding() || mail.reader_holding_local()) && mail.reader().failed.is_none();
     let (_, col_w) = column_edges(look, pane);
+    const FROST_BLUR: f32 = 20.0;
     let sticky_bar = show_bar.then(|| {
         const PAD_X: f32 = 10.0;
         const PAD_Y: f32 = 8.0;
         const BAR_H: f32 = 30.0;
+        let i = theme::ink(k.dark);
         let inner = reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, look.measure);
-        // Floating pill surface that stays completely invisible while docked inside the last card
-        // (`shift == 0`), fading in smoothly over the first 16pt once stuck to the viewport bottom.
-        let float_bg = theme::depth::float(
-            el().key("reply-bar-float").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).a11y_hidden(),
-            k.dark,
-            theme::depth::FLOAT,
-        )
-        .stuck_reveal(16.0);
+        // Borderless frosted pill matching the sticky compose card (~40% pass-through, blur 20):
+        // stays completely invisible while docked inside the last card (`shift == 0`), fading in
+        // smoothly over the first 16pt once stuck to the viewport bottom.
+        let frost_back = el()
+            .key("reply-bar-back")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(CARD_R)
+            .fill(i.page.alpha(if k.dark { 0.375 } else { 0.58 }))
+            .backdrop_blur(FROST_BLUR)
+            .stuck_reveal(16.0)
+            .a11y_hidden();
+        let frost_well = el()
+            .key("reply-bar-well")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(CARD_R)
+            .fill(i.well)
+            .stuck_reveal(16.0)
+            .a11y_hidden();
         let mut dock = row()
             .key("reply-bar-dock")
             .w((col_w - 2.0 * (INSET - PAD_X)).max(0.0))
@@ -4115,7 +4127,8 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .py(PAD_Y)
             .center_y()
             .on_press(|_: &mut S| {})
-            .child(float_bg)
+            .child(frost_back)
+            .child(frost_well)
             .child(inner);
         dock = if docked_in_card {
             dock.mt(-(BAR_H + MESSAGE_PAD + PAD_Y)).mb(MESSAGE_PAD - PAD_Y)
@@ -4128,7 +4141,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     });
     let sticky_composer = show_composer.then(|| {
         let i = theme::ink(k.dark);
-        // Translucent `i.page` backing + borderless `i.well` (~30% pass-through, blur 15):
+        // Translucent `i.page` backing + borderless `i.well` (~30% pass-through, blur 20):
         // composites to the exact same solid tone over bare `i.page` at rest, while cards
         // scrolling behind gently frost through.
         let back = el()
@@ -4136,7 +4149,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .radius(CARD_R)
             .fill(i.page.alpha(if k.dark { 0.53 } else { 0.68 }))
-            .backdrop_blur(15.0)
+            .backdrop_blur(FROST_BLUR)
             .a11y_hidden();
         let well = col()
             .key("reply-well")
@@ -4283,9 +4296,10 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         })
         // Text arriving above what's on screen doesn't move it.
         .scroll_anchor()
-        // While composing, keep the scroll layer's full height at alpha=1 (no bottom fade) so
-        // `backdrop_blur` on the sticky compose card never averages transparent edge pixels.
-        .scroll_edge_fade(if show_composer { 0.0 } else { 24.0 })
+        // Keep the scroll layer's full height at alpha=1 (no bottom fade) whenever a frosted
+        // sticky surface (compose card or bottom action bar) is present, so `backdrop_blur`
+        // never averages transparent edge pixels.
+        .scroll_edge_fade(if show_composer || show_bar { 0.0 } else { 24.0 })
         // One conversation's page, keyed by it: moving to another (J and K over the list, a
         // preview becoming the next) is a cut, with nothing of the last one fading over the
         // new one, nothing under its title springing, at any key-repeat rate.
