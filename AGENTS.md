@@ -2,6 +2,10 @@
 
 This repo is **Aplos Mail**, forked from Crypt (`origin` is upstream `anomalyco/crypt`; `fork` is `notkainoa/crypt`, main fork branch `aplos`). Never push fork work to `origin`.
 
+## Product Direction
+
+We are turning this fork into our own **Aplos Mail** client, not trying to stay visually identical to upstream Crypt. Treat upstream UI comments and layout rules as historical context rather than untouchable constraints when redesigning features, while continuing to build on Rune's design tokens (`theme::ink`, `theme::depth`, `theme::craft`) so the UI stays cohesive.
+
 ## Fast Dev Builds & Live Relaunch
 
 Do **not** run a plain `cargo build` or `cargo run` into a worktree-local `target/` directory—that triggers a multi-minute cold build and duplicates ~6+ GB per worktree.
@@ -21,9 +25,28 @@ For manual `cargo` commands (tests, checks, etc.), keep using the shared cache:
 
 ```sh
 CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo check -p inbox-desktop
-CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo test -p inbox-desktop
+CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo test -p inbox-desktop --lib
 ```
 
 ### Rules for Dev Runs
 - **Profile guard (`apps/desktop/src/guard.rs`):** Dev builds refuse to open the user's real mail profile unless `INBOX_PROFILE`, `RUNE_DIRS_ROOT`, or `INBOX_REAL_PROFILE=1` is set. Default to the isolated demo profile (`./scripts/dev-relaunch.sh`). Only pass `REAL=1` if the user explicitly asks to run against their real profile.
 - **Skip release packaging:** Do not run `scripts/bundle-mac.sh` for normal UI/dev iteration.
+
+## Iteration & Git Workflow
+
+- **UI exploration:** When testing layout or visual directions, show side-by-side comparisons before locking in a choice, then iterate live with `./scripts/dev-relaunch.sh`.
+- **Verification & commits:** Run `CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo test -p inbox-desktop --lib` before committing. Split work into clean, focused commits rather than one giant commit, and push fork work to `fork` (e.g., `git push fork HEAD:aplos`).
+
+## Desktop UI Map
+
+- `apps/desktop/src/parts/thread.rs` — thread reader, message cards, quote folds, sticky bottom action bar & frosted compose dock
+- `apps/desktop/src/parts/compose.rs` — inline Reply / Reply all / Forward composer, recipient rows, forward preview & quote editor
+- `apps/desktop/src/shell/zen.rs` — main layout shell and tray chrome
+- `apps/desktop/src/theme.rs` — color tokens (`theme::ink`), depth layers (`theme::depth`), and `craft` helpers
+- `apps/desktop/src/app.rs` — app state, draft lifecycle, scroll/glide triggers
+
+## Rune UI Gotchas
+
+- **`backdrop_blur` inside isolated layers (`clip_rounded` / `scroll_edge_fade`):** Any offscreen layer cleared to transparent (`alpha = 0`) causes `backdrop_blur` to leak sharp text through as a bloom. Paint an opaque `.fill(i.page)` *inside* the isolated layer (e.g., on `conversation-*`, not outside on `viewport`) and avoid overlapping `scroll_edge_fade` with blurred sticky surfaces. `backdrop_blur(sigma)` takes points, not a percentage.
+- **Timed UI transitions (`Instant::now()`):** When temporarily altering layout during a timed glide (such as disarming `sticky_bottom` while scrolling to bottom), schedule `tx.wake_at(...)` so `view()` re-runs once the timer elapses.
+- **Tooltips with shortcuts:** `.help("Reply all").shortcut_hint("A")` renders the shortcut keycap automatically—do not repeat `(A)` inside `.help(...)`.
