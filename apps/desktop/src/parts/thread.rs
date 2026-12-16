@@ -3863,7 +3863,8 @@ Some(k.interactive(b))
 /// its card a shade lighter with a hairline catching the light, standing in a second card behind
 /// it (the stack) on the ground, reaching `SHELL` past it. The front card sits exactly where a
 /// folded card would, so opening or folding a message moves nothing but its text. `after`
-/// something above it, air between them (the back card taking its share). A transparent `ground`
+/// something above it, the same air between them as between any two cards, measured from the
+/// back card's edge. A transparent `ground`
 /// (Turns) draws no card at all. No bar or other mark on the message the keys act on.
 #[allow(clippy::too_many_arguments)]
 fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, foot: Option<El>, after: bool, ground: rune::Color, new: bool) -> El {
@@ -3898,7 +3899,7 @@ fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>
         .key(format!("full-{id}"))
         .w_full()
         .children(marker)
-        .child(el().key(format!("rule-{id}")).h(if after { (SPACE - if stacked { SHELL } else { 0.0 }).max(0.0) } else { 0.0 }).a11y_hidden())
+        .child(el().key(format!("rule-{id}")).h(if after { SPACE } else { 0.0 }).a11y_hidden())
         .child(card)
         .hover_group()
 }
@@ -4157,19 +4158,19 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .is_some_and(|m| is_me(mail, m));
     let group = reaches_others(mail, key);
     let whole = crate::mail::key_str(key);
-    let has_last_open = mail
-        .reader()
-        .page
-        .as_ref()
-        .filter(|p| p.key == *key)
-        .is_some_and(|p| {
-            p.messages
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, m)| !(composing && is_draft(mail, m)))
-                .is_some_and(|(idx, _)| mail.shows_in_full(p, idx))
-        });
+    let last_open = mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| {
+        p.messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| !(composing && is_draft(mail, m)))
+            .filter(|(idx, _)| mail.shows_in_full(p, *idx))
+            .map(|(_, m)| m)
+    });
+    let has_last_open = last_open.is_some();
+    // The card the bar docks in stands in a back card (a new message's, `full_card`): the bar
+    // sits that much higher, inside the front card.
+    let shell = if !has_outgoing && last_open.is_some_and(|m| mail.was_unread(m)) { SHELL } else { 0.0 };
     let docked_in_card = has_outgoing || (shield::failed(&whole).is_none() && has_last_open);
     let messages_v = hash64(&(&version, show_bar && !has_outgoing && docked_in_card));
     // A first open (launch, or the reader opening from nothing) shows its page whole or not at
@@ -4218,7 +4219,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         dock = if docked_in_card {
             // Inside the front card, over its foot's slot: past the card's own bottom padding
             // and the back card's edge under it.
-            dock.mt(-(BAR_H + CARD_PAD + SHELL + PAD_Y)).mb(CARD_PAD + SHELL - PAD_Y)
+            dock.mt(-(BAR_H + CARD_PAD + shell + PAD_Y)).mb(CARD_PAD + shell - PAD_Y)
         } else {
             dock.mt(SPACE + 6.0 - PAD_Y)
         };
