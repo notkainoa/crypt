@@ -151,12 +151,13 @@ fn capabilities(k: &Kit, connected: bool) -> El {
         .px(20.0)
         .pt(2.0)
         .pb(10.0)
-        .gap(8.0);
+        .gap(8.0)
+        .flex_wrap();
     for (glyph, title, detail) in items {
         let tile = col()
             .grow(1.0)
             .shrink()
-            .min_w(0.0)
+            .min_w(140.0)
             .px(12.0)
             .py(10.0)
             .gap(4.0)
