@@ -35,7 +35,7 @@ use crate::mail::quote::{self, Block, Fold, Kind, Split};
 use crate::mail::{Event, Mail, Reply, files, has_html};
 use crate::parts::actions;
 use crate::mail::shield;
-use crate::parts::{keycap, notice};
+use crate::parts::{keycap, notice, tooltip};
 use crate::theme::{self, reading, ty, weight};
 
 /// A conversation between people as turns (the default; `Mail::turns`).
@@ -437,7 +437,7 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
                     .center()
                     .role("button")
                     .label(format!("{name}, {}, picture", file_size(a.size)))
-                    .help(format!("{name}: Space or a click shows it"))
+                    .help(tooltip::unless_touch(tooltip::with_keys(&name, ["Space"])))
                     .focusable(true)
                     .focus_ring(2.0, 1.0, i.accent)
                     .hover_group()
@@ -596,7 +596,6 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
         if opens {
             r = r
                 .role("button")
-                .help(format!("Open {}", file_name(&a.name, a.original_name.as_deref())))
                 .focusable(true)
                 .focus_ring(2.0, 1.0, i.accent)
                 .hover_group()
@@ -695,7 +694,8 @@ fn small_button<S: Host>(k: &Kit, key: String, glyph: &'static Icon, word: Optio
         .key(key)
         .role("button")
         .label(label.clone())
-        .help(label)
+        // Its word says what it does; a glyph alone has its name in the tooltip.
+        .help(if word.is_some() { String::new() } else { tooltip::unless_touch(label) })
         .h(28.0)
         .min_w(28.0)
         .px(if word.is_some() { 8.0 } else { 0.0 })
@@ -940,9 +940,9 @@ fn invite<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: Rea
                                     true
                                 }
                             })
-                            .child(invite_button::<S>(k, format!("invite-accept-{id}"), "Accept", format!("Accept {title}"), Some("Accept (Y)".into()), Event::AnswerInvitation(id.clone(), Partstat::Accepted)))
-                            .child(invite_button::<S>(k, format!("invite-maybe-{id}"), "Maybe", format!("Answer maybe to {title}"), Some("Maybe (M)".into()), Event::AnswerInvitation(id.clone(), Partstat::Tentative)))
-                            .child(invite_button::<S>(k, format!("invite-decline-{id}"), "Decline", format!("Decline {title}"), Some("Decline (D)".into()), Event::AnswerInvitation(id.clone(), Partstat::Declined))),
+                            .child(invite_button::<S>(k, format!("invite-accept-{id}"), "Accept", format!("Accept {title}"), Some(tooltip::keys(["Y"])), Event::AnswerInvitation(id.clone(), Partstat::Accepted)))
+                            .child(invite_button::<S>(k, format!("invite-maybe-{id}"), "Maybe", format!("Answer maybe to {title}"), Some(tooltip::keys(["M"])), Event::AnswerInvitation(id.clone(), Partstat::Tentative)))
+                            .child(invite_button::<S>(k, format!("invite-decline-{id}"), "Decline", format!("Decline {title}"), Some(tooltip::keys(["D"])), Event::AnswerInvitation(id.clone(), Partstat::Declined))),
                     )
             }
         })
@@ -1082,8 +1082,9 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
     // either opens the message with its details.
     let who_key = format!("who-{}", m.header.id);
     let who_tip = match m.header.from.address.as_deref().filter(|_| !me) {
-        Some(a) => format!("{who}\n{a}"),
-        None => who.clone(),
+        // Only the address behind the name: the name is what the pointer is on.
+        Some(a) => a.to_owned(),
+        None => String::new(),
     };
     let open_details = {
         let id = id.clone();
@@ -2413,15 +2414,12 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     // beside it are silent text. The address is under the pointer on the name and in the
     // details, as Superhuman keeps its header to who and when (part 1's superhuman.md).
     let address = if me { own_address(mail, &key.account, m) } else { h.from.address.clone().filter(|a| !h.from.name.trim().is_empty() && *a != h.from.name) };
-    let name_help = match address.as_deref().filter(|_| !me) {
-        Some(a) => format!("{who_said} <{a}>"),
-        None => who_said.clone(),
-    };
     // The name and a chevron, one control: under the pointer a quiet pill and the name with its
     // address; a press opens the message's details (From, To, Subject, Date) under it.
     let name_tip = match address.as_deref().filter(|_| !me) {
-        Some(a) => format!("{who_said}\n{a}"),
-        None => name_help.clone(),
+        // Only the address behind the name: the name is what the pointer is on.
+        Some(a) => a.to_owned(),
+        None => String::new(),
     };
     let toggle_id = id.clone();
     let name_button = row()
@@ -2829,12 +2827,12 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
             });
         k.interactive(b)
     };
-    let button = |name: &str, glyph: &'static Icon, label: String, event: Event| {
+    let button = |name: &str, glyph: &'static Icon, label: String, tip: &str, event: Event| {
         let b = row()
             .key(format!("msg-{name}"))
             .role("button")
-            .label(label.clone())
-            .help(label)
+            .label(label)
+            .help(tooltip::unless_touch(tip.to_owned()))
             .size(32.0, 30.0)
             .center()
             .radius(theme::craft::CELL)
@@ -2852,11 +2850,11 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
         return r.child(more);
     }
     if mail.directory().rights(&key.account).reply {
-        r = r.child(button("reply", &icons::REPLY, "Reply to this message".to_owned(), Event::ReplyTo(id.clone(), Mode::Reply)));
+        r = r.child(button("reply", &icons::REPLY, "Reply to this message".to_owned(), "Reply", Event::ReplyTo(id.clone(), Mode::Reply)));
         if m.header.to.len() + m.header.cc.len() > 1 {
-            r = r.child(button("reply-all", &actions::REPLY_ALL, "Reply all to this message".to_owned(), Event::ReplyTo(id.clone(), Mode::ReplyAll)));
+            r = r.child(button("reply-all", &actions::REPLY_ALL, "Reply all to this message".to_owned(), "Reply all", Event::ReplyTo(id.clone(), Mode::ReplyAll)));
         }
-        r = r.child(button("forward", &FORWARD, "Forward this message".to_owned(), Event::ReplyTo(id.clone(), Mode::Forward)));
+        r = r.child(button("forward", &FORWARD, "Forward this message".to_owned(), "Forward", Event::ReplyTo(id.clone(), Mode::Forward)));
     }
     r.child(more)
 }
@@ -3467,8 +3465,8 @@ fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_dra
         let mut b = row()
             .key("reply-closed")
             .role("button")
+            // It shows its word and its key: no tooltip.
             .label(spoken.clone())
-            .help(spoken)
             .shortcut_hint("R")
             .h(30.0)
             .pl(10.0)
@@ -3515,7 +3513,8 @@ fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_dra
             .key(id.to_owned())
             .role("button")
             .label(label.to_owned())
-            .help(label.to_owned())
+            .help(tooltip::unless_touch(tooltip::with_keys(label, [hint])))
+            .help_above()
             .shortcut_hint(hint)
             .size(30.0, 30.0)
             .center()
@@ -3542,7 +3541,8 @@ fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_dra
             .key(REPLY_MORE)
             .role("button")
             .label("More actions")
-            .help("More actions")
+            .help(tooltip::unless_touch("More".to_owned()))
+            .help_above()
             .size(30.0, 30.0)
             .center()
             .radius(theme::craft::CELL)
@@ -3667,7 +3667,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     // Past four lines (a subject hundreds of characters long) it ends with an ellipsis, the
     // whole subject under the pointer and in its heading's name.
     let title_font = if subject.chars().count() > 90 || (short && subject.chars().count() > 40) { reading::TITLE_NARROW } else { look.title };
-    let heading = text(subject.clone()).font(title_font).color(i.text).wrap().max_lines(if short { 2 } else { 4 }).help(if short || subject.chars().count() > 160 { subject.clone() } else { String::new() }).selectable(true).role("heading").level(1).label(subject.clone());
+    let heading = text(subject.clone()).font(title_font).color(i.text).wrap().max_lines(if short { 2 } else { 4 }).help_when_truncated(subject.clone()).selectable(true).role("heading").level(1).label(subject.clone());
     let title = col()
         .key("title")
         .w_full()
@@ -4435,12 +4435,12 @@ fn find_bar<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             s.send(Event::ThreadFindQuery(text), tx);
         })
         .on_input_key(keys);
-    let button = |key: &str, glyph: &'static Icon, label: &str, event: Event, on: bool| {
+    let button = |key: &str, glyph: &'static Icon, label: &str, caps: &[&str], event: Event, on: bool| {
         let b = row()
             .key(key.to_owned())
             .role("button")
             .label(label.to_owned())
-            .help(label.to_owned())
+            .help(tooltip::unless_touch(tooltip::with_keys(label, caps)))
             .size(28.0, 28.0)
             .center()
             .radius(7.0)
@@ -4465,9 +4465,9 @@ fn find_bar<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             .child(icon(&glyphs::SEARCH, 14.0).color(i.faint).a11y_hidden())
             .child(input)
             .child(text(count.clone()).font(ty::META).color(i.faint).role("status").label(count).live_region(rune::LiveRegion::Polite))
-            .child(button("find-previous", &glyphs::CHEVRON_UP, "Previous match", Event::ThreadFindStep(-1), n > 0))
-            .child(button("find-next", &glyphs::CHEVRON_DOWN, "Next match", Event::ThreadFindStep(1), n > 0))
-            .child(button("find-close", &icons::CLOSE, "Close find", Event::ThreadFindClose, true));
+            .child(button("find-previous", &glyphs::CHEVRON_UP, "Previous match", &[if crate::keys::mac() { "⇧" } else { "Shift" }, if crate::keys::mac() { "↩" } else { "Enter" }], Event::ThreadFindStep(-1), n > 0))
+            .child(button("find-next", &glyphs::CHEVRON_DOWN, "Next match", &[if crate::keys::mac() { "↩" } else { "Enter" }], Event::ThreadFindStep(1), n > 0))
+            .child(button("find-close", &icons::CLOSE, "Close find", &["Esc"], Event::ThreadFindClose, true));
     Some(col().w_full().child(bar).child(el().w_full().h(1.0).fill(i.rule).a11y_hidden()))
 }
 

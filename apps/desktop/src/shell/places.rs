@@ -8,7 +8,7 @@ use rune_kit::{Kit, glyphs};
 use crate::app::App;
 use crate::host::Host;
 use crate::mail::{Event, Item, Mail};
-use crate::parts::{bar, list};
+use crate::parts::{bar, list, tooltip};
 use crate::theme::{self, frame as f, ty, weight};
 use crate::icons;
 
@@ -30,18 +30,15 @@ const QUERY: rune::TextStyle = rune::TextStyle::new(20.0, 400.0).lh(26.0);
 /// The conversation band's menu button.
 const MORE_KEY: &str = "conversation-more";
 
-/// A 32 point glyph button for a band or the bar at the foot, with its name and keys in the
-/// tooltip: a key (theme::craft) that gives under a press; the one that's on is latched into a
-/// well.
-pub fn glyph_button(k: &Kit, key: &str, glyph: &'static rune::Icon, label: &str, keys: Option<String>, on: bool, event: Event) -> El {
+/// A 32 point glyph button for a band or the bar at the foot, with its name and keycaps (`caps`,
+/// "⌘", ",") in the tooltip: a key (theme::craft) that gives under a press; the one that's on is
+/// latched into a well.
+pub fn glyph_button(k: &Kit, key: &str, glyph: &'static rune::Icon, label: &str, caps: &[impl AsRef<str>], on: bool, event: Event) -> El {
     let i = theme::ink(k.dark);
     let content = row().w(f::target()).h(f::target()).center().child(icon(glyph, 16.0).color(if on { i.text } else { i.muted }).a11y_hidden());
-    let b = bar::button::<App>(k, key, label, false, content, event).h(f::target()).help(label.to_owned());
+    let b = bar::button::<App>(k, key, label, false, content, event).h(f::target()).help(tooltip::unless_touch(tooltip::with_keys(label, caps)));
     let b = if on { theme::craft::well(b, k.dark) } else { theme::craft::press(theme::craft::key(b, k.dark)) };
-    match keys {
-        Some(sc) => b.shortcut_hint(sc),
-        None => b,
-    }
+    if caps.is_empty() { b } else { b.shortcut_hint(crate::keys::join(caps)) }
 }
 
 /// Search's field: what it would quietly ignore is marked where it's typed.
@@ -732,7 +729,7 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
                 .key(format!("delete-draft-{n}"))
                 .role("button")
                 .label("Delete draft")
-                .help("Delete draft")
+                .help(tooltip::unless_touch("Delete draft".to_owned()))
                 .size(28.0, 28.0)
                 .center()
                 .radius(7.0)
@@ -794,7 +791,7 @@ pub fn more_button(k: &Kit, key: inbox_api::Key) -> El {
         .key(MORE_KEY)
         .role("button")
         .label("More actions")
-        .help("More actions")
+        .help(tooltip::unless_touch("More".to_owned()))
         .size(f::target(), f::target())
         .center()
         .radius(8.0)
@@ -863,9 +860,9 @@ fn file_button(mail: &crate::mail::Mail, k: &Kit) -> El {
         mail.picked().iter().any(|p| dir.folders(&p.account))
     };
     if folders {
-        glyph_button(k, "pick-move", &glyphs::FOLDER, &format!("{}…", crate::words::MOVE_TO), Some("V".into()), false, Event::CommandsWith("Move to ".into()))
+        glyph_button(k, "pick-move", &glyphs::FOLDER, &format!("{}…", crate::words::MOVE_TO), &["V"], false, Event::CommandsWith("Move to ".into())).help_above()
     } else {
-        glyph_button(k, "pick-label", &icons::TAG, &format!("{}…", crate::words::LABEL), Some("L".into()), false, Event::CommandsWith("Label as ".into()))
+        glyph_button(k, "pick-label", &icons::TAG, &format!("{}…", crate::words::LABEL), &["L"], false, Event::CommandsWith("Label as ".into())).help_above()
     }
 }
 
@@ -892,10 +889,10 @@ pub fn selection_bar(s: &App, k: &Kit) -> Option<El> {
         .key("pick-actions")
         .gap(6.0)
         .center_y()
-        .children(can(|r| r.archive).then(|| glyph_button(k, "pick-archive", &icons::ARCHIVE, &format!("{} ({n})", crate::words::ARCHIVE), Some("E".into()), false, Event::Archive).transition(super::dock::fade())))
-        .children(can(|r| r.trash).then(|| glyph_button(k, "pick-delete", &icons::TRASH, &format!("Delete {n}"), Some("#".into()), false, Event::Delete).transition(super::dock::fade())))
-        .child(glyph_button(k, "pick-star", if all_starred { &glyphs::STAR_FILLED } else { &glyphs::STAR }, if all_starred { "Remove star" } else { "Star" }, Some("S".into()), false, Event::ToggleStar))
-        .child(glyph_button(k, "pick-read", if all_read { &icons::ENVELOPE } else { &icons::ENVELOPE_OPEN }, if all_read { "Mark as unread" } else { "Mark as read" }, Some("U".into()), false, Event::ToggleRead))
+        .children(can(|r| r.archive).then(|| glyph_button(k, "pick-archive", &icons::ARCHIVE, &format!("{} ({n})", crate::words::ARCHIVE), &["E"], false, Event::Archive).help_above().transition(super::dock::fade())))
+        .children(can(|r| r.trash).then(|| glyph_button(k, "pick-delete", &icons::TRASH, &format!("Delete {n}"), &["#"], false, Event::Delete).help_above().transition(super::dock::fade())))
+        .child(glyph_button(k, "pick-star", if all_starred { &glyphs::STAR_FILLED } else { &glyphs::STAR }, if all_starred { "Remove star" } else { "Star" }, &["S"], false, Event::ToggleStar).help_above())
+        .child(glyph_button(k, "pick-read", if all_read { &icons::ENVELOPE } else { &icons::ENVELOPE_OPEN }, if all_read { "Mark as unread" } else { "Mark as read" }, &["U"], false, Event::ToggleRead).help_above())
         .child(file_button(mail, k));
     let mut line = row()
         .key("selection-line")

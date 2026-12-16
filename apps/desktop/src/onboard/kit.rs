@@ -69,7 +69,7 @@ pub fn page(s: &App, k: &Kit, chrome: Chrome, v: &View, card: El) -> El {
         .center_y()
         .window_drag()
         .child(el().grow(1.0).a11y_hidden())
-        .child(crate::shell::places::glyph_button(k, "open-settings", &crate::icons::SLIDERS, "Settings", None, *s.mail.overlay() == crate::mail::Overlay::Settings, Event::OpenSettings));
+        .child(crate::shell::places::glyph_button(k, "open-settings", &crate::icons::SLIDERS, "Settings", &[] as &[&str], *s.mail.overlay() == crate::mail::Overlay::Settings, Event::OpenSettings));
     // Round 3: no card; the column floats a little above the middle, at one height for every
     // step (the address line at their top stays put), over the mail streaming by at the sides.
     let top = (chrome.height * 0.17).round().clamp(BAND + 16.0, 190.0);

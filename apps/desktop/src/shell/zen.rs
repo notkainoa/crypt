@@ -15,7 +15,7 @@ use crate::app::App;
 use crate::host::Host;
 use crate::layout::Layout;
 use crate::mail::{Event, Mail, Overlay};
-use crate::parts::{actions, compose, list, sidebar, thread};
+use crate::parts::{actions, compose, list, sidebar, thread, tooltip};
 use crate::theme::{self, frame as f, ty, weight};
 use crate::{icons, keys};
 
@@ -169,7 +169,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
 
 /// Search as its glyph alone, where the list's column is narrow (Split view).
 fn search_glyph(k: &Kit) -> El {
-    glyph_button(k, "list-search", &rune_kit::glyphs::SEARCH, "Search or run a command", Some(crate::keys::label(&inbox_core::Hotkey::primary(inbox_core::Key::Char('k')))), false, Event::ToggleCommands)
+    glyph_button(k, "list-search", &rune_kit::glyphs::SEARCH, "Search or run a command", &keys::primary('k'), false, Event::ToggleCommands)
 }
 
 /// The window's sidebar button where the band has gone: the docked sidebar's toggle, or the
@@ -295,7 +295,7 @@ fn unread_button(k: &Kit, mail: &Mail) -> El {
         .key(FOLDERS_KEY)
         .role("button")
         .label("Folders")
-        .help(if open || f::touch() { String::new() } else { "Folders".to_owned() })
+        .help(if open { String::new() } else { tooltip::unless_touch(tooltip::with_keys("Folders", ["←"])) })
         .shortcut_hint(if open { "Esc".to_owned() } else { "←".to_owned() })
         .size(f::target(), f::target())
         .center()
@@ -439,7 +439,6 @@ fn arrived(k: &Kit, mail: &Mail) -> Option<El> {
         .key("new-above")
         .role("button")
         .label(words)
-        .help("Go to the top")
         .h(f::target())
         .px(8.0)
         .gap(5.0)
@@ -464,9 +463,9 @@ fn arrived(k: &Kit, mail: &Mail) -> Option<El> {
 fn band_end(s: &App, k: &Kit, a: Arrangement) -> El {
     let mail = &s.mail;
     let mut end = row().key("band-end").gap(4.0).center_y();
-    end = end.child(glyph_button(k, "open-find", &glyphs::SEARCH, "Search", Some("/".into()), false, Event::FindOpen));
+    end = end.child(glyph_button(k, "open-find", &glyphs::SEARCH, "Search", &["/"], false, Event::FindOpen));
     if sidebar::can_compose(mail) {
-        end = end.child(glyph_button(k, "compose", &icons::COMPOSE, "New message", Some("C".into()), mail.composing_new(), Event::Compose(crate::compose::Mode::New)));
+        end = end.child(glyph_button(k, "compose", &icons::COMPOSE, "New message", &["C"], mail.composing_new(), Event::Compose(crate::compose::Mode::New)));
     }
     // A phone's width keeps the band to what's used most: Settings is at the drawer's foot.
     if a.side == 0.0 && !f::phone() {
@@ -479,13 +478,13 @@ fn band_end(s: &App, k: &Kit, a: Arrangement) -> El {
 /// it, as the folders' glyph carries an account's mark.
 pub fn settings_glyph(k: &Kit, mail: &Mail, update: bool) -> El {
     let open = *mail.overlay() == Overlay::Settings;
-    let b = glyph_button(k, "open-settings", &icons::SLIDERS, "Settings", Some(keys::label(&inbox_core::Hotkey::primary(inbox_core::Key::Char(',')))), open, Event::OpenSettings);
+    let b = glyph_button(k, "open-settings", &icons::SLIDERS, "Settings", &keys::primary(','), open, Event::OpenSettings);
     if !update || open {
         return b;
     }
     let i = theme::ink(k.dark);
     b.label(format!("Settings. {}", crate::words::UPDATE_READY))
-        .help(format!("Settings · {}", crate::words::UPDATE_READY))
+        .help(tooltip::unless_touch(tooltip::rows([tooltip::with_keys("Settings", &keys::primary(',')), crate::words::UPDATE_READY.to_owned()])))
         .child(el().key("settings-mark").size(7.0, 7.0).radius(3.5).fill(i.accent).border(1.5, i.canvas).pin(None, Some(6.0), Some(5.0), None).transition(crate::parts::bar::update_fade()).a11y_hidden())
 }
 
@@ -592,7 +591,7 @@ fn find_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .child(well)
         .child(el().w(10.0).a11y_hidden())
         .children(away(s, k))
-        .child(glyph_button(k, "find-close", &icons::CLOSE, "Close search", Some("Esc".into()), false, Event::FindClose))
+        .child(glyph_button(k, "find-close", &icons::CLOSE, "Close search", &["Esc"], false, Event::FindClose))
 }
 
 /// The band over the attachment browser: back to where it was opened, its name and how many.
@@ -606,7 +605,7 @@ fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .child(crate::parts::browse::title(k, mail).ml(10.0))
         .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
         .children(away(s, k))
-        .child(crate::parts::sidebar::bare_button::<App>(k, "open-find", &glyphs::SEARCH, "Search files", "/", Event::FindOpen))
+        .child(crate::parts::sidebar::bare_button::<App>(k, "open-find", &glyphs::SEARCH, "Search files", tooltip::with_keys("Search files", ["/"]), &["/"], Event::FindOpen))
         .children(sidebar::can_compose(mail).then(|| super::split::compose_button(k).ml(6.0)))
 }
 
@@ -713,7 +712,8 @@ fn back_named(k: &Kit, place: String, lit: bool) -> El {
         .key("band-back")
         .role("button")
         .label(format!("Back to {place}"))
-        .help(if f::touch() { String::new() } else { format!("Back to {place}") })
+        // It shows where it goes; the tooltip adds only its key.
+        .help(tooltip::unless_touch(tooltip::keys(["Esc"])))
         .shortcut_hint("Esc".to_owned())
         .h(f::target())
         .pl(PAD)
@@ -793,7 +793,7 @@ fn reading_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         None => {
             let subject = mail.open_key().filter(|_| chrome.height < SHORT && !mail.composing_new()).map(|key| thread::conversation_title(mail, key, mail.summary(key)));
             b.child(row().key("band-start").center_y().min_w(0.0).shrink().pl(lead).child(turn::lead_slot(back)))
-                .children(subject.map(|t| text(t.clone()).key("band-subject").font(weight(ty::UI, 600.0)).color(i.text).truncate().shrink().min_w(0.0).ml(6.0).role("heading").level(1).label(t.clone()).help(t)))
+                .children(subject.map(|t| text(t.clone()).key("band-subject").font(weight(ty::UI, 600.0)).color(i.text).truncate().shrink().min_w(0.0).ml(6.0).role("heading").level(1).label(t.clone()).help_when_truncated(t)))
                 .child(el().key("spacer").grow(1.0).min_w(8.0).a11y_hidden())
                 .child(end)
         }
@@ -841,7 +841,7 @@ fn close_button(k: &Kit) -> El {
         .key("reader-close")
         .role("button")
         .label("Close")
-        .help(if f::touch() { String::new() } else { "Close".to_owned() })
+        .help(tooltip::unless_touch(tooltip::with_keys("Close", ["Esc"])))
         .shortcut_hint("Esc".to_owned())
         .size(f::target(), f::target())
         .center()

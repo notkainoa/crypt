@@ -11,7 +11,7 @@ use rune_kit::{Kit, glyphs};
 use crate::host::Host;
 use crate::mail::dir::Rights;
 use crate::mail::{Event, Glyph, Mail, SwitchEntry};
-use crate::parts::keycap;
+use crate::parts::{keycap, tooltip};
 use crate::theme::{self, ty, weight};
 use crate::theme::Craft as _;
 use crate::{icons, keys};
@@ -897,7 +897,6 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 .pr(4.0)
                 .role("button")
                 .label(format!("{}{}, settings", a.info.name, if read_only { ", read-only" } else { "" }))
-                .help("Accounts and settings")
                 .focusable(true)
                 .focus_ring(2.0, 0.0, i.accent)
                 .min_h(ROW)
@@ -917,7 +916,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         .min_w(0.0)
                         .child(text(a.info.name.clone()).font(ty::NAV).color(i.text).truncate().a11y_hidden())
                         .children((!quiet).then(|| {
-                            let line = text(short.clone()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).help(state.clone()).a11y_hidden();
+                            let line = text(short.clone()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).help(if short == state { String::new() } else { state.clone() }).a11y_hidden();
                             // Two lines when even the shortest form doesn't fit one (a narrow
                             // sidebar, big counts): never cut mid-number.
                             if stuck || accounts.through.contains_key(&a.info.id) || rune::text::measure(&short, &[], ty::META, None).0 > room { line.wrap().max_lines(2) } else { line.truncate() }
@@ -928,7 +927,8 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 .key("nav-settings")
                 .role("button")
                 .label("Settings")
-                .help("Settings")
+                .help(tooltip::unless_touch(tooltip::with_keys("Settings", &keys::primary(','))))
+                .help_above()
                 .shortcut_hint(settings_keys)
                 .focusable(true)
                 .focus_ring(2.0, 0.0, i.accent)
@@ -949,6 +949,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                     .role("button")
                     .label("Try again")
                     .help("Try again")
+                    .help_above()
                     .focusable(true)
                     .focus_ring(2.0, 0.0, i.accent)
                     .size(SMALL, ROW)
@@ -971,6 +972,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                     .role("button")
                     .label("Add account")
                     .help("Add account")
+                    .help_above()
                     .focusable(true)
                     .focus_ring(2.0, 0.0, i.accent)
                     .size(SMALL, ROW)
@@ -1080,6 +1082,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         .role("button")
                         .label(format!("Try {name} again"))
                         .help("Try again")
+                        .help_above()
                         .focusable(true)
                         .focus_ring(2.0, 0.0, i.accent)
                         .size(SMALL, 26.0)
@@ -1101,7 +1104,13 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         .center_y()
                         // The button says what to do; the line names whose it is (and how it
                         // stands, where the action is a glyph).
-                        .child(text(if problem { a.info.name.clone() } else { format!("{} · {words}", a.info.name) }).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).help(format!("{} · {words}", a.info.name)).truncate().grow(1.0).shrink().min_w(0.0))
+                        .child({
+                            // A problem's line names the account alone: its tooltip says what's wrong.
+                            // Otherwise the line says it all, and the tooltip shows only what's cut.
+                            let line = text(if problem { a.info.name.clone() } else { format!("{} · {words}", a.info.name) }).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted });
+                            let line = if problem { line.help(words.to_owned()) } else { line.help_when_truncated(format!("{} · {words}", a.info.name)) };
+                            line.truncate().grow(1.0).shrink().min_w(0.0)
+                        })
                         .child(k.interactive(action)),
                 );
             }
@@ -1224,8 +1233,8 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 .center_y()
                 .justify_end()
                 .window_drag()
-                .child(bare_button::<S>(k, "nav-search", &glyphs::SEARCH, "Search", "⌘K", Event::ToggleCommands))
-                .children(can_compose(mail).then(|| bare_button::<S>(k, "nav-compose", &icons::COMPOSE, "New message", "C", Event::Compose(crate::compose::Mode::New)))),
+                .child(bare_button::<S>(k, "nav-search", &glyphs::SEARCH, "Search", tooltip::with_keys("Search", keys::primary('k')), &keys::primary('k'), Event::ToggleCommands))
+                .children(can_compose(mail).then(|| bare_button::<S>(k, "nav-compose", &icons::COMPOSE, "New message", tooltip::keys(["C"]), &["C"], Event::Compose(crate::compose::Mode::New)))),
         )
         .child(
             col()
@@ -1363,14 +1372,15 @@ fn tab_rows<S: Host>(k: &Kit, mail: &Mail) -> Option<(El, bool)> {
 
 /// A glyph alone, no key round it, a quiet fill under the pointer: the sidebar's toggle, search
 /// and New message, and the band's New message.
-pub fn bare_button<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, hint: &str, event: Event) -> El {
+/// `tip` is its tooltip ([`tooltip`]); `caps` its keys.
+pub fn bare_button<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, tip: String, caps: &[impl AsRef<str>], event: Event) -> El {
     let i = theme::ink(k.dark);
     let b = row()
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .help(if theme::frame::touch() { String::new() } else { label.to_owned() })
-        .shortcut_hint(hint.to_owned())
+        .help(tooltip::unless_touch(tip))
+        .shortcut_hint(keys::join(caps))
         .size(theme::frame::target(), theme::frame::target())
         .center()
         .radius(8.0)

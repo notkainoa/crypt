@@ -201,8 +201,8 @@ fn button<S: Host>(k: &Kit, key: &str, words: String, label: String, act: Act) -
         row()
             .key(key.to_owned())
             .role("button")
-            .label(label.clone())
-            .help(label)
+            // Its words say what it does: no tooltip.
+            .label(label)
             .h(28.0)
             .px(8.0)
             .center_y()

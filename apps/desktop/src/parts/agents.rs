@@ -251,8 +251,9 @@ pub fn hover_buttons<S: Host>(k: &Kit, mail: &Mail, key: &inbox_api::Key) -> Opt
         let mut b = row()
             .key(format!("quick-{id}"))
             .role("button")
+            // Its words show; the tooltip adds its name where that differs, and its keys.
             .label(name.clone())
-            .help(name)
+            .help(crate::parts::tooltip::unless_touch(crate::parts::tooltip::with_keys(if name == words { "" } else { &name }, e.key.as_ref().map(crate::keys::keycaps).unwrap_or_default())))
             .h(28.0)
             .px(8.0)
             .center()

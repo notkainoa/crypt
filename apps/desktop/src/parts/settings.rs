@@ -306,7 +306,6 @@ fn themes<S: Host>(k: &Kit, current: &ThemeId) -> El {
                 .px(8.0)
                 .gap(7.0)
                 .justify_start()
-                .help(name.clone())
                 .child(swatch)
                 .child(text(name).font(font).color(color).truncate().shrink().min_w(0.0).a11y_hidden());
             if on {

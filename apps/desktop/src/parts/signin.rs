@@ -94,9 +94,11 @@ fn words_in(words: &str, room: &[&str], ink: rune::Color) -> El {
 fn button<S: Host>(k: &Kit, key: &str, say: (&str, &[&str]), spoken: String, keys: Option<&Hotkey>, primary: bool, event: Event) -> El {
     let i = theme::ink(k.dark);
     let (ink, hint) = if primary { (i.on_primary, k.alpha(i.on_primary, 0.72)) } else { (i.text, i.faint) };
+    // It shows its words, and its keys where there's room: the tooltip has the keys only where
+    // they don't show (Split view's column).
     let help = match keys {
-        Some(h) => format!("{spoken} ({})", caps(h)),
-        None => spoken.clone(),
+        Some(h) if f::split() && !f::touch() => crate::parts::tooltip::keys(crate::keys::keycaps(h)),
+        _ => String::new(),
     };
     let mut b = row()
         .key(key.to_owned())
@@ -217,8 +219,8 @@ fn close(k: &Kit, label: String, keys: Vec<inbox_api::Key>) -> El {
         row()
             .key("signin-close")
             .role("button")
-            .label(label.clone())
-            .help(label)
+            .label(label)
+            .help(crate::parts::tooltip::unless_touch("Put away".to_owned()))
             .size(28.0, 28.0)
             .center()
             .radius(7.0)
@@ -246,8 +248,7 @@ pub fn row_action<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
         row()
             .key("signin-row")
             .role("button")
-            .label(label.clone())
-            .help(label)
+            .label(label)
             .h(24.0)
             .px(8.0)
             .gap(7.0)

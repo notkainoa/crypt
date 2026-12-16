@@ -10,6 +10,7 @@ use rune_kit::{Kit, glyphs};
 use crate::host::Host;
 use crate::icons;
 use crate::mail::dir::Rights;
+use crate::parts::tooltip;
 use crate::mail::{Event, Item, Mail};
 use crate::theme;
 
@@ -106,7 +107,7 @@ pub fn position(mail: &Mail) -> Option<(usize, usize)> {
     at.map(|a| (a, total))
 }
 
-fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname: &str, delta: i32) -> El {
+fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, tip: String, keyname: &str, delta: i32) -> El {
     let i = theme::ink(k.dark);
     // A finger's target on a phone's width; the glyph stays its size.
     let side = theme::frame::target();
@@ -114,7 +115,7 @@ fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname:
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .help(label.to_owned())
+        .help(tooltip::unless_touch(tip))
         .shortcut_hint(keyname.to_owned())
         .size(side, side)
         .center()
@@ -133,10 +134,14 @@ fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname:
 /// reader shows its arrows alone.
 pub fn step_buttons<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     let (at, n) = position(mail)?;
-    let of = |label: &str, to: usize| if (1..=n).contains(&to) { format!("{label}, {} of {}", crate::mail::dir::grouped(to), crate::mail::dir::grouped(n)) } else { label.to_owned() };
-    let previous = of("Previous conversation", at.saturating_sub(1));
-    let next = of("Next conversation", at + 1);
-    Some(row().key("position").gap(6.0).center_y().child(step::<S>(k, "previous", &glyphs::CHEVRON_UP, &previous, "K", -1)).child(step::<S>(k, "next", &glyphs::CHEVRON_DOWN, &next, "J", 1)))
+    let place = |to: usize| (1..=n).contains(&to).then(|| format!("{} of {}", crate::mail::dir::grouped(to), crate::mail::dir::grouped(n)));
+    let of = |label: &str, to: usize| place(to).map_or_else(|| label.to_owned(), |p| format!("{label}, {p}"));
+    // The tooltip: its name and key, and where it goes on a line under them.
+    let tip = |label: &str, key: &str, to: usize| tooltip::rows([tooltip::with_keys(label, [key]), place(to).unwrap_or_default()]);
+    let (up, down) = (at.saturating_sub(1), at + 1);
+    let previous = step::<S>(k, "previous", &glyphs::CHEVRON_UP, &of("Previous conversation", up), tip("Previous", "K", up), "K", -1);
+    let next = step::<S>(k, "next", &glyphs::CHEVRON_DOWN, &of("Next conversation", down), tip("Next", "J", down), "J", 1);
+    Some(row().key("position").gap(6.0).center_y().child(previous).child(next))
 }
 
 /// Back, named for where it goes: "‹ Inbox", with Esc beside it where keys show.
@@ -147,7 +152,7 @@ pub fn back_glyph<S: Host>(k: &Kit, place: &str) -> El {
         .key("back")
         .role("button")
         .label(format!("Back to {place}"))
-        .help(format!("Back to {place}"))
+        .help(tooltip::unless_touch(tooltip::with_keys(&format!("Back to {place}"), ["Esc"])))
         .shortcut_hint("Esc")
         .size(theme::frame::target(), theme::frame::target())
         .center()
@@ -166,7 +171,7 @@ fn quick<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .help(label.to_owned())
+        .help(tooltip::unless_touch(tooltip::with_keys(label, [keyname])))
         .shortcut_hint(keyname.to_owned())
         .size(28.0, 28.0)
         .center()

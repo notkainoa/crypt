@@ -62,7 +62,39 @@ pub fn keycaps(h: &Hotkey) -> Vec<String> {
     caps
 }
 
-/// The keycaps as one string for a tooltip: "⌘K", or "Ctrl+K".
+/// The keycaps as one string, as the platform writes a shortcut: "⌘K", or "Ctrl+K".
 pub fn label(h: &Hotkey) -> String {
-    keycaps(h).join(if mac() { "" } else { "+" })
+    join(&keycaps(h))
+}
+
+/// The keycaps for the platform's command key and `c`: "⌘", "K", or "Ctrl", "K".
+pub fn primary(c: char) -> Vec<String> {
+    keycaps(&Hotkey::primary(inbox_core::Key::Char(c)))
+}
+
+/// The keycaps for a chord, in the platform's order: "⌥", "⇧", "⌘", "C" on macOS; "Ctrl",
+/// "Shift", "Alt", "C" elsewhere. `key` is the key's own cap ("C", "↩", ",").
+pub fn chord(primary: bool, shift: bool, alt: bool, key: &str) -> Vec<String> {
+    let mut caps = Vec::new();
+    if mac() {
+        caps.extend(alt.then(|| "⌥".to_owned()));
+        caps.extend(shift.then(|| "⇧".to_owned()));
+        caps.extend(primary.then(|| "⌘".to_owned()));
+    } else {
+        caps.extend(primary.then(|| "Ctrl".to_owned()));
+        caps.extend(shift.then(|| "Shift".to_owned()));
+        caps.extend(alt.then(|| "Alt".to_owned()));
+    }
+    caps.push(key.to_owned());
+    caps
+}
+
+/// Return's cap: "↩" on macOS, "Enter" elsewhere.
+pub fn enter() -> &'static str {
+    if mac() { "↩" } else { "Enter" }
+}
+
+/// Keycaps as one string, as the platform writes a shortcut: "⌘K", or "Ctrl+K".
+pub fn join<K: AsRef<str>>(caps: &[K]) -> String {
+    caps.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(if mac() { "" } else { "+" })
 }

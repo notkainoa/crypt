@@ -230,7 +230,7 @@ fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool, account: Option<&str>,
     };
     let mut name = text(words).spans(spans).font(weight(ROW_TEXT, if t.facts.unread && !sent { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink();
     let tip = match (address, account) {
-        (Some(a), Some(acct)) => Some(format!("{a}, {}", crate::words::in_account(acct))),
+        (Some(a), Some(acct)) => Some(crate::parts::tooltip::rows([a, crate::words::in_account(acct)])),
         (a, None) => a,
         (None, Some(acct)) => Some(crate::words::in_account(acct)),
     };

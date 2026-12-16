@@ -15,7 +15,7 @@ use crate::host::Host;
 use crate::layout::ReaderLook;
 use crate::mail::{Event, Mail};
 use crate::icons;
-use crate::parts::keycap;
+use crate::parts::{keycap, tooltip};
 use crate::theme::{self, measured, ty, weight};
 use crate::theme::Craft as _;
 
@@ -589,8 +589,8 @@ fn send_button<S: Host>(k: &Kit, mode: Mode) -> El {
     let b = row()
         .key("compose-send")
         .role("button")
+        // It shows its word and its keys: no tooltip.
         .label(word)
-        .help(word)
         .shortcut_hint(crate::words::send_key_hint())
         .h(if theme::frame::touch() { theme::frame::target() } else { 36.0 })
         .pl(if forward { 14.0 } else { 18.0 })
@@ -622,7 +622,8 @@ fn later_button<S: Host>(k: &Kit, open: bool) -> El {
         .key(LATER_KEY)
         .role("button")
         .label("Send later")
-        .help(format!("Send later ({})", crate::words::send_later_key_hint()))
+        .help(tooltip::unless_touch(tooltip::with_keys("Send later", crate::keys::chord(true, false, true, crate::keys::enter()))))
+        .help_above()
         .shortcut_hint(crate::words::send_later_key_hint())
         .expanded(open)
         .size(if theme::frame::touch() { theme::frame::target() } else { 32.0 }, if theme::frame::touch() { theme::frame::target() } else { 32.0 })
@@ -716,7 +717,7 @@ fn later_row<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
         });
     // What it read beside it, so Return is never a guess; nothing while it reads nothing.
     let words = typed.map(|at| clock.when(at)).or_else(|| (c.later_unread.as_deref() == Some(c.later.text.as_str())).then(|| crate::words::not_a_time(c.later.text.trim())));
-    let read = words.map(|w| text(w.clone()).key("compose-later-read").font(ty::UI).color(i.faint).truncate().shrink().help(w.clone()).role("status").label(w));
+    let read = words.map(|w| text(w.clone()).key("compose-later-read").font(ty::UI).color(i.faint).truncate().shrink().help_when_truncated(w.clone()).role("status").label(w));
     line.child(row().h(32.0).px(10.0).gap(12.0).center_y().child(el().w(146.0).h(28.0).ml(-6.0).radius(7.0).border(1.0, i.rule).center_y().child(field)).children(read))
 }
 
@@ -784,7 +785,7 @@ fn recipients_line<S: Host>(k: &Kit, mail: &Mail, d: &crate::compose::Draft, tra
         .role("button")
         .label(spoken)
         .description("Change recipients")
-        .help(if crate::keys::mac() { "Change recipients (⇧⌘O)" } else { "Change recipients (Ctrl+Shift+O)" })
+        .help(tooltip::unless_touch(tooltip::with_keys("Change recipients", crate::keys::chord(true, true, false, "O"))))
         .h(h)
         .shrink()
         .min_w(0.0)
@@ -843,7 +844,8 @@ fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str
             .tab_index(-1)
             .focus_ring(2.0, 1.0, i.accent)
             .on_key(token_keys::<S>(f, n))
-            .help(address_of(t).to_owned())
+            // The address behind a name; an address shown as itself needs none.
+            .help(if shown == address_of(t) { String::new() } else { address_of(t).to_owned() })
             // A name on a chip, its × beside it; the × brightens under the pointer.
             .h(28.0)
             .pl(10.0)
@@ -1000,11 +1002,13 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     let fwd = d.mode == Mode::Forward;
     let (fwd_cc, fwd_bcc, fwd_subj) = if fwd { forward_rows(c, d) } else { (false, false, false) };
     let quiet_add = |key: &'static str, word: &'static str, label: &'static str, hint: &'static str, target: Field| -> El {
+        // Its word says what it adds; the tooltip adds only its keys.
+        let caps = crate::keys::chord(true, false, true, if target == Field::Bcc { "B" } else { "C" });
         let b = row()
             .key(key)
             .role("button")
             .label(label)
-            .help(label)
+            .help(tooltip::unless_touch(tooltip::keys(caps)))
             .shortcut_hint(hint)
             .h(28.0)
             .px(8.0)
@@ -1362,7 +1366,6 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                     .key("compose-quote-toggle")
                     .role("button")
                     .label(words)
-                    .help(words)
                     .expanded(true)
                     .grow(1.0)
                     .min_w(0.0)
@@ -1387,7 +1390,6 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                             .key("compose-quote-reset")
                             .role("button")
                             .label("Reset forwarded message")
-                            .help("Restore original forwarded message")
                             .h(28.0)
                             .px(8.0)
                             .gap(5.0)
@@ -1473,7 +1475,6 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                         .key("compose-quote-toggle")
                         .role("button")
                         .label(words)
-                        .help("Click to expand or edit forwarded message")
                         .expanded(false)
                         .w_full()
                         .px(14.0)
@@ -1533,7 +1534,6 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                         .key("compose-quote-reset")
                         .role("button")
                         .label("Reset quoted text")
-                        .help("Restore original quoted text")
                         .h(22.0)
                         .px(7.0)
                         .gap(4.0)
@@ -1883,7 +1883,7 @@ fn files_list<S: Host>(k: &Kit, mail: &Mail, c: &Composer, d: &crate::compose::D
             .key(format!("compose-file-{n}-remove"))
             .role("button")
             .label(format!("Remove {name}"))
-            .help(format!("Remove {name}"))
+            .help(tooltip::unless_touch("Remove".to_owned()))
             .size(26.0, 26.0)
             .center()
             .radius(6.0)
@@ -1990,14 +1990,14 @@ fn is_attach(k: &KeyEvent) -> bool {
 }
 
 /// A quiet square control at the foot's end, its name and keys in the tooltip.
-fn foot_icon<S: Host>(k: &Kit, key: &str, label: &str, help: &str, glyph: &'static rune::Icon, act: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+fn foot_icon<S: Host>(k: &Kit, key: &str, label: &str, help: String, glyph: &'static rune::Icon, act: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let i = theme::ink(k.dark);
     let side = if theme::frame::touch() { theme::frame::target() } else { 32.0 };
     let b = row()
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .help(help.to_owned())
+        .help(tooltip::unless_touch(help))
         .size(side, side)
         .center()
         .radius(8.0)
@@ -2011,7 +2011,7 @@ fn foot_icon<S: Host>(k: &Kit, key: &str, label: &str, help: &str, glyph: &'stat
 }
 
 fn attach_button<S: Host>(k: &Kit) -> El {
-    foot_icon::<S>(k, "compose-attach", "Attach a file", if crate::keys::mac() { "Attach a file (⇧⌘A)" } else { "Attach a file (Ctrl+Shift+A)" }, &icons::PAPERCLIP, |s: &mut S, tx: &mut Tx| attach_dialog(s, tx))
+    foot_icon::<S>(k, "compose-attach", "Attach a file", tooltip::with_keys("Attach a file", crate::keys::chord(true, true, false, "A")), &icons::PAPERCLIP, |s: &mut S, tx: &mut Tx| attach_dialog(s, tx)).help_above()
 }
 
 /// Discard, as a quiet word before Send: the draft goes (Undo in the notice brings it back).
@@ -2021,7 +2021,9 @@ fn discard_button<S: Host>(k: &Kit) -> El {
         .key("compose-discard")
         .role("button")
         .label("Discard")
-        .help(if crate::keys::mac() { "Discard draft (⇧⌘,)" } else { "Discard draft (Ctrl+Shift+,)" })
+        // Its word says what it does; the tooltip adds only its keys.
+        .help(tooltip::unless_touch(tooltip::keys(crate::keys::chord(true, true, false, ","))))
+        .help_above()
         .h(if theme::frame::touch() { theme::frame::target() } else { 34.0 })
         .px(12.0)
         .center()
@@ -2041,7 +2043,7 @@ fn discard_button<S: Host>(k: &Kit) -> El {
 /// At the end of an opened reply's To row: fold the rows back to "Reply to …", the keys going
 /// to the message.
 fn collapse_button<S: Host>(k: &Kit) -> El {
-    foot_icon::<S>(k, "compose-fold", "Hide recipients", "Hide recipients", &rune_kit::glyphs::CHEVRON_UP, |s: &mut S, tx: &mut Tx| {
+    foot_icon::<S>(k, "compose-fold", "Hide recipients", "Hide recipients".to_owned(), &rune_kit::glyphs::CHEVRON_UP, |s: &mut S, tx: &mut Tx| {
         let c = s.compose_mut();
         c.recipients_open = false;
         c.revision += 1;
@@ -2062,7 +2064,7 @@ fn open_forward_fields<S: Host>(s: &mut S, tx: &mut Tx) {
 
 /// Right-aligned down chevron on a collapsed Forward To row: opens Cc, Bcc and Subject.
 fn forward_expand_button<S: Host>(k: &Kit) -> El {
-    foot_icon::<S>(k, "compose-fwd-expand", "Show Cc, Bcc and subject", "Show Cc, Bcc and subject (⇧⌘O)", &icons::CHEVRON_DOWN, |s: &mut S, tx: &mut Tx| {
+    foot_icon::<S>(k, "compose-fwd-expand", "Show Cc, Bcc and subject", tooltip::with_keys("Show Cc, Bcc and subject", crate::keys::chord(true, true, false, "O")), &icons::CHEVRON_DOWN, |s: &mut S, tx: &mut Tx| {
         open_forward_fields(s, tx);
     })
     .tab_index(-1)
@@ -2071,7 +2073,7 @@ fn forward_expand_button<S: Host>(k: &Kit) -> El {
 /// Right-aligned up chevron on an expanded Forward To row: hides empty Cc, Bcc and any unedited
 /// subject (keeping populated Cc/Bcc or an edited subject visible).
 fn forward_collapse_button<S: Host>(k: &Kit) -> El {
-    foot_icon::<S>(k, "compose-fwd-fold", "Hide Cc, Bcc and subject", "Hide Cc, Bcc and subject", &rune_kit::glyphs::CHEVRON_UP, |s: &mut S, tx: &mut Tx| {
+    foot_icon::<S>(k, "compose-fwd-fold", "Hide Cc, Bcc and subject", "Hide Cc, Bcc and subject".to_owned(), &rune_kit::glyphs::CHEVRON_UP, |s: &mut S, tx: &mut Tx| {
         let c = s.compose_mut();
         c.recipients_open = false;
         let cc_empty = c.cc.text.trim().is_empty();

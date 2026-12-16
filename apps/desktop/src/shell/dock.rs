@@ -125,7 +125,7 @@ pub fn search_bar(k: &Kit, compact: bool) -> El {
         .key("band-search")
         .role("button")
         .label(words)
-        .help(String::new())
+        // It shows its name and its keys: no tooltip.
         .shortcut_hint(crate::keys::label(&hotkey))
         .h(f::target())
         .w(if compact { 150.0 } else { 220.0 })

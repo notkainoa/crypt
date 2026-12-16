@@ -239,7 +239,8 @@ pub(super) fn compose_button(k: &Kit) -> El {
         .key("band-compose")
         .role("button")
         .label("Compose")
-        .help(if f::touch() { String::new() } else { "New message".to_owned() })
+        // The pencil says what it is; the tooltip adds only its key.
+        .help(crate::parts::tooltip::unless_touch(crate::parts::tooltip::keys(["C"])))
         .shortcut_hint("C".to_owned())
         .size(f::target(), f::target())
         .center()
