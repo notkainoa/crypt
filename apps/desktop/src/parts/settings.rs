@@ -1767,7 +1767,7 @@ fn full_settings_modal<S: Host>(
         row()
             .gap(10.0)
             .center_y()
-            .child(text("Search").key("title").font(header_title_style).color(i.text).a11y_hidden())
+            .child(text("Search").key("title").font(header_title_style).color(i.text).role("heading"))
             .child(text(count_label).font(ty::META).color(i.muted))
     } else if let Some((parent, ref sub_title, _)) = subpage {
         let back = row()
@@ -1805,7 +1805,7 @@ fn full_settings_modal<S: Host>(
                     .truncate()
                     .shrink()
                     .min_w(0.0)
-                    .a11y_hidden(),
+                    .role("heading"),
             )
     } else {
         row().center_y().child(
@@ -1813,7 +1813,7 @@ fn full_settings_modal<S: Host>(
                 .key("title")
                 .font(header_title_style)
                 .color(i.text)
-                .a11y_hidden(),
+                .role("heading"),
         )
     };
 
@@ -1987,11 +1987,6 @@ fn full_settings_modal<S: Host>(
             .child(right_pane)
     };
 
-    let border_color = if k.dark {
-        rune::oklcha(1.0, 0.0, 0.0, 0.16)
-    } else {
-        rune::oklcha(0.16, 0.0, 0.0, 0.14)
-    };
     let clipped_body = col()
         .w_full()
         .h_full()
@@ -2008,7 +2003,7 @@ fn full_settings_modal<S: Host>(
         .padding(1.0)
         .radius(theme::depth::SHEET)
         .fill(i.page)
-        .border(1.0, border_color)
+        .border(1.0, i.edge)
         .transition(rune::Transition::none())
         .modal(true, close_sheet::<S>)
         .modal_click_outside(true)

@@ -186,7 +186,7 @@ pub static GEAR: Icon = Icon {
 pub static APPEARANCE: Icon = Icon {
     name: "inbox-appearance",
     view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M8 2.5A5.5 5.5 0 0 1 8 13.5Z" fill="currentColor"/>"#,
+    body: r#"<path d="M8 2.5A5.5 5.5 0 0 1 8 13.5Z" fill="currentColor"/><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
 };
 
 /// Keyboard: Settings › Keyboard.

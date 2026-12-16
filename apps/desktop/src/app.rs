@@ -2683,6 +2683,8 @@ impl App {
         self.settings_search = TextEdit::new("");
         self.settings_section = crate::parts::settings::section_for_key(&key);
         self.remote.leave();
+        let wake = self.wake_up();
+        self.servers.leave(&self.profile.path, &wake);
         if crate::parts::settings::in_advanced(&key) {
             self.accounts.advanced = true;
             self.accounts.detail = None;
@@ -2696,8 +2698,10 @@ impl App {
                 self.accounts.detail = Some(id);
                 self.accounts.revision += 1;
             }
-        } else if self.settings_section != crate::parts::settings::Section::Accounts {
-            self.accounts.detail = None;
+        } else if self.accounts.detail.take().is_some() {
+            self.accounts.confirm = None;
+            self.accounts.renaming = None;
+            self.accounts.revision += 1;
         }
         key
     }
@@ -2760,11 +2764,12 @@ impl App {
             let wake = self.wake_up();
             self.servers.leave(&self.profile.path, &wake);
             self.accounts.confirm = None;
-            // Settings opens on its list again, Advanced closed.
+            // Settings opens on its list again, Advanced closed. Keep section only when opening
+            // the from-Settings AddAccount or Rule sheet so returning lands on the same section.
             if *before == Overlay::Settings {
                 self.accounts.detail = None;
                 self.accounts.advanced = false;
-                if now == Overlay::None {
+                if !matches!(now, Overlay::AddAccount { from_settings: true } | Overlay::Rule { from_settings: true }) {
                     self.settings_search = TextEdit::new("");
                     self.settings_section = crate::parts::settings::Section::default();
                 }
