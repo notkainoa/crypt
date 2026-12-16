@@ -3793,7 +3793,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
             let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
             let ground = own_tint(k, mail, m).unwrap_or_else(|| card_ink(k.dark));
             let card_foot = (Some(idx) == last_open).then(|| foot.take()).flatten();
-            doc = doc.child(full_card(k, id, look, reach, marker, shown, card_foot, after, ground));
+            doc = doc.child(full_card(k, id, look, reach, marker, shown, card_foot, after, ground, mail.was_unread(m)));
             after = true;
         } else {
             run.push(m);
@@ -3857,24 +3857,44 @@ fn earlier_row<S: Host>(k: &Kit, mail: &Mail, key: &Key) -> Option<El> {
 Some(k.interactive(b))
 }
 
-/// A message shown in full, straight on the page: no card, edge or corners of its own (Ryan,
-/// 2026-12-01: four surfaces fought, the page, the card's edge, its fill and the mail's own), its
-/// text on the column's text edges, its slot reaching `reach` past them. `after` something above
-/// it, a hairline between them; "New" over it where the person's new mail starts. No bar or other
-/// mark on the message the keys act on (no focus bars).
+/// A message shown in full: its card, on `ground` (the folded cards' own, the person's tint on
+/// their own messages), its text on the column's text edges, its slot reaching `reach` past them.
+/// A message `new` to the person (unread when the conversation opened) stands out from the rest:
+/// its card a shade lighter with a hairline catching the light, standing in a second card behind
+/// it (the stack) on the ground, reaching `SHELL` past it. The front card sits exactly where a
+/// folded card would, so opening or folding a message moves nothing but its text. `after`
+/// something above it, the same air between them as between any two cards, measured from the
+/// back card's edge. A transparent `ground`
+/// (Turns) draws no card at all. No bar or other mark on the message the keys act on.
 #[allow(clippy::too_many_arguments)]
-fn full_card(_k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, foot: Option<El>, after: bool, ground: rune::Color) -> El {
-    let card = col()
+fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, foot: Option<El>, after: bool, ground: rune::Color, new: bool) -> El {
+    let stacked = new && ground.a > 0.0;
+    // Where the margin beside the column is too narrow for the back card to reach past the
+    // front one, the front card steps in instead (its text staying put).
+    let out = if stacked { shell_reach(look, reach) } else { 0.0 };
+    let tuck = if stacked { SHELL - out } else { 0.0 };
+    let front = col()
         .key(format!("card-{id}"))
-        .w(reach_width(look, reach))
-        .ml(-reach)
-        .px(card_pad(look, reach))
+        .w(reach_width(look, reach) - 2.0 * tuck)
+        .px(card_pad(look, reach) - tuck)
         .pt(MESSAGE_PAD)
         .pb(CARD_PAD)
         .radius(CARD_R)
-        .fill(ground)
         .child(shown)
         .children(foot.map(|f| row().key("card-foot").w_full().pt(14.0).child(f)));
+    let card = if stacked {
+        col()
+            .key(format!("stack-{id}"))
+            .w(reach_width(look, reach) + 2.0 * out)
+            .ml(-reach - out)
+            .px(SHELL)
+            .py(SHELL)
+            .radius(CARD_R + SHELL)
+            .fill(ground)
+            .child(front.fill(card_lift(k.dark)).border(1.0, card_lift_edge(k.dark)))
+    } else {
+        front.ml(-reach).fill(ground)
+    };
     col()
         .key(format!("full-{id}"))
         .w_full()
@@ -3882,6 +3902,15 @@ fn full_card(_k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El
         .child(el().key(format!("rule-{id}")).h(if after { SPACE } else { 0.0 }).a11y_hidden())
         .child(card)
         .hover_group()
+}
+
+/// How far an open message's back card shows round its front one (`full_card`).
+const SHELL: f32 = 4.0;
+/// How far the back card reaches past a front card that reaches `reach` past the column: `SHELL`,
+/// less where the margin beside the column hasn't the room.
+fn shell_reach(look: ReaderLook, reach: f32) -> f32 {
+    let (at, _) = column_edges(look, pane());
+    SHELL.min((at - reach - 4.0).max(0.0)).floor()
 }
 
 /// Above and below a message's words, inside its slot.
@@ -3922,6 +3951,15 @@ fn face_name(mail: &Mail, account: &str, me: bool, who: &str) -> String {
 }
 pub(crate) fn card_ink(dark: bool) -> rune::Color {
     if dark { rune::oklcha(0.86, 0.0, 0.0, 0.055) } else { rune::oklcha(0.45, 0.0, 0.0, 0.045) }
+}
+/// An open message's front card, over its back card's ground: a step lighter in dark, near the
+/// page's own white in light, so it reads as the card on top.
+fn card_lift(dark: bool) -> rune::Color {
+    if dark { rune::oklcha(0.9, 0.0, 0.0, 0.032) } else { rune::oklcha(1.0, 0.0, 0.0, 0.8) }
+}
+/// The front card's hairline: the light its edge catches.
+fn card_lift_edge(dark: bool) -> rune::Color {
+    if dark { rune::oklcha(0.95, 0.0, 0.0, 0.016) } else { rune::oklcha(0.45, 0.0, 0.0, 0.05) }
 }
 /// Under the pointer, a folded message's card a step stronger.
 fn card_hover(dark: bool) -> rune::Color {
@@ -4004,7 +4042,7 @@ pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: 
     let message = col().key(format!("out-{id}")).w_full().gap(14.0).child(header).child(body).children(under);
     // One of the person's own, on its way: their tint, as its sent copy will have.
     let key = if from.is_empty() { mail.directory().account(account).map(|a| a.info.owner.clone()).unwrap_or_default() } else { from.to_owned() };
-    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message, foot, true, own_ground(k.dark, &key.to_lowercase()))
+    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message, foot, true, own_ground(k.dark, &key.to_lowercase()), false)
 }
 
 thread_local! {
@@ -4120,19 +4158,19 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .is_some_and(|m| is_me(mail, m));
     let group = reaches_others(mail, key);
     let whole = crate::mail::key_str(key);
-    let has_last_open = mail
-        .reader()
-        .page
-        .as_ref()
-        .filter(|p| p.key == *key)
-        .is_some_and(|p| {
-            p.messages
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, m)| !(composing && is_draft(mail, m)))
-                .is_some_and(|(idx, _)| mail.shows_in_full(p, idx))
-        });
+    let last_open = mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| {
+        p.messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| !(composing && is_draft(mail, m)))
+            .filter(|(idx, _)| mail.shows_in_full(p, *idx))
+            .map(|(_, m)| m)
+    });
+    let has_last_open = last_open.is_some();
+    // The card the bar docks in stands in a back card (a new message's, `full_card`): the bar
+    // sits that much higher, inside the front card.
+    let shell = if !has_outgoing && last_open.is_some_and(|m| mail.was_unread(m)) { SHELL } else { 0.0 };
     let docked_in_card = has_outgoing || (shield::failed(&whole).is_none() && has_last_open);
     let messages_v = hash64(&(&version, show_bar && !has_outgoing && docked_in_card));
     // A first open (launch, or the reader opening from nothing) shows its page whole or not at
@@ -4179,7 +4217,9 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .child(frost_well)
             .child(inner);
         dock = if docked_in_card {
-            dock.mt(-(BAR_H + CARD_PAD + PAD_Y)).mb(CARD_PAD - PAD_Y)
+            // Inside the front card, over its foot's slot: past the card's own bottom padding
+            // and the back card's edge under it.
+            dock.mt(-(BAR_H + CARD_PAD + shell + PAD_Y)).mb(CARD_PAD + shell - PAD_Y)
         } else {
             dock.mt(SPACE + 6.0 - PAD_Y)
         };
