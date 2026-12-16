@@ -3,12 +3,14 @@
 //! is sorted with as one menu. Off until Connect; another server's address and password are typed
 //! here when this Mac's OpenCode isn't running.
 
-use rune::{Anim, El, Tx, col, row, text};
+use rune::{Anim, El, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::settings::setting;
 use crate::host::Host;
+use crate::icons;
 use crate::mail::{Event, Mail};
+use crate::theme::Craft as _;
 use crate::theme::{self, ty};
 use crate::words as w;
 
@@ -45,7 +47,7 @@ fn button<S: Host>(
                 .a11y_hidden(),
         );
     if strong {
-        b = b.fill(i.chip);
+        b = b.craft_key(k.dark);
     }
     if !enabled {
         return b.disabled(true).layer_opacity(0.5);
@@ -129,9 +131,49 @@ fn note(k: &Kit, key: &str, words: String, problem: bool) -> El {
         .key(key.to_owned())
         .w_full()
         .min_h(22.0)
-        .px(24.0)
-        .pb(4.0)
+        .px(20.0)
+        .pb(6.0)
         .child(line)
+}
+
+/// Three compact visual tiles summarizing what OpenCode powers without a wall of text.
+fn capabilities(k: &Kit, connected: bool) -> El {
+    let i = theme::ink(k.dark);
+    let icon_color = if connected { i.accent } else { i.muted };
+    let items: [(&rune::Icon, &str, &str); 3] = [
+        (&icons::TRAY, "Smart sorting", "Important vs Other"),
+        (&icons::COMPOSE, "Draft replies", "Write in composer"),
+        (&icons::SLIDERS, "Natural rules", "Plain-English filters"),
+    ];
+    let mut strip = row()
+        .key("opencode-capabilities")
+        .w_full()
+        .px(20.0)
+        .pt(2.0)
+        .pb(10.0)
+        .gap(8.0);
+    for (glyph, title, detail) in items {
+        let tile = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(4.0)
+            .radius(10.0)
+            .fill(i.page)
+            .border(1.0, i.rule)
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(glyph, 13.5).color(icon_color).a11y_hidden())
+                    .child(text(title).font(ty::UI_MEDIUM).color(i.text).truncate().shrink().min_w(0.0)),
+            )
+            .child(text(detail).font(ty::META).color(i.muted).truncate().w_full());
+        strip = strip.child(tile);
+    }
+    strip
 }
 
 pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
@@ -172,23 +214,52 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
             Event::OpenCodeConnect,
         ))
     };
-    // The Accounts pattern's first row: its name, and the one action.
+    // Header: OpenCode mark, status, and Connect/Disconnect action.
+    let status_dot = el()
+        .size(6.0, 6.0)
+        .radius(3.0)
+        .fill(if status.on { i.accent } else { i.faint })
+        .a11y_hidden();
+    let status_line = match (status.on, status.address.as_deref()) {
+        (true, Some(a)) => w::fill("Connected to {server}", &[("server", a)]),
+        (true, None) => "Optional AI engine · Connected".to_owned(),
+        (false, _) => "Optional AI engine · Not connected".to_owned(),
+    };
     let mut c = col().key("opencode-section").w_full().gap(2.0).child(
         row()
             .key("opencode-row")
             .w_full()
-            .min_h(52.0)
-            .px(24.0)
-            .gap(16.0)
+            .min_h(56.0)
+            .px(20.0)
+            .py(10.0)
+            .gap(12.0)
             .center_y()
             .justify_between()
-            .child(col().grow(1.0).min_w(0.0).gap(1.0).child(text(w::OPENCODE).font(ty::CONTROL).color(i.text)).child(text(match (status.on, status.address.as_deref()) {
-                (true, Some(a)) => w::fill("Connected to {server}", &[("server", a)]),
-                (true, None) => "Connected".to_owned(),
-                (false, _) => "Not connected".to_owned(),
-            }).key("opencode-state-line").font(ty::META).color(i.muted).truncate()))
+            .child(super::mark::agent_mark(k, crate::agents::OPENCODE_ID, w::OPENCODE, 30.0).a11y_hidden())
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .gap(7.0)
+                            .center_y()
+                            .child(text(w::OPENCODE).font(ty::CONTROL).color(i.text))
+                            .child(status_dot),
+                    )
+                    .child(
+                        text(status_line)
+                            .key("opencode-state-line")
+                            .font(ty::META)
+                            .color(i.muted)
+                            .truncate(),
+                    ),
+            )
             .children(action),
     );
+    // Compact visual overview of what OpenCode enables.
+    c = c.child(capabilities(k, status.on));
     // What leaves this Mac while it's connected, in one sentence, on or off.
     c = c.child(note(k, "opencode-sends", w::OPENCODE_GOES.to_owned(), false));
     if status.on {
@@ -227,7 +298,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
     }
     if !state.remote {
         return c.child(
-            row().key("opencode-other").w_full().px(24.0).pb(8.0).child(
+            row().key("opencode-other").w_full().px(20.0).pb(8.0).child(
                 button::<S>(
                     k,
                     "opencode-other-button",
