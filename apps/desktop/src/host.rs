@@ -124,4 +124,11 @@ pub trait Host: 'static {
     fn rule_edit(&mut self, field: crate::mail::rules::Field) -> &mut TextEdit;
     /// Settings › Agents: a press in the section (a setup copied, a choice for an agent).
     fn agents_act(&mut self, act: crate::agents::Act, tx: &mut Tx);
+    /// Active section in the full Settings sheet.
+    fn settings_section(&self) -> crate::parts::settings::Section;
+    /// Switches the active Settings section, leaving any open sub-page or search query.
+    fn set_settings_section(&mut self, section: crate::parts::settings::Section);
+    /// Live search field in the Settings sidebar.
+    fn settings_search(&self) -> &TextEdit;
+    fn settings_search_edit(&mut self) -> &mut TextEdit;
 }
