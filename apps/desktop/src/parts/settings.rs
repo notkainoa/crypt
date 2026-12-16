@@ -2033,9 +2033,9 @@ fn full_settings_modal<S: Host>(
 
     let panel = k.elevate(panel, &k.elevation.overlay);
     let scrim = if k.dark {
-        rune::oklcha(0.0, 0.0, 0.0, 0.62)
+        rune::oklcha(0.0, 0.0, 0.0, 0.50)
     } else {
-        rune::oklcha(0.18, 0.01, 265.0, 0.30)
+        rune::oklcha(0.18, 0.01, 265.0, 0.20)
     };
     layer.push(
         el()
