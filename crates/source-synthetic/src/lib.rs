@@ -64,7 +64,10 @@ fn body(m: &m::Message) -> (&str, &str) {
         m::Body::Html(x) => ("text/html", x),
     }
 }
-fn entry(t: &m::Thread, m: &m::Message, newest: bool) -> s::Entry {
+/// `new`: one of an unread conversation's messages since the person last wrote in it (every one,
+/// where they never did; its newest, where they wrote last), so a demo conversation can have one
+/// new message or several.
+fn entry(t: &m::Thread, m: &m::Message, newest: bool, new: bool) -> s::Entry {
     let (mime, raw) = body(m);
     let mut parts = vec![s::Part {
                    charset:None,cid:None,
@@ -97,7 +100,7 @@ fn entry(t: &m::Thread, m: &m::Message, newest: bool) -> s::Entry {
         cc: m.cc.iter().map(actor).collect(),
         date_ms: m.date_ms,
         preview: m.preview.clone(),
-        unread: newest && t.unread,
+        unread: new && t.unread,
         starred: newest && t.starred,
         collections: t.mailboxes.iter().map(ToString::to_string).collect(),
         parts,
@@ -194,11 +197,13 @@ impl Source for Synthetic {
                     category: format!("{:?}", t.category),
                     team: t.team,
                 }));
+                let me = &self.account.address;
+                let first_new = t.messages.iter().rposition(|m| m.from.email.eq_ignore_ascii_case(me)).map_or(0, |i| i + 1).min(t.messages.len().saturating_sub(1));
                 changes.extend(
                     t.messages
                         .iter()
                         .enumerate()
-                        .map(|(i, m)| s::Change::Entry(entry(t, m, i + 1 == t.messages.len()))),
+                        .map(|(i, m)| s::Change::Entry(entry(t, m, i + 1 == t.messages.len(), i >= first_new))),
                 );
             }
             let next = from + num;
