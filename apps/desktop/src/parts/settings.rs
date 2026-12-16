@@ -1987,16 +1987,28 @@ fn full_settings_modal<S: Host>(
             .child(right_pane)
     };
 
+    let border_color = if k.dark {
+        rune::oklcha(1.0, 0.0, 0.0, 0.16)
+    } else {
+        rune::oklcha(0.16, 0.0, 0.0, 0.14)
+    };
+    let clipped_body = col()
+        .w_full()
+        .h_full()
+        .radius(theme::depth::SHEET - 1.0)
+        .clip_rounded(theme::depth::SHEET - 1.0)
+        .child(panel_body);
+
     let panel = col()
         .key("settings-dialog")
         .role("dialog")
         .label("Settings")
         .w(modal_w)
         .h(modal_h)
+        .padding(1.0)
         .radius(theme::depth::SHEET)
         .fill(i.page)
-        .border(1.0, i.edge)
-        .clip_rounded(theme::depth::SHEET)
+        .border(1.0, border_color)
         .transition(rune::Transition::none())
         .modal(true, close_sheet::<S>)
         .modal_click_outside(true)
@@ -2017,7 +2029,7 @@ fn full_settings_modal<S: Host>(
             }
             false
         })
-        .child(panel_body);
+        .child(clipped_body);
 
     let panel = k.elevate(panel, &k.elevation.overlay);
     let scrim = if k.dark {
@@ -2032,7 +2044,7 @@ fn full_settings_modal<S: Host>(
             .w_full()
             .h_full()
             .fill(scrim)
-            .backdrop_blur(5.0)
+            .backdrop_blur(3.0)
             .token_motion(k.motion.overlay)
             .a11y_hidden(),
     );
