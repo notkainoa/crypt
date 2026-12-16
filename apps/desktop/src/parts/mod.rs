@@ -23,6 +23,7 @@ pub mod servers;
 pub mod settings;
 pub mod sidebar;
 pub mod thread;
+pub mod tooltip;
 pub mod followup;
 pub mod quiet;
 pub mod write;

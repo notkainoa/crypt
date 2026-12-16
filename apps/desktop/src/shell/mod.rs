@@ -52,6 +52,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = settings.appearance.dark(cx.system_dark());
     let look = theme::begin(cx, dark, &settings.theme, settings.accent, mail.clock());
     let k = theme::kit(look);
+    // Our own tooltips, drawn by Rune in place of the system's (parts/tooltip.rs).
+    cx.help_look(crate::parts::tooltip::look(look.dark, look.contrast));
     cx.caption_color(k.c.text_base);
     // Text size scales the whole view, type and rows and controls together, as a browser's
     // page zoom does; the band (and the traffic lights in its middle) scale with it.
