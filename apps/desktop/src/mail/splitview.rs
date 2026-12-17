@@ -26,6 +26,13 @@ pub struct State {
     shown: bool,
     /// The app is putting the cursor on a list's first row, not the person.
     resting: bool,
+    /// Another place was chosen while a conversation was beside the list and its rows are still
+    /// on their way: the conversation stays until they land (`Mail::place_arrived`), so the old
+    /// list never shows full width between them.
+    pub(super) held_for_place: bool,
+    /// One of the person's own splits was chosen while a conversation was beside the list: Split
+    /// view stays as it was until the split's results answer (`split_on`).
+    pub(super) wait_own: bool,
 }
 
 /// What an event means for the conversation beside the list, read before it's applied.
@@ -60,7 +67,7 @@ impl Mail {
         // Split is how a conversation reads whenever the window has room: the list is Zen's,
         // full width, until a conversation is open (shell/split.rs `active`).
         self.split.wide.get()
-            && self.finder.is_none()
+            && self.finder.as_ref().is_none_or(|f| self.split.wait_own && f.split.is_some())
             && self.browse.place.is_none()
             && !self.cleaning()
             && !self.screening()
@@ -125,10 +132,14 @@ impl Mail {
 
     pub(super) fn split_after(&mut self, before: Before, now: f64, fx: &mut Effects) {
         // Another place (a split's tab, a label, a mailbox): its list comes up with nothing
-        // chosen, as it comes up with no row filled. So too while the window is too narrow for
-        // Split, or Zen is chosen: what was beside the list comes back with the room for it,
-        // unless the person has gone somewhere else since.
+        // chosen, as it comes up with no row filled. While a place not read yet is still on its
+        // way from the engine, Split view holds as it is until its rows land (`place_arrived`),
+        // so the old list never shows full width for a frame before the new page slides in.
         if self.epoch != before.epoch && !matches!(self.selection, Selection::Reading { .. }) {
+            if self.arriving() && self.split.shown && self.split_on() && self.reader.key.is_some() {
+                self.split.held_for_place = true;
+                return;
+            }
             self.split.shown = false;
         }
         if !self.split_on() {
@@ -166,6 +177,8 @@ impl Mail {
                 None
             }
             Selection::Cursor(_) => None,
+            Selection::Empty if self.split.held_for_place && self.split.shown && self.reader.key.is_some() => None,
+            Selection::Empty if self.split.wait_own && self.finder.is_some() && self.split.shown && self.reader.key.is_some() => None,
             Selection::Empty => {
                 self.split.shown = false;
                 None
@@ -230,6 +243,11 @@ impl Mail {
         }
     }
 
+    /// Whether Split view is beside the list now (for `open_split`, before its finder is set).
+    pub(super) fn split_showing(&self) -> bool {
+        self.split_on() && self.split_key().is_some()
+    }
+
     /// Nothing is shown beside the list (the app's own cursor moves).
     pub(super) fn split_put_away(&mut self) {
         if self.split.shown {
@@ -238,5 +256,91 @@ impl Mail {
             self.revs.list += 1;
             self.list.version = self.list.version.wrapping_add(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+
+    fn mail() -> Mail {
+        Mail::new(Settings::default(), LocalClock::new(1_700_000_000_000, 0), &std::collections::HashMap::new())
+    }
+
+    fn key(id: &str) -> Key {
+        Key { account: "a".into(), id: id.into() }
+    }
+
+    /// Split view, a conversation beside the list (a row clicked).
+    fn beside(m: &mut Mail, id: &str) {
+        m.split.shown = true;
+        m.reader.key = Some(key(id));
+        m.selection = Selection::Cursor(Item::Thread(key(id)));
+    }
+
+    #[test]
+    fn a_list_read_again_in_place_keeps_split_view() {
+        // Pinning a conversation reads the list again (a Replace load), which lands as a new
+        // list: the conversation beside it stays.
+        let mut m = mail();
+        beside(&mut m, "t1");
+        m.land(List::default(), false, &mut Effects::new());
+        assert!(m.split.shown, "a reload must not put Split view away");
+    }
+
+    #[test]
+    fn split_view_held_for_another_place_goes_when_it_lands() {
+        let mut m = mail();
+        beside(&mut m, "t1");
+        m.split.held_for_place = true;
+        m.land(List::default(), false, &mut Effects::new());
+        assert!(!m.split.shown);
+        assert!(!m.split.held_for_place);
+    }
+
+    #[test]
+    fn a_conversation_over_the_list_stays_until_a_cold_place_lands() {
+        let mut m = mail();
+        m.selection = Selection::Reading { thread: key("t1"), focus: Focus::Reader };
+        let target = Route { scope: MailScope::Starred, stack: None, tab: None, more: false, ..m.route.clone() };
+        m.go_to(target, &mut Effects::new());
+        assert!(m.arriving(), "Starred is read from the engine");
+        assert_eq!(m.open_key(), Some(&key("t1")), "the conversation stays while Starred is on its way");
+        m.land(List::default(), false, &mut Effects::new());
+        assert_eq!(m.open_key(), None, "the conversation goes as Starred lands");
+        assert!(m.leave_on_land.is_none());
+    }
+
+    #[test]
+    fn a_conversation_opened_while_a_place_arrives_stays() {
+        let mut m = mail();
+        m.selection = Selection::Reading { thread: key("t1"), focus: Focus::Reader };
+        let target = Route { scope: MailScope::Starred, stack: None, tab: None, more: false, ..m.route.clone() };
+        m.go_to(target, &mut Effects::new());
+        m.selection = Selection::Reading { thread: key("t2"), focus: Focus::Reader };
+        m.land(List::default(), false, &mut Effects::new());
+        assert_eq!(m.open_key(), Some(&key("t2")), "only what was open when Starred was chosen goes");
+    }
+
+    #[test]
+    fn a_place_that_lands_through_a_buffer_read_still_ends_the_wait() {
+        let mut m = mail();
+        m.selection = Selection::Reading { thread: key("t1"), focus: Focus::Reader };
+        let target = Route { scope: MailScope::Starred, stack: None, tab: None, more: false, ..m.route.clone() };
+        m.go_to(target, &mut Effects::new());
+        m.land(List::default(), true, &mut Effects::new());
+        assert_eq!(m.open_key(), None);
+        assert!(!m.place_pending());
+    }
+
+    #[test]
+    fn a_new_message_stays_until_a_cold_place_lands() {
+        let mut m = mail();
+        m.set_reply(Reply::New);
+        let target = Route { scope: MailScope::Starred, stack: None, tab: None, more: false, ..m.route.clone() };
+        m.go_to(target, &mut Effects::new());
+        assert!(m.composing_new());
+        m.land(List::default(), false, &mut Effects::new());
+        assert!(!m.composing_new());
     }
 }

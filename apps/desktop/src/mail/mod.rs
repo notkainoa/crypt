@@ -2715,6 +2715,14 @@ pub struct Mail {
     visible: Range<usize>,
     latest: u64,
     landing: Option<Landing>,
+    /// Another place was chosen while a conversation, a new message or Scheduled's preview was
+    /// over the list: it stays until the place's rows land (`place_arrived`), then goes in the
+    /// change that slides the new page in.
+    leave_on_land: Option<(Option<Key>, Reply)>,
+    /// Drafts or Scheduled was left for a place still on its way: its own rows stay on screen
+    /// until the next page lands (`turn_page`), rather than the mailbox's list or a blank one.
+    leaving_drafts: bool,
+    leaving_scheduled: bool,
     want_dir: bool,
     dir_busy: bool,
     /// The last directory read failed (the store couldn't be read): the Mac's launch holds on
@@ -3109,6 +3117,9 @@ impl Mail {
             visible: 0..0,
             latest: 0,
             landing: None,
+            leave_on_land: None,
+            leaving_drafts: false,
+            leaving_scheduled: false,
             want_dir: false,
             dir_busy: false,
             dir_failed: false,
@@ -3935,6 +3946,15 @@ impl Mail {
         }
     }
 
+    /// An inbox is the place on screen (every account's, or one's), whatever its layout.
+    pub fn at_inbox(&self) -> bool {
+        self.route.stack.is_none() && match &self.route.scope {
+            MailScope::Inboxes => true,
+            MailScope::Mailbox(id) => self.dir.mailbox(id).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Inbox),
+            MailScope::Starred => false,
+        }
+    }
+
     /// The list on screen is an inbox in its splits (Important, Other), one at a time.
     pub fn splits_here(&self) -> bool {
         self.plain() && !self.bundles && self.route.stack.is_none() && match &self.route.scope {
@@ -3981,6 +4001,14 @@ impl Mail {
     /// The Sent mailbox (one account's or every account's) is on screen.
     pub fn in_sent(&self) -> bool {
         matches!(&self.route.scope, MailScope::Mailbox(id) if self.dir.mailbox(id).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Sent))
+    }
+    /// Drafts' own rows are on screen: in Drafts, or just left for a place still on its way.
+    pub fn drafts_shown(&self) -> bool {
+        self.in_drafts() || self.leaving_drafts
+    }
+    /// Scheduled's own rows are on screen: in Scheduled, or just left for a place on its way.
+    pub fn scheduled_shown(&self) -> bool {
+        self.in_scheduled() || self.leaving_scheduled
     }
     /// The Scheduled place is on screen: the app's own, shown only while something is scheduled.
     pub fn in_scheduled(&self) -> bool {
@@ -6802,7 +6830,13 @@ impl Mail {
                             self.want_more = true;
                         }
                     }
-                    _ => self.load = None,
+                    _ => {
+                        // The place chosen can't be read: what was held for it goes.
+                        self.place_arrived();
+                        self.leaving_drafts = false;
+                        self.leaving_scheduled = false;
+                        self.load = None;
+                    }
                 }
             }
             Req::Reader { key, after } => self.answer_reader(key, false, after.is_some(), result, &mut fx),
@@ -8158,6 +8192,9 @@ impl Mail {
     /// it done.
     fn land(&mut self, mut list: List, same_place: bool, fx: &mut Effects) {
         self.held = None;
+        // Whatever lands while a place is on its way is that place's (a read it started, or the
+        // buffer one that took over from it): the old place's reads are dropped when it's chosen.
+        self.place_arrived();
         if self.drawer_until.is_some() {
             self.drawer_closes(fx);
         }
@@ -9769,7 +9806,9 @@ impl Mail {
                 let target = Route { scope, stack: None, tab: Some(tab), all: self.plain(), more: false, ..self.route.clone() };
                 if target != self.route {
                     self.landing = Some(Landing::First);
-                    self.set_route(target, &mut fx);
+                    self.go_to(target, &mut fx);
+                } else if (self.composing_new() || self.sched_open()) && !self.place_pending() {
+                    self.dismiss_reading();
                 }
                 fx.push(Effect::RevealTab(format!("split-{tab}")));
             }
@@ -9953,7 +9992,17 @@ impl Mail {
                 // Scheduled with nothing in it (its sidebar row a moment late): the inbox.
                 let scope = if matches!(&scope, MailScope::Mailbox(id) if id.as_str() == SCHEDULED_PLACE) && self.scheduled().is_empty() { MailScope::Inboxes } else { scope };
                 let all = self.plain();
-                self.set_route(Route { scope, stack: None, tab: None, all, more: false, ..self.route.clone() }, &mut fx);
+                let target = Route { scope, stack: None, tab: None, all, more: false, ..self.route.clone() };
+                if target != self.route {
+                    self.go_to(target, &mut fx);
+                } else {
+                    // The place on screen chosen again: back to its list, as its tab does.
+                    self.browse_leave();
+                    if (self.reply == Reply::Closed || self.composing_new()) && !self.place_pending() {
+                        self.dismiss_reading();
+                        self.split_put_away();
+                    }
+                }
             }
             Event::ToggleCommands => match self.overlay {
                 Overlay::Commands { .. } => self.set_overlay(Overlay::None),
@@ -11242,6 +11291,10 @@ impl Mail {
         }
         f.answered = q;
         f.everywhere_answered = f.everywhere;
+        // Split view held for one of the person's own splits: its results are here.
+        if f.split.is_some() && !further {
+            self.split.wait_own = false;
+        }
         f.total = page.total;
         f.more = page.more;
         f.next = page.next;
@@ -11346,6 +11399,7 @@ impl Mail {
             return;
         }
         let Some(f) = self.finder.take() else { return };
+        self.split.wait_own = false;
         self.clear_picks();
         // The conversation it was opened from shows again, if results previewed another.
         let back = match &f.before {
@@ -11438,17 +11492,18 @@ impl Mail {
         self.open_reads.clear();
         self.finder = None;
         self.want_draft_rows = true;
-        self.draft_at = 0;
-        self.sched_at = 0;
-        self.sched_id = None;
+        // Drafts and Scheduled left: their rows stay as they were (the cursor with them) until
+        // the next page lands (`turn_page` lets them go), unless they're already leaving.
+        let (from_drafts, from_scheduled) = (self.in_drafts() || self.leaving_drafts, self.in_scheduled() || self.leaving_scheduled);
+        if !from_drafts {
+            self.draft_at = 0;
+        }
+        if !from_scheduled {
+            self.sched_at = 0;
+            self.sched_id = None;
+        }
         self.sched_open = false;
         self.sched_seen = self.scheduled().len();
-        // Leaving Scheduled: its empty list isn't the next place's, which would say "Nothing in
-        // …" until its first page lands (and take the keys' element with it).
-        if self.in_scheduled() {
-            self.list = List::default();
-            self.revs.list += 1;
-        }
         // Another place (the drawer, G I, a label): the band keeps the place on screen until its
         // list is replaced, so a new title never stands over the old rows for a frame.
         // One left from a list that never landed (Scheduled's, a failed read) holds nothing now.
@@ -11456,10 +11511,18 @@ impl Mail {
             self.held = None;
         }
         let prev_scope = self.route.scope.clone();
-        if route.scope != self.route.scope && self.ready() && !self.list.is_empty() && self.held.is_none() {
+        if route.scope != self.route.scope && self.ready() && (!self.list.is_empty() || self.in_scheduled()) && self.held.is_none() {
             self.held = Some((self.title(), self.live_tabs(), self.route.scope.clone()));
             self.held_splits = self.splits_here();
         }
+        // Leaving Scheduled: its empty list isn't the next place's, which would say "Nothing in
+        // …" until its first page lands (and take the keys' element with it).
+        if self.in_scheduled() {
+            self.list = List::default();
+            self.revs.list += 1;
+        }
+        self.leaving_drafts = from_drafts;
+        self.leaving_scheduled = from_scheduled;
         self.route = route;
         // Drafts and Scheduled draw their own rows at once: their band comes with them.
         if self.in_drafts() || self.in_scheduled() {
@@ -11491,7 +11554,7 @@ impl Mail {
             self.want_more = false;
             self.visible = 0..20;
             self.buffer_from_top = true;
-            let keep_open = matches!(self.selection, Selection::Reading { .. }) && !self.plain();
+            let keep_open = matches!(self.selection, Selection::Reading { .. }) && (!self.plain() || self.leave_on_land.is_some());
             if !keep_open {
                 self.set_selection(Selection::Empty);
             }
@@ -11505,12 +11568,82 @@ impl Mail {
             }
         } else {
             self.navigate();
-            let keep_open = matches!(self.selection, Selection::Reading { .. }) && !self.plain();
+            // Drafts and Scheduled render their own rows immediately on Frame 0 (zen::list_pane),
+            // and Scheduled never receives a ListPage from the engine; advance `self.page` now so
+            // both trigger their directional slide once on Frame 0 instead of skipping or re-sliding.
+            if self.in_drafts() || self.in_scheduled() {
+                self.turn_page();
+            }
+            let keep_open = matches!(self.selection, Selection::Reading { .. }) && (!self.plain() || self.leave_on_land.is_some());
             if !keep_open {
                 self.set_selection(Selection::Empty);
             }
         }
         fx.push(Effect::Focus(FocusTarget::List));
+    }
+
+    /// Leaves any open conversation, composer or scheduled preview before navigating to another
+    /// tab or mailbox so the destination list actually comes into view.
+    /// Another place, from a tab, the sidebar or the keys. What's over the list (a conversation,
+    /// a new message, Scheduled's preview) goes with the list it was over: in the same change
+    /// where the place was read already (a warm split lands at once, `land`), and where it's still
+    /// to come from the engine, once its rows land (`place_arrived`), so the old list never shows
+    /// between them and the reader is cut as the new page slides in (shell/turn.rs).
+    fn go_to(&mut self, target: Route, fx: &mut Effects) {
+        let open = self.open_key().is_some() || self.reply != Reply::Closed || self.sched_open();
+        self.leave_on_land = open.then(|| (self.open_key().cloned(), self.reply.clone()));
+        // Scheduled's preview belongs to Scheduled's rows, and a conversation opened from search,
+        // the attachment browser or cleanup to their pages: none can outlive the route (a
+        // conversation from them would come up in Split view beside the old list).
+        if open && (self.sched_open() || self.finder.is_some() || self.browse.place.is_some() || self.cleaning() || self.screening()) {
+            self.leave_on_land = None;
+            self.dismiss_reading();
+        }
+        self.set_route(target, fx);
+        // Read already (or held while a Tab key repeats), or Drafts and Scheduled, which draw
+        // their own rows at once: nothing to wait for.
+        if !self.arriving() || self.in_drafts() || self.in_scheduled() {
+            self.place_arrived();
+        }
+    }
+
+    /// Something is held over the old list for a place still on its way.
+    fn place_pending(&self) -> bool {
+        self.leave_on_land.is_some() || self.split.held_for_place
+    }
+
+    /// The place chosen is on screen (its first page landed, or its read failed): what was held
+    /// over the old list for it goes now. Only what was open when it was chosen: a conversation
+    /// or message the person opened while it was on its way stays.
+    fn place_arrived(&mut self) {
+        if let Some((thread, reply)) = self.leave_on_land.take()
+            && self.open_key().cloned() == thread
+            && self.reply == reply
+        {
+            self.dismiss_reading();
+            if matches!(self.selection, Selection::Cursor(Item::Thread(_))) {
+                self.set_selection(Selection::Empty);
+            }
+            self.split_put_away();
+        }
+        if std::mem::take(&mut self.split.held_for_place) && !matches!(self.selection, Selection::Reading { .. }) {
+            self.split_put_away();
+        }
+    }
+
+    fn dismiss_reading(&mut self) {
+        if self.reply != Reply::Closed {
+            self.set_reply(Reply::Closed);
+        }
+        if self.sched_open {
+            self.sched_open = false;
+            self.revs.list += 1;
+        }
+        if let Selection::Reading { thread, .. } = self.selection.clone() {
+            self.reader.was_open = false;
+            self.reader.hold_open_until = None;
+            self.set_selection(Selection::Cursor(Item::Thread(thread)));
+        }
     }
 
     fn set_selection(&mut self, next: Selection) {

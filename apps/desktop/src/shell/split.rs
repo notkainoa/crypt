@@ -238,18 +238,19 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let gutter = theme::depth::gutter();
     // The tray (tier 1) and what it holds, clipped a hair inside its hairline, as zen::view has
     // them.
-    let ground = theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)), k.dark).a11y_hidden();
+    let ground = theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden();
     let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, chrome, false));
     let held = el()
         .key("tray-held")
         .pin(Some(EDGE), Some(head + EDGE), Some(EDGE), Some(EDGE))
         .clip_rounded(theme::depth::TRAY - EDGE)
+        .transition(rune::Transition::none())
         .child(list)
         .child(reader(s, k, list_w + EDGE, reader_w))
         .child(divider(k, chrome, list_w));
-    let main = el().key("main").w(a.main).h_full().min_w(0.0).children(band).child(ground).child(held);
+    let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).children(band).child(ground).child(held);
     // The canvas (tier 0) is the window's own fill (shell/mod.rs).
-    rune::row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).child(main)
+    rune::row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).transition(rune::Transition::none()).child(main)
 }
 
 /// New message in the band, before search: the pencil bare, as the sidebar's button and the

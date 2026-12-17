@@ -1353,6 +1353,8 @@ fn tab_rows<S: Host>(k: &Kit, mail: &Mail) -> Option<(El, bool)> {
     let mut c = col().key("nav-tabs").w_full().pt(2.0).pb(2.0).role("tablist").label("Inbox");
     for (key, name, active, unread, event) in tabs {
         let here = in_inbox && active;
+        // The tab in view, as the band counts it (shell/zen.rs list_tabs).
+        let current = active && !mail.composing_new();
         let trailing = (unread > 0).then(|| count(k, unread, false));
         let label = if unread > 0 { format!("{name}, {unread} unread") } else { name.clone() };
         let r = nav_row(k, format!("nav-{key}"), el(), &name, here, trailing)
@@ -1363,7 +1365,9 @@ fn tab_rows<S: Host>(k: &Kit, mail: &Mail) -> Option<(El, bool)> {
             .pr(12.0 + KEYS_W + 10.0)
             // As the band's pills did: over an open conversation, back to the list on this split.
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                if crate::shell::zen::reading(s.mail()) {
+                // Another split takes what's open with it once its list is on screen
+                // (Mail::go_to); the one in view goes back to its list.
+                if crate::shell::zen::backs_first(s.mail(), &event, current) {
                     s.send(Event::Back, tx);
                     if here {
                         return;

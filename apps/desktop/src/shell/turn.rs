@@ -146,9 +146,11 @@ enum Rows {
     Slotting(f64, Option<inbox_api::Key>),
 }
 
-/// What the reader showed last frame: whether it was on screen, and the conversation.
+/// What the reader showed last frame: whether Split view was active, whether Zen's reader was on
+/// screen, and the conversation.
 #[derive(Clone, Default)]
 struct Reading {
+    split: bool,
     shown: bool,
     key: Option<inbox_api::Key>,
 }
@@ -166,11 +168,30 @@ thread_local! {
     /// Whether opening and closing a conversation cross-fade: the person's choice, never under
     /// Reduce Motion.
     static CROSSFADING: Cell<bool> = const { Cell::new(false) };
+    /// Set by `tend` when the current commit animates a page turn, so `tend_reader` won't snap a
+    /// simultaneous Split-to-Zen transition over it.
+    static PAGE_TURNING: Cell<bool> = const { Cell::new(false) };
+    /// Clock when a covering Zen reader (`shown`) last closed, so a tab/place turn in the same
+    /// input (`Event::Back` followed by `Event::SetTab`/`SetScope`) cuts the old reader cleanly
+    /// instead of playing `page_fade` + `list_fade` + `Rows::Slotting` over the sliding new page.
+    static READER_CLOSED_AT: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    /// True during the frame a covering Zen reader closes directly into a page turn.
+    static READER_CUT: Cell<bool> = const { Cell::new(false) };
+    /// The clock of that frame: the cut holds through every event in it until the view is built.
+    static READER_CUT_AT: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    /// The page on screen changed while Tab was held: the next page lands whole (`page`).
+    static PAGE_CUT: Cell<bool> = const { Cell::new(false) };
 }
 
 fn set_rows(r: Rows) {
     ROWS.with_borrow_mut(|now| *now = r);
     ROWS_SERIAL.with(|n| n.set(n.get() + 1));
+}
+
+fn reset_rows() {
+    if ROWS.with_borrow(|r| *r != Rows::Rest) {
+        set_rows(Rows::Rest);
+    }
 }
 
 /// Whether a conversation opens and closes with a cross-fade, for `motion` (the person's choice).
@@ -217,11 +238,46 @@ pub fn tend_reader(s: &crate::app::App, tx: &mut Tx) -> bool {
         set_rows(Rows::Rest);
         redraw = true;
     }
+    let page_turning = PAGE_TURNING.with(|p| p.replace(false));
     let last = READING.with_borrow(Reading::clone);
-    if last.shown == shown && last.key == key {
+    if last.split == split && last.shown == shown && last.key == key {
+        if !shown && page_turning && READER_CLOSED_AT.with(Cell::get) == now {
+            cut_reader(now);
+            return true;
+        }
+        if shown || (now > READER_CLOSED_AT.with(Cell::get) && now > READER_CUT_AT.with(Cell::get)) {
+            READER_CUT.with(|c| c.set(false));
+        }
         return redraw;
     }
-    READING.with_borrow_mut(|r| *r = Reading { shown, key: key.clone() });
+    READING.with_borrow_mut(|r| *r = Reading { split, shown, key: key.clone() });
+    // Entering or leaving Split view on the same page snaps in one frame so re-mounting the list
+    // between `split-list` and `tray-held` never replays a spurious tab slide. When a tab or
+    // sidebar switch leaves Split view in the same commit (`page_turning`), keep `tend`'s animated
+    // commit so the new page slides in as it does in Zen mode.
+    if last.split != split {
+        if !page_turning {
+            tx.instant();
+        }
+        READER_CUT.with(|c| c.set(false));
+        READER_CLOSED_AT.with(|t| t.set(f64::NEG_INFINITY));
+        reset_rows();
+        return true;
+    }
+    // Closing a covering Zen reader (Compose or narrow-window thread) directly into a page turn
+    // cuts the reader and reveals the list at full opacity so the new page's slide plays cleanly.
+    if last.shown && !shown && page_turning {
+        cut_reader(now);
+        LEAD_DIR.with(|d| d.set(-1.0));
+        return true;
+    }
+    if last.shown && !shown {
+        READER_CLOSED_AT.with(|t| t.set(now));
+        READER_CUT.with(|c| c.set(false));
+    } else if shown {
+        READER_CLOSED_AT.with(|t| t.set(f64::NEG_INFINITY));
+        READER_CUT.with(|c| c.set(false));
+    }
     match (last.shown, shown, fade) {
         (false, true, true) => {
             tx.animated();
@@ -270,10 +326,27 @@ pub fn reader_actions() -> Transition {
     Transition::opacity().springs(SpringPair::new(CROSSFADE, OPEN_OUT))
 }
 
+/// The covering reader goes at once as the page turns (`reader_cut`), the list whole under it.
+fn cut_reader(now: f64) {
+    READER_CUT.with(|c| c.set(true));
+    READER_CUT_AT.with(|t| t.set(now));
+    READER_CLOSED_AT.with(|t| t.set(f64::NEG_INFINITY));
+    reset_rows();
+}
+
+/// Whether a covering Zen reader (`reader-pane`) is closing directly into a tab/place turn so
+/// it should vanish immediately instead of playing `page_fade` / `list_fade` over the slide.
+pub fn reader_cut() -> bool {
+    READER_CUT.with(Cell::get)
+}
+
 /// The conversation's pane. Crossfade: it fades in over the list, in place; on Back it fades and
 /// drops a few points before the rows come back (`slot`). Instant: whole, the frame it's ready,
 /// and gone the frame Back is pressed (an instant change lands both: `tend_reader`).
 pub fn page_fade(e: El) -> El {
+    if !crossfading() {
+        return e.transition(Transition::none());
+    }
     let out = Transition::offset(0.0, BACK_DROP).combined(Transition::opacity());
     e.transition(Transition::asymmetric(Transition::opacity(), out).springs(SpringPair::new(CROSSFADE, BACK_OUT)))
 }
@@ -289,9 +362,18 @@ fn slotting() -> bool {
 }
 
 /// The list's pane under an open conversation: faded out as the page fades in; on Back it fades
-/// in once the page has nearly gone, with its first row.
+/// in once the page has nearly gone, with its first row. When a tab/place turn dismisses the
+/// covering reader (`reader_cut`), snap straight back to full opacity so the slide is clear.
 pub fn list_fade(e: El, covered: bool) -> El {
-    let curve = if covered { rune::Anim::from(CROSSFADE) } else if slotting() { SLOT_IN.delay(SLOT_AFTER) } else { rune::Anim::from(OPEN_IN) };
+    let curve = if covered {
+        rune::Anim::from(CROSSFADE)
+    } else if reader_cut() {
+        rune::Anim::INSTANT
+    } else if slotting() {
+        SLOT_IN.delay(SLOT_AFTER)
+    } else {
+        rune::Anim::from(OPEN_IN)
+    };
     e.opacity(if covered { 0.0 } else { 1.0 }).opacity_motion(curve)
 }
 
@@ -299,9 +381,26 @@ pub fn list_fade(e: El, covered: bool) -> El {
 /// down once out of sight; on Back it rises back with the last rows.
 pub fn dock_fade(e: El, covered: bool) -> El {
     let back = slotting();
+    let cut = !covered && reader_cut();
     let late = SLOT_IN.delay(SLOT_AFTER + SLOT_CAP);
-    let curve = if covered { rune::Anim::from(CROSSFADE) } else if back { late } else { rune::Anim::from(OPEN_IN) };
-    let travel = if covered { rune::Anim::INSTANT.delay(HIDE_AFTER + 0.02) } else if back { late } else { rune::Anim::from(OPEN_IN) };
+    let curve = if covered {
+        rune::Anim::from(CROSSFADE)
+    } else if cut {
+        rune::Anim::INSTANT
+    } else if back {
+        late
+    } else {
+        rune::Anim::from(OPEN_IN)
+    };
+    let travel = if covered {
+        rune::Anim::INSTANT.delay(HIDE_AFTER + 0.02)
+    } else if cut {
+        rune::Anim::INSTANT
+    } else if back {
+        late
+    } else {
+        rune::Anim::from(OPEN_IN)
+    };
     e.opacity(if covered { 0.0 } else { 1.0 }).opacity_motion(curve).offset(0.0, if covered { RECEDE_BY } else { 0.0 }).offset_motion(travel)
 }
 
@@ -367,19 +466,32 @@ pub fn stepping(tx: &mut Tx) -> bool {
 /// How long after a repeat its tab's list still lands whole.
 const HELD_SECS: f64 = 0.15;
 
+/// Canonical top-bar tab order for horizontal slide calculation. When a pinned label lands,
+/// `Mail::live_tabs` omits `split-feed` (Feed's non-emptiness isn't known from a label); keeping
+/// its slot right after `split-important` ensures switching from Feed to a pinned label tab still
+/// slides horizontally instead of falling back to the vertical sidebar order.
+fn horizontal_tab_order(tabs: &[crate::mail::strip::Tabbed]) -> Vec<String> {
+    let mut order: Vec<String> = tabs.iter().map(|t| t.key.clone()).collect();
+    if !order.is_empty() && !order.iter().any(|k| k == "split-feed") {
+        let pos = order.iter().position(|k| k == "split-important").map_or(0, |i| i + 1);
+        order.insert(pos, "split-feed".to_owned());
+    }
+    order
+}
+
 /// Direction and axis (`(dir, vertical)`) for a page change from `last` to `page`.
 /// When the docked sidebar is open, navigation items are stacked top-to-bottom so every move
 /// between them slides vertically (`vertical = true`). When the sidebar is closed, switching
 /// between horizontal top-bar tabs slides horizontally (`vertical = false`), while switching
 /// to/from sidebar places (Starred, Archive, Trash, etc.) slides vertically in sidebar order.
 fn nav_step(mail: &crate::mail::Mail, last: &str, page: &str) -> Option<(i32, bool)> {
-    if last.is_empty() || last == page {
+    if last.is_empty() || same_page(last, page) || relaid(mail, last, page) {
         return None;
     }
     let sidebar_open = crate::parts::sidebar::docked(mail) && mail.sidebar_pinned();
     if !sidebar_open {
-        let tabs = mail.tabs();
-        let at = |k: &str| tabs.iter().position(|t| t.key == k);
+        let order = horizontal_tab_order(&mail.tabs());
+        let at = |k: &str| order.iter().position(|t| t == k);
         if let (Some(a), Some(b)) = (at(last), at(page))
             && a != b
         {
@@ -396,6 +508,30 @@ fn nav_step(mail: &crate::mail::Mail, last: &str, page: &str) -> Option<(i32, bo
     None
 }
 
+/// The page's element: a label is one page whether it's pinned as a tab or not, so pinning the
+/// label on screen keeps its list where it is.
+fn page_key(page: &str) -> std::borrow::Cow<'_, str> {
+    match page.strip_prefix("pin-") {
+        Some(id) => format!("place-{id}-").into(),
+        None => page.into(),
+    }
+}
+
+/// Two names for the page on screen (a label pinned or unpinned in it).
+fn same_page(a: &str, b: &str) -> bool {
+    page_key(a) == page_key(b)
+}
+
+/// The inbox on screen, its layout changed (Bundles on or off, or All mail as one list): the
+/// same place, another kind of page. It cuts rather than slides, as from one place to another.
+fn relaid(mail: &crate::mail::Mail, last: &str, page: &str) -> bool {
+    if !mail.at_inbox() {
+        return false;
+    }
+    let here = format!("place-{}-", mail.route().scope.mailbox_id());
+    (last.starts_with("split-") && page == here) || (page.starts_with("split-") && last == here)
+}
+
 /// Each frame and each event: the page on screen changed (a tab's list landed, often in a frame
 /// no input caused, or a place or split was left at a press). From one tab or sidebar place to
 /// another the change moves (unless the key is held down), the page has its own scroll back and
@@ -404,7 +540,16 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
     let page = mail.page();
     let page = page.as_str();
     let Some(last) = SHOWN.with_borrow_mut(|s| (s != page).then(|| std::mem::replace(s, page.to_owned()))) else { return };
-    if nav_step(mail, &last, page).is_some() && tx.clock() >= HELD_UNTIL.with(Cell::get) {
+    // The label on screen pinned or unpinned: the same list, nothing to turn.
+    if same_page(&last, page) {
+        return;
+    }
+    // Tab held down: each repeat's page lands whole, the raised pill alone sliding through them.
+    let held = tx.clock() < HELD_UNTIL.with(Cell::get);
+    // The inbox's layout changed (Bundles): the same place, so it cuts too.
+    PAGE_CUT.with(|c| c.set(held || relaid(mail, &last, page)));
+    if nav_step(mail, &last, page).is_some() && !held {
+        PAGE_TURNING.with(|p| p.set(true));
         tx.animated();
     }
     // The keys stay with the list, or a split's results: the new page's, in the change that
@@ -436,14 +581,20 @@ pub fn page(mail: &crate::mail::Mail, page: &str, content: El) -> El {
         }
         (*dir as f32, *vert)
     });
+    let content = content.key(format!("list-page-{}", page_key(page)));
+    if PAGE_CUT.with(Cell::get) {
+        return content.transition(Transition::none());
+    }
     let enter = if vertical { Transition::offset(0.0, d * TURN_BY) } else { Transition::offset(d * TURN_BY, 0.0) };
-    content.key(format!("list-page-{page}")).transition(Transition::asymmetric(enter, Transition::none()).springs(SpringPair::new(TURN, Spring::NONE)))
+    content.transition(Transition::asymmetric(enter, Transition::none()).springs(SpringPair::new(TURN, Spring::NONE)))
 }
 
 /// Where the pages are: the one left is gone the frame the next one lands, so the two never
-/// read through each other.
+/// read through each other. `Transition::none()` keeps a freshly mounted wrapper (e.g. leaving
+/// Split view for another tab) from entering with a default fade that would suppress the child
+/// page's own directional slide (`list-page-*`).
 pub fn pages(page: El) -> El {
-    col().key("list-pages").w_full().grow(1.0).min_h(0.0).child_exit(Transition::none()).child(page)
+    col().key("list-pages").w_full().grow(1.0).min_h(0.0).transition(Transition::none()).child_exit(Transition::none()).child(page)
 }
 
 
@@ -528,4 +679,133 @@ pub fn note_rows(event: &crate::mail::Event, now: f64) {
 /// Whether rows the person moved are still settling.
 pub fn rows_moving(now: f64) -> bool {
     now < ROWS_UNTIL.with(Cell::get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, Env, Runtime, el};
+
+    struct State {
+        split: bool,
+        page: &'static str,
+        dir: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let enter = Transition::offset(s.dir * TURN_BY, 0.0);
+        let page = col()
+            .key(format!("list-page-{}", s.page))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .instant_changes()
+            .transition(Transition::asymmetric(enter, Transition::none()).springs(SpringPair::new(TURN, Spring::NONE)))
+            .child(el().w_full().h(40.0).fill(Color::WHITE));
+        let pane = col()
+            .key("list-pane")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .transition(Transition::none())
+            .child(pages(page));
+        let held = if s.split {
+            let list = col().key("split-list").absolute(0.0, 0.0).w(320.0).h_full().min_h(0.0).transition(Transition::none()).child(pane);
+            let reader = col().key("split-reader").absolute(321.0, 0.0).w(679.0).h_full().transition(Transition::none());
+            el().key("tray-held").w_full().h_full().child(list).child(reader)
+        } else {
+            el().key("tray-held").w_full().h_full().child(pane.absolute(0.0, 0.0))
+        };
+        col().w_full().h_full().child(held)
+    }
+
+    fn page_x(rt: &Runtime<State>, page: &str) -> f32 {
+        let key = format!("list-page-{page}");
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key.as_str())).unwrap().rect[0]
+    }
+
+    #[test]
+    fn switching_tab_out_of_split_view_slides_like_zen_mode() {
+        let env = Env { scale: 1.0, system_dark: true };
+        for (dir, from, to) in [(1.0, "split-important", "split-feed"), (-1.0, "split-other", "split-important")] {
+            let mut from_split = Runtime::new(State { split: true, page: from, dir }, view, (1000.0, 600.0), env);
+            let mut from_zen = Runtime::new(State { split: false, page: from, dir }, view, (1000.0, 600.0), env);
+            for rt in [&mut from_split, &mut from_zen] {
+                rt.frame(0.0);
+                rt.frame(0.5);
+                rt.state.split = false;
+                rt.state.page = to;
+                rt.invalidate();
+                rt.frame(0.0);
+                rt.frame(0.04);
+            }
+            let x_split = page_x(&from_split, to);
+            let x_zen = page_x(&from_zen, to);
+            assert!(x_split * dir > 1.0, "expected directional slide from split view for dir={dir}, got x={x_split}");
+            assert!((x_split - x_zen).abs() < 1e-4, "split->zen slide ({x_split}) should match zen->zen ({x_zen})");
+        }
+    }
+
+    #[test]
+    fn switching_tab_from_covering_reader_cuts_reader_and_slides_at_full_opacity() {
+        struct CoverState {
+            covered: bool,
+            cut: bool,
+            page: &'static str,
+        }
+        fn cover_view(s: &CoverState, _: &mut Cx<CoverState>) -> El {
+            CROSSFADING.with(|c| c.set(true));
+            READER_CUT.with(|c| c.set(s.cut));
+            let enter = Transition::offset(TURN_BY, 0.0);
+            let page = col()
+                .key(format!("list-page-{}", s.page))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .instant_changes()
+                .transition(Transition::asymmetric(enter, Transition::none()).springs(SpringPair::new(TURN, Spring::NONE)))
+                .child(el().w_full().h(40.0).fill(Color::WHITE));
+            let pane = list_fade(
+                col().key("list-pane").w_full().h_full().min_h(0.0).transition(Transition::none()).child(pages(page)),
+                s.covered,
+            );
+            let mut held = el().key("tray-held").w_full().h_full().child(pane.absolute(0.0, 0.0));
+            if s.cut {
+                held = held.child_exit(Transition::none());
+            }
+            if s.covered {
+                held = held.child(page_fade(col().key("reader-pane").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK)));
+            }
+            col().w_full().h_full().child(held)
+        }
+        let env = Env { scale: 1.0, system_dark: true };
+        let mut rt = Runtime::new(CoverState { covered: true, cut: false, page: "split-important" }, cover_view, (800.0, 600.0), env);
+        rt.frame(0.0);
+        rt.frame(0.5);
+        rt.state.covered = false;
+        rt.state.cut = true;
+        rt.state.page = "split-feed";
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let els = rt.elements();
+        assert!(els.iter().all(|e| e.key.as_deref() != Some("reader-pane")), "reader-pane should exit immediately on tab turn");
+        let list_op = els.iter().find(|e| e.key.as_deref() == Some("list-pane")).unwrap().opacity;
+        assert!((list_op - 1.0).abs() < 1e-4, "list-pane should snap to full opacity, got {list_op}");
+        let page_x = els.iter().find(|e| e.key.as_deref() == Some("list-page-split-feed")).unwrap().rect[0];
+        assert!(page_x > 1.0, "new tab should slide in horizontally, got x={page_x}");
+        READER_CUT.with(|c| c.set(false));
+        CROSSFADING.with(|c| c.set(false));
+    }
+
+    #[test]
+    fn horizontal_tab_order_keeps_feed_before_pinned_labels() {
+        use crate::mail::Event;
+        use crate::mail::strip::Tabbed;
+        let tab = |key: &str| Tabbed { key: key.to_owned(), name: key.to_owned(), active: false, unread: 0, event: Event::Back };
+        let tabs = vec![tab("split-important"), tab("split-other"), tab("pin-work")];
+        let order = horizontal_tab_order(&tabs);
+        assert_eq!(order, vec!["split-important", "split-feed", "split-other", "pin-work"]);
+        assert!(horizontal_tab_order(&[]).is_empty());
+    }
 }
