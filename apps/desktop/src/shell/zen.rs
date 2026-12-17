@@ -44,15 +44,15 @@ pub fn reading(mail: &Mail) -> bool {
     mail.open_key().is_some() || mail.composing_new() || mail.sched_open()
 }
 
-/// A tab or place pressed over an open conversation (or a new message) that takes it away
-/// itself, as its page comes (Mail::go_to, open_split), rather than after a Back first: another
-/// tab or place, or one of the person's own splits while nothing is being written.
 /// Whether a tab's press goes Back first: over what's open, on the tab in view (`current`, back
 /// to its list), or for a tab that doesn't take it away itself. The band's and the sidebar's.
 pub fn backs_first(mail: &Mail, event: &Event, current: bool) -> bool {
     reading(mail) && (current || !takes_what_is_open(mail, event))
 }
 
+/// A tab or place pressed over an open conversation (or a new message) that takes it away
+/// itself, as its page comes (Mail::go_to, open_split), rather than after a Back first: another
+/// tab or place, or one of the person's own splits while nothing is being written.
 fn takes_what_is_open(mail: &Mail, event: &Event) -> bool {
     match event {
         Event::SetTab(_) | Event::SetScope(_) => true,
