@@ -85,7 +85,7 @@ impl BaseStyle {
         )
     }
 
-    fn effective_inks(&self, light_surface: bool) -> ([u8; 4], [u8; 4]) {
+    pub(crate) fn effective_inks(&self, light_surface: bool) -> ([u8; 4], [u8; 4]) {
         if light_surface && luminance(self.text_color) > 0.55 {
             // Host passed dark-mode light ink, but this message renders on an isolated light paper card.
             ([0x1c, 0x1e, 0x24, 0xff], [0x3b, 0x5b, 0xd9, 0xff])

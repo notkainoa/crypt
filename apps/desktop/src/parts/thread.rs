@@ -84,11 +84,23 @@ fn card_pad(look: ReaderLook, reach: f32) -> f32 {
     CARD_PAD + (reach - bleed(look, 0.0)).max(0.0)
 }
 
-/// The card's reach past the column for a pane this wide: `CARD_BLEED`, less where the margin
+/// The card's reach past the column for a pane `pane` wide: `CARD_BLEED`, less where the margin
 /// beside the column is narrower than that and a little air.
-fn bleed(look: ReaderLook, extra: f32) -> f32 {
-    let (at, _) = column_edges(look, pane());
+fn bleed_in(look: ReaderLook, pane: f32, extra: f32) -> f32 {
+    let (at, _) = column_edges(look, pane);
     (CARD_BLEED + extra).min((at - 8.0).max(0.0)).floor()
+}
+
+/// The card's reach past the column for the current pane width.
+fn bleed(look: ReaderLook, extra: f32) -> f32 {
+    bleed_in(look, pane(), extra)
+}
+
+/// A card's inner content width between its left and right `CARD_PAD` edges, in a pane `pane` wide.
+fn card_inner_width(look: ReaderLook, pane: f32) -> f32 {
+    let (_, width) = column_edges(look, pane);
+    let reach = bleed_in(look, pane, 0.0);
+    (width + 2.0 * reach - 2.0 * CARD_PAD).max(120.0).floor()
 }
 
 /// A card's (or a folded row's) width when it reaches `reach` past the column on both sides.
@@ -209,22 +221,20 @@ const LEAD_KEEP: f32 = 8.0;
 
 /// The width sender HTML is laid out at and the type unstyled mail takes, for a reader pane
 /// `pane` wide (`crate::app` works it out from the window; else the reader's last layout).
-/// No design width is known yet, so it's the text column for every message: never wider than
-/// the pane less its margins.
+/// Matches the message card's inner width (`CARD_PAD` inset on both sides).
 pub fn body_column(look: ReaderLook, pane: Option<f32>) -> (f32, TextStyle) {
     let pane = pane.unwrap_or_else(self::pane);
     let f = fit(look, pane);
-    let room = pane - 2.0 * margin(pane) - 2.0 * INSET;
-    (html_width(f.measure, room, None), f.body)
+    let inner = card_inner_width(look, pane);
+    (html_width(inner, inner, None), f.body)
 }
 
 /// Each formatted message's width from its design width (`Html::design_width`), in a reader
-/// pane `pane` wide: `html_width` with this pane's column and room.
+/// pane `pane` wide: `html_width` with this pane's card inner width.
 pub fn message_widths(look: ReaderLook, pane: Option<f32>) -> impl Fn(Option<f32>) -> f32 {
     let pane = pane.unwrap_or_else(self::pane);
-    let f = fit(look, pane);
-    let room = pane - 2.0 * margin(pane) - 2.0 * INSET;
-    move |design| html_width(f.measure, room, design)
+    let inner = card_inner_width(look, pane);
+    move |design| html_width(inner, inner, design)
 }
 
 
@@ -1423,18 +1433,47 @@ fn html_body<S: Host>(html: &Html, id: &str, v: &HtmlViewState) -> El {
     html_body_view::<S>(format!("html-{id}"), v, html.scale(), paper(v), view_ref::<S, _>(move |s: &S| s.html().view(&a)), view_mut::<S, _>(move |s: &mut S| s.html_mut().view_mut(&b)), on_html::<S>)
 }
 
-/// How far light paper reaches around a message on it, each side: the column's own inset, so the
-/// message keeps its place and the sheet fills the reading column exactly, never past it (a
-/// newsletter stays in the reading column: Ryan).
+/// Corner radius for formatted mail shown as a sheet: light paper, and a message's own painted
+/// box (`html_sheet`).
+const HTML_R: f32 = 10.0;
+
+/// How far light paper reaches past the words of plain mail on it (`paper_pad`), each side: the
+/// words keep their place on the card's text edges and the sheet reaches out round them.
 const PAPER_PAD: f32 = INSET;
 
-/// The sheet under a message the dark-mode check sent to light paper: exactly light mode's page,
-/// undimmed (Ryan, 2026-12-02: "just do it in light mode"), with the padding a page gives it.
+/// Whether `v` is on light paper (the dark-mode check sent it there).
+fn on_paper(v: &HtmlViewState) -> bool {
+    v.surface_mode() == inbox_html::SurfaceMode::LightPaperCard
+}
+
+/// The box a formatted message paints of its own (`surface_box_pt`: a newsletter's card, a dark
+/// design's sheet, a sender's page across the whole width), `[left, top, right, bottom]` in
+/// points as laid out: the reader rounds and clips the message to it, so its own corners are
+/// rounded and nothing of the reader's (no light paper) shows beside or above it. Not for plain
+/// mail on light paper, whose white page would put its words on the sheet's very edge: that
+/// keeps the paper's padding (`paper_pad`).
+fn html_sheet(v: &HtmlViewState) -> Option<[f32; 4]> {
+    let b = v.surface_box_pt()?;
+    let plain_on_paper = on_paper(v) && v.design_width_pt().is_none();
+    (!plain_on_paper && b[2] - b[0] >= 40.0 && b[3] - b[1] >= 40.0).then_some(b)
+}
+
+/// The light paper's reach past the message: `PAPER_PAD` for plain mail on it, none for a design
+/// (which brings its own margins) or a message shown as its own sheet.
+fn paper_pad(v: &HtmlViewState) -> f32 {
+    if on_paper(v) && v.design_width_pt().is_none() && html_sheet(v).is_none() { PAPER_PAD } else { 0.0 }
+}
+
+/// The sheet under a message the dark-mode check sent to light paper: light mode's page (or the
+/// colour the message paints to its own edges, so its padding is the message's own colour),
+/// rounded to `HTML_R`.
 fn paper(v: &HtmlViewState) -> Option<Paper> {
-    (v.surface_mode() == inbox_html::SurfaceMode::LightPaperCard).then(|| {
+    on_paper(v).then(|| {
         let look = theme::look();
-        let fill = theme::palette(theme::Look { dark: false, ..look }).page;
-        Paper { fill, pad_x: PAPER_PAD, pad_y: PAPER_PAD, radius: 10.0, border: None, dim: 0.0, under: theme::palette(look).page }
+        let page = theme::palette(theme::Look { dark: false, ..look }).page;
+        let fill = v.edge_colour().and_then(|[r, g, b]| rune::color::hex(&format!("#{r:02x}{g:02x}{b:02x}"))).unwrap_or(page);
+        let pad = paper_pad(v);
+        Paper { fill, pad_x: pad, pad_y: pad, radius: HTML_R, border: None, dim: 0.0, under: theme::palette(look).page }
     })
 }
 
@@ -1602,9 +1641,14 @@ pub fn reveal_in_html(id: &str, at: [f32; 4], below: f32, tx: &mut Tx) {
 /// moved, so the person keeps their place (`Html::follow`). Only for a message whose body
 /// starts above the viewport's top: one below it moves nothing that's being read.
 fn html_trim(v: &HtmlViewState) -> f32 {
-    // On paper the message starts the sheet's padding below the room's top, untrimmed.
-    if paper(v).is_some() {
-        return -PAPER_PAD;
+    // A message shown as its own sheet starts at the sheet's top: the sender's margin above it
+    // goes, and the sheet's rounded top sits where the words would.
+    if let Some(sheet) = html_sheet(v) {
+        return sheet[1];
+    }
+    // On light paper the message starts the sheet's padding below the room's top, untrimmed.
+    if on_paper(v) {
+        return -paper_pad(v);
     }
     // Always clamp by the first accessible element's top (including images) so a top logo with
     // transparent top pixels or a transitioning placeholder keeps the exact same trim before and
@@ -3128,7 +3172,7 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
         }
         // Formatting a moment away: its exact height when it was laid out before at this width
         // (nothing moves when it lands), else quiet lines.
-        (ContentState::Loaded, Shown::Waiting) => match html.known_height(&h.id, message_widths(look, None)(html.design_width(&h.id).flatten())).map(|h0| if html.papered(&h.id) { h0 + 2.0 * PAPER_PAD } else { h0 }) {
+        (ContentState::Loaded, Shown::Waiting) => match html.known_height(&h.id, message_widths(look, None)(html.design_width(&h.id).flatten())).map(|h0| if html.papered(&h.id) && html.design_width(&h.id).flatten().is_none() { h0 + 2.0 * PAPER_PAD } else { h0 }) {
             Some(height) => body.child(col().key("loading-room").w_full().h(height).clip_rounded(0.0).child(loading(k, look, ((height / look.body.line_height) as usize).clamp(2, 12)))),
             None => body.child(loading(k, look, estimated_lines(m))),
         },
@@ -3138,30 +3182,18 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
             if listed_files(h) || invited { body } else { body.child(status_line(k, "empty", "This message has no text.".to_owned())) }
         }
         (ContentState::Loaded, Shown::Html(v)) => {
-            // The room is what html_width decides for this pane now, not the width the view was
-            // last laid out at: the view lays itself out again to its room (sync_geometry), so
-            // sizing the room from the view would keep a narrowed pane's mail at its old width.
-            let width = message_widths(look, None)(v.design_width_pt());
             // A message's own first line sits one line's leading under the header, whatever the
             // sender padded: the blank the renderer measures at the top of its first tile (a
             // notification's padding, a hidden logo's row and its margin, an empty table row) is
-            // trimmed to LEAD_KEEP, designs included. Never past the first words or link.
+            // trimmed to LEAD_KEEP. A message shown as its own sheet starts at the sheet's top.
             let trim = html_trim(v);
-            // Centred on the column: the text column's own width on the text's edges (the
-            // renderer centres a narrower design inside it), and a design wider than the column
-            // out into the margins equally both sides, moved only as far as the pane's margins
-            // need.
-            let p = pane();
-            let (at, _) = column_edges(look, p);
-            let text_left = at + INSET;
-            let centred = text_left + ((look.measure - width) / 2.0).floor();
-            let side = margin(p);
-            let shift = centred.min(p - side - width).max(side) - text_left;
             let _ = html.design_on_page(&h.id);
-            // On light paper the sheet reaches out around the message, which stays where it was.
-            let pad = if paper(v).is_some() { PAPER_PAD } else { 0.0 };
+            // The width html_width decides for this pane now, not the width the view was last
+            // laid out at: the view lays itself out again to its room (sync_geometry), so sizing
+            // it from the view would keep a narrowed pane's mail at its old width.
+            let width = message_widths(look, None)(v.design_width_pt());
             // Where its body's top is on screen, for keeping the reading place as pictures land.
-            let room = row().key("html-room").role("none").w(width + 2.0 * pad).ml(shift - pad).on_layout_tx({
+            let room = row().key("html-room").role("none").on_layout_tx({
                 let id = h.id.clone();
                 move |_s: &mut S, r: [f32; 4], tx: &mut Tx| {
                     ROOMS.with_borrow_mut(|m| {
@@ -3173,14 +3205,30 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
                     tx.live_only();
                 }
             });
-            let room = if trim > 0.0 {
-                room.h((v.height_pt() - trim).max(0.0)).clip_rounded(0.0).items_start().child(html_body::<S>(html, &h.id, v).mt(-trim))
+            let pad = paper_pad(v);
+            let room = if let Some([left, top, right, bottom]) = html_sheet(v) {
+                // Its own sheet, rounded and clipped to: the message keeps its place on the card's
+                // text edges (laid out across all of them), and only the sheet shows.
+                let sheet = col()
+                    .key("html-sheet")
+                    .ml(left)
+                    .w(right - left)
+                    .h(bottom - top)
+                    .clip_rounded(HTML_R)
+                    .items_start()
+                    .child(html_body::<S>(html, &h.id, v).w(width).min_w(width).ml(-left).mt(-top));
+                room.w_full().min_w(0.0).items_start().child(sheet)
+            } else if pad > 0.0 {
+                // Plain mail on light paper: the words on the card's text edges, the sheet reaching
+                // out round them.
+                room.w(width + 2.0 * pad).ml(-pad).child(html_body::<S>(html, &h.id, v))
+            } else if trim > 0.0 {
+                room.w_full().min_w(0.0).h((v.height_pt() - trim).max(0.0)).clip_rounded(0.0).items_start().child(html_body::<S>(html, &h.id, v).mt(-trim))
             } else {
-                room.child(html_body::<S>(html, &h.id, v))
+                // Filling the card's text width (`CARD_PAD` in from both sides), flush with the
+                // header above.
+                room.w_full().min_w(0.0).child(html_body::<S>(html, &h.id, v))
             };
-            // The mail's own colour stays inside its column, painted by the mail itself: it isn't
-            // carried on to the reader's sides any more (it ran edge to edge across the window
-            // once the window was all reader: Ryan, 2026-12-02).
             body.child(room)
         }
         (content, _) => match content {
@@ -3188,12 +3236,12 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
                 let inline_ctx = InlineCtx::new(mail, m);
                 let split = split.as_ref();
                 let mut b = match split.filter(|s| !s.shown.is_empty()) {
-                    Some(s) => body.child(prose::<S>(k, &s.shown, &s.refs, look.body, quote_font, 0, look.measure, Some(&inline_ctx)).key("body")),
+                    Some(s) => body.child(prose::<S>(k, &s.shown, &s.refs, look.body, quote_font, 0, card_inner_width(look, pane()), Some(&inline_ctx)).key("body")),
                     None => {
                         fold = None;
                         match h.text.as_deref().filter(|t| !t.trim().is_empty()) {
                             // Nothing the person wrote besides what folds: show it all.
-                            Some(_) => body.child(prose::<S>(k, &split.map(|s| s.folded.clone()).unwrap_or_default(), &split.map(|s| s.refs.clone()).unwrap_or_default(), look.body, quote_font, 0, look.measure, Some(&inline_ctx)).key("body")),
+                            Some(_) => body.child(prose::<S>(k, &split.map(|s| s.folded.clone()).unwrap_or_default(), &split.map(|s| s.refs.clone()).unwrap_or_default(), look.body, quote_font, 0, card_inner_width(look, pane()), Some(&inline_ctx)).key("body")),
                             None if !listed_files(h) && !invited => body.child(status_line(k, "empty", "This message has no text.".to_owned())),
                             None => body,
                         }
@@ -3248,7 +3296,7 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
         {
             let base = s.folded.iter().map(|b| b.level).min().unwrap_or(0);
             let inline_ctx = InlineCtx::new(mail, m);
-            body = body.child(prose::<S>(k, &s.folded, &s.refs, quote_font, quote_font, base, look.measure, Some(&inline_ctx)).key("quoted"));
+            body = body.child(prose::<S>(k, &s.folded, &s.refs, quote_font, quote_font, base, card_inner_width(look, pane()), Some(&inline_ctx)).key("quoted"));
         }
     }
     FIND.with_borrow_mut(|f| *f = None);
@@ -3788,9 +3836,9 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
             // No "New" over it: new mail is what's open, what came before is folded (the heading
             // still says "New" to a screen reader).
             let marker: Option<El> = None;
-            // A formatted message wider than the column widens its slot round it.
-            let wide = html.view(id).filter(|_| shows_html(mail, m)).map(|v| message_widths(look, None)(v.design_width_pt()));
-            let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
+            // Formatted mail is laid out at the card's text width (`message_widths`), so every card
+            // reaches the same way past the column.
+            let reach = bleed(look, 0.0);
             let ground = own_tint(k, mail, m).unwrap_or_else(|| card_ink(k.dark));
             let card_foot = (Some(idx) == last_open).then(|| foot.take()).flatten();
             doc = doc.child(full_card(k, id, look, reach, marker, shown, card_foot, after, ground, mail.was_unread(m)));
@@ -4025,9 +4073,9 @@ pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: 
     let shown = if muted {
         text(words.to_owned()).font(look.body).color(i.muted).wrap().w_full()
     } else if split.shown.is_empty() {
-        prose::<S>(k, &quote::split(words).shown, &split.refs, look.body, quote_font, 0, look.measure, None)
+        prose::<S>(k, &quote::split(words).shown, &split.refs, look.body, quote_font, 0, card_inner_width(look, pane()), None)
     } else {
-        prose::<S>(k, &split.shown, &split.refs, look.body, quote_font, 0, look.measure, None)
+        prose::<S>(k, &split.shown, &split.refs, look.body, quote_font, 0, card_inner_width(look, pane()), None)
     };
     let mut body = col().w_full().gap((look.body.line_height * 0.6).round()).child(shown.key("out-body"));
     if split.fold.is_some() && !muted {

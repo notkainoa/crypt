@@ -398,12 +398,102 @@ pub(crate) fn page_ground(doc: &HtmlDocument, tiles: &[&crate::PaintedTile], bac
         if w == 0 || h == 0 || tile.rgba.len() < w * h * 4 {
             continue;
         }
-        let off = (0..h).flat_map(|y| [y * w, y * w + w - 1]).filter(|&p| !near([tile.rgba[p * 4], tile.rgba[p * 4 + 1], tile.rgba[p * 4 + 2]], ground, 2)).count();
+        let off = (0..h)
+            .flat_map(|y| [y * w, y * w + w - 1])
+            .filter(|&p| tile.rgba[p * 4 + 3] < 252 || !near([tile.rgba[p * 4], tile.rgba[p * 4 + 1], tile.rgba[p * 4 + 2]], ground, 2))
+            .count();
         if off * 50 > h * 2 {
             return None;
         }
     }
     Some(ground)
+}
+
+/// The sheet the message paints of its own, in points as laid out (`[left, top, right, bottom]`):
+/// the columns of its largest box with a background (a newsletter's card, a dark design's sheet,
+/// the sender's page when it spans the whole width), and from the first to the last thing shown
+/// in them. For a host that rounds and clips the message to it, so a design narrower than the
+/// reader's column shows its own corners rounded, with nothing of the reader's beside it.
+///
+/// None where there's no such sheet (prose, a design whose ground was dropped, a band or two of
+/// colour over most of the message's height on the page), or where anything shown lies outside
+/// its columns: clipping never takes away words, pictures or colour.
+pub(crate) fn surface_box(doc: &HtmlDocument, zoom: f32) -> Option<[f32; 4]> {
+    const EDGE: f32 = 1.0;
+    let base: &BaseDocument = doc;
+    let root = base.try_root_element()?;
+    let page_w = root.final_layout().size.width;
+    let page_h = crate::content_height(base);
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return None;
+    }
+    // Shown: styled, visible (inherited, so its own value), and neither it nor a box around it
+    // undisplayed (a hidden section's boxes may keep a stale layout).
+    let shown = |id: NodeId| {
+        let visible = base.get_node(id).is_some_and(|n| n.is_element() && n.primary_styles().is_some()) && base.resolved_style_value(id, "visibility") != "hidden";
+        visible && std::iter::successors(Some(id), |&a| base.get_node(a).and_then(|n| n.parent)).all(|a| base.get_node(a).is_some_and(|n| !n.is_element() || n.primary_styles().is_none() || base.resolved_style_value(a, "display") != "none"))
+    };
+    // Border boxes on the page, cut to it (what's off it is never drawn): None when nothing is.
+    let rect = |id: NodeId| {
+        let n = base.get_node(id)?;
+        if id == root.id {
+            // The root's background is the canvas's: all of the message.
+            return Some((0.0, 0.0, page_w, page_h));
+        }
+        let at = n.absolute_position(0.0, 0.0);
+        let size = n.final_layout().size;
+        let (x0, x1) = (at.x.max(0.0), (at.x + size.width).min(page_w));
+        (size.width > 0.0 && size.height > 0.0 && x1 > x0).then_some((x0, at.y, x1 - x0, size.height))
+    };
+    let painted = |id: NodeId| solid(&base.resolved_style_value(id, "background-color")).is_some() || solid_gradient(&base.resolved_style_value(id, "background-image")).is_some() || picture(base, id);
+    let ink = |node: &blitz_dom::Node| {
+        node.element_data().is_some_and(|el| el.inline_layout_data.as_ref().is_some_and(|l| !l.text.trim().is_empty()) || el.raster_image_data().is_some() || el.svg_data().is_some())
+    };
+    let mut boxes = Vec::new();
+    let mut inks = Vec::new();
+    for (id, node) in base.tree().iter() {
+        if !node.is_element() {
+            continue;
+        }
+        let Some(r) = rect(id) else { continue };
+        let is_ink = ink(node);
+        let is_box = painted(id);
+        if (is_ink || is_box) && shown(id) {
+            if is_box {
+                boxes.push(r);
+            }
+            if is_ink {
+                inks.push(r);
+            }
+        }
+    }
+    // The sheet's columns: the largest painted box that's most of the message's width.
+    let &(left, _, width, _) = boxes.iter().filter(|b| b.2 >= page_w * 0.4).max_by(|a, b| (a.2 * a.3).total_cmp(&(b.2 * b.3)))?;
+    let right = left + width;
+    let within = |r: &(f32, f32, f32, f32)| r.0 >= left - EDGE && r.0 + r.2 <= right + EDGE;
+    if !boxes.iter().chain(&inks).all(within) {
+        return None;
+    }
+    // And most of its height: the boxes in those very columns (a design's stacked sections) cover
+    // at least half of what's shown, top to bottom.
+    let full = |r: &&(f32, f32, f32, f32)| (r.0 - left).abs() <= EDGE && (r.0 + r.2 - right).abs() <= EDGE;
+    let mut spans: Vec<(f32, f32)> = boxes.iter().filter(full).map(|r| (r.1, r.1 + r.3)).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut covered = 0.0;
+    let mut reach = f32::NEG_INFINITY;
+    for (a, b) in &spans {
+        let a = a.max(reach);
+        if *b > a {
+            covered += b - a;
+            reach = *b;
+        }
+    }
+    let top = boxes.iter().chain(&inks).map(|r| r.1).fold(f32::INFINITY, f32::min).max(0.0);
+    let bottom = boxes.iter().chain(&inks).map(|r| r.1 + r.3).fold(f32::NEG_INFINITY, f32::max).min(page_h);
+    if !(bottom > top) || covered < (bottom - top) * 0.5 {
+        return None;
+    }
+    Some([left * zoom, top * zoom, right * zoom, bottom * zoom])
 }
 
 fn set_styles(doc: &mut HtmlDocument, changes: &[(NodeId, String)]) {
