@@ -1022,7 +1022,12 @@ impl WorkerState {
             // where the reader adapts them (dark mode), no ink is judged against its ground.
             let [pr, pg, pb, _] = options.base_style.page_bg;
             let page = adapt.is_none().then_some([pr, pg, pb]);
-            let unseen = sanitize::unseen_and_fixed(&mut doc, page);
+            // The reader's own ink on this surface: what words the sender left uncoloured are drawn in.
+            let reader_ink = {
+                let ([r, g, b, _], _) = options.base_style.effective_inks(light_surface);
+                [r, g, b]
+            };
+            let unseen = sanitize::unseen_and_fixed(&mut doc, page, reader_ink);
             if unseen
                 + degrade_broken_images(&mut doc)
                 + hide_zero_height_images(&mut doc)
@@ -5152,5 +5157,33 @@ mod surface_tests {
         assert_eq!(tile.rgba[3], 0, "the top-left corner should be transparent");
         assert_eq!(tile.rgba[last + 3], 0, "the bottom-right corner should be transparent");
         assert!(tile.rgba.chunks_exact(4).any(|p| p[3] == 255), "the words should be painted");
+    }
+}
+
+#[cfg(test)]
+mod reader_ink_tests {
+    use super::*;
+
+    fn words(html: &str) -> String {
+        let opts = PrepareOptions { width_pt: 700.0, scale: 2.0, ..PrepareOptions::default() };
+        let doc = HtmlEngine::new().prepare(html.as_bytes(), &[], &opts).expect("prepared");
+        doc.accessible().iter().map(|n| n.text.clone()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn words_left_uncoloured_on_a_dark_design_are_inked_not_blanked() {
+        let seen = words(
+            r##"<div style="background:#16181b;padding:36px 20px"><table width="100%" style="max-width:580px;margin:0 auto">
+            <tr><td style="font-size:30px;color:#ecebe8">Typeset</td></tr>
+            <tr><td class="muted" style="font-size:13px">Issue 141 · December 2</td></tr></table></div>"##,
+        );
+        assert!(seen.contains("Issue 141"), "the uncoloured date line should be kept: {seen:?}");
+    }
+
+    #[test]
+    fn words_the_sender_coloured_as_their_ground_are_still_blanked() {
+        let seen = words(r##"<div style="background:#16181b;color:#ecebe8"><p>Shown words.</p><p style="color:#16181b">Hidden words.</p></div>"##);
+        assert!(seen.contains("Shown words"), "{seen:?}");
+        assert!(!seen.contains("Hidden words"), "words hidden on purpose should stay blank: {seen:?}");
     }
 }

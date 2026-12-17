@@ -560,9 +560,13 @@ fn pushed_by_row(base: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, page_wid
     false
 }
 
-pub(crate) fn unseen_and_fixed(doc: &mut HtmlDocument, page: Option<[u8; 3]>) -> usize {
+pub(crate) fn unseen_and_fixed(doc: &mut HtmlDocument, page: Option<[u8; 3]>, reader: [u8; 3]) -> usize {
     let mut blank: Vec<NodeId> = Vec::new();
     let mut unfix: Vec<(NodeId, String)> = Vec::new();
+    // Words in the reader's own ink on a ground the sender painted that it can't be read on: the
+    // sender never coloured them (a dark design's date line, left to the default), so they're
+    // given ink that reads there rather than taken for words hidden on purpose.
+    let mut reink: Vec<(NodeId, [u8; 3])> = Vec::new();
     {
         let base: &BaseDocument = doc;
         let px = |id: NodeId, prop: &str| base.resolved_style_value(id, prop).trim_end_matches("px").trim().parse::<f32>().ok();
@@ -613,7 +617,6 @@ pub(crate) fn unseen_and_fixed(doc: &mut HtmlDocument, page: Option<[u8; 3]>) ->
             let hidden = px(parent, "font-size").is_some_and(|s| s <= 1.5)
                 || clear_ink
                 || matches!(base.resolved_style_value(parent, "visibility").as_str(), "hidden" | "collapse")
-                || ink_on_ground(base, parent, page)
                 // Pushed out to the left by an indent (`text-indent:-999px`, `-99%`): 200 px or
                 // more, or half the box once that's 60 px (a hanging indent is a few ems).
                 || {
@@ -657,7 +660,26 @@ pub(crate) fn unseen_and_fixed(doc: &mut HtmlDocument, page: Option<[u8; 3]>) ->
                 });
             if hidden {
                 blank.push(id);
+            } else if let Some(ground) = page.and_then(|_| uncoloured_on(base, parent, reader)) {
+                if !reink.iter().any(|&(p, _)| p == parent) {
+                    // The reader's ink for whichever side of the middle the ground is on.
+                    let ink = if luminance(ground) < 0.18 { [0xe4, 0xe6, 0xeb] } else { [0x1c, 0x1e, 0x24] };
+                    reink.push((parent, ink));
+                }
+            } else if ink_on_ground(base, parent, page) {
+                blank.push(id);
             }
+        }
+    }
+    for (id, [r, g, b]) in reink {
+        let ink = format!("color:#{r:02x}{g:02x}{b:02x} !important");
+        if let Some((_, style)) = unfix.iter_mut().find(|(u, _)| *u == id) {
+            style.push(';');
+            style.push_str(&ink);
+        } else {
+            let old = doc.get_node(id).and_then(|n| n.element_data()).and_then(|e| e.attr(local_name!("style"))).unwrap_or("").trim().trim_end_matches(';').to_owned();
+            let sep = if old.is_empty() { "" } else { ";" };
+            unfix.push((id, format!("{old}{sep}{ink}")));
         }
     }
     let changed = blank.len() + unfix.len();
@@ -739,6 +761,40 @@ fn ink_on_ground(base: &BaseDocument, id: NodeId, page: Option<[u8; 3]>) -> bool
     // Nothing painted on the way: it's drawn on the reader's own page (a sender's white ground
     // the reader dropped because it matched, round 8's attacker's white-on-white).
     alike(ink, page)
+}
+
+/// The ground `id`'s words are drawn on when they're in the reader's own ink (`reader`, the ink the
+/// sender never set) and that ground is one the sender painted that they don't read on (a contrast
+/// under 3): the nearest solid background around them. None where they read, where the ink is the
+/// sender's own, or where a picture or gradient may be behind them.
+fn uncoloured_on(base: &BaseDocument, id: NodeId, reader: [u8; 3]) -> Option<[u8; 3]> {
+    let ink = solid(&base.resolved_style_value(id, "color"))?;
+    if ink.iter().zip(reader).any(|(a, b)| a.abs_diff(b) > 2) {
+        return None;
+    }
+    let mut at = Some(id);
+    while let Some(a) = at {
+        let image = base.resolved_style_value(a, "background-image");
+        let attr_picture = base.get_node(a).and_then(|n| n.element_data()).is_some_and(|e| e.attr(local_name!("background")).is_some_and(|v| !v.trim().is_empty()));
+        if image.contains("url(") || image.contains("gradient(") || attr_picture {
+            return None;
+        }
+        if let Some(bg) = solid(&base.resolved_style_value(a, "background-color")) {
+            let (x, y) = (luminance(ink), luminance(bg));
+            return ((x.max(y) + 0.05) / (x.min(y) + 0.05) < 3.0).then_some(bg);
+        }
+        at = base.get_node(a).and_then(|n| n.parent).filter(|&p| base.get_node(p).is_some_and(|n| n.is_element() && n.primary_styles().is_some()));
+    }
+    None
+}
+
+/// A colour's relative luminance (WCAG), 0 to 1.
+fn luminance(c: [u8; 3]) -> f32 {
+    let ch = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
 }
 
 /// Two colours too close to read one on the other: a contrast ratio under 1.12 (`#f20000` on
