@@ -34,7 +34,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use rune::{AnimExt, Color, El, Spring, SpringPair, Transition, Tx, col, el};
+use rune::{AnimExt, Color, El, Spring, SpringPair, Transition, Tx, col};
 
 use crate::parts::list;
 
@@ -449,21 +449,6 @@ pub fn pages(page: El) -> El {
     col().key("list-pages").w_full().grow(1.0).min_h(0.0).child_exit(Transition::none()).child(page)
 }
 
-/// The raised pill in the tabs' track, at `rect` (x, y, width, height in the track): one element
-/// under every tab's name that slides to the chosen one on a layout spring (`MARK`), so a press
-/// mid-slide retargets it from where it is, at the speed it has, and the names stay drawn over
-/// it, the keys' steps too. Going round the end of the tabs it slides back across them like any
-/// other step (it used to jump there, acceptance O6, which read as a stutter when tabbing
-/// through: Ryan, 2026-12-02). The segmented controls' chosen cell
-/// (theme.rs `Segmented`): `chosen` edged with `chosen_edge`, a small flat shadow under it.
-pub fn tab_pill(k: &rune_kit::Kit, rect: [f32; 4]) -> El {
-    let [x, y, w, h] = rect;
-    // A key in the splits' well: it slides to each tab's place and stops dead (theme::craft).
-    crate::theme::craft::cell(el().key("tab-pill").absolute(x, y).w(w).h(h).radius(crate::theme::craft::CELL), k.dark)
-        .motion(MARK)
-        .transition(Transition::none())
-        .a11y_hidden()
-}
 
 /// How far a count's digits roll (points).
 const ROLL_BY: f32 = 7.0;

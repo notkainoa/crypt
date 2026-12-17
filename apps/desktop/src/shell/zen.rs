@@ -442,37 +442,6 @@ fn arrived(k: &Kit, mail: &Mail) -> Option<El> {
     Some(k.interactive(b))
 }
 
-/// Search and Compose, which end every band, and Settings where the right column that holds it
-/// isn't shown. Nothing else (Superhuman's band is its tabs, search and compose): demo mail's
-/// Add account is in the drawer's foot, the right column's and Settings.
-fn band_end(s: &App, k: &Kit, a: Arrangement) -> El {
-    let mail = &s.mail;
-    let mut end = row().key("band-end").gap(4.0).center_y();
-    end = end.child(glyph_button(k, "open-find", &glyphs::SEARCH, "Search", &["/"], false, Event::FindOpen));
-    if sidebar::can_compose(mail) {
-        end = end.child(glyph_button(k, "compose", &icons::COMPOSE, "New message", &["C"], mail.composing_new(), Event::Compose(crate::compose::Mode::New)));
-    }
-    // A phone's width keeps the band to what's used most: Settings is at the drawer's foot.
-    if a.side == 0.0 && !f::phone() {
-        end = end.child(settings_glyph(k, mail, crate::native::update_state(s) == crate::native::Update::Ready));
-    }
-    end
-}
-
-/// Settings' glyph; with a new version ready (and no line saying so beside it), an accent dot on
-/// it, as the folders' glyph carries an account's mark.
-pub fn settings_glyph(k: &Kit, mail: &Mail, update: bool) -> El {
-    let open = *mail.overlay() == Overlay::Settings;
-    let b = glyph_button(k, "open-settings", &icons::SLIDERS, "Settings", &keys::primary(','), open, Event::OpenSettings);
-    if !update || open {
-        return b;
-    }
-    let i = theme::ink(k.dark);
-    b.label(format!("Settings. {}", crate::words::UPDATE_READY))
-        .help(tooltip::unless_touch(tooltip::rows([tooltip::with_keys("Settings", &keys::primary(',')), crate::words::UPDATE_READY.to_owned()])))
-        .child(el().key("settings-mark").size(7.0, 7.0).radius(3.5).fill(i.accent).border(1.5, i.canvas).pin(None, Some(6.0), Some(5.0), None).transition(crate::parts::bar::update_fade()).a11y_hidden())
-}
-
 /// The service is away (more than 3 s): said in the band, before what ends it.
 pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
     let words = s.link_line()?;
