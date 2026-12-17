@@ -626,8 +626,7 @@ fn original<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMes
     let id = &m.header.id;
     let drawn = shield::failed(id).is_none().then(|| shield::run(id, "draw", || message::<S>(k, mail, html, key, m, look))).flatten();
     let shown = drawn.unwrap_or_else(|| unshowable::<S>(k, mail, m, look));
-    let wide = html.view(id).filter(|_| shows_html(mail, m)).map(|v| message_widths(look, None)(v.design_width_pt()));
-    let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
+    let reach = bleed(look, 0.0);
     full_card(k, id, look, reach, None, shown, None, false, rune::Color::TRANSPARENT, false)
 }
 
