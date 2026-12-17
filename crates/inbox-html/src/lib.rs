@@ -410,6 +410,7 @@ struct PreparedMeta {
     blocked_pictures: usize,
     design_on_page: bool,
     ground: Option<[u8; 3]>,
+    surface: Option<[f32; 4]>,
 }
 
 /// What preparation took away of the sender's that isn't their design (`PreparedHtml::cleared`).
@@ -426,8 +427,8 @@ pub struct Cleared {
 }
 
 /// Reply payload for `WorkerCmd::Relayout`: updated content height plus pre-painted visible tiles,
-/// and the message's ground at the new width (`ground::page_ground`).
-type RelayoutResult = Option<(f32, Vec<(usize, PaintedTile)>, Option<[u8; 3]>)>;
+/// and the message's ground and sheet at the new width (`ground::page_ground`, `ground::surface_box`).
+type RelayoutResult = Option<(f32, Vec<(usize, PaintedTile)>, Option<[u8; 3]>, Option<[f32; 4]>)>;
 
 enum WorkerCmd {
     Prepare {
@@ -611,7 +612,8 @@ impl WorkerState {
                     }
                     let painted: Vec<&PaintedTile> = tiles.iter().map(|(_, t)| t).collect();
                     let ground = ground::page_ground(&stored.doc, &painted, stored.backdrop_rgba);
-                    (stored.height_pt, tiles, ground)
+                    let surface = ground::surface_box(&stored.doc, stored.zoom);
+                    (stored.height_pt, tiles, ground, surface)
                 });
                 let _ = reply.send(out).ok();
                 if let Some(then) = then {
@@ -1287,12 +1289,13 @@ impl WorkerState {
             // The colour the message paints to its edges, as laid out and drawn (its first tiles).
             let painted: Vec<&PaintedTile> = std::iter::once(&initial_tile).chain(&more_tiles).collect();
             let ground = ground::page_ground(&stored.doc, &painted, stored.backdrop_rgba);
+            let surface = ground::surface_box(&stored.doc, stored.zoom);
             stage("ground");
 
-            Ok((stored, (blocked, pictures, (pre.tracker_urls, pre.tracker_services)), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground)))
+            Ok((stored, (blocked, pictures, (pre.tracker_urls, pre.tracker_services)), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground, surface)))
         }));
 
-        let Ok((stored, (blocked_remote_urls, picture_urls, (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground))) =
+        let Ok((stored, (blocked_remote_urls, picture_urls, (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground, surface))) =
             res.map_err(|_| PrepareError::EnginePanic)?
         else {
             return Ok(Prepared::Light(dark_verdict.unwrap_or_default()));
@@ -1338,6 +1341,7 @@ impl WorkerState {
             blocked_pictures,
             design_on_page,
             ground,
+            surface,
             footprint,
         })))
     }
@@ -1559,6 +1563,7 @@ impl HtmlEngine {
             blocked_pictures: meta.blocked_pictures,
             design_on_page: meta.design_on_page,
             ground: meta.ground,
+            surface: meta.surface,
             relayout: None,
             footprint: meta.footprint,
             released: false,
@@ -1607,6 +1612,8 @@ pub struct PreparedHtml {
     design_on_page: bool,
     /// `ground`, as last laid out.
     ground: Option<[u8; 3]>,
+    /// `surface_box_pt`, as last laid out.
+    surface: Option<[f32; 4]>,
     /// A relayout on its way (`relayout_then`): its answer, and the width and scale asked for.
     relayout: Option<(mpsc::Receiver<RelayoutResult>, f32, f32)>,
     /// Its elements, laid-out text and pictures' bytes as prepared (`approx_bytes`), kept here
@@ -1799,6 +1806,21 @@ impl PreparedHtml {
         self.ground.filter(|_| self.surface_mode == SurfaceMode::AppPage)
     }
 
+    /// The colour the message paints to its own edges whatever its surface (`ground` is only
+    /// the app page's): on light paper, the colour a host carries the sheet on in, when not the
+    /// paper's own.
+    pub fn edge_colour(&self) -> Option<[u8; 3]> {
+        self.ground
+    }
+
+    /// The sheet the message paints of its own, `[left, top, right, bottom]` in points as laid
+    /// out (`ground::surface_box`): its largest box with a background, across the first to the
+    /// last thing shown in its columns, when everything shown is within them. For a host that
+    /// rounds and clips the message to it. Follows relayouts.
+    pub fn surface_box_pt(&self) -> Option<[f32; 4]> {
+        self.surface
+    }
+
     /// Take the pre-painted tile 0 (0..min(height, 512 pt)) computed off-thread during prepare().
     /// Allows the UI layer to display the first frame with 0 ms raster work on the UI thread.
     pub fn take_initial_tile(&mut self) -> Option<PaintedTile> {
@@ -1870,11 +1892,12 @@ impl PreparedHtml {
                 self.initial_tile = None;
                 self.more_tiles.clear();
                 self.a11y = None;
-                let (h, tiles, ground) = res?;
+                let (h, tiles, ground, surface) = res?;
                 self.width_pt = w;
                 self.scale = s;
                 self.height_pt = h;
                 self.ground = ground;
+                self.surface = surface;
                 Some((h, tiles))
             }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -1913,12 +1936,13 @@ impl PreparedHtml {
                 then: None,
             })
             .is_ok()
-            && let Ok(Some((h, _, ground))) = worker::answer(&reply_rx)
+            && let Ok(Some((h, _, ground, surface))) = worker::answer(&reply_rx)
         {
             self.width_pt = width_pt.max(120.0);
             self.scale = scale.clamp(0.5, 4.0);
             self.height_pt = h;
             self.ground = ground;
+            self.surface = surface;
         }
         self.height_pt
     }
@@ -5071,5 +5095,62 @@ mod image_layout_tests {
         let a11y_texts: Vec<String> = loaded.accessible().iter().map(|n| n.text.clone()).collect();
         assert!(a11y_texts.iter().any(|t| t == "AH"), "expected initials AH for broken avatar without alt, got {a11y_texts:?}");
         assert!(a11y_texts.iter().any(|t| t == "RV"), "expected initials RV for plain-http avatar, got {a11y_texts:?}");
+    }
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    fn prepared(html: &str, transparent_page: bool) -> PreparedHtml {
+        let opts = PrepareOptions { width_pt: 700.0, scale: 2.0, transparent_page, ..PrepareOptions::default() };
+        HtmlEngine::new().prepare(html.as_bytes(), &[], &opts).expect("prepared")
+    }
+
+    #[test]
+    fn a_narrower_painted_design_is_its_own_sheet() {
+        let doc = prepared(
+            r#"<html><body style="margin:0"><table width="600" align="center" cellpadding="24" style="width:600px;margin:0 auto;background:#f4eee3">
+            <tr><td><h1>The Long Table</h1><p>Words in the design.</p><p>More words further down the design.</p></td></tr></table></body></html>"#,
+            false,
+        );
+        let [l, t, r, b] = doc.surface_box_pt().expect("a sheet");
+        assert!((r - l - 600.0 * doc.zoom()).abs() < 2.0, "sheet {l}..{r} should be the design's width");
+        assert!(l > 10.0 && (doc.width_pt() - r) > 10.0, "sheet {l}..{r} should sit inside the {} pt layout", doc.width_pt());
+        assert!(t < 1.0 && b > t + 40.0);
+    }
+
+    #[test]
+    fn a_page_painted_to_its_edges_is_a_sheet_across_the_whole_width() {
+        let doc = prepared(
+            r#"<html><body style="margin:0;background:#e8e4dc"><table width="600" align="center" style="width:600px;margin:0 auto;background:#ffffff">
+            <tr><td><p>A card on a coloured page.</p><p>Another line.</p></td></tr></table></body></html>"#,
+            false,
+        );
+        let [l, _, r, _] = doc.surface_box_pt().expect("a sheet");
+        assert!(l < 1.0 && r > doc.width_pt() - 1.0, "sheet {l}..{r} should span the page");
+    }
+
+    #[test]
+    fn prose_and_designs_with_words_outside_their_box_have_no_sheet() {
+        assert!(prepared("<html><body><p>Just a few words.</p><p>And a few more.</p></body></html>", false).surface_box_pt().is_none());
+        let outside = prepared(
+            r#"<html><body style="margin:0"><table width="600" align="center" style="width:600px;margin:0 auto;background:#202830;color:#eee">
+            <tr><td style="height:300px"><p>Inside the dark card.</p></td></tr></table>
+            <p style="text-align:center">Unsubscribe, set across the whole page below the card.</p></body></html>"#,
+            false,
+        );
+        assert!(outside.surface_box_pt().is_none(), "words outside the box: clipping would cut them");
+    }
+
+    #[test]
+    fn a_transparent_page_leaves_the_backdrop_unpainted() {
+        let mut doc = prepared("<html><body><p>Words on the card.</p></body></html>", true);
+        assert_eq!(doc.surface_mode(), SurfaceMode::AppPage);
+        let tile = doc.paint_tile(0.0, 40.0);
+        let last = tile.rgba.len() - 4;
+        assert_eq!(tile.rgba[3], 0, "the top-left corner should be transparent");
+        assert_eq!(tile.rgba[last + 3], 0, "the bottom-right corner should be transparent");
+        assert!(tile.rgba.chunks_exact(4).any(|p| p[3] == 255), "the words should be painted");
     }
 }

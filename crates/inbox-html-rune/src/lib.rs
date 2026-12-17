@@ -643,6 +643,17 @@ impl HtmlViewState {
         self.inner.borrow().doc.ground()
     }
 
+    /// The colour the message paints to its edges on any surface (`PreparedHtml::edge_colour`).
+    pub fn edge_colour(&self) -> Option<[u8; 3]> {
+        self.inner.borrow().doc.edge_colour()
+    }
+
+    /// The sheet the message paints of its own, in points as laid out
+    /// (`PreparedHtml::surface_box_pt`).
+    pub fn surface_box_pt(&self) -> Option<[f32; 4]> {
+        self.inner.borrow().doc.surface_box_pt()
+    }
+
     /// Whether the mail was scaled down to fit its width.
     pub fn fitted(&self) -> bool {
         self.inner.borrow().doc.fitted()
