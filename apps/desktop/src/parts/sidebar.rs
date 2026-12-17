@@ -592,7 +592,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
     scroll
 }
 
-pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, top: f32, update: bool) -> El {
+fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, top: f32, update: bool, modal: bool) -> El {
     let i = theme::ink(k.dark);
     let scroll = nav_scroll::<S>(k, mail, true);
     // A sheet (tier 3) floating over the tray it came out across, on the tray's own top edge and
@@ -619,9 +619,17 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 // The account picker stands over the places, still as they scroll.
                 .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(theme::frame::inset()).pb(6.0).child(p)))
                 .child(k.scroll_bar(scroll))
-                .child(foot::<S>(k, mail, accounts, WIDTH, update))
-
+                .child(foot::<S>(k, mail, accounts, WIDTH, update)),
         );
+    // Modal on the visible sheet itself (not the padded outer wrapper), so clicks above the
+    // drawer over the band (drawer button, tab pills) or in the outer gutters count as outside
+    // and dismiss it.
+    let sheet = if modal {
+        let close = |s: &mut S| s.send_quiet(Event::CloseOverlay);
+        sheet.role("dialog").label("Folders").modal(true, close).modal_click_outside(true)
+    } else {
+        sheet
+    };
     let sheet = k.elevate(sheet, &k.elevation.overlay);
     col()
         .key("nav")
@@ -651,14 +659,13 @@ pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
     shown_this_frame();
     // Out of the window's leading edge, where its glyph is, and back into it; what it holds
     // comes whole with it.
-    let panel = drawer::<S>(k, mail, accounts, top, update).transition(crate::shell::turn::drawer()).instant_changes();
+    let panel = drawer::<S>(k, mail, accounts, top, update, !dragging).transition(crate::shell::turn::drawer()).instant_changes();
     if dragging {
         layer.push(panel.absolute(0.0, 0.0));
         return;
     }
     layer.push(el().key("drawer-scrim").absolute(0.0, 0.0).w_full().h_full().fill(theme::depth::scrim(k.dark)).transition(crate::shell::turn::drawer_scrim()).a11y_hidden());
-    let close = |s: &mut S| s.send_quiet(Event::CloseOverlay);
-    layer.push(panel.absolute(0.0, 0.0).role("dialog").label("Folders").modal(true, close).modal_click_outside(true));
+    layer.push(panel.absolute(0.0, 0.0));
 }
 
 /// The foot: the account (one of the person's own) and Settings.
@@ -1394,4 +1401,148 @@ pub fn bare_button<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &st
         .child(icon(glyph, 16.0).color(i.muted).group_color(i.text).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
     k.interactive(theme::craft::press(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestHost {
+        mail: Mail,
+        accounts: crate::accounts::Accounts,
+        band_clicks: usize,
+    }
+
+    impl TestHost {
+        fn drawer_open() -> Self {
+            let mut mail = Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+            mail.set_sidebar_docked(false);
+            let _ = mail.step(Event::ToggleSwitcher, 0.0);
+            assert!(matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. }));
+            Self { mail, accounts: crate::accounts::Accounts::default(), band_clicks: 0 }
+        }
+    }
+
+    impl Host for TestHost {
+        fn mail(&self) -> &Mail { &self.mail }
+        fn send(&mut self, event: Event, _tx: &mut Tx) { let _ = self.mail.step(event, 0.0); }
+        fn send_quiet(&mut self, event: Event) { let _ = self.mail.step(event, 0.0); }
+        fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+        fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+        fn accounts(&self) -> &crate::accounts::Accounts { &self.accounts }
+        fn mac(&self) -> crate::native::MacState { unreachable!() }
+        fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
+        fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+        fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+        fn remote_back(&mut self) -> bool { false }
+        fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+        fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+        fn html(&self) -> &crate::html::Html { unreachable!() }
+        fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
+        fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+        fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+        fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+        fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+        fn compose_enter(&mut self, _: crate::compose::Field) {}
+        fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+        fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+        fn compose_hide_people(&mut self) {}
+        fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+        fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+        fn compose_toggle(&mut self, _: bool) {}
+        fn compose_show_bcc(&mut self) {}
+        fn compose_keep_this(&mut self) {}
+        fn compose_open_other(&mut self, _: &mut Tx) {}
+        fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+        fn compose_line(&mut self, _: &str) {}
+        fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+        fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+        fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+        fn compose_all_files(&mut self) {}
+        fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+        fn cancel_remove(&mut self) -> bool { false }
+        fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+        fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+        fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+        fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+        fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+        fn compose_moving(&mut self, _: f64) {}
+        fn compose_from_open(&mut self) {}
+        fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+        fn compose_later_open(&mut self, _: bool) {}
+        fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_later_unread(&mut self) {}
+        fn compose_from(&mut self, _: String, _: String) {}
+        fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+        fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+        fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+        fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+        fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+        fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+    }
+
+    const TOP: f32 = 52.0;
+
+    fn test_view(s: &TestHost, cx: &mut rune::Cx<TestHost>) -> El {
+        let settings = s.mail.settings();
+        let look = theme::begin(cx, false, &settings.theme, settings.accent, s.mail.clock());
+        let k = theme::kit(look);
+        let mut layer = Vec::new();
+        mount::<TestHost>(&k, &s.mail, &s.accounts, TOP, false, &mut layer);
+        let base = col()
+            .key("window")
+            .w_full()
+            .h_full()
+            .child(
+                row()
+                    .key("band")
+                    .w_full()
+                    .h(TOP)
+                    .child(el().key("drawer-btn").size(32.0, 32.0).on_press(|s: &mut TestHost| s.band_clicks += 1))
+                    .child(el().key("tab-btn").size(120.0, 32.0).on_press(|s: &mut TestHost| s.band_clicks += 1)),
+            );
+        rune_kit::root(base, layer)
+    }
+
+    fn click_point(x: f32, y: f32) -> (bool, usize) {
+        let mut rt = rune::Runtime::new(TestHost::drawer_open(), test_view, (1000.0, 800.0), rune::Env::new(true, 1.0));
+        // Settle the slide-in transition so nav-sheet is at its resting position.
+        rt.frame(0.0);
+        rt.frame(1.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let still_open = matches!(rt.state.mail.overlay(), crate::mail::Overlay::Switcher { .. });
+        (still_open, rt.state.band_clicks)
+    }
+
+    #[test]
+    fn clicking_outside_drawer_sheet_closes_it_including_band_above() {
+        let g = theme::depth::gutter();
+        // Inside the visible drawer sheet: stays open.
+        assert_eq!(click_point(g + 80.0, TOP + 120.0), (true, 0));
+        // Above the drawer over the drawer button and tab buttons: closes without activating band controls.
+        assert_eq!(click_point(16.0, 16.0), (false, 0));
+        assert_eq!(click_point(100.0, 16.0), (false, 0));
+        assert_eq!(click_point(250.0, TOP - 4.0), (false, 0));
+        // To the right of the drawer sheet (both immediately in the gutter and further right): closes.
+        assert_eq!(click_point(g + WIDTH + 2.0, TOP + 120.0), (false, 0));
+        assert_eq!(click_point(500.0, 300.0), (false, 0));
+        // In the left and bottom gutters outside the sheet: closes.
+        if g > 1.0 {
+            assert_eq!(click_point(1.0, TOP + 120.0), (false, 0));
+            assert_eq!(click_point(g + 80.0, 800.0 - 1.0), (false, 0));
+        }
+    }
 }
