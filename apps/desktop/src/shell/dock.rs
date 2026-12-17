@@ -110,17 +110,22 @@ pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
     Some(if covered { room.inert().a11y_hidden() } else { room })
 }
 
-/// Search at the band's end, where the view key was: a well like the splits' track and search's
-/// field, "Search" and ⌘K in it, a press opening the command menu as the keys do. `compact`: a
-/// conversation's actions stand before it, so it gives them room.
+/// Search's field's width at the band's end (`search_bar`).
+pub fn search_wide(compact: bool) -> f32 {
+    if compact { 150.0 } else { 220.0 }
+}
+
+/// Search at the band's end, after Compose: a well as search's own field is (the band's only
+/// box), "Search" and a quiet ⌘K in it, a press opening the command menu as the keys do (its
+/// first row is "Search mail for …"). `compact`: a conversation's actions stand before it, so
+/// it gives them room.
 pub fn search_bar(k: &Kit, compact: bool) -> El {
     let i = theme::ink(k.dark);
     let words = "Search or run a command";
     let hotkey = inbox_core::Hotkey::primary(inbox_core::Key::Char('k'));
-    let mut caps = row().key("band-search-caps").gap(3.0).center_y().a11y_hidden();
-    for cap in crate::keys::keycaps(&hotkey) {
-        caps = caps.child(keycap::chip(k, &cap));
-    }
+    // Its keys as quiet words, as a row's end has them: the field's word stays what's read
+    // first (raised keycaps were the loudest thing in the band).
+    let caps = keycap::words_for(k, &hotkey);
     let b = row()
         .key("band-search")
         .role("button")
@@ -128,17 +133,18 @@ pub fn search_bar(k: &Kit, compact: bool) -> El {
         // It shows its name and its keys: no tooltip.
         .shortcut_hint(crate::keys::label(&hotkey))
         .h(f::target())
-        .w(if compact { 150.0 } else { 220.0 })
-        .pl(10.0)
-        .pr(5.0)
+        .w(search_wide(compact))
+        .pl(9.0)
+        .pr(10.0)
         .gap(8.0)
         .center_y()
-        .radius(theme::craft::WELL)
+        // With no keys in it the field has the band's corners (8 pt), not a well round keys'.
+        .radius(theme::craft::KEY)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
+        .child(icon(&glyphs::SEARCH, 16.0).color(i.muted).a11y_hidden())
         .child(text("Search").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
         .child(caps)
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleCommands, tx));
@@ -175,7 +181,7 @@ fn ask(k: &Kit) -> El {
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
+        .child(icon(&glyphs::SEARCH, 16.0).color(i.muted).a11y_hidden())
         .child(text(words).font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
         .child(caps)
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleCommands, tx));

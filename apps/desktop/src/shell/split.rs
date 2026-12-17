@@ -106,15 +106,37 @@ pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
     // After the conversation's keys the search bar stands a step off, as Zen's steps do.
     if !f::touch() && !s.mail.directory().none() {
         let after = !out.is_empty();
-        // Compose before search: its glyph and its word, bare (no key round it).
+        // New message before search: the pencil bare, then search's field.
+        let compose = crate::parts::sidebar::can_compose(&s.mail).then(|| compose_button(k));
         let bar = super::dock::search_bar(k, after);
-        out.push(if after { bar.ml(zen::STEP_GAP) } else { bar });
-        // New message after search: the pencil in an outline, search's height and corners.
-        if crate::parts::sidebar::can_compose(&s.mail) {
-            out.push(compose_button(k).ml(8.0));
+        let first = if after { zen::STEP_GAP } else { 0.0 };
+        match compose {
+            Some(c) => {
+                out.push(c.ml(first));
+                // The bar's one rhythm: 6 pt between controls, as ☰ and the tabs have.
+                out.push(bar.ml(6.0));
+            }
+            None => out.push(bar.ml(first)),
         }
     }
     out
+}
+
+/// What `band_tail` takes at the band's end, near enough: the conversation's agents' commands
+/// in Split view, Compose and search's field (zen.rs `line_room` leaves the rest to the
+/// screener's line).
+pub fn tail_wide(s: &App) -> f32 {
+    if f::touch() || s.mail.directory().none() {
+        return 0.0;
+    }
+    let agents: f32 = if active(s) && s.mail.split_key().is_some() && !s.mail.composing_new() {
+        crate::contributed::hovering(&s.mail).iter().map(|e| rune::text::measure(e.hover.as_deref().unwrap_or(""), &[], crate::theme::ty::META, None).0.ceil() + 16.0).sum()
+    } else {
+        0.0
+    };
+    let after = agents > 0.0;
+    let compose = if crate::parts::sidebar::can_compose(&s.mail) { f::target() + 6.0 } else { 0.0 };
+    (if after { agents + 4.0 + zen::STEP_GAP } else { 0.0 }) + compose + super::dock::search_wide(after)
 }
 
 /// Nothing chosen: one quiet line on the reader's optical centre.
@@ -230,9 +252,9 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     rune::row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).child(main)
 }
 
-/// New message in the band, after search: the pencil in a hairline outline as tall as the
-/// search field and with its corners, so the two read as one group; a quiet fill under the
-/// pointer (C, as the menus have it).
+/// New message in the band, before search: the pencil bare, as the sidebar's button and the
+/// folders' glyph are at the band's start, so search's field is the band's only box; a quiet
+/// fill under the pointer (C, as the menus have it).
 pub(super) fn compose_button(k: &Kit) -> El {
     let i = crate::theme::ink(k.dark);
     let b = rune::row()
@@ -244,8 +266,7 @@ pub(super) fn compose_button(k: &Kit) -> El {
         .shortcut_hint("C".to_owned())
         .size(f::target(), f::target())
         .center()
-        .radius(crate::theme::craft::WELL)
-        .border(1.0, i.edge)
+        .radius(8.0)
         .hover(i.hover)
         .press(i.pressed)
         .focusable(true)
@@ -253,7 +274,7 @@ pub(super) fn compose_button(k: &Kit) -> El {
         .hover_group()
         .hover_motion(crate::theme::motion::HOVER_IN, crate::theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(rune::icon(&crate::icons::COMPOSE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .child(rune::icon(&crate::icons::COMPOSE, 16.0).color(i.muted).group_color(i.text).a11y_hidden())
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Compose(crate::compose::Mode::New), tx));
     k.interactive(crate::theme::craft::press(b))
 }
