@@ -230,9 +230,9 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
     // On one row with the traffic lights the controls start past them.
     let lead = if top < 20.0 { lights_lead(chrome) } else { 0.0 };
     let trail = if top < 20.0 && last { caption_trail(chrome) } else { 0.0 };
-    // The glyph stands over the rows' unread dots, the first word over their senders. Its end
-    // is the tray's own edge, so the last control (search's field) stands the gutter from the
-    // window's side that it stands from the window's top.
+    // The glyph stands over the rows' unread dots, the first word over their senders. Its end is
+    // the tray's own edge (before Windows' caption buttons, `trail`), so whatever control ends
+    // the bar stands the gutter from the window's side that it stands from the window's top.
     let x = (f::dot_x() - f::target() / 2.0).max(lead);
     let b = row().key(key.to_owned()).transition(rune::Transition::none()).instant_changes().w_full().h(h).pt(top).pl(x).pr(trail).center_y().window_drag();
     // How far the first word starts past the glyph.

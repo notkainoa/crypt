@@ -1072,9 +1072,9 @@ pub mod frame {
         if phone() { 6.0 } else { 8.0 }
     }
     /// The unread dot's column. With the fill's inset and the row's padding it puts the band's
-    /// first control (a 32 pt square centred over the dots) as far from the tray's leading edge
-    /// as the band's last control ends from its trailing one (`end` less its 8 pt of padding):
-    /// 14 pt either side, 12 in a narrow window, so the band's two ends are never lopsided.
+    /// first control (a 32 pt square centred over the dots) 14 pt in from the tray's leading
+    /// edge, 12 in a narrow window. The band's last control ends on the tray's trailing edge
+    /// itself, a gutter from the window's side as the band's controls are from its top.
     pub fn dot() -> f32 {
         if phone() { 20.0 } else if width() < 760.0 { 28.0 } else { 32.0 }
     }
