@@ -138,7 +138,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
-        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer, &s.agents);
+        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, s.settings_section, &s.settings_search, chrome.width, chrome.height, &mut layer, &s.agents);
     }
     settings::delete_label_dialog::<App>(&k, mail, chrome.height, &mut layer);
     // Quick Look where the system has no panel (preview.rs).

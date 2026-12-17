@@ -174,3 +174,38 @@ pub static SPLIT_VIEW: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M2 3.5H14V12.5H2Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M6.5 3.5V12.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
 };
+
+/// Gear: Settings › General.
+pub static GEAR: Icon = Icon {
+    name: "inbox-gear",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M8 2V3.5M8 12.5V14M2 8H3.5M12.5 8H14M3.75 3.75L4.8 4.8M11.2 11.2L12.25 12.25M12.25 3.75L11.2 4.8M4.8 11.2L3.75 12.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><circle cx="8" cy="8" r="4.6" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
+};
+
+/// Half-filled contrast circle: Settings › Appearance.
+pub static APPEARANCE: Icon = Icon {
+    name: "inbox-appearance",
+    view: 16.0,
+    body: r#"<path d="M8 2.5A5.5 5.5 0 0 1 8 13.5Z" fill="currentColor"/><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
+};
+
+/// Keyboard: Settings › Keyboard.
+pub static KEYBOARD: Icon = Icon {
+    name: "inbox-keyboard",
+    view: 16.0,
+    body: r#"<rect x="1.75" y="3.5" width="12.5" height="9" rx="2" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M4.25 6.5H5.5M7.35 6.5H8.65M10.5 6.5H11.75M4.75 9.75H11.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// Shield: Settings › Privacy.
+pub static SHIELD: Icon = Icon {
+    name: "inbox-shield",
+    view: 16.0,
+    body: r#"<path d="M8 2L13 4V8C13 11.1 10.8 13.2 8 14.25C5.2 13.2 3 11.1 3 8V4L8 2Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/>"#,
+};
+
+/// Terminal box: Settings › Advanced.
+pub static TERMINAL: Icon = Icon {
+    name: "inbox-terminal",
+    view: 16.0,
+    body: r#"<rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M4.5 6.25L6.75 8.25L4.5 10.25M8.25 10.25H11.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

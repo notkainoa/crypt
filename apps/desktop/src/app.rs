@@ -107,6 +107,10 @@ pub struct App {
     pub query: TextEdit,
     /// The list pane's search field.
     pub find: TextEdit,
+    /// Active section in the full Settings sheet.
+    pub settings_section: crate::parts::settings::Section,
+    /// Live search field in the Settings sidebar.
+    pub settings_search: TextEdit,
     /// Effects that need a frame's Tx, taken when there was none (`App::run`).
     deferred: Vec<Effect>,
     /// Where the open conversation's page goes, asked for before it was on screen (its page in,
@@ -417,6 +421,8 @@ impl App {
             reply: TextEdit::new(""),
             query: TextEdit::new(""),
             find: TextEdit::new(""),
+            settings_section: crate::parts::settings::Section::default(),
+            settings_search: TextEdit::new(""),
             deferred: Vec::new(),
             reader_place: None,
             placed: None,
@@ -2674,6 +2680,11 @@ impl App {
         if *self.mail.overlay() != Overlay::Settings {
             return key;
         }
+        self.settings_search = TextEdit::new("");
+        self.settings_section = crate::parts::settings::section_for_key(&key);
+        self.remote.leave();
+        let wake = self.wake_up();
+        self.servers.leave(&self.profile.path, &wake);
         if crate::parts::settings::in_advanced(&key) {
             self.accounts.advanced = true;
             self.accounts.detail = None;
@@ -2687,6 +2698,10 @@ impl App {
                 self.accounts.detail = Some(id);
                 self.accounts.revision += 1;
             }
+        } else if self.accounts.detail.take().is_some() {
+            self.accounts.confirm = None;
+            self.accounts.renaming = None;
+            self.accounts.revision += 1;
         }
         key
     }
@@ -2749,10 +2764,15 @@ impl App {
             let wake = self.wake_up();
             self.servers.leave(&self.profile.path, &wake);
             self.accounts.confirm = None;
-            // Settings opens on its list again, Advanced closed.
+            // Settings opens on its list again, Advanced closed. Keep section only when opening
+            // the from-Settings AddAccount or Rule sheet so returning lands on the same section.
             if *before == Overlay::Settings {
                 self.accounts.detail = None;
                 self.accounts.advanced = false;
+                if !matches!(now, Overlay::AddAccount { from_settings: true } | Overlay::Rule { from_settings: true }) {
+                    self.settings_search = TextEdit::new("");
+                    self.settings_section = crate::parts::settings::Section::default();
+                }
             }
         }
         // Settings closing with a snippet open: one left empty goes, as closing it would.
@@ -6075,6 +6095,30 @@ impl Host for App {
         tx.wake_after(Duration::from_secs(1));
         self.accounts.revision += 1;
     }
+    fn settings_section(&self) -> crate::parts::settings::Section {
+        self.settings_section
+    }
+    fn set_settings_section(&mut self, section: crate::parts::settings::Section) {
+        self.settings_section = section;
+        self.settings_search = TextEdit::new("");
+        self.accounts.detail = None;
+        self.accounts.confirm = None;
+        self.accounts.renaming = None;
+        self.remote.leave();
+        let wake = self.wake_up();
+        self.servers.leave(&self.profile.path, &wake);
+        if section == crate::parts::settings::Section::Advanced {
+            self.accounts.advanced = true;
+        }
+        self.accounts.revision += 1;
+    }
+    fn settings_search(&self) -> &TextEdit {
+        &self.settings_search
+    }
+    fn settings_search_edit(&mut self) -> &mut TextEdit {
+        self.accounts.revision += 1;
+        &mut self.settings_search
+    }
 }
 
 impl Drop for App {
@@ -6264,7 +6308,7 @@ fn typed(ev: &KeyEvent) -> Option<&str> {
 
 /// The text fields whose typing keys stay theirs.
 pub(crate) fn typing(tx: &Tx) -> bool {
-    matches!(tx.focused(), Some(k) if k.ends_with(thread::REPLY_KEY) || k.ends_with(commands::INPUT_KEY) || k.ends_with(crate::shell::places::FIND_KEY) || k.ends_with(thread::FIND_FIELD_KEY) || k.contains("account-field") || k == "rename-field" || crate::parts::compose::is_field(k))
+    matches!(tx.focused(), Some(k) if k.ends_with(thread::REPLY_KEY) || k.ends_with(commands::INPUT_KEY) || k.ends_with(crate::shell::places::FIND_KEY) || k.ends_with(thread::FIND_FIELD_KEY) || k.ends_with(crate::parts::settings::SEARCH_KEY) || k.contains("account-field") || k == "rename-field" || crate::parts::compose::is_field(k))
 }
 
 /// A file or picture dropped anywhere in the window (the root's handler; the composer's own

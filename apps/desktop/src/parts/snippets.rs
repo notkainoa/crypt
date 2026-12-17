@@ -5,7 +5,6 @@
 use rune::{El, Key as RKey, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::Kit;
 
-use super::settings::heading;
 use crate::compose::Composer;
 use crate::host::Host;
 use crate::mail::{Event, Mail};
@@ -126,7 +125,7 @@ fn button<S: Host>(k: &Kit, key: String, label: &'static str, strong: bool, act:
 pub fn section<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
     let i = theme::ink(k.dark);
     let all = &mail.settings().snippets;
-    let mut out = col().key("snippets").w_full().gap(2.0).child(heading(k, "snippets-heading", w::SNIPPETS));
+    let mut out = col().key("snippets-heading").w_full().py(4.0).gap(2.0);
     for (n, s) in all.iter().enumerate() {
         let open = c.snippets.open == Some(n);
         let name = if s.name.trim().is_empty() { w::SNIPPET_UNNAMED.to_owned() } else { s.name.trim().to_owned() };

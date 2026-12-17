@@ -1,55 +1,195 @@
-//! One settings sheet, with live effect. Accounts: the mail accounts (each opening its own page:
-//! its folders, the addresses it sends from and their signatures) and adding one. Snippets, then
-//! General (this Mac's notifications, badge, login and email links). Appearance: a small preview,
-//! then mode, theme, accent, density and text size, and a way back to how they come. Inbox, Rules and the
-//! senders whose images always show; then Advanced, closed until asked for (OpenCode, agents,
-//! servers, Google clients). A raised sheet like the command
-//! menu, each setting a quiet row, every control the same width so they line up; it scrolls
-//! when the window is short. The add account form takes the same sheet's place, so the sheet's
-//! height springs between the two.
+//! Full in-window Settings modal: a quiet two-pane sheet styled with Aplos Mail's Strata × Detent
+//! tokens. A left sidebar carries live search (`/`) and minimal category navigation; the right pane
+//! renders minimal grouped cards with live effect and a top-right close button (`×` / `Esc`).
 //!
-//! Keys: the sheet opens with focus on its body (arrows and Page Down scroll it), so nothing is
-//! armed; Tab then walks the controls in the sheet's order, each with its ring. Every choice is
-//! one Tab stop, the swatches included, moved through with the arrow keys, which pick as they
-//! go; Escape closes.
+//! Compact secondary dialogs (`Overlay::AddAccount`, `Overlay::Rule`, `Overlay::DeleteLabel`) keep
+//! their focused single-column sheet in `sheet()` and `delete_label_dialog()`.
 
 use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
-use rune::{El, Span, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, Shadow, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use crate::accounts::Accounts;
 use crate::host::Host;
+use crate::icons;
 use crate::mail::{Event, Mail, Overlay};
 use crate::native::{MacChange, MacState, Notify};
 use crate::parts::accounts;
 use crate::parts::keycap;
-use crate::theme::{self, chosen_style, ty, weight};
 use crate::theme::Craft as _;
+use crate::theme::{self, chosen_style, ty, weight};
 
-/// Every setting's control is this wide, so they form one column: nine accents at a full
-/// target each and the current one's name.
-const CONTROL_W: f32 = 360.0;
-/// [`CONTROL_W`], or on a phone the sheet's width.
-fn control_w() -> f32 {
-    if theme::frame::phone() { CONTROL_W.min(theme::frame::width() - 32.0 - 48.0 - 2.0) } else { CONTROL_W }
-}
-const ROW_H: f32 = 48.0;
-/// The sheet is this wide where the window has room, and the window less its margins where not.
+/// Key for the Settings sidebar search input (recognized as a typing field in `app::typing`).
+pub const SEARCH_KEY: &str = "settings-search";
+
+/// Compact sheet width (Add account, Rule editor).
 const SHEET_W: f32 = 560.0;
-/// A swatch's press target: 28 points even at the smallest text size (90%).
+const ROW_H: f32 = 48.0;
+/// Full Settings modal geometry.
+const MODAL_MAX_W: f32 = 940.0;
+const MODAL_MAX_H: f32 = 740.0;
+const SIDEBAR_W: f32 = 224.0;
+const TWO_PANE_MIN_W: f32 = 640.0;
+/// Swatch press target: 32pt.
 const TARGET: f32 = 32.0;
 
-/// A setting's row: its name for the eye, and the control, which carries the same name for a
-/// screen reader (said once, not twice).
+/// Top-level sections in the Settings sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    General,
+    Appearance,
+    Accounts,
+    Inbox,
+    Snippets,
+    Rules,
+    Keyboard,
+    Privacy,
+    Advanced,
+}
+
+impl Section {
+    const ALL: [Section; 9] = [
+        Section::General,
+        Section::Appearance,
+        Section::Accounts,
+        Section::Inbox,
+        Section::Snippets,
+        Section::Rules,
+        Section::Keyboard,
+        Section::Privacy,
+        Section::Advanced,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::General => crate::words::GENERAL,
+            Section::Appearance => "Appearance",
+            Section::Accounts => "Accounts",
+            Section::Inbox => "Inbox",
+            Section::Snippets => crate::words::SNIPPETS,
+            Section::Rules => "Rules",
+            Section::Keyboard => "Keyboard",
+            Section::Privacy => "Privacy",
+            Section::Advanced => crate::words::ADVANCED,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Section::General => "settings-nav-general",
+            Section::Appearance => "settings-nav-appearance",
+            Section::Accounts => "settings-nav-accounts",
+            Section::Inbox => "settings-nav-inbox",
+            Section::Snippets => "settings-nav-snippets",
+            Section::Rules => "settings-nav-rules",
+            Section::Keyboard => "settings-nav-keyboard",
+            Section::Privacy => "settings-nav-privacy",
+            Section::Advanced => "settings-nav-advanced",
+        }
+    }
+
+    fn glyph(self) -> &'static Icon {
+        match self {
+            Section::General => &icons::GEAR,
+            Section::Appearance => &icons::APPEARANCE,
+            Section::Accounts => &icons::ACCOUNT,
+            Section::Inbox => &icons::TRAY,
+            Section::Snippets => &icons::DRAFT,
+            Section::Rules => &icons::SLIDERS,
+            Section::Keyboard => &icons::KEYBOARD,
+            Section::Privacy => &icons::SHIELD,
+            Section::Advanced => &icons::TERMINAL,
+        }
+    }
+}
+
+/// Maps any setting or heading key (`OpenSettingsAt(key)`) to the sidebar section that owns it.
+pub fn section_for_key(key: &str) -> Section {
+    if in_advanced(key) {
+        return Section::Advanced;
+    }
+    if key == crate::mail::rules::SECTION || key.starts_with("rule") {
+        return Section::Rules;
+    }
+    if key == "accounts-heading" || key == "signatures" || key.starts_with("account-") {
+        return Section::Accounts;
+    }
+    if key == "snippets-heading" || key == "snippets" || key.starts_with("snippet-") {
+        return Section::Snippets;
+    }
+    if matches!(key, "appearance-heading" | "mode" | "theme" | "accent" | "text-size" | "sidebar-setting" | "opening" | "reset-appearance")
+        || key.starts_with("theme-")
+    {
+        return Section::Appearance;
+    }
+    if matches!(key, "inbox-heading" | "bundles" | "codes-done" | "auto-archive-signin" | "morning-brief") {
+        return Section::Inbox;
+    }
+    if matches!(key, "keyboard-heading" | "keyboard" | "keymap-preset" | "reset-keybindings")
+        || key.starts_with("keybind-")
+    {
+        return Section::Keyboard;
+    }
+    if matches!(
+        key,
+        "images" | "images-heading" | "auto-images" | "images-exceptions" | "pictures" | "pictures-heading" | "contact-pictures" | "gravatar" | "blocked" | "blocked-heading"
+    ) || key.starts_with("trusted-")
+        || key.starts_with("blocked-")
+    {
+        return Section::Privacy;
+    }
+    Section::General
+}
+
+/// What lives in Settings' Advanced section, by key.
+pub fn in_advanced(key: &str) -> bool {
+    key == "advanced"
+        || ["opencode", "agent", "remote-open", "client-", "clients-", "ms-client"]
+            .iter()
+            .any(|p| key.starts_with(p))
+}
+
+/// Surface fill for grouped setting cards inside the `i.page` content pane.
+fn card_fill(dark: bool) -> Color {
+    let i = theme::ink(dark);
+    if dark { i.float } else { i.raised }
+}
+
+/// Background fill for the left Settings navigation rail.
+fn sidebar_fill(dark: bool) -> Color {
+    let i = theme::ink(dark);
+    if dark { i.sidebar } else { i.canvas }
+}
+
+/// A shared setting row used by embedded sub-pages (`accounts::detail`, `opencode`, `agents`,
+/// `remote`, `servers`).
 pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
     let i = theme::ink(k.dark);
-    // A phone's sheet hasn't the width for a label and a wide control side by side.
-    if theme::frame::phone() && matches!(key, "mode" | "theme" | "accent" | "density" | "text-size" | "conversations" | "bundles" | "codes-done" | "auto-archive-signin" | "morning-brief" | "keymap-preset" | "auto-images" | "contact-pictures" | "gravatar") {
+    if theme::frame::phone()
+        && matches!(
+            key,
+            "mode"
+                | "theme"
+                | "accent"
+                | "density"
+                | "text-size"
+                | "conversations"
+                | "bundles"
+                | "codes-done"
+                | "auto-archive-signin"
+                | "morning-brief"
+                | "keymap-preset"
+                | "auto-images"
+                | "contact-pictures"
+                | "gravatar"
+        )
+    {
         return col()
             .key(key.to_owned())
             .role("presentation")
             .w_full()
-            .px(24.0)
+            .px(20.0)
             .py(8.0)
             .gap(8.0)
             .child(text(label.to_owned()).font(ty::CONTROL).color(i.text).a11y_hidden())
@@ -59,8 +199,9 @@ pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
         .key(key.to_owned())
         .role("presentation")
         .w_full()
-        .h(ROW_H)
-        .px(24.0)
+        .min_h(ROW_H)
+        .px(20.0)
+        .py(6.0)
         .gap(16.0)
         .center_y()
         .justify_between()
@@ -70,29 +211,233 @@ pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
 
 pub(super) fn heading(k: &Kit, key: &str, label: &str) -> El {
     let i = theme::ink(k.dark);
-    // The section ⌘K's "Settings: …" opened Settings at: its heading in the accent, so it's found
-    // wherever the scroll could bring it.
     let marked = MARKED.with(|m| m.borrow().as_deref() == Some(key));
-    row().key(key.to_owned()).w_full().px(24.0).pt(14.0).pb(4.0).child(text(label.to_owned()).font(if marked { weight(ty::HEADING, 640.0) } else { ty::HEADING }).color(if marked { i.accent } else { i.muted }).role("heading"))
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .px(20.0)
+        .pt(14.0)
+        .pb(4.0)
+        .child(
+            text(label.to_owned())
+                .font(if marked { weight(ty::HEADING, 640.0) } else { ty::HEADING })
+                .color(if marked { i.accent } else { i.muted })
+                .role("heading"),
+        )
 }
 
 thread_local! {
-    /// The section Settings was opened at (`mark_section`), while it stays open.
+    /// The section or setting key Settings was opened at (`mark_section`), while it stays open.
     static MARKED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Settings opened at a section (⌘K's "Settings: Inbox"): its heading is marked until it closes.
+/// Marks a section or setting key while Settings stays open (from ⌘K or Settings search).
 pub fn mark_section(key: Option<String>) {
     MARKED.with(|m| *m.borrow_mut() = key);
 }
 
-fn segments<S: Host, T: Copy + PartialEq + 'static>(k: &Kit, label: &str, options: &[T], current: T, name: fn(T) -> &'static str, event: fn(T) -> Event) -> El {
+fn is_marked(key: &str) -> bool {
+    MARKED.with(|m| m.borrow().as_deref() == Some(key))
+}
+
+/// A minimal grouped card matching Aplos Mail's surface language: optional quiet heading above,
+/// rounded card with 1pt hairline border, and hairline dividers between rows.
+fn group_card(k: &Kit, key: &str, heading_key: Option<&str>, title: Option<&str>, items: Vec<El>) -> El {
+    let i = theme::ink(k.dark);
+    let mut card = col()
+        .key(format!("{key}-card"))
+        .w_full()
+        .radius(12.0)
+        .fill(card_fill(k.dark))
+        .border(1.0, i.rule)
+        .clip_rounded(12.0);
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(el().w_full().h(1.0).fill(i.rule).a11y_hidden());
+        }
+        card = card.child(item);
+    }
+    let mut wrap = col().key(key.to_owned()).w_full();
+    if let Some(label) = title {
+        let hkey = heading_key.unwrap_or(key);
+        let marked = is_marked(hkey);
+        wrap = wrap.child(
+            row()
+                .key(hkey.to_owned())
+                .w_full()
+                .pl(4.0)
+                .pb(8.0)
+                .child(
+                    text(label.to_owned())
+                        .font(if marked { weight(ty::HEADING, 640.0) } else { ty::HEADING })
+                        .color(if marked { i.accent } else { i.muted })
+                        .role("heading"),
+                ),
+        );
+    }
+    wrap.child(card)
+}
+
+/// Wraps an existing multi-row section builder (`accounts::section`, `snippets::section`,
+/// `rules::section`, `opencode::section`, `agents::section`) in the same minimal rounded card.
+fn card_box(k: &Kit, key: &str, title: Option<(&str, &str)>, inner: El) -> El {
+    let i = theme::ink(k.dark);
+    let card = col()
+        .key(format!("{key}-card"))
+        .w_full()
+        .py(4.0)
+        .radius(12.0)
+        .fill(card_fill(k.dark))
+        .border(1.0, i.rule)
+        .clip_rounded(12.0)
+        .child(inner);
+    let mut wrap = col().key(key.to_owned()).w_full();
+    if let Some((hkey, label)) = title {
+        let marked = is_marked(hkey);
+        wrap = wrap.child(
+            row()
+                .key(hkey.to_owned())
+                .w_full()
+                .pl(4.0)
+                .pb(8.0)
+                .child(
+                    text(label.to_owned())
+                        .font(if marked { weight(ty::HEADING, 640.0) } else { ty::HEADING })
+                        .color(if marked { i.accent } else { i.muted })
+                        .role("heading"),
+                ),
+        );
+    }
+    wrap.child(card)
+}
+
+/// One clean row inside a `group_card`: title + optional muted subtitle on the left, control on
+/// the right (stacks cleanly on phone widths when `stack_on_phone` is true).
+fn card_row(k: &Kit, key: &str, label: &str, desc: Option<&str>, control: El, stack_on_phone: bool) -> El {
+    let i = theme::ink(k.dark);
+    let marked = is_marked(key);
+    let label_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(label.to_owned())
+                .font(if marked { weight(ty::CONTROL, 600.0) } else { ty::CONTROL })
+                .color(if marked { i.accent } else { i.text })
+                .a11y_hidden(),
+        )
+        .children(desc.map(|d| text(d.to_owned()).font(ty::META).color(i.muted).wrap().w_full().a11y_hidden()));
+    if theme::frame::phone() && stack_on_phone {
+        return col()
+            .key(key.to_owned())
+            .role("presentation")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(label_col)
+            .child(control);
+    }
+    row()
+        .key(key.to_owned())
+        .role("presentation")
+        .w_full()
+        .min_h(52.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(16.0)
+        .center_y()
+        .justify_between()
+        .child(label_col)
+        .child(control)
+}
+
+/// Minimal pill toggle switch styled with Aplos Mail's accent + Detent well and spring motion.
+fn toggle_switch<S: Host>(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    on: bool,
+    on_toggle: impl Fn(&mut S, bool, &mut Tx) + Clone + 'static,
+) -> El {
+    let i = theme::ink(k.dark);
+    let knob = el()
+        .key("knob")
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .fill(Color::WHITE)
+        .box_shadow(Shadow {
+            y: 1.0,
+            blur: 2.0,
+            color: Color::BLACK.alpha(if k.dark { 0.36 } else { 0.22 }),
+            ..Shadow::default()
+        })
+        .absolute(if on { 21.0 } else { 3.0 }, 3.0)
+        .token_motion(theme::craft::DETENT)
+        .a11y_hidden();
+    let mut track = el()
+        .key(format!("{key}-switch"))
+        .role("switch")
+        .label(label.to_owned())
+        .checked(on)
+        .size(40.0, 22.0)
+        .min_w(40.0)
+        .radius(11.0)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, i.accent)
+        .cursor(rune::Cursor::Pointer)
+        .child(knob);
+    track = if on {
+        track.fill(i.accent)
+    } else {
+        track.fill(i.well).border(1.0, i.well_edge)
+    };
+    let on_click = on_toggle.clone();
+    track
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| on_click(s, !on, tx))
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let plain = !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
+            if plain && ev.key == rune::Key::Enter && !tx.key_repeat() {
+                on_toggle(s, !on, tx);
+                return true;
+            }
+            false
+        })
+}
+
+fn seg_w_for(labels: &[&str], content_w: f32) -> f32 {
+    let n = labels.len().max(1) as f32;
+    let font = weight(ty::UI, 600.0);
+    let widest = labels
+        .iter()
+        .map(|l| rune::text::measure(l, &[], font, None).0)
+        .fold(0.0_f32, f32::max);
+    let desired = ((widest + 26.0).max(58.0) * n + 6.0).ceil();
+    let max_w = if theme::frame::phone() {
+        (content_w - 32.0).max(180.0)
+    } else {
+        (content_w - 170.0).clamp(200.0, 380.0)
+    };
+    desired.min(max_w)
+}
+
+fn segments_w<S: Host, T: Copy + PartialEq + 'static>(
+    k: &Kit,
+    label: &str,
+    options: &[T],
+    current: T,
+    name: fn(T) -> &'static str,
+    event: fn(T) -> Event,
+    content_w: f32,
+) -> El {
     let labels: Vec<&str> = options.iter().map(|o| name(*o)).collect();
     let selected = options.iter().position(|o| *o == current);
+    let width = seg_w_for(&labels, content_w);
     let options = options.to_vec();
     theme::Segmented::new(&labels, selected)
         .label(label.to_owned())
-        .width(Some(control_w()))
+        .width(Some(width))
         .on_pick(move |s: &mut S, i: usize, tx: &mut Tx| {
             if let Some(o) = options.get(i) {
                 s.send(event(*o), tx);
@@ -101,16 +446,13 @@ fn segments<S: Host, T: Copy + PartialEq + 'static>(k: &Kit, label: &str, option
         .build(k)
 }
 
-/// Text size's choices. Picking one scales the whole window, sheet included, and the sheet's
-/// viewport with it: the row is brought into view in the new size, so the control just used is
-/// still there to use again (it could otherwise fall below the sheet's edge, and the next click
-/// land outside the sheet and close it).
-fn text_sizes<S: Host>(k: &Kit, current: TextSize) -> El {
+fn text_sizes<S: Host>(k: &Kit, current: TextSize, content_w: f32) -> El {
     let labels: Vec<&str> = TextSize::ALL.iter().map(|o| o.name()).collect();
     let selected = TextSize::ALL.iter().position(|o| *o == current);
+    let width = seg_w_for(&labels, content_w);
     theme::Segmented::new(&labels, selected)
         .label("Text size".to_owned())
-        .width(Some(control_w()))
+        .width(Some(width))
         .on_pick(move |s: &mut S, i: usize, tx: &mut Tx| {
             if let Some(o) = TextSize::ALL.get(i) {
                 s.send(Event::SetTextSize(*o), tx);
@@ -120,13 +462,22 @@ fn text_sizes<S: Host>(k: &Kit, current: TextSize) -> El {
         .build(k)
 }
 
-fn mac_segments<S: Host, T: Copy + PartialEq + 'static>(k: &Kit, label: &str, options: &[T], current: T, name: fn(T) -> &'static str, change: fn(T) -> MacChange) -> El {
+fn mac_segments_w<S: Host, T: Copy + PartialEq + 'static>(
+    k: &Kit,
+    label: &str,
+    options: &[T],
+    current: T,
+    name: fn(T) -> &'static str,
+    change: fn(T) -> MacChange,
+    content_w: f32,
+) -> El {
     let labels: Vec<&str> = options.iter().map(|o| name(*o)).collect();
     let selected = options.iter().position(|o| *o == current);
+    let width = seg_w_for(&labels, content_w);
     let options = options.to_vec();
     theme::Segmented::new(&labels, selected)
         .label(label.to_owned())
-        .width(Some(control_w()))
+        .width(Some(width))
         .on_pick(move |s: &mut S, i: usize, tx: &mut Tx| {
             if let Some(o) = options.get(i) {
                 s.set_mac(change(*o), tx);
@@ -135,85 +486,41 @@ fn mac_segments<S: Host, T: Copy + PartialEq + 'static>(k: &Kit, label: &str, op
         .build(k)
 }
 
-/// One quiet line under a Mac setting (why it isn't on yet), with the way to fix it.
-fn mac_note<S: Host>(k: &Kit, key: &str, line: &str, action: Option<(&str, MacChange)>) -> El {
+/// One quiet note/action row inside a card.
+fn card_note<S: Host>(k: &Kit, key: &str, line: &str, action: Option<(&str, MacChange)>) -> El {
     let i = theme::ink(k.dark);
-    let mut r = row().key(key.to_owned()).w_full().px(24.0).pb(6.0).gap(12.0).center_y().child(text(line.to_owned()).font(ty::UI).color(i.muted).shrink());
+    let mut r = row()
+        .key(key.to_owned())
+        .w_full()
+        .min_h(44.0)
+        .px(16.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(text(line.to_owned()).font(ty::META).color(i.muted).wrap().grow(1.0).shrink().min_w(0.0));
     if let Some((label, change)) = action {
         let b = row()
             .key(format!("{key}-open"))
             .role("button")
             .label(label.to_owned())
             .h(30.0)
-            .px(10.0)
+            .px(12.0)
             .center_y()
             .radius(8.0)
+            .craft_key(k.dark)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text(label.to_owned()).font(ty::UI).color(i.text).a11y_hidden())
+            .child(text(label.to_owned()).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.set_mac(change.clone(), tx));
         r = r.child(k.interactive(b));
     }
     r
 }
 
-/// General: which new mail notifies, the Dock badge, opening at login, which app opens email links
-/// (this Mac's own). Each says plainly when the system is what keeps it off.
-fn this_mac<S: Host>(k: &Kit, mac: &MacState) -> El {
-    use inbox_mac::{LoginItem, Permission};
-    let mut c = col().key("mac-settings").w_full();
-    c = c.child(heading(k, "mac-heading", crate::words::GENERAL));
-    c = c.child(setting(k, "notify", "Notifications", mac_segments::<S, Notify>(k, "Notifications", &Notify::ALL, mac.prefs.notify, Notify::name, MacChange::Notify)));
-    #[cfg(target_os = "macos")]
-    if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
-        c = c.child(mac_note::<S>(k, "notify-off", "Notifications for Crypt are off in System Settings.", Some(("Open System Settings", MacChange::OpenNotificationSettings))));
-    }
-    #[cfg(target_os = "windows")]
-    if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
-        c = c.child(mac_note::<S>(k, "notify-off", "Notifications for Crypt are off in Windows Settings.", Some(("Open Settings", MacChange::OpenNotificationSettings))));
-    }
-    #[cfg(target_os = "linux")]
-    if matches!(mac.permission, Permission::Refused | Permission::Unavailable) && mac.prefs.notify != Notify::Off {
-        c = c.child(mac_note::<S>(k, "notify-off", "No desktop notification service is running.", None));
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        c = c.child(setting(k, "badge", crate::words::BADGE_LABEL, mac_segments::<S, crate::native::Badge>(k, crate::words::BADGE_LABEL, &crate::native::Badge::ALL, mac.prefs.badge_choice(), crate::native::Badge::name, MacChange::Badge)));
-    }
-    if mac.login != LoginItem::Unavailable {
-        let on = matches!(mac.login, LoginItem::On | LoginItem::NeedsApproval);
-        c = c.child(setting(k, "login", "Open at login", mac_segments::<S, bool>(k, "Open at login", &[true, false], on, |on| if on { "On" } else { "Off" }, MacChange::Login)));
-        #[cfg(target_os = "macos")]
-        if mac.login == LoginItem::NeedsApproval {
-            c = c.child(mac_note::<S>(k, "login-approve", "To open at login, allow Crypt in System Settings › Login Items.", Some(("Open Login Items", MacChange::OpenLoginItems))));
-        } else if mac.login_error.is_some() {
-            // The system's own reason (logged by native/) reads as code; what to do is the same.
-            c = c.child(mac_note::<S>(k, "login-error", "Crypt couldn't be set to open at login. Allow it in System Settings › Login Items.", Some(("Open Login Items", MacChange::OpenLoginItems))));
-        }
-        #[cfg(target_os = "windows")]
-        if mac.login_error.is_some() {
-            c = c.child(mac_note::<S>(k, "login-error", "Crypt couldn't be set to open at login.", Some(("Open Startup Apps", MacChange::OpenLoginItems))));
-        }
-        #[cfg(target_os = "linux")]
-        if mac.login_error.is_some() {
-            c = c.child(mac_note::<S>(k, "login-error", "Crypt couldn't update its autostart entry.", None));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(control) = mail_links::<S>(k, &mac.mail_links) {
-        c = c.child(setting(k, "mail-links", "Email links", control));
-    }
-    c
-}
-
-/// A quiet text button that puts a part of the settings back.
-fn reset<S: Host>(k: &Kit, key: &str, label: String, event: Event) -> El {
-    row().w_full().px(24.0).pt(2.0).child(quiet::<S>(k, key, label, event))
-}
-
-/// A quiet text button (Reset appearance, Open themes folder).
+/// Quiet text button (Reset appearance, Open themes folder, Reset shortcuts).
 fn quiet<S: Host>(k: &Kit, key: &str, label: String, event: Event) -> El {
     let i = theme::ink(k.dark);
     let b = row()
@@ -222,25 +529,30 @@ fn quiet<S: Host>(k: &Kit, key: &str, label: String, event: Event) -> El {
         .label(label.clone())
         .h(30.0)
         .px(10.0)
-        .ml(-10.0)
         .center_y()
         .radius(8.0)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-        .child(text(label).font(ty::UI).color(i.muted).a11y_hidden())
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label).font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
     k.interactive(b)
 }
 
-/// A group of choices that is one Tab stop: the arrow keys move through it and pick as they go
-/// (radios), Home and End reach its ends, and the chosen one is the stop Tab lands on. Settings
-/// // OpenCode's models are one too.
+/// A group of radio choices that is one Tab stop.
 pub(super) fn choices(key: &str, label: &str, items: impl Iterator<Item = El>) -> El {
-    row().key(key.to_owned()).w(control_w()).min_w(control_w()).gap(0.0).center_y().role("radiogroup").label(label.to_owned()).focus_group().children(items)
+    row()
+        .key(key.to_owned())
+        .gap(0.0)
+        .center_y()
+        .role("radiogroup")
+        .label(label.to_owned())
+        .focus_group()
+        .children(items)
 }
 
-/// One choice in a group: a radio with a full target, pressed or reached by the arrows.
+/// One choice in a radio group.
 pub(super) fn choice<S: Host>(k: &Kit, key: String, label: String, on: bool, at: (usize, usize), event: Event) -> El {
     let i = theme::ink(k.dark);
     row()
@@ -255,50 +567,82 @@ pub(super) fn choice<S: Host>(k: &Kit, key: String, label: String, on: bool, at:
         .focusable(true)
         .focus_selected(on)
         .focus_ring(2.0, 0.0, i.accent)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
 }
 
-/// The accents: nine colours, each in a 32 point target, the current one ringed with a check,
-/// and its name after them.
+/// Nine accent swatches + current accent name.
 fn accents<S: Host>(k: &Kit, current: Accent) -> El {
     let i = theme::ink(k.dark);
     let n = Accent::ALL.len();
     let items = Accent::ALL.iter().enumerate().map(|(at, &a)| {
         let on = current == a;
-        let mut dot = row().size(22.0, 22.0).center().radius(11.0).fill(theme::accent(a, k.dark)).a11y_hidden();
+        let mut dot = row().size(20.0, 20.0).center().radius(10.0).fill(theme::accent(a, k.dark)).a11y_hidden();
         if on {
-            dot = dot.outline(2.0, 2.0, i.text).child(icon(&glyphs::CHECK_SMALL, 12.0).color(i.page));
+            dot = dot.outline(2.0, 2.0, i.text).child(icon(&glyphs::CHECK_SMALL, 11.0).color(i.page));
         }
-        // Round, so its focus ring is round around the round colour.
-        choice::<S>(k, format!("accent-{}", a.name().to_lowercase()), a.name().to_owned(), on, (at, n), Event::SetAccent(a)).w(TARGET).radius(TARGET / 2.0).help(a.name().to_owned()).child(dot)
+        choice::<S>(k, format!("accent-{}", a.name().to_lowercase()), a.name().to_owned(), on, (at, n), Event::SetAccent(a))
+            .w(28.0)
+            .h(28.0)
+            .radius(14.0)
+            .help(a.name().to_owned())
+            .child(dot)
     });
-    choices("accent-choices", "Accent", items).child(el().grow(1.0).a11y_hidden()).children((!theme::frame::phone()).then(|| text(current.name().to_owned()).font(ty::UI).color(i.muted).a11y_hidden()))
+    row()
+        .gap(10.0)
+        .center_y()
+        .child(choices("accent-choices", "Accent", items))
+        .children((!theme::frame::phone()).then(|| text(current.name().to_owned()).font(ty::META).color(i.muted).w(56.0).a11y_hidden()))
 }
 
-/// The themes: the built-ins, then the person's theme files, three to a line, each with a swatch of
-/// its page and accent in light (left) and dark (right); the current one raised like a segmented
-/// control's chosen segment, its name at 600. One Tab stop; the arrows move and pick.
-fn themes<S: Host>(k: &Kit, current: &ThemeId) -> El {
+/// Built-in and user themes in a clean 3-column grid.
+fn themes<S: Host>(k: &Kit, current: &ThemeId, content_w: f32) -> El {
     let i = theme::ink(k.dark);
     let loaded = crate::themes::loaded();
-    let mut all: Vec<(ThemeId, String, theme::ThemeRef, Accent)> = Theme::ALL.iter().map(|&t| (ThemeId::of(t), t.name().to_owned(), theme::ThemeRef::built_in(t), t.accent())).collect();
+    let mut all: Vec<(ThemeId, String, theme::ThemeRef, Accent)> = Theme::ALL
+        .iter()
+        .map(|&t| (ThemeId::of(t), t.name().to_owned(), theme::ThemeRef::built_in(t), t.accent()))
+        .collect();
     for (at, t) in loaded.themes.iter().enumerate() {
-        all.push((ThemeId(t.id.clone()), t.name.clone(), theme::ThemeRef { base: t.extends, user: Some((at as u32, loaded.generation)) }, t.accent));
+        all.push((
+            ThemeId(t.id.clone()),
+            t.name.clone(),
+            theme::ThemeRef { base: t.extends, user: Some((at as u32, loaded.generation)) },
+            t.accent,
+        ));
     }
     let n = all.len();
     let gap = 6.0;
-    let w = ((control_w() - 2.0 * gap) / 3.0).floor();
+    let grid_w = if theme::frame::phone() {
+        (content_w - 32.0).max(200.0)
+    } else {
+        (content_w - 150.0).clamp(240.0, 360.0)
+    };
+    let cols = if grid_w < 240.0 { 2 } else { 3 };
+    let w = ((grid_w - (cols as f32 - 1.0) * gap) / cols as f32).floor();
     let half = |r: theme::ThemeRef, accent: Accent, dark: bool, corners: [f32; 4]| {
         let ti = theme::palette(theme::Look { theme: r, accent, dark, ..theme::look() });
-        row().w(11.0).h_full().center().corners(corners).fill(ti.page).child(el().size(5.0, 5.0).radius(2.5).fill(ti.accent))
+        row()
+            .w(11.0)
+            .h_full()
+            .center()
+            .corners(corners)
+            .fill(ti.page)
+            .child(el().size(5.0, 5.0).radius(2.5).fill(ti.accent))
     };
     let chips: Vec<El> = all
         .into_iter()
         .enumerate()
         .map(|(at, (id, name, r, accent))| {
             let on = *current == id;
-            let swatch = row().size(24.0, 18.0).radius(5.0).border(1.0, i.edge).a11y_hidden().child(half(r, accent, false, [4.0, 0.0, 0.0, 4.0])).child(half(r, accent, true, [0.0, 4.0, 4.0, 0.0]));
+            let swatch = row()
+                .size(24.0, 18.0)
+                .radius(5.0)
+                .border(1.0, i.edge)
+                .a11y_hidden()
+                .child(half(r, accent, false, [4.0, 0.0, 0.0, 4.0]))
+                .child(half(r, accent, true, [0.0, 4.0, 4.0, 0.0]));
             let (font, color) = chosen_style(on);
             let mut c = choice::<S>(k, format!("theme-{}", id.as_str()), name.clone(), on, (at, n), Event::SetTheme(id))
                 .w(w)
@@ -310,79 +654,75 @@ fn themes<S: Host>(k: &Kit, current: &ThemeId) -> El {
                 .child(text(name).font(font).color(color).truncate().shrink().min_w(0.0).a11y_hidden());
             if on {
                 c = c.fill(i.chosen).border(1.0, i.chosen_edge);
+            } else {
+                c = c.hover(i.hover);
             }
             c
         })
         .collect();
-    let mut lines = col().key("theme-choices").w(control_w()).min_w(control_w()).gap(gap).role("radiogroup").label("Theme").focus_group();
+    let mut lines = col()
+        .key("theme-choices")
+        .w(grid_w)
+        .gap(gap)
+        .role("radiogroup")
+        .label("Theme")
+        .focus_group();
     let mut chips = chips.into_iter().peekable();
     while chips.peek().is_some() {
-        lines = lines.child(row().gap(gap).children(chips.by_ref().take(3)));
+        lines = lines.child(row().gap(gap).children(chips.by_ref().take(cols)));
     }
     lines
 }
 
-/// Under the themes: a line for each theme file left out (which, and why) and each that loaded
-/// with colours under WCAG AA (which pairs), then the folder and a new theme to start from.
-fn theme_notes<S: Host>(k: &Kit) -> El {
+fn theme_notes<S: Host>(k: &Kit) -> Option<El> {
     let i = theme::ink(k.dark);
     let loaded = crate::themes::loaded();
-    let line = |key: String, file: &str, words: String| {
-        row()
-            .key(key)
-            .w_full()
-            .px(24.0)
-            .pt(2.0)
-            .pb(4.0)
-            .role("status")
-            .child(text(format!("{file} {words}")).font(ty::UI).color(i.muted).wrap().grow(1.0).shrink().min_w(0.0))
-    };
-    let mut out = col().key("theme-notes").w_full();
+    if loaded.problems.is_empty() && loaded.themes.iter().all(|t| t.warning.is_none()) && loaded.folder.is_none() {
+        return None;
+    }
+    let mut out = col().key("theme-notes").w_full().px(16.0).py(10.0).gap(6.0);
     for (file, why) in &loaded.problems {
-        out = out.child(line(format!("theme-problem-{file}"), file, format!("isn't loaded: {why}")));
+        out = out.child(
+            text(format!("{file} isn't loaded: {why}"))
+                .key(format!("theme-problem-{file}"))
+                .font(ty::META)
+                .color(i.muted)
+                .wrap()
+                .w_full()
+                .role("status"),
+        );
     }
     for t in &loaded.themes {
         if let Some(w) = &t.warning {
-            out = out.child(line(format!("theme-warning-{}", t.id), &t.file, format!("loaded, but {w}.")));
+            out = out.child(
+                text(format!("{} loaded, but {w}.", t.file))
+                    .key(format!("theme-warning-{}", t.id))
+                    .font(ty::META)
+                    .color(i.muted)
+                    .wrap()
+                    .w_full()
+                    .role("status"),
+            );
         }
     }
-    let folder = loaded.folder.is_some();
-    out.children(folder.then(|| {
-        row()
-            .key("theme-actions")
-            .w_full()
-            .px(24.0)
-            .pt(2.0)
-            .gap(20.0)
-            .child(quiet::<S>(k, "themes-folder", crate::words::THEMES_FOLDER.to_owned(), Event::ThemesFolder))
-            .child(quiet::<S>(k, "new-theme", crate::words::NEW_THEME.to_owned(), Event::NewTheme))
-    }))
-}
-
-/// The theme's row: as [`setting`]'s, as tall as its lines of choices, the name beside the first.
-fn theme_setting(k: &Kit, control: El) -> El {
-    if theme::frame::phone() {
-        return setting(k, "theme", "Theme", control);
+    if loaded.folder.is_some() {
+        out = out.child(
+            row()
+                .key("theme-actions")
+                .w_full()
+                .gap(8.0)
+                .ml(-10.0)
+                .child(quiet::<S>(k, "themes-folder", crate::words::THEMES_FOLDER.to_owned(), Event::ThemesFolder))
+                .child(quiet::<S>(k, "new-theme", crate::words::NEW_THEME.to_owned(), Event::NewTheme)),
+        );
     }
-    let i = theme::ink(k.dark);
-    row()
-        .key("theme")
-        .role("presentation")
-        .w_full()
-        .px(24.0)
-        .py(7.0)
-        .gap(16.0)
-        .items_start()
-        .justify_between()
-        .child(row().h(34.0).center_y().child(text("Theme").font(ty::CONTROL).color(i.text).a11y_hidden()))
-        .child(control)
+    Some(out)
 }
 
-/// The look in miniature: an unread row under the cursor, a read row, a focused button and a
-/// word of selected text, on the page tone.
+/// Live appearance preview: an unread row, a read row, a focused button, and selected text.
 fn preview(k: &Kit) -> El {
     let i = theme::ink(k.dark);
-    let line = |dot: bool, who: &str, w: f32, subject: &str, snippet: &str, fill: Option<rune::Color>| {
+    let line = |dot: bool, who: &str, w: f32, subject: &str, snippet: &str, fill: Option<Color>| {
         let mut r = row()
             .w_full()
             .h(34.0)
@@ -390,7 +730,13 @@ fn preview(k: &Kit) -> El {
             .gap(10.0)
             .center_y()
             .radius(8.0)
-            .child(row().w(6.0).h(16.0).center().children(dot.then(|| el().size(6.0, 6.0).radius(3.0).fill(i.accent))))
+            .child(
+                row()
+                    .w(6.0)
+                    .h(16.0)
+                    .center()
+                    .children(dot.then(|| el().size(6.0, 6.0).radius(3.0).fill(i.accent))),
+            )
             .child(text(who.to_owned()).font(weight(ty::UI, w)).color(i.text).w(96.0).truncate())
             .child(text(subject.to_owned()).font(ty::UI).color(i.text))
             .child(text(snippet.to_owned()).font(ty::UI).color(i.muted).truncate_fade().grow(1.0).shrink());
@@ -400,7 +746,10 @@ fn preview(k: &Kit) -> El {
         r
     };
     let words = "Can we move it to Friday?";
-    let picked = text(words.to_owned()).font(ty::UI).color(i.text).spans(vec![Span::new(15, 24).bg(k.selection(), 1.0)]);
+    let picked = text(words.to_owned())
+        .font(ty::UI)
+        .color(i.text)
+        .spans(vec![Span::new(15, 24).bg(k.selection(), 1.0)]);
     let button = row()
         .h(26.0)
         .px(10.0)
@@ -413,52 +762,1347 @@ fn preview(k: &Kit) -> El {
     col()
         .key("preview")
         .w_full()
-        .padding(8.0)
+        .padding(10.0)
         .gap(2.0)
         .radius(12.0)
-        .fill(i.page)
-        .border(1.0, i.edge)
+        .fill(card_fill(k.dark))
+        .border(1.0, i.rule)
         .a11y_hidden()
         .child(line(true, "Sasha Ellis", 600.0, "Sunday afternoon", "Mum says she can take Pip", Some(i.cursor)))
         .child(line(false, "Marcus Bell", 460.0, "Lunch?", "Thai place or the ramen counter", None))
-        .child(row().w_full().h(40.0).px(10.0).gap(14.0).center_y().child(el().w(6.0)).child(button).child(picked))
+        .child(row().w_full().h(38.0).px(10.0).gap(14.0).center_y().child(el().w(6.0)).child(button).child(picked))
 }
 
-/// Mounts the settings sheet (or the add account form in its place) in `layer` while it's
-/// open; `width` and `height` are the window's.
-pub fn settings_dialog<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, mac: &MacState, composer: &crate::compose::Composer, remote: &crate::remote::Remote, servers: &crate::servers::Servers, width: f32, height: f32, layer: &mut Vec<El>, agents: &crate::agents::Agents) {
-    // A section's mark lasts while Settings stays open.
+// ---------------------------------------------------------------------------------------------
+// Section views
+
+fn general_section<S: Host>(k: &Kit, mac: &MacState, remote: &crate::remote::Remote, content_w: f32) -> El {
+    let mut out = col().key("settings-general").w_full().gap(20.0);
+    if !cfg!(target_arch = "wasm32") {
+        use inbox_mac::{LoginItem, Permission};
+
+        // Notifications & badge card
+        let mut notif_rows = Vec::new();
+        notif_rows.push(card_row(
+            k,
+            "notify",
+            "Notifications",
+            Some("Choose which new messages trigger desktop alerts."),
+            mac_segments_w::<S, Notify>(
+                k,
+                "Notifications",
+                &Notify::ALL,
+                mac.prefs.notify,
+                Notify::name,
+                MacChange::Notify,
+                content_w,
+            ),
+            true,
+        ));
+        #[cfg(target_os = "macos")]
+        if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
+            notif_rows.push(card_note::<S>(
+                k,
+                "notify-off",
+                "Notifications are turned off in System Settings.",
+                Some(("Open System Settings", MacChange::OpenNotificationSettings)),
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
+            notif_rows.push(card_note::<S>(
+                k,
+                "notify-off",
+                "Notifications are turned off in Windows Settings.",
+                Some(("Open Settings", MacChange::OpenNotificationSettings)),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(mac.permission, Permission::Refused | Permission::Unavailable) && mac.prefs.notify != Notify::Off {
+            notif_rows.push(card_note::<S>(k, "notify-off", "No desktop notification service is running.", None));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            notif_rows.push(card_row(
+                k,
+                "badge",
+                crate::words::BADGE_LABEL,
+                Some("Show an unread count on the app icon."),
+                mac_segments_w::<S, crate::native::Badge>(
+                    k,
+                    crate::words::BADGE_LABEL,
+                    &crate::native::Badge::ALL,
+                    mac.prefs.badge_choice(),
+                    crate::native::Badge::name,
+                    MacChange::Badge,
+                    content_w,
+                ),
+                true,
+            ));
+        }
+        out = out.child(group_card(k, "mac-notifications", Some("mac-heading"), Some("Notifications"), notif_rows));
+
+        // Startup & system card
+        let mut sys_rows = Vec::new();
+        if mac.login != LoginItem::Unavailable {
+            let on = matches!(mac.login, LoginItem::On | LoginItem::NeedsApproval);
+            sys_rows.push(card_row(
+                k,
+                "login",
+                "Open at login",
+                Some("Launch automatically when you sign in to this computer."),
+                toggle_switch::<S>(k, "login", "Open at login", on, |s, v, tx| s.set_mac(MacChange::Login(v), tx)),
+                false,
+            ));
+            #[cfg(target_os = "macos")]
+            if mac.login == LoginItem::NeedsApproval {
+                sys_rows.push(card_note::<S>(
+                    k,
+                    "login-approve",
+                    "Allow login access in System Settings › Login Items.",
+                    Some(("Open Login Items", MacChange::OpenLoginItems)),
+                ));
+            } else if mac.login_error.is_some() {
+                sys_rows.push(card_note::<S>(
+                    k,
+                    "login-error",
+                    "Couldn't update login item. Allow it in System Settings › Login Items.",
+                    Some(("Open Login Items", MacChange::OpenLoginItems)),
+                ));
+            }
+            #[cfg(target_os = "windows")]
+            if mac.login_error.is_some() {
+                sys_rows.push(card_note::<S>(
+                    k,
+                    "login-error",
+                    "Couldn't set to open at login.",
+                    Some(("Open Startup Apps", MacChange::OpenLoginItems)),
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            if mac.login_error.is_some() {
+                sys_rows.push(card_note::<S>(k, "login-error", "Couldn't update autostart entry.", None));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(control) = mail_links::<S>(k, &mac.mail_links) {
+            sys_rows.push(card_row(
+                k,
+                "mail-links",
+                "Email links",
+                Some("Default mail client for mailto: links."),
+                control,
+                false,
+            ));
+        }
+        if !sys_rows.is_empty() {
+            out = out.child(group_card(k, "mac-system", None, Some("System"), sys_rows));
+        }
+    }
+
+    // Updates & support card
+    let mut app_rows = Vec::new();
+    let update = match mac.update {
+        crate::native::Update::Off => None,
+        crate::native::Update::Idle => Some((crate::native::name_and_version(), Some(crate::words::CHECK_FOR_UPDATES))),
+        crate::native::Update::Checking => Some((crate::words::CHECKING_FOR_UPDATES.to_owned(), None)),
+        crate::native::Update::Current => Some((crate::words::UP_TO_DATE.to_owned(), Some(crate::words::CHECK_FOR_UPDATES))),
+        crate::native::Update::Ready => Some((crate::words::UPDATE_READY.to_owned(), Some(crate::words::RESTART_TO_UPDATE))),
+    };
+    if let Some((line, action)) = update {
+        app_rows.push(card_note::<S>(k, "updates", &line, action.map(|a| (a, MacChange::Update))));
+    }
+    app_rows.push(card_note::<S>(
+        k,
+        "report-issue",
+        "Found a bug or have feedback?",
+        Some((crate::words::REPORT_ISSUE, MacChange::ReportIssue)),
+    ));
+    out = out.child(group_card(k, "general-app", None, Some("About"), app_rows));
+
+    if cfg!(target_arch = "wasm32") {
+        out = out.child(card_box(k, "general-session", Some(("session-heading", "Session")), crate::parts::remote::sign_out::<S>(k, remote)));
+    }
+    out
+}
+
+fn appearance_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
+    let settings = mail.settings();
+    let i = theme::ink(k.dark);
+    let mut out = col().key("settings-appearance").w_full().gap(20.0);
+
+    // Miniature live preview
+    out = out.child(preview(k));
+
+    // Theme & colors card
+    let mut theme_rows = Vec::new();
+    theme_rows.push(card_row(
+        k,
+        "mode",
+        "Mode",
+        Some("Follow your system appearance or lock light or dark."),
+        segments_w::<S, Appearance>(
+            k,
+            "Mode",
+            &Appearance::ALL,
+            settings.appearance,
+            Appearance::name,
+            Event::SetAppearance,
+            content_w,
+        ),
+        true,
+    ));
+
+    let theme_row = if theme::frame::phone() {
+        col()
+            .key("theme")
+            .role("presentation")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(text("Theme").font(ty::CONTROL).color(i.text).a11y_hidden())
+            .child(themes::<S>(k, &settings.theme, content_w))
+    } else {
+        row()
+            .key("theme")
+            .role("presentation")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(16.0)
+            .items_start()
+            .justify_between()
+            .child(row().h(34.0).center_y().child(text("Theme").font(ty::CONTROL).color(i.text).a11y_hidden()))
+            .child(themes::<S>(k, &settings.theme, content_w))
+    };
+    theme_rows.push(theme_row);
+    if let Some(notes) = theme_notes::<S>(k) {
+        theme_rows.push(notes);
+    }
+    theme_rows.push(card_row(k, "accent", "Accent", None, accents::<S>(k, settings.accent), true));
+    out = out.child(group_card(k, "appearance-theme", Some("appearance-heading"), Some("Theme"), theme_rows));
+
+    // Layout & motion card
+    use inbox_core::settings::OpenMotion;
+    let layout_rows = vec![
+        card_row(
+            k,
+            "text-size",
+            "Text size",
+            Some("Scales text and controls across the window."),
+            text_sizes::<S>(k, settings.text_size, content_w),
+            true,
+        ),
+        sidebar_setting::<S>(k, mail.sidebar_docked(), content_w),
+        card_row(
+            k,
+            "opening",
+            crate::words::OPENING,
+            Some("Transition when opening and closing conversations."),
+            segments_w::<S, OpenMotion>(
+                k,
+                crate::words::OPENING,
+                &OpenMotion::ALL,
+                settings.open_motion,
+                OpenMotion::name,
+                Event::SetOpenMotion,
+                content_w,
+            ),
+            true,
+        ),
+    ];
+    out = out.child(group_card(k, "appearance-layout", None, Some("Layout & motion"), layout_rows));
+
+    if !settings.is_appearance_default() {
+        out = out.child(row().w_full().child(quiet::<S>(k, "reset-appearance", "Reset appearance to defaults".to_owned(), Event::ResetAppearance)));
+    }
+    out
+}
+
+fn accounts_section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
+    col()
+        .key("settings-accounts")
+        .w_full()
+        .gap(20.0)
+        .child(card_box(
+            k,
+            "accounts-group",
+            Some(("accounts-heading", "Connected accounts")),
+            accounts::section::<S>(k, mail, accounts),
+        ))
+}
+
+fn inbox_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
+    let settings = mail.settings();
+    let org_rows = vec![
+        card_row(
+            k,
+            "bundles",
+            "Bundles",
+            Some("Group newsletters, receipts, and updates into tidy inbox bundles."),
+            toggle_switch::<S>(k, "bundles", "Bundles", mail.bundles(), |s, v, tx| s.send(Event::SetBundles(v), tx)),
+            false,
+        ),
+        card_row(
+            k,
+            "morning-brief",
+            crate::words::MORNING_BRIEF,
+            Some("Show a quiet summary of unread mail at the top of your inbox."),
+            toggle_switch::<S>(k, "morning-brief", crate::words::MORNING_BRIEF, settings.morning_brief, |s, v, tx| {
+                s.send(Event::SetMorningBrief(v), tx)
+            }),
+            false,
+        ),
+    ];
+
+    let codes_rows = vec![
+        card_row(
+            k,
+            "codes-done",
+            "Archive after copying code",
+            Some("Automatically archive a verification email after copying its code."),
+            toggle_switch::<S>(k, "codes-done", "Archive after copying code", crate::mail::smart::done_after_copy(), |s, v, tx| {
+                s.send(Event::Glance(crate::mail::smart::Act::DoneAfterCopy(v)), tx)
+            }),
+            false,
+        ),
+        card_row(
+            k,
+            "auto-archive-signin",
+            "Auto-archive sign-in codes",
+            Some("Keep your inbox clear by archiving expired one-time login codes."),
+            segments_w::<S, bool>(
+                k,
+                "Auto-archive sign-in codes",
+                &[false, true],
+                settings.auto_archive_signin_codes,
+                |b| if b { "After 15 min" } else { "Off" },
+                Event::SetAutoArchiveSignin,
+                content_w,
+            ),
+            true,
+        ),
+    ];
+
+    col()
+        .key("settings-inbox")
+        .w_full()
+        .gap(20.0)
+        .child(group_card(k, "inbox-org", Some("inbox-heading"), Some("Organization"), org_rows))
+        .child(group_card(k, "inbox-codes", None, Some("Sign-in codes"), codes_rows))
+}
+
+fn snippets_section<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer) -> El {
+    let i = theme::ink(k.dark);
+    col()
+        .key("settings-snippets")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Type ; followed by a snippet name while composing to insert saved text.")
+                .font(ty::UI)
+                .color(i.muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(card_box(k, "snippets-group", None, crate::parts::snippets::section::<S>(k, mail, composer)))
+}
+
+fn rules_section<S: Host>(k: &Kit, mail: &Mail) -> El {
+    col()
+        .key("settings-rules")
+        .w_full()
+        .gap(20.0)
+        .child(card_box(k, "rules-group", None, crate::parts::rules::section::<S>(k, mail)))
+}
+
+fn keyboard_section<S: Host>(k: &Kit, content_w: f32) -> El {
+    let i = theme::ink(k.dark);
+    let cfg = crate::keybindings::current();
+    let preset = segments_w::<S, inbox_core::KeymapPreset>(
+        k,
+        "Shortcut preset",
+        &inbox_core::KeymapPreset::ALL,
+        cfg.preset,
+        inbox_core::KeymapPreset::name,
+        Event::SetKeymapPreset,
+        content_w,
+    );
+    let preset_card = group_card(
+        k,
+        "keyboard-preset",
+        Some("keyboard-heading"),
+        Some("Preset"),
+        vec![card_row(
+            k,
+            "keymap-preset",
+            "Shortcut preset",
+            Some("Choose a base keymap. Click any action below to customize its key."),
+            preset,
+            true,
+        )],
+    );
+
+    let editable: &[(&str, &str)] = &[
+        ("pin", "Pin / Unpin"),
+        ("watch", "Watch thread"),
+        ("archive", "Archive / Done"),
+        ("remind", "Remind me"),
+        ("read", "Mark read / unread"),
+        ("mute", "Mute"),
+        ("star", "Star / Unstar"),
+        ("delete", "Delete"),
+    ];
+    let mut shortcut_rows = Vec::with_capacity(editable.len());
+    for &(id, label) in editable {
+        let shown = crate::keybindings::display_primary(id);
+        let cmd_id = id.to_owned();
+        let pill = row()
+            .key(format!("keybind-{id}"))
+            .role("button")
+            .label(format!("Change {label} shortcut, currently {shown}"))
+            .h(28.0)
+            .min_w(34.0)
+            .px(10.0)
+            .center()
+            .radius(theme::craft::KEY)
+            .craft_key(k.dark)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(shown).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::CycleKeyOverride(cmd_id.clone()), tx));
+        shortcut_rows.push(
+            row()
+                .key(format!("keybind-row-{id}"))
+                .role("listitem")
+                .label(label.to_owned())
+                .w_full()
+                .min_h(44.0)
+                .px(16.0)
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .child(text(label.to_owned()).font(ty::CONTROL).color(i.text).a11y_hidden())
+                .child(k.interactive(pill)),
+        );
+    }
+
+    let mut out = col()
+        .key("keyboard")
+        .w_full()
+        .gap(20.0)
+        .child(preset_card)
+        .child(group_card(k, "keymap-overrides", None, Some("Custom shortcuts"), shortcut_rows));
+    if !cfg.overrides.is_empty() {
+        out = out.child(row().w_full().child(quiet::<S>(k, "reset-keybindings", "Reset shortcuts".to_owned(), Event::ResetKeybindings)));
+    }
+    out
+}
+
+fn privacy_section<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer) -> El {
+    let i = theme::ink(k.dark);
+    let s = mail.settings();
+    let auto = mail.auto_images();
+
+    // Remote images card
+    let mut img_rows = Vec::new();
+    img_rows.push(card_row(
+        k,
+        "auto-images",
+        "Load images automatically",
+        Some("Known tracking pixels, spam, and suspicious senders always stay blocked."),
+        toggle_switch::<S>(k, "auto-images", "Load images", auto, |s, v, tx| s.send(Event::SetAutoImages(v), tx)),
+        false,
+    ));
+    if let Some(list) = composer.outbox.image_senders.as_ref()
+        && (!auto || !list.is_empty())
+    {
+        if list.is_empty() {
+            img_rows.push(
+                row()
+                    .key("images-exceptions")
+                    .w_full()
+                    .min_h(46.0)
+                    .px(16.0)
+                    .gap(16.0)
+                    .center_y()
+                    .justify_between()
+                    .child(text("Always show images from").font(ty::CONTROL).color(i.text))
+                    .child(text("No one yet").font(ty::UI).color(i.muted)),
+            );
+        } else {
+            let mut trusted_list = col()
+                .key("images-exceptions")
+                .w_full()
+                .py(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .px(16.0)
+                        .pt(6.0)
+                        .pb(4.0)
+                        .child(text("Always show images from").font(ty::META).color(i.muted)),
+                );
+            let mut list_el = col().key("images-list").w_full().role("list");
+            for entry in list {
+                let sender = entry.sender.clone();
+                let shown = match sender.strip_prefix('@') {
+                    Some(domain) => format!("Anyone at {domain}"),
+                    None => sender.clone(),
+                };
+                let a = sender.clone();
+                let remove = row()
+                    .key(format!("trusted-{sender}-remove"))
+                    .role("button")
+                    .label(format!("Stop always showing images from {shown}"))
+                    .h(28.0)
+                    .px(10.0)
+                    .center()
+                    .radius(7.0)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(text("Remove").font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::TrustSender(a.clone(), false), tx));
+                list_el = list_el.child(
+                    row()
+                        .key(format!("trusted-{sender}"))
+                        .role("listitem")
+                        .label(shown.clone())
+                        .w_full()
+                        .h(36.0)
+                        .px(16.0)
+                        .gap(12.0)
+                        .center_y()
+                        .justify_between()
+                        .child(text(shown).font(ty::CONTROL).color(i.text).truncate().shrink().a11y_hidden())
+                        .child(k.interactive(remove)),
+                );
+            }
+            trusted_list = trusted_list.child(list_el);
+            img_rows.push(trusted_list);
+        }
+    }
+
+    // Sender pictures card
+    use crate::mail::faces::ContactsAccess as A;
+    let access = match crate::mail::faces::contacts_access() {
+        A::Denied | A::Restricted if s.contact_pictures => {
+            "macOS doesn't allow reading Contacts. Enable it in System Settings › Privacy & Security › Contacts."
+        }
+        A::NotAsked if s.contact_pictures => "macOS will ask for permission once.",
+        _ => "Use pictures you've set for people in Contacts, read locally on this Mac.",
+    };
+    let pic_rows = vec![
+        card_row(
+            k,
+            "contact-pictures",
+            "From Contacts",
+            Some(access),
+            toggle_switch::<S>(k, "contact-pictures", "From Contacts", s.contact_pictures, |s, v, tx| {
+                s.send(Event::SetContactPictures(v), tx)
+            }),
+            false,
+        ),
+        card_row(
+            k,
+            "gravatar",
+            "From Gravatar",
+            Some("Fetches sender avatars from Gravatar (reveals which senders you read). BIMI logos and initials need nothing."),
+            toggle_switch::<S>(k, "gravatar", "From Gravatar", s.gravatar, |s, v, tx| s.send(Event::SetGravatar(v), tx)),
+            false,
+        ),
+    ];
+
+    let mut out = col()
+        .key("images")
+        .w_full()
+        .gap(20.0)
+        .child(group_card(k, "privacy-images", Some("images-heading"), Some("Images"), img_rows))
+        .child(group_card(k, "pictures", Some("pictures-heading"), Some("Sender pictures"), pic_rows));
+    if let Some(blocked) = crate::parts::quiet::blocked::<S>(k, mail) {
+        out = out.child(card_box(k, "privacy-blocked", None, blocked));
+    }
+    out
+}
+
+fn advanced_section<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    accounts: &Accounts,
+    remote: &crate::remote::Remote,
+    agents: &crate::agents::Agents,
+    content_w: f32,
+) -> El {
+    let native = !cfg!(target_arch = "wasm32");
+    let mut out = col().key("advanced").w_full().gap(20.0);
+    if native {
+        out = out.child(card_box(
+            k,
+            "advanced-opencode",
+            None,
+            crate::parts::opencode::section::<S>(k, mail),
+        ));
+    }
+    if native && remote.available {
+        out = out.child(card_box(k, "advanced-agents", None, crate::parts::agents::section::<S>(k, mail, agents)));
+    }
+    if let Some(servers) = crate::parts::remote::row_in_settings::<S>(k, remote) {
+        out = out.child(card_box(
+            k,
+            "advanced-servers",
+            Some(("servers-heading", crate::parts::remote::page_name())),
+            servers,
+        ));
+    }
+    if let Some(clients) = accounts::clients_block::<S>(k, mail, accounts, (content_w - 140.0).max(200.0)) {
+        out = out.child(card_box(k, "advanced-clients", None, clients));
+    }
+    out
+}
+
+fn has_advanced<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, remote: &crate::remote::Remote) -> bool {
+    !cfg!(target_arch = "wasm32")
+        || remote.available
+        || accounts::clients_block::<S>(k, mail, accounts, 320.0).is_some()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search index & results
+
+struct SearchEntry {
+    title: &'static str,
+    subtitle: &'static str,
+    keywords: &'static str,
+    section: Section,
+    target_key: &'static str,
+}
+
+const SEARCH_INDEX: &[SearchEntry] = &[
+    // General
+    SearchEntry { title: "Notifications", subtitle: "Desktop alerts for incoming mail", keywords: "notify alerts sound push banner", section: Section::General, target_key: "notify" },
+    SearchEntry { title: "Dock badge", subtitle: "Unread count on the app icon", keywords: "badge counter icon unread", section: Section::General, target_key: "badge" },
+    SearchEntry { title: "Open at login", subtitle: "Launch automatically on startup", keywords: "startup autostart boot login", section: Section::General, target_key: "login" },
+    SearchEntry { title: "Email links", subtitle: "Default app for mailto links", keywords: "default mail app mailto browser", section: Section::General, target_key: "mail-links" },
+    SearchEntry { title: "Software updates", subtitle: "Check for new versions", keywords: "version update upgrade restart", section: Section::General, target_key: "updates" },
+    SearchEntry { title: "Report an issue", subtitle: "Send feedback or report a bug", keywords: "help bug feedback support github", section: Section::General, target_key: "report-issue" },
+    // Appearance
+    SearchEntry { title: "Mode", subtitle: "System, Light, or Dark appearance", keywords: "dark light system appearance mode", section: Section::Appearance, target_key: "mode" },
+    SearchEntry { title: "Theme", subtitle: "Built-in and custom color themes", keywords: "color palette opencode slate custom theme folder", section: Section::Appearance, target_key: "theme" },
+    SearchEntry { title: "Accent", subtitle: "Highlight color for unread and focus", keywords: "color colour blue indigo teal green amber rose violet", section: Section::Appearance, target_key: "accent" },
+    SearchEntry { title: "Text size", subtitle: "Scale text and controls across the app", keywords: "font size zoom scale smaller larger", section: Section::Appearance, target_key: "text-size" },
+    SearchEntry { title: "Sidebar", subtitle: "Drawer overlay or docked sidebar layout", keywords: "drawer docked navigation layout panel", section: Section::Appearance, target_key: "sidebar-setting" },
+    SearchEntry { title: "Opening", subtitle: "Instant cut or cross-fade when opening threads", keywords: "animation motion crossfade transition", section: Section::Appearance, target_key: "opening" },
+    // Accounts
+    SearchEntry { title: "Connected accounts", subtitle: "Manage Gmail, Outlook, iCloud, and IMAP accounts", keywords: "email account add remove sign in sync", section: Section::Accounts, target_key: "accounts-heading" },
+    SearchEntry { title: "Addresses & signatures", subtitle: "Send-as aliases and email signatures", keywords: "signature alias identity from default", section: Section::Accounts, target_key: "signatures" },
+    // Inbox
+    SearchEntry { title: "Bundles", subtitle: "Group newsletters and updates in the inbox", keywords: "inbox tabs categories group newsletters", section: Section::Inbox, target_key: "bundles" },
+    SearchEntry { title: "Morning brief", subtitle: "Quiet summary of unread mail", keywords: "digest summary brief unread", section: Section::Inbox, target_key: "morning-brief" },
+    SearchEntry { title: "Done after copy", subtitle: "Archive verification emails after copying a code", keywords: "otp sign-in code 2fa verification copy archive", section: Section::Inbox, target_key: "codes-done" },
+    SearchEntry { title: "Auto-archive sign-in codes", subtitle: "Archive expired one-time codes after 15 minutes", keywords: "otp 2fa login code expire clean", section: Section::Inbox, target_key: "auto-archive-signin" },
+    // Snippets
+    SearchEntry { title: "Snippets", subtitle: "Reusable text templates triggered with ;", keywords: "canned replies templates macros saved text", section: Section::Snippets, target_key: "snippets-heading" },
+    // Rules
+    SearchEntry { title: "Rules", subtitle: "Automatic actions on incoming mail", keywords: "filters automation autopilot cold sales outreach", section: Section::Rules, target_key: crate::mail::rules::SECTION },
+    // Keyboard
+    SearchEntry { title: "Shortcut preset", subtitle: "Crypt, Gmail, or Superhuman keybindings", keywords: "keymap hotkeys vim superhuman gmail", section: Section::Keyboard, target_key: "keymap-preset" },
+    SearchEntry { title: "Custom shortcuts", subtitle: "Override individual action keys", keywords: "pin watch archive remind read mute star delete keybind", section: Section::Keyboard, target_key: "keymap-overrides" },
+    // Privacy
+    SearchEntry { title: "Load images automatically", subtitle: "Remote image loading and trusted senders", keywords: "remote images trackers pixels exceptions privacy", section: Section::Privacy, target_key: "auto-images" },
+    SearchEntry { title: "Sender pictures", subtitle: "Avatars from Contacts and Gravatar", keywords: "avatars faces contacts gravatar bimi photos", section: Section::Privacy, target_key: "contact-pictures" },
+    SearchEntry { title: "Blocked senders", subtitle: "Manage addresses you've blocked", keywords: "block unblock mute spam quiet", section: Section::Privacy, target_key: "blocked-heading" },
+    // Advanced
+    SearchEntry { title: "OpenCode", subtitle: "AI server connection and sorting model", keywords: "ai llm model draft sort opencode server", section: Section::Advanced, target_key: "opencode-row" },
+    SearchEntry { title: "Agents", subtitle: "Local AI agents, MCP setup, permissions, and hooks", keywords: "mcp claude code opencode hooks permissions", section: Section::Advanced, target_key: "agents-heading" },
+    SearchEntry { title: "Servers & remote access", subtitle: "Sync across Macs and browser access", keywords: "remote sync devices qr browser keep running background", section: Section::Advanced, target_key: "remote-open" },
+    SearchEntry { title: "OAuth clients", subtitle: "Custom Google and Microsoft client credentials", keywords: "google microsoft oauth client id secret", section: Section::Advanced, target_key: "clients-heading" },
+];
+
+fn search_matches(query: &str, visible: &[Section]) -> Vec<&'static SearchEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    SEARCH_INDEX
+        .iter()
+        .filter(|entry| visible.contains(&entry.section))
+        .filter(|entry| {
+            let hay = format!(
+                "{} {} {} {}",
+                entry.title.to_lowercase(),
+                entry.subtitle.to_lowercase(),
+                entry.keywords.to_lowercase(),
+                entry.section.title().to_lowercase()
+            );
+            tokens.iter().all(|tok| hay.contains(tok))
+        })
+        .collect()
+}
+
+fn jump_to_result<S: Host>(s: &mut S, entry: &'static SearchEntry, tx: &mut Tx) {
+    s.set_settings_section(entry.section);
+    mark_section(Some(entry.target_key.to_owned()));
+    if entry.target_key == "signatures" {
+        s.send(Event::OpenSettingsAt("signatures"), tx);
+    } else {
+        tx.scroll_into_view(entry.target_key);
+    }
+}
+
+fn search_results_view<S: Host>(k: &Kit, query: &str, matches: &[&'static SearchEntry]) -> El {
+    let i = theme::ink(k.dark);
+    if matches.is_empty() {
+        return col()
+            .key("settings-search-empty")
+            .w_full()
+            .py(56.0)
+            .center()
+            .gap(6.0)
+            .child(text(format!("No settings match “{}”", query.trim())).font(ty::CONTROL).color(i.text))
+            .child(text("Try another keyword like theme, notifications, shortcuts, or accounts.").font(ty::META).color(i.muted));
+    }
+
+    // Group matching results by section while preserving section order.
+    let mut out = col().key("settings-search-results").w_full().gap(18.0);
+    for &sec in &Section::ALL {
+        let sec_hits: Vec<&'static SearchEntry> = matches.iter().copied().filter(|e| e.section == sec).collect();
+        if sec_hits.is_empty() {
+            continue;
+        }
+        let rows: Vec<El> = sec_hits
+            .into_iter()
+            .map(|entry| {
+                let r = row()
+                    .key(format!("search-hit-{}", entry.target_key))
+                    .role("button")
+                    .label(format!("{}, {}", entry.title, entry.section.title()))
+                    .w_full()
+                    .min_h(52.0)
+                    .px(16.0)
+                    .py(10.0)
+                    .gap(12.0)
+                    .center_y()
+                    .justify_between()
+                    .focusable(true)
+                    .focus_ring(2.0, 0.0, i.accent)
+                    .hover(i.hover)
+                    .press(i.pressed)
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text(entry.title).font(ty::CONTROL).color(i.text).a11y_hidden())
+                            .child(text(entry.subtitle).font(ty::META).color(i.muted).truncate().a11y_hidden()),
+                    )
+                    .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(i.faint).a11y_hidden())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| jump_to_result(s, entry, tx))
+                    .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                        if ev.key == rune::Key::Enter && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift {
+                            jump_to_result(s, entry, tx);
+                            return true;
+                        }
+                        false
+                    });
+                k.interactive(r)
+            })
+            .collect();
+        out = out.child(group_card(
+            k,
+            &format!("search-group-{}", sec.key()),
+            None,
+            Some(sec.title()),
+            rows,
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Full two-pane Settings modal
+
+fn sidebar_search<S: Host>(k: &Kit, search: &TextEdit, first_hit: Option<&'static SearchEntry>) -> El {
+    let i = theme::ink(k.dark);
+    let empty = search.text.is_empty();
+    let input = rune::text_input(search, ty::UI)
+        .key(SEARCH_KEY)
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .color(i.text)
+        .placeholder("Search", i.faint)
+        .caret(i.text, k.selection())
+        .label("Search settings")
+        .on_edit(|s: &mut S| s.settings_search_edit())
+        .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+            rune::Key::Escape => {
+                if !s.settings_search().text.is_empty() {
+                    *s.settings_search_edit() = TextEdit::new("");
+                    return true;
+                }
+                false
+            }
+            rune::Key::Enter => {
+                if let Some(hit) = first_hit {
+                    jump_to_result(s, hit, tx);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        });
+
+    let trailing = if empty {
+        (!theme::frame::touch()).then(|| keycap::chip(k, "/"))
+    } else {
+        let clear = row()
+            .key("settings-search-clear")
+            .role("button")
+            .label("Clear search")
+            .size(22.0, 22.0)
+            .center()
+            .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 0.0, i.accent)
+            .hover(i.hover)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::CLOSE, 11.0).color(i.muted).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                *s.settings_search_edit() = TextEdit::new("");
+                tx.focus(SEARCH_KEY, true);
+            });
+        Some(k.interactive(clear))
+    };
+
+    let well = row()
+        .key("settings-search-well")
+        .w_full()
+        .h(34.0)
+        .pl(10.0)
+        .pr(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(theme::craft::WELL)
+        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
+        .child(input)
+        .children(trailing);
+    theme::craft::well(well, k.dark)
+}
+
+fn nav_item<S: Host>(k: &Kit, section: Section, active: bool) -> El {
+    let i = theme::ink(k.dark);
+    let mut r = row()
+        .key(section.key())
+        .role("button")
+        .label(section.title())
+        .checked(active)
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(
+            icon(section.glyph(), 15.5)
+                .color(if active { i.text } else { i.muted })
+                .group_color(i.text)
+                .a11y_hidden(),
+        )
+        .child(
+            text(section.title())
+                .font(if active { ty::NAV_CURRENT } else { ty::NAV })
+                .color(if active { i.text } else { i.muted })
+                .group_color(i.text)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .a11y_hidden(),
+        )
+        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+            mark_section(None);
+            s.set_settings_section(section);
+        });
+    if active {
+        r = if k.dark {
+            theme::craft::lift(r, true, i.selected)
+        } else {
+            r.fill(i.page).border(1.0, i.rule)
+        };
+    } else {
+        r = r.hover(i.hover).press(i.pressed);
+    }
+    r
+}
+
+fn modal_close_button<S: Host>(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("sheet-close")
+        .role("button")
+        .label("Close")
+        .help("Close")
+        .shortcut_hint("Esc")
+        .size(30.0, 30.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::CLOSE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press(|s: &mut S| close_sheet(s));
+    k.interactive(b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn full_settings_modal<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    accounts: &Accounts,
+    mac: &MacState,
+    composer: &crate::compose::Composer,
+    remote: &crate::remote::Remote,
+    servers: &crate::servers::Servers,
+    section: Section,
+    search: &TextEdit,
+    width: f32,
+    height: f32,
+    layer: &mut Vec<El>,
+    agents: &crate::agents::Agents,
+) {
+    let i = theme::ink(k.dark);
+    let safe = theme::frame::safe();
+    let pad_x = if width < 700.0 { 16.0 } else { 32.0 };
+    let pad_y = if height < 680.0 { 20.0 } else { 36.0 };
+    let modal_w = (width - pad_x * 2.0).clamp(300.0, MODAL_MAX_W);
+    let modal_h = (height - safe[0] - safe[2] - pad_y * 2.0).clamp(360.0, MODAL_MAX_H);
+    let two_pane = modal_w >= TWO_PANE_MIN_W;
+
+    let show_inbox = mail.view().spec.id == PresetId::Column;
+    let show_advanced = has_advanced::<S>(k, mail, accounts, remote);
+    let visible_sections: Vec<Section> = Section::ALL
+        .into_iter()
+        .filter(|&s| match s {
+            Section::Inbox => show_inbox,
+            Section::Advanced => show_advanced,
+            _ => true,
+        })
+        .collect();
+    let active_section = if visible_sections.contains(&section) {
+        section
+    } else {
+        Section::General
+    };
+
+    let query = search.text.trim();
+    let searching = !query.is_empty();
+    let hits = if searching {
+        search_matches(query, &visible_sections)
+    } else {
+        Vec::new()
+    };
+    let first_hit = hits.first().copied();
+
+    // Determine whether a drill-in sub-page is active inside the right pane.
+    let subpage: Option<(Section, String, El)> = if searching {
+        None
+    } else if remote.page {
+        if let Some(j) = &servers.joining {
+            Some((
+                Section::Advanced,
+                crate::parts::servers::joining_title(j),
+                card_box(k, "subpage-joining", None, crate::parts::servers::joining::<S>(k, mail, servers, j)),
+            ))
+        } else {
+            Some((
+                Section::Advanced,
+                crate::parts::remote::page_name().to_owned(),
+                card_box(k, "subpage-remote", None, crate::parts::remote::page::<S>(k, mail, remote, servers, mac)),
+            ))
+        }
+    } else if let Some(id) = &accounts.detail
+        && let Some(detail_body) = accounts::detail::<S>(k, mail, accounts, composer, id)
+    {
+        let a = mail.directory().account(id);
+        let name = a
+            .and_then(|a| a.info.address.clone())
+            .or_else(|| a.map(|a| a.info.name.clone()))
+            .unwrap_or_default();
+        Some((Section::Accounts, name, card_box(k, "subpage-account", None, detail_body)))
+    } else {
+        None
+    };
+
+    let content_pad_x = if two_pane { 28.0 } else { 16.0 };
+    let pane_w = if two_pane { modal_w - SIDEBAR_W - 1.0 } else { modal_w };
+    let content_w = (pane_w - content_pad_x * 2.0).max(260.0);
+
+    // Header bar for the right pane.
+    let header_title_style = TextStyle::new(20.0, 620.0).lh(26.0).tracking(-0.3);
+    let header_left = if searching {
+        let count_label = match hits.len() {
+            0 => "No results".to_owned(),
+            1 => "1 result".to_owned(),
+            n => format!("{n} results"),
+        };
+        row()
+            .gap(10.0)
+            .center_y()
+            .child(text("Search").key("title").font(header_title_style).color(i.text).role("heading"))
+            .child(text(count_label).font(ty::META).color(i.muted))
+    } else if let Some((parent, ref sub_title, _)) = subpage {
+        let back = row()
+            .key("settings-back")
+            .role("button")
+            .label("Back")
+            .help(format!("Back to {}", parent.title()))
+            .size(28.0, 28.0)
+            .ml(-6.0)
+            .center()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::BACK, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
+            .on_press(|s: &mut S| {
+                s.remote_back();
+            });
+        row()
+            .gap(8.0)
+            .center_y()
+            .min_w(0.0)
+            .shrink()
+            .child(k.interactive(back))
+            .child(text(parent.title()).font(ty::CONTROL).color(i.muted).a11y_hidden())
+            .child(text("/").font(ty::CONTROL).color(i.faint).a11y_hidden())
+            .child(
+                text(sub_title.clone())
+                    .key("title")
+                    .font(weight(ty::CONTROL, 600.0))
+                    .color(i.text)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .role("heading"),
+            )
+    } else {
+        row().center_y().child(
+            text(active_section.title())
+                .key("title")
+                .font(header_title_style)
+                .color(i.text)
+                .role("heading"),
+        )
+    };
+
+    let right_header = row()
+        .key("header")
+        .w_full()
+        .h(58.0)
+        .pl(content_pad_x)
+        .pr(16.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(header_left)
+        .child(modal_close_button::<S>(k));
+
+    // Right pane scrollable content.
+    let body_inner = if searching {
+        search_results_view::<S>(k, query, &hits)
+    } else if let Some((_, _, sub_body)) = subpage {
+        sub_body
+    } else {
+        match active_section {
+            Section::General => general_section::<S>(k, mac, remote, content_w),
+            Section::Appearance => appearance_section::<S>(k, mail, content_w),
+            Section::Accounts => accounts_section::<S>(k, mail, accounts),
+            Section::Inbox => inbox_section::<S>(k, mail, content_w),
+            Section::Snippets => snippets_section::<S>(k, mail, composer),
+            Section::Rules => rules_section::<S>(k, mail),
+            Section::Keyboard => keyboard_section::<S>(k, content_w),
+            Section::Privacy => privacy_section::<S>(k, mail, composer),
+            Section::Advanced => advanced_section::<S>(k, mail, accounts, remote, agents, content_w),
+        }
+    };
+
+    let body = col()
+        .key("settings-body")
+        .w_full()
+        .px(content_pad_x)
+        .pt(4.0)
+        .pb(32.0)
+        .child(body_inner);
+
+    let scroll = col()
+        .key("settings-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(20.0)
+        .scroll_margin(36.0)
+        .focusable(true)
+        .tab_index(-1)
+        .autofocus()
+        .no_focus_ring()
+        .child(body.transition(rune::Transition::none()));
+
+    let right_pane = col()
+        .key("settings-content")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(i.page)
+        .child(right_header.transition(rune::Transition::none()).instant_changes())
+        .child(k.scroll_bar(scroll.transition(rune::Transition::none()).instant_changes()));
+
+    let panel_body = if two_pane {
+        let mut nav = col()
+            .key("settings-nav")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(10.0)
+            .pb(12.0)
+            .gap(2.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false });
+        for &sec in &visible_sections {
+            nav = nav.child(nav_item::<S>(k, sec, !searching && active_section == sec));
+        }
+
+        let update_ready = mac.update == crate::native::Update::Ready;
+        let sidebar_foot = update_ready.then(|| {
+            let b = row()
+                .key("settings-sidebar-update")
+                .role("button")
+                .label(crate::words::RESTART_TO_UPDATE)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .craft_key(k.dark)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .cursor(rune::Cursor::Pointer)
+                .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent).a11y_hidden())
+                .child(text(crate::words::RESTART_TO_UPDATE).font(ty::UI_MEDIUM).color(i.text).truncate().a11y_hidden())
+                .on_press_tx(|s: &mut S, tx: &mut Tx| s.set_mac(MacChange::Update, tx));
+            row().w_full().px(10.0).pb(12.0).child(k.interactive(b))
+        });
+
+        let sidebar = col()
+            .key("settings-sidebar")
+            .w(SIDEBAR_W)
+            .min_w(SIDEBAR_W)
+            .h_full()
+            .fill(sidebar_fill(k.dark))
+            .child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .pt(14.0)
+                    .pb(10.0)
+                    .child(sidebar_search::<S>(k, search, first_hit)),
+            )
+            .child(nav)
+            .children(sidebar_foot);
+
+        row()
+            .w_full()
+            .h_full()
+            .child(sidebar)
+            .child(el().w(1.0).h_full().fill(i.rule).a11y_hidden())
+            .child(right_pane)
+    } else {
+        // Compact narrow layout: search + horizontal section pills above the right pane.
+        let mut pills = row().key("settings-nav-compact").w_full().gap(4.0).flex_wrap();
+        for &sec in &visible_sections {
+            let on = !searching && active_section == sec;
+            let mut p = row()
+                .key(sec.key())
+                .role("button")
+                .label(sec.title())
+                .checked(on)
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(7.0)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, i.accent)
+                .cursor(rune::Cursor::Pointer)
+                .child(icon(sec.glyph(), 13.5).color(if on { i.text } else { i.muted }).a11y_hidden())
+                .child(
+                    text(sec.title())
+                        .font(if on { ty::UI_MEDIUM } else { ty::UI })
+                        .color(if on { i.text } else { i.muted })
+                        .a11y_hidden(),
+                )
+                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    mark_section(None);
+                    s.set_settings_section(sec);
+                });
+            p = if on { p.fill(i.selected) } else { p.hover(i.hover) };
+            pills = pills.child(p);
+        }
+        let compact_bar = col()
+            .w_full()
+            .px(16.0)
+            .pt(12.0)
+            .pb(10.0)
+            .gap(10.0)
+            .fill(sidebar_fill(k.dark))
+            .child(sidebar_search::<S>(k, search, first_hit))
+            .child(pills);
+        col()
+            .w_full()
+            .h_full()
+            .child(compact_bar)
+            .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden())
+            .child(right_pane)
+    };
+
+    let clipped_body = col()
+        .w_full()
+        .h_full()
+        .radius(theme::depth::SHEET - 1.0)
+        .clip_rounded(theme::depth::SHEET - 1.0)
+        .child(panel_body);
+
+    let panel = col()
+        .key("settings-dialog")
+        .role("dialog")
+        .label("Settings")
+        .w(modal_w)
+        .h(modal_h)
+        .padding(1.0)
+        .radius(theme::depth::SHEET)
+        .fill(i.page)
+        .border(1.0, i.edge)
+        .transition(rune::Transition::none())
+        .modal(true, close_sheet::<S>)
+        .modal_click_outside(true)
+        .on_key(|_s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let plain = !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl);
+            if plain
+                && matches!(&ev.key, rune::Key::Text(t) if t == "/")
+                && !tx.focused().is_some_and(|f| {
+                    f.ends_with(SEARCH_KEY)
+                        || f.starts_with("snippet-")
+                        || f.starts_with("signature-")
+                        || f.starts_with("opencode-")
+                        || f == "rename-field"
+                })
+            {
+                tx.focus(SEARCH_KEY, true);
+                return true;
+            }
+            false
+        })
+        .child(clipped_body);
+
+    let panel = k.elevate(panel, &k.elevation.overlay);
+    let scrim = if k.dark {
+        rune::oklcha(0.0, 0.0, 0.0, 0.50)
+    } else {
+        rune::oklcha(0.18, 0.01, 265.0, 0.20)
+    };
+    layer.push(
+        el()
+            .key("settings-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(scrim)
+            .backdrop_blur(3.0)
+            .token_motion(k.motion.overlay)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("settings-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .px(pad_x)
+            .pt(safe[0] + pad_y)
+            .pb(safe[2] + pad_y)
+            .center()
+            .transition(rune::Transition::none())
+            .child(panel),
+    );
+}
+
+/// Mounts the Settings modal (or the Add Account / Rule editor sheet) in `layer` while open.
+#[allow(clippy::too_many_arguments)]
+pub fn settings_dialog<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    accounts: &Accounts,
+    mac: &MacState,
+    composer: &crate::compose::Composer,
+    remote: &crate::remote::Remote,
+    servers: &crate::servers::Servers,
+    section: Section,
+    search: &TextEdit,
+    width: f32,
+    height: f32,
+    layer: &mut Vec<El>,
+    agents: &crate::agents::Agents,
+) {
     if *mail.overlay() != Overlay::Settings {
         mark_section(None);
     }
-    let sheet_w = (width - 32.0).min(SHEET_W);
-    let (title, body, settings) = match mail.overlay() {
-        Overlay::Settings if remote.page && let Some(j) = &servers.joining => (crate::parts::servers::joining_title(j), crate::parts::servers::joining::<S>(k, mail, servers, j), j.preview.is_some()),
-        Overlay::Settings if remote.page => (crate::parts::remote::page_name().to_owned(), crate::parts::remote::page::<S>(k, mail, remote, servers, mac), true),
-        // An account's own page, while the account is here.
-        Overlay::Settings if let Some(id) = &accounts.detail && let Some(body) = accounts::detail::<S>(k, mail, accounts, composer, id) => {
-            let a = mail.directory().account(id);
-            (a.and_then(|a| a.info.address.clone()).or_else(|| a.map(|a| a.info.name.clone())).unwrap_or_default(), body, true)
+    match mail.overlay() {
+        Overlay::Settings => {
+            full_settings_modal::<S>(
+                k, mail, accounts, mac, composer, remote, servers, section, search, width, height, layer, agents,
+            );
         }
-        Overlay::Settings => ("Settings".to_owned(), settings_body::<S>(k, mail, accounts, composer, mac, remote, sheet_w, agents), true),
-        Overlay::AddAccount { .. } => (accounts::form_title(accounts), accounts::form::<S>(k, accounts), false),
-        Overlay::Rule { .. } => (crate::parts::rules::title(mail), crate::parts::rules::sheet::<S>(k, mail, height), false),
-        _ => return,
-    };
-    let page = remote.page || accounts.detail.as_ref().is_some_and(|id| mail.directory().account(id).is_some());
-    // Adding an account, once Crypt knows whose mail the address is: the sheet takes that
-    // provider's colour (and keeps it through its steps, a failure included).
-    let tint = matches!(mail.overlay(), Overlay::AddAccount { .. }).then(|| accounts.form.look.as_ref().and_then(|l| crate::parts::mark::brand_color(&l.id))).flatten();
-    sheet::<S>(k, &title, body, settings, *mail.overlay() == Overlay::Settings && page, height, tint, layer);
+        Overlay::AddAccount { .. } => {
+            let tint = accounts
+                .form
+                .look
+                .as_ref()
+                .and_then(|l| crate::parts::mark::brand_color(&l.id));
+            sheet::<S>(k, &accounts::form_title(accounts), accounts::form::<S>(k, accounts), false, false, height, tint, layer);
+        }
+        Overlay::Rule { .. } => {
+            sheet::<S>(k, &crate::parts::rules::title(mail), crate::parts::rules::sheet::<S>(k, mail, height), false, false, height, None, layer);
+        }
+        _ => {}
+    }
 }
 
-/// "Delete “Receipts”?": what it does to the label's conversations (none are deleted), with
-/// Cancel and Delete label. Return deletes, Escape or a click outside keeps it.
+/// "Delete “Receipts”?": confirmation alert dialog for deleting a label.
 pub fn delete_label_dialog<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &mut Vec<El>) {
     let Overlay::DeleteLabel { name, label, impact, stale, .. } = mail.overlay() else { return };
     let i = theme::ink(k.dark);
-    // No number the app knows to be stale: while changes to the label are on their way the
-    // engine's count leaves them out.
     let impact = impact.filter(|_| !*stale && !mail.label_settling(label));
     let (title, body) = crate::words::delete_label_question(name, impact);
     let action = |key: &str, label: &str, danger: bool, event: Event| {
@@ -473,8 +2117,17 @@ pub fn delete_label_dialog<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &m
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .cursor(rune::Cursor::Pointer)
-            .child(text(label.to_owned()).font(if danger { ty::UI_MEDIUM } else { ty::UI }).color(if danger { rune::Color::WHITE } else { i.text }).a11y_hidden());
-        b = if danger { b.fill(k.c.danger.icon).press_scale(theme::craft::TRAVEL) } else { b.craft_key(k.dark) };
+            .child(
+                text(label.to_owned())
+                    .font(if danger { ty::UI_MEDIUM } else { ty::UI })
+                    .color(if danger { Color::WHITE } else { i.text })
+                    .a11y_hidden(),
+            );
+        b = if danger {
+            b.fill(k.c.danger.icon).press_scale(theme::craft::TRAVEL)
+        } else {
+            b.craft_key(k.dark)
+        };
         k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
     };
     let top = if height < 760.0 { 24.0 } else { 120.0 };
@@ -497,354 +2150,24 @@ pub fn delete_label_dialog<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &m
         .modal_click_outside(true)
         .child(text(title).key("delete-label-title").font(weight(ty::ROW, 620.0).lh(22.0)).color(i.text).wrap().max_lines(3).w_full().min_w(0.0))
         .child(text(body).key("delete-label-body").font(ty::UI).color(i.muted).wrap().w_full().min_w(0.0))
-        .child(row().pt(12.0).gap(8.0).w_full().justify_end().child(action("delete-label-cancel", "Cancel", false, Event::CloseOverlay)).child(action("delete-label-confirm", "Delete label", true, Event::LabelDeleteConfirm).autofocus()));
+        .child(
+            row()
+                .pt(12.0)
+                .gap(8.0)
+                .w_full()
+                .justify_end()
+                .child(action("delete-label-cancel", "Cancel", false, Event::CloseOverlay))
+                .child(action("delete-label-confirm", "Delete label", true, Event::LabelDeleteConfirm).autofocus()),
+        );
     let panel = k.elevate(panel, &k.elevation.overlay);
     layer.push(el().key("delete-label-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
     layer.push(col().key("delete-label-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
 }
 
-/// In the order a person comes for things: their accounts (each opening its own page: folders,
-/// addresses, signatures), snippets, this Mac's general choices, then how it looks, the inbox,
-/// rules and the senders whose images show; then, closed until asked for, Advanced (OpenCode,
-/// agents, servers, Google clients).
-#[allow(clippy::too_many_arguments)]
-fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &crate::compose::Composer, mac: &MacState, remote: &crate::remote::Remote, sheet_w: f32, agents: &crate::agents::Agents) -> El {
-    let i = theme::ink(k.dark);
-    let view = mail.view();
-    let spec = view.spec;
-    let settings = mail.settings();
-
-    let mut body = col().key("settings-body").w_full().pt(8.0).pb(16.0);
-    body = body.child(heading(k, "accounts-heading", "Accounts")).child(accounts::section::<S>(k, mail, accounts));
-    body = body.child(crate::parts::snippets::section::<S>(k, mail, composer));
-    body = body.child(row().key("accounts-rule").w_full().px(24.0).pt(10.0).pb(6.0).child(el().w_full().h(1.0).fill(i.rule)).a11y_hidden());
-    if !cfg!(target_arch = "wasm32") {
-        body = body.child(this_mac::<S>(k, mac));
-    }
-    // A build that updates itself: where that stands, and its one action.
-    let update = match mac.update {
-        crate::native::Update::Off => None,
-        crate::native::Update::Idle => Some((crate::native::name_and_version(), Some(crate::words::CHECK_FOR_UPDATES))),
-        crate::native::Update::Checking => Some((crate::words::CHECKING_FOR_UPDATES.to_owned(), None)),
-        crate::native::Update::Current => Some((crate::words::UP_TO_DATE.to_owned(), Some(crate::words::CHECK_FOR_UPDATES))),
-        crate::native::Update::Ready => Some((crate::words::UPDATE_READY.to_owned(), Some(crate::words::RESTART_TO_UPDATE))),
-    };
-    if let Some((line, action)) = update {
-        body = body.child(mac_note::<S>(k, "updates", &line, action.map(|a| (a, MacChange::Update))));
-    }
-    body = body.child(heading(k, "appearance-heading", "Appearance")).child(row().w_full().px(24.0).pt(6.0).pb(6.0).child(preview(k)));
-    body = body.child(setting(k, "mode", "Mode", segments::<S, Appearance>(k, "Mode", &Appearance::ALL, settings.appearance, Appearance::name, Event::SetAppearance)));
-    body = body.child(theme_setting(k, themes::<S>(k, &settings.theme))).child(theme_notes::<S>(k));
-    body = body.child(setting(k, "accent", "Accent", accents::<S>(k, settings.accent)));
-    // Density: always Roomy, no longer a setting.
-    body = body.child(setting(k, "text-size", "Text size", text_sizes::<S>(k, settings.text_size)));
-    // Conversations read as Cards (parts/thread.rs), no longer a choice: Turns' code is kept
-    // (mail::CARDS_ONLY).
-    // The sidebar: a drawer over the list, or docked in the window with a toggle (parts/
-    // sidebar.rs), each drawn as it looks. (Zen or Split is no longer a choice: a conversation
-    // opens beside the list wherever the window has room.)
-    body = body.child(sidebar_setting::<S>(k, mail.sidebar_docked()));
-    // How a conversation opens and closes (shell/turn.rs): a cut, or a cross-fade.
-    use inbox_core::settings::OpenMotion;
-    let opening = segments::<S, OpenMotion>(k, crate::words::OPENING, &OpenMotion::ALL, settings.open_motion, OpenMotion::name, Event::SetOpenMotion);
-    body = body.child(setting(k, "opening", crate::words::OPENING, opening));
-    if !settings.is_appearance_default() {
-        body = body.child(reset::<S>(k, "reset-appearance", "Reset appearance".to_owned(), Event::ResetAppearance));
-    }
-    // How the inbox is laid out: Bundles, in the default layout (every saved layout opens in it).
-    // Reading pane, Sidebar and Reset <layout> were for Runway, Editorial and Shelf, no longer
-    // offered: gone (round 7).
-    if spec.id == PresetId::Column {
-        let on = mail.bundles();
-        let choice = segments::<S, bool>(k, "Bundles", &[false, true], on, |b| if b { "On" } else { "Off" }, Event::SetBundles);
-        body = body.child(heading(k, "inbox-heading", "Inbox")).child(setting(k, "bundles", "Bundles", choice));
-        let label = crate::parts::glance::DONE_AFTER_COPY;
-        let codes = segments::<S, bool>(k, label, &[false, true], crate::mail::smart::done_after_copy(), crate::parts::glance::done_after_copy_word, |b| Event::Glance(crate::mail::smart::Act::DoneAfterCopy(b)));
-        body = body.child(setting(k, "codes-done", label, codes));
-        let auto_signin = segments::<S, bool>(
-            k,
-            "Auto-archive sign-in codes",
-            &[false, true],
-            settings.auto_archive_signin_codes,
-            |b| if b { "After 15 min" } else { "Off" },
-            Event::SetAutoArchiveSignin,
-        );
-        body = body.child(setting(k, "auto-archive-signin", "Auto-archive sign-in codes", auto_signin));
-        let brief = segments::<S, bool>(k, crate::words::MORNING_BRIEF, &[false, true], settings.morning_brief, |b| if b { "On" } else { "Off" }, Event::SetMorningBrief);
-        body = body.child(setting(k, "morning-brief", crate::words::MORNING_BRIEF, brief));
-    }
-    body = body.child(keyboard::<S>(k, mail));
-    body = body.child(crate::parts::rules::section::<S>(k, mail));
-
-    body = body.child(images::<S>(k, mail, composer));
-    body = body.child(pictures::<S>(k, mail));
-    body = body.children(crate::parts::quiet::blocked::<S>(k, mail));
-    body = body.children(providers(k, mail));
-    body = body.children(advanced::<S>(k, mail, accounts, remote, agents, sheet_w));
-    body = body.child(mac_note::<S>(k, "report-issue", "Help", Some((crate::words::REPORT_ISSUE, MacChange::ReportIssue))));
-    if cfg!(target_arch = "wasm32") {
-        body = body.child(crate::parts::remote::sign_out::<S>(k, remote));
-    }
-    body
-}
-
-
-/// Keyboard shortcuts: built-in presets (Crypt, Gmail, Superhuman) and quick per-command overrides,
-/// saved in `<profile>/keys.json`.
-fn keyboard<S: Host>(k: &Kit, _mail: &Mail) -> El {
-    let i = theme::ink(k.dark);
-    let cfg = crate::keybindings::current();
-    let preset = segments::<S, inbox_core::KeymapPreset>(
-        k,
-        "Shortcut preset",
-        &inbox_core::KeymapPreset::ALL,
-        cfg.preset,
-        inbox_core::KeymapPreset::name,
-        Event::SetKeymapPreset,
-    );
-    let mut section = col()
-        .key("keyboard")
-        .w_full()
-        .pb(8.0)
-        .child(heading(k, "keyboard-heading", "Keyboard"))
-        .child(setting(k, "keymap-preset", "Shortcut preset", preset));
-    let editable: &[(&str, &str)] = &[
-        ("pin", "Pin / Unpin"),
-        ("watch", "Watch thread"),
-        ("archive", "Archive / Done"),
-        ("remind", "Remind me"),
-        ("read", "Mark read / unread"),
-        ("mute", "Mute"),
-        ("star", "Star / Unstar"),
-        ("delete", "Delete"),
-    ];
-    let mut list = col().key("keymap-overrides").w_full().role("list");
-    for &(id, label) in editable {
-        let shown = crate::keybindings::display_primary(id);
-        let cmd_id = id.to_owned();
-        let pill = row()
-            .key(format!("keybind-{id}"))
-            .role("button")
-            .label(format!("Change {label} shortcut, currently {shown}"))
-            .h(28.0)
-            .px(10.0)
-            .center()
-            .radius(theme::craft::KEY)
-            .craft_key(k.dark)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(shown).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::CycleKeyOverride(cmd_id.clone()), tx));
-        list = list.child(
-            row()
-                .key(format!("keybind-row-{id}"))
-                .role("listitem")
-                .label(label.to_owned())
-                .w_full()
-                .h(34.0)
-                .px(24.0)
-                .gap(12.0)
-                .center_y()
-                .justify_between()
-                .child(text(label.to_owned()).font(ty::UI).color(i.muted).a11y_hidden())
-                .child(k.interactive(pill)),
-        );
-    }
-    section = section.child(list);
-    if !cfg.overrides.is_empty() {
-        section = section.child(reset::<S>(k, "reset-keybindings", "Reset shortcuts".to_owned(), Event::ResetKeybindings));
-    }
-    section
-}
-
-/// Pictures beside people's names in a conversation's turns (mail/faces.rs): from Contacts
-/// (macOS asks once, when it's turned on here, never before) and from Gravatar, both off by
-/// default; a brand's own logo, BIMI and initials need no choice.
-fn pictures<S: Host>(k: &Kit, mail: &Mail) -> El {
-    let i = theme::ink(k.dark);
-    let s = mail.settings();
-    let note = |key: &str, words: &str| row().key(key.to_owned()).w_full().px(24.0).pb(10.0).child(text(words.to_owned()).font(ty::META).color(i.muted).wrap().w_full());
-    let contacts = segments::<S, bool>(k, "From Contacts", &[false, true], s.contact_pictures, |b| if b { "On" } else { "Off" }, Event::SetContactPictures);
-    let gravatar = segments::<S, bool>(k, "From Gravatar", &[false, true], s.gravatar, |b| if b { "On" } else { "Off" }, Event::SetGravatar);
-    use crate::mail::faces::ContactsAccess as A;
-    let access = match crate::mail::faces::contacts_access() {
-        A::Denied | A::Restricted if s.contact_pictures => "macOS doesn't let Crypt read Contacts. Allow it in System Settings › Privacy & Security › Contacts.",
-        A::NotAsked if s.contact_pictures => "macOS asks you once.",
-        _ => "The pictures you've set for people in Contacts, read on this Mac.",
-    };
-    col()
-        .key("pictures")
-        .w_full()
-        .pb(8.0)
-        .child(heading(k, "pictures-heading", "Pictures"))
-        .child(setting(k, "contact-pictures", "From Contacts", contacts))
-        .child(note("contact-pictures-note", access))
-        .child(setting(k, "gravatar", "From Gravatar", gravatar))
-        .child(note("gravatar-note", "Asks Gravatar for each sender's picture, which tells Gravatar whose mail you read. Companies' own logos (BIMI) and initials need nothing."))
-}
-
-/// Images: automatic remote image loading (on by default; trackers, Spam and suspicious mail
-/// stay blocked), with the "Always show images from" exception list shown when automatic loading
-/// is off or senders are already saved.
-fn images<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer) -> El {
-    let i = theme::ink(k.dark);
-    let auto = mail.auto_images();
-    let toggle = segments::<S, bool>(k, "Load images", &[false, true], auto, |b| if b { "On" } else { "Off" }, Event::SetAutoImages);
-    let mut section = col()
-        .key("images")
-        .w_full()
-        .pb(8.0)
-        .child(heading(k, "images-heading", "Images"))
-        // Its words are the control's name (it read "Load images" under "Load images
-        // automatically"), and short enough to leave the control inside the sheet.
-        .child(setting(k, "auto-images", "Load images", toggle));
-    if let Some(list) = composer.outbox.image_senders.as_ref()
-        && (!auto || !list.is_empty())
-    {
-        if list.is_empty() {
-            section = section.child(
-                row()
-                    .key("images-exceptions")
-                    .w_full()
-                    .min_h(44.0)
-                    .px(24.0)
-                    .gap(16.0)
-                    .center_y()
-                    .justify_between()
-                    .child(text("Always show images from").font(ty::CONTROL).color(i.text))
-                    .child(text("No one yet").font(ty::UI).color(i.muted)),
-            );
-        } else {
-            let mut out = col().key("images-list").w_full().role("list");
-            for entry in list {
-                let sender = entry.sender.clone();
-                // A whole domain is "@x.com" in the engine; said as people read it.
-                let shown = match sender.strip_prefix('@') {
-                    Some(domain) => format!("Anyone at {domain}"),
-                    None => sender.clone(),
-                };
-                let a = sender.clone();
-                let remove = row()
-                    .key(format!("trusted-{sender}-remove"))
-                    .role("button")
-                    .label(format!("Stop always showing images from {shown}"))
-                    .h(28.0)
-                    .px(10.0)
-                    .center()
-                    .radius(7.0)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(text("Remove").font(ty::UI).color(i.muted).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::TrustSender(a.clone(), false), tx));
-                out = out.child(
-                    row()
-                        .key(format!("trusted-{sender}"))
-                        .role("listitem")
-                        .label(shown.clone())
-                        .w_full()
-                        .h(36.0)
-                        .px(24.0)
-                        .gap(12.0)
-                        .center_y()
-                        .justify_between()
-                        .child(text(shown).font(ty::CONTROL).color(i.text).truncate().shrink().a11y_hidden())
-                        .child(k.interactive(remove)),
-                );
-            }
-            section = section.child(
-                col()
-                    .key("images-exceptions")
-                    .w_full()
-                    .child(row().w_full().px(24.0).pt(8.0).pb(2.0).child(text("Always show images from").font(ty::UI).color(i.muted)))
-                    .child(out),
-            );
-        }
-    }
-    section
-}
-
-
-/// Optional providers (the providers lane adds them): a group of its own above Advanced, shown only
-/// while there is something in it. Nothing yet.
-fn providers(_k: &Kit, _mail: &Mail) -> Option<El> {
-    None
-}
-
-/// What lives in Settings' Advanced part, by key: asked to show one, Settings opens it first.
-pub fn in_advanced(key: &str) -> bool {
-    key == "advanced" || ["opencode", "agent", "remote-open", "client-", "clients-", "ms-client"].iter().any(|p| key.starts_with(p))
-}
-
-/// Advanced, closed until asked for: the OpenCode connection, the agents on this Mac, the person's
-/// servers and the Google clients accounts sign in with. Nothing at all when none of them is here.
-fn advanced<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, remote: &crate::remote::Remote, agents: &crate::agents::Agents, sheet_w: f32) -> Option<El> {
-    let i = theme::ink(k.dark);
-    let native = !cfg!(target_arch = "wasm32");
-    let clients = accounts::clients_block::<S>(k, mail, accounts, sheet_w - 160.0);
-    let servers = crate::parts::remote::row_in_settings::<S>(k, remote);
-    if !native && clients.is_none() && servers.is_none() {
-        return None;
-    }
-    let open = accounts.advanced;
-    let toggle = row()
-        .key("advanced")
-        .role("button")
-        .label(crate::words::ADVANCED)
-        .expanded(open)
-        .w_full()
-        .h(40.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .radius(8.0)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(text(crate::words::ADVANCED).font(ty::HEADING).color(i.muted).a11y_hidden())
-        .child(el().grow(1.0).a11y_hidden())
-        .child(icon(if open { &crate::icons::CHEVRON_DOWN } else { &crate::icons::CHEVRON_RIGHT }, 12.0).color(i.faint).a11y_hidden())
-        .on_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-            let go = ev.key == rune::Key::Enter && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift && !tx.key_repeat();
-            if go {
-                s.account(crate::accounts::Action::ToggleAdvanced, tx);
-            }
-            go
-        })
-        .on_press_tx(|s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::ToggleAdvanced, tx));
-    let mut c = col()
-        .key("advanced-section")
-        .w_full()
-        .child(row().w_full().px(24.0).pt(10.0).pb(6.0).child(el().w_full().h(1.0).fill(i.rule)).a11y_hidden())
-        .child(row().w_full().px(12.0).child(k.interactive(toggle)));
-    if !open {
-        return Some(c);
-    }
-    if native {
-        c = c.child(crate::parts::opencode::section::<S>(k, mail));
-    }
-    if native && remote.available {
-        c = c.child(crate::parts::agents::section::<S>(k, mail, agents));
-    }
-    c = c.children(servers);
-    Some(c.children(clients))
-}
-
-/// A signature per address the person writes from (on an account's page, that account's): one row
-/// each, its first line or "None", in
-/// order of use (the most sent from first; the address new mail goes from first on a tie, then
-/// those with a signature; 97, round 12). A press opens that one's
-/// editor in place (one at a time): a plain field (Return breaks the line), saved as it's typed;
-/// the conventional "-- " line always goes above it. New messages get it under their text,
-/// replies and forwards above the quote; it follows From while untouched.
+/// Signatures for each address the person writes from (shown on an account's detail page).
 pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer, only: Option<&str>) -> Option<El> {
     let i = theme::ink(k.dark);
     let mut ids = crate::compose::identities(mail.directory());
-    // On an account's own page, its own addresses.
     if let Some(a) = only {
         ids.retain(|(account, _, _)| account == a);
     }
@@ -852,20 +2175,25 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
         return None;
     }
     let settings = mail.settings();
-    let defaults: Vec<String> = mail.directory().accounts.iter().flat_map(|a| a.identities.iter().filter(|x| x.default).map(|x| x.address.to_lowercase())).collect();
+    let defaults: Vec<String> = mail
+        .directory()
+        .accounts
+        .iter()
+        .flat_map(|a| a.identities.iter().filter(|x| x.default).map(|x| x.address.to_lowercase()))
+        .collect();
     let has_text = |addr: &str| settings.signatures.get(&addr.to_lowercase()).is_some_and(|s| !s.text.trim().is_empty());
-    // By use: the address with the most in Sent first (the engine's SentCounts, asked as Settings
-    // opens); on a tie the default address, then those with a signature, then account order.
     let used = |addr: &str| composer.outbox.sent_counts.get(&addr.to_lowercase()).copied().unwrap_or(0);
     ids.sort_by_key(|(_, addr, _)| (std::cmp::Reverse(used(addr)), !defaults.contains(&addr.to_lowercase()), !has_text(addr)));
-    // Every address the person can send from, each with its signature: the address first (six
-    // send-as addresses often share one name), the default marked; one Gmail hasn't verified is
-    // listed as one that can't be used, and why (round 15, item 3). The default is Gmail's to
-    // change (the engine has no command for it).
     let mut out = col().key("signatures").w_full().gap(2.0).child(heading(k, "signatures-heading", "Addresses you send from"));
     let listed: Vec<String> = ids.iter().map(|(_, a, _)| a.to_lowercase()).collect();
     let all_named_alike = {
-        let mut n: Vec<String> = mail.directory().accounts.iter().flat_map(|a| a.identities.iter().map(|x| x.name.trim().to_lowercase())).filter(|n| !n.is_empty()).collect();
+        let mut n: Vec<String> = mail
+            .directory()
+            .accounts
+            .iter()
+            .flat_map(|a| a.identities.iter().map(|x| x.name.trim().to_lowercase()))
+            .filter(|n| !n.is_empty())
+            .collect();
         n.sort();
         n.dedup();
         n.len() <= 1
@@ -875,12 +2203,12 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
         let Some(edit) = composer.signatures.get(&key) else { continue };
         let open = composer.signature_open.as_deref() == Some(key.as_str());
         let first = edit.text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
-        let identity = mail.directory().account(&account).and_then(|a| a.identities.iter().find(|x| x.address.eq_ignore_ascii_case(&address)));
-        // "Default" only where the account has more than one address to choose from.
+        let identity = mail
+            .directory()
+            .account(&account)
+            .and_then(|a| a.identities.iter().find(|x| x.address.eq_ignore_ascii_case(&address)));
         let several = mail.directory().account(&account).is_some_and(|a| a.identities.len() > 1);
         let default = several && defaults.contains(&key);
-        // Its name only where names differ (a person with six addresses all named alike reads
-        // the addresses).
         let name = identity.map(|x| x.name.trim().to_owned()).filter(|n| !n.is_empty() && !all_named_alike);
         let mut facts: Vec<String> = Vec::new();
         if default {
@@ -890,8 +2218,12 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
             facts.push(n);
         }
         let label = address.clone();
-        // The engine's last identities check of it failed: said in its place, in red.
-        let failed = mail.directory().account(&account).and_then(|a| a.identity_facts.iter().find(|f| f.address.eq_ignore_ascii_case(&address))).filter(|f| f.passed == Some(false)).map(|f| crate::words::identity_check_failed(f.why.as_deref()));
+        let failed = mail
+            .directory()
+            .account(&account)
+            .and_then(|a| a.identity_facts.iter().find(|f| f.address.eq_ignore_ascii_case(&address)))
+            .filter(|f| f.passed == Some(false))
+            .map(|f| crate::words::identity_check_failed(f.why.as_deref()));
         let k0 = key.clone();
         let line = row()
             .key(format!("signature-row-{key}"))
@@ -915,7 +2247,10 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(
-                col().grow(1.0).min_w(0.0).gap(1.0)
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
                     .child(text(label).font(ty::UI).color(i.text).truncate().a11y_hidden())
                     .child({
                         let lead = if facts.is_empty() { String::new() } else { format!("{}  ·  ", facts.join("  ·  ")) };
@@ -926,9 +2261,8 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                         }
                     }),
             )
-            .child(icon(if open { &crate::icons::CHEVRON_DOWN } else { &crate::icons::CHEVRON_RIGHT }, 12.0).color(i.faint).a11y_hidden())
+            .child(icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0).color(i.faint).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.signature_open((!open).then(|| k0.clone()), tx))
-            // Return opens it too, as Space does (a disclosure, not a default button).
             .on_key({
                 let k3 = key.clone();
                 move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -939,7 +2273,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                     false
                 }
             });
-        let mut item = col().key(format!("signature-item-{key}")).w_full().px(12.0).child(k.interactive(line));
+        let mut item = col().key(format!("signature-item-{key}")).w_full().px(8.0).child(k.interactive(line));
         if open {
             let (k1, k2, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone());
             let field = rune::text_input(edit, ty::ROW)
@@ -957,9 +2291,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                     s.signature_edit(&k4).insert("\n");
                     s.signature_changed(&k4, tx);
                 })
-                // A signature in Arabic or Hebrew lines up on the right, paragraph by paragraph.
                 .dir_by_paragraph();
-            // A well: where the signature is typed (theme::craft).
             let boxed = col().w_full().px(12.0).py(12.0).radius(theme::craft::KEY).craft_well(k.dark).child(field);
             let done = row()
                 .key(format!("signature-done-{key}"))
@@ -979,7 +2311,6 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                     s.signature_open(None, tx);
                     tx.focus(format!("signature-row-{k5}"), true);
                 });
-            // Another of the account's addresses: it can be the one new mail starts from.
             let make = (several && !default).then(|| {
                 let (acc, addr) = (account.clone(), address.clone());
                 k.interactive(
@@ -999,21 +2330,41 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.set_default_from(&acc, &addr, tx)),
                 )
             });
-            item = item.child(col().w_full().px(12.0).pt(4.0).pb(10.0).gap(8.0).child(boxed).child(row().w_full().gap(6.0).children(make).child(el().grow(1.0)).child(k.interactive(done))));
+            item = item.child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .pt(4.0)
+                    .pb(10.0)
+                    .gap(8.0)
+                    .child(boxed)
+                    .child(row().w_full().gap(6.0).children(make).child(el().grow(1.0)).child(k.interactive(done))),
+            );
         }
         out = out.child(item);
     }
-    // Addresses Gmail lists for a sending account but that can't be used in From yet: listed,
-    // with why, and nothing to press.
-    for a in mail.directory().accounts.iter().filter(|a| crate::compose::can_account(a) == crate::compose::Can::Yes && only.is_none_or(|x| x == a.info.id)) {
-        // Not one already listed as usable (the same address verified on another account).
-        // And those the engine says it once had and Gmail no longer lists (identity_facts).
-        let gone: Vec<(String, crate::words::IdentityWhy)> = a.identity_facts.iter().filter(|f| f.unusable == Some("goneFromAccount")).map(|f| (f.address.clone(), crate::words::IdentityWhy::Gone)).collect();
-        let unverified: Vec<(String, crate::words::IdentityWhy)> = a.identities.iter().filter(|x| !x.verified).map(|x| (x.address.clone(), crate::words::IdentityWhy::NotVerified)).collect();
+    for a in mail
+        .directory()
+        .accounts
+        .iter()
+        .filter(|a| crate::compose::can_account(a) == crate::compose::Can::Yes && only.is_none_or(|x| x == a.info.id))
+    {
+        let gone: Vec<(String, crate::words::IdentityWhy)> = a
+            .identity_facts
+            .iter()
+            .filter(|f| f.unusable == Some("goneFromAccount"))
+            .map(|f| (f.address.clone(), crate::words::IdentityWhy::Gone))
+            .collect();
+        let unverified: Vec<(String, crate::words::IdentityWhy)> = a
+            .identities
+            .iter()
+            .filter(|x| !x.verified)
+            .map(|x| (x.address.clone(), crate::words::IdentityWhy::NotVerified))
+            .collect();
         for (address, reason) in unverified.into_iter().chain(gone).filter(|(x, _)| !listed.contains(&x.to_lowercase())) {
             let why = crate::words::identity_unusable(reason);
             out = out.child(
-                col().key(format!("identity-unusable-{}", address.to_lowercase())).w_full().px(12.0).child(
+                col().key(format!("identity-unusable-{}", address.to_lowercase())).w_full().px(8.0).child(
                     col()
                         .w_full()
                         .min_h(48.0)
@@ -1031,32 +2382,32 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
     Some(out)
 }
 
-
-/// Escape, for a finger.
+/// Close button for compact secondary sheets.
 fn close_button<S: Host>(k: &Kit) -> El {
     let i = theme::ink(k.dark);
     let b = row()
         .key("sheet-close")
         .role("button")
         .label("Close")
-        .size(theme::frame::target(), theme::frame::target())
-        .mr(-12.0)
+        .help("Close")
+        .shortcut_hint("Esc")
+        .size(30.0, 30.0)
+        .mr(-6.0)
         .center()
         .radius(8.0)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(icon(&crate::icons::CLOSE, 16.0).color(i.muted).a11y_hidden())
+        .child(icon(&icons::CLOSE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
         .on_press(|s: &mut S| close_sheet(s));
     k.interactive(b)
 }
 
-/// Escape, a click outside or Close: answers an open "Remove account?" or a rule's Delete
-/// confirm first, then closes (4N3).
+/// Escape, a click outside, or Close: steps back from sub-pages or confirmations first, then closes.
 fn close_sheet<S: Host>(s: &mut S) {
-    // The sheet's modal takes Escape before the app's keys do, so the rule sheet's own Escape
-    // (`Overlay::Rule` in commands.rs) never runs: its Delete confirm shrinks back here.
     if matches!(s.mail().overlay(), Overlay::Rule { .. }) && s.mail().rules().sheet.as_ref().is_some_and(|x| x.confirm) {
         s.send_quiet(Event::Rule(crate::mail::rules::Act::AskDelete(false)));
         return;
@@ -1066,8 +2417,9 @@ fn close_sheet<S: Host>(s: &mut S) {
     }
 }
 
+/// Compact single-column sheet for Add Account and Rule editor.
 #[allow(clippy::too_many_arguments)]
-fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, height: f32, tint: Option<rune::Color>, layer: &mut Vec<El>) {
+fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, height: f32, tint: Option<Color>, layer: &mut Vec<El>) {
     let i = theme::ink(k.dark);
     let (fill, edge) = tint.map_or((i.raised, i.edge), |c| crate::parts::mark::tinted(i.raised, i.edge, c));
     let head = row()
@@ -1077,14 +2429,11 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
         .px(24.0)
         .center_y()
         .justify_between()
-        // The dialog carries the name; the title isn't said a second time.
         .child(
             row()
                 .gap(6.0)
                 .center_y()
                 .children(page.then(|| {
-                    // A finger's target on a phone's width, grown around the glyph: it and the
-                    // title stay where they are.
                     let grow = if theme::frame::touch() { theme::frame::target() - 30.0 } else { 0.0 };
                     let back = row()
                         .key("settings-back")
@@ -1099,7 +2448,7 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
                         .focus_ring(2.0, 1.0, i.accent)
                         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                         .cursor(rune::Cursor::Pointer)
-                        .child(icon(&crate::icons::BACK, 16.0).color(i.muted).a11y_hidden())
+                        .child(icon(&icons::BACK, 16.0).color(i.muted).a11y_hidden())
                         .on_press(|s: &mut S| {
                             s.remote_back();
                         });
@@ -1107,15 +2456,17 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
                 }))
                 .child(text(title.to_owned()).key("title").font(weight(ty::ROW, 620.0).lh(22.0)).color(i.text).a11y_hidden()),
         )
-        .child(if theme::frame::touch() { close_button::<S>(k) } else { keycap::chip(k, "Esc") });
+        .child(close_button::<S>(k));
     let safe = theme::frame::safe();
     let top = safe[0] + if height < 760.0 { 24.0 } else { 64.0 };
-    // The body scrolls when the window is shorter than the sheet.
-    // A deeper fade at its foot and a scroll bar: a sheet taller than the window reads as going
-    // on, not as a row cut off. A control Tab reaches stops clear of the fade, not under it.
-    let mut scroll = col().key("settings-scroll").w_full().max_h((height - top - safe[2] - 24.0 - 57.0).max(200.0)).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(36.0).scroll_margin(44.0).child(body.transition(rune::Transition::none()));
-    // Settings opens on its body, not a button: the arrows scroll it, Tab reaches the first
-    // control with its ring, and Return arms nothing. The add account form opens on its field.
+    let mut scroll = col()
+        .key("settings-scroll")
+        .w_full()
+        .max_h((height - top - safe[2] - 24.0 - 57.0).max(200.0))
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(36.0)
+        .scroll_margin(44.0)
+        .child(body.transition(rune::Transition::none()));
     if settings {
         scroll = scroll.focusable(true).tab_index(-1).autofocus().no_focus_ring();
     }
@@ -1129,11 +2480,7 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
         .fill(fill)
         .border(1.0, edge)
         .clip_rounded(theme::depth::SHEET)
-        // The sheet shows whole in one frame and goes in one; only the scrim under it fades,
-        // so its text is never drawn through the page's (appearance 14).
         .transition(rune::Transition::none())
-        // Its height springs when Settings and Add account take each other's place; what it
-        // holds lands at once (rows, the two pages), so no text fades through text.
         .token_motion(k.motion.disclosure)
         .modal(true, close_sheet::<S>)
         .modal_click_outside(true)
@@ -1145,50 +2492,60 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
     layer.push(col().key("settings-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
 }
 
-/// Email links: which app opens them, and the way to make it Inbox (the system asks the person
-/// to confirm). Nothing until the system says.
 #[cfg(target_os = "macos")]
 fn mail_links<S: Host>(k: &Kit, links: &inbox_mac::MailLinks) -> Option<El> {
     use inbox_mac::MailLinks;
     let i = theme::ink(k.dark);
     let (line, other) = match links {
         MailLinks::Unknown => return None,
-        MailLinks::Inbox => ("Open in Crypt".to_owned(), false),
-        MailLinks::Other(app) => (format!("Open in {app}"), true),
+        MailLinks::Inbox => ("Aplos Mail".to_owned(), false),
+        MailLinks::Other(app) => (app.clone(), true),
     };
-    // Named as its setting, as the segmented controls are: `setting` keeps its label from VoiceOver.
-    let mut r = row().role("group").label("Email links".to_owned()).gap(12.0).center_y().child(text(line).font(ty::UI).color(i.muted));
+    let mut r = row()
+        .role("group")
+        .label("Email links".to_owned())
+        .gap(10.0)
+        .center_y()
+        .child(text(line).font(ty::UI).color(i.muted));
     if other {
-        let label = "Use Crypt";
+        let label = "Use Aplos";
         let b = row()
             .key("mail-links-use")
             .role("button")
             .label(label.to_owned())
             .h(30.0)
-            .px(10.0)
+            .px(12.0)
             .center_y()
             .radius(8.0)
+            .craft_key(k.dark)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text(label.to_owned()).font(ty::UI).color(i.text).a11y_hidden())
+            .child(text(label.to_owned()).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.set_mac(MacChange::UseForMailLinks, tx));
         r = r.child(k.interactive(b));
     }
     Some(r)
 }
 
-/// Settings › Appearance › Sidebar: two cards, each a small drawing of the window as it looks
-/// that way, the chosen one ringed. Drawer: the band over the list, the folders sliding over it
-/// from the three lines. Docked: the sidebar beside the list with search and the inbox's tabs in
-/// it, the list up to the window's top.
-fn sidebar_setting<S: Host>(k: &Kit, docked: bool) -> El {
+/// Settings › Appearance › Sidebar: two visual layout cards (Drawer vs Docked).
+fn sidebar_setting<S: Host>(k: &Kit, docked: bool, content_w: f32) -> El {
     let i = theme::ink(k.dark);
     let gap = 10.0;
-    let w = if theme::frame::phone() { control_w() } else { ((SHEET_W - 48.0 - gap) / 2.0).floor() };
-    let options = [(false, "Drawer", "Slides over your mail from ☰"), (true, "Docked", "Beside your mail, with search and tabs")];
-    let mut cards = row().key("sidebar-choices").w_full().gap(gap).role("radiogroup").label("Sidebar").focus_group();
+    let inner_w = (content_w - 32.0).max(200.0);
+    let w = if theme::frame::phone() { inner_w } else { ((inner_w - gap) / 2.0).floor() };
+    let options = [
+        (false, "Drawer", "Slides over your mail from ☰"),
+        (true, "Docked", "Beside your mail, with search and tabs"),
+    ];
+    let mut cards = row()
+        .key("sidebar-choices")
+        .w_full()
+        .gap(gap)
+        .role("radiogroup")
+        .label("Sidebar")
+        .focus_group();
     for (at, (value, name, about)) in options.into_iter().enumerate() {
         let on = docked == value;
         let (font, color) = chosen_style(on);
@@ -1202,8 +2559,8 @@ fn sidebar_setting<S: Host>(k: &Kit, docked: bool) -> El {
             .w(w)
             .padding(8.0)
             .gap(8.0)
-            .radius(12.0)
-            .border(1.0, i.edge)
+            .radius(10.0)
+            .border(1.0, i.rule)
             .focusable(true)
             .focus_selected(on)
             .focus_ring(2.0, 0.0, i.accent)
@@ -1211,31 +2568,41 @@ fn sidebar_setting<S: Host>(k: &Kit, docked: bool) -> El {
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(picture)
-            .child(col().px(2.0).gap(2.0).child(text(name).font(font).color(color).a11y_hidden()).child(text(about).font(ty::META).color(i.muted).wrap().w_full().a11y_hidden()))
+            .child(
+                col()
+                    .px(2.0)
+                    .gap(2.0)
+                    .child(text(name).font(font).color(color).a11y_hidden())
+                    .child(text(about).font(ty::META).color(i.muted).wrap().w_full().a11y_hidden()),
+            )
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SetSidebarDocked(value), tx));
         if on {
             c = c.fill(i.chosen).border(1.5, i.accent);
         }
         cards = cards.child(k.interactive(c));
     }
-    let i2 = theme::ink(k.dark);
     col()
         .key("sidebar-setting")
         .w_full()
-        .px(24.0)
-        .py(8.0)
+        .px(16.0)
+        .py(12.0)
         .gap(10.0)
-        .child(text("Sidebar").font(ty::CONTROL).color(i2.text).a11y_hidden())
+        .child(text("Sidebar").font(ty::CONTROL).color(i.text).a11y_hidden())
         .child(cards)
 }
 
-/// The tiny window both pictures share: the canvas, with what's on it.
 fn mini_window(k: &Kit, w: f32) -> El {
     let i = theme::ink(k.dark);
-    el().w(w).h((w * 0.6).round()).radius(7.0).fill(i.canvas).border(1.0, i.edge).clip_rounded(7.0).a11y_hidden()
+    el()
+        .w(w)
+        .h((w * 0.56).round())
+        .radius(7.0)
+        .fill(i.canvas)
+        .border(1.0, i.edge)
+        .clip_rounded(7.0)
+        .a11y_hidden()
 }
 
-/// A line of a row in the pictures.
 fn mini_line(k: &Kit, x: f32, y: f32, w: f32, strong: bool) -> El {
     let i = theme::ink(k.dark);
     el().absolute(x, y).w(w).h(3.0).radius(1.5).fill(if strong { i.muted } else { i.rule })
@@ -1243,13 +2610,17 @@ fn mini_line(k: &Kit, x: f32, y: f32, w: f32, strong: bool) -> El {
 
 fn mini_lights(k: &Kit) -> Vec<El> {
     let _ = k;
-    ["#FF5F57", "#FEBC2E", "#28C840"].into_iter().filter_map(rune::color::hex).enumerate().map(|(n, c)| el().absolute(6.0 + n as f32 * 6.0, 6.0).size(4.0, 4.0).radius(2.0).fill(c)).collect()
+    ["#FF5F57", "#FEBC2E", "#28C840"]
+        .into_iter()
+        .filter_map(rune::color::hex)
+        .enumerate()
+        .map(|(n, c)| el().absolute(6.0 + n as f32 * 6.0, 6.0).size(4.0, 4.0).radius(2.0).fill(c))
+        .collect()
 }
 
-/// Drawer: the band (☰, the tabs, search) over the list, and the folders' sheet over it.
 fn drawer_picture(k: &Kit, w: f32) -> El {
     let i = theme::ink(k.dark);
-    let h = (w * 0.6).round();
+    let h = (w * 0.56).round();
     let tray = el().absolute(5.0, 17.0).w(w - 10.0).h(h - 22.0).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
     let mut rows = Vec::new();
     for n in 0..5 {
@@ -1258,25 +2629,36 @@ fn drawer_picture(k: &Kit, w: f32) -> El {
         rows.push(mini_line(k, w * 0.36, y + 4.5, w * 0.48, false));
     }
     let band = vec![
-        // ☰
         el().absolute(26.0, 6.0).w(7.0).h(1.5).fill(i.muted),
         el().absolute(26.0, 9.0).w(7.0).h(1.5).fill(i.muted),
         el().absolute(26.0, 12.0).w(7.0).h(1.5).fill(i.muted),
-        // The tabs, centred, and search at the end.
         el().absolute(w / 2.0 - 18.0, 5.0).w(36.0).h(8.0).radius(4.0).fill(i.well),
         el().absolute(w / 2.0 - 17.0, 6.0).w(12.0).h(6.0).radius(3.0).fill(i.raised),
         el().absolute(w - 34.0, 5.0).w(28.0).h(8.0).radius(4.0).fill(i.well),
     ];
-    let sheet = el().absolute(7.0, 19.0).w(w * 0.3).h(h - 26.0).radius(5.0).fill(i.raised).border(1.0, i.edge).shadow(2.0, 8.0, rune::Color::BLACK.alpha(0.18));
-    let sheet_rows: Vec<El> = (0..5).map(|n| mini_line(k, 13.0, 27.0 + n as f32 * 8.0, w * 0.16 - if n % 2 == 1 { 6.0 } else { 0.0 }, n == 0)).collect();
-    mini_window(k, w).children(mini_lights(k)).children(band).child(tray).children(rows).child(sheet).children(sheet_rows)
+    let sheet = el()
+        .absolute(7.0, 19.0)
+        .w(w * 0.3)
+        .h(h - 26.0)
+        .radius(5.0)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .shadow(2.0, 8.0, Color::BLACK.alpha(0.18));
+    let sheet_rows: Vec<El> = (0..5)
+        .map(|n| mini_line(k, 13.0, 27.0 + n as f32 * 8.0, w * 0.16 - if n % 2 == 1 { 6.0 } else { 0.0 }, n == 0))
+        .collect();
+    mini_window(k, w)
+        .children(mini_lights(k))
+        .children(band)
+        .child(tray)
+        .children(rows)
+        .child(sheet)
+        .children(sheet_rows)
 }
 
-/// Docked: the sidebar beside the list, search at its top and the tabs under Inbox; the list up
-/// to the window's top.
 fn docked_picture(k: &Kit, w: f32) -> El {
     let i = theme::ink(k.dark);
-    let h = (w * 0.6).round();
+    let h = (w * 0.56).round();
     let side = (w * 0.3).round();
     let tray = el().absolute(side, 5.0).w(w - side - 5.0).h(h - 10.0).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
     let mut rows = Vec::new();
@@ -1286,7 +2668,6 @@ fn docked_picture(k: &Kit, w: f32) -> El {
         rows.push(mini_line(k, side + 8.0, y + 4.5, w * 0.42, false));
     }
     let mut nav = vec![
-        // Search, then Inbox with its tabs along a hairline, then the rest.
         el().absolute(6.0, 16.0).w(side - 12.0).h(8.0).radius(4.0).fill(i.well),
         mini_line(k, 8.0, 30.0, side * 0.42, true),
         el().absolute(9.5, 35.0).w(1.0).h(17.0).fill(i.rule),
@@ -1298,5 +2679,41 @@ fn docked_picture(k: &Kit, w: f32) -> El {
     for n in 0..3 {
         nav.push(mini_line(k, 8.0, 58.0 + n as f32 * 8.0, side * (0.4 - n as f32 * 0.05), false));
     }
-    mini_window(k, w).children(mini_lights(k)).children(nav).child(tray).children(rows)
+    mini_window(k, w)
+        .children(mini_lights(k))
+        .children(nav)
+        .child(tray)
+        .children(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_routing_maps_all_known_keys() {
+        assert_eq!(section_for_key("mac-heading"), Section::General);
+        assert_eq!(section_for_key("appearance-heading"), Section::Appearance);
+        assert_eq!(section_for_key("accounts-heading"), Section::Accounts);
+        assert_eq!(section_for_key("signatures"), Section::Accounts);
+        assert_eq!(section_for_key("inbox-heading"), Section::Inbox);
+        assert_eq!(section_for_key("codes-done"), Section::Inbox);
+        assert_eq!(section_for_key("snippets-heading"), Section::Snippets);
+        assert_eq!(section_for_key(crate::mail::rules::SECTION), Section::Rules);
+        assert_eq!(section_for_key("keyboard-heading"), Section::Keyboard);
+        assert_eq!(section_for_key("images"), Section::Privacy);
+        assert_eq!(section_for_key("opencode-row"), Section::Advanced);
+        assert_eq!(section_for_key("agents-heading"), Section::Advanced);
+    }
+
+    #[test]
+    fn search_matches_across_sections_and_respects_visibility() {
+        let all = Section::ALL.to_vec();
+        let hits = search_matches("dark mode", &all);
+        assert!(hits.iter().any(|e| e.target_key == "mode"));
+
+        let no_inbox: Vec<Section> = Section::ALL.into_iter().filter(|&s| s != Section::Inbox).collect();
+        assert!(search_matches("bundles", &no_inbox).is_empty());
+        assert!(!search_matches("bundles", &all).is_empty());
+    }
 }
