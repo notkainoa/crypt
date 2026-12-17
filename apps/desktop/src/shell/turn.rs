@@ -2,11 +2,10 @@
 //! of springs. Nothing waits for motion: whatever an input brings is on screen, whole, in the
 //! first frame, and what moves moves for 120 to 220 ms (Superhuman's core moves are instant).
 //!
-//! - Tabs (Important, Feed, Other, the person's splits and pinned labels): the raised pill under
-//!   the tab travels to the new one at the press (`MARK`) and counts roll; the new tab's list
-//!   shows the frame it lands, nudged in from the side its tab is on (`TURN`), the old one gone
-//!   at once. The inbox's splits keep their own scroll. A press mid-flight retargets: the pill
-//!   flies on from where it is; a held key cuts from tab to tab.
+//! - Tabs (Important, Feed, Other, the person's splits and pinned labels): the chosen tab's fill
+//!   goes to the new one at the press; the new tab's list shows the frame it lands, nudged in
+//!   from the side its tab is on (`TURN`), the old one gone at once. The inbox's splits keep
+//!   their own scroll. A held key cuts from tab to tab.
 //! - ⌘K: the floating bar at the list's foot rises and opens into the command menu, and sinks
 //!   back into the bar as it closes (`LIFT`, dock.rs).
 //! - Opening a conversation keeps the band where it is (Ryan, 2026-12-02: "we lose this up
@@ -34,7 +33,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use rune::{AnimExt, Color, El, Spring, SpringPair, Transition, Tx, col, el};
+use rune::{AnimExt, Color, El, Spring, SpringPair, Transition, Tx, col};
 
 use crate::parts::list;
 
@@ -42,8 +41,6 @@ use crate::parts::list;
 pub const TURN: Spring = Spring::new(0.18, 0.0);
 /// How far it comes from (points).
 const TURN_BY: f32 = 24.0;
-/// The tab pill's travel.
-pub const MARK: Spring = crate::theme::craft::DETENT;
 /// How the command palette comes in at the window's top (Ryan, 2026-12-02: "a generic ⌘K
 /// palette at the top, maybe with a nice animation where it swoops down or morphs from another
 /// component"): a short fall into place (`Swoop`), or growing out of the split pills' track
@@ -449,21 +446,6 @@ pub fn pages(page: El) -> El {
     col().key("list-pages").w_full().grow(1.0).min_h(0.0).child_exit(Transition::none()).child(page)
 }
 
-/// The raised pill in the tabs' track, at `rect` (x, y, width, height in the track): one element
-/// under every tab's name that slides to the chosen one on a layout spring (`MARK`), so a press
-/// mid-slide retargets it from where it is, at the speed it has, and the names stay drawn over
-/// it, the keys' steps too. Going round the end of the tabs it slides back across them like any
-/// other step (it used to jump there, acceptance O6, which read as a stutter when tabbing
-/// through: Ryan, 2026-12-02). The segmented controls' chosen cell
-/// (theme.rs `Segmented`): `chosen` edged with `chosen_edge`, a small flat shadow under it.
-pub fn tab_pill(k: &rune_kit::Kit, rect: [f32; 4]) -> El {
-    let [x, y, w, h] = rect;
-    // A key in the splits' well: it slides to each tab's place and stops dead (theme::craft).
-    crate::theme::craft::cell(el().key("tab-pill").absolute(x, y).w(w).h(h).radius(crate::theme::craft::CELL), k.dark)
-        .motion(MARK)
-        .transition(Transition::none())
-        .a11y_hidden()
-}
 
 /// How far a count's digits roll (points).
 const ROLL_BY: f32 = 7.0;

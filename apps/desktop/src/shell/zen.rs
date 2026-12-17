@@ -129,7 +129,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
         return None;
     }
     let i = theme::ink(k.dark);
-    let mut r = row().key("list-tabs").role("tablist").label("Inbox").gap(2.0).center_y();
+    let mut r = row().key("list-tabs").role("tablist").label("Inbox").gap(TAB_GAP).center_y();
     for t in tabs {
         // Writing a new message is on none of them.
         let active = t.active && !mail.composing_new();
@@ -140,8 +140,9 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             .role("tab")
             .label(label)
             .focus_selected(active)
-            .h(30.0)
-            .px(12.0)
+            // The band's height, as every control in it.
+            .h(f::target())
+            .px(TAB_PAD)
             .center_y()
             .radius(8.0)
             .focusable(true)
@@ -151,7 +152,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text(t.name).font(PILL_FONT).color(if active { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
+            .child(text(t.name).font(TAB_FONT).color(if active { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                 if reading(&s.mail) {
                     s.send(Event::Back, tx);
@@ -357,32 +358,19 @@ fn measure_wide(words: &str, font: rune::TextStyle) -> f32 {
     })
 }
 
-/// The pills' track: its inset round the pills, and a pill's height and side padding.
-const TRACK_INSET: f32 = theme::craft::WELL_INSET;
-const PILL_H: f32 = 28.0;
-const PILL_GAP: f32 = 2.0;
-fn pill_pad() -> f32 {
-    if f::phone() { 10.0 } else { 14.0 }
-}
-/// Every pill's name, the one on screen too: one weight, so only the raised pill (and the name's
-/// ink) says which is chosen (Ryan, 2026-12-02: "the bold stuff is an anti-signal").
-const PILL_FONT: rune::TextStyle = ty::UI;
+/// A tab's side padding, and the gap between tabs: the 6 pt the band keeps between all its
+/// controls (the sidebar's button and the first tab, Compose and search).
+const TAB_PAD: f32 = 12.0;
+const TAB_GAP: f32 = 6.0;
+/// Every tab's name, the one on screen too: one weight, so only the chosen tab's fill (and the
+/// name's ink) says which is chosen (Ryan, 2026-12-02: "the bold stuff is an anti-signal").
+const TAB_FONT: rune::TextStyle = ty::UI;
 
-/// A pill's width: its name, its count and the padding round them.
-fn pill_wide(name: &str) -> f32 {
-    2.0 * pill_pad() + measure_wide(name, PILL_FONT)
+/// A tab's width: its name and the padding round it.
+fn tab_wide(name: &str) -> f32 {
+    2.0 * TAB_PAD + measure_wide(name, TAB_FONT)
 }
 
-/// The inbox's splits and the pinned labels as one centred control: a recessed track with a
-/// pill a tab, the one on screen raised out of it (Ryan, 2026-12-02: "centered… like little
-/// pods, like inset tabs"). The track is a well and the raised pill a key in it, as every
-/// segmented control's are (`theme::craft`). Their names and unread counts as before;
-/// where they're more than the band's room they scroll sideways.
-///
-/// The raised pill is one element in the track, under every name, that slides to the chosen
-/// tab on a layout spring: a press mid-slide retargets it from where it is, at the speed it
-/// has, and the names over it stay readable the whole way (a shared-element flight drew it
-/// above the names, blanking them as it passed).
 /// The tabs coming into the band: fading in over the page's time, as the band's end does.
 const TABS_IN: [rune::Beat; 2] = [rune::Beat::new(0.0).opacity(0.0), rune::Beat::new(0.18).opacity(1.0).easing(rune::Easing::EASE_OUT)];
 
@@ -397,33 +385,30 @@ fn tabs(k: &Kit, mail: &Mail) -> Option<El> {
     Some(row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).animated_changes().transition(turn::reader_actions()).child(r.sequence(rune::Sequence::new(&TABS_IN))))
 }
 
-/// The band's end, clipped to its region beside the pills so nothing in it runs under them. The
-/// clip stands a gutter clear of the region above and below and 6 pt either side, in room the
-/// band already has (the gutter over and under its controls, the pills' margin): a key's shadow
-/// reaches past its edge, and a clip on the row's own box cut it off flat under the keys.
-fn clip_side(end: El, side: f32) -> El {
-    const AIR: f32 = 6.0;
-    let g = theme::depth::GUTTER;
-    end.w(side + 2.0 * AIR).mx(-AIR).px(AIR).h(f::target() + 2.0 * g).my(-g).py(g).min_w(0.0).clip_rounded(0.0)
-}
-
-/// Each side's region of the band beside the centred pills: half of what the pills and their
-/// 12 pt margins leave of the band's inner width.
-fn side_room(mail: &Mail, chrome: Chrome) -> f32 {
+/// The band's inner width, between its start (past the traffic lights) and its end (before
+/// Windows' caption buttons), and how far its first words start in from that start (`band`).
+fn band_inner(chrome: Chrome, last: bool) -> (f32, f32) {
     let (_, top) = head(chrome.height);
-    let (lead, trail) = if top < 20.0 { (lights_lead(chrome), caption_trail(chrome)) } else { (0.0, 0.0) };
+    let (lead, trail) = if top < 20.0 { (lights_lead(chrome), if last { caption_trail(chrome) } else { 0.0 }) } else { (0.0, 0.0) };
     let x = (f::dot_x() - f::target() / 2.0).max(lead);
-    let inner = f::width() - x - (f::end() - 8.0 + trail);
-    ((inner - tabs_wide(mail)) / 2.0 - 12.0).floor().max(0.0)
+    let gap = (f::text_x().max(x + f::target()) - x - f::target()).max(0.0);
+    (f::width() - x - (f::end() - 8.0 + trail), words_lead(chrome, gap))
 }
 
-/// The pills' whole width, as `tabs` lays them out.
+/// What the band over a conversation leaves at its end: past Back and the tabs after it (left
+/// aligned, as the list's band has them), and the spacer's 12 pt.
+fn side_room(mail: &Mail, chrome: Chrome) -> f32 {
+    let (inner, lead) = band_inner(chrome, true);
+    (inner - lead - back_wide(&mail.list_name(), lit(chrome)) - 6.0 - tabs_wide(mail) - 12.0).floor().max(0.0)
+}
+
+/// The tabs' whole width, as `list_tabs` lays them out.
 fn tabs_wide(mail: &Mail) -> f32 {
     let tabs = mail.tabs();
     if tabs.is_empty() {
         return 0.0;
     }
-    tabs.iter().map(|t| pill_wide(&t.name)).sum::<f32>() + PILL_GAP * (tabs.len() - 1) as f32 + 2.0 * TRACK_INSET
+    tabs.iter().map(|t| tab_wide(&t.name)).sum::<f32>() + TAB_GAP * (tabs.len() - 1) as f32
 }
 
 /// Mail that arrived above while the list is scrolled away from its top: the list holds what's
@@ -457,37 +442,6 @@ fn arrived(k: &Kit, mail: &Mail) -> Option<El> {
     Some(k.interactive(b))
 }
 
-/// Search and Compose, which end every band, and Settings where the right column that holds it
-/// isn't shown. Nothing else (Superhuman's band is its tabs, search and compose): demo mail's
-/// Add account is in the drawer's foot, the right column's and Settings.
-fn band_end(s: &App, k: &Kit, a: Arrangement) -> El {
-    let mail = &s.mail;
-    let mut end = row().key("band-end").gap(4.0).center_y();
-    end = end.child(glyph_button(k, "open-find", &glyphs::SEARCH, "Search", &["/"], false, Event::FindOpen));
-    if sidebar::can_compose(mail) {
-        end = end.child(glyph_button(k, "compose", &icons::COMPOSE, "New message", &["C"], mail.composing_new(), Event::Compose(crate::compose::Mode::New)));
-    }
-    // A phone's width keeps the band to what's used most: Settings is at the drawer's foot.
-    if a.side == 0.0 && !f::phone() {
-        end = end.child(settings_glyph(k, mail, crate::native::update_state(s) == crate::native::Update::Ready));
-    }
-    end
-}
-
-/// Settings' glyph; with a new version ready (and no line saying so beside it), an accent dot on
-/// it, as the folders' glyph carries an account's mark.
-pub fn settings_glyph(k: &Kit, mail: &Mail, update: bool) -> El {
-    let open = *mail.overlay() == Overlay::Settings;
-    let b = glyph_button(k, "open-settings", &icons::SLIDERS, "Settings", &keys::primary(','), open, Event::OpenSettings);
-    if !update || open {
-        return b;
-    }
-    let i = theme::ink(k.dark);
-    b.label(format!("Settings. {}", crate::words::UPDATE_READY))
-        .help(tooltip::unless_touch(tooltip::rows([tooltip::with_keys("Settings", &keys::primary(',')), crate::words::UPDATE_READY.to_owned()])))
-        .child(el().key("settings-mark").size(7.0, 7.0).radius(3.5).fill(i.accent).border(1.5, i.canvas).pin(None, Some(6.0), Some(5.0), None).transition(crate::parts::bar::update_fade()).a11y_hidden())
-}
-
 /// The service is away (more than 3 s): said in the band, before what ends it.
 pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
     let words = s.link_line()?;
@@ -495,33 +449,33 @@ pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
 }
 
 /// What the list's band has left for the screener's line (parts/clean.rs) once everything else
-/// in it has its room: beside the centred pills, the half of the band past them; beside a
-/// place's name, what's left after it.
+/// in it has its room: past the sidebar's button and the tabs, or past a place's name, and
+/// before Compose and search's field (split.rs `tail_wide`).
 fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
-    let (_, top) = head(chrome.height);
-    let (lead, trail) = if top < 20.0 { (lights_lead(chrome), if a.side == 0.0 { caption_trail(chrome) } else { 0.0 }) } else { (0.0, 0.0) };
-    let x = (f::dot_x() - f::target() / 2.0).max(lead);
-    let inner = f::width() - x - (f::end() - 8.0 + trail);
+    let (inner, lead) = band_inner(chrome, a.side == 0.0);
+    let inner = inner - super::split::tail_wide(s);
     let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0);
-    // The pills stand where cleanup and the screener don't put their names (parts/clean.rs title).
-    if !mail.sender_overlay() && !mail.tabs().is_empty() {
-        return (inner - tabs_wide(mail)) / 2.0 - 12.0 - away;
-    }
-    let words = wide(&mail.title(), ty::TAB_ON) + if mail.band_unread() > 0 { 8.0 + wide(&crate::mail::dir::grouped(mail.band_unread()), ty::META) } else { 0.0 };
-    let start = f::text_x().max(x + f::target()) - x;
-    // "3 new" after the name, and the service's line, with the gaps between.
+    // "3 new" after the tabs or the name, with the gap before it.
     let n = mail.arrived();
     let chip = if n > 0 && list::scrolled() > 1.0 { 14.0 + 16.0 + 11.0 + 5.0 + wide(&format!("{n} new"), weight(ty::META, 520.0)) } else { 0.0 };
+    // The tabs stand where cleanup and the screener don't put their names (parts/clean.rs title).
+    if !mail.sender_overlay() && !mail.tabs().is_empty() {
+        let button = if crate::parts::sidebar::docked(mail) && mail.sidebar_pinned() { 0.0 } else { f::target() + 6.0 };
+        return inner - lead - button - tabs_wide(mail) - chip - 12.0 - away;
+    }
+    let (_, top) = head(chrome.height);
+    let x = (f::dot_x() - f::target() / 2.0).max(if top < 20.0 { lights_lead(chrome) } else { 0.0 });
+    let words = wide(&mail.title(), ty::TAB_ON) + if mail.band_unread() > 0 { 8.0 + wide(&crate::mail::dir::grouped(mail.band_unread()), ty::META) } else { 0.0 };
+    let start = f::text_x().max(x + f::target()) - x;
     inner - start - words - chip - 12.0 - away
 }
 
-/// The list's band: the folders' glyph at its start, the inbox's splits centred on the window as
-/// inset pills (a place without splits says its name after the glyph), and only what's
-/// passing at its end (the screener's line, the service being away). Search, compose and
-/// Settings aren't in it (Ryan, 2026-12-02: "nobody's going to click on this, so just hide
-/// that"): they're keys (/, C, ⌘,), ⌘K, and the floating bar (dock.rs).
+/// The list's band: the sidebar's button at its start, then the inbox's splits as tabs (a place
+/// without splits says its name instead); at its end what's passing (the screener's line, the
+/// service being away), then Compose and search's field (split.rs `band_tail`). Settings isn't
+/// in it: it's ⌘, and the drawer's foot.
 fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
     let (b, gap) = band("list-bar", chrome, a.side == 0.0);
@@ -583,7 +537,7 @@ fn find_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     // The field is a well in the canvas, as the splits' track is, at the same height and with
     // the same corners: its glyph over the rows' unread dots and its words on their text
     // (theme::craft).
-    let well = theme::craft::well(row().key("search-well").h(PILL_H + 2.0 * TRACK_INSET).grow(1.0).min_w(0.0).center_y().radius(theme::craft::WELL).pr(14.0), k.dark)
+    let well = theme::craft::well(row().key("search-well").h(f::target()).grow(1.0).min_w(0.0).center_y().radius(theme::craft::KEY).pr(14.0), k.dark)
         .child(row().size(f::target(), f::target()).center().child(icon(&glyphs::SEARCH, 16.0).color(i.muted)).a11y_hidden())
         .child(el().w(gap).a11y_hidden())
         .child(places::find_field(s, k));
@@ -591,7 +545,7 @@ fn find_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .child(well)
         .child(el().w(10.0).a11y_hidden())
         .children(away(s, k))
-        .child(glyph_button(k, "find-close", &icons::CLOSE, "Close search", &["Esc"], false, Event::FindClose))
+        .child(sidebar::bare_button::<App>(k, "find-close", &icons::CLOSE, "Close search", tooltip::with_keys("Close search", ["Esc"]), &["Esc"], Event::FindClose))
 }
 
 /// The band over the attachment browser: back to where it was opened, its name and how many.
@@ -599,14 +553,14 @@ fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
     let (b, gap) = band("files-bar", chrome, a.side == 0.0);
     // Back as the rest of the app has it ("‹ Inbox", no key round it), then the files' title;
-    // at the end their search and Compose, bare and outlined as the list's band has them.
+    // at the end Compose and their search, both bare.
     let _ = (gap, a);
     b.child(back_named(k, mail.browse_back_name(), lit(chrome)))
         .child(crate::parts::browse::title(k, mail).ml(10.0))
         .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
         .children(away(s, k))
+        .children(sidebar::can_compose(mail).then(|| super::split::compose_button(k).mr(6.0)))
         .child(crate::parts::sidebar::bare_button::<App>(k, "open-find", &glyphs::SEARCH, "Search files", tooltip::with_keys("Search files", ["/"]), &["/"], Event::FindOpen))
-        .children(sidebar::can_compose(mail).then(|| super::split::compose_button(k).ml(6.0)))
 }
 
 /// The list's band for what's on screen: search's field while searching, the attachment
@@ -687,9 +641,9 @@ fn actions_wide(mail: &Mail) -> f32 {
     agents + t + STEP_GAP + 2.0 * t + KEY_GAP + STEP_GAP + t
 }
 
-/// Whether the band over a conversation keeps the pills, centred, with the conversation's actions
-/// beside them: the list's band had them, and its end has room for the actions (a narrow window
-/// gives the pills' place up to its actions, as it did before).
+/// Whether the band over a conversation keeps the tabs, with the conversation's actions after
+/// them: the list's band had them, and its end has room for the actions (a narrow window gives
+/// the tabs' place up to its actions, as it did before).
 fn pills_stay(s: &App, chrome: Chrome) -> bool {
     let mail = &s.mail;
     !mail.tabs().is_empty() && mail.finder().is_none() && !mail.sender_overlay() && side_room(mail, chrome) >= actions_wide(mail)
@@ -701,13 +655,22 @@ fn back_button(k: &Kit, mail: &Mail, lit: bool) -> El {
     back_named(k, mail.list_name(), lit)
 }
 
+/// Back's chevron, the gap after it and its padding before it (`back_named`).
+const CHEVRON: f32 = 14.0;
+const BACK_GAP: f32 = 4.0;
+const BACK_PAD: f32 = 6.0;
+
+/// Back's width, its hang over the rows' dots taken off (`back_named`).
+fn back_wide(place: &str, lit: bool) -> f32 {
+    let hang = if lit { 0.0 } else { 8.0 - BACK_PAD - CHEVRON - BACK_GAP };
+    hang + BACK_PAD + CHEVRON + BACK_GAP + measure_wide(place, ty::UI) + 8.0
+}
+
 /// "‹ Place": Back, named for where it goes.
 fn back_named(k: &Kit, place: String, lit: bool) -> El {
     let i = theme::ink(k.dark);
-    // The chevron's room before the name, beyond the 8 pt the count's button has.
-    const CHEVRON: f32 = 14.0;
-    const GAP: f32 = 4.0;
-    const PAD: f32 = 6.0;
+    const GAP: f32 = BACK_GAP;
+    const PAD: f32 = BACK_PAD;
     let b = row()
         .key("band-back")
         .role("button")
