@@ -427,7 +427,12 @@ pub(crate) fn surface_box(doc: &HtmlDocument, zoom: f32) -> Option<[f32; 4]> {
     if page_w <= 0.0 || page_h <= 0.0 {
         return None;
     }
-    let shown = |id: NodeId| base.get_node(id).is_some_and(|n| n.is_element() && n.primary_styles().is_some() && base.resolved_style_value(id, "display") != "none" && base.resolved_style_value(id, "visibility") != "hidden");
+    // Shown: styled, visible (inherited, so its own value), and neither it nor a box around it
+    // undisplayed (a hidden section's boxes may keep a stale layout).
+    let shown = |id: NodeId| {
+        let visible = base.get_node(id).is_some_and(|n| n.is_element() && n.primary_styles().is_some()) && base.resolved_style_value(id, "visibility") != "hidden";
+        visible && std::iter::successors(Some(id), |&a| base.get_node(a).and_then(|n| n.parent)).all(|a| base.get_node(a).is_some_and(|n| !n.is_element() || n.primary_styles().is_none() || base.resolved_style_value(a, "display") != "none"))
+    };
     // Border boxes on the page, cut to it (what's off it is never drawn): None when nothing is.
     let rect = |id: NodeId| {
         let n = base.get_node(id)?;
