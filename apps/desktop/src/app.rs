@@ -5368,9 +5368,9 @@ impl Host for App {
         if matches!(event, Event::Move(_) | Event::Point(_) | Event::Activate(_) | Event::SplitShow(_) | Event::Hover(..) | Event::Archive | Event::Delete | Event::MoveTo(_) | Event::Bound(..)) {
             tx.color_motion(rune::Spring::NONE);
         }
-        // Zen and Split take each other's place in one frame (shell/split.rs), and Split view's
+        // Zen, Split and Drawer/Docked sidebar layout changes swap in one frame, and Split view's
         // reader cuts to the row chosen.
-        if matches!(event, Event::SetViewLayout(_) | Event::ToggleViewLayout | Event::SplitShow(_)) {
+        if matches!(event, Event::SetViewLayout(_) | Event::ToggleViewLayout | Event::SetSidebarDocked(_) | Event::SplitShow(_)) {
             tx.instant();
         }
         // Rows leave or come back by the person's hand: the lists that land after it keep that
