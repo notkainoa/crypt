@@ -103,7 +103,7 @@ pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
     {
         out.extend(zen::reader_actions_for(s, k, key, false));
     }
-    // After the conversation's keys the search bar stands a step off, as Zen's steps do.
+    // After the conversation's keys Compose stands a step off, as Zen's steps do.
     if !f::touch() && !s.mail.directory().none() {
         let after = !out.is_empty();
         // New message before search: the pencil bare, then search's field.
@@ -136,7 +136,7 @@ pub fn tail_wide(s: &App) -> f32 {
     };
     let after = agents > 0.0;
     let compose = if crate::parts::sidebar::can_compose(&s.mail) { f::target() + 6.0 } else { 0.0 };
-    (if after { agents + 4.0 + zen::STEP_GAP } else { 0.0 }) + compose + super::dock::search_wide(after)
+    (if after { agents + zen::STEP_GAP } else { 0.0 }) + compose + super::dock::search_wide(after)
 }
 
 /// Nothing chosen: one quiet line on the reader's optical centre.

@@ -2,11 +2,10 @@
 //! of springs. Nothing waits for motion: whatever an input brings is on screen, whole, in the
 //! first frame, and what moves moves for 120 to 220 ms (Superhuman's core moves are instant).
 //!
-//! - Tabs (Important, Feed, Other, the person's splits and pinned labels): the raised pill under
-//!   the tab travels to the new one at the press (`MARK`) and counts roll; the new tab's list
-//!   shows the frame it lands, nudged in from the side its tab is on (`TURN`), the old one gone
-//!   at once. The inbox's splits keep their own scroll. A press mid-flight retargets: the pill
-//!   flies on from where it is; a held key cuts from tab to tab.
+//! - Tabs (Important, Feed, Other, the person's splits and pinned labels): the chosen tab's fill
+//!   goes to the new one at the press; the new tab's list shows the frame it lands, nudged in
+//!   from the side its tab is on (`TURN`), the old one gone at once. The inbox's splits keep
+//!   their own scroll. A held key cuts from tab to tab.
 //! - ⌘K: the floating bar at the list's foot rises and opens into the command menu, and sinks
 //!   back into the bar as it closes (`LIFT`, dock.rs).
 //! - Opening a conversation keeps the band where it is (Ryan, 2026-12-02: "we lose this up
@@ -42,8 +41,6 @@ use crate::parts::list;
 pub const TURN: Spring = Spring::new(0.18, 0.0);
 /// How far it comes from (points).
 const TURN_BY: f32 = 24.0;
-/// The tab pill's travel.
-pub const MARK: Spring = crate::theme::craft::DETENT;
 /// How the command palette comes in at the window's top (Ryan, 2026-12-02: "a generic ⌘K
 /// palette at the top, maybe with a nice animation where it swoops down or morphs from another
 /// component"): a short fall into place (`Swoop`), or growing out of the split pills' track
