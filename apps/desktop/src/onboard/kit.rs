@@ -64,8 +64,10 @@ pub fn page(s: &App, k: &Kit, chrome: Chrome, v: &View, card: El) -> El {
         .w_full()
         .h(BAND)
         .pl(chrome.lights.max(12.0))
-        // Its key ends where the reader's last key does: on the rows' last character.
-        .pr(theme::depth::gutter() + theme::frame::end() - 8.0 + chrome.trailing)
+        // Its key ends where the inbox band's last control does: on the tray's trailing edge, a
+        // gutter in from the window's side, or past Windows' caption buttons where they reach
+        // further (zen.rs `caption_trail` counts them from the tray's edge).
+        .pr(theme::depth::gutter().max(chrome.trailing))
         .center_y()
         .window_drag()
         .child(el().grow(1.0).a11y_hidden())
