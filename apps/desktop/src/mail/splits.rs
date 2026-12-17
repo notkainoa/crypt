@@ -321,10 +321,12 @@ impl Mail {
         // The split left keeps its cursor for when the person comes back to it.
         self.keep_place();
         let key = format!("own-{id}");
+        // From Split view (or another split still holding it), the conversation stays beside
+        // the list until the split's rows answer (`split_on`), then the split's page slides in
+        // over the whole window. Read before the last split goes: one whose rows are in shows
+        // over the whole window already.
+        let wait = readable(&saved.query) && self.split_showing();
         let old = self.finder.take();
-        // From Split view, the conversation stays beside the list until the split's rows answer
-        // (`split_on`), then the split's page slides in over the whole window.
-        let wait = old.is_none() && readable(&saved.query) && self.split_showing();
         let before = old.as_ref().map_or_else(|| self.selection.clone(), |f| f.before.clone());
         // Leaving the split goes back to the list, never into a conversation read before it.
         let before = match before {

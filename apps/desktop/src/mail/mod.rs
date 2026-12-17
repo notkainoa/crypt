@@ -3946,7 +3946,6 @@ impl Mail {
         }
     }
 
-    /// The list on screen is an inbox in its splits (Important, Other), one at a time.
     /// An inbox is the place on screen (every account's, or one's), whatever its layout.
     pub fn at_inbox(&self) -> bool {
         self.route.stack.is_none() && match &self.route.scope {
@@ -3956,6 +3955,7 @@ impl Mail {
         }
     }
 
+    /// The list on screen is an inbox in its splits (Important, Other), one at a time.
     pub fn splits_here(&self) -> bool {
         self.plain() && !self.bundles && self.route.stack.is_none() && match &self.route.scope {
             MailScope::Inboxes => true,
@@ -4002,7 +4002,6 @@ impl Mail {
     pub fn in_sent(&self) -> bool {
         matches!(&self.route.scope, MailScope::Mailbox(id) if self.dir.mailbox(id).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Sent))
     }
-    /// The Scheduled place is on screen: the app's own, shown only while something is scheduled.
     /// Drafts' own rows are on screen: in Drafts, or just left for a place still on its way.
     pub fn drafts_shown(&self) -> bool {
         self.in_drafts() || self.leaving_drafts
@@ -4011,6 +4010,7 @@ impl Mail {
     pub fn scheduled_shown(&self) -> bool {
         self.in_scheduled() || self.leaving_scheduled
     }
+    /// The Scheduled place is on screen: the app's own, shown only while something is scheduled.
     pub fn in_scheduled(&self) -> bool {
         matches!(&self.route.scope, MailScope::Mailbox(id) if id.as_str() == SCHEDULED_PLACE)
     }

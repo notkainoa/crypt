@@ -546,7 +546,8 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
     }
     // Tab held down: each repeat's page lands whole, the raised pill alone sliding through them.
     let held = tx.clock() < HELD_UNTIL.with(Cell::get);
-    PAGE_CUT.with(|c| c.set(held));
+    // The inbox's layout changed (Bundles): the same place, so it cuts too.
+    PAGE_CUT.with(|c| c.set(held || relaid(mail, &last, page)));
     if nav_step(mail, &last, page).is_some() && !held {
         PAGE_TURNING.with(|p| p.set(true));
         tx.animated();

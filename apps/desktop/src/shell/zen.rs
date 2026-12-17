@@ -47,7 +47,13 @@ pub fn reading(mail: &Mail) -> bool {
 /// A tab or place pressed over an open conversation (or a new message) that takes it away
 /// itself, as its page comes (Mail::go_to, open_split), rather than after a Back first: another
 /// tab or place, or one of the person's own splits while nothing is being written.
-pub fn takes_what_is_open(mail: &Mail, event: &Event) -> bool {
+/// Whether a tab's press goes Back first: over what's open, on the tab in view (`current`, back
+/// to its list), or for a tab that doesn't take it away itself. The band's and the sidebar's.
+pub fn backs_first(mail: &Mail, event: &Event, current: bool) -> bool {
+    reading(mail) && (current || !takes_what_is_open(mail, event))
+}
+
+fn takes_what_is_open(mail: &Mail, event: &Event) -> bool {
     match event {
         Event::SetTab(_) | Event::SetScope(_) => true,
         Event::Split(crate::mail::splits::Act::Open(_)) => *mail.reply() == crate::mail::Reply::Closed && !mail.sched_open(),
@@ -168,7 +174,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
                 // Another tab or place takes what's open with it itself, once its list is on
                 // screen (Mail::go_to); the tab in view, or one of the person's own splits, goes
                 // back to the list first.
-                if reading(&s.mail) && (active || !takes_what_is_open(&s.mail, &event)) {
+                if backs_first(&s.mail, &event, active) {
                     s.send(Event::Back, tx);
                     if active {
                         return;
