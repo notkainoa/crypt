@@ -92,6 +92,7 @@ pub(crate) fn measure_non_bg_pixel_ratio(rgba: &[u8], width: u32, height: u32) -
     let r0 = rgba[0] as i32;
     let g0 = rgba[1] as i32;
     let b0 = rgba[2] as i32;
+    let a0 = rgba[3] as i32;
     let mut non_bg = 0usize;
     let mut sampled = 0usize;
     let step = 4usize;
@@ -99,12 +100,13 @@ pub(crate) fn measure_non_bg_pixel_ratio(rgba: &[u8], width: u32, height: u32) -
         let row = y * width as usize * 4;
         for x in (0..width as usize).step_by(step) {
             let idx = row + x * 4;
-            if idx + 2 >= rgba.len() {
+            if idx + 3 >= rgba.len() {
                 break;
             }
             let diff = (rgba[idx] as i32 - r0).abs()
                 + (rgba[idx + 1] as i32 - g0).abs()
-                + (rgba[idx + 2] as i32 - b0).abs();
+                + (rgba[idx + 2] as i32 - b0).abs()
+                + (rgba[idx + 3] as i32 - a0).abs();
             if diff > 18 {
                 non_bg += 1;
             }

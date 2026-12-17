@@ -1866,13 +1866,26 @@ pub fn base_style(look: crate::theme::Look, body: rune::TextStyle) -> BaseStyle 
         rune::Family::Mono | rune::Family::SystemMono => "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace".to_owned(),
         _ => system.to_owned(),
     };
+    let over = |top: rune::Color, under: rune::Color| {
+        let t = top.premul_srgb(1.0);
+        let u = under.premul_srgb(1.0);
+        let inv = 1.0 - t[3];
+        [
+            ((t[0] + u[0] * inv).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((t[1] + u[1] * inv).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((t[2] + u[2] * inv).clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ]
+    };
     let style = BaseStyle {
         font_family,
         font_size_pt: size,
         line_height: (line / size * 100.0).round() / 100.0,
         text_color: rgba(i.body),
         link_color: rgba(i.accent),
-        page_bg: rgba(i.page),
+        // In dark mode, adapted HTML sits on message cards (`card_ink` over `page`) rather than
+        // directly on `page`, so contrast checks and adapted light surfaces target the card tone.
+        page_bg: if look.dark { over(crate::parts::thread::card_ink(true), i.page) } else { rgba(i.page) },
         light_paper_bg: rgba(crate::theme::palette(crate::theme::Look { dark: false, ..look }).page),
         // The accent as a tint over the text, as the app's own selection is.
         selection_color: { let [r, g, b, _] = rgba(i.accent); [r, g, b, if look.dark { 0x5c } else { 0x4c }] },
@@ -1941,6 +1954,9 @@ fn options_with_cache(
         white_as_page: true,
         // Replies and notifications line up with the header and keep the reader's paragraph gap.
         align_simple: true,
+        // Paint `AppPage` tiles on a transparent canvas so adapted HTML blends seamlessly onto
+        // message cards (`card_ink`, lifted unread cards, and tinted own-message cards).
+        transparent_page: true,
         ..PrepareOptions::default()
     }
 }

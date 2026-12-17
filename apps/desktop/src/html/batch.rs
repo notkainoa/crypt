@@ -500,6 +500,9 @@ struct Panel {
 
 fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Option<inbox_html::DarkModePolicy>, band_dim: f32, images: Option<Arc<std::collections::HashMap<String, Arc<Vec<u8>>>>>) -> Panel {
     let mut opts = options(look, images);
+    // The sheets and `lead_pt` read the pixels against the page colour, so paint the page in
+    // (the reader paints transparent tiles over its message cards instead).
+    opts.transparent_page = false;
     // `--machine`: every message as machine mail (its code in the fixed-width face).
     if std::env::args().any(|a| a == "--machine") {
         opts.base_style.machine = true;

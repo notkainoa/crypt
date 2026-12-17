@@ -398,7 +398,10 @@ pub(crate) fn page_ground(doc: &HtmlDocument, tiles: &[&crate::PaintedTile], bac
         if w == 0 || h == 0 || tile.rgba.len() < w * h * 4 {
             continue;
         }
-        let off = (0..h).flat_map(|y| [y * w, y * w + w - 1]).filter(|&p| !near([tile.rgba[p * 4], tile.rgba[p * 4 + 1], tile.rgba[p * 4 + 2]], ground, 2)).count();
+        let off = (0..h)
+            .flat_map(|y| [y * w, y * w + w - 1])
+            .filter(|&p| tile.rgba[p * 4 + 3] < 252 || !near([tile.rgba[p * 4], tile.rgba[p * 4 + 1], tile.rgba[p * 4 + 2]], ground, 2))
+            .count();
         if off * 50 > h * 2 {
             return None;
         }

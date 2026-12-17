@@ -175,6 +175,10 @@ pub struct PrepareOptions {
     /// of it (pictures arriving, its quoted history opened) is on the same surface without
     /// checking again: no switch from dark to paper under the reader. None checks.
     pub keep_light: Option<bool>,
+    /// Paint `SurfaceMode::AppPage` tiles onto a transparent canvas (straight-alpha RGBA) instead
+    /// of filling with opaque `base_style.page_bg`, so adapted/unstyled HTML blends seamlessly
+    /// onto cards, lifted cards, or tinted surfaces underneath.
+    pub transparent_page: bool,
 }
 
 impl Default for PrepareOptions {
@@ -198,6 +202,7 @@ impl Default for PrepareOptions {
             first_screen_pt: None,
             light_style: None,
             keep_light: None,
+            transparent_page: false,
         }
     }
 }
@@ -330,6 +335,7 @@ struct StoredDoc {
     zoom: f32,
     scheme: ColorScheme,
     backdrop_rgba: [u8; 4],
+    transparent_backdrop: bool,
     /// Find's marks (`BaseStyle::find_ink`).
     find_ink: [[u8; 4]; 3],
     /// Dark adaptation to run again after each layout: the page and ink, and whether remote
@@ -378,6 +384,7 @@ struct PreparedMeta {
     appearance: EmailAppearance,
     surface_mode: SurfaceMode,
     backdrop_rgba: [u8; 4],
+    transparent_backdrop: bool,
     blocked_remote_urls: Vec<String>,
     /// What Show downloads (`PreparedHtml::picture_urls`).
     picture_urls: Vec<String>,
@@ -1162,6 +1169,7 @@ impl WorkerState {
                 let _w = std::fs::write(path, sanitize::serialize(&doc, "", ""));
             }
             let content_height = measure_content_height(&doc) * zoom;
+            let transparent_backdrop = options.transparent_page && surface_mode == SurfaceMode::AppPage;
             let mut stored = StoredDoc {
                 doc,
                 width_pt,
@@ -1170,6 +1178,7 @@ impl WorkerState {
                 zoom,
                 scheme,
                 backdrop_rgba,
+                transparent_backdrop,
                 find_ink: options.base_style.find_ink,
                 adapt,
                 simple,
@@ -1187,7 +1196,7 @@ impl WorkerState {
             let tile0_h = content_height.clamp(1.0, INITIAL_TILE_HEIGHT_PT);
             let initial_tile = paint_stored_tile(&mut stored, 0.0, tile0_h);
             stage("tile0");
-            let leading_blank_pt = leading_blank(&initial_tile, stored.backdrop_rgba) / scale;
+            let leading_blank_pt = leading_blank(&initial_tile, stored.backdrop_rgba, stored.transparent_backdrop) / scale;
 
             let mut verdict = detect::detect_anomalies(
                 stored.doc.as_ref(),
@@ -1291,6 +1300,7 @@ impl WorkerState {
         let doc_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let height_pt = stored.height_pt;
         let stored_zoom = stored.zoom;
+        let transparent_backdrop = stored.transparent_backdrop;
         let footprint = footprint_of(stored.doc.as_ref());
         let chrome = chrome_lookalike(&stored.doc);
         self.docs.insert(doc_id, stored);
@@ -1305,6 +1315,7 @@ impl WorkerState {
             appearance,
             surface_mode,
             backdrop_rgba,
+            transparent_backdrop,
             blocked_remote_urls,
             picture_urls,
             picture_trackers,
@@ -1524,6 +1535,7 @@ impl HtmlEngine {
             appearance: meta.appearance,
             surface_mode: meta.surface_mode,
             backdrop_rgba: meta.backdrop_rgba,
+            transparent_backdrop: meta.transparent_backdrop,
             blocked_remote_urls: meta.blocked_remote_urls,
             picture_urls: meta.picture_urls,
             picture_trackers: meta.picture_trackers,
@@ -1568,6 +1580,7 @@ pub struct PreparedHtml {
     appearance: EmailAppearance,
     surface_mode: SurfaceMode,
     backdrop_rgba: [u8; 4],
+    transparent_backdrop: bool,
     blocked_remote_urls: Vec<String>,
     /// What Show downloads (`PreparedHtml::picture_urls`).
     picture_urls: Vec<String>,
@@ -1934,7 +1947,8 @@ impl PreparedHtml {
             width_px,
             height_px,
             // A tile the worker couldn't paint shows the message's backdrop, not white.
-            rgba: self.backdrop_rgba.repeat((width_px as usize) * (height_px as usize)),
+            rgba: (if self.transparent_backdrop { [0, 0, 0, 0] } else { self.backdrop_rgba })
+                .repeat((width_px as usize) * (height_px as usize)),
             paint_ms: 0.0,
         }
     }
@@ -2197,16 +2211,18 @@ fn paint_stored_tile(stored: &mut StoredDoc, y_pt: f32, height_pt: f32) -> Paint
         .map(|(i, m)| (selection_rects(stored.doc.as_ref(), m.node, m.start, m.end, device), m.ink, stored.current_mark == Some(i)))
         .filter(|(rs, _, _)| rs.iter().any(|r| r.overlaps(tile)))
         .collect();
-    let rgba = render_to_buffer::<VelloCpuImageRenderer, _>(
+    let mut rgba = render_to_buffer::<VelloCpuImageRenderer, _>(
         |scene| {
-            scene.fill(
-                Fill::NonZero,
-                Default::default(),
-                bg,
-                Default::default(),
-                &Rect::new(0.0, 0.0, width_px as f64, height_px as f64),
-                Default::default(),
-            );
+            if !stored.transparent_backdrop {
+                scene.fill(
+                    Fill::NonZero,
+                    Default::default(),
+                    bg,
+                    Default::default(),
+                    &Rect::new(0.0, 0.0, width_px as f64, height_px as f64),
+                    Default::default(),
+                );
+            }
             paint_scene(
                 scene,
                 stored.doc.as_mut(),
@@ -2224,6 +2240,18 @@ fn paint_stored_tile(stored: &mut StoredDoc, y_pt: f32, height_pt: f32) -> Paint
         width_px,
         height_px,
     );
+    // `VelloCpuImageRenderer` writes premultiplied RGBA8; convert semi-transparent pixels to
+    // straight alpha so hosts like Rune composite antialiased text cleanly over any surface.
+    if stored.transparent_backdrop {
+        for px in rgba.chunks_exact_mut(4) {
+            let a = u32::from(px[3]);
+            if a > 0 && a < 255 {
+                px[0] = ((u32::from(px[0]) * 255 + a / 2) / a).min(255) as u8;
+                px[1] = ((u32::from(px[1]) * 255 + a / 2) / a).min(255) as u8;
+                px[2] = ((u32::from(px[2]) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
     if let (Some(first), Some(last)) = (ranges.first(), ranges.last()) {
         let (a, f) = if stored.sel_backward { ((last.0, last.2), (first.0, first.1)) } else { ((first.0, first.1), (last.0, last.2)) };
         stored.doc.as_mut().set_text_selection(a.0, a.1, f.0, f.1);
@@ -4444,12 +4472,20 @@ fn adopt_orphan_boxes(doc: &mut HtmlDocument) -> usize {
 }
 
 /// Rows of device pixels at the top of `tile` that are all `backdrop` (within 3 a channel).
-fn leading_blank(tile: &PaintedTile, backdrop: [u8; 4]) -> f32 {
+fn leading_blank(tile: &PaintedTile, backdrop: [u8; 4], transparent: bool) -> f32 {
     let row = tile.width_px as usize * 4;
     if row == 0 {
         return 0.0;
     }
-    let blank = tile.rgba.chunks_exact(row).take_while(|r| r.as_chunks::<4>().0.iter().all(|p| (0..3).all(|c| p[c].abs_diff(backdrop[c]) <= 3))).count();
+    let blank = tile.rgba.chunks_exact(row).take_while(|r| {
+        r.as_chunks::<4>().0.iter().all(|p| {
+            if transparent {
+                p[3] <= 3
+            } else {
+                (0..3).all(|c| p[c].abs_diff(backdrop[c]) <= 3)
+            }
+        })
+    }).count();
     blank as f32
 }
 
