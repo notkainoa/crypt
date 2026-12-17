@@ -181,7 +181,7 @@ fn ask(k: &Kit) -> El {
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(icon(&glyphs::SEARCH, 16.0).color(i.muted).a11y_hidden())
+        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
         .child(text(words).font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
         .child(caps)
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleCommands, tx));
