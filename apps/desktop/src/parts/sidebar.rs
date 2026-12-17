@@ -1363,7 +1363,9 @@ fn tab_rows<S: Host>(k: &Kit, mail: &Mail) -> Option<(El, bool)> {
             .pr(12.0 + KEYS_W + 10.0)
             // As the band's pills did: over an open conversation, back to the list on this split.
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                if crate::shell::zen::reading(s.mail()) {
+                // Another split takes what's open with it once its list is on screen
+                // (Mail::go_to); the one in view goes back to its list.
+                if crate::shell::zen::reading(s.mail()) && (here || !crate::shell::zen::takes_what_is_open(s.mail(), &event)) {
                     s.send(Event::Back, tx);
                     if here {
                         return;

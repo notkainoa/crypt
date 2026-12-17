@@ -44,6 +44,17 @@ pub fn reading(mail: &Mail) -> bool {
     mail.open_key().is_some() || mail.composing_new() || mail.sched_open()
 }
 
+/// A tab or place pressed over an open conversation (or a new message) that takes it away
+/// itself, as its page comes (Mail::go_to, open_split), rather than after a Back first: another
+/// tab or place, or one of the person's own splits while nothing is being written.
+pub fn takes_what_is_open(mail: &Mail, event: &Event) -> bool {
+    match event {
+        Event::SetTab(_) | Event::SetScope(_) => true,
+        Event::Split(crate::mail::splits::Act::Open(_)) => *mail.reply() == crate::mail::Reply::Closed && !mail.sched_open(),
+        _ => false,
+    }
+}
+
 /// Whether the reader pane should be visible this frame: holds off mounting over the list during
 /// the brief cold-open window while the local page + HTML prepare finish, so a conversation swaps
 /// in atomically in one complete frame with zero placeholder or blank-body flash.
@@ -154,7 +165,10 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             .cursor(rune::Cursor::Pointer)
             .child(text(t.name).font(TAB_FONT).color(if active { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                if reading(&s.mail) {
+                // Another tab or place takes what's open with it itself, once its list is on
+                // screen (Mail::go_to); the tab in view, or one of the person's own splits, goes
+                // back to the list first.
+                if reading(&s.mail) && (active || !takes_what_is_open(&s.mail, &event)) {
                     s.send(Event::Back, tx);
                     if active {
                         return;
@@ -599,11 +613,14 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     if mail.in_sent() && mail.finder().is_none() && let Some(strip) = places::sending_strip(s, k) {
         body = col().key("list-body-sent").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
     }
-    if mail.in_drafts() && mail.finder().is_none() {
-        body = body.child(places::drafts_list(s, k));
+    // Left for a place still on its way, their rows stay until its page lands, out of reach.
+    if mail.drafts_shown() && mail.finder().is_none() {
+        let rows = places::drafts_list(s, k);
+        body = body.child(if mail.in_drafts() { rows } else { rows.inert().a11y_hidden() });
     }
-    if mail.in_scheduled() && mail.finder().is_none() {
-        body = body.child(places::scheduled_list(s, k));
+    if mail.scheduled_shown() && mail.finder().is_none() {
+        let rows = places::scheduled_list(s, k);
+        body = body.child(if mail.in_scheduled() { rows } else { rows.inert().a11y_hidden() });
     }
     // Cleanup or the screener over the inbox (parts/clean.rs).
     if mail.sender_overlay() {
@@ -889,15 +906,18 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     // hairline so nothing in it (a day's heading held at the top, a designed message's own
     // ground) ever paints over the edge. The list and the conversation are both in it, so the
     // frame stays still as one takes the other's place.
-    let ground = theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)), k.dark).a11y_hidden();
-    let mut held = el().key("tray-held").pin(Some(1.0), Some(head + 1.0), Some(1.0), Some(1.0)).clip_rounded(theme::depth::TRAY - 1.0).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0));
+    let ground = theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden();
+    let mut held = el().key("tray-held").pin(Some(1.0), Some(head + 1.0), Some(1.0), Some(1.0)).clip_rounded(theme::depth::TRAY - 1.0).transition(rune::Transition::none()).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0));
+    if turn::reader_cut() {
+        held = held.child_exit(rune::Transition::none());
+    }
     if shown {
         held = held.child(reader_pane(s, k, chrome));
     }
-    let main = el().key("main").w(a.main).h_full().min_w(0.0).children(band_over(band).map(|b| place_band(b, a.main, &s.mail).paint_order(1))).child(ground).child(held);
+    let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).children(band_over(band).map(|b| place_band(b, a.main, &s.mail).paint_order(1))).child(ground).child(held);
     // The canvas (tier 0) is the window's own fill (shell/mod.rs): the tray stands a gutter in
     // from its sides and foot, under the band.
-    let split = row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).child(main);
+    let split = row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).transition(rune::Transition::none()).child(main);
     // Arriving from the first run's last step: the inbox rises in as the page lifts away.
     if s.onboard.arriving {
         return split.transition(rune::Transition::offset(0.0, 22.0).combined(rune::Transition::opacity()).springs(rune::SpringPair::new(rune::Spring::new(0.6, 0.0), rune::Spring::NONE))).enter_delay(0.2);
