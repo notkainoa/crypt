@@ -79,7 +79,7 @@ impl Mail {
     /// list's place), as an inbox split's is once its list has landed.
     pub fn page(&self) -> String {
         match (self.split_shown(), &self.finder) {
-            (Some(s), Some(f)) if f.answered == f.query => format!("own-{}", s.id),
+            (Some(s), Some(f)) if !f.answered.is_empty() && f.answered == super::find::engine_text(&f.query) => format!("own-{}", s.id),
             _ => self.page.clone(),
         }
     }
@@ -97,6 +97,9 @@ impl Mail {
     /// A list landed: the page it is.
     pub(super) fn turn_page(&mut self) {
         self.page = self.page_here();
+        // Drafts' or Scheduled's rows, held over the place left for this one, go with it.
+        self.leaving_drafts = false;
+        self.leaving_scheduled = false;
     }
 
     /// The pinned labels that belong to the inbox in view (every account's in All inboxes), in
@@ -118,7 +121,12 @@ impl Mail {
         if self.is_pinned(&id) {
             self.labels.pinned.retain(|p| *p != id);
         } else if self.can_pin(&id) {
-            self.labels.pinned.push(id);
+            self.labels.pinned.push(id.clone());
+        }
+        // The label on screen: its page is the pinned tab's now (or the place's again), the same
+        // page in the window (shell/turn.rs `same_page`), so nothing moves or scrolls.
+        if matches!(&self.route.scope, MailScope::Mailbox(here) if here.as_str() == id) && !self.arriving() {
+            self.turn_page();
         }
         self.revs.list += 1;
         fx.push(Effect::SavePanes);
