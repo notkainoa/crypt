@@ -94,58 +94,43 @@ pub fn toggle(_s: &App, _k: &Kit) -> Option<El> {
     None
 }
 
-/// What ends the list's band: in Split view the actions of the conversation beside the list
-/// (Done, Remind me, More; Previous and Next are the list itself), then the view button.
+/// What ends the list's band: Compose and the Ask button (reader controls—icon-only Back and
+/// Previous/Next steppers—live inside the Split view reader pane's own top row).
 pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
     let mut out = Vec::new();
-    if active(s)
-        && let Some(key) = s.mail.split_key().filter(|_| !s.mail.composing_new())
-    {
-        out.extend(zen::reader_actions_for(s, k, key, false));
-    }
-    // After the conversation's keys Compose stands a step off, as Zen's steps do.
     if !f::touch() && !s.mail.directory().none() {
-        let after = !out.is_empty();
         // New message before Ask: the pencil bare, then the Ask button (hidden while the Ask
         // sidebar is open so two Ask boxes never appear at once).
         let compose = crate::parts::sidebar::can_compose(&s.mail).then(|| compose_button(k));
-        let ask_bar = (!s.mail.unified_chat.open).then(|| super::dock::search_bar(k, after));
-        let first = if after { zen::STEP_GAP } else { 0.0 };
+        let ask_bar = (!s.mail.unified_chat.open).then(|| super::dock::search_bar(k, false));
         match (compose, ask_bar) {
             (Some(c), Some(bar)) => {
-                out.push(c.ml(first));
+                out.push(c);
                 // The bar's one rhythm: 6 pt between controls, as ☰ and the tabs have.
                 out.push(bar.ml(6.0));
             }
-            (Some(c), None) => out.push(c.ml(first)),
-            (None, Some(bar)) => out.push(bar.ml(first)),
+            (Some(c), None) => out.push(c),
+            (None, Some(bar)) => out.push(bar),
             (None, None) => {}
         }
     }
     out
 }
 
-/// What `band_tail` takes at the band's end, near enough: the conversation's agents' commands
-/// in Split view, Compose and the Ask button (zen.rs `line_room` leaves the rest to the
-/// screener's line).
+/// What `band_tail` takes at the band's end, near enough: Compose and the Ask button
+/// (zen.rs `line_room` leaves the rest to the screener's line).
 pub fn tail_wide(s: &App) -> f32 {
     if f::touch() || s.mail.directory().none() {
         return 0.0;
     }
-    let agents: f32 = if active(s) && s.mail.split_key().is_some() && !s.mail.composing_new() {
-        crate::contributed::hovering(&s.mail).iter().map(|e| rune::text::measure(e.hover.as_deref().unwrap_or(""), &[], crate::theme::ty::META, None).0.ceil() + 16.0).sum()
-    } else {
-        0.0
-    };
-    let after = agents > 0.0;
     let ask_shown = !s.mail.unified_chat.open;
     let compose = if crate::parts::sidebar::can_compose(&s.mail) {
         f::target() + if ask_shown { 6.0 } else { 0.0 }
     } else {
         0.0
     };
-    let ask = if ask_shown { super::dock::search_wide(after) } else { 0.0 };
-    (if after { agents + zen::STEP_GAP } else { 0.0 }) + compose + ask
+    let ask = if ask_shown { super::dock::search_wide(false) } else { 0.0 };
+    compose + ask
 }
 
 /// Nothing chosen: one quiet line on the reader's optical centre.
@@ -185,7 +170,7 @@ fn reader(s: &App, k: &Kit, x: f32, width: f32) -> El {
         .min_h(0.0)
         .transition(rune::Transition::none())
         .instant_changes()
-        // The band gone (the docked sidebar out): Back and the conversation's actions at its top.
+        // Icon-only Back (`<`) on top-left and prev/next (`↑`/`↓`) steppers on top-right.
         .children(zen::reader_top(s, k, true).filter(|_| mail.split_key().is_some() || mail.composing_new()))
         .child(col().key("reader-body").w_full().grow(1.0).min_h(0.0).child_exit(rune::Transition::none()).child(body))
 }

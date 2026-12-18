@@ -107,6 +107,28 @@ pub fn position(mail: &Mail) -> Option<(usize, usize)> {
     at.map(|a| (a, total))
 }
 
+/// In Split view when a conversation was clicked beside the list (`open_key().is_none()`),
+/// resolves the adjacent thread directly relative to `split_key()` so clicking `↑`/`↓` always
+/// steps on the first click and never jumps from a row the pointer merely grazed on the way over.
+fn split_step_target(mail: &Mail, delta: i32) -> Option<inbox_api::Key> {
+    if mail.open_key().is_some() {
+        return None;
+    }
+    let current = mail.split_key()?;
+    let threads: Vec<inbox_api::Key> = mail
+        .list()
+        .items()
+        .into_iter()
+        .filter_map(|item| match item {
+            crate::mail::Item::Thread(k) => Some(k),
+            _ => None,
+        })
+        .collect();
+    let idx = threads.iter().position(|k| k == current)?;
+    let target = idx.checked_add_signed(delta as isize)?;
+    threads.get(target).cloned()
+}
+
 fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, tip: String, keyname: &str, delta: i32) -> El {
     let i = theme::ink(k.dark);
     // A finger's target on a phone's width; the glyph stays its size.
@@ -124,7 +146,13 @@ fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, tip: Str
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .child(icon(glyph, 14.0).color(i.muted).a11y_hidden())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Move(delta), tx));
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            if let Some(key) = split_step_target(s.mail(), delta) {
+                s.send(Event::SplitShow(key), tx);
+            } else if s.mail().open_key().is_some() || s.mail().split_key().is_none() {
+                s.send(Event::Move(delta), tx);
+            }
+        });
     k.interactive(theme::craft::press(theme::craft::key(b, k.dark)))
 }
 

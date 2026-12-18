@@ -798,7 +798,7 @@ fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     // Back as the rest of the app has it ("‹ Inbox", no key round it), then the files' title;
     // at the end Compose and their search, both bare.
     let _ = (gap, a);
-    b.child(back_named(k, mail.browse_back_name(), lit(chrome)))
+    b.child(back_named::<App>(k, mail.browse_back_name(), lit(chrome)))
         .child(crate::parts::browse::title(k, mail).ml(10.0))
         .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
         .children(away(s, k))
@@ -949,8 +949,8 @@ fn pills_stay(s: &App, chrome: Chrome) -> bool {
 
 /// Back, where the unread count was and in its words' type: "‹ Important", the list's name,
 /// the chevron over the rows' unread dots and the name where the count's first figure stood.
-fn back_button(k: &Kit, mail: &Mail, lit: bool) -> El {
-    back_named(k, mail.list_name(), lit)
+fn back_button<S: Host>(k: &Kit, mail: &Mail, lit: bool) -> El {
+    back_named::<S>(k, mail.list_name(), lit)
 }
 
 /// Back's chevron, the gap after it and its padding before it (`back_named`).
@@ -965,7 +965,7 @@ fn back_wide(place: &str, lit: bool) -> f32 {
 }
 
 /// "‹ Place": Back, named for where it goes.
-fn back_named(k: &Kit, place: String, lit: bool) -> El {
+fn back_named<S: Host>(k: &Kit, place: String, lit: bool) -> El {
     let i = theme::ink(k.dark);
     const GAP: f32 = BACK_GAP;
     const PAD: f32 = BACK_PAD;
@@ -993,7 +993,7 @@ fn back_named(k: &Kit, place: String, lit: bool) -> El {
         .cursor(rune::Cursor::Pointer)
         .child(icon(&icons::BACK, CHEVRON).color(i.muted).group_color(i.text).a11y_hidden())
         .child(text(place).font(ty::UI).color(i.muted).group_color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Back, tx));
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::Back, tx));
     k.interactive(b)
 }
 
@@ -1003,18 +1003,17 @@ fn back_named(k: &Kit, place: String, lit: bool) -> El {
 fn reader_actions(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
     let key = mail.open_key().or_else(|| mail.split_key()).filter(|_| !mail.composing_new())?;
-    reader_actions_for(s, k, key, true)
+    reader_actions_for::<App>(k, mail, key, true)
 }
 
-/// The actions of conversation `key`, as the band ends with them. `steps`: Previous and Next
-/// after them (not in Split view, where the list they step through is beside it).
-pub(super) fn reader_actions_for(s: &App, k: &Kit, key: &inbox_api::Key, steps: bool) -> Option<El> {
-    let mail = &s.mail;
+/// The actions of conversation `key`, as the reader header ends with them. `steps`: Previous and
+/// Next (`↑` / `↓`) after any agent buttons.
+pub(super) fn reader_actions_for<S: Host>(k: &Kit, mail: &Mail, key: &inbox_api::Key, steps: bool) -> Option<El> {
     mail.summary(key)?;
     // The agents' commands for this conversation (OpenCode), where the list's rows laid them
     // over their time under the pointer.
-    let agents = crate::parts::agents::hover_buttons::<App>(k, mail, key);
-    let step_el = if steps { actions::step_buttons::<App>(k, mail) } else { None };
+    let agents = crate::parts::agents::hover_buttons::<S>(k, mail, key);
+    let step_el = if steps { actions::step_buttons::<S>(k, mail) } else { None };
     if agents.is_none() && step_el.is_none() {
         return None;
     }
@@ -1043,7 +1042,7 @@ fn reading_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let i = theme::ink(k.dark);
     let (b, gap) = band("list-bar", chrome, a.side == 0.0);
     let lead = words_lead(chrome, gap);
-    let back = back_button(k, mail, lit(chrome));
+    let back = back_button::<App>(k, mail, lit(chrome));
     let end = row().key("band-end").center_y().justify_end().animated_changes().children(away(s, k)).children(reader_actions(s, k)).children(super::split::toggle(s, k).map(|b| b.ml(STEP_GAP)));
     match tabs(k, mail).filter(|_| pills_stay(s, chrome)) {
         Some(tabs) => {
@@ -1093,16 +1092,15 @@ fn reader_pane(s: &App, k: &Kit, chrome: Chrome) -> El {
         .child(col().key("reader-body").w_full().grow(1.0).min_h(0.0).child(body))
 }
 
-/// Where the band has gone (the docked sidebar out): Back at the conversation's top left and its
-/// actions (Remind me, the steps up and down) at its top right, still as it scrolls under them.
-/// Close (×), bare: no key round it, a quiet fill under the pointer, as the sidebar's toggle.
-fn close_button(k: &Kit) -> El {
+/// Icon-only Back (`<`) for Split view's reader pane: no text label beside it, quiet fill under
+/// the pointer, closes the open email and returns cleanly to the inbox view (`Event::Back`).
+fn back_icon_button<S: Host>(k: &Kit) -> El {
     let i = theme::ink(k.dark);
     let b = row()
-        .key("reader-close")
+        .key("reader-back")
         .role("button")
-        .label("Close")
-        .help(tooltip::unless_touch(tooltip::with_keys("Close", ["Esc"])))
+        .label("Back")
+        .help(tooltip::unless_touch(tooltip::with_keys("Back", ["Esc"])))
         .shortcut_hint("Esc".to_owned())
         .size(f::target(), f::target())
         .center()
@@ -1114,47 +1112,50 @@ fn close_button(k: &Kit) -> El {
         .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(icon(&icons::CLOSE, 16.0).color(i.muted).group_color(i.text).a11y_hidden())
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Back, tx));
+        .child(icon(&icons::BACK, 16.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::Back, tx));
     k.interactive(theme::craft::press(b))
 }
 
-/// The air between the page's top row of controls (Back, ×, the steps) and the tray's edges.
+/// The air between the page's top row of controls (Back, the steps) and the tray's edges.
 const READER_TOP_IN: f32 = 10.0;
 
-/// `beside`: the list is beside it (Split view): a close (×) rather than Back, and no steps, the
-/// list they'd step through being there.
-pub(super) fn reader_top(s: &App, k: &Kit, beside: bool) -> Option<El> {
-    // In the list's place a conversation or a new message has its Back at its own top whether
-    // the band shows or not; beside the list (Split view) only where the band has gone.
-    if band_shown() > 0.0 && beside {
-        return None;
-    }
-    let mail = &s.mail;
-    let lead = if beside { close_button(k) } else { back_button(k, mail, true) };
-    let actions = if beside {
-        mail.split_key().filter(|_| !mail.composing_new()).and_then(|key| reader_actions_for(s, k, key, false))
+/// Builds the reader pane's top header row for any `Host`:
+/// - Zen mode (`beside == false`): `< <Place>` back button (with label) on top-left and `↑`/`↓`
+///   prev/next steppers on top-right.
+/// - Split view (`beside == true`): icon-only `<` back button (no text label) on top-left and
+///   `↑`/`↓` prev/next steppers on top-right.
+fn reader_top_row<S: Host>(k: &Kit, mail: &Mail, beside: bool) -> El {
+    let lead = if beside { back_icon_button::<S>(k) } else { back_button::<S>(k, mail, true) };
+    let key = if beside {
+        mail.split_key()
     } else {
-        reader_actions(s, k)
+        mail.open_key().or_else(|| mail.split_key())
     };
+    let actions = key
+        .filter(|_| !mail.composing_new())
+        .and_then(|key| reader_actions_for::<S>(k, mail, key, true));
     // The same air above, before and after its controls: Back in the page's top left corner and
     // the steps in its top right, each `READER_TOP_IN` from the tray's edges. Where the window's
     // sidebar button stands over the page (the band gone), Back comes after it.
     let (_, reach) = TOP_ROW.get();
     let start = if beside || reach == 0.0 { READER_TOP_IN } else { reach + 8.0 };
-    Some(
-        row()
-            .key("reader-top")
-            .w_full()
-            .h(f::target() + 2.0 * READER_TOP_IN)
-            .pl(start)
-            .pr(READER_TOP_IN)
-            .center_y()
-            .transition(rune::Transition::none())
-            .child(lead)
-            .child(el().grow(1.0).min_w(12.0).a11y_hidden())
-            .children(actions),
-    )
+    row()
+        .key("reader-top")
+        .w_full()
+        .h(f::target() + 2.0 * READER_TOP_IN)
+        .pl(start)
+        .pr(READER_TOP_IN)
+        .center_y()
+        .transition(rune::Transition::none())
+        .child(lead)
+        .child(el().grow(1.0).min_w(12.0).a11y_hidden())
+        .children(actions)
+}
+
+/// Reader pane header controls (`reader_top_row` bound to `App`).
+pub(super) fn reader_top(s: &App, k: &Kit, beside: bool) -> Option<El> {
+    Some(reader_top_row::<App>(k, &s.mail, beside))
 }
 
 pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
@@ -1495,5 +1496,305 @@ mod tests {
         // 4. Clicking even the previously active Home tab exits Search cleanly.
         let _ = mail.step(Event::SetTab(inbox_core::views::HOME_NEEDS_YOU), 5.0);
         assert!(mail.finder().is_none());
+    }
+
+    #[test]
+    fn split_view_reader_header_shows_icon_only_back_and_steppers_while_zen_keeps_label() {
+        struct HeaderHost {
+            mail: Mail,
+            beside: bool,
+        }
+        impl Host for HeaderHost {
+            fn mail(&self) -> &Mail { &self.mail }
+            fn send(&mut self, event: Event, _tx: &mut Tx) { let _ = self.mail.step(event, 1.0); }
+            fn send_quiet(&mut self, event: Event) { let _ = self.mail.step(event, 1.0); }
+            fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+            fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+            fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+            fn mac(&self) -> crate::native::MacState { unreachable!() }
+            fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
+            fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+            fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+            fn remote_back(&mut self) -> bool { false }
+            fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+            fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+            fn html(&self) -> &crate::html::Html { unreachable!() }
+            fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
+            fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+            fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+            fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+            fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+            fn compose_enter(&mut self, _: crate::compose::Field) {}
+            fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+            fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+            fn compose_hide_people(&mut self) {}
+            fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+            fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+            fn compose_toggle(&mut self, _: bool) {}
+            fn compose_show_bcc(&mut self) {}
+            fn compose_keep_this(&mut self) {}
+            fn compose_open_other(&mut self, _: &mut Tx) {}
+            fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+            fn compose_line(&mut self, _: &str) {}
+            fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+            fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+            fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+            fn compose_all_files(&mut self) {}
+            fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+            fn cancel_remove(&mut self) -> bool { false }
+            fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+            fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+            fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+            fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+            fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+            fn compose_moving(&mut self, _: f64) {}
+            fn compose_from_open(&mut self) {}
+            fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+            fn compose_later_open(&mut self, _: bool) {}
+            fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn compose_later_unread(&mut self) {}
+            fn compose_from(&mut self, _: String, _: String) {}
+            fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+            fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+            fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+            fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+            fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+            fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        }
+
+        fn make_summary(id: &str, subject: &str, date: i64) -> inbox_api::Summary {
+            inbox_api::Summary {
+                key: inbox_api::Key::new("acct", id),
+                facts: inbox_api::Card {
+                    account: "acct".into(),
+                    id: id.into(),
+                    subject: subject.into(),
+                    sender: "Alex".into(),
+                    sender_address: Some("alex@example.com".into()),
+                    preview: format!("Preview for {subject}"),
+                    date,
+                    unread: false,
+                    unread_count: 0,
+                    messages: 1,
+                    starred: false,
+                    attachment: false,
+                    draft: false,
+                    invite: false,
+                    team: false,
+                    category: String::new(),
+                    basis: String::new(),
+                    arrived_at: None,
+                },
+                participants: "Alex".into(),
+                people: Vec::new(),
+                lead: "Alex".into(),
+                mailboxes: vec!["inbox".into()],
+                fresh: false,
+                impostor: None,
+                signin: None,
+                pinned: false,
+                watched: false,
+                reply_all: false,
+                triage: None,
+            }
+        }
+
+        fn header_view(s: &HeaderHost, cx: &mut rune::Cx<HeaderHost>) -> El {
+            let settings = s.mail.settings();
+            let look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(look);
+            col()
+                .key("reader-frame")
+                .w(640.0)
+                .h(200.0)
+                .child(reader_top_row::<HeaderHost>(&k, &s.mail, s.beside))
+        }
+
+        let clock = inbox_core::LocalClock::new(1_700_000_000_000, 0);
+        let mut mail = Mail::new(inbox_core::Settings::default(), clock, &std::collections::HashMap::new());
+        mail.set_split_wide(true);
+        let dir = inbox_api::DirectoryPage {
+            repairing: false,
+            network: inbox_api::NetworkPath::default(),
+            download_anyway: false,
+            disk_full: false,
+            damaged: false,
+            repaired: None,
+            failed_sign_in: None,
+            revision: 1,
+            accounts: vec![inbox_api::Account {
+                step_check: None,
+                send_limit: None,
+                trouble: None,
+                google_client: None,
+                google_built_in: false,
+                microsoft_registration: None,
+                server: None,
+                client_adoption: None,
+                old_grant: None,
+                inventory: inbox_api::Inventory::default(),
+                repair: inbox_api::RepairStatus::default(),
+                identities: Vec::new(),
+                identity_facts: Vec::new(),
+                write_rights: inbox_api::WriteRights::default(),
+                backfill: inbox_api::BackfillState::Complete,
+                last_checked_ms: None,
+                info: inbox_api::AccountInfo {
+                    id: "acct".into(),
+                    name: "Work".into(),
+                    kind: "google".into(),
+                    owner: "Me".into(),
+                    address: Some("me@example.com".into()),
+                    hue: 0.0,
+                    filing: "label".into(),
+                },
+                rights: inbox_api::Capabilities {
+                    can_send: true,
+                    open: true,
+                    mark: inbox_api::Authority::Remote,
+                    star: inbox_api::Authority::Remote,
+                    archive: inbox_api::Authority::Remote,
+                    trash: inbox_api::Authority::Remote,
+                    remote_writes: true,
+                    server: Vec::new(),
+                },
+                sync: inbox_api::SyncState::Idle,
+                last_synced_ms: None,
+                prefetch: inbox_api::PrefetchStatus::default(),
+                pending_changes: 0,
+            }],
+            boxes: Vec::new(),
+            unified: Vec::new(),
+            inbox: inbox_api::Count { total: 2, unread: 0 },
+            provider_inbox: None,
+            provider_starred: None,
+            starred: inbox_api::Count { total: 0, unread: 0 },
+        };
+        mail.engine_ready();
+        let _ = mail.answer(crate::mail::Req::Directory, Ok(inbox_api::Answer::Directory(dir)), 0.0);
+        let k1 = inbox_api::Key::new("acct", "t-1");
+        let k2 = inbox_api::Key::new("acct", "t-2");
+        let reqs = mail.pump();
+        let view_req = reqs
+            .into_iter()
+            .find(|r| matches!(r, crate::mail::Req::View { .. }))
+            .expect("Mail::new should enqueue initial Req::View");
+        let page = inbox_api::ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: 1,
+            epoch: 1,
+            clock,
+            title: "Needs you".into(),
+            rows_total: 2,
+            count: inbox_api::Count { total: 2, unread: 0 },
+            rows: vec![
+                inbox_api::Row::Thread(make_summary("t-1", "First thread", 1_700_000_000_000)),
+                inbox_api::Row::Thread(make_summary("t-2", "Second thread", 1_699_999_000_000)),
+            ],
+            next: None,
+            sections: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+        };
+        let _ = mail.answer(view_req, Ok(inbox_api::Answer::View(page)), 0.0);
+
+        // Open first email in Split view via click (`Event::SplitShow`).
+        let _ = mail.step(Event::SplitShow(k1.clone()), 0.5);
+        assert_eq!(mail.split_key(), Some(&k1));
+        assert!(mail.open_key().is_none());
+
+        // 1. Split view (`beside = true`): icon-only `<` back button (NO text label) + `↑`/`↓` steppers.
+        let mut rt = rune::Runtime::new(
+            HeaderHost { mail, beside: true },
+            header_view,
+            (640.0, 200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let back = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("reader-back"))
+            .expect("Split view reader must show icon-only reader-back button");
+        assert!(
+            (back.rect[2] - f::target()).abs() < 0.5,
+            "Split view back button must be icon-only square ({}pt), got width {}",
+            f::target(),
+            back.rect[2]
+        );
+        assert!(
+            !rt.elements().into_iter().any(|e| e.key.as_deref() == Some("band-back")),
+            "Split view must not render labeled band-back button"
+        );
+        let prev = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("previous"))
+            .expect("Split view reader must show previous (up) stepper");
+        let next = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("next"))
+            .expect("Split view reader must show next (down) stepper");
+        assert!(prev.rect[0] > back.rect[0] + back.rect[2], "steppers sit on top-right");
+        assert!(next.rect[0] > prev.rect[0], "next stepper sits beside previous stepper");
+
+        // Clicking `↓` (next) steps immediately from t-1 -> t-2 on the very first click.
+        let nx = next.rect[0] + next.rect[2] * 0.5;
+        let ny = next.rect[1] + next.rect[3] * 0.5;
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        assert_eq!(rt.state.mail.split_key(), Some(&k2));
+
+        // Clicking `↑` (previous) steps immediately back from t-2 -> t-1.
+        let px = prev.rect[0] + prev.rect[2] * 0.5;
+        let py = prev.rect[1] + prev.rect[3] * 0.5;
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert_eq!(rt.state.mail.split_key(), Some(&k1));
+
+        // Clicking icon-only `<` back button closes Split view and returns to inbox list.
+        let bx = back.rect[0] + back.rect[2] * 0.5;
+        let by = back.rect[1] + back.rect[3] * 0.5;
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert_eq!(rt.state.mail.split_key(), None);
+
+        // 2. Non-Split / Zen mode (`beside = false`): keeps labeled `< Needs you` back button + steppers.
+        let _ = rt.state.mail.step(Event::Activate(crate::mail::Item::Thread(k1.clone())), 2.0);
+        rt.state.beside = false;
+        rt.invalidate();
+        rt.frame(0.0);
+        let zen_back = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("band-back"))
+            .expect("Zen mode reader must keep labeled band-back button");
+        assert!(
+            zen_back.rect[2] > f::target() + 20.0,
+            "Zen mode back button must include place text label, got width {}",
+            zen_back.rect[2]
+        );
+        assert!(
+            rt.elements().into_iter().any(|e| e.key.as_deref() == Some("previous"))
+                && rt.elements().into_iter().any(|e| e.key.as_deref() == Some("next")),
+            "Zen mode reader must keep prev/next steppers"
+        );
     }
 }
