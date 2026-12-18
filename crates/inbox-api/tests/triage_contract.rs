@@ -1,0 +1,1189 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+//! Wave B6: Exhaustive serde round-trip, backward/forward compatibility,
+//! normalization, and lane classification contract tests for Aplos AI triage
+//! and chat wire types (`inbox-api`).
+
+use inbox_api::mail::Card;
+use inbox_api::triage::*;
+use inbox_api::wire::{ClientMessage, PROTOCOL, ServerMessage, misaddressed};
+use inbox_api::{Answer, Command, Event, Fault, Key, Notice, ReaderPage, SearchPage, Summary};
+use inbox_core::model::Category;
+use inbox_core::settings::{SHORT_HUMAN_CHARS, Settings, ThreadReadMode};
+use inbox_core::views::{HOME_NEEDS_YOU, HOME_NEW_PEOPLE, HOME_UPDATES, HOME_WAITING_ON, PresetId};
+use zeroize::Zeroizing;
+
+fn round_trip<T>(value: &T) -> T
+where
+    T: serde::Serialize + for<'de> serde::Deserialize<'de>,
+{
+    let json = serde_json::to_string(value).expect("serialize");
+    serde_json::from_str(&json).expect("deserialize")
+}
+
+#[test]
+fn aplos_job_slugs_serde_aliases_and_defaults() {
+    let cases = [
+        (AplosJob::Ask, "ask", SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief),
+        (AplosJob::Update, "update", SidebarBucket::Home, Some(HomeSection::Updates), Treatment::Line),
+        (AplosJob::Read, "read", SidebarBucket::Newsletters, None, Treatment::Full),
+        (AplosJob::NewPerson, "new_person", SidebarBucket::Home, Some(HomeSection::NewPeople), Treatment::Full),
+        (AplosJob::Record, "record", SidebarBucket::ReceiptsRecords, None, Treatment::Hidden),
+        (AplosJob::Other, "other", SidebarBucket::EverythingElse, None, Treatment::Hidden),
+    ];
+    assert_eq!(AplosJob::ALL.len(), cases.len());
+    assert_eq!(AplosJob::default(), AplosJob::Other);
+
+    for (job, slug, bucket, section, treatment) in cases {
+        assert_eq!(job.slug(), slug);
+        assert_eq!(AplosJob::from_slug(slug), Some(job));
+        assert_eq!(serde_json::to_string(&job).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&job), job);
+        assert_eq!(job.default_bucket(), bucket);
+        assert_eq!(job.default_section(), section);
+        assert_eq!(job.default_treatment(), treatment);
+    }
+
+    // Legacy / camelCase alias on wire and from_slug.
+    assert_eq!(serde_json::from_str::<AplosJob>("\"newPerson\"").unwrap(), AplosJob::NewPerson);
+    assert_eq!(AplosJob::from_slug("newPerson"), Some(AplosJob::NewPerson));
+    assert_eq!(AplosJob::from_slug("nonexistent"), None);
+}
+
+#[test]
+fn sidebar_bucket_slugs_scopes_labels_and_aliases() {
+    let cases = [
+        (SidebarBucket::Home, "home", "@inboxes", "Inbox"),
+        (SidebarBucket::ReceiptsRecords, "receipts_records", BUCKET_RECORDS, "Receipts & Records"),
+        (SidebarBucket::Newsletters, "newsletters", BUCKET_NEWSLETTERS, "Newsletters"),
+        (SidebarBucket::EverythingElse, "everything_else", BUCKET_EVERYTHING_ELSE, "Everything Else"),
+    ];
+    assert_eq!(SidebarBucket::ALL.len(), cases.len());
+    assert_eq!(
+        SidebarBucket::BUCKETS,
+        [SidebarBucket::ReceiptsRecords, SidebarBucket::Newsletters, SidebarBucket::EverythingElse]
+    );
+    assert_eq!(SidebarBucket::default(), SidebarBucket::Home);
+
+    for (bucket, slug, scope, label) in cases {
+        assert_eq!(bucket.slug(), slug);
+        assert_eq!(SidebarBucket::from_slug(slug), Some(bucket));
+        assert_eq!(bucket.scope_str(), scope);
+        assert_eq!(SidebarBucket::from_scope(scope), Some(bucket));
+        assert_eq!(bucket.label(), label);
+        assert_eq!(serde_json::to_string(&bucket).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&bucket), bucket);
+    }
+
+    // Backward-compatible aliases (wire + from_slug).
+    let aliases = [
+        ("inbox", SidebarBucket::Home),
+        ("receiptsRecords", SidebarBucket::ReceiptsRecords),
+        ("records", SidebarBucket::ReceiptsRecords),
+        ("receipts", SidebarBucket::ReceiptsRecords),
+        ("everythingElse", SidebarBucket::EverythingElse),
+        ("other", SidebarBucket::EverythingElse),
+    ];
+    for (alias, expected) in aliases {
+        assert_eq!(SidebarBucket::from_slug(alias), Some(expected), "from_slug({alias})");
+        assert_eq!(
+            serde_json::from_str::<SidebarBucket>(&format!("\"{alias}\"")).unwrap(),
+            expected,
+            "serde alias {alias}"
+        );
+    }
+    assert_eq!(SidebarBucket::from_slug("archive"), None);
+    assert_eq!(SidebarBucket::from_scope("@home"), None);
+    assert_eq!(SidebarBucket::from_scope("@live"), None);
+}
+
+#[test]
+fn home_section_slugs_legacy_tab_aliases_and_for_job() {
+    assert_eq!(HOME_SECTIONS, [HOME_NEEDS_YOU, HOME_UPDATES, HOME_NEW_PEOPLE, HOME_WAITING_ON]);
+    assert_eq!(HomeSection::ALL, [HomeSection::NeedsYou, HomeSection::Updates, HomeSection::NewPeople, HomeSection::WaitingOn]);
+    assert_eq!(HomeSection::default(), HomeSection::NeedsYou);
+
+    let canonical = [
+        (HomeSection::NeedsYou, "needs_you", "Needs you"),
+        (HomeSection::Updates, "updates", "Updates"),
+        (HomeSection::NewPeople, "new_people", "New people"),
+        (HomeSection::WaitingOn, "waiting_on", "Waiting on"),
+    ];
+    for (sec, slug, label) in canonical {
+        assert_eq!(sec.slug(), slug);
+        assert_eq!(sec.label(), label);
+        assert_eq!(HomeSection::from_slug(slug), Some(sec));
+        assert_eq!(split_section_id(slug), Some(slug));
+        assert!(is_home_kind(slug));
+        assert_eq!(serde_json::to_string(&sec).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&sec), sec);
+    }
+
+    // Legacy tab aliases: important/do_now -> needs_you, follow_up -> waiting_on, feed/other -> updates.
+    let legacy_tab_cases = [
+        ("important", "needs_you", HomeSection::NeedsYou),
+        ("do_now", "needs_you", HomeSection::NeedsYou),
+        ("doNow", "needs_you", HomeSection::NeedsYou),
+        ("needsYou", "needs_you", HomeSection::NeedsYou),
+        ("follow_up", "waiting_on", HomeSection::WaitingOn),
+        ("followUp", "waiting_on", HomeSection::WaitingOn),
+        ("waitingOn", "waiting_on", HomeSection::WaitingOn),
+        ("feed", "updates", HomeSection::Updates),
+        ("other", "updates", HomeSection::Updates),
+        ("newPeople", "new_people", HomeSection::NewPeople),
+    ];
+    for (alias, expected_slug, expected_section) in legacy_tab_cases {
+        assert_eq!(split_section_id(alias), Some(expected_slug), "split_section_id({alias})");
+        assert_eq!(HomeSection::from_slug(alias), Some(expected_section), "from_slug({alias})");
+    }
+
+    // Wire serde aliases declared on HomeSection.
+    for (alias, expected) in [
+        ("needsYou", HomeSection::NeedsYou),
+        ("do_now", HomeSection::NeedsYou),
+        ("doNow", HomeSection::NeedsYou),
+        ("important", HomeSection::NeedsYou),
+        ("newPeople", HomeSection::NewPeople),
+        ("waitingOn", HomeSection::WaitingOn),
+        ("follow_up", HomeSection::WaitingOn),
+        ("followUp", HomeSection::WaitingOn),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<HomeSection>(&format!("\"{alias}\"")).unwrap(),
+            expected,
+            "HomeSection serde alias {alias}"
+        );
+    }
+
+    // Unknown / custom saved split ids are not Home sections.
+    assert_eq!(split_section_id("saved-split-123"), None);
+    assert_eq!(HomeSection::from_slug("saved-split-123"), None);
+    assert!(!is_home_kind("People"));
+    assert!(!is_home_kind("important"));
+
+    // HomeSection::for_job with awaiting_reply false vs true.
+    assert_eq!(HomeSection::for_job(AplosJob::Ask, false), Some(HomeSection::NeedsYou));
+    assert_eq!(HomeSection::for_job(AplosJob::Ask, true), Some(HomeSection::WaitingOn));
+    assert_eq!(HomeSection::for_job(AplosJob::Update, false), Some(HomeSection::Updates));
+    assert_eq!(HomeSection::for_job(AplosJob::Update, true), Some(HomeSection::WaitingOn));
+    assert_eq!(HomeSection::for_job(AplosJob::NewPerson, false), Some(HomeSection::NewPeople));
+    assert_eq!(HomeSection::for_job(AplosJob::NewPerson, true), Some(HomeSection::WaitingOn));
+    // Non-Home jobs never land on Home even if awaiting_reply is true.
+    assert_eq!(HomeSection::for_job(AplosJob::Read, false), None);
+    assert_eq!(HomeSection::for_job(AplosJob::Read, true), None);
+    assert_eq!(HomeSection::for_job(AplosJob::Record, false), None);
+    assert_eq!(HomeSection::for_job(AplosJob::Record, true), None);
+    assert_eq!(HomeSection::for_job(AplosJob::Other, false), None);
+    assert_eq!(HomeSection::for_job(AplosJob::Other, true), None);
+}
+
+#[test]
+fn scope_helpers_and_splits_preset_match_wave_a_contract() {
+    assert_eq!(HOME_SCOPE, "@home");
+    assert_eq!(BUCKET_SCOPES, [BUCKET_RECORDS, BUCKET_NEWSLETTERS, BUCKET_EVERYTHING_ELSE]);
+
+    for b in BUCKET_SCOPES {
+        assert!(is_bucket_scope(b));
+    }
+    assert!(!is_bucket_scope(HOME_SCOPE));
+    assert!(!is_bucket_scope("@inboxes"));
+    assert!(!is_bucket_scope("@live"));
+
+    // @home, newsletters, and everything_else are 30-day windowed; records is NOT windowed.
+    assert!(windowed_scope(HOME_SCOPE));
+    assert!(windowed_scope(BUCKET_NEWSLETTERS));
+    assert!(windowed_scope(BUCKET_EVERYTHING_ELSE));
+    assert!(!windowed_scope(BUCKET_RECORDS));
+    assert!(!windowed_scope("@live"));
+
+    // Splits preset defines the 4 canonical Home sections in order.
+    let spec = PresetId::Splits.spec();
+    let ids: Vec<&str> = spec.sections.iter().map(|s| s.id).collect();
+    assert_eq!(ids, HOME_SECTIONS);
+    let names: Vec<&str> = spec.sections.iter().map(|s| s.name).collect();
+    assert_eq!(names, ["Needs you", "Updates", "New people", "Waiting on"]);
+
+    // Query::matches_kind matches Home section slugs by `kinds` alone, and bundle kinds by fallback categories.
+    let needs_you = &spec.sections[0].query;
+    assert!(needs_you.matches_kind(HOME_NEEDS_YOU, Category::Promotions, false, false, false));
+    assert!(!needs_you.matches_kind(HOME_UPDATES, Category::People, false, false, false));
+    assert!(needs_you.matches_kind("People", Category::People, false, false, false));
+    assert!(!needs_you.matches_kind("Newsletters", Category::Newsletters, false, false, false));
+
+    let updates = &spec.sections[1].query;
+    assert!(updates.matches_kind(HOME_UPDATES, Category::Promotions, false, false, false));
+    assert!(updates.matches_kind("Deliveries", Category::Deliveries, false, false, false));
+    assert!(updates.matches_kind("Notifications", Category::Notifications, false, false, false));
+    assert!(!updates.matches_kind("Receipts", Category::Receipts, false, false, false));
+}
+
+#[test]
+fn treatment_triage_state_decided_by_and_summary_eligibility_round_trip() {
+    assert_eq!(Treatment::default(), Treatment::Full);
+    for (t, slug) in [
+        (Treatment::Line, "line"),
+        (Treatment::Brief, "brief"),
+        (Treatment::Full, "full"),
+        (Treatment::Hidden, "hidden"),
+    ] {
+        assert_eq!(t.slug(), slug);
+        assert_eq!(Treatment::from_slug(slug), Some(t));
+        assert_eq!(serde_json::to_string(&t).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&t), t);
+    }
+    assert_eq!(Treatment::from_slug("collapsed"), None);
+
+    assert_eq!(TriageState::default(), TriageState::Pending);
+    for (s, slug, places) in [
+        (TriageState::Pending, "pending", false),
+        (TriageState::Seeded, "seeded", true),
+        (TriageState::Ready, "ready", true),
+        (TriageState::Stale, "stale", true),
+        (TriageState::Failed, "failed", false),
+    ] {
+        assert_eq!(s.slug(), slug);
+        assert_eq!(TriageState::from_slug(slug), Some(s));
+        assert_eq!(s.places(), places);
+        assert_eq!(serde_json::to_string(&s).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&s), s);
+    }
+    assert_eq!(TriageState::from_slug("done"), Some(TriageState::Ready));
+    assert_eq!(TriageState::from_slug("error"), Some(TriageState::Failed));
+    assert_eq!(TriageState::from_slug("mystery"), None);
+
+    assert_eq!(DecidedBy::default(), DecidedBy::Unknown);
+    for (d, slug) in [
+        (DecidedBy::Unknown, "unknown"),
+        (DecidedBy::Facts, "facts"),
+        (DecidedBy::Heuristic, "heuristic"),
+        (DecidedBy::Decisions, "decisions"),
+        (DecidedBy::Thinking, "thinking"),
+        (DecidedBy::KindMemory, "kind_memory"),
+        (DecidedBy::User, "user"),
+    ] {
+        assert_eq!(d.slug(), slug);
+        assert_eq!(DecidedBy::from_slug(slug), d);
+        assert_eq!(serde_json::to_string(&d).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&d), d);
+    }
+    assert_eq!(DecidedBy::from_slug("you"), DecidedBy::User);
+    assert_eq!(serde_json::from_str::<DecidedBy>("\"you\"").unwrap(), DecidedBy::User);
+    assert_eq!(DecidedBy::from_slug("future_engine"), DecidedBy::Unknown);
+
+    assert_eq!(SummaryEligibility::default(), SummaryEligibility::Skip);
+    for (e, slug) in [
+        (SummaryEligibility::Skip, "skip"),
+        (SummaryEligibility::Optional, "optional"),
+        (SummaryEligibility::Recommended, "recommended"),
+    ] {
+        assert_eq!(serde_json::to_string(&e).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&e), e);
+    }
+}
+
+#[test]
+fn settings_thread_read_mode_and_ai_flags_backward_compat() {
+    assert_eq!(SHORT_HUMAN_CHARS, 300);
+    assert_eq!(ThreadReadMode::default(), ThreadReadMode::Smart);
+    for (mode, slug) in [
+        (ThreadReadMode::Smart, "smart"),
+        (ThreadReadMode::Summary, "summary"),
+        (ThreadReadMode::Full, "full"),
+    ] {
+        assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&mode), mode);
+    }
+
+    // Legacy settings JSON without Aplos fields defaults cleanly.
+    let legacy: Settings = serde_json::from_str("{}").expect("empty legacy settings");
+    assert_eq!(legacy.thread_read_mode, ThreadReadMode::Smart);
+    assert!(legacy.ai_row_summaries);
+    assert!(legacy.ai_row_actions);
+    assert!(legacy.ai_home_sorting);
+
+    // opens_in_summary behavior across modes.
+    assert!(!ThreadReadMode::Full.opens_in_summary(true, Some(1000), false));
+    assert!(!ThreadReadMode::Smart.opens_in_summary(false, Some(1000), false));
+    assert!(!ThreadReadMode::Smart.opens_in_summary(true, Some(1000), true));
+    assert!(!ThreadReadMode::Smart.opens_in_summary(true, Some(250), false));
+    assert!(ThreadReadMode::Smart.opens_in_summary(true, Some(301), false));
+    assert!(ThreadReadMode::Summary.opens_in_summary(true, Some(50), true));
+    assert!(!ThreadReadMode::Summary.opens_in_summary(false, Some(50), false));
+}
+
+#[test]
+fn action_kind_round_trip_mutates_and_unknown_forward_compat() {
+    let all_known = [
+        (ActionKind::QuickReply, "quick_reply", false),
+        (ActionKind::AiDraftReply, "ai_draft_reply", false),
+        (ActionKind::ReplyAll, "reply_all", true),
+        (ActionKind::Archive, "archive", true),
+        (ActionKind::Snooze, "snooze", true),
+        (ActionKind::FollowUp, "follow_up", true),
+        (ActionKind::OpenLink, "open_link", false),
+        (ActionKind::TrackPackage, "track_package", false),
+        (ActionKind::PayInvoice, "pay_invoice", true),
+        (ActionKind::RsvpAccept, "rsvp_accept", true),
+        (ActionKind::RsvpDecline, "rsvp_decline", true),
+        (ActionKind::RsvpMaybe, "rsvp_maybe", true),
+        (ActionKind::AddToCalendar, "add_to_calendar", true),
+        (ActionKind::Unsubscribe, "unsubscribe", true),
+        (ActionKind::CopyCode, "copy_code", false),
+        (ActionKind::ViewAttachment, "view_attachment", false),
+        (ActionKind::ReviewDoc, "review_doc", false),
+        (ActionKind::AllowSender, "allow_sender", true),
+        (ActionKind::BlockSender, "block_sender", true),
+        (ActionKind::MoveBucket, "move_bucket", true),
+    ];
+
+    for (kind, wire, mutates) in all_known {
+        assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{wire}\""));
+        assert_eq!(round_trip(&kind), kind);
+        assert_eq!(kind.mutates(), mutates, "mutates({wire})");
+    }
+
+    // Unknown action kinds from a newer engine deserialize safely to ActionKind::Unknown and do not mutate.
+    for future in ["\"pay_with_apple\"", "\"schedule_zoom\"", "\"future_v2_action\""] {
+        let parsed: ActionKind = serde_json::from_str(future).expect("unknown action kind parses");
+        assert_eq!(parsed, ActionKind::Unknown);
+        assert!(!parsed.mutates());
+    }
+
+    // A SuggestedAction carrying an unknown future kind deserializes cleanly and is filtered out by live().
+    let future_action_json = r#"{
+        "id": "act-0123456789abcdef",
+        "kind": "delegate_to_robot",
+        "slot": "row_primary",
+        "label": "Delegate"
+    }"#;
+    let parsed: SuggestedAction = serde_json::from_str(future_action_json).expect("future SuggestedAction parses");
+    assert_eq!(parsed.kind, ActionKind::Unknown);
+    assert!(!parsed.live());
+}
+
+#[test]
+fn suggested_action_payload_round_trip_and_stable_action_ids() {
+    let mut act = SuggestedAction::new(
+        action_id(ActionKind::PayInvoice, "https://pay.acme.test/inv/42"),
+        ActionKind::PayInvoice,
+        ActionSlot::RowPrimary,
+        "Pay invoice",
+    );
+    assert_eq!(act.emphasis, ActionEmphasis::Primary);
+    assert_eq!(act.confirm, ConfirmationPolicy::Direct);
+    assert!(act.live());
+
+    act.detail = Some("Opens pay.acme.test ($120.00)".into());
+    act.url = Some("https://pay.acme.test/inv/42".into());
+    act.code = Some("INV-42".into());
+    act.draft_body = Some("Paid, thanks!".into());
+    act.target_bucket = Some(SidebarBucket::ReceiptsRecords);
+    act.target_section = Some(HomeSection::WaitingOn);
+    act.confirm = ConfirmationPolicy::ConfirmPopover;
+
+    let back = round_trip(&act);
+    assert_eq!(back, act);
+
+    // Secondary slot defaults to Secondary emphasis.
+    let sec = SuggestedAction::new("act-1", ActionKind::Archive, ActionSlot::RowSecondary, "Archive");
+    assert_eq!(sec.emphasis, ActionEmphasis::Secondary);
+    let sec_json = serde_json::to_string(&sec).unwrap();
+    assert!(!sec_json.contains("\"executed\""));
+    assert!(!sec_json.contains("\"dismissed\""));
+    assert!(!sec_json.contains("\"url\""));
+
+    // Executed or dismissed actions are not live.
+    let mut executed = sec.clone();
+    executed.executed = true;
+    assert!(!executed.live());
+    let mut dismissed = sec.clone();
+    dismissed.dismissed = true;
+    assert!(!dismissed.live());
+
+    // action_id format ("act-" + 16 lowercase hex chars) and collision resistance.
+    let id1 = action_id(ActionKind::CopyCode, "849201");
+    let id2 = action_id(ActionKind::CopyCode, "849201");
+    let id3 = action_id(ActionKind::CopyCode, "849202");
+    let id4 = action_id(ActionKind::OpenLink, "849201");
+    assert_eq!(id1, id2);
+    assert_ne!(id1, id3);
+    assert_ne!(id1, id4);
+    assert_eq!(id1.len(), 4 + 16);
+    assert!(id1.starts_with("act-"));
+    assert!(id1[4..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+    // Enum round-trips for slot, emphasis, confirmation policy.
+    for slot in [ActionSlot::RowPrimary, ActionSlot::RowSecondary, ActionSlot::ReaderAction, ActionSlot::QuickReply] {
+        assert_eq!(round_trip(&slot), slot);
+    }
+    for emp in [ActionEmphasis::Primary, ActionEmphasis::Secondary, ActionEmphasis::Quiet, ActionEmphasis::Danger] {
+        assert_eq!(round_trip(&emp), emp);
+    }
+    for pol in [ConfirmationPolicy::Direct, ConfirmationPolicy::ConfirmPopover, ConfirmationPolicy::Blocked] {
+        assert_eq!(round_trip(&pol), pol);
+    }
+}
+
+#[test]
+fn thread_triage_row_and_full_normalization_limits_and_injection_scrub() {
+    assert_eq!(MAX_ROW_ACTIONS, 2);
+    assert_eq!(MAX_READER_ACTIONS, 4);
+    assert_eq!(MAX_QUICK_REPLIES, 3);
+    assert_eq!(SHORT_SUMMARY_MAX_CHARS, 110);
+    assert_eq!(MAX_RETRIAGE_KEYS, 25);
+
+    let make = |id: &str, kind: ActionKind, slot: ActionSlot| SuggestedAction::new(id, kind, slot, id);
+
+    let mut executed = make("exec", ActionKind::Archive, ActionSlot::RowPrimary);
+    executed.executed = true;
+    let mut dismissed = make("dism", ActionKind::Snooze, ActionSlot::RowSecondary);
+    dismissed.dismissed = true;
+    let unknown = make("unk", ActionKind::Unknown, ActionSlot::RowPrimary);
+
+    // Dead and Unknown actions are stripped BEFORE MAX_ROW_ACTIONS = 2 truncation.
+    let raw_row = ThreadTriageRow {
+        job: AplosJob::Ask,
+        bucket: SidebarBucket::Home,
+        section: Some(HomeSection::NeedsYou),
+        treatment: Treatment::Brief,
+        state: TriageState::Ready,
+        decided_by: DecidedBy::Decisions,
+        // Multi-byte UTF-8 summary exceeding SHORT_SUMMARY_MAX_CHARS (110).
+        short_summary: Some("日本語テスト".repeat(25)),
+        due_date_ms: Some(1_760_000_000_000),
+        awaiting_reply: false,
+        row_actions: vec![
+            executed,
+            dismissed,
+            unknown,
+            make("live-1", ActionKind::PayInvoice, ActionSlot::RowPrimary),
+            make("live-2", ActionKind::OpenLink, ActionSlot::RowSecondary),
+            make("live-3", ActionKind::Archive, ActionSlot::RowSecondary),
+        ],
+        why: Some("Invoice due Friday".into()),
+        triage_rev: 12,
+    };
+
+    let norm_row = raw_row.clone().normalized();
+    assert_eq!(
+        norm_row.row_actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        vec!["live-1", "live-2"],
+        "MAX_ROW_ACTIONS=2 keeps first two live actions after filtering dead/unknown"
+    );
+    let summary_str = norm_row.short_summary.as_deref().unwrap();
+    assert_eq!(summary_str.chars().count(), SHORT_SUMMARY_MAX_CHARS);
+    assert!(summary_str.ends_with('…'));
+    assert_eq!(norm_row.section, Some(HomeSection::NeedsYou));
+
+    // Exact boundary (110 chars) is NOT truncated.
+    let exact = ThreadTriageRow {
+        short_summary: Some("a".repeat(SHORT_SUMMARY_MAX_CHARS)),
+        ..ThreadTriageRow::default()
+    }
+    .normalized();
+    assert_eq!(exact.short_summary.as_deref().unwrap().len(), SHORT_SUMMARY_MAX_CHARS);
+    assert!(!exact.short_summary.as_deref().unwrap().ends_with('…'));
+
+    // Non-Home bucket clears section to None.
+    for non_home in SidebarBucket::BUCKETS {
+        let r = ThreadTriageRow {
+            bucket: non_home,
+            section: Some(HomeSection::NeedsYou),
+            ..ThreadTriageRow::default()
+        }
+        .normalized();
+        assert_eq!(r.section, None);
+    }
+
+    // Full ThreadTriage enforces MAX_READER_ACTIONS=4 and MAX_QUICK_REPLIES=3.
+    let full = ThreadTriage {
+        row: raw_row,
+        summary: Some(ThreadSummary {
+            lead: "Acme invoice #42 for $120 due Friday.".into(),
+            facts: vec![SummaryFact { label: "Total".into(), value: "$120.00".into(), copyable: true }],
+            open_questions: vec!["Approve payment?".into()],
+            settled: vec!["PO approved".into()],
+            eligibility: SummaryEligibility::Recommended,
+            provenance_msg_id: Some("e-99".into()),
+        }),
+        reader_actions: (0..6)
+            .map(|i| make(&format!("ra-{i}"), ActionKind::OpenLink, ActionSlot::ReaderAction))
+            .collect(),
+        quick_replies: (0..5)
+            .map(|i| make(&format!("qr-{i}"), ActionKind::QuickReply, ActionSlot::QuickReply))
+            .collect(),
+        confidence: 0.92,
+        sure: true,
+        prompt_injection_suspected: false,
+        model: Some("gemini-2.5-flash".into()),
+    };
+    let norm_full = full.clone().normalized();
+    assert_eq!(norm_full.row.row_actions.len(), MAX_ROW_ACTIONS);
+    assert_eq!(norm_full.reader_actions.len(), MAX_READER_ACTIONS);
+    assert_eq!(norm_full.quick_replies.len(), MAX_QUICK_REPLIES);
+    assert_eq!(round_trip(&norm_full), norm_full);
+
+    // Prompt injection suspected strips all AI-authored text/actions/summary.
+    let mut injected = norm_full;
+    injected.prompt_injection_suspected = true;
+    let scrubbed = injected.normalized();
+    assert!(scrubbed.prompt_injection_suspected);
+    assert!(scrubbed.summary.is_none());
+    assert!(scrubbed.reader_actions.is_empty());
+    assert!(scrubbed.quick_replies.is_empty());
+    assert!(scrubbed.row.row_actions.is_empty());
+    assert!(scrubbed.row.short_summary.is_none());
+    assert!(scrubbed.row.why.is_none());
+}
+
+#[test]
+fn summary_and_reader_page_triage_fields_backward_compat() {
+    // Summary with triage: None omits "triage" on wire; deserializing JSON without "triage" yields None.
+    let summary = Summary {
+        key: Key::new("acct1", "conv1"),
+        facts: Card {
+            account: "acct1".into(),
+            id: "conv1".into(),
+            subject: "Hello".into(),
+            date: 1_700_000_000_000,
+            team: false,
+            unread: true,
+            unread_count: 1,
+            messages: 1,
+            starred: false,
+            attachment: false,
+            draft: false,
+            invite: false,
+            sender: "Ann".into(),
+            sender_address: Some("ann@example.com".into()),
+            preview: "Hi there".into(),
+            category: "People".into(),
+            basis: String::new(),
+            arrived_at: None,
+        },
+        participants: "Ann".into(),
+        people: vec![],
+        lead: "Ann".into(),
+        mailboxes: vec!["acct1:inbox".into()],
+        fresh: true,
+        impostor: None,
+        signin: None,
+        pinned: false,
+        watched: false,
+        reply_all: true,
+        triage: None,
+    };
+    let no_triage_json = serde_json::to_string(&summary).unwrap();
+    assert!(!no_triage_json.contains("\"triage\""));
+    let back: Summary = serde_json::from_str(&no_triage_json).unwrap();
+    assert!(back.triage.is_none());
+
+    let mut with_triage = summary;
+    with_triage.triage = Some(ThreadTriageRow {
+        job: AplosJob::Ask,
+        bucket: SidebarBucket::Home,
+        section: Some(HomeSection::NeedsYou),
+        treatment: Treatment::Brief,
+        state: TriageState::Ready,
+        decided_by: DecidedBy::Decisions,
+        short_summary: Some("Ann asks to review Q3 budget".into()),
+        triage_rev: 3,
+        ..ThreadTriageRow::default()
+    });
+    let back = round_trip(&with_triage);
+    assert_eq!(back.triage, with_triage.triage);
+
+    // ReaderPage with and without triage.
+    let page = ReaderPage {
+        earlier: None,
+        failure: None,
+        failed: 0,
+        ready: 1,
+        start: None,
+        focus: None,
+        key: Key::new("acct1", "conv1"),
+        title: "Hello".into(),
+        revision: 4,
+        total: 1,
+        messages: vec![],
+        next: None,
+        triage: None,
+    };
+    let page_json = serde_json::to_string(&page).unwrap();
+    assert!(!page_json.contains("\"triage\""));
+    let back_page: ReaderPage = serde_json::from_str(&page_json).unwrap();
+    assert!(back_page.triage.is_none());
+
+    let mut with_full = page;
+    with_full.triage = Some(ThreadTriage {
+        row: with_triage.triage.unwrap(),
+        summary: Some(ThreadSummary { lead: "Review Q3 budget".into(), ..ThreadSummary::default() }),
+        confidence: 0.85,
+        sure: true,
+        model: Some("gemini-2.5-flash".into()),
+        ..ThreadTriage::default()
+    });
+    let back_full = round_trip(&with_full);
+    assert_eq!(back_full.triage, with_full.triage);
+}
+
+#[test]
+fn ai_provider_config_and_triage_control_dtos_round_trip() {
+    assert_eq!(DEFAULT_DAILY_TOKEN_CAP, 150_000);
+
+    let providers = [
+        (AiProviderId::Gemini, "gemini", true, Some("GEMINI_API_KEY")),
+        (AiProviderId::Anthropic, "anthropic", true, Some("ANTHROPIC_API_KEY")),
+        (AiProviderId::OpenAi, "open_ai", true, Some("OPENAI_API_KEY")),
+        (AiProviderId::OpenRouter, "open_router", true, Some("OPENROUTER_API_KEY")),
+        (AiProviderId::Ollama, "ollama", false, None),
+        (AiProviderId::OpenCode, "open_code", false, None),
+    ];
+    assert_eq!(AiProviderId::ALL.len(), providers.len());
+    for (p, slug, needs_key, env_var) in providers {
+        assert_eq!(p.slug(), slug);
+        assert_eq!(AiProviderId::from_slug(slug), Some(p));
+        assert_eq!(serde_json::to_string(&p).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&p), p);
+        assert_eq!(p.needs_key(), needs_key);
+        assert_eq!(p.env_var(), env_var);
+        assert!(!p.label().is_empty());
+        if p != AiProviderId::OpenCode {
+            assert!(!p.default_triage_model().is_empty());
+            assert!(!p.default_chat_model().is_empty());
+        }
+    }
+    // Provider aliases.
+    for (alias, expected) in [
+        ("openai", AiProviderId::OpenAi),
+        ("openrouter", AiProviderId::OpenRouter),
+        ("opencode", AiProviderId::OpenCode),
+    ] {
+        assert_eq!(AiProviderId::from_slug(alias), Some(expected));
+        assert_eq!(serde_json::from_str::<AiProviderId>(&format!("\"{alias}\"")).unwrap(), expected);
+    }
+
+    // AiConfigView default & round-trip (no key material field).
+    let cfg = AiConfigView::default();
+    assert_eq!(cfg.provider, AiProviderId::Gemini);
+    assert_eq!(cfg.daily_token_cap, DEFAULT_DAILY_TOKEN_CAP);
+    assert_eq!(cfg.daily_tokens_used, 0);
+    assert!(cfg.auto_triage);
+    assert_eq!(cfg.key_source, KeySource::None);
+    let cfg_json = serde_json::to_string(&cfg).unwrap();
+    assert!(!cfg_json.contains("\"api_key\""));
+    assert!(!cfg_json.contains("\"secret\""));
+    assert_eq!(round_trip(&cfg), cfg);
+
+    let custom_cfg = AiConfigView {
+        provider: AiProviderId::OpenAi,
+        triage_model: "gpt-5-mini".into(),
+        chat_model: "gpt-5".into(),
+        custom_base_url: Some("https://proxy.example.test/v1".into()),
+        auto_triage: false,
+        daily_token_cap: 250_000,
+        daily_tokens_used: 12_345,
+        key_source: KeySource::Keychain,
+    };
+    assert_eq!(round_trip(&custom_cfg), custom_cfg);
+
+    for ks in [KeySource::None, KeySource::Env, KeySource::Keychain] {
+        assert_eq!(round_trip(&ks), ks);
+    }
+
+    // AiConfigPatch partial deserialization & skip_serializing_if.
+    let empty_patch: AiConfigPatch = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty_patch, AiConfigPatch::default());
+    assert_eq!(serde_json::to_string(&empty_patch).unwrap(), "{}");
+
+    let patch = AiConfigPatch {
+        provider: Some(AiProviderId::Anthropic),
+        triage_model: Some("claude-haiku-4-5".into()),
+        chat_model: None,
+        custom_base_url: None,
+        clear_custom_base_url: true,
+        auto_triage: Some(true),
+        daily_token_cap: Some(300_000),
+    };
+    assert_eq!(round_trip(&patch), patch);
+
+    // Control & status DTOs.
+    let fb = TriageFeedback {
+        thread_key: Key::new("acct1", "c1"),
+        bucket: Some(SidebarBucket::Home),
+        section: Some(HomeSection::WaitingOn),
+        treatment: Some(Treatment::Full),
+        remember_sender: true,
+    };
+    assert_eq!(round_trip(&fb), fb);
+
+    let status = TriageStatus {
+        active: true,
+        pending_count: 14,
+        completed_count: 230,
+        paused: false,
+        daily_tokens_used: 42_000,
+        daily_token_cap: 150_000,
+    };
+    assert_eq!(round_trip(&status), status);
+
+    let progress = TriageProgress {
+        active: false,
+        pending: 0,
+        done: 50,
+        paused: true,
+        reason: Some("budget".into()),
+        triage_rev: 99,
+    };
+    assert_eq!(round_trip(&progress), progress);
+
+    let test_res = AiProviderTestResult {
+        provider: AiProviderId::Anthropic,
+        ok: true,
+        model: Some("claude-haiku-4-5".into()),
+        latency_ms: Some(184),
+        message: "Connected".into(),
+    };
+    assert_eq!(round_trip(&test_res), test_res);
+
+    let draft = AiDraft {
+        text: "Sounds great, see you Thursday.".into(),
+        model: Some("claude-sonnet-4-5".into()),
+        problem: None,
+    };
+    assert_eq!(round_trip(&draft), draft);
+}
+
+#[test]
+fn ai_chat_scope_messages_sessions_and_events_round_trip() {
+    // AiChatScope adjacent tagging (`kind` / `value`).
+    let scopes = [
+        (AiChatScope::AllMail, r#"{"kind":"all_mail"}"#),
+        (
+            AiChatScope::PinnedThread(Key::new("a1", "c9")),
+            r#"{"kind":"pinned_thread","value":{"account":"a1","id":"c9"}}"#,
+        ),
+        (AiChatScope::FollowOpen(None), r#"{"kind":"follow_open","value":null}"#),
+        (
+            AiChatScope::FollowOpen(Some(Key::new("a1", "c2"))),
+            r#"{"kind":"follow_open","value":{"account":"a1","id":"c2"}}"#,
+        ),
+        (AiChatScope::Bucket(SidebarBucket::ReceiptsRecords), r#"{"kind":"bucket","value":"receipts_records"}"#),
+    ];
+    for (scope, expected_json) in scopes {
+        assert_eq!(serde_json::to_string(&scope).unwrap(), expected_json);
+        assert_eq!(round_trip(&scope), scope);
+    }
+
+    // AiChatMessageStatus slugs and fallback.
+    for (st, slug) in [
+        (AiChatMessageStatus::Streaming, "streaming"),
+        (AiChatMessageStatus::Done, "done"),
+        (AiChatMessageStatus::Cancelled, "cancelled"),
+        (AiChatMessageStatus::Failed, "failed"),
+    ] {
+        assert_eq!(st.slug(), slug);
+        assert_eq!(AiChatMessageStatus::from_slug(slug), st);
+        assert_eq!(round_trip(&st), st);
+    }
+    assert_eq!(AiChatMessageStatus::from_slug("unknown_status"), AiChatMessageStatus::Done);
+
+    let citation = AiCitation {
+        index: 1,
+        thread_key: Key::new("acct1", "c7"),
+        message_id: Some("e-12".into()),
+        sender: "United Airlines".into(),
+        subject: "Flight confirmation".into(),
+        date_label: "Dec 12".into(),
+        quote: "Departs SFO at 10:15 AM".into(),
+    };
+    let proposal = AiProposedAction {
+        id: "prop-1".into(),
+        label: "Archive 3 newsletters".into(),
+        detail: "Move 3 threads out of Inbox".into(),
+        affected_count: 3,
+        tainted: true,
+        executed: false,
+        action: SuggestedAction::new("act-a", ActionKind::Archive, ActionSlot::ReaderAction, "Archive"),
+    };
+    let msg = AiChatMessage {
+        id: "msg-2".into(),
+        session_id: "sess-1".into(),
+        role: AiChatRole::Assistant,
+        text: "Your flight leaves at 10:15 AM [1].".into(),
+        scope: AiChatScope::PinnedThread(Key::new("acct1", "c7")),
+        citations: vec![citation.clone()],
+        proposals: vec![proposal.clone()],
+        status: AiChatMessageStatus::Done,
+        created_ms: 1_760_000_123_000,
+        model: Some("gemini-2.5-pro".into()),
+    };
+    assert_eq!(round_trip(&msg), msg);
+
+    let sess = AiChatSession {
+        id: "sess-1".into(),
+        title: "Flight info".into(),
+        created_ms: 1_760_000_000_000,
+        updated_ms: 1_760_000_123_000,
+        message_count: 2,
+        scope: AiChatScope::AllMail,
+        preview: "Your flight leaves at 10:15 AM [1].".into(),
+    };
+    assert_eq!(round_trip(&sess), sess);
+
+    let req = AiChatRequest {
+        session_id: Some("sess-1".into()),
+        text: "When do I fly?".into(),
+        scope: AiChatScope::FollowOpen(Some(Key::new("acct1", "c7"))),
+    };
+    assert_eq!(round_trip(&req), req);
+
+    let started = AiChatStarted { run_id: "run-42".into(), session_id: "sess-1".into() };
+    assert_eq!(round_trip(&started), started);
+
+    // Every AiChatEvent variant: serde tag "type", seq(), is_terminal().
+    let events = [
+        (AiChatEvent::Step { seq: 0, label: "Searching your mail".into() }, "step", 0, false),
+        (AiChatEvent::Token { seq: 1, text: "Your flight ".into() }, "token", 1, false),
+        (AiChatEvent::Citation { seq: 2, citation }, "citation", 2, false),
+        (AiChatEvent::Proposal { seq: 3, proposal }, "proposal", 3, false),
+        (AiChatEvent::Done { seq: 4, message_id: "msg-2".into() }, "done", 4, true),
+        (
+            AiChatEvent::Error { seq: 5, code: "budget".into(), message: "Daily cap reached".into() },
+            "error",
+            5,
+            true,
+        ),
+        (AiChatEvent::Cancelled { seq: 6 }, "cancelled", 6, true),
+    ];
+    for (ev, tag, seq, terminal) in events {
+        assert_eq!(ev.seq(), seq);
+        assert_eq!(ev.is_terminal(), terminal);
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains(&format!("\"type\":\"{tag}\"")), "expected tag {tag} in {json}");
+        assert_eq!(round_trip(&ev), ev);
+    }
+}
+
+#[test]
+fn server_message_unknown_forward_compat_and_aplos_wire_frames() {
+    assert_eq!(PROTOCOL, 1);
+
+    // S0 #1 / E1: Unknown future frame types deserialize to ServerMessage::Unknown instead of failing.
+    let future_frames = [
+        r#"{"type":"future_ai_metric","tokens":999,"nested":{"a":[1,2,3]}}"#,
+        r#"{"type":"triage_v2_batch"}"#,
+        r#"{"type":"experimental_stream","payload":"hello"}"#,
+    ];
+    for raw in future_frames {
+        let msg: ServerMessage = serde_json::from_str(raw).expect("unknown server frame parses");
+        assert!(matches!(msg, ServerMessage::Unknown), "expected Unknown for {raw}");
+    }
+
+    // Event -> ServerMessage conversions & wire round-trips.
+    let progress_ev = Event::TriageProgress(TriageProgress {
+        active: true,
+        pending: 5,
+        done: 12,
+        paused: false,
+        reason: None,
+        triage_rev: 8,
+    });
+    let sm = ServerMessage::from(progress_ev);
+    let back: ServerMessage = serde_json::from_str(&serde_json::to_string(&sm).unwrap()).unwrap();
+    assert!(matches!(back, ServerMessage::TriageProgress { progress } if progress.active && progress.pending == 5 && progress.triage_rev == 8));
+
+    let chat_ev = Event::AiChat {
+        run_id: "run-9".into(),
+        event: AiChatEvent::Token { seq: 2, text: "Hello".into() },
+    };
+    let sm = ServerMessage::from(chat_ev);
+    let back: ServerMessage = serde_json::from_str(&serde_json::to_string(&sm).unwrap()).unwrap();
+    assert!(matches!(
+        back,
+        ServerMessage::AiChat { ref run_id, event: AiChatEvent::Token { seq: 2, ref text } }
+            if run_id == "run-9" && text == "Hello"
+    ));
+
+    let notice_ev = Event::Notice(Notice::Triage {
+        rev: 42,
+        updated: vec![Key::new("acct1", "c1"), Key::new("acct1", "c2")],
+    });
+    let sm = ServerMessage::from(notice_ev);
+    let back: ServerMessage = serde_json::from_str(&serde_json::to_string(&sm).unwrap()).unwrap();
+    assert!(matches!(
+        back,
+        ServerMessage::Notice { notice: Notice::Triage { rev: 42, ref updated } } if updated.len() == 2
+    ));
+
+    // All Aplos Answer variants round-trip through ServerMessage::Reply.
+    let answers: Vec<Answer> = vec![
+        Answer::Configured,
+        Answer::AiConfig(AiConfigView::default()),
+        Answer::AiTestResult(AiProviderTestResult {
+            provider: AiProviderId::Gemini,
+            ok: true,
+            model: Some("gemini-2.5-flash".into()),
+            latency_ms: Some(120),
+            message: "Connected".into(),
+        }),
+        Answer::TriageStatus(TriageStatus {
+            active: false,
+            pending_count: 0,
+            completed_count: 10,
+            paused: false,
+            daily_tokens_used: 500,
+            daily_token_cap: DEFAULT_DAILY_TOKEN_CAP,
+        }),
+        Answer::AiChatStarted(AiChatStarted { run_id: "r1".into(), session_id: "s1".into() }),
+        Answer::AiChatSessions(vec![AiChatSession {
+            id: "s1".into(),
+            title: "Trip".into(),
+            ..AiChatSession::default()
+        }]),
+        Answer::AiChatMessages(vec![AiChatMessage {
+            id: "m1".into(),
+            session_id: "s1".into(),
+            role: AiChatRole::User,
+            text: "Hi".into(),
+            ..AiChatMessage::default()
+        }]),
+        Answer::AiDraft(AiDraft { text: "Sure!".into(), model: None, problem: None }),
+        Answer::SearchPage(SearchPage {
+            revision: 1,
+            top: 0,
+            total: 0,
+            more: false,
+            indexing: 0,
+            next: None,
+            hits: vec![],
+            changed: false,
+            rejected: vec![],
+            entities: vec![],
+            ranked: true,
+        }),
+    ];
+    for (idx, ans) in answers.into_iter().enumerate() {
+        let reply = ServerMessage::Reply { id: idx as u64 + 1, result: Ok(ans) };
+        let json = serde_json::to_string(&reply).expect("serialize reply");
+        let parsed: ServerMessage = serde_json::from_str(&json).expect("deserialize reply");
+        assert!(matches!(parsed, ServerMessage::Reply { id, result: Ok(_) } if id == idx as u64 + 1));
+    }
+}
+
+#[test]
+fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
+    let key = Key::new("acct1", "c1");
+    // Exact frozen Wave A command table:
+    // (name, command, local_only, portable, server_scoped, is_read, is_ui_read, agent_forbidden)
+    let table: Vec<(&str, Command, bool, bool, bool, bool, bool, bool)> = vec![
+        ("AiSubscribe", Command::AiSubscribe, false, true, false, false, false, false),
+        ("AiConfigGet", Command::AiConfigGet, false, true, false, false, false, false),
+        (
+            "AiConfigSet",
+            Command::AiConfigSet(AiConfigPatch::default()),
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "AiKeySet",
+            Command::AiKeySet {
+                provider: AiProviderId::Anthropic,
+                key: Zeroizing::new("sk-ant-secret-key-do-not-log".into()),
+            },
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "AiKeyClear",
+            Command::AiKeyClear { provider: AiProviderId::Anthropic },
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "AiTestProvider",
+            Command::AiTestProvider { provider: AiProviderId::Gemini },
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        ("TriageStatus", Command::TriageStatus, false, true, false, false, false, false),
+        (
+            "TriageRetriage",
+            Command::TriageRetriage { thread_keys: vec![key.clone()], force: true },
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "TriageFeedback",
+            Command::TriageFeedback(TriageFeedback {
+                thread_key: key.clone(),
+                bucket: Some(SidebarBucket::Newsletters),
+                section: None,
+                treatment: None,
+                remember_sender: false,
+            }),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "TriageRecordSignal",
+            Command::TriageRecordSignal { thread_key: key.clone(), signal: "see_full".into() },
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "TriageDismissAction",
+            Command::TriageDismissAction { thread_key: key.clone(), action_id: "act-1".into() },
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "TriageMarkActionExecuted",
+            Command::TriageMarkActionExecuted { thread_key: key.clone(), action_id: "act-1".into() },
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "AiChatSend",
+            Command::AiChatSend(AiChatRequest {
+                session_id: None,
+                text: "Summarize unread".into(),
+                scope: AiChatScope::AllMail,
+            }),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "AiChatCancel",
+            Command::AiChatCancel { run_id: "run-1".into() },
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+        ),
+        ("AiChatSessions", Command::AiChatSessions, false, true, false, false, false, false),
+        (
+            "AiChatLoad",
+            Command::AiChatLoad { session_id: "s1".into() },
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "AiChatDelete",
+            Command::AiChatDelete { session_id: "s1".into() },
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "AiDraftReply",
+            Command::AiDraftReply {
+                thread_key: key,
+                instruction: Some("Keep it brief".into()),
+                tone: Some("warm".into()),
+            },
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "AiUnifiedSearch",
+            Command::AiUnifiedSearch { query: "acme invoice".into(), limit: 20 },
+            false,
+            true,
+            false,
+            true,
+            true,
+            false,
+        ),
+    ];
+
+    assert_eq!(table.len(), 19, "all 19 Wave A Aplos commands accounted for");
+
+    for (name, cmd, local_only, portable, server_scoped, is_read, is_ui_read, agent_forbidden) in table {
+        assert_eq!(cmd.local_only(), local_only, "{name}.local_only()");
+        assert_eq!(cmd.portable(), portable, "{name}.portable()");
+        assert_eq!(cmd.server_scoped(), server_scoped, "{name}.server_scoped()");
+        assert_eq!(cmd.is_read(), is_read, "{name}.is_read()");
+        assert_eq!(cmd.is_ui_read(), is_ui_read, "{name}.is_ui_read()");
+        assert_eq!(cmd.agent_forbidden(), agent_forbidden, "{name}.agent_forbidden()");
+
+        // Verify misaddressed() agrees with portable() / server_scoped().
+        let other_server = misaddressed(Some("srv-other"), None, Some("srv-here"), &cmd);
+        if server_scoped || !portable {
+            assert_eq!(other_server, Some(Fault::Stale), "{name} addressed to another server should be Stale");
+        } else {
+            assert_eq!(other_server, None, "{name} is portable across servers");
+        }
+        assert_eq!(misaddressed(Some("srv-here"), None, Some("srv-here"), &cmd), None);
+
+        // Verify ClientMessage Debug never leaks secret key payloads.
+        let msg = ClientMessage::new(7, cmd);
+        let dbg = format!("{msg:?}");
+        assert!(!dbg.contains("sk-ant-secret-key-do-not-log"), "Debug leaked secret for {name}");
+
+        // Verify ClientMessage JSON round-trip.
+        let json = serde_json::to_string(&msg).expect("serialize ClientMessage");
+        let parsed: ClientMessage = serde_json::from_str(&json).expect("deserialize ClientMessage");
+        assert_eq!(parsed.id, 7);
+        assert_eq!(parsed.command.local_only(), local_only);
+        assert_eq!(parsed.command.portable(), portable);
+        assert_eq!(parsed.command.agent_forbidden(), agent_forbidden);
+    }
+
+    // Representative non-Aplos commands are not agent_forbidden.
+    assert!(!Command::Directory.agent_forbidden());
+    assert!(!Command::Search("hi".into()).agent_forbidden());
+}
