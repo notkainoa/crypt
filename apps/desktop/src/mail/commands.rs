@@ -1011,7 +1011,7 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
             ("Later", '2'),
             ("Receipts & Records", '3'),
             ("Newsletters", '4'),
-            ("Everything Else", '5'),
+            ("Other", '5'),
             ("All mail", '6'),
             ("Done", '7'),
             ("Drafts", '8'),

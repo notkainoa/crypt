@@ -56,7 +56,7 @@ fn sidebar_bucket_slugs_scopes_labels_and_aliases() {
         (SidebarBucket::Home, "home", "@inboxes", "Inbox"),
         (SidebarBucket::ReceiptsRecords, "receipts_records", BUCKET_RECORDS, "Receipts & Records"),
         (SidebarBucket::Newsletters, "newsletters", BUCKET_NEWSLETTERS, "Newsletters"),
-        (SidebarBucket::EverythingElse, "everything_else", BUCKET_EVERYTHING_ELSE, "Everything Else"),
+        (SidebarBucket::EverythingElse, "everything_else", BUCKET_EVERYTHING_ELSE, "Other"),
     ];
     assert_eq!(SidebarBucket::ALL.len(), cases.len());
     assert_eq!(

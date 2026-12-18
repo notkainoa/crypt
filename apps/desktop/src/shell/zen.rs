@@ -1491,7 +1491,7 @@ mod tests {
 
         for (scope, expected) in [
             (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:records".to_owned())), "Receipts & Records"),
-            (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:everything_else".to_owned())), "Everything Else"),
+            (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:everything_else".to_owned())), "Other"),
             (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@live".to_owned())), "All mail"),
             (inbox_core::MailScope::Starred, "Starred"),
             (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:newsletters".to_owned())), "Newsletters"),

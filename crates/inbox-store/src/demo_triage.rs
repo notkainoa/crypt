@@ -2573,7 +2573,7 @@ fn build_social(conv: &ConvInfo) -> TriageRecord {
     let mut r = base_record(conv, AplosJob::Other, SidebarBucket::EverythingElse, None, Treatment::Hidden);
     r.confidence = 0.96;
     r.short_summary = Some(short.clone());
-    r.why = Some("Social activity notification filtered into Everything Else".into());
+    r.why = Some("Social activity notification filtered into Other".into());
     if conv.has_unsubscribe {
         r.reader_actions.push(reader_act(ActionKind::Unsubscribe, "Unsubscribe", &format!("{}:unsub", conv.id)));
     }

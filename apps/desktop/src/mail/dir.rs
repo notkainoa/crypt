@@ -770,7 +770,7 @@ mod tests {
         let dir = Dir::default();
         assert_eq!(dir.scope_title(&rec), "Receipts & Records");
         assert_eq!(dir.scope_title(&news), "Newsletters");
-        assert_eq!(dir.scope_title(&other), "Everything Else");
+        assert_eq!(dir.scope_title(&other), "Other");
         assert_eq!(dir.scope_title(&MailScope::Mailbox(MailboxId::new("@live".to_owned()))), "All mail");
     }
 }

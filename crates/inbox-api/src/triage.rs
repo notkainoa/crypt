@@ -172,7 +172,7 @@ impl SidebarBucket {
             SidebarBucket::Home => "Inbox",
             SidebarBucket::ReceiptsRecords => "Receipts & Records",
             SidebarBucket::Newsletters => "Newsletters",
-            SidebarBucket::EverythingElse => "Everything Else",
+            SidebarBucket::EverythingElse => "Other",
         }
     }
 }
@@ -2422,7 +2422,7 @@ mod tests {
         assert_eq!(HomeSection::from_slug("do_now"), Some(HomeSection::NeedsYou));
         assert_eq!(HomeSection::from_slug("follow_up"), Some(HomeSection::WaitingOn));
         assert_eq!(SidebarBucket::ReceiptsRecords.scope_str(), "@bucket:records");
-        assert_eq!(SidebarBucket::EverythingElse.label(), "Everything Else");
+        assert_eq!(SidebarBucket::EverythingElse.label(), "Other");
     }
 
     mod erased {

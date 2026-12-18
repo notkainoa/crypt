@@ -1442,7 +1442,7 @@ impl TriageBadgeTarget {
             Self::WaitingOn => "Waiting on",
             Self::ReceiptsRecords => "Receipts & Records",
             Self::Newsletters => "Newsletters",
-            Self::EverythingElse => "Everything Else",
+            Self::EverythingElse => "Other",
         }
     }
 

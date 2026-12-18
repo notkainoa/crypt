@@ -227,11 +227,11 @@ pub static NEWSLETTERS: Icon = Icon {
     body: r#"<rect x="2" y="2.5" width="12" height="11" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M4.75 5.5H8V8.25H4.75Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M9.75 5.75H11.5M9.75 8.25H11.5M4.75 10.75H11.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
 };
 
-/// Three leaves, offset one above the next: Everything Else.
+/// Triangle, square, and circle: Other (miscellaneous spillover bucket).
 pub static EVERYTHING_ELSE: Icon = Icon {
     name: "inbox-everything-else",
     view: 16.0,
-    body: r#"<path d="M2.25 5.5L8 2.5L13.75 5.5L8 8.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M2.25 8.25L8 11.25L13.75 8.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.25 11L8 14L13.75 11" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<path d="M8 2L10.75 6.75H5.25Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><rect x="2.25" y="9.25" width="4.5" height="4.5" rx="0.9" stroke="currentColor" stroke-width="1.25" fill="none"/><circle cx="11.5" cy="11.5" r="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
 };
 
 /// A summary: a line, a shorter one, then the last short: the row's one-line summary and the
@@ -242,7 +242,8 @@ pub static SUMMARY_LINES: Icon = Icon {
     body: r#"<path d="M2.5 4H13.5M2.5 8H11M2.5 12H7.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
 };
 
-/// The inbox's tray with its mail sorted into lines above it: Home with its tabs sorted.
+/// The inbox's tray with its mail sorted into lines above it: legacy AI Home glyph (kept for reference).
+#[allow(dead_code)]
 pub static AI_INBOX: Icon = Icon {
     name: "inbox-ai-inbox",
     view: 16.0,
@@ -277,11 +278,11 @@ pub static SEND_CLOCK: Icon = Icon {
     body: r#"<path d="M13.25 6.25L2.5 2.5L5 7.75L9 8L5.5 9.75L6.25 13L8.1 11.6" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="11.5" cy="11.5" r="2.75" stroke="currentColor" stroke-width="1.15" fill="none"/><path d="M11.5 10.35V11.6L12.35 12.15" stroke="currentColor" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// Stacked envelopes: All mail.
+/// Overlapping envelopes: All mail.
 pub static ALL_MAIL: Icon = Icon {
     name: "inbox-all-mail",
     view: 16.0,
-    body: r#"<rect x="2" y="4.25" width="12" height="9" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M3 5.25L8 8.75L13 5.25M4.25 2.25H11.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<rect x="4" y="2.5" width="10.25" height="7.75" rx="1.4" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M4.6 3.5L9.125 6.85L13.65 3.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.75 5.75V11.85C1.75 12.62 2.38 13.25 3.15 13.25H11.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// Clean 4-point sparkle star: inline AI "Write from notes" composer helper.

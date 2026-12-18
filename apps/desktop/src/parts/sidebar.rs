@@ -26,7 +26,7 @@ thread_local! {
     /// last put it: rows dragged from the list find their target here (a handler can't read
     /// layout).
     static NAV_RECTS: std::cell::RefCell<std::collections::HashMap<usize, [f32; 4]>> = Default::default();
-    /// Screen bounds of Aplos sidebar bucket rows (`Receipts & Records`, `Newsletters`, `Everything Else`)
+    /// Screen bounds of Aplos sidebar bucket rows (`Receipts & Records`, `Newsletters`, `Other`)
     /// so dragged conversation rows can drop directly onto a bucket and trigger `Event::MoveTriage`.
     static BUCKET_RECTS: std::cell::RefCell<std::collections::HashMap<SidebarBucket, [f32; 4]>> = Default::default();
     /// The sidebar is open in this frame (set where a layout draws it): with it closed, clipped
@@ -414,7 +414,7 @@ pub fn glyph(g: Glyph) -> &'static Icon {
 /// Glyph for each Aplos sidebar bucket.
 fn bucket_glyph(bucket: SidebarBucket) -> &'static Icon {
     match bucket {
-        SidebarBucket::Home => &icons::AI_INBOX,
+        SidebarBucket::Home => &icons::TRAY,
         SidebarBucket::ReceiptsRecords => &icons::RECEIPTS,
         SidebarBucket::Newsletters => &icons::NEWSLETTERS,
         SidebarBucket::EverythingElse => &icons::EVERYTHING_ELSE,
@@ -596,7 +596,7 @@ fn section_heading(k: &Kit, key: &str, name: &str) -> El {
 }
 
 /// A top-level Aplos bucket or virtual place row (Later, Receipts & Records, Newsletters,
-/// Everything Else, All mail).
+/// Other, All mail).
 #[allow(clippy::too_many_arguments)]
 fn place_row<S: Host>(
     k: &Kit,
@@ -685,7 +685,6 @@ fn entry_row<S: Host>(
     // Labels and folders are words alone: thirty of the same glyph would only be noise.
     let lead = match e.glyph {
         Glyph::Account | Glyph::Label | Glyph::Folder => el(),
-        Glyph::Inbox if mail.settings().ai_home_sorting => icon(&icons::AI_INBOX, 16.0).color(if current { i.text } else { i.muted }),
         g => icon(glyph(g), 16.0).color(if current { i.text } else { i.muted }),
     };
     let shown_label = label_override.unwrap_or(&e.label);
@@ -1074,7 +1073,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
     let seen_now: std::collections::HashSet<usize> = seen.iter().filter_map(|s| if let Shown::Entry(n, _) = s { Some(*n) } else { None }).collect();
     NAV_RECTS.with_borrow_mut(|m| m.retain(|n, _| seen_now.contains(n)));
     // Primary: Inbox (Needs you badge), Later (Snoozed), Receipts & Records, Newsletters,
-    // Everything Else (unread badge). Home tabs live exclusively across the top of Inbox.
+    // Other (unread badge). Home tabs live exclusively across the top of Inbox.
     // Mail: All mail, Done (Archive), Drafts, Sent, (Scheduled), Starred, Spam, Trash.
     let reminders_scope = mail.reminders_scope();
     let mut mores = 0;
@@ -1131,7 +1130,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
             ctrl_overlay,
             Some(Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())),
         ));
-        // Aplos sidebar buckets: Receipts & Records, Newsletters, Everything Else (unread badge).
+        // Aplos sidebar buckets: Receipts & Records, Newsletters, Other (unread badge).
         for bucket in SidebarBucket::BUCKETS {
             let unread = mail.directory().bucket_unread(bucket);
             let row_key = format!("nav-bucket-{}", bucket.slug());
@@ -2297,7 +2296,7 @@ mod tests {
                 ('2', "Later"),
                 ('3', "Receipts & Records"),
                 ('4', "Newsletters"),
-                ('5', "Everything Else"),
+                ('5', "Other"),
                 ('6', "All mail"),
                 ('7', "Done"),
                 ('8', "Drafts"),

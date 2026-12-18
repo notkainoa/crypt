@@ -2999,7 +2999,7 @@ impl LearningOffer {
                     )
                 }
                 LearningSignal::ClearedUnread => (
-                    "Always move to Everything Else".to_owned(),
+                    format!("Always move to {}", SidebarBucket::EverythingElse.label()),
                     format!("You cleared {count} unread messages from {sender}."),
                     Some(SidebarBucket::EverythingElse),
                     None,

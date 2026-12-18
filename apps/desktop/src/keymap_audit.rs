@@ -1092,7 +1092,7 @@ pub const APLOS_GO_CHORDS: &[GoChord] = &[
     GoChord {
         suffix: 'o',
         command_id: "go_everything_else",
-        destination: "Everything else",
+        destination: "Other",
     },
     GoChord {
         suffix: 'a',
