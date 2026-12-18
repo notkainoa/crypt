@@ -679,6 +679,7 @@ async fn run_live_chat(
         temperature: Some(0.3),
         max_tokens: 1024,
         json_mode: false,
+        reasoning: Some(target.reasoning),
     };
 
     let mut cited_indices: BTreeSet<u8> = BTreeSet::new();
@@ -2070,6 +2071,7 @@ mod tests {
             model: "gpt-5".into(),
             base_url: format!("http://{addr}"),
             api_key: Some(zeroize::Zeroizing::new("sk-live-test".into())),
+            reasoning: inbox_api::EffectiveReasoning::Medium,
         };
         let (ev_tx, ev_rx) = mpsc::channel();
         let settlement = run_chat(ChatRunParams {
@@ -2327,6 +2329,7 @@ mod tests {
             model: "gpt-5".into(),
             base_url: format!("http://{addr}"),
             api_key: Some(zeroize::Zeroizing::new("sk-live-adv".into())),
+            reasoning: inbox_api::EffectiveReasoning::Medium,
         };
         let (ev_tx, _ev_rx) = mpsc::channel();
         let settlement = run_chat(ChatRunParams {

@@ -681,6 +681,7 @@ fn run_recursive<'a>(
             temperature: Some(0.1),
             max_tokens: (slice.len() as u32) * 320 + 128,
             json_mode: true,
+            reasoning: Some(target.reasoning),
         };
 
         let resp = match complete(target, &req, DEFAULT_TIMEOUT).await {
@@ -1497,6 +1498,7 @@ mod tests {
             model: "gpt-5-mini".into(),
             base_url,
             api_key: Some(zeroize::Zeroizing::new("sk-test".into())),
+            reasoning: inbox_api::EffectiveReasoning::Off,
         };
         let res = run_triage_batch(&target, vec![item1, item2], now).await;
         assert!(res.auth_error.is_none());
@@ -1544,6 +1546,7 @@ mod tests {
             model: "gpt-5-mini".into(),
             base_url,
             api_key: Some(zeroize::Zeroizing::new("sk-test".into())),
+            reasoning: inbox_api::EffectiveReasoning::Off,
         };
         let res = run_triage_batch(&target, vec![item1, item2], now).await;
         assert_eq!(res.items.len(), 2);

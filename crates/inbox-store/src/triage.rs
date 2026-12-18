@@ -124,6 +124,12 @@ pub struct StoredAiConfig {
     pub provider: AiProviderId,
     pub triage_model: String,
     pub chat_model: String,
+    /// Configured reasoning / thinking level for fast triage (`#[serde(default)]` = `Auto`).
+    #[serde(default)]
+    pub triage_reasoning: ReasoningLevel,
+    /// Configured reasoning / thinking level for chat & drafts (`#[serde(default)]` = `Auto`).
+    #[serde(default)]
+    pub chat_reasoning: ReasoningLevel,
     pub custom_base_url: Option<String>,
     pub auto_triage: bool,
     pub daily_token_cap: u64,
@@ -156,6 +162,8 @@ impl Default for StoredAiConfig {
             provider: v.provider,
             triage_model: v.triage_model,
             chat_model: v.chat_model,
+            triage_reasoning: v.triage_reasoning,
+            chat_reasoning: v.chat_reasoning,
             custom_base_url: None,
             auto_triage: v.auto_triage,
             daily_token_cap: v.daily_token_cap,
@@ -175,6 +183,8 @@ impl StoredAiConfig {
             provider: self.provider,
             triage_model: self.triage_model.clone(),
             chat_model: self.chat_model.clone(),
+            triage_reasoning: self.triage_reasoning,
+            chat_reasoning: self.chat_reasoning,
             custom_base_url: self.custom_base_url.clone(),
             auto_triage: self.auto_triage,
             daily_token_cap: self.daily_token_cap,
@@ -227,6 +237,12 @@ impl StoredAiConfig {
         }
         if let Some(m) = &p.chat_model {
             self.chat_model = self.provider.normalize_model(m, true);
+        }
+        if let Some(r) = p.triage_reasoning {
+            self.triage_reasoning = r;
+        }
+        if let Some(r) = p.chat_reasoning {
+            self.chat_reasoning = r;
         }
         self.provider_models.insert(
             self.provider.slug().to_owned(),
@@ -2194,6 +2210,27 @@ mod tests {
         });
         assert_eq!(cfg.triage_model, AiProviderId::Anthropic.default_triage_model());
         assert_eq!(cfg.chat_model, AiProviderId::Anthropic.default_chat_model());
+
+        // Reasoning level patches persist and expose cleanly in AiConfigView, while older JSON defaults to Auto.
+        assert_eq!(cfg.triage_reasoning, ReasoningLevel::Auto);
+        assert_eq!(cfg.chat_reasoning, ReasoningLevel::Auto);
+        cfg.apply(&AiConfigPatch {
+            triage_reasoning: Some(ReasoningLevel::Low),
+            chat_reasoning: Some(ReasoningLevel::High),
+            ..AiConfigPatch::default()
+        });
+        assert_eq!(cfg.triage_reasoning, ReasoningLevel::Low);
+        assert_eq!(cfg.chat_reasoning, ReasoningLevel::High);
+        let view = cfg.view(0);
+        assert_eq!(view.triage_reasoning, ReasoningLevel::Low);
+        assert_eq!(view.chat_reasoning, ReasoningLevel::High);
+
+        let legacy: StoredAiConfig = serde_json::from_str(
+            r#"{"provider":"gemini","triage_model":"gemini-2.5-flash","chat_model":"gemini-2.5-pro","custom_base_url":null,"auto_triage":true,"daily_token_cap":150000,"keys":{}}"#,
+        )
+        .expect("legacy stored ai config deserializes");
+        assert_eq!(legacy.triage_reasoning, ReasoningLevel::Auto);
+        assert_eq!(legacy.chat_reasoning, ReasoningLevel::Auto);
     }
 
     #[test]

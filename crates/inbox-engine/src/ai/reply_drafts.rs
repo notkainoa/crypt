@@ -4167,6 +4167,7 @@ pub async fn compose_from_notes(
         }),
         max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
         json_mode: false,
+        reasoning: Some(target.reasoning),
     };
 
     match crate::ai::provider::complete(target, &req, crate::ai::provider::DEFAULT_TIMEOUT).await {
@@ -5572,6 +5573,7 @@ mod tests {
             model: "gpt-5".into(),
             base_url: format!("http://{addr}"),
             api_key: Some(zeroize::Zeroizing::new("sk-test".into())),
+            reasoning: inbox_api::EffectiveReasoning::Medium,
         };
         let input = ComposeFromNotesInput {
             notes: "push launch to Thu 3pm; $4,800 cap w/ Priya; board deck".into(),

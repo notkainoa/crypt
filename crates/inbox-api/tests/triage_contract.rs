@@ -683,6 +683,8 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         provider: AiProviderId::OpenAi,
         triage_model: "gpt-5-mini".into(),
         chat_model: "gpt-5".into(),
+        triage_reasoning: ReasoningLevel::Low,
+        chat_reasoning: ReasoningLevel::High,
         custom_base_url: Some("https://proxy.example.test/v1".into()),
         auto_triage: false,
         daily_token_cap: 250_000,
@@ -694,7 +696,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
     };
     assert_eq!(round_trip(&custom_cfg), custom_cfg);
 
-    // Backwards-compatible deserialization of older AiConfigView JSON without Pass 3 fields.
+    // Backwards-compatible deserialization of older AiConfigView JSON without Pass 3 / reasoning fields.
     let legacy_cfg: AiConfigView = serde_json::from_str(
         r#"{"provider":"gemini","triage_model":"gemini-2.5-flash","chat_model":"gemini-2.5-pro","auto_triage":true,"daily_token_cap":150000,"daily_tokens_used":0,"key_source":"none"}"#,
     )
@@ -702,6 +704,8 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
     assert_eq!(legacy_cfg.personal_context, "");
     assert_eq!(legacy_cfg.catchup_scope, TriageCatchupScope::ActiveAnd14Days);
     assert!(legacy_cfg.disabled_accounts.is_empty());
+    assert_eq!(legacy_cfg.triage_reasoning, ReasoningLevel::Auto);
+    assert_eq!(legacy_cfg.chat_reasoning, ReasoningLevel::Auto);
 
     for ks in [KeySource::None, KeySource::Env, KeySource::Keychain] {
         assert_eq!(round_trip(&ks), ks);
@@ -716,6 +720,8 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         provider: Some(AiProviderId::Anthropic),
         triage_model: Some("claude-haiku-4-5".into()),
         chat_model: None,
+        triage_reasoning: Some(ReasoningLevel::Off),
+        chat_reasoning: Some(ReasoningLevel::High),
         custom_base_url: None,
         clear_custom_base_url: true,
         auto_triage: Some(true),

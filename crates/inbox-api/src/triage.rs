@@ -1329,6 +1329,690 @@ pub struct AiModelsList {
     pub error: Option<String>,
 }
 
+/// Configured reasoning / thinking effort for AI triage or chat calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningLevel {
+    /// Let Aplos choose automatically (Off/Low for fast triage, Medium for deeper chat).
+    #[default]
+    Auto,
+    /// Disable extended thinking where supported.
+    Off,
+    /// Light thinking budget.
+    Low,
+    /// Balanced thinking budget.
+    Medium,
+    /// Maximum thinking budget.
+    High,
+}
+
+impl ReasoningLevel {
+    pub const ALL: [ReasoningLevel; 5] = [
+        ReasoningLevel::Auto,
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::Medium,
+        ReasoningLevel::High,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            ReasoningLevel::Auto => "auto",
+            ReasoningLevel::Off => "off",
+            ReasoningLevel::Low => "low",
+            ReasoningLevel::Medium => "medium",
+            ReasoningLevel::High => "high",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(ReasoningLevel::Auto),
+            "off" | "none" => Some(ReasoningLevel::Off),
+            "low" => Some(ReasoningLevel::Low),
+            "medium" | "med" => Some(ReasoningLevel::Medium),
+            "high" => Some(ReasoningLevel::High),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ReasoningLevel::Auto => "Auto",
+            ReasoningLevel::Off => "Off",
+            ReasoningLevel::Low => "Low",
+            ReasoningLevel::Medium => "Medium",
+            ReasoningLevel::High => "High",
+        }
+    }
+}
+
+/// Which AI workload tier is running (`Triage` favors speed & low cost; `Chat` favors depth).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AiTaskTier {
+    Triage,
+    Chat,
+}
+
+/// Concrete reasoning effort sent to the model provider after resolving [`ReasoningLevel::Auto`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveReasoning {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl EffectiveReasoning {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            EffectiveReasoning::Off => "off",
+            EffectiveReasoning::Low => "low",
+            EffectiveReasoning::Medium => "medium",
+            EffectiveReasoning::High => "high",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            EffectiveReasoning::Off => "Off",
+            EffectiveReasoning::Low => "Low",
+            EffectiveReasoning::Medium => "Medium",
+            EffectiveReasoning::High => "High",
+        }
+    }
+}
+
+/// Returns `true` for reasoning-only models that cannot disable thinking completely
+/// (e.g., OpenAI o-series, Gemini 2.5/3 Pro, DeepSeek R1).
+pub fn model_requires_min_thinking(model_id: &str) -> bool {
+    let bare = model_id
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if bare.is_empty() {
+        return false;
+    }
+    // OpenAI o1 / o3 / o4 reasoning-only series.
+    let is_openai_o_series = bare == "o1"
+        || bare.starts_with("o1-")
+        || bare == "o3"
+        || bare.starts_with("o3-")
+        || bare == "o4"
+        || bare.starts_with("o4-");
+    // Gemini 2.5 Pro / Gemini 3+ Pro cannot turn thinking fully off (budget=0 is rejected).
+    let is_gemini_pro_thinking = bare.starts_with("gemini-")
+        && bare.contains("pro")
+        && (bare.starts_with("gemini-2.5-")
+            || bare.starts_with("gemini-3-")
+            || bare.starts_with("gemini-3."));
+    // DeepSeek R1 always reasons.
+    let is_deepseek_r1 = bare == "deepseek-r1" || bare.starts_with("deepseek-r1-");
+    is_openai_o_series || is_gemini_pro_thinking || is_deepseek_r1
+}
+
+/// Deterministic resolution shared by both UI and engine so `Auto` always reports and runs the
+/// exact same reasoning level:
+/// - **Triage `Auto`:** `Off` (or `Low` on models that cannot disable thinking fully).
+/// - **Chat `Auto`:** `Medium` (balanced depth & speed for multi-turn Q&A and drafting).
+pub fn effective_reasoning(
+    level: ReasoningLevel,
+    tier: AiTaskTier,
+    model_id: &str,
+) -> EffectiveReasoning {
+    match level {
+        ReasoningLevel::Auto => match tier {
+            AiTaskTier::Triage => {
+                if model_requires_min_thinking(model_id) {
+                    EffectiveReasoning::Low
+                } else {
+                    EffectiveReasoning::Off
+                }
+            }
+            AiTaskTier::Chat => EffectiveReasoning::Medium,
+        },
+        ReasoningLevel::Off => EffectiveReasoning::Off,
+        ReasoningLevel::Low => EffectiveReasoning::Low,
+        ReasoningLevel::Medium => EffectiveReasoning::Medium,
+        ReasoningLevel::High => EffectiveReasoning::High,
+    }
+}
+
+/// Compact UI label showing the resolved level when `Auto` is selected (e.g., `"Auto · Off"`,
+/// `"Auto · Low"`, `"Auto · Medium"`), or the explicit level name.
+pub fn reasoning_resolved_label(
+    level: ReasoningLevel,
+    tier: AiTaskTier,
+    model_id: &str,
+) -> String {
+    let eff = effective_reasoning(level, tier, model_id);
+    if level == ReasoningLevel::Auto {
+        format!("Auto · {}", eff.label())
+    } else {
+        eff.label().to_owned()
+    }
+}
+
+/// Parenthetical label form (e.g., `"Auto (Off)"`, `"Auto (Low)"`, `"Auto (Medium)"`).
+pub fn reasoning_paren_label(
+    level: ReasoningLevel,
+    tier: AiTaskTier,
+    model_id: &str,
+) -> String {
+    let eff = effective_reasoning(level, tier, model_id);
+    if level == ReasoningLevel::Auto {
+        format!("Auto ({})", eff.label())
+    } else {
+        eff.label().to_owned()
+    }
+}
+
+/// Quiet one-line explanation shown beneath the reasoning selector in `Settings → AI`.
+pub fn reasoning_description(
+    level: ReasoningLevel,
+    tier: AiTaskTier,
+    model_id: &str,
+) -> String {
+    let eff = effective_reasoning(level, tier, model_id);
+    match level {
+        ReasoningLevel::Auto => match (tier, eff) {
+            (AiTaskTier::Triage, EffectiveReasoning::Off) => {
+                "Auto · Off — keeps inbox sorting and summaries fast and low-cost.".to_owned()
+            }
+            (AiTaskTier::Triage, EffectiveReasoning::Low) => {
+                "Auto · Low — lowest thinking level this model supports for fast triage.".to_owned()
+            }
+            (AiTaskTier::Chat, _) => {
+                "Auto · Medium — balanced reasoning depth and speed for chat and drafts.".to_owned()
+            }
+            _ => format!("Auto · {}", eff.label()),
+        },
+        ReasoningLevel::Off => {
+            if model_requires_min_thinking(model_id) {
+                "Off — this model requires minimal thinking, so requests use its lowest level.".to_owned()
+            } else {
+                "Off — skips extended thinking for fastest responses and lowest cost.".to_owned()
+            }
+        }
+        ReasoningLevel::Low => "Low — light thinking budget for quick, grounded answers.".to_owned(),
+        ReasoningLevel::Medium => "Medium — balanced thinking depth for nuanced threads and drafts.".to_owned(),
+        ReasoningLevel::High => "High — deepest thinking budget for complex analysis (slower).".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Latest-per-family model deduplication
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ModelRank {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    /// 2 = stable, 1 = preview, 0 = exp / alpha / beta
+    stability: u8,
+    /// 1 = canonical alias (no date/snapshot suffix), 0 = dated/snapshot/variant
+    canonical: u8,
+    /// Numeric date / snapshot suffix (e.g. 20251001, 20250807, 002)
+    date_num: u32,
+    /// Provider `created_at` timestamp (tie-breaker)
+    created_at: i64,
+}
+
+fn parse_dotted_ver(tok: &str) -> Option<(u32, Option<u32>)> {
+    let mut parts = tok.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = match parts.next() {
+        Some(m) => Some(m.parse::<u32>().ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor))
+}
+
+fn is_yyyymmdd(tok: &str) -> Option<u32> {
+    if tok.len() == 8 && tok.bytes().all(|b| b.is_ascii_digit()) {
+        let n = tok.parse::<u32>().ok()?;
+        if (2020_0101..=2099_1231).contains(&n) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn parse_trailing_iso_date(tokens: &[&str]) -> Option<(usize, u32)> {
+    // Matches `YYYY-MM-DD` at end of tokens
+    if tokens.len() >= 3 {
+        let n = tokens.len();
+        let (y, m, d) = (tokens[n - 3], tokens[n - 2], tokens[n - 1]);
+        if y.len() == 4
+            && m.len() == 2
+            && d.len() == 2
+            && y.bytes().all(|b| b.is_ascii_digit())
+            && m.bytes().all(|b| b.is_ascii_digit())
+            && d.bytes().all(|b| b.is_ascii_digit())
+            && let (Ok(yv), Ok(mv), Ok(dv)) = (y.parse::<u32>(), m.parse::<u32>(), d.parse::<u32>())
+            && (2020..=2099).contains(&yv)
+            && (1..=12).contains(&mv)
+            && (1..=31).contains(&dv)
+        {
+            return Some((3, yv * 10_000 + mv * 100 + dv));
+        }
+    }
+    // Matches `MM-DD` (e.g. Gemini `05-20`, `03-25`) at end of tokens
+    if tokens.len() >= 2 {
+        let n = tokens.len();
+        let (m, d) = (tokens[n - 2], tokens[n - 1]);
+        if m.len() == 2
+            && d.len() == 2
+            && m.bytes().all(|b| b.is_ascii_digit())
+            && d.bytes().all(|b| b.is_ascii_digit())
+            && let (Ok(mv), Ok(dv)) = (m.parse::<u32>(), d.parse::<u32>())
+            && (1..=12).contains(&mv)
+            && (1..=31).contains(&dv)
+        {
+            return Some((2, mv * 100 + dv));
+        }
+    }
+    // Matches `YYYYMMDD` at end
+    if let Some(&last) = tokens.last() {
+        if let Some(d) = is_yyyymmdd(last) {
+            return Some((1, d));
+        }
+        // Matches 3-digit snapshot like `001`, `002` or 4-digit MMDD like `0613`
+        if (last.len() == 3 || last.len() == 4) && last.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(v) = last.parse::<u32>() {
+                return Some((1, v));
+            }
+        }
+    }
+    None
+}
+
+fn stability_score(lower: &str) -> u8 {
+    if lower.contains("-exp") || lower.contains("experimental") || lower.contains("-alpha") || lower.contains("-beta") {
+        0
+    } else if lower.contains("preview") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Extract `(family, rank)` for an Anthropic model id (without vendor prefix).
+fn classify_anthropic_model(id: &str, created_at: Option<i64>) -> (String, ModelRank) {
+    let lower = id.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("claude-").unwrap_or(&lower);
+    let mut tokens: Vec<&str> = rest.split('-').filter(|s| !s.is_empty()).collect();
+
+    let mut date_num = 0u32;
+    let mut is_dated = false;
+    if let Some((drop_n, d)) = parse_trailing_iso_date(&tokens) {
+        date_num = d;
+        is_dated = true;
+        tokens.truncate(tokens.len().saturating_sub(drop_n));
+    }
+
+    let mut major = 0u32;
+    let mut minor = 0u32;
+    let mut saw_major = false;
+    let mut saw_minor = false;
+    let mut family_parts: Vec<&str> = Vec::new();
+
+    for tok in &tokens {
+        if matches!(*tok, "latest" | "preview" | "exp" | "experimental") {
+            continue;
+        }
+        if let Some((a, b)) = parse_dotted_ver(tok) {
+            if !saw_major {
+                major = a;
+                saw_major = true;
+                if let Some(m) = b {
+                    minor = m;
+                    saw_minor = true;
+                }
+            } else if !saw_minor {
+                minor = a;
+                saw_minor = true;
+            }
+        } else {
+            family_parts.push(*tok);
+        }
+    }
+
+    let family = if family_parts.is_empty() {
+        "claude-legacy".to_owned()
+    } else {
+        family_parts.join("-")
+    };
+
+    let rank = ModelRank {
+        major,
+        minor,
+        patch: 0,
+        stability: stability_score(&lower),
+        canonical: u8::from(!is_dated),
+        date_num,
+        created_at: created_at.unwrap_or(0),
+    };
+    (family, rank)
+}
+
+/// Extract `(family, rank)` for a Gemini model id (without vendor prefix).
+fn classify_gemini_model(id: &str, created_at: Option<i64>) -> (String, ModelRank) {
+    let lower = id.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split('-').filter(|s| !s.is_empty()).collect();
+    let (date_num, is_dated) = match parse_trailing_iso_date(&tokens) {
+        Some((_, d)) => (d, true),
+        None => (0, false),
+    };
+    let is_latest_alias = lower.ends_with("-latest");
+
+    let (family, rest) = if let Some(r) = lower.strip_prefix("gemini-") {
+        let variant = if r.contains("flash-lite") {
+            "gemini-flash-lite"
+        } else if r.contains("flash") {
+            "gemini-flash"
+        } else if r.contains("pro") {
+            "gemini-pro"
+        } else if r.contains("ultra") {
+            "gemini-ultra"
+        } else if r.contains("nano") {
+            "gemini-nano"
+        } else {
+            "gemini-other"
+        };
+        (variant.to_owned(), r)
+    } else if let Some(r) = lower.strip_prefix("gemma-") {
+        ("gemma".to_owned(), r)
+    } else {
+        (lower.clone(), lower.as_str())
+    };
+
+    let mut major = 0u32;
+    let mut minor = 0u32;
+    let mut patch = 0u32;
+    for tok in rest.split('-') {
+        if let Some((a, b)) = parse_dotted_ver(tok) {
+            if major == 0 && a < 100 {
+                major = a;
+                minor = b.unwrap_or(0);
+                break;
+            }
+        }
+    }
+    // For Gemma models, prefer larger parameter count (e.g. `27b` > `12b` > `9b`) within same version.
+    if family == "gemma" {
+        for tok in rest.split('-') {
+            if let Some(num) = tok.strip_suffix('b').and_then(|n| n.parse::<u32>().ok()) {
+                patch = num;
+                break;
+            }
+        }
+    }
+
+    let rank = ModelRank {
+        major,
+        minor,
+        patch,
+        stability: stability_score(&lower),
+        canonical: u8::from(!is_dated && !is_latest_alias),
+        date_num,
+        created_at: created_at.unwrap_or(0),
+    };
+    (family, rank)
+}
+
+/// Extract `(family, rank)` for an OpenAI model id (without vendor prefix).
+fn classify_openai_model(id: &str, created_at: Option<i64>) -> (String, ModelRank) {
+    let lower = id.trim().to_ascii_lowercase();
+    let mut tokens: Vec<&str> = lower.split('-').filter(|s| !s.is_empty()).collect();
+    let (date_num, is_dated) = match parse_trailing_iso_date(&tokens) {
+        Some((drop_n, d)) => {
+            tokens.truncate(tokens.len().saturating_sub(drop_n));
+            (d, true)
+        }
+        None => (0, false),
+    };
+    let is_alias_variant = lower.contains("-chat-latest")
+        || lower.ends_with("-latest")
+        || lower.contains("-preview")
+        || lower.contains("-search-");
+
+    // o-series: `o1`, `o3`, `o4-mini`, `o3-pro`, etc.
+    if let Some(first) = tokens.first()
+        && first.len() >= 2
+        && first.starts_with('o')
+        && first.as_bytes()[1].is_ascii_digit()
+        && let Ok(ver) = first[1..].parse::<u32>()
+    {
+        let family = if tokens.iter().any(|&t| t == "pro") {
+            "o-pro"
+        } else if tokens.iter().any(|&t| t == "mini") {
+            "o-mini"
+        } else {
+            "o-full"
+        };
+        let rank = ModelRank {
+            major: ver,
+            minor: 0,
+            patch: 0,
+            stability: stability_score(&lower),
+            canonical: u8::from(!is_dated && !is_alias_variant),
+            date_num,
+            created_at: created_at.unwrap_or(0),
+        };
+        return (family.to_owned(), rank);
+    }
+
+    // gpt / chatgpt series
+    if lower.starts_with("gpt-") || lower.starts_with("chatgpt-") {
+        let family = if tokens.iter().any(|&t| t == "nano") {
+            "gpt-nano"
+        } else if tokens.iter().any(|&t| t == "mini") {
+            "gpt-mini"
+        } else if tokens.iter().any(|&t| t == "codex") {
+            "gpt-codex"
+        } else {
+            "gpt-flagship"
+        };
+        let mut major = 0u32;
+        let mut minor = 0u32;
+        let mut patch = 1u32;
+        if let Some(ver_tok) = tokens.get(1) {
+            if let Some(stripped) = ver_tok.strip_suffix('o') {
+                // `gpt-4o` ranks above `gpt-4` / `gpt-4-turbo`, below `gpt-4.1`
+                if let Some((a, b)) = parse_dotted_ver(stripped) {
+                    major = a;
+                    minor = b.unwrap_or(0);
+                    patch = 2;
+                }
+            } else if let Some((a, b)) = parse_dotted_ver(ver_tok) {
+                major = a;
+                minor = b.unwrap_or(0);
+                patch = if tokens.iter().any(|&t| t == "turbo") { 1 } else if major <= 4 && minor == 0 { 0 } else { 1 };
+            }
+        }
+        let is_chatgpt_alias = lower.starts_with("chatgpt-");
+        let rank = ModelRank {
+            major,
+            minor,
+            patch,
+            stability: stability_score(&lower),
+            canonical: u8::from(!is_dated && !is_alias_variant && !is_chatgpt_alias),
+            date_num,
+            created_at: created_at.unwrap_or(0),
+        };
+        return (family.to_owned(), rank);
+    }
+
+    // Fallback for any other OpenAI model: group by undating the id.
+    let family = if tokens.is_empty() { lower.clone() } else { tokens.join("-") };
+    let rank = ModelRank {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        stability: stability_score(&lower),
+        canonical: u8::from(!is_dated),
+        date_num,
+        created_at: created_at.unwrap_or(0),
+    };
+    (family, rank)
+}
+
+/// Generic classifier for third-party OpenRouter vendors (Meta, DeepSeek, Qwen, Mistral, xAI, etc.).
+fn classify_generic_model(id: &str, created_at: Option<i64>) -> (String, ModelRank) {
+    let lower = id.trim().to_ascii_lowercase();
+    let mut tokens: Vec<&str> = lower.split('-').filter(|s| !s.is_empty()).collect();
+    let (date_num, is_dated) = match parse_trailing_iso_date(&tokens) {
+        Some((drop_n, d)) => {
+            tokens.truncate(tokens.len().saturating_sub(drop_n));
+            (d, true)
+        }
+        None => (0, false),
+    };
+    let mut major = 0u32;
+    let mut minor = 0u32;
+    let mut saw_ver = false;
+    let mut family_parts: Vec<&str> = Vec::new();
+    for tok in &tokens {
+        let stripped_v = tok.strip_prefix('v').unwrap_or(tok);
+        if !saw_ver && let Some((a, b)) = parse_dotted_ver(stripped_v) && a < 100 {
+            major = a;
+            minor = b.unwrap_or(0);
+            saw_ver = true;
+            continue;
+        }
+        if matches!(*tok, "latest" | "preview" | "exp" | "beta") {
+            continue;
+        }
+        family_parts.push(*tok);
+    }
+    let family = if family_parts.is_empty() {
+        lower.clone()
+    } else {
+        family_parts.join("-")
+    };
+    let rank = ModelRank {
+        major,
+        minor,
+        patch: 0,
+        stability: stability_score(&lower),
+        canonical: u8::from(!is_dated && !lower.ends_with("-latest")),
+        date_num,
+        created_at: created_at.unwrap_or(0),
+    };
+    (family, rank)
+}
+
+fn classify_openrouter_model(id: &str, created_at: Option<i64>) -> (String, ModelRank) {
+    let lower = id.trim().to_ascii_lowercase();
+    let (without_tag, has_tag) = match lower.split_once(':') {
+        Some((base, _tag)) => (base, true),
+        None => (lower.as_str(), false),
+    };
+    let (vendor, model_part) = match without_tag.split_once('/') {
+        Some((v, m)) => (v, m),
+        None => ("", without_tag),
+    };
+    let (fam, mut rank) = match vendor {
+        "anthropic" => classify_anthropic_model(model_part, created_at),
+        "google" => classify_gemini_model(model_part, created_at),
+        "openai" => classify_openai_model(model_part, created_at),
+        "openrouter" => (
+            model_part.to_owned(),
+            ModelRank {
+                major: 0,
+                minor: 0,
+                patch: 0,
+                stability: 2,
+                canonical: 1,
+                date_num: 0,
+                created_at: created_at.unwrap_or(0),
+            },
+        ),
+        _ => classify_generic_model(model_part, created_at),
+    };
+    if has_tag {
+        rank.canonical = 0;
+    }
+    (format!("{vendor}/{fam}"), rank)
+}
+
+/// Group `all_models` by provider family and return `(latest_per_family, hidden_older_models)`:
+/// - Picks only the single highest-version model per family (Anthropic: `opus`, `sonnet`, `haiku`,
+///   `fable`, etc.; Gemini: `pro`, `flash`, `flash-lite`, etc.; OpenAI: `gpt-flagship`, `gpt-mini`,
+///   `gpt-nano`, `o-pro`, `o-full`, `o-mini`; OpenRouter: `(vendor, family)`).
+/// - Keeps all locally pulled Ollama models visible by default.
+/// - Always keeps any model listed in `currently_selected` visible in `latest_per_family` so the
+///   picker never hides the user's active selection.
+pub fn curated_latest_models(
+    provider: AiProviderId,
+    all_models: &[AiModelInfo],
+    currently_selected: &[&str],
+) -> (Vec<AiModelInfo>, Vec<AiModelInfo>) {
+    if matches!(provider, AiProviderId::Ollama | AiProviderId::OpenCode) || all_models.len() <= 1 {
+        return (all_models.to_vec(), Vec::new());
+    }
+
+    let mut best_by_family: std::collections::BTreeMap<String, (usize, ModelRank)> =
+        std::collections::BTreeMap::new();
+    for (idx, m) in all_models.iter().enumerate() {
+        let (family, rank) = match provider {
+            AiProviderId::Anthropic => classify_anthropic_model(&m.id, m.created_at),
+            AiProviderId::Gemini => classify_gemini_model(&m.id, m.created_at),
+            AiProviderId::OpenAi => classify_openai_model(&m.id, m.created_at),
+            AiProviderId::OpenRouter => classify_openrouter_model(&m.id, m.created_at),
+            AiProviderId::Ollama | AiProviderId::OpenCode => unreachable!(),
+        };
+        match best_by_family.get(&family) {
+            Some((best_idx, best_rank)) => {
+                let better = rank > *best_rank
+                    || (rank == *best_rank && m.id < all_models[*best_idx].id);
+                if better {
+                    best_by_family.insert(family, (idx, rank));
+                }
+            }
+            None => {
+                best_by_family.insert(family, (idx, rank));
+            }
+        }
+    }
+
+    let mut winner_indices: std::collections::BTreeSet<usize> =
+        best_by_family.values().map(|(idx, _)| *idx).collect();
+
+    // Always include the user's currently selected model(s) in the visible list.
+    for sel in currently_selected {
+        let sel = sel.trim();
+        if !sel.is_empty()
+            && let Some(idx) = all_models.iter().position(|m| m.id == sel)
+        {
+            winner_indices.insert(idx);
+        }
+    }
+
+    let mut visible = Vec::with_capacity(winner_indices.len());
+    let mut hidden = Vec::with_capacity(all_models.len().saturating_sub(winner_indices.len()));
+    for (idx, m) in all_models.iter().enumerate() {
+        if winner_indices.contains(&idx) {
+            visible.push(m.clone());
+        } else {
+            hidden.push(m.clone());
+        }
+    }
+    (visible, hidden)
+}
+
 /// Where the provider's key comes from. The key itself never travels back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1347,6 +2031,12 @@ pub struct AiConfigView {
     pub provider: AiProviderId,
     pub triage_model: String,
     pub chat_model: String,
+    /// Configured reasoning / thinking level for fast inbox triage (`Auto` resolves to Off or Low).
+    #[serde(default)]
+    pub triage_reasoning: ReasoningLevel,
+    /// Configured reasoning / thinking level for chat & reply drafting (`Auto` resolves to Medium).
+    #[serde(default)]
+    pub chat_reasoning: ReasoningLevel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_base_url: Option<String>,
     /// Triage new mail as it comes (off: only what the person asks).
@@ -1373,6 +2063,8 @@ impl Default for AiConfigView {
             provider,
             triage_model: provider.default_triage_model().to_owned(),
             chat_model: provider.default_chat_model().to_owned(),
+            triage_reasoning: ReasoningLevel::Auto,
+            chat_reasoning: ReasoningLevel::Auto,
             custom_base_url: None,
             auto_triage: true,
             daily_token_cap: DEFAULT_DAILY_TOKEN_CAP,
@@ -1394,6 +2086,10 @@ pub struct AiConfigPatch {
     pub triage_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_reasoning: Option<ReasoningLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_reasoning: Option<ReasoningLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_base_url: Option<String>,
     /// Drop the custom base URL (wins over `custom_base_url`).
@@ -1937,5 +2633,269 @@ mod tests {
         let row_back: ThreadTriageRow = serde_json::from_str(&row_json).unwrap();
         assert!(row_back.due_date_only);
         assert_eq!(row_back.due_date_ms, Some(wall_date.ms));
+    }
+
+    #[test]
+    fn reasoning_level_resolution_and_labels() {
+        // Serde & slug round-trip.
+        for lvl in ReasoningLevel::ALL {
+            assert_eq!(ReasoningLevel::from_slug(lvl.slug()), Some(lvl));
+            let json = serde_json::to_string(&lvl).unwrap();
+            assert_eq!(json, format!("\"{}\"", lvl.slug()));
+            let back: ReasoningLevel = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, lvl);
+        }
+        assert_eq!(ReasoningLevel::default(), ReasoningLevel::Auto);
+
+        // Triage Auto -> Off on standard models, Low on reasoning-only models.
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "gemini-2.5-flash"),
+            EffectiveReasoning::Off
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "claude-haiku-4-5"),
+            EffectiveReasoning::Off
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "gpt-5-mini"),
+            EffectiveReasoning::Off
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "gemini-2.5-pro"),
+            EffectiveReasoning::Low
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "gemini-3-pro"),
+            EffectiveReasoning::Low
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "o4-mini"),
+            EffectiveReasoning::Low
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "o3"),
+            EffectiveReasoning::Low
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "openai/o3-mini"),
+            EffectiveReasoning::Low
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Triage, "google/gemini-2.5-pro"),
+            EffectiveReasoning::Low
+        );
+
+        // Chat Auto -> Medium across models.
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Chat, "claude-sonnet-4-5"),
+            EffectiveReasoning::Medium
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Chat, "gemini-2.5-pro"),
+            EffectiveReasoning::Medium
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Auto, AiTaskTier::Chat, "gpt-5"),
+            EffectiveReasoning::Medium
+        );
+
+        // Explicit overrides win over Auto.
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::High, AiTaskTier::Triage, "gemini-2.5-flash"),
+            EffectiveReasoning::High
+        );
+        assert_eq!(
+            effective_reasoning(ReasoningLevel::Off, AiTaskTier::Chat, "claude-sonnet-4-5"),
+            EffectiveReasoning::Off
+        );
+
+        // Human-readable resolved labels.
+        assert_eq!(
+            reasoning_resolved_label(ReasoningLevel::Auto, AiTaskTier::Triage, "claude-haiku-4-5"),
+            "Auto · Off"
+        );
+        assert_eq!(
+            reasoning_resolved_label(ReasoningLevel::Auto, AiTaskTier::Triage, "o4-mini"),
+            "Auto · Low"
+        );
+        assert_eq!(
+            reasoning_resolved_label(ReasoningLevel::Auto, AiTaskTier::Chat, "claude-sonnet-4-5"),
+            "Auto · Medium"
+        );
+        assert_eq!(
+            reasoning_paren_label(ReasoningLevel::Auto, AiTaskTier::Triage, "gemini-2.5-flash"),
+            "Auto (Off)"
+        );
+        assert_eq!(
+            reasoning_paren_label(ReasoningLevel::Auto, AiTaskTier::Triage, "gemini-2.5-pro"),
+            "Auto (Low)"
+        );
+        assert_eq!(
+            reasoning_paren_label(ReasoningLevel::Auto, AiTaskTier::Chat, "gpt-5"),
+            "Auto (Medium)"
+        );
+        assert_eq!(
+            reasoning_resolved_label(ReasoningLevel::High, AiTaskTier::Chat, "gpt-5"),
+            "High"
+        );
+    }
+
+    #[test]
+    fn curated_latest_models_deduplicates_anthropic_families_including_fable() {
+        let mk = |id: &str, created: i64| AiModelInfo {
+            id: id.to_owned(),
+            display_name: None,
+            created_at: Some(created),
+            recommended_triage: false,
+            recommended_chat: false,
+        };
+        let all = vec![
+            mk("claude-opus-4-7", 1770000000),
+            mk("claude-opus-4-6-20260201", 1769000000),
+            mk("claude-opus-4-5-20251101", 1762000000),
+            mk("claude-opus-4-1", 1754000000),
+            mk("claude-opus-4-1-20250805", 1754000000),
+            mk("claude-3-opus-20240229", 1709000000),
+            mk("claude-sonnet-4-6", 1769500000),
+            mk("claude-sonnet-4-5-20250929", 1759100000),
+            mk("claude-sonnet-4-5", 1759100000),
+            mk("claude-3-7-sonnet-20250219", 1739900000),
+            mk("claude-3-5-sonnet-20241022", 1729550000),
+            mk("claude-3-5-sonnet-20240620", 1718840000),
+            mk("claude-haiku-4-5-20251001", 1759270000),
+            mk("claude-haiku-4-5", 1759270000),
+            mk("claude-3-5-haiku-20241022", 1729550000),
+            mk("claude-3-haiku-20240307", 1709760000),
+            mk("claude-fable-4-5", 1768000000),
+            mk("claude-fable-4-5-20260110", 1768000000),
+            mk("claude-fable-4-1-20251015", 1760500000),
+        ];
+
+        let (visible, hidden) = curated_latest_models(AiProviderId::Anthropic, &all, &[]);
+        let vis_ids: Vec<&str> = visible.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            vis_ids,
+            vec![
+                "claude-opus-4-7",
+                "claude-sonnet-4-6",
+                "claude-haiku-4-5",
+                "claude-fable-4-5",
+            ],
+            "expected strictly 1 latest per family (opus, sonnet, haiku, fable)"
+        );
+        assert_eq!(visible.len() + hidden.len(), all.len());
+        assert!(hidden.iter().any(|m| m.id == "claude-haiku-4-5-20251001"));
+        assert!(hidden.iter().any(|m| m.id == "claude-3-5-haiku-20241022"));
+        assert!(hidden.iter().any(|m| m.id == "claude-fable-4-1-20251015"));
+
+        // Currently selected older model is ALWAYS kept visible!
+        let (vis_with_sel, hid_with_sel) = curated_latest_models(
+            AiProviderId::Anthropic,
+            &all,
+            &["claude-3-5-sonnet-20241022"],
+        );
+        let vis_sel_ids: Vec<&str> = vis_with_sel.iter().map(|m| m.id.as_str()).collect();
+        assert!(vis_sel_ids.contains(&"claude-3-5-sonnet-20241022"));
+        assert!(vis_sel_ids.contains(&"claude-sonnet-4-6"));
+        assert!(!hid_with_sel.iter().any(|m| m.id == "claude-3-5-sonnet-20241022"));
+        assert_eq!(vis_with_sel.len(), 5);
+    }
+
+    #[test]
+    fn curated_latest_models_deduplicates_gemini_openai_openrouter_and_keeps_ollama() {
+        let mk = |id: &str, created: Option<i64>| AiModelInfo {
+            id: id.to_owned(),
+            display_name: None,
+            created_at: created,
+            recommended_triage: false,
+            recommended_chat: false,
+        };
+
+        // Gemini: 1 pro, 1 flash, 1 flash-lite
+        let gemini = vec![
+            mk("gemini-3-pro", None),
+            mk("gemini-2.5-pro", None),
+            mk("gemini-2.5-pro-preview-06-05", None),
+            mk("gemini-2.5-pro-exp-03-25", None),
+            mk("gemini-2.5-flash", None),
+            mk("gemini-2.5-flash-preview-05-20", None),
+            mk("gemini-2.0-flash", None),
+            mk("gemini-2.0-flash-001", None),
+            mk("gemini-2.5-flash-lite", None),
+            mk("gemini-2.0-flash-lite-001", None),
+        ];
+        let (g_vis, g_hid) = curated_latest_models(AiProviderId::Gemini, &gemini, &[]);
+        let g_ids: Vec<&str> = g_vis.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(g_ids, vec!["gemini-3-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"]);
+        assert_eq!(g_hid.len(), 7);
+
+        // OpenAI: gpt-flagship, gpt-mini, gpt-nano, o-pro, o-full, o-mini
+        let openai = vec![
+            mk("gpt-5", Some(1755000000)),
+            mk("gpt-5-2025-08-07", Some(1754500000)),
+            mk("gpt-4.1", Some(1744000000)),
+            mk("gpt-4o", Some(1720000000)),
+            mk("gpt-4o-2024-08-06", Some(1722900000)),
+            mk("gpt-5-mini", Some(1755000000)),
+            mk("gpt-5-mini-2025-08-07", Some(1754500000)),
+            mk("gpt-4.1-mini", Some(1744000000)),
+            mk("gpt-5-nano", Some(1755000000)),
+            mk("gpt-4.1-nano", Some(1744000000)),
+            mk("o3-pro", Some(1750000000)),
+            mk("o1-pro", Some(1740000000)),
+            mk("o3", Some(1745000000)),
+            mk("o3-2025-04-16", Some(1744800000)),
+            mk("o1", Some(1734000000)),
+            mk("o4-mini", Some(1745000000)),
+            mk("o3-mini", Some(1738000000)),
+        ];
+        let (o_vis, o_hid) = curated_latest_models(AiProviderId::OpenAi, &openai, &[]);
+        let o_ids: Vec<&str> = o_vis.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            o_ids,
+            vec!["gpt-5", "gpt-5-mini", "gpt-5-nano", "o3-pro", "o3", "o4-mini"]
+        );
+        assert_eq!(o_hid.len(), openai.len() - 6);
+
+        // OpenRouter: grouped by (vendor, family)
+        let openrouter = vec![
+            mk("openrouter/auto", Some(1700000000)),
+            mk("anthropic/claude-sonnet-4.5", Some(1759000000)),
+            mk("anthropic/claude-sonnet-4", Some(1747000000)),
+            mk("anthropic/claude-3.5-sonnet", Some(1729000000)),
+            mk("anthropic/claude-haiku-4.5", Some(1759200000)),
+            mk("anthropic/claude-3.5-haiku", Some(1729000000)),
+            mk("google/gemini-2.5-flash", Some(1750000000)),
+            mk("google/gemini-2.5-flash:free", Some(1750000000)),
+            mk("google/gemini-2.0-flash-001", Some(1739000000)),
+            mk("openai/gpt-5", Some(1755000000)),
+            mk("openai/gpt-4.1", Some(1744000000)),
+            mk("meta-llama/llama-3.3-70b-instruct", Some(1733000000)),
+            mk("meta-llama/llama-3.1-70b-instruct", Some(1721000000)),
+        ];
+        let (or_vis, or_hid) = curated_latest_models(AiProviderId::OpenRouter, &openrouter, &[]);
+        let or_ids: Vec<&str> = or_vis.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            or_ids,
+            vec![
+                "openrouter/auto",
+                "anthropic/claude-sonnet-4.5",
+                "anthropic/claude-haiku-4.5",
+                "google/gemini-2.5-flash",
+                "openai/gpt-5",
+                "meta-llama/llama-3.3-70b-instruct",
+            ]
+        );
+        assert_eq!(or_hid.len(), openrouter.len() - 6);
+
+        // Ollama: keeps all locally pulled models visible
+        let ollama = vec![
+            mk("llama3.2:latest", None),
+            mk("llama3.2:1b", None),
+            mk("qwen2.5:7b", None),
+        ];
+        let (oll_vis, oll_hid) = curated_latest_models(AiProviderId::Ollama, &ollama, &[]);
+        assert_eq!(oll_vis.len(), 3);
+        assert!(oll_hid.is_empty());
     }
 }
