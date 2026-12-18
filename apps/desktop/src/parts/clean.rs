@@ -46,9 +46,12 @@ fn act(k: &Kit, key: String, words: &'static str, event: Event) -> El {
             .px(8.0)
             .center()
             .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
-            .child(text(words).font(ty::META).color(i.muted).a11y_hidden())
+            .child(text(words).font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx)),
     )
 }
@@ -70,8 +73,8 @@ fn sender_row(k: &Kit, mail: &Mail, n: usize, g: &SenderGroup, screener: bool, a
     let when = mail.clock().list_date(g.latest_ms);
     let label = format!("{}, {count}{unread}, newest {}, {when}", g.name, crate::words::subject(&g.subject));
     use crate::parts::rows::column::{ROW_TEXT, SENDER_READ, SENDER_UNREAD};
-    let who = text(g.name.clone()).font(weight(ROW_TEXT, if g.unread > 0 { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink();
-    let subject = text(count).font(ROW_TEXT).color(i.text).truncate().shrink();
+    let who = text(g.name.clone()).font(weight(ROW_TEXT, if g.unread > 0 { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink().min_w(0.0);
+    let subject = text(count).font(ROW_TEXT).color(i.text).truncate().shrink().min_w(0.0);
     let preview = text(crate::words::subject(&g.subject)).font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0);
     let date = text(when).font(ty::META).color(i.faint).group_opacity(1.0, 0.0);
     let mut r = row()

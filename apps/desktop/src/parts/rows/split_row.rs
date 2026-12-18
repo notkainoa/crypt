@@ -32,6 +32,24 @@ const FILL_INSET: f32 = 2.0;
 /// The most of a preview a row's one line can show.
 const PREVIEW_CHARS: usize = 120;
 
+thread_local! {
+    /// The split list column's actual width this frame (`shell/split.rs` sets it before building
+    /// rows), so pill fitting uses the column's width rather than the full window's `f::width()`.
+    static PANE_W: std::cell::Cell<f32> = const { std::cell::Cell::new(340.0) };
+}
+
+/// Sets the split list column's width for this frame.
+pub fn set_pane_width(w: f32) {
+    if w.is_finite() && w > 0.0 {
+        PANE_W.set(w);
+    }
+}
+
+/// The split list column's width for this frame.
+pub fn pane_width() -> f32 {
+    PANE_W.get()
+}
+
 /// A row's height: 56 points (52 compact, 62 roomy), the two-line row's on a phone's width.
 pub fn row_height(d: Density) -> f32 {
     column::row_height(d, true)
@@ -123,7 +141,7 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         column::clean_preview(&s[..end]).into_owned()
     };
     let height = row_height(look.density);
-    let room = (f::width() - f::text_x() - f::end()).max(0.0);
+    let room = (pane_width() - f::text_x() - f::end()).max(0.0);
     let plan = action_pill::plan(mail, t, look, false).fit(look, room);
     let lead_copy = super::lead_of(mail, t, false);
     // Its account's word where several are in view, its marks (omitting sign-in if promoted to pill),

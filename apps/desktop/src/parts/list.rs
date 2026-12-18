@@ -128,7 +128,8 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             let r = if look.split {
                 // Split view's row, and whether its conversation is the one beside the list.
                 let beside = mail.split_key() == Some(&t.key);
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
+                let split_step = (split_row::pane_width() / 24.0).round() as i32;
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
             } else {
                 memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage), || column::thread_row::<S>(k, mail, t, look, state))
             };
@@ -977,7 +978,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         .virtual_rows_version((
             mail.list().version,
             look,
-            (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits(), crate::parts::rows::action_pill::tier(look)),
+            (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits(), crate::parts::rows::action_pill::tier(look), (split_row::pane_width() / 24.0).round() as i32),
             mail.directory().row_meta_rev,
             mail.pick_rev(),
             mail.snooze_rev(),

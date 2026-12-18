@@ -258,7 +258,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-fn scope_chip<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState, key: &str) -> El {
+fn scope_chip<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState, key: &str, max_w: f32) -> El {
     let i = theme::ink(k.dark);
     let label = scope_label(mail, &state.scope);
     let open_key = mail.shown_key().cloned();
@@ -272,6 +272,9 @@ fn scope_chip<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState,
         .px(9.0)
         .gap(5.0)
         .center_y()
+        .min_w(0.0)
+        .shrink()
+        .max_w(max_w.max(160.0))
         .radius(13.0)
         .fill(i.chip)
         .border(1.0, i.rule)
@@ -285,7 +288,7 @@ fn scope_chip<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState,
             AiChatScope::FollowOpen(_) => i.text,
             _ => i.muted,
         }).a11y_hidden())
-        .child(text(label).font(ty::META).color(i.text).truncate().max_w(210.0).a11y_hidden())
+        .child(text(label).font(ty::META).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
         .child(icon(&icons::CHEVRON_DOWN, 10.0).color(i.muted).a11y_hidden())
         .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
             let mut menu = PopupMenu::new();
@@ -530,6 +533,7 @@ fn icon_btn<S: UnifiedHost>(
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)
         .press(i.pressed)
+        .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(glyph, 14.0).color(i.muted).group_color(i.text).a11y_hidden())
@@ -653,6 +657,9 @@ fn small_badge(k: &Kit, label: &str, accent: bool) -> El {
         .h(19.0)
         .px(6.0)
         .center()
+        .min_w(0.0)
+        .shrink()
+        .max_w(112.0)
         .radius(5.0)
         .fill(i.chip)
         .border(1.0, if accent { i.accent.alpha(0.35) } else { i.rule })
@@ -660,6 +667,9 @@ fn small_badge(k: &Kit, label: &str, accent: bool) -> El {
             text(label.to_owned())
                 .font(ty::KEY)
                 .color(if accent { i.accent } else { i.muted })
+                .truncate()
+                .shrink()
+                .min_w(0.0)
                 .a11y_hidden(),
         )
 }
@@ -780,6 +790,7 @@ fn search_header<S: UnifiedHost>(
             .focus_ring(2.0, 1.0, i.accent)
             .hover(i.hover)
             .press(i.pressed)
+            .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(icon(&icons::CLOSE, 13.0).color(i.faint).group_color(i.text).a11y_hidden())
@@ -802,6 +813,7 @@ fn search_header<S: UnifiedHost>(
             .focus_ring(2.0, 1.0, i.accent)
             .hover(i.hover)
             .press(i.pressed)
+            .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(icon(&icons::CLOSE, 13.0).color(i.faint).group_color(i.text).a11y_hidden())
@@ -866,6 +878,7 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
             .focus_ring(2.0, 1.0, i.accent)
             .hover(i.hover)
             .press(i.pressed)
+            .hover_group()
             .cursor(rune::Cursor::Pointer)
             .child(text("Resume").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
             .child(icon(&icons::CHEVRON_RIGHT, 9.5).color(i.faint).group_color(i.text).a11y_hidden())
@@ -905,6 +918,7 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
 
             let line1 = row()
                 .w_full()
+                .pr(if !touch && time_el.is_none() { 26.0 } else { 0.0 })
                 .gap(10.0)
                 .center_y()
                 .child(
@@ -1451,9 +1465,10 @@ fn chat_header<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState) -> El {
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)
         .press(i.pressed)
+        .hover_group()
         .cursor(rune::Cursor::Pointer)
-        .child(icon(&icons::BACK, 13.0).color(i.muted).a11y_hidden())
-        .child(text("Search").font(ty::META).color(i.muted).a11y_hidden())
+        .child(icon(&icons::BACK, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .child(text("Search").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
         .on_press_tx(|s: &mut S, tx: &mut Tx| {
             s.unified_mut().switch_to_search();
             tx.focus(SEARCH_INPUT_KEY, true);
@@ -1753,6 +1768,7 @@ fn proposal_card<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, proposal:
                 .w_full()
                 .gap(6.0)
                 .justify_end()
+                .flex_wrap()
                 .child(k.interactive(cancel_btn))
                 .child(k.interactive(run_btn)),
         );
@@ -1831,6 +1847,8 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState) -> 
             .key("unified-stream-step")
             .role("button")
             .label(step.to_owned())
+            .w_full()
+            .min_w(0.0)
             .h(26.0)
             .px(8.0)
             .gap(6.0)
@@ -1840,7 +1858,7 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState) -> 
             .hover(i.hover)
             .cursor(rune::Cursor::Pointer)
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent).a11y_hidden())
-            .child(text(step.to_owned()).font(ty::META).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
+            .child(text(step.to_owned()).font(ty::META).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
             .children((step_count > 1).then(|| {
                 text(format!("{step_count} steps")).font(ty::KEY).color(i.faint).a11y_hidden()
             }))
@@ -1939,7 +1957,7 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState) -> 
 }
 
 /// Docked bottom composer + always-visible scope chip (sibling OUTSIDE `chat-scroll`, zero blur).
-fn chat_composer_dock<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState, chat_edit: &TextEdit) -> El {
+fn chat_composer_dock<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState, chat_edit: &TextEdit, width_pt: f32) -> El {
     let i = theme::ink(k.dark);
     let streaming = state.is_streaming();
     let has_text = !chat_edit.text.trim().is_empty();
@@ -1999,6 +2017,7 @@ fn chat_composer_dock<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSideb
                 .py(5.0)
                 .gap(6.0)
                 .center_y()
+                .flex_wrap()
                 .radius(8.0)
                 .fill(i.page)
                 .border(1.0, i.rule)
@@ -2009,10 +2028,9 @@ fn chat_composer_dock<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSideb
                         .truncate()
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0),
+                        .min_w(100.0),
                 )
-                .child(k.interactive(switch_btn))
-                .child(k.interactive(new_btn)),
+                .child(row().gap(4.0).center_y().child(k.interactive(switch_btn)).child(k.interactive(new_btn))),
         );
     }
 
@@ -2045,7 +2063,7 @@ fn chat_composer_dock<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSideb
             .w_full()
             .center_y()
             .justify_between()
-            .child(scope_chip::<S>(k, mail, state, "unified-scope-chat")),
+            .child(scope_chip::<S>(k, mail, state, "unified-scope-chat", width_pt - 24.0)),
     );
 
     // Multi-line composer (`Enter` sends, `Shift+Enter` newline, `Esc` unwind ladder)
@@ -2168,6 +2186,7 @@ pub fn view<S: UnifiedHost>(
     state: &UnifiedSidebarState,
     search_edit: &TextEdit,
     chat_edit: &TextEdit,
+    width_pt: f32,
     overlay: bool,
 ) -> El {
     let i = theme::ink(k.dark);
@@ -2281,7 +2300,7 @@ pub fn view<S: UnifiedHost>(
                 .children(state.history_open.then(|| history_drawer::<S>(k, mail, state)))
                 .child(k.scroll_bar(scroll))
                 .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden())
-                .child(chat_composer_dock::<S>(k, mail, state, chat_edit))
+                .child(chat_composer_dock::<S>(k, mail, state, chat_edit, width_pt))
         }
     };
 
@@ -2292,7 +2311,7 @@ pub fn view<S: UnifiedHost>(
         .key(SIDEBAR_KEY)
         .role("complementary")
         .label("Search, commands, and AI chat")
-        .w(state.width_pt)
+        .w(width_pt)
         .h_full()
         .min_h(0.0)
         .radius(radius)
@@ -2300,17 +2319,20 @@ pub fn view<S: UnifiedHost>(
         .border(1.0, if overlay { i.edge } else { i.tray_edge })
         .clip_rounded(radius)
         .transition(rune::Transition::none())
+        .on_press(|_: &mut S| {})
         .child(col().w_full().h_full().min_h(0.0).fill(tray_bg).child(inner));
 
     if overlay {
         return k.elevate(surface, &k.elevation.overlay);
     }
 
-    // Left-edge drag resize handle (docked mode only)
+    // Left-edge drag resize handle positioned cleanly over the gutter seam (`-4..+4pt`) so the
+    // sidebar fits its exact `width_pt` slot without clipping 8pt off the right edge.
     let handle = el()
         .key(RESIZE_KEY)
         .role("separator")
         .label("Resize AI sidebar")
+        .absolute(-4.0, 0.0)
         .w(8.0)
         .h_full()
         .cursor(rune::Cursor::ResizeColumn)
@@ -2333,13 +2355,14 @@ pub fn view<S: UnifiedHost>(
             tx.instant();
         });
 
-    row()
+    el()
         .key("unified-docked-wrap")
+        .w(width_pt)
         .h_full()
         .min_h(0.0)
         .transition(rune::Transition::none())
-        .child(handle)
         .child(surface)
+        .child(handle)
 }
 
 #[cfg(test)]

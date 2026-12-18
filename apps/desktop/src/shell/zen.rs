@@ -1230,9 +1230,16 @@ fn newsletters_header_strip(k: &Kit, mail: &Mail) -> Option<El> {
             .px(8.0)
             .center_y()
             .radius(theme::craft::CELL)
+            .fill(i.well)
             .border(1.0, i.rule)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text(sort_label).font(ty::META).color(i.muted).a11y_hidden())
+            .child(text(sort_label).font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
             .on_press_tx(|s: &mut App, tx: &mut Tx| {
                 s.mail.newsletters.cycle_sort();
                 tx.wake_at(tx.clock());
@@ -1245,11 +1252,17 @@ fn newsletters_header_strip(k: &Kit, mail: &Mail) -> Option<El> {
         .center_y()
         .justify_between()
         .gap(8.0)
+        .flex_wrap()
         .child(
             row()
                 .gap(8.0)
                 .center_y()
-                .child(text("Newsletters").font(weight(ty::UI, 600.0)).color(i.text))
+                .min_w(0.0)
+                .shrink()
+                .flex_wrap()
+                .child(icon(&icons::NEWSLETTERS, 14.0).color(i.muted).a11y_hidden())
+                .child(text("Newsletters").font(weight(ty::META, 600.0)).color(i.text))
+                .child(text("·").font(ty::META).color(i.faint).a11y_hidden())
                 .child(text(summary_text).font(ty::META).color(i.muted)),
         )
         .child(sort_btn);
@@ -1269,9 +1282,13 @@ fn newsletters_header_strip(k: &Kit, mail: &Mail) -> Option<El> {
             .pr(6.0)
             .gap(6.0)
             .center_y()
+            .min_w(0.0)
+            .shrink()
+            .max_w(280.0)
             .radius(theme::craft::CELL)
             .fill(i.chip)
-            .child(text(display.clone()).font(ty::META).color(i.text))
+            .border(1.0, i.rule)
+            .child(text(display.clone()).font(ty::META).color(i.text).truncate().shrink().min_w(0.0))
             .child(text(cadence).font(ty::META).color(i.faint));
         if !unsubbed && let Some(tk) = target {
             let sk = sender_key.clone();
@@ -1285,9 +1302,16 @@ fn newsletters_header_strip(k: &Kit, mail: &Mail) -> Option<El> {
                     .px(6.0)
                     .center_y()
                     .radius(4.0)
+                    .fill(i.page)
                     .border(1.0, i.rule)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover(i.hover)
+                    .press(i.pressed)
+                    .hover_group()
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                     .cursor(rune::Cursor::Pointer)
-                    .child(text("Unsubscribe").font(ty::META).color(i.muted).a11y_hidden())
+                    .child(text("Unsubscribe").font(ty::KEY).color(i.muted).group_color(i.text).a11y_hidden())
                     .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                         if let Some(plan) = s.mail.newsletters.begin_unsubscribe_group(&g_clone) {
                             let mut act = inbox_api::SuggestedAction::new(
@@ -1304,26 +1328,34 @@ fn newsletters_header_strip(k: &Kit, mail: &Mail) -> Option<El> {
             );
             pill = pill.child(unsub_btn);
         } else if unsubbed {
-            pill = pill.child(text("Unsubscribed").font(ty::META).color(i.faint));
+            pill = pill.child(text("Unsubscribed").font(ty::KEY).color(i.faint));
         }
         chips = chips.child(pill);
     }
 
+    let tray = col()
+        .key("newsletters-header-tray")
+        .w_full()
+        .py(8.0)
+        .pl((f::text_x() - f::inset()).max(10.0))
+        .pr(10.0)
+        .gap(7.0)
+        .radius(theme::depth::row())
+        .fill(i.tray)
+        .border(1.0, i.rule)
+        .child(top)
+        .child(chips);
+
     Some(
-        col()
+        row()
             .key("newsletters-header-strip")
+            .role("region")
+            .label("Newsletters")
             .w_full()
-            .fill(i.page)
-            .child(
-                col()
-                    .w_full()
-                    .px(f::inset())
-                    .py(10.0)
-                    .gap(8.0)
-                    .child(top)
-                    .child(chips),
-            )
-            .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden()),
+            .px(f::inset())
+            .pt(f::inset())
+            .child(tray)
+            .transition(rune::Transition::none()),
     )
 }
 

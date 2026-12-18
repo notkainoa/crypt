@@ -441,7 +441,7 @@ fn card_row(k: &Kit, key: &str, label: &str, desc: Option<&str>, control: El, st
             .child(label_col)
             .child(control);
     }
-    row()
+    let mut r = row()
         .key(key.to_owned())
         .role("presentation")
         .w_full()
@@ -452,7 +452,11 @@ fn card_row(k: &Kit, key: &str, label: &str, desc: Option<&str>, control: El, st
         .center_y()
         .justify_between()
         .child(label_col)
-        .child(control)
+        .child(control);
+    if stack_on_phone {
+        r = r.flex_wrap();
+    }
+    r
 }
 
 /// Minimal pill toggle switch styled with Aplos Mail's accent + Detent well and spring motion.
@@ -1313,6 +1317,7 @@ fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Op
         return Some(
             row()
                 .key("ai-key-notice")
+                .w_full()
                 .gap(6.0)
                 .center_y()
                 .child(el().size(6.0, 6.0).radius(3.0).fill(if is_err { k.c.danger.fg } else { i.accent }).a11y_hidden())
@@ -1321,7 +1326,10 @@ fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Op
                         .font(ty::META)
                         .color(if is_err { k.c.danger.fg } else { i.muted })
                         .role(if is_err { "alert" } else { "status" })
-                        .wrap(),
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
                 ),
         );
     }
@@ -1330,10 +1338,11 @@ fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Op
         return Some(
             row()
                 .key("ai-fault-status")
+                .w_full()
                 .gap(6.0)
                 .center_y()
                 .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.danger.fg).a11y_hidden())
-                .child(text(msg).font(ty::META).color(k.c.danger.fg).role("alert").wrap()),
+                .child(text(msg).font(ty::META).color(k.c.danger.fg).role("alert").wrap().grow(1.0).shrink().min_w(0.0)),
         );
     }
     if let Some(res) = mail.ai.test.as_ref().filter(|t| t.provider == provider) {
@@ -1345,10 +1354,11 @@ fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Op
         return Some(
             row()
                 .key("ai-test-status")
+                .w_full()
                 .gap(6.0)
                 .center_y()
                 .child(el().size(6.0, 6.0).radius(3.0).fill(if res.ok { i.accent } else { k.c.danger.fg }).a11y_hidden())
-                .child(text(line).font(ty::META).color(if res.ok { i.muted } else { k.c.danger.fg }).wrap()),
+                .child(text(line).font(ty::META).color(if res.ok { i.muted } else { k.c.danger.fg }).wrap().grow(1.0).shrink().min_w(0.0)),
         );
     }
     None
@@ -1403,7 +1413,7 @@ fn ai_popup_button<S: AiSettingsHost>(
         .key(anchor.clone())
         .role("button")
         .label(format!("{a11y_label}: {shown}"))
-        .min_w(196.0)
+        .min_w(168.0)
         .max_w(260.0)
         .h(32.0)
         .px(10.0)
@@ -1533,17 +1543,18 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     .gap(12.0)
                     .center_y()
                     .justify_between()
+                    .flex_wrap()
                     .child(
                         col()
                             .grow(1.0)
                             .shrink()
-                            .min_w(0.0)
+                            .min_w(140.0)
                             .gap(2.0)
                             .child(text("API key").font(ty::CONTROL).color(i.text))
                             .child(text(key_status_line).key("ai-key-source").font(ty::META).color(i.muted)),
                     )
                     .children((!show_editor).then(|| {
-                        let mut acts = row().gap(6.0).center_y();
+                        let mut acts = row().gap(6.0).center_y().flex_wrap();
                         acts = acts.child(ai_button::<S>(
                             k,
                             "ai-key-test",
@@ -1640,6 +1651,31 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             if !key_revealed {
                 key_input = key_input.secure();
             }
+            let reveal_label = if key_revealed { "Hide" } else { "Show" };
+            let reveal_btn = k.interactive(
+                row()
+                    .key("ai-key-reveal")
+                    .role("button")
+                    .label(reveal_label)
+                    .h(22.0)
+                    .px(7.0)
+                    .center()
+                    .radius(5.0)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover(i.hover)
+                    .press(i.pressed)
+                    .hover_group()
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(text(reveal_label).font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
+                    .on_press_tx(|_s: &mut S, _tx: &mut Tx| {
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.key_revealed = !u.key_revealed;
+                        });
+                    }),
+            );
             let input_box = theme::craft::well(
                 row()
                     .key("ai-key-well")
@@ -1647,25 +1683,12 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     .min_w(160.0)
                     .h(32.0)
                     .pl(10.0)
-                    .pr(6.0)
+                    .pr(5.0)
                     .gap(6.0)
                     .center_y()
                     .radius(theme::craft::WELL)
                     .child(key_input)
-                    .child(ai_button::<S>(
-                        k,
-                        "ai-key-reveal",
-                        if key_revealed { "Hide" } else { "Show" },
-                        false,
-                        false,
-                        false,
-                        |_s, _tx| {
-                            AI_UI.with(|u| {
-                                let mut u = u.borrow_mut();
-                                u.key_revealed = !u.key_revealed;
-                            });
-                        },
-                    )),
+                    .child(reveal_btn),
                 k.dark,
             );
             let save_btn = ai_button::<S>(
@@ -1788,6 +1811,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     .w_full()
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .child(url_well)
                     .child(ai_button::<S>(
                         k,
@@ -1888,6 +1912,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 .gap(12.0)
                 .center_y()
                 .justify_between()
+                .flex_wrap()
                 .child(
                     text(models_status_text)
                         .font(ty::META)
@@ -1895,7 +1920,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                         .wrap()
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0),
+                        .min_w(160.0),
                 )
                 .child(ai_button::<S>(
                     k,
@@ -1997,6 +2022,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     .py(10.0)
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .child(well)
                     .child(ai_button::<S>(k, "ai-custom-triage-cancel", "Cancel", false, false, false, |_s, _tx| {
                         AI_UI.with(|u| {
@@ -2103,6 +2129,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     .py(10.0)
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .child(well)
                     .child(ai_button::<S>(k, "ai-custom-chat-cancel", "Cancel", false, false, false, |_s, _tx| {
                         AI_UI.with(|u| {
@@ -2326,7 +2353,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     } else {
         0.0
     };
-    let bar_w = (content_w - 64.0).clamp(160.0, 560.0);
+    let bar_w = (content_w - 34.0).max(120.0);
 
     let mut coverage_row = col()
         .key("ai-triage-coverage")
@@ -2340,6 +2367,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 .gap(8.0)
                 .center_y()
                 .justify_between()
+                .flex_wrap()
                 .child(text("Inbox triage coverage").font(ty::CONTROL).color(i.text))
                 .child(
                     text(coverage_headline)
@@ -2392,7 +2420,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     for (idx, opt) in TriageCatchupScope::ALL.into_iter().enumerate() {
         let on = opt == scope;
         let opt_label = opt.label();
-        let mut chip = row()
+        let chip = row()
             .key(format!("ai-scope-{}", idx))
             .role("radio")
             .label(opt_label.to_owned())
@@ -2422,12 +2450,12 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     tx,
                 );
             });
-        chip = if on {
-            chip.fill(i.chosen).border(1.0, i.chosen_edge)
+        let chip = if on {
+            k.interactive_with(chip.fill(i.chosen).border(1.0, i.chosen_edge), rune::Color::TRANSPARENT, i.pressed)
         } else {
-            chip.fill(i.page).border(1.0, i.rule).hover(i.hover)
+            k.interactive(chip.fill(i.page).border(1.0, i.rule).hover(i.hover))
         };
-        scope_pills = scope_pills.child(k.interactive(chip));
+        scope_pills = scope_pills.child(chip);
     }
     let scope_preview = format!(
         "Scope: {} — {} threads ({} untriaged)",
@@ -2489,7 +2517,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 s.send(Event::RunTriageInbox(TriageRunMode::CatchUp), tx);
             },
         ),
-        false,
+        true,
     );
 
     let retriage_label = if triage_running && active_mode == Some(TriageRunMode::RetriageAll) {
@@ -2523,7 +2551,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 s.send(Event::RunTriageInbox(TriageRunMode::RetriageAll), tx);
             },
         ),
-        false,
+        true,
     );
 
     // ── Daily Token Budget Row ───────────────────────────────────────────────────────────────
@@ -2565,11 +2593,12 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 .gap(12.0)
                 .center_y()
                 .justify_between()
+                .flex_wrap()
                 .child(
                     col()
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0)
+                        .min_w(160.0)
                         .gap(2.0)
                         .child(text("Daily token budget").font(ty::CONTROL).color(i.text))
                         .child(
@@ -2752,6 +2781,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     .gap(12.0)
                     .center_y()
                     .justify_between()
+                    .flex_wrap()
                     .child(
                         text(count_line)
                             .key("ai-personal-context-count")
@@ -2862,23 +2892,28 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                         .gap(12.0)
                         .center_y()
                         .justify_between()
+                        .flex_wrap()
                         .child(
                             col()
                                 .grow(1.0)
                                 .shrink()
-                                .min_w(0.0)
+                                .min_w(140.0)
                                 .gap(2.0)
                                 .child(
                                     text(rule.sender.clone())
                                         .font(ty::CONTROL)
                                         .color(i.text)
-                                        .truncate(),
+                                        .truncate()
+                                        .w_full()
+                                        .min_w(0.0),
                                 )
                                 .child(
                                     text(sub)
                                         .font(ty::META)
                                         .color(i.muted)
-                                        .truncate(),
+                                        .truncate()
+                                        .w_full()
+                                        .min_w(0.0),
                                 ),
                         )
                         .child(
@@ -3548,6 +3583,7 @@ fn modal_close_button<S: Host>(k: &Kit) -> El {
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)
         .press(i.pressed)
+        .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&icons::CLOSE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
@@ -3665,6 +3701,7 @@ fn full_settings_modal<S: AiSettingsHost>(
             .focus_ring(2.0, 1.0, i.accent)
             .hover(i.hover)
             .press(i.pressed)
+            .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(icon(&icons::BACK, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
@@ -4290,6 +4327,7 @@ fn close_button<S: Host>(k: &Kit) -> El {
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)
         .press(i.pressed)
+        .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&icons::CLOSE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())

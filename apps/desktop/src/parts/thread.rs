@@ -4360,7 +4360,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .key("reply-bar-back")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .radius(CARD_R)
-            .fill(i.page.alpha(if k.dark { 0.375 } else { 0.58 }))
+            .fill(i.page.alpha(if k.dark { 0.375 } else { 0.72 }))
             .backdrop_blur(FROST_BLUR)
             .stuck_reveal(16.0)
             .a11y_hidden();
@@ -4369,6 +4369,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .radius(CARD_R)
             .fill(i.well)
+            .border(1.0, i.rule)
             .stuck_reveal(16.0)
             .a11y_hidden();
         let (slot, _) = card_slot(look);
@@ -4393,7 +4394,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .key("reply-well-back")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .radius(CARD_R)
-            .fill(i.page.alpha(if k.dark { 0.53 } else { 0.68 }))
+            .fill(i.page.alpha(if k.dark { 0.53 } else { 0.76 }))
             .backdrop_blur(FROST_BLUR)
             .a11y_hidden();
         let well = col()

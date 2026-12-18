@@ -122,7 +122,7 @@ fn nav_row(k: &Kit, key: String, lead: El, label: &str, current: bool, trailing:
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(row().key("lead").size(18.0, 18.0).center().child(lead).a11y_hidden())
-        .child(text(label.to_owned()).key("label").font(ty::NAV).color(i.text).truncate().grow(1.0).shrink().a11y_hidden())
+        .child(text(label.to_owned()).key("label").font(ty::NAV).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
         .children(trailing);
     if current {
         r = r.checked(true);

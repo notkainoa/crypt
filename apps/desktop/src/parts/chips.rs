@@ -498,6 +498,7 @@ pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
         return Vec::new();
     }
     let i = theme::ink(k.dark);
+    let chip_max_w = (crate::parts::thread::pane() - 180.0).clamp(160.0, 260.0);
     let mut out = Vec::with_capacity(items.len());
 
     for (n, item) in items.into_iter().enumerate() {
@@ -536,7 +537,9 @@ pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .max_w(280.0);
+            .min_w(0.0)
+            .shrink()
+            .max_w(chip_max_w);
 
         if let Some(h) = hint {
             b = b
@@ -548,7 +551,8 @@ pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
         }
 
         if let Some(glyph) = action_icon(a.kind) {
-            b = b.child(icon(glyph, 13.5).color(i.muted).a11y_hidden());
+            let icon_color = if a.emphasis == ActionEmphasis::Danger { k.c.danger.fg } else { i.muted };
+            b = b.child(icon(glyph, 13.5).color(icon_color).a11y_hidden());
         }
 
         let font = if a.emphasis == ActionEmphasis::Primary {

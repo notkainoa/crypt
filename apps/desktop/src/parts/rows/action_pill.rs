@@ -352,6 +352,9 @@ pub fn gate(mail: &Mail, t: &Summary) -> u64 {
                 flags |= 1u64 << (16 + idx);
             }
         }
+        if r.waiting_overdue && mail.ai.is_action_in_flight(&t.key, "waiting-followup") {
+            flags |= 1u64 << 24;
+        }
     }
     flags
 }
@@ -410,9 +413,10 @@ fn build<S: Host>(k: &Kit, key: &Key, p: &Pill, tier: Tier, height: f32, state: 
         b = b.shortcut_hint(sc.to_owned());
     }
     let b = if p.primary {
-        // A keycap: the one hard point of shadow. On a picked row's fill it keeps its own face.
+        // A keycap: the one hard point of shadow. In dark mode `i.chosen` already lifts cleanly
+        // above `i.selected`; in light mode `i.page` keeps a crisp face on a picked row's fill.
         let b = theme::craft::keycap(b, k.dark);
-        if state == RowState::Selected { b.fill(i.page) } else { b }
+        if !k.dark && state == RowState::Selected { b.fill(i.page) } else { b }
     } else {
         b.border(1.0, i.rule)
     };

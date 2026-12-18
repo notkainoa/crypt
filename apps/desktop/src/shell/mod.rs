@@ -50,8 +50,9 @@ pub fn trailing_sidebar_layout(avail_w: f32, open: bool, requested_w: f32) -> Tr
         let mail_w = (avail_w - sidebar_w - gutter).max(0.0);
         TrailingSidebarLayout { docked: true, sidebar_w, mail_w }
     } else {
-        let max_overlay = (avail_w - 32.0).max(UNIFIED_MIN_W).min(440.0);
-        let sidebar_w = requested_w.clamp(UNIFIED_MIN_W, max_overlay).round();
+        let min_overlay = UNIFIED_MIN_W.min((avail_w - 16.0).max(240.0));
+        let max_overlay = (avail_w - 32.0).max(min_overlay).min(440.0);
+        let sidebar_w = requested_w.clamp(min_overlay, max_overlay).round();
         TrailingSidebarLayout { docked: false, sidebar_w, mail_w: avail_w }
     }
 }
@@ -110,6 +111,11 @@ pub fn mount_trailing_sidebar(
                 .pb(gutter)
                 .items_end()
                 .transition(rune::Transition::none())
+                .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    s.mail.unified_chat.open = false;
+                    s.mail.unified_chat.rev += 1;
+                    tx.focus(crate::parts::list::KEY, false);
+                })
                 .child(panel),
         );
         body
@@ -249,6 +255,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             &mail.unified_chat,
             &s.unified_search,
             &s.unified_chat,
+            trailing_layout.sidebar_w,
             !trailing_layout.docked,
         )
     });

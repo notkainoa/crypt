@@ -668,7 +668,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                 let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
                 let tail_subj = (!subject.is_empty() && super::subject_adds_context(&subject, &shown)).then(|| format!("· {subject}"));
                 let mut lead_t = text(shown).key("subject").font(subject_font).color(i.text).help_when_truncated(ai_raw.to_owned());
-                lead_t = if tail_subj.is_some() { lead_t.truncate().shrink() } else { lead_t.truncate_fade().grow(1.0).shrink().min_w(0.0) };
+                lead_t = if tail_subj.is_some() { lead_t.truncate().shrink().min_w(0.0) } else { lead_t.truncate_fade().grow(1.0).shrink().min_w(0.0) };
                 row()
                     .key("line")
                     .grow(1.0)
@@ -690,7 +690,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .gap(SNIPPET_GAP)
                     .center_y()
                     .a11y_hidden()
-                    .child(text(subject).key("subject").font(subject_font).color(i.text).truncate().shrink())
+                    .child(text(subject).key("subject").font(subject_font).color(i.text).truncate().shrink().min_w(0.0))
                     .child(text(shown).key("snippet").font(subject_font).color(i.faint).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink().min_w(0.0))
             }
             Lead::Subject { summary: None } => row()
@@ -701,7 +701,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                 .gap(SNIPPET_GAP)
                 .center_y()
                 .a11y_hidden()
-                .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate().shrink())
+                .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate().shrink().min_w(0.0))
                 .child(text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink().min_w(0.0)),
         };
         let pills = action_pill::cluster::<S>(k, t, look, state, &plan);
@@ -739,9 +739,9 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             Lead::Summary(ai_raw) => {
                 let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
                 let show_tail = !subject.is_empty() && super::subject_adds_context(&subject, &shown) && tail_fits(&shown, 8.0);
-                let mut lead_t = text(shown).key("subject").font(subject_font).color(i.text).help_when_truncated(ai_raw.to_owned()).truncate_fade().shrink();
+                let mut lead_t = text(shown).key("subject").font(subject_font).color(i.text).help_when_truncated(ai_raw.to_owned()).truncate_fade().shrink().min_w(0.0);
                 if !show_tail {
-                    lead_t = lead_t.grow(1.0).min_w(0.0);
+                    lead_t = lead_t.grow(1.0);
                 }
                 row()
                     .key("line")
@@ -763,8 +763,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .clip_rounded(0.0)
                     .gap(SNIPPET_GAP)
                     .center_y()
-                    .child(text(subject).key("subject").font(subject_font).color(i.text).truncate_fade().shrink())
-                    .children(show_tail.then(|| text(shown).key("snippet").font(subject_font).color(i.faint).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink()))
+                    .child(text(subject).key("subject").font(subject_font).color(i.text).truncate_fade().shrink().min_w(0.0))
+                    .children(show_tail.then(|| text(shown).key("snippet").font(subject_font).color(i.faint).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink().min_w(0.0)))
             }
             Lead::Subject { summary: None } => {
                 let show_tail = tail_fits(&subject, SNIPPET_GAP);
@@ -775,8 +775,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .clip_rounded(0.0)
                     .gap(SNIPPET_GAP)
                     .center_y()
-                    .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate_fade().shrink())
-                    .children(show_tail.then(|| text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink()))
+                    .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate_fade().shrink().min_w(0.0))
+                    .children(show_tail.then(|| text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink().min_w(0.0)))
             }
         };
         let mut content = row()

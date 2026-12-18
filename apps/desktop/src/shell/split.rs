@@ -230,7 +230,8 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let a = zen::arrange(s, chrome.width);
     let list_w = list_width(s, chrome.width);
     let reader_w = reader_width(s, chrome.width);
-    // The reader is laid out for the column it has this frame.
+    // Both columns are laid out for the widths they have this frame.
+    crate::parts::rows::split_row::set_pane_width(list_w);
     thread::set_pane_now(Some(reader_w));
     // Zen's band over both columns, first in the tree for the keys and painted over the panes.
     let band = zen::band_over(zen::list_band_for(s, k, a, chrome)).map(|b| zen::place_band(b, a.main, &s.mail).paint_order(1));

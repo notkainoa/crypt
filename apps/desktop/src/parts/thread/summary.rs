@@ -1059,10 +1059,12 @@ fn hero_fact_block<S: Host>(
     let buttons = (!hd.buttons.is_empty()).then(|| {
         row()
             .key("summary-hero-buttons")
+            .w_full()
             .gap(4.0)
             .ml(-8.0)
             .pt(4.0)
             .center_y()
+            .flex_wrap()
             .children(hd.buttons.into_iter().take(2).map(|b| hero_action_button::<S>(k, b)))
     });
 
@@ -1155,6 +1157,10 @@ fn compact_strip_content(
                     .key("compact-strip-hero")
                     .font(weight(ty::UI, 600.0))
                     .color(i.text)
+                    .max_w(190.0)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
                     .a11y_hidden(),
             )
             .child(text("·").font(ty::UI).color(i.faint).a11y_hidden());
@@ -1445,6 +1451,7 @@ pub fn untriaged_strip<S: Host>(
                 text(status_text)
                     .font(ty::META)
                     .color(i.faint)
+                    .truncate()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0),
@@ -1593,6 +1600,7 @@ fn summary_card_body<S: Host>(
         .w_full()
         .gap(8.0)
         .center_y()
+        .flex_wrap()
         .child(icon(&SUMMARY_LINES, 14.0).color(i.muted).a11y_hidden())
         .child(text("Summary").font(weight(ty::META, 600.0)).color(i.muted));
     if let Some(due_ms) = triage.row.due_date_ms {
@@ -1603,23 +1611,27 @@ fn summary_card_body<S: Host>(
                 .h(20.0)
                 .px(8.0)
                 .center_y()
+                .min_w(0.0)
+                .shrink()
                 .radius(theme::craft::KEYCAP)
                 .fill(i.well)
                 .border(1.0, i.rule)
-                .child(text(due_words).font(ty::META).color(i.text)),
+                .child(text(due_words).font(ty::META).color(i.text).truncate().shrink().min_w(0.0)),
         );
     }
-    head = head.child(el().grow(1.0).a11y_hidden());
+    head = head.child(el().grow(1.0).min_w(0.0).a11y_hidden());
     if let Some(prov) = format_provenance(triage) {
         let mut badge = row()
             .key("summary-provenance")
             .h(20.0)
             .px(7.0)
             .center_y()
+            .min_w(0.0)
+            .shrink()
             .radius(theme::craft::KEYCAP)
             .fill(i.well)
             .border(1.0, i.rule)
-            .child(text(prov).font(ty::META).color(i.faint));
+            .child(text(prov).font(ty::META).color(i.faint).truncate().shrink().min_w(0.0));
         if let Some(model) = triage.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             badge = badge.help(tooltip::unless_touch(format!("Model: {model}")));
         }

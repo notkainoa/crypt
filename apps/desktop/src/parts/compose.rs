@@ -1351,7 +1351,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
             let (card_fill, card_edge, card_hov) = if k.dark {
                 (rune::oklcha(1.0, 0.0, 0.0, 0.038), rune::oklcha(1.0, 0.0, 0.0, 0.065), rune::oklcha(1.0, 0.0, 0.0, 0.065))
             } else {
-                (rune::oklcha(1.0, 1.0, 1.0, 0.65), rune::oklcha(0.16, 0.0, 0.0, 0.08), rune::oklcha(1.0, 1.0, 1.0, 0.85))
+                (rune::Color::WHITE.alpha(0.65), i.rule, rune::Color::WHITE.alpha(0.85))
             };
             let chev = if open { &rune_kit::glyphs::CHEVRON_UP } else { &icons::CHEVRON_DOWN };
             if open {
@@ -2443,7 +2443,7 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El 
                 .cursor(rune::Cursor::Default)
                 .child(text(label).font(ty::META).color(i.faint).a11y_hidden())
         } else {
-            let mut p = row()
+            let p = row()
                 .key(format!("compose-ai-notes-tone-{slug}"))
                 .role("radio")
                 .label(format!("{label} tone"))
@@ -2482,12 +2482,11 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El 
                         s.send(Event::ComposeFromNotes { tone }, tx);
                     }
                 });
-            p = if on {
-                p.fill(i.chosen).border(1.0, i.chosen_edge)
+            if on {
+                k.interactive_with(p.fill(i.chosen).border(1.0, i.chosen_edge), rune::Color::TRANSPARENT, i.pressed)
             } else {
-                p.hover(i.hover)
-            };
-            k.interactive(p)
+                k.interactive(p.hover(i.hover))
+            }
         };
         tones = tones.child(pill);
     }
@@ -2496,6 +2495,7 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El 
         .key("compose-ai-notes-group")
         .gap(6.0)
         .center_y()
+        .flex_wrap()
         .child(trigger)
         .child(tones)
 }
@@ -2694,38 +2694,40 @@ fn ai_draft_line<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
                 .cursor(rune::Cursor::Default)
                 .child(text(label).font(ty::META).color(i.faint).a11y_hidden())
         } else {
-            k.interactive(
-                row()
-                    .key(format!("compose-ai-tone-{slug}"))
-                    .role("button")
-                    .label(format!("Rewrite {label}"))
-                    .help(tooltip::unless_touch(format!("Draft in a {slug} tone")))
-                    .help_above()
-                    .h(24.0)
-                    .px(8.0)
-                    .center()
-                    .radius(6.0)
-                    .fill(if chosen { i.chosen } else { rune::Color::TRANSPARENT })
-                    .border(1.0, if chosen { i.chosen_edge } else { i.rule })
-                    .hover(i.hover)
-                    .press(i.pressed)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(
-                        text(label)
-                            .font(ty::META)
-                            .color(if chosen { i.text } else { i.muted })
-                            .a11y_hidden(),
-                    )
-                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        if s.mail().ai.draft_in_flight.as_ref() == Some(&key_c) {
-                            return;
-                        }
-                        queue_draft_req(key_c.clone(), None, Some(tone_slug.clone()));
-                    }),
-            )
+            let tone_btn = row()
+                .key(format!("compose-ai-tone-{slug}"))
+                .role("button")
+                .label(format!("Rewrite {label}"))
+                .help(tooltip::unless_touch(format!("Draft in a {slug} tone")))
+                .help_above()
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .fill(if chosen { i.chosen } else { rune::Color::TRANSPARENT })
+                .border(1.0, if chosen { i.chosen_edge } else { i.rule })
+                .press(i.pressed)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(
+                    text(label)
+                        .font(ty::META)
+                        .color(if chosen { i.text } else { i.muted })
+                        .a11y_hidden(),
+                )
+                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    if s.mail().ai.draft_in_flight.as_ref() == Some(&key_c) {
+                        return;
+                    }
+                    queue_draft_req(key_c.clone(), None, Some(tone_slug.clone()));
+                });
+            if chosen {
+                k.interactive_with(tone_btn, rune::Color::TRANSPARENT, i.pressed)
+            } else {
+                k.interactive(tone_btn.hover(i.hover))
+            }
         };
         row_el = row_el.child(btn);
     }
