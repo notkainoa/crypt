@@ -1,18 +1,20 @@
-//! Aplos reader summary mode: animated two-card swap between structured Summary and Full email
-//! cards, triage provenance badge, untriaged `"Triage now"` strip, key facts with 1-click copy,
+//! Aplos reader summary mode: two-card toggle between structured Summary and Full email cards,
+//! triage provenance badge, untriaged `"Triage now"` strip, key facts with 1-click copy,
 //! open questions, settled items, thread-wide files strip, and `"Why it's here"` disclosure.
 //!
 //! Layout & Rune invariants:
 //! - Both cards are always present when a thread has an eligible summary (one expanded, one slim
-//!   34pt strip), swapping smoothly over `SWAP_DURATION` (240ms ease-out) driven by `Instant::now()`
-//!   and `tx.wake_at(...)`.
-//! - Zero `backdrop_blur`, zero `.clip_rounded` on settled cards, zero `depth::float` shadows.
-//! - "Never Reply Blind": opening the inline composer (`ensure_full`) snaps immediately to Full.
+//!   34pt strip), switching cleanly in one frame (`tx.instant()`, zero scale / press_scale /
+//!   height-clip tween) to match Crypt's native folded/open message transition in `parts/thread.rs`.
+//! - Zero `backdrop_blur`, zero `.clip_rounded`, zero `depth::float` shadows.
+//! - "Never Reply Blind": initially opening the inline composer (`sync_composer_open` /
+//!   `ensure_full`) snaps to Full once; while the inline composer remains open, the user can still
+//!   freely toggle Summary <-> Full (clicking either strip or pressing `V` outside a text field)
+//!   without losing or closing the open reply draft.
 //! - Late-arriving summaries never auto-flip an already-opened Full thread.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 use inbox_api::{
     AplosJob, DecidedBy, HeroBookingKind, HeroFact, HeroPackageStage, HeroTotalKind, Key,
@@ -25,8 +27,8 @@ use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::{
-    CARD_R, SHELL, SPACE, bleed, card_hover, card_ink, card_pad, file_name, file_size, kind,
-    reach_width, sender_name,
+    CARD_R, SPACE, bleed, card_hover, card_ink, card_pad, file_name, file_size, kind, reach_width,
+    sender_name,
 };
 use crate::host::Host;
 use crate::layout::ReaderLook;
@@ -58,25 +60,9 @@ pub enum ViewMode {
 }
 
 const MAX_OVERRIDES: usize = 256;
-const MAX_SWAPS: usize = 64;
-const MAX_HEIGHTS: usize = 128;
 
 /// Height of the slim collapsed Summary / "See full email" / untriaged strips.
 pub const STRIP_H: f32 = 34.0;
-/// Duration of the smooth two-card swap animation between Summary and Full.
-pub const SWAP_DURATION: Duration = Duration::from_millis(240);
-/// Default expanded height fallback when a card hasn't been laid out yet.
-const DEFAULT_SUMMARY_H: f32 = 128.0;
-const DEFAULT_FULL_H: f32 = 340.0;
-const MAX_ANIMATED_FULL_H: f32 = 560.0;
-
-/// Active animated transition between `ViewMode::Summary` and `ViewMode::Full`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SwapTransition {
-    pub from: ViewMode,
-    pub to: ViewMode,
-    pub started: Instant,
-}
 
 thread_local! {
     /// Explicit user `Summary | Full` overrides for this session, keyed by `key_str(key)`.
@@ -86,22 +72,14 @@ thread_local! {
     /// Latched initial open mode `(key_str, setting, in_summary)` once `ReaderPage` arrives,
     /// so a summary landing a second later never jumps an already-open Full thread.
     static OPENED_AS: RefCell<Option<(String, ThreadReadMode, bool)>> = const { RefCell::new(None) };
-    /// Active per-thread animated two-card swaps.
-    static SWAPS: RefCell<HashMap<String, SwapTransition>> = RefCell::new(HashMap::new());
-    /// Monotonic counter for unique swap-waker layout keys while a swap animates.
-    static SWAP_FRAME: Cell<u64> = const { Cell::new(0) };
-    /// Last measured expanded heights `(summary_h, full_h)` per thread for smooth height interpolation.
-    static CARD_HEIGHTS: RefCell<HashMap<String, (Option<f32>, Option<f32>)>> = RefCell::new(HashMap::new());
-    /// Monotonic revision bumped on mode/animation changes (hashed into `messages_v`).
+    /// Thread key currently holding an open inline composer, so the `false -> true` edge snaps
+    /// Summary -> Full once ("Never Reply Blind") while subsequent Summary <-> Full clicks or `V`
+    /// toggles work freely without being forced back to Full.
+    static COMPOSER_OPEN_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Monotonic revision bumped on mode changes (hashed into `messages_v`).
     static MODE_REV: Cell<u64> = const { Cell::new(1) };
     /// Pending `"see_full"` signal keys for Wave C to flush via `AiReq::Signal`.
     static SEE_FULL_SIGNALS: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Smooth cubic ease-out curve in `0.0..=1.0`.
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
 }
 
 /// Revision counter for `rune::memo("messages", ...)` invalidation.
@@ -113,94 +91,9 @@ fn bump_rev() {
     MODE_REV.set(MODE_REV.get().wrapping_add(1));
 }
 
-/// Monotonic frame id for swap waker keys so `on_layout_tx` reliably re-arms `tx.wake_at`.
-pub fn next_swap_frame() -> u64 {
-    let n = SWAP_FRAME.get().wrapping_add(1);
-    SWAP_FRAME.set(n);
-    n
-}
-
-/// Records measured expanded heights for `key` when settled so subsequent swaps glide smoothly.
-pub fn note_card_heights(key: &Key, summary_h: Option<f32>, full_h: Option<f32>) {
-    let s = summary_h.filter(|h| h.is_finite() && *h > STRIP_H + 8.0);
-    let f = full_h.filter(|h| h.is_finite() && *h > STRIP_H + 8.0);
-    if s.is_none() && f.is_none() {
-        return;
-    }
-    let ks = key_str(key);
-    CARD_HEIGHTS.with_borrow_mut(|map| {
-        if map.len() >= MAX_HEIGHTS && !map.contains_key(&ks) {
-            map.clear();
-        }
-        let entry = map.entry(ks).or_insert((None, None));
-        if let Some(h) = s {
-            entry.0 = Some(h);
-        }
-        if let Some(h) = f {
-            entry.1 = Some(h);
-        }
-    });
-}
-
-fn cached_card_heights(key: &Key) -> (f32, f32) {
-    let ks = key_str(key);
-    CARD_HEIGHTS.with_borrow(|map| {
-        let (s, f) = map.get(&ks).copied().unwrap_or((None, None));
-        (
-            s.unwrap_or(DEFAULT_SUMMARY_H).max(STRIP_H + 40.0),
-            f.unwrap_or(DEFAULT_FULL_H).clamp(STRIP_H + 60.0, MAX_ANIMATED_FULL_H),
-        )
-    })
-}
-
-/// Returns `(from, to, eased_progress)` while `key` is mid-swap, or `None` once settled.
-pub fn swap_progress(key: &Key, now: Instant) -> Option<(ViewMode, ViewMode, f32)> {
-    let ks = key_str(key);
-    SWAPS.with_borrow_mut(|swaps| {
-        let tr = *swaps.get(&ks)?;
-        let elapsed = now.saturating_duration_since(tr.started).as_secs_f32();
-        let dur = SWAP_DURATION.as_secs_f32();
-        if elapsed >= dur {
-            swaps.remove(&ks);
-            return None;
-        }
-        Some((tr.from, tr.to, ease_out_cubic(elapsed / dur)))
-    })
-}
-
-/// Returns `true` if `key` currently has an in-flight two-card swap animation.
-pub fn is_swapping(key: &Key) -> bool {
-    let ks = key_str(key);
-    let now = Instant::now();
-    SWAPS.with_borrow_mut(|swaps| {
-        let Some(&tr) = swaps.get(&ks) else {
-            return false;
-        };
-        if now.saturating_duration_since(tr.started) >= SWAP_DURATION {
-            swaps.remove(&ks);
-            return false;
-        }
-        true
-    })
-}
-
 /// Drains thread keys where the user explicitly flipped from Summary to Full, for Wave C to
 /// report `AiReq::Signal { key, signal: "see_full".into() }`.
-///
-/// Also advances any active two-card swap animation by bumping `MODE_REV` during `app.rs` poll
-/// ticks so `tx.wake_at(...)` frames redraw smoothly until settled.
 pub fn take_see_full_signals() -> Vec<Key> {
-    let had_swaps = SWAPS.with_borrow_mut(|swaps| {
-        if swaps.is_empty() {
-            return false;
-        }
-        let now = Instant::now();
-        swaps.retain(|_, tr| now.saturating_duration_since(tr.started) < SWAP_DURATION);
-        true
-    });
-    if had_swaps {
-        bump_rev();
-    }
     SEE_FULL_SIGNALS.with_borrow_mut(std::mem::take)
 }
 
@@ -249,26 +142,12 @@ fn insert_override(ks: String, mode: ViewMode) -> (bool, ViewMode) {
     (changed, prev)
 }
 
-/// Sets the explicit view mode for `key` and starts a smooth two-card swap animation.
+/// Sets the explicit view mode for `key` cleanly in one frame (matching Crypt's native
+/// message fold/unfold transition, with zero scale or height-clip animation).
 pub fn set_mode(key: &Key, mode: ViewMode) {
     let ks = key_str(key);
-    let (changed, prev) = insert_override(ks.clone(), mode);
+    let (changed, _) = insert_override(ks, mode);
     if changed {
-        if prev != mode {
-            SWAPS.with_borrow_mut(|swaps| {
-                if swaps.len() >= MAX_SWAPS && !swaps.contains_key(&ks) {
-                    swaps.clear();
-                }
-                swaps.insert(
-                    ks,
-                    SwapTransition {
-                        from: prev,
-                        to: mode,
-                        started: Instant::now(),
-                    },
-                );
-            });
-        }
         if mode == ViewMode::Full {
             push_see_full_signal(key);
         }
@@ -276,19 +155,58 @@ pub fn set_mode(key: &Key, mode: ViewMode) {
     }
 }
 
-/// Ensures `key` is in `Full` view immediately ("Never Reply Blind" / Find / Message step / Print),
-/// cancelling any in-flight swap animation so composition/find is never blocked.
+/// Toggles `key` between `ViewMode::Summary` and `ViewMode::Full`, returning the new mode.
+pub fn toggle_mode(mail: &Mail, key: &Key, show_composer: bool) -> ViewMode {
+    let next = if is_summary(mail, key, show_composer) {
+        ViewMode::Full
+    } else {
+        ViewMode::Summary
+    };
+    set_mode(key, next);
+    next
+}
+
+/// Tracks whether the inline composer is open for `key`:
+/// - On the `closed -> open` edge for `key`, snaps Summary -> Full once ("Never Reply Blind").
+/// - While the composer stays open for `key`, does nothing so clicking the Summary / "See full
+///   email" strips (or pressing `V` outside a text field) swaps freely without closing the draft.
+/// - When the composer closes (`show_composer == false`), clears the latch so re-opening Reply
+///   later will snap Summary -> Full once again.
+pub fn sync_composer_open(key: &Key, show_composer: bool) {
+    let ks = key_str(key);
+    if show_composer {
+        let just_opened = COMPOSER_OPEN_FOR.with_borrow_mut(|slot| {
+            if slot.as_deref() == Some(ks.as_str()) {
+                false
+            } else {
+                *slot = Some(ks);
+                true
+            }
+        });
+        if just_opened {
+            ensure_full(key);
+        }
+    } else {
+        COMPOSER_OPEN_FOR.with_borrow_mut(|slot| {
+            if slot.is_some() {
+                *slot = None;
+            }
+        });
+    }
+}
+
+/// Ensures `key` is in `Full` view immediately ("Never Reply Blind" / Find / Message step / Print).
 /// Returns `true` if the thread was previously in `Summary` mode.
 pub fn ensure_full(key: &Key) -> bool {
     let ks = key_str(key);
     let was_summary = OVERRIDES.with_borrow(|m| m.get(&ks).copied()) == Some(ViewMode::Summary)
-        || OPENED_AS.with_borrow(|o| o.as_ref().is_some_and(|(k, _, s)| *k == ks && *s));
-    let cleared_swap = SWAPS.with_borrow_mut(|swaps| swaps.remove(&ks).is_some());
+        || (OVERRIDES.with_borrow(|m| !m.contains_key(&ks))
+            && OPENED_AS.with_borrow(|o| o.as_ref().is_some_and(|(k, _, s)| *k == ks && *s)));
     let (changed, _) = insert_override(ks, ViewMode::Full);
     if was_summary {
         push_see_full_signal(key);
     }
-    if changed || cleared_swap {
+    if changed {
         bump_rev();
     }
     was_summary
@@ -380,11 +298,11 @@ fn estimate_human_chars(page: &ReaderPage, triage: &ThreadTriage) -> Option<usiz
 /// Whether `key` should currently render in `Summary` mode.
 ///
 /// Enforces:
-/// - "Never Reply Blind" guard: returns `false` whenever `show_composer` is `true` (and latches
-///   `Full` so closing the composer with Escape never jumps back to Summary).
+/// - Explicit user choice (`OVERRIDES`) always wins, including while inline compose is active
+///   (initial composer open snaps to Full once via `sync_composer_open` / `ensure_full`).
 /// - No auto-flip after open: once a loaded `ReaderPage` opens without a summary, a summary
 ///   landing later does not auto-flip the open page out from under the user.
-pub fn is_summary(mail: &Mail, key: &Key, show_composer: bool) -> bool {
+pub fn is_summary(mail: &Mail, key: &Key, _show_composer: bool) -> bool {
     let Some(page) = mail.reader().page.as_ref().filter(|p| p.key == *key) else {
         return false;
     };
@@ -399,10 +317,6 @@ pub fn is_summary(mail: &Mail, key: &Key, show_composer: bool) -> bool {
                 *o = Some((ks, setting, false));
             }
         });
-        return false;
-    }
-    if show_composer {
-        ensure_full(key);
         return false;
     }
     let ks = key_str(key);
@@ -1256,7 +1170,8 @@ fn compact_strip_content(
 }
 
 /// Quiet 1-line summary lead strip rendered above messages when reading in `Full` mode and a
-/// summary exists. Clicking smoothly animates into `Summary` mode.
+/// summary exists. Clicking switches cleanly in one frame into `Summary` mode (matching Crypt's
+/// native folded-message card: no press scale, no height-clip tween).
 pub fn compact_strip<S: Host>(
     k: &Kit,
     mail: &Mail,
@@ -1289,6 +1204,7 @@ pub fn compact_strip<S: Host>(
         .key("summary-compact-strip")
         .role("button")
         .label(spoken)
+        .expanded(false)
         .help(tooltip::unless_touch(tooltip::with_keys("Expand summary", ["V"])))
         .shortcut_hint("V")
         .w(reach_width(look, reach))
@@ -1308,11 +1224,13 @@ pub fn compact_strip<S: Host>(
         .cursor(rune::Cursor::Pointer)
         .child(compact_strip_content(k, mail.clock(), triage, lead, code_fresh))
         .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            tx.instant();
             set_mode(&key_clone, ViewMode::Summary);
             tx.scroll_to(super::KEY, 0.0, 0.0);
-            tx.wake_at(tx.clock() + 1.0 / 120.0);
+            tx.focus(super::KEY, false);
+            tx.wake_at(tx.clock());
         });
-    Some(k.interactive(theme::craft::press(strip)))
+    Some(k.interactive(strip))
 }
 
 /// Subtle metadata string for the slim `"See full email"` card (sender name + message count).
@@ -1382,7 +1300,8 @@ fn compact_full_strip_content(k: &Kit, meta: &str) -> El {
 }
 
 /// Slim clickable `"See full email"` card rendered directly beneath `summary_card` in Summary mode,
-/// matching `compact_strip`'s exact geometry and quiet style. Clicking smoothly animates to Full.
+/// matching `compact_strip`'s exact geometry and Crypt's native folded-message card style (no press
+/// scale, no height-clip tween). Clicking switches cleanly in one frame to Full.
 pub fn compact_full_strip<S: Host>(
     k: &Kit,
     mail: &Mail,
@@ -1403,6 +1322,7 @@ pub fn compact_full_strip<S: Host>(
         .key("summary-full-strip")
         .role("button")
         .label(spoken)
+        .expanded(false)
         .help(tooltip::unless_touch(tooltip::with_keys("See full email", ["V"])))
         .shortcut_hint("V")
         .w(reach_width(look, reach))
@@ -1421,10 +1341,12 @@ pub fn compact_full_strip<S: Host>(
         .cursor(rune::Cursor::Pointer)
         .child(compact_full_strip_content(k, &meta))
         .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            tx.instant();
             set_mode(&key_clone, ViewMode::Full);
-            tx.wake_at(tx.clock() + 1.0 / 120.0);
+            tx.focus(super::KEY, false);
+            tx.wake_at(tx.clock());
         });
-    k.interactive(theme::craft::press(strip))
+    k.interactive(strip)
 }
 
 /// Quiet slim bar shown above untriaged (`page.triage.is_none()` or `Pending` / `Failed`) emails
@@ -1637,8 +1559,7 @@ pub fn format_why_explanation(triage: &ThreadTriage) -> String {
     parts.join("  ·  ")
 }
 
-/// Builds the inner body of `summary_card` (shared by steady-state `summary_card` and
-/// `animated_summary_slot`):
+/// Builds the inner body of `summary_card`:
 /// - Zero noisy chrome (no "Summary" header, no "Triaged · Demo" badge, no "Why it's here",
 ///   no separate "Open questions" or redundant human "Facts" table).
 /// - Consistent top-right dark well-chip for due dates across every card shape.
@@ -1789,130 +1710,6 @@ pub fn summary_card<S: Host>(
         .radius(CARD_R)
         .fill(card_ink(k.dark))
         .child(body)
-}
-
-/// Animated top Summary slot interpolating smoothly between slim `compact_strip` (`expand = 0.0`)
-/// and expanded `summary_card` (`expand = 1.0`).
-#[allow(clippy::too_many_arguments)]
-pub fn animated_summary_slot<S: Host>(
-    k: &Kit,
-    mail: &Mail,
-    key: &Key,
-    page: &ReaderPage,
-    triage: &ThreadTriage,
-    look: ReaderLook,
-    expand: f32,
-) -> El {
-    let reach = bleed(look, 0.0);
-    let pad = card_pad(look, reach);
-    let (summary_h, _) = cached_card_heights(key);
-    let s = expand.clamp(0.0, 1.0);
-    let h = (STRIP_H + (summary_h - STRIP_H) * s).round();
-    let strip_alpha = (1.0 - s * 2.5).clamp(0.0, 1.0);
-    let full_alpha = ((s - 0.15) / 0.85).clamp(0.0, 1.0);
-    let lead = triage.summary.as_ref().map(|su| su.lead.trim()).unwrap_or("");
-
-    let mut slot = col()
-        .key("summary-swap-top")
-        .w(reach_width(look, reach))
-        .ml(-reach)
-        .h(h)
-        .mb(SPACE)
-        .radius(CARD_R)
-        .fill(card_ink(k.dark))
-        .clip_rounded(CARD_R);
-
-    if strip_alpha > 0.01 {
-        let code_fresh = triage
-            .summary
-            .as_ref()
-            .and_then(|su| su.hero.as_ref())
-            .is_none_or(|h| {
-                !matches!(h, HeroFact::Code { .. })
-                    || code_status_for_page(mail, key, page, triage).fresh
-            });
-        slot = slot.child(
-            row()
-                .key("summary-swap-strip")
-                .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .px(pad)
-                .h(STRIP_H)
-                .center_y()
-                .opacity(strip_alpha)
-                .a11y_hidden()
-                .child(compact_strip_content(k, mail.clock(), triage, lead, code_fresh)),
-        );
-    }
-    if full_alpha > 0.01 {
-        slot = slot.child(
-            col()
-                .key("summary-swap-body")
-                .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .px(pad)
-                .py(16.0)
-                .opacity(full_alpha)
-                .child(summary_card_body::<S>(k, mail, key, page, triage, look)),
-        );
-    }
-    slot
-}
-
-/// Animated bottom Full-email slot interpolating smoothly between slim `"See full email"` strip
-/// (`expand = 0.0`) and expanded `full_email` (`expand = 1.0`).
-#[allow(clippy::too_many_arguments)]
-pub fn animated_full_slot<S: Host>(
-    k: &Kit,
-    mail: &Mail,
-    key: &Key,
-    page: &ReaderPage,
-    look: ReaderLook,
-    expand: f32,
-    full_email: El,
-) -> El {
-    let reach = bleed(look, 0.0);
-    let pad = card_pad(look, reach);
-    let (_, full_h) = cached_card_heights(key);
-    let f = expand.clamp(0.0, 1.0);
-    let h = (STRIP_H + (full_h - STRIP_H) * f).round();
-    let strip_alpha = (1.0 - f * 2.5).clamp(0.0, 1.0);
-    let body_alpha = ((f - 0.12) / 0.88).clamp(0.0, 1.0);
-    let meta = full_strip_meta(mail, key, page);
-
-    // Preserve full horizontal bleed (including stacked unread card `SHELL`) while clipping vertically.
-    let bleed_pad = reach + SHELL;
-    let mut slot = col()
-        .key("summary-swap-bottom")
-        .w(reach_width(look, reach) + 2.0 * SHELL)
-        .ml(-bleed_pad)
-        .px(bleed_pad)
-        .h(h)
-        .clip_rounded(0.0);
-
-    if body_alpha > 0.01 {
-        slot = slot.child(
-            col()
-                .key("summary-swap-full-body")
-                .w_full()
-                .opacity(body_alpha)
-                .child(full_email),
-        );
-    }
-    if strip_alpha > 0.01 {
-        slot = slot.child(
-            row()
-                .key("summary-swap-full-strip")
-                .pin(Some(SHELL), Some(0.0), Some(SHELL), None)
-                .px(pad)
-                .h(STRIP_H)
-                .center_y()
-                .radius(CARD_R)
-                .fill(card_ink(k.dark))
-                .opacity(strip_alpha)
-                .a11y_hidden()
-                .child(compact_full_strip_content(k, &meta)),
-        );
-    }
-    slot
 }
 
 #[cfg(test)]
@@ -2090,34 +1887,367 @@ mod tests {
         assert_eq!(format_provenance(&t), None);
     }
 
+    fn make_reader_page(key: &Key, triage: ThreadTriage) -> ReaderPage {
+        let header = inbox_api::Header {
+            automated: None,
+            images_allowed: false,
+            unsubscribe: None,
+            problem: None,
+            arrived_at: None,
+            starred: false,
+            size_estimate: None,
+            unread: false,
+            parts: Vec::new(),
+            mailboxes: Vec::new(),
+            id: "m-1".into(),
+            date: 1_700_000_000_000,
+            from: inbox_api::mail::Person {
+                name: "Alex Chen".into(),
+                address: Some("alex@example.com".into()),
+            },
+            to: Vec::new(),
+            cc: Vec::new(),
+            preview: "Does Thursday at 3pm work?".into(),
+            quoted: None,
+            invite: None,
+            attachments: Vec::new(),
+            mime: None,
+            fetchable: true,
+            text: Some("Hi, does Thursday at 3pm work for the launch review?".into()),
+            clipped: false,
+        };
+        ReaderPage {
+            earlier: None,
+            failure: None,
+            failed: 0,
+            ready: 1,
+            start: None,
+            focus: None,
+            key: key.clone(),
+            title: "Thursday sync".into(),
+            revision: 1,
+            total: 1,
+            messages: vec![inbox_api::ReaderMessage {
+                text_cut: None,
+                from_raw: "Alex Chen <alex@example.com>".into(),
+                headers: inbox_api::MessageHeaders::default(),
+                text: inbox_api::TextState::Here,
+                from_me: false,
+                header,
+                content: inbox_api::ContentState::Loaded,
+                markup: Vec::new(),
+                authenticated_domain: None,
+                impostor: None,
+            }],
+            next: None,
+            triage: Some(triage),
+        }
+    }
+
     #[test]
-    fn set_mode_starts_swap_and_ensure_full_snaps() {
-        let k = Key::new("acct-1", "conv-swap-test");
-        set_mode(&k, ViewMode::Summary);
-        assert!(is_swapping(&k));
-        let now = Instant::now();
-        let active = swap_progress(&k, now).expect("swap should be active immediately");
-        assert_eq!(active.0, ViewMode::Full);
-        assert_eq!(active.1, ViewMode::Summary);
-        assert!((0.0..=1.0).contains(&active.2));
+    fn summary_and_full_toggle_while_inline_compose_is_active_preserves_draft() {
+        let mut settings = inbox_core::Settings::default();
+        settings.thread_read_mode = ThreadReadMode::Summary;
+        let mut mail = Mail::new(
+            settings,
+            LocalClock::new(1_700_000_000_000, 0),
+            &std::collections::HashMap::new(),
+        );
+        let key = Key::new("acct-1", "conv-compose-summary-toggle");
+        let triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Alex asks if Thursday at 3pm works.",
+        );
+        let page = make_reader_page(&key, triage);
+        let _ = mail.step(crate::mail::Event::Activate(crate::mail::Item::Thread(key.clone())), 0.0);
+        let _ = mail.answer(
+            crate::mail::Req::Reader { key: key.clone(), after: None },
+            Ok(inbox_api::Answer::Reader(page)),
+            1.0,
+        );
 
-        // After SWAP_DURATION elapses, swap_progress settles and clears.
-        assert_eq!(swap_progress(&k, now + SWAP_DURATION + Duration::from_millis(5)), None);
-        assert!(!is_swapping(&k));
+        // Opens in Summary mode before inline compose starts.
+        sync_composer_open(&key, false);
+        assert!(is_summary(&mail, &key, false));
 
-        // Switching back to Full starts a Summary -> Full swap.
-        set_mode(&k, ViewMode::Full);
-        assert!(is_swapping(&k));
-        let rev_swap = swap_progress(&k, Instant::now()).expect("reverse swap should be active");
-        assert_eq!(rev_swap.0, ViewMode::Summary);
-        assert_eq!(rev_swap.1, ViewMode::Full);
+        // Simulate an active inline composer holding an unsent reply draft.
+        let mut composer = crate::compose::Composer::new(None);
+        let mut fields = crate::compose::Fields::default();
+        fields.from = "me@example.com".into();
+        fields.body = "Sounds good, let's do Thursday at 3pm!".into();
+        let draft = crate::compose::Draft {
+            id: "draft-1".into(),
+            account: "acct-1".into(),
+            server: inbox_api::DraftServer::Local,
+            other: None,
+            account_words: None,
+            mode: crate::compose::Mode::Reply,
+            thread: Some((key.account.clone(), key.id.clone())),
+            revision: 1,
+            fields,
+            engine: false,
+            parent: Some("m-1".into()),
+            begun_in: None,
+        };
+        composer.load(draft);
+        assert_eq!(
+            composer.edit(crate::compose::Field::Body).text,
+            "Sounds good, let's do Thursday at 3pm!"
+        );
 
-        // Switching to Summary and calling ensure_full snaps immediately to Full with no swap.
-        set_mode(&k, ViewMode::Summary);
-        assert!(is_swapping(&k));
-        assert!(ensure_full(&k));
-        assert!(!is_swapping(&k));
-        assert_eq!(swap_progress(&k, Instant::now()), None);
+        // Opening inline compose snaps Summary -> Full ONCE ("Never Reply Blind").
+        sync_composer_open(&key, true);
+        assert!(!is_summary(&mail, &key, true));
+        assert!(composer.draft.is_some());
+
+        // Clicking the compact Summary strip while composing switches back to Summary cleanly
+        // and stays in Summary across subsequent frames while `show_composer == true`.
+        let rev_before = mode_rev();
+        set_mode(&key, ViewMode::Summary);
+        assert!(mode_rev() > rev_before);
+        sync_composer_open(&key, true);
+        assert!(is_summary(&mail, &key, true));
+        assert_eq!(composer.draft.as_ref().and_then(|d| d.thread_key()), Some(key.clone()));
+        assert_eq!(
+            composer.edit(crate::compose::Field::Body).text,
+            "Sounds good, let's do Thursday at 3pm!"
+        );
+
+        // Clicking "See full email" (or pressing V outside a text field) flips back to Full
+        // while preserving the open reply draft.
+        let next = toggle_mode(&mail, &key, true);
+        assert_eq!(next, ViewMode::Full);
+        sync_composer_open(&key, true);
+        assert!(!is_summary(&mail, &key, true));
+        assert_eq!(
+            composer.edit(crate::compose::Field::Body).text,
+            "Sounds good, let's do Thursday at 3pm!"
+        );
+
+        // Pressing V / clicking Summary strip again flips right back to Summary.
+        let next = toggle_mode(&mail, &key, true);
+        assert_eq!(next, ViewMode::Summary);
+        sync_composer_open(&key, true);
+        assert!(is_summary(&mail, &key, true));
+        assert_eq!(
+            composer.edit(crate::compose::Field::Body).text,
+            "Sounds good, let's do Thursday at 3pm!"
+        );
+
+        // Closing the inline composer keeps the user's chosen view mode without jumping.
+        sync_composer_open(&key, false);
+        assert!(is_summary(&mail, &key, false));
+
+        // Re-opening inline compose later snaps Summary -> Full once again.
+        sync_composer_open(&key, true);
+        assert!(!is_summary(&mail, &key, true));
+        sync_composer_open(&key, false);
+    }
+
+    #[test]
+    fn compact_strips_use_zero_scale_transform_matching_native_fold() {
+        struct StripHost {
+            mail: Mail,
+            key: Key,
+            page: ReaderPage,
+            triage: ThreadTriage,
+        }
+        impl Host for StripHost {
+            fn mail(&self) -> &Mail { &self.mail }
+            fn send(&mut self, event: Event, _tx: &mut Tx) { let _ = self.mail.step(event, 0.0); }
+            fn send_quiet(&mut self, event: Event) { let _ = self.mail.step(event, 0.0); }
+            fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+            fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+            fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+            fn mac(&self) -> crate::native::MacState { unreachable!() }
+            fn send_when_read(&mut self, _: Key, _: Event, _: &mut Tx) {}
+            fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+            fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+            fn remote_back(&mut self) -> bool { false }
+            fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+            fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+            fn html(&self) -> &crate::html::Html { unreachable!() }
+            fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
+            fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+            fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+            fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+            fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+            fn compose_enter(&mut self, _: crate::compose::Field) {}
+            fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+            fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+            fn compose_hide_people(&mut self) {}
+            fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+            fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+            fn compose_toggle(&mut self, _: bool) {}
+            fn compose_show_bcc(&mut self) {}
+            fn compose_keep_this(&mut self) {}
+            fn compose_open_other(&mut self, _: &mut Tx) {}
+            fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+            fn compose_line(&mut self, _: &str) {}
+            fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+            fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+            fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+            fn compose_all_files(&mut self) {}
+            fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+            fn cancel_remove(&mut self) -> bool { false }
+            fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+            fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+            fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+            fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+            fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+            fn compose_moving(&mut self, _: f64) {}
+            fn compose_from_open(&mut self) {}
+            fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+            fn compose_later_open(&mut self, _: bool) {}
+            fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn compose_later_unread(&mut self) {}
+            fn compose_from(&mut self, _: String, _: String) {}
+            fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+            fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+            fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+            fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+            fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+            fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        }
+
+        fn strip_view(s: &StripHost, cx: &mut rune::Cx<StripHost>) -> El {
+            let settings = s.mail.settings();
+            let theme_look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(theme_look);
+            let look = ReaderLook {
+                title: theme::reading::TITLE_NARROW,
+                body: theme::reading::BODY,
+                sender: theme::reading::SENDER,
+                measure: theme::reading::MEASURE,
+                top: 24.0,
+                title_in_band: false,
+            };
+            super::super::set_pane_now(Some(800.0));
+            let inner = if is_summary(&s.mail, &s.key, true) {
+                col()
+                    .w_full()
+                    .child(summary_card::<StripHost>(&k, &s.mail, &s.key, &s.page, &s.triage, look))
+                    .child(compact_full_strip::<StripHost>(&k, &s.mail, &s.key, &s.page, look))
+            } else {
+                col()
+                    .w_full()
+                    .children(compact_strip::<StripHost>(&k, &s.mail, &s.key, &s.page, &s.triage, look))
+            };
+            col()
+                .key(super::super::KEY)
+                .w(800.0)
+                .h(600.0)
+                .pl(80.0)
+                .pr(80.0)
+                .pt(24.0)
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .child(inner)
+        }
+
+        let mut settings = inbox_core::Settings::default();
+        settings.thread_read_mode = ThreadReadMode::Summary;
+        let mut mail = Mail::new(
+            settings,
+            LocalClock::new(1_700_000_000_000, 0),
+            &std::collections::HashMap::new(),
+        );
+        let key = Key::new("acct-1", "conv-zero-scale-runtime");
+        let triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Alex asks if Thursday at 3pm works.",
+        );
+        let page = make_reader_page(&key, triage.clone());
+        let _ = mail.step(crate::mail::Event::Activate(crate::mail::Item::Thread(key.clone())), 0.0);
+        let _ = mail.answer(
+            crate::mail::Req::Reader { key: key.clone(), after: None },
+            Ok(inbox_api::Answer::Reader(page.clone())),
+            1.0,
+        );
+        sync_composer_open(&key, false);
+        set_mode(&key, ViewMode::Full);
+        sync_composer_open(&key, true);
+
+        let host = StripHost { mail, key: key.clone(), page, triage };
+        let mut rt = rune::Runtime::new(host, strip_view, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Press and hold compact Summary strip: must keep scale == 1.0 (zero press_scale shrink).
+        let compact = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("summary-compact-strip"))
+            .expect("summary-compact-strip must render in Full mode");
+        assert_eq!(compact.scale, 1.0);
+        let cx = compact.rect[0] + compact.rect[2] * 0.5;
+        let cy = compact.rect[1] + compact.rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        for _ in 0..20 {
+            rt.frame(1.0 / 120.0);
+        }
+        let held = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("summary-compact-strip"))
+            .expect("summary-compact-strip while held");
+        assert_eq!(held.scale, 1.0, "compact summary strip must not scale down on press");
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+
+        // Clicking switched cleanly to Summary in one frame while composing, with scale == 1.0.
+        assert!(is_summary(&rt.state.mail, &key, true));
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("summary-card"))
+            .expect("summary-card must appear immediately in one frame");
+        assert_eq!(card.scale, 1.0);
+        let full_strip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("summary-full-strip"))
+            .expect("summary-full-strip must appear immediately in one frame");
+        assert_eq!(full_strip.scale, 1.0);
+
+        // Press and hold "See full email" strip: must keep scale == 1.0 and swap back to Full.
+        let fx = full_strip.rect[0] + full_strip.rect[2] * 0.5;
+        let fy = full_strip.rect[1] + full_strip.rect[3] * 0.5;
+        rt.pointer_move(fx, fy);
+        rt.pointer_down(fx, fy);
+        for _ in 0..20 {
+            rt.frame(1.0 / 120.0);
+        }
+        let held_full = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("summary-full-strip"))
+            .expect("summary-full-strip while held");
+        assert_eq!(held_full.scale, 1.0, "See full email strip must not scale down on press");
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+
+        assert!(!is_summary(&rt.state.mail, &key, true));
+        assert!(
+            rt.elements().into_iter().any(|e| e.key.as_deref() == Some("summary-compact-strip")),
+            "clicking See full email must swap back to Full in one frame"
+        );
+        sync_composer_open(&key, false);
     }
 
     #[test]

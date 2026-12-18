@@ -3747,7 +3747,7 @@ pub fn reaches_others(mail: &Mail, key: &Key) -> bool {
     })
 }
 
-/// The title, its byline, the summary/full two-card pair (with animated swap), and the messages.
+/// The title, its byline, the summary/full two-card pair, and the messages.
 #[allow(clippy::too_many_arguments)]
 fn page<S: Host>(
     k: &Kit,
@@ -3757,7 +3757,6 @@ fn page<S: Host>(
     summary: Option<&Summary>,
     look: ReaderLook,
     composing: bool,
-    swap: Option<(summary::ViewMode, summary::ViewMode, f32)>,
 ) -> El {
     let i = theme::ink(k.dark);
     let reader = mail.reader();
@@ -3862,8 +3861,8 @@ fn page<S: Host>(
     let ready = page_ready(mail, html, key, look);
     let outer = doc;
 
-    // Steady Summary mode: expanded Summary card on top, slim "See full email" card directly below.
-    if swap.is_none() && in_summary && let Some(t) = triage {
+    // Summary mode: expanded Summary card on top, slim "See full email" card directly below.
+    if in_summary && let Some(t) = triage {
         return outer
             .child(summary::summary_card::<S>(k, mail, key, page, t, look))
             .child(summary::compact_full_strip::<S>(k, mail, key, page, look));
@@ -3952,16 +3951,7 @@ fn page<S: Host>(
         if ready || mail.reader_stepped() { body } else { body.opacity(0.0).a11y_hidden() }
     };
 
-    // Mid-swap animation between Summary and Full (both cards animate simultaneously).
-    if let (Some(t), Some((_, to, p))) = (triage, swap) {
-        let s = if to == summary::ViewMode::Summary { p } else { 1.0 - p };
-        let f = 1.0 - s;
-        return outer
-            .child(summary::animated_summary_slot::<S>(k, mail, key, page, t, look, s))
-            .child(summary::animated_full_slot::<S>(k, mail, key, page, look, f, full_email));
-    }
-
-    // Steady Full mode: slim Summary card (when triaged with summary) or quiet untriaged strip
+    // Full mode: slim Summary card (when triaged with summary) or quiet untriaged strip
     // (when untriaged / Pending / Failed) above the full email.
     let top_strip = match triage {
         Some(t) => summary::compact_strip::<S>(k, mail, key, page, t, look),
@@ -4247,13 +4237,8 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     let can_reply = mail.directory().rights(&key.account).reply;
     let composing = open && composer.draft.as_ref().is_some_and(|d| d.thread_key().as_ref() == Some(key));
     let show_composer = can_reply && composing;
+    summary::sync_composer_open(key, show_composer);
     let in_summary = summary::is_summary(mail, key, show_composer);
-    let swap = if show_composer {
-        None
-    } else {
-        summary::swap_progress(key, std::time::Instant::now())
-    };
-    let swap_key = swap.map(|(from, to, p)| (from, to, (p * 1000.0).round() as u32));
     let triage_rev = mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| p.triage.as_ref()).map_or(0, |t| t.row.triage_rev);
     let retriage_busy = mail.ai.retriage_in_flight.is_some();
     let promote_done = mail
@@ -4275,7 +4260,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         mail.directory().revision,
         html.revision,
         (mail.files().photos_ready(), crate::mail::faces::revision()),
-        (in_summary, triage_rev, mail.ai.triage_rev, retriage_busy, summary::mode_rev(), swap_key),
+        (in_summary, triage_rev, mail.ai.triage_rev, retriage_busy, summary::mode_rev()),
     );
     let to = mail
         .reader()
@@ -4307,11 +4292,6 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // open, always shows. It waits as the keys step too: a page still drawing its body's loading
     // lines is a guess at its height, and a box under it would move when the body lands.
     let ready = page_ready(mail, html, key, look);
-    if swap.is_none() && ready {
-        let sum_h = rune::memo::layout_size("summary-card").map(|[_, h]| h);
-        let full_h = rune::memo::layout_size("full-email-body").map(|[_, h]| h);
-        summary::note_card_heights(key, sum_h, full_h);
-    }
     let show_bar = ready && (!last_draft || composing);
     // The page follows the cursor in the frame it moves: the title, sender and date from what
     // the list has, the body as soon as it's here (read and formatted ahead for the next ones).
@@ -4415,20 +4395,6 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .child(well);
         if composer.gliding() { dock } else { dock.sticky_bottom(12.0 + theme::frame::safe()[2]) }
     });
-    let swap_waker = swap.map(|_| {
-        let frame = summary::next_swap_frame();
-        let key_c = key.clone();
-        el().key(format!("summary-swap-wake-{frame}"))
-            .w(0.0)
-            .h(0.0)
-            .a11y_hidden()
-            .on_layout_tx(move |_s: &mut S, _r: [f32; 4], tx: &mut Tx| {
-                if summary::is_swapping(&key_c) {
-                    tx.wake_at(tx.clock() + 1.0 / 120.0);
-                }
-                tx.live_only();
-            })
-    });
     let doc = col()
         .key("page")
         .w_full()
@@ -4440,11 +4406,10 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         // what the conversation leaves, Send at its foot (a short window's too, B1).
         .min_h(if composing { (theme::frame::body() - room).max(0.0) } else { 0.0 })
         .opacity(if unseen { 0.0 } else { 1.0 })
-        .children(swap_waker)
         .child(rune::memo("messages", messages_v, || {
             // Past the per-message boundaries, the conversation's own parts (its title, the
             // earlier-messages row): one that fails says so, and the app goes on.
-            let drawn = shield::failed(&whole).is_none().then(|| shield::run(&whole, "draw", || page::<S>(k, mail, html, key, summary, look, composing, swap))).flatten();
+            let drawn = shield::failed(&whole).is_none().then(|| shield::run(&whole, "draw", || page::<S>(k, mail, html, key, summary, look, composing))).flatten();
             drawn.unwrap_or_else(|| col().key("page-failed").w_full().px(INSET).child(status_line(k, "failed", "This conversation couldn't be shown.".to_owned())))
         }))
         .children(crate::parts::compose::outgoing::<S>(
@@ -4505,16 +4470,47 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         .on_key({
             let key_for_keys = key.clone();
             move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                let plain = !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
+                let in_text_field = crate::app::typing(tx);
+                // Plain V swaps Summary <-> Full whenever focus isn't inside a text field,
+                // including while the inline reply composer is open (preserving the draft).
+                if !in_text_field
+                    && *s.mail().overlay() == crate::mail::Overlay::None
+                    && !s.mail().going()
+                    && plain
+                    && matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("v"))
+                    && summary::has_summary(s.mail(), &key_for_keys)
+                {
+                    if tx.key_repeat() {
+                        return true;
+                    }
+                    tx.instant();
+                    let next = summary::toggle_mode(s.mail(), &key_for_keys, show_composer);
+                    if next == summary::ViewMode::Summary {
+                        tx.scroll_to(KEY, 0.0, 0.0);
+                    }
+                    tx.wake_at(tx.clock());
+                    return true;
+                }
                 if summary::is_summary(s.mail(), &key_for_keys, show_composer) {
-                    let plain = !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
-                    if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && ev.mods.shift && matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("o")) {
+                    if !in_text_field
+                        && !ev.mods.cmd
+                        && !ev.mods.alt
+                        && !ev.mods.ctrl
+                        && ev.mods.shift
+                        && matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("o"))
+                    {
+                        tx.instant();
                         summary::ensure_full(&key_for_keys);
                         return true;
                     }
                     if (ev.is_command('f') && !ev.mods.shift && !ev.mods.alt)
                         || (ev.is_command('p') && !ev.mods.shift && !ev.mods.alt)
-                        || (plain && matches!(&ev.key, rune::Key::Text(t) if matches!(t.to_ascii_lowercase().as_str(), "n" | "p" | "i" | "q")))
+                        || (!in_text_field
+                            && plain
+                            && matches!(&ev.key, rune::Key::Text(t) if matches!(t.to_ascii_lowercase().as_str(), "n" | "p" | "i" | "q")))
                     {
+                        tx.instant();
                         summary::ensure_full(&key_for_keys);
                     }
                 }
