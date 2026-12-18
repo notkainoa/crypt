@@ -119,6 +119,10 @@ pub struct App {
     pub unified_chat: TextEdit,
     /// Last `mail.ai.rev` for which `apply_ai_draft_from_state()` ran.
     ai_applied_draft_rev: u64,
+    /// Last `mail.ai.config_rev` synced into `mail.ai_base_url_input`.
+    ai_synced_config_rev: u64,
+    /// Last `mail.ai.key_saved_rev` that cleared & collapsed the API key editor.
+    ai_synced_key_saved_rev: u64,
     /// Effects that need a frame's Tx, taken when there was none (`App::run`).
     deferred: Vec<Effect>,
     /// Where the open conversation's page goes, asked for before it was on screen (its page in,
@@ -434,6 +438,8 @@ impl App {
             unified_search: TextEdit::new(""),
             unified_chat: TextEdit::new(""),
             ai_applied_draft_rev: 0,
+            ai_synced_config_rev: 0,
+            ai_synced_key_saved_rev: 0,
             deferred: Vec::new(),
             reader_place: None,
             placed: None,
@@ -1265,7 +1271,7 @@ impl App {
                 }
                 EngineEvent::TriageProgress(progress) => {
                     changed = true;
-                    self.mail.ai.progress(progress);
+                    self.mail.ai.on_progress(progress);
                 }
                 EngineEvent::AiChat { run_id, event } => {
                     changed = true;
@@ -2713,6 +2719,9 @@ impl App {
         }
         self.settings_search = TextEdit::new("");
         self.settings_section = crate::parts::settings::section_for_key(&key);
+        if self.settings_section == crate::parts::settings::Section::Ai {
+            self.enter_ai_settings();
+        }
         self.remote.leave();
         let wake = self.wake_up();
         self.servers.leave(&self.profile.path, &wake);
@@ -2744,6 +2753,11 @@ impl App {
             self.fill_signatures();
             self.ask_opencode();
             self.mail.rules_mut().want_list(inbox_core::time::now_ms());
+            if self.settings_section == crate::parts::settings::Section::Ai {
+                self.enter_ai_settings();
+            }
+        } else if *before == Overlay::Settings && now != Overlay::Settings {
+            self.mail.ai.fault = None;
         }
         if form(&now) && !form(before) {
             self.check_google();
@@ -3836,7 +3850,21 @@ impl App {
     /// changes that end the same made twice. Not what would take more the second time (a whole
     /// mailbox's change), nor what is sent.
     fn again(req: &Req) -> bool {
-        !matches!(req, Req::ActAll { keys: None, .. } | Req::Unsubscribe { .. } | Req::RespondInvitation { .. } | Req::CloseReader | Req::CancelAttachment(_) | Req::FindIn { .. })
+        !matches!(
+            req,
+            Req::ActAll { keys: None, .. }
+                | Req::Unsubscribe { .. }
+                | Req::RespondInvitation { .. }
+                | Req::CloseReader
+                | Req::CancelAttachment(_)
+                | Req::FindIn { .. }
+                | Req::Ai(
+                    crate::mail::ai_state::AiReq::RunInbox { .. }
+                        | crate::mail::ai_state::AiReq::Retriage { .. }
+                        | crate::mail::ai_state::AiReq::KeySet { .. }
+                        | crate::mail::ai_state::AiReq::ChatSend(_)
+                )
+        )
     }
 
     /// Why the mail's service can't be had, when it can't be started at all.
@@ -5363,6 +5391,14 @@ impl Host for App {
                 tx.wake_at(tx.clock());
                 return;
             }
+            Event::RunTriageInbox(mode) => {
+                self.run_triage_inbox_guarded(mode, tx);
+                return;
+            }
+            Event::RetriageThread(key) => {
+                self.retriage_thread_guarded(key, tx);
+                return;
+            }
             _ => {}
         }
         // Never Reply Blind / Find / Step / Print: switch Summary -> Full before acting.
@@ -6193,6 +6229,9 @@ impl Host for App {
         if section == crate::parts::settings::Section::Advanced {
             self.accounts.advanced = true;
         }
+        if section == crate::parts::settings::Section::Ai {
+            self.enter_ai_settings();
+        }
         self.accounts.revision += 1;
     }
     fn settings_search(&self) -> &TextEdit {
@@ -6212,6 +6251,79 @@ impl App {
         self.mail.ai.ask(AiReq::ConfigGet);
         self.mail.ai.ask(AiReq::Status);
         self.mail.ai.ask(AiReq::ChatSessions);
+    }
+
+    /// Hydrates AI config, live triage status, and provider models on entering `Section::Ai`.
+    fn enter_ai_settings(&mut self) {
+        use crate::mail::ai_state::AiReq;
+        let provider = self
+            .mail
+            .ai
+            .config
+            .as_ref()
+            .map_or(inbox_api::AiProviderId::default(), |c| c.provider);
+        self.mail.ai.ask(AiReq::ConfigGet);
+        self.mail.ai.ask(AiReq::Status);
+        self.mail.ai.ask(AiReq::FetchModels { provider, force_refresh: false });
+        self.pump();
+    }
+
+    /// Single-flight guarded handler for inbox-wide triage (`CatchUp` / `RetriageAll`) shared by
+    /// Settings, `Cmd+K`, and inbox header triggers.
+    fn run_triage_inbox_guarded(&mut self, mode: inbox_api::TriageRunMode, tx: &mut Tx) {
+        use crate::mail::ai_state::AiReq;
+        self.mail.ai.expire_stale_retriage(Instant::now());
+        if self.mail.ai.is_triage_running() {
+            let now = tx.clock();
+            let fx = self.mail.compose_notice(
+                NoticeKind::Info,
+                "AI triage is already running.".to_owned(),
+                None,
+                UndoRef::None,
+                3.0,
+                now,
+            );
+            self.run(fx, Some(tx));
+            return;
+        }
+        self.mail.ai.ask(AiReq::RunInbox { mode });
+        self.pump();
+        tx.wake_at(tx.clock());
+    }
+
+    /// Single-flight guarded handler for single-thread re-triage (`Cmd+K` / Reader `"Triage now"`).
+    fn retriage_thread_guarded(&mut self, key: Key, tx: &mut Tx) {
+        use crate::mail::ai_state::AiReq;
+        self.mail.ai.expire_stale_retriage(Instant::now());
+        if self.mail.ai.is_triage_running() {
+            let now = tx.clock();
+            let fx = self.mail.compose_notice(
+                NoticeKind::Info,
+                "AI triage is already running.".to_owned(),
+                None,
+                UndoRef::None,
+                3.0,
+                now,
+            );
+            self.run(fx, Some(tx));
+            return;
+        }
+        if self.mail.directory().demo() {
+            let now = tx.clock();
+            let fx = self.mail.compose_notice(
+                NoticeKind::Info,
+                "Demo mode — connect an account to triage real mail.".to_owned(),
+                None,
+                UndoRef::None,
+                4.0,
+                now,
+            );
+            self.run(fx, Some(tx));
+            return;
+        }
+        self.mail.ai.ask(AiReq::Retriage { keys: vec![key], force: true });
+        self.pump();
+        tx.wake_at(tx.clock());
     }
 
     /// Opens & focuses the Unified Sidebar in SearchAndCommands mode.
@@ -6264,8 +6376,10 @@ impl App {
         match self.mail.unified_chat.handle_escape() {
             EscOutcome::DismissedPopover => {}
             EscOutcome::CancelStream { run_id } => {
-                self.mail.ai.ask(AiReq::ChatCancel { run_id });
-                self.pump();
+                if !run_id.is_empty() {
+                    self.mail.ai.ask(AiReq::ChatCancel { run_id });
+                    self.pump();
+                }
             }
             EscOutcome::ClearDraft => {
                 self.unified_chat = TextEdit::new("");
@@ -6290,10 +6404,67 @@ impl App {
     }
 
     /// Drains streaming AI chat events, mirrors engine answers into `unified_chat` and
-    /// `chat_grounding`, dispatches queued follow-ups on completion, and applies arriving AI drafts.
+    /// `chat_grounding`, dispatches queued follow-ups on completion, syncs AI settings inputs,
+    /// surfaces toasts, and applies arriving AI drafts.
     fn sync_ai_state(&mut self, mut tx: Option<&mut Tx>) -> bool {
         use crate::mail::ai_state::AiReq;
         let mut changed = false;
+
+        if self.mail.ai.expire_stale_retriage(Instant::now()) {
+            changed = true;
+        }
+
+        if self.ai_synced_config_rev != self.mail.ai.config_rev {
+            self.ai_synced_config_rev = self.mail.ai.config_rev;
+            if let Some(cfg) = self.mail.ai.config.as_ref() {
+                let target = cfg.custom_base_url.as_deref().unwrap_or("");
+                if self.mail.ai_base_url_input.text != target {
+                    self.mail.ai_base_url_input = TextEdit::new(target);
+                }
+            }
+            changed = true;
+        }
+
+        if self.ai_synced_key_saved_rev != self.mail.ai.key_saved_rev {
+            self.ai_synced_key_saved_rev = self.mail.ai.key_saved_rev;
+            self.mail.ai_key_input = TextEdit::new("").secure();
+            crate::parts::settings::on_ai_key_saved();
+            changed = true;
+        }
+
+        if let Some(summary) = self.mail.ai.pending_retriage_toast.take() {
+            let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
+            let fx = self.mail.compose_notice(
+                NoticeKind::Info,
+                summary,
+                None,
+                UndoRef::None,
+                crate::mail::NOTICE_SECS,
+                now,
+            );
+            self.run(fx, tx.as_deref_mut());
+            changed = true;
+        }
+
+        if let Some(err_msg) = self.mail.ai.pending_fault_toast.take() {
+            let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
+            let fx = self.mail.compose_notice(
+                NoticeKind::Failed,
+                err_msg,
+                None,
+                UndoRef::None,
+                crate::mail::NOTICE_SECS,
+                now,
+            );
+            self.run(fx, tx.as_deref_mut());
+            // Keep `mail.ai.fault` visible inline when Settings › AI is open; clear elsewhere.
+            if !(*self.mail.overlay() == Overlay::Settings
+                && self.settings_section == crate::parts::settings::Section::Ai)
+            {
+                self.mail.ai.fault = None;
+            }
+            changed = true;
+        }
 
         if let Some(started) = self.mail.ai.started.take() {
             self.mail
@@ -6325,10 +6496,10 @@ impl App {
                     | inbox_api::AiChatEvent::Error { .. }
             );
             if self.mail.unified_chat.apply_chat_event(&run_id, &ev) {
+                let _ = self.mail.chat_grounding.apply_chat_event(&ev);
+                saw_terminal |= terminal;
                 changed = true;
             }
-            let _ = self.mail.chat_grounding.apply_chat_event(&ev);
-            saw_terminal |= terminal;
         }
 
         if saw_terminal
@@ -6384,8 +6555,16 @@ impl crate::parts::unified_sidebar::UnifiedHost for App {
         &mut self.unified_chat
     }
     fn unified_ask(&mut self, req: crate::mail::ai_state::AiReq, tx: &mut Tx) {
-        if let crate::mail::ai_state::AiReq::ChatSend(ref r) = req {
-            self.mail.chat_grounding.start_turn(&r.scope);
+        match &req {
+            crate::mail::ai_state::AiReq::ChatSend(r) => {
+                self.mail.chat_grounding.start_turn(&r.scope);
+            }
+            crate::mail::ai_state::AiReq::ChatDelete { session_id } => {
+                if let Some(sessions) = &mut self.mail.ai.sessions {
+                    sessions.retain(|s| s.id != *session_id);
+                }
+            }
+            _ => {}
         }
         self.mail.ai.ask(req);
         self.pump();
@@ -6433,10 +6612,10 @@ impl crate::parts::unified_sidebar::UnifiedHost for App {
         }
     }
     fn unified_execute_proposal(&mut self, proposal: inbox_api::AiProposedAction, tx: &mut Tx) {
-        let target_key = self
-            .mail
-            .open_key()
-            .cloned()
+        let target_key = proposal
+            .thread_key
+            .clone()
+            .or_else(|| self.mail.open_key().cloned())
             .or_else(|| match &self.mail.unified_chat.scope {
                 inbox_api::AiChatScope::PinnedThread(k)
                 | inbox_api::AiChatScope::FollowOpen(Some(k)) => Some(k.clone()),

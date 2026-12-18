@@ -16,9 +16,14 @@
 //! - **Explicit scope stamping:** Opening another email never silently re-scopes a pinned chat;
 //!   it surfaces a quiet `scope_suggestion` instead, and every user turn stamps its `AiChatScope`.
 
+use std::collections::VecDeque;
+
 use inbox_api::{
     AiChatEvent, AiChatMessage, AiChatMessageStatus, AiChatRequest, AiChatRole, AiChatScope, AiChatSession, AiCitation, AiProposedAction, Key,
 };
+
+/// Maximum number of cancelled/abandoned run IDs remembered to reject stale streaming events.
+pub const MAX_IGNORED_RUN_IDS: usize = 32;
 
 /// Default right-hand sidebar width in points.
 pub const DEFAULT_WIDTH_PT: f32 = 380.0;
@@ -244,8 +249,12 @@ pub struct UnifiedSidebarState {
     pub scope_suggestion: Option<(Key, String)>,
     pub active_session_id: Option<String>,
     pub messages: Vec<AiChatMessage>,
+    /// True between `begin_user_turn` and `mark_run_started` (or first adopted event / cancel).
+    pub awaiting_run_start: bool,
     pub streaming_run_id: Option<String>,
     last_finished_run_id: Option<String>,
+    /// Bounded FIFO of cancelled/abandoned run IDs whose late tokens must always be dropped.
+    ignored_run_ids: VecDeque<String>,
     pub streaming_text: String,
     pub streaming_step: Option<String>,
     pub streaming_steps: Vec<String>,
@@ -277,8 +286,10 @@ impl Default for UnifiedSidebarState {
             scope_suggestion: None,
             active_session_id: None,
             messages: Vec::new(),
+            awaiting_run_start: false,
             streaming_run_id: None,
             last_finished_run_id: None,
+            ignored_run_ids: VecDeque::new(),
             streaming_text: String::new(),
             streaming_step: None,
             streaming_steps: Vec::new(),
@@ -303,14 +314,48 @@ impl UnifiedSidebarState {
         self.rev += 1;
     }
 
-    /// True if an assistant turn is currently streaming.
+    /// True if an assistant turn is awaiting IPC start or currently streaming.
     pub fn is_streaming(&self) -> bool {
-        self.streaming_run_id.is_some()
+        self.awaiting_run_start || self.streaming_run_id.is_some()
     }
 
     /// True if there is an active or historical transcript that can be resumed.
     pub fn has_chat_history(&self) -> bool {
-        !self.messages.is_empty() || self.streaming_run_id.is_some() || !self.streaming_text.is_empty()
+        !self.messages.is_empty() || self.is_streaming() || !self.streaming_text.is_empty()
+    }
+
+    fn is_ignored(&self, run_id: &str) -> bool {
+        self.ignored_run_ids.iter().any(|r| r == run_id)
+    }
+
+    fn ignore_run_id(&mut self, run_id: String) {
+        if run_id.is_empty() || self.is_ignored(&run_id) {
+            return;
+        }
+        if self.ignored_run_ids.len() >= MAX_IGNORED_RUN_IDS {
+            self.ignored_run_ids.pop_front();
+        }
+        self.ignored_run_ids.push_back(run_id);
+    }
+
+    /// Cancels any active or pending-start streaming run, remembers its `run_id` in
+    /// `ignored_run_ids` so late tokens are dropped, preserves partial prose as `Cancelled`,
+    /// and returns the cancelled `run_id` (if the engine had assigned one) for `AiReq::ChatCancel`.
+    pub fn cancel_active_run(&mut self) -> Option<String> {
+        self.awaiting_run_start = false;
+        let run_id = self.streaming_run_id.take();
+        if let Some(ref rid) = run_id {
+            self.ignore_run_id(rid.clone());
+            self.last_finished_run_id = Some(rid.clone());
+            self.finalize_streaming_turn(
+                format!("cancelled-{rid}"),
+                AiChatMessageStatus::Cancelled,
+            );
+        } else {
+            self.streaming_step = None;
+        }
+        self.rev += 1;
+        run_id
     }
 
     /// Human-readable title for the active chat session header.
@@ -490,11 +535,8 @@ impl UnifiedSidebarState {
                     self.confirming_proposal_id = None;
                     return EscOutcome::DismissedPopover;
                 }
-                if let Some(run_id) = self.streaming_run_id.take() {
-                    self.finalize_streaming_turn(
-                        format!("cancelled-{run_id}"),
-                        AiChatMessageStatus::Cancelled,
-                    );
+                if self.is_streaming() {
+                    let run_id = self.cancel_active_run().unwrap_or_default();
                     return EscOutcome::CancelStream { run_id };
                 }
                 if !self.chat_draft.is_empty() {
@@ -575,6 +617,7 @@ impl UnifiedSidebarState {
         };
         self.messages.push(msg);
         self.clear_stream_buffers();
+        self.awaiting_run_start = true;
         self.last_finished_run_id = None;
         self.streaming_step = Some("Searching your mail…".to_owned());
         self.scope_suggestion = None;
@@ -591,6 +634,17 @@ impl UnifiedSidebarState {
 
     /// Binds the `run_id` and `session_id` returned by `Answer::AiChatStarted`.
     pub fn mark_run_started(&mut self, run_id: String, session_id: String) {
+        if self.is_ignored(&run_id) {
+            return;
+        }
+        let already_this = self.streaming_run_id.as_deref() == Some(run_id.as_str())
+            || self.last_finished_run_id.as_deref() == Some(run_id.as_str());
+        if !self.awaiting_run_start && !already_this {
+            // User cancelled, switched sessions, or started a new chat before AiChatStarted arrived.
+            self.ignore_run_id(run_id);
+            return;
+        }
+        self.awaiting_run_start = false;
         if self.last_finished_run_id.as_deref() != Some(run_id.as_str()) {
             self.streaming_run_id = Some(run_id);
         }
@@ -607,21 +661,17 @@ impl UnifiedSidebarState {
     ///
     /// Returns `true` if the event belonged to the active run and mutated state.
     pub fn apply_chat_event(&mut self, run_id: &str, event: &AiChatEvent) -> bool {
+        if self.is_ignored(run_id) {
+            return false;
+        }
         if let Some(active) = self.streaming_run_id.as_deref() {
             if active != run_id {
                 return false;
             }
-        } else if self.last_finished_run_id.as_deref() != Some(run_id)
-            && (matches!(
-                event,
-                AiChatEvent::Step { .. }
-                    | AiChatEvent::Token { .. }
-                    | AiChatEvent::Citation { .. }
-                    | AiChatEvent::Proposal { .. }
-            ) || self.streaming_step.is_some())
-        {
-            // Event arrived slightly before AiChatStarted landed; adopt run_id.
+        } else if self.awaiting_run_start && self.last_finished_run_id.as_deref() != Some(run_id) {
+            // Event arrived slightly before AiChatStarted landed; adopt run_id ONLY while awaiting_run_start.
             self.streaming_run_id = Some(run_id.to_owned());
+            self.awaiting_run_start = false;
         } else {
             return false;
         }
@@ -651,17 +701,20 @@ impl UnifiedSidebarState {
             }
             AiChatEvent::Done { message_id, .. } => {
                 self.streaming_run_id = None;
+                self.awaiting_run_start = false;
                 self.last_finished_run_id = Some(run_id.to_owned());
                 self.finalize_streaming_turn(message_id.clone(), AiChatMessageStatus::Done);
             }
             AiChatEvent::Cancelled { .. } => {
                 let id = format!("cancelled-{run_id}");
                 self.streaming_run_id = None;
+                self.awaiting_run_start = false;
                 self.last_finished_run_id = Some(run_id.to_owned());
                 self.finalize_streaming_turn(id, AiChatMessageStatus::Cancelled);
             }
             AiChatEvent::Error { code, message, .. } => {
                 self.streaming_run_id = None;
+                self.awaiting_run_start = false;
                 self.last_finished_run_id = Some(run_id.to_owned());
                 self.streaming_error = Some((code.clone(), message.clone()));
                 // Keep partial prose if any was already streamed (Wave 4C §6.2).
@@ -698,7 +751,10 @@ impl UnifiedSidebarState {
     }
 
     fn clear_stream_buffers(&mut self) {
-        self.streaming_run_id = None;
+        self.awaiting_run_start = false;
+        if let Some(old_id) = self.streaming_run_id.take() {
+            self.ignore_run_id(old_id);
+        }
         self.streaming_text.clear();
         self.streaming_step = None;
         self.streaming_steps.clear();
@@ -880,6 +936,7 @@ mod tests {
             affected_count: 1,
             tainted: true,
             executed: false,
+            thread_key: Some(Key::new("a", "stripe-1")),
             action: SuggestedAction::new("act-1", ActionKind::Archive, ActionSlot::ReaderAction, "Archive"),
         };
         assert!(st.apply_chat_event("run-42", &AiChatEvent::Proposal { seq: 3, proposal: prop.clone() }));
@@ -910,5 +967,56 @@ mod tests {
         assert_eq!(sanitize_streaming_text("See receipt [1"), "See receipt ");
         assert_eq!(sanitize_streaming_text("See receipt [1]"), "See receipt [1]");
         assert_eq!(sanitize_streaming_text("Plain text"), "Plain text");
+    }
+
+    #[test]
+    fn awaiting_run_start_blocks_double_submit_and_cancel_rejects_stale_tokens() {
+        let mut st = UnifiedSidebarState::default();
+        st.open_chat(None);
+
+        // Immediately after begin_user_turn, is_streaming() is true even before AiChatStarted lands.
+        let _req = st.begin_user_turn("Find invoices".to_owned(), 1000);
+        assert!(st.awaiting_run_start);
+        assert!(st.is_streaming());
+        assert_eq!(st.streaming_step.as_deref(), Some("Searching your mail…"));
+
+        // Run starts, emits one token, then user clicks Stop (cancel_active_run).
+        st.mark_run_started("run-old".to_owned(), "sess-1".to_owned());
+        assert!(!st.awaiting_run_start);
+        assert!(st.apply_chat_event("run-old", &AiChatEvent::Token { seq: 0, text: "Partial ".into() }));
+        assert_eq!(st.cancel_active_run(), Some("run-old".to_owned()));
+        assert!(!st.is_streaming());
+        assert_eq!(st.messages.len(), 2);
+        assert_eq!(st.messages[1].status, AiChatMessageStatus::Cancelled);
+
+        // Late tokens / Done from the cancelled run MUST be rejected (never re-adopted!).
+        assert!(!st.apply_chat_event("run-old", &AiChatEvent::Token { seq: 1, text: "stale".into() }));
+        assert!(!st.apply_chat_event("run-old", &AiChatEvent::Done { seq: 2, message_id: "m-old".into() }));
+        assert!(!st.is_streaming());
+        assert_eq!(st.messages.len(), 2);
+
+        // Even while awaiting a NEW turn's start, stale tokens from run-old stay rejected!
+        let _req2 = st.begin_user_turn("Second question".to_owned(), 2000);
+        assert!(st.awaiting_run_start);
+        assert!(!st.apply_chat_event("run-old", &AiChatEvent::Token { seq: 3, text: "zombie".into() }));
+        assert!(st.streaming_run_id.is_none());
+        assert!(st.awaiting_run_start);
+
+        // New chat cancels/abandons the pending run; late AiChatStarted & tokens from abandoned run are ignored.
+        st.mark_run_started("run-2".to_owned(), "sess-1".to_owned());
+        assert_eq!(st.cancel_active_run(), Some("run-2".to_owned()));
+        st.new_chat(None);
+        assert!(!st.is_streaming());
+        assert!(!st.apply_chat_event("run-2", &AiChatEvent::Token { seq: 0, text: "leaked".into() }));
+        assert!(st.messages.is_empty());
+
+        // Cancel BEFORE AiChatStarted arrives also rejects late AiChatStarted + events.
+        let _req3 = st.begin_user_turn("Third question".to_owned(), 3000);
+        assert_eq!(st.cancel_active_run(), None);
+        assert!(!st.awaiting_run_start);
+        st.mark_run_started("run-late".to_owned(), "sess-late".to_owned());
+        assert!(st.streaming_run_id.is_none());
+        assert!(st.active_session_id.is_none());
+        assert!(!st.apply_chat_event("run-late", &AiChatEvent::Token { seq: 0, text: "nope".into() }));
     }
 }

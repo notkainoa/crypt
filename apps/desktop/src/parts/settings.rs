@@ -5,7 +5,7 @@
 //! Compact secondary dialogs (`Overlay::AddAccount`, `Overlay::Rule`, `Overlay::DeleteLabel`) keep
 //! their focused single-column sheet in `sheet()` and `delete_label_dialog()`.
 
-use inbox_api::{AiConfigPatch, AiConfigView, AiProviderId, KeySource};
+use inbox_api::{AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, KeySource, TriageRunMode};
 use inbox_core::settings::ThreadReadMode;
 use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
 use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text};
@@ -161,11 +161,15 @@ pub fn in_advanced(key: &str) -> bool {
             .any(|p| key.starts_with(p))
 }
 
-/// Host bridge for `Section::Ai` settings actions (`AiReq::*` + retriage batch collection),
+/// Host bridge for `Section::Ai` settings actions (`AiReq::*` + dedicated AI text fields),
 /// implemented directly for [`crate::app::App`] so Settings stays decoupled from `Host`.
 pub trait AiSettingsHost: Host {
     fn ai_ask(&mut self, req: AiReq, tx: &mut Tx);
-    fn ai_retriage_keys(&self) -> Vec<inbox_api::Key>;
+    fn ai_key_input_edit(&mut self) -> &mut TextEdit;
+    fn ai_base_url_input_edit(&mut self) -> &mut TextEdit;
+    fn ai_custom_triage_model_edit(&mut self) -> &mut TextEdit;
+    fn ai_custom_chat_model_edit(&mut self) -> &mut TextEdit;
+    fn ai_clear_status(&mut self);
 }
 
 impl AiSettingsHost for crate::app::App {
@@ -175,17 +179,26 @@ impl AiSettingsHost for crate::app::App {
         self.send(Event::Tick, tx);
     }
 
-    fn ai_retriage_keys(&self) -> Vec<inbox_api::Key> {
-        self.mail
-            .list()
-            .items()
-            .into_iter()
-            .filter_map(|item| match item {
-                crate::mail::Item::Thread(k) => Some(k),
-                _ => None,
-            })
-            .take(inbox_api::MAX_RETRIAGE_KEYS)
-            .collect()
+    fn ai_key_input_edit(&mut self) -> &mut TextEdit {
+        &mut self.mail.ai_key_input
+    }
+
+    fn ai_base_url_input_edit(&mut self) -> &mut TextEdit {
+        &mut self.mail.ai_base_url_input
+    }
+
+    fn ai_custom_triage_model_edit(&mut self) -> &mut TextEdit {
+        &mut self.mail.ai_custom_triage_model
+    }
+
+    fn ai_custom_chat_model_edit(&mut self) -> &mut TextEdit {
+        &mut self.mail.ai_custom_chat_model
+    }
+
+    fn ai_clear_status(&mut self) {
+        self.mail.ai.test = None;
+        self.mail.ai.fault = None;
+        self.mail.ai.rev += 1;
     }
 }
 
@@ -204,10 +217,23 @@ struct AiSettingsUi {
     editing_key: bool,
     key_revealed: bool,
     key_notice: Option<(String, bool)>,
+    editing_custom_triage: bool,
+    editing_custom_chat: bool,
+    model_notice: Option<(String, bool)>,
 }
 
 thread_local! {
     static AI_UI: std::cell::RefCell<AiSettingsUi> = std::cell::RefCell::new(AiSettingsUi::default());
+}
+
+/// Called by `App::sync_ai_state` once `AiReq::KeySet` succeeds so the key editor collapses cleanly.
+pub fn on_ai_key_saved() {
+    AI_UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.editing_key = false;
+        u.key_revealed = false;
+        u.key_notice = None;
+    });
 }
 
 /// Reads the current AI display preferences from persisted `mail.settings()`.
@@ -1104,37 +1130,7 @@ fn accounts_section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
         ))
 }
 
-/// Curated fast-triage model presets per provider (always starts with the provider default).
-fn triage_model_presets(provider: AiProviderId) -> &'static [&'static str] {
-    match provider {
-        AiProviderId::Gemini => &["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
-        AiProviderId::Anthropic => &["claude-haiku-4-5", "claude-sonnet-4-5"],
-        AiProviderId::OpenAi => &["gpt-5-mini", "gpt-4.1-mini", "gpt-5"],
-        AiProviderId::OpenRouter => &[
-            "google/gemini-2.5-flash",
-            "anthropic/claude-haiku-4.5",
-            "openai/gpt-5-mini",
-        ],
-        AiProviderId::Ollama => &["llama3.2", "qwen2.5:7b", "mistral"],
-        AiProviderId::OpenCode => &[],
-    }
-}
-
-/// Curated capable chat model presets per provider.
-fn chat_model_presets(provider: AiProviderId) -> &'static [&'static str] {
-    match provider {
-        AiProviderId::Gemini => &["gemini-2.5-pro", "gemini-2.5-flash"],
-        AiProviderId::Anthropic => &["claude-sonnet-4-5", "claude-haiku-4-5"],
-        AiProviderId::OpenAi => &["gpt-5", "gpt-4.1", "gpt-5-mini"],
-        AiProviderId::OpenRouter => &[
-            "anthropic/claude-sonnet-4.5",
-            "google/gemini-2.5-pro",
-            "openai/gpt-5",
-        ],
-        AiProviderId::Ollama => &["llama3.2", "qwen2.5:14b", "mistral"],
-        AiProviderId::OpenCode => &[],
-    }
-}
+const CUSTOM_MODEL_SENTINEL: &str = "__custom_model__";
 
 fn format_tokens(n: u64) -> String {
     let s = n.to_string();
@@ -1148,15 +1144,130 @@ fn format_tokens(n: u64) -> String {
     out.chars().rev().collect()
 }
 
+fn validate_api_key(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Paste an API key first.");
+    }
+    if trimmed.chars().any(|c| !c.is_ascii_graphic()) {
+        return Err("API keys cannot contain spaces, line breaks, or non-ASCII characters.");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn submit_api_key<S: AiSettingsHost>(s: &mut S, provider: AiProviderId, tx: &mut Tx) {
+    if s.mail().ai.saving_key {
+        return;
+    }
+    let raw = s.ai_key_input_edit().text.clone();
+    match validate_api_key(&raw) {
+        Ok(clean) => {
+            AI_UI.with(|u| {
+                u.borrow_mut().key_notice = None;
+            });
+            s.ai_ask(
+                AiReq::KeySet {
+                    provider,
+                    key: zeroize::Zeroizing::new(clean),
+                },
+                tx,
+            );
+        }
+        Err(msg) => {
+            AI_UI.with(|u| {
+                u.borrow_mut().key_notice = Some((msg.to_owned(), true));
+            });
+        }
+    }
+}
+
+fn submit_ollama_url<S: AiSettingsHost>(s: &mut S, tx: &mut Tx) {
+    if s.mail().ai.saving_config {
+        return;
+    }
+    let url = s.ai_base_url_input_edit().text.trim().to_owned();
+    if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+        AI_UI.with(|u| {
+            u.borrow_mut().key_notice = Some(("Server URL must start with http:// or https://".to_owned(), true));
+        });
+        return;
+    }
+    AI_UI.with(|u| {
+        u.borrow_mut().key_notice = None;
+    });
+    s.ai_ask(
+        AiReq::ConfigSet(AiConfigPatch {
+            custom_base_url: (!url.is_empty()).then_some(url.clone()),
+            clear_custom_base_url: url.is_empty(),
+            ..AiConfigPatch::default()
+        }),
+        tx,
+    );
+}
+
+fn submit_custom_model<S: AiSettingsHost>(s: &mut S, provider: AiProviderId, for_chat: bool, tx: &mut Tx) {
+    let raw = if for_chat {
+        s.ai_custom_chat_model_edit().text.trim().to_owned()
+    } else {
+        s.ai_custom_triage_model_edit().text.trim().to_owned()
+    };
+    if raw.is_empty() || !provider.model_matches(&raw) {
+        AI_UI.with(|u| {
+            u.borrow_mut().model_notice = Some((
+                format!("“{raw}” isn't a valid model ID for {}.", provider.label()),
+                true,
+            ));
+        });
+        return;
+    }
+    AI_UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if for_chat {
+            u.editing_custom_chat = false;
+        } else {
+            u.editing_custom_triage = false;
+        }
+        u.model_notice = None;
+    });
+    let patch = if for_chat {
+        AiConfigPatch { chat_model: Some(raw), ..AiConfigPatch::default() }
+    } else {
+        AiConfigPatch { triage_model: Some(raw), ..AiConfigPatch::default() }
+    };
+    s.ai_ask(AiReq::ConfigSet(patch), tx);
+}
+
 fn ai_button<S: AiSettingsHost>(
     k: &Kit,
     key: &str,
     label: &str,
     primary: bool,
     danger: bool,
+    disabled: bool,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
     let i = theme::ink(k.dark);
+    if disabled {
+        return row()
+            .key(key.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .disabled(true)
+            .focusable(false)
+            .h(30.0)
+            .px(12.0)
+            .center()
+            .radius(8.0)
+            .fill(i.chip)
+            .border(1.0, i.rule)
+            .cursor(rune::Cursor::Default)
+            .child(
+                text(label.to_owned())
+                    .font(if primary { ty::UI_MEDIUM } else { ty::UI })
+                    .color(i.faint)
+                    .a11y_hidden(),
+            );
+    }
     let mut b = row()
         .key(key.to_owned())
         .role("button")
@@ -1189,6 +1300,88 @@ fn ai_button<S: AiSettingsHost>(
         b.craft_key(k.dark)
     };
     k.interactive(b).on_press_tx(on_press)
+}
+
+fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Option<(String, bool)>) -> Option<El> {
+    let i = theme::ink(k.dark);
+    if let Some((msg, is_err)) = key_notice {
+        return Some(
+            row()
+                .key("ai-key-notice")
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(if is_err { k.c.danger.fg } else { i.accent }).a11y_hidden())
+                .child(
+                    text(msg)
+                        .font(ty::META)
+                        .color(if is_err { k.c.danger.fg } else { i.muted })
+                        .role(if is_err { "alert" } else { "status" })
+                        .wrap(),
+                ),
+        );
+    }
+    if let Some(fault) = mail.ai.fault.as_ref() {
+        let msg = crate::mail::dir::sentence(*fault).to_owned();
+        return Some(
+            row()
+                .key("ai-fault-status")
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.danger.fg).a11y_hidden())
+                .child(text(msg).font(ty::META).color(k.c.danger.fg).role("alert").wrap()),
+        );
+    }
+    if let Some(res) = mail.ai.test.as_ref().filter(|t| t.provider == provider) {
+        let line = match (res.ok, res.latency_ms) {
+            (true, Some(ms)) => format!("{} · {ms} ms", if res.message.is_empty() { "Connected" } else { &res.message }),
+            (true, None) => if res.message.is_empty() { "Connected".to_owned() } else { res.message.clone() },
+            (false, _) => if res.message.is_empty() { "Connection check failed.".to_owned() } else { res.message.clone() },
+        };
+        return Some(
+            row()
+                .key("ai-test-status")
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(if res.ok { i.accent } else { k.c.danger.fg }).a11y_hidden())
+                .child(text(line).font(ty::META).color(if res.ok { i.muted } else { k.c.danger.fg }).wrap()),
+        );
+    }
+    None
+}
+
+fn model_picker_items(
+    provider: AiProviderId,
+    models: &[AiModelInfo],
+    current: &str,
+    for_chat: bool,
+) -> (String, Vec<(String, String, bool)>) {
+    let active = if !current.is_empty() && provider.model_matches(current) {
+        current.to_owned()
+    } else if for_chat {
+        provider.default_chat_model().to_owned()
+    } else {
+        provider.default_triage_model().to_owned()
+    };
+    let mut items: Vec<(String, String, bool)> = models
+        .iter()
+        .map(|m| {
+            let label = match m.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(name) if name != m.id => format!("{name} ({})", m.id),
+                _ => m.id.clone(),
+            };
+            (m.id.clone(), label, m.id == active)
+        })
+        .collect();
+    if !active.is_empty() && !items.iter().any(|(id, _, _)| id == &active) {
+        items.insert(0, (active.clone(), active.clone(), true));
+    }
+    items.push((CUSTOM_MODEL_SENTINEL.to_owned(), "Custom model ID…".to_owned(), false));
+    let shown = models
+        .iter()
+        .find(|m| m.id == active)
+        .and_then(|m| m.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map_or_else(|| active.clone(), str::to_owned);
+    (shown, items)
 }
 
 fn ai_popup_button<S: AiSettingsHost>(
@@ -1242,10 +1435,23 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     let cfg = mail.ai.config.clone().unwrap_or_else(AiConfigView::default);
     let provider = cfg.provider;
     let prefs = ai_display_prefs(mail);
-    let (editing_key, key_revealed, key_notice) = AI_UI.with(|u| {
-        let u = u.borrow();
-        (u.editing_key, u.key_revealed, u.key_notice.clone())
-    });
+    let (editing_key, key_revealed, key_notice, editing_custom_triage, editing_custom_chat, model_notice) =
+        AI_UI.with(|u| {
+            let u = u.borrow();
+            (
+                u.editing_key,
+                u.key_revealed,
+                u.key_notice.clone(),
+                u.editing_custom_triage,
+                u.editing_custom_chat,
+                u.model_notice.clone(),
+            )
+        });
+    let testing_here = mail.ai.testing.is_some();
+    let saving_key = mail.ai.saving_key;
+    let clearing_key = mail.ai.clearing_key;
+    let saving_config = mail.ai.saving_config;
+    let loading_models = mail.ai.models_loading.contains(&provider);
 
     let mut out = col().key("settings-ai").w_full().gap(20.0);
 
@@ -1263,23 +1469,29 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         provider_items,
         |s, slug, tx| {
             let Some(next) = AiProviderId::from_slug(&slug) else { return };
-            // Clear any typed key immediately on provider switch so secrets never spill across providers.
-            s.opencode_edit().password = TextEdit::new("").secure();
+            // Clear secrets, custom model editors, and stale test/fault state on provider switch.
+            *s.ai_key_input_edit() = TextEdit::new("").secure();
+            *s.ai_custom_triage_model_edit() = TextEdit::new("");
+            *s.ai_custom_chat_model_edit() = TextEdit::new("");
+            s.ai_clear_status();
             AI_UI.with(|u| {
                 let mut u = u.borrow_mut();
                 u.editing_key = false;
                 u.key_revealed = false;
                 u.key_notice = None;
+                u.editing_custom_triage = false;
+                u.editing_custom_chat = false;
+                u.model_notice = None;
             });
+            // Omit `triage_model` and `chat_model` so per-provider memory restores remembered models.
             s.ai_ask(
                 AiReq::ConfigSet(AiConfigPatch {
                     provider: Some(next),
-                    triage_model: Some(next.default_triage_model().to_owned()),
-                    chat_model: Some(next.default_chat_model().to_owned()),
                     ..AiConfigPatch::default()
                 }),
                 tx,
             );
+            s.ai_ask(AiReq::FetchModels { provider: next, force_refresh: false }, tx);
         },
     );
     provider_rows.push(card_row(
@@ -1302,6 +1514,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             KeySource::None => "Not configured".to_owned(),
         };
         let show_editor = cfg.key_source == KeySource::None || editing_key;
+        let has_unsaved_key = !mail.ai_key_input.text.trim().is_empty();
 
         let mut key_col = col()
             .key("ai-key")
@@ -1326,37 +1539,63 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     )
                     .children((!show_editor).then(|| {
                         let mut acts = row().gap(6.0).center_y();
-                        acts = acts.child(ai_button::<S>(k, "ai-key-test", "Test connection", false, false, move |s, tx| {
-                            s.ai_ask(AiReq::TestProvider { provider }, tx);
-                        }));
+                        acts = acts.child(ai_button::<S>(
+                            k,
+                            "ai-key-test",
+                            if testing_here { "Testing…" } else { "Test connection" },
+                            false,
+                            false,
+                            testing_here || saving_key || clearing_key,
+                            move |s, tx| {
+                                AI_UI.with(|u| u.borrow_mut().key_notice = None);
+                                s.ai_ask(AiReq::TestProvider { provider }, tx);
+                            },
+                        ));
                         if cfg.key_source == KeySource::Keychain {
                             acts = acts
-                                .child(ai_button::<S>(k, "ai-key-replace", "Replace", false, false, |s, tx| {
-                                    s.opencode_edit().password = TextEdit::new("").secure();
-                                    AI_UI.with(|u| {
-                                        let mut u = u.borrow_mut();
-                                        u.editing_key = true;
-                                        u.key_revealed = false;
-                                        u.key_notice = None;
-                                    });
-                                    tx.focus("ai-key-input", true);
-                                }))
-                                .child(ai_button::<S>(k, "ai-key-clear", "Clear", false, true, move |s, tx| {
-                                    s.opencode_edit().password = TextEdit::new("").secure();
-                                    AI_UI.with(|u| {
-                                        let mut u = u.borrow_mut();
-                                        u.editing_key = false;
-                                        u.key_notice = None;
-                                    });
-                                    s.ai_ask(AiReq::KeyClear { provider }, tx);
-                                }));
+                                .child(ai_button::<S>(
+                                    k,
+                                    "ai-key-replace",
+                                    "Replace",
+                                    false,
+                                    false,
+                                    saving_key || clearing_key,
+                                    |s, tx| {
+                                        *s.ai_key_input_edit() = TextEdit::new("").secure();
+                                        s.ai_clear_status();
+                                        AI_UI.with(|u| {
+                                            let mut u = u.borrow_mut();
+                                            u.editing_key = true;
+                                            u.key_revealed = false;
+                                            u.key_notice = None;
+                                        });
+                                        tx.focus("ai-key-input", true);
+                                    },
+                                ))
+                                .child(ai_button::<S>(
+                                    k,
+                                    "ai-key-clear",
+                                    if clearing_key { "Clearing…" } else { "Clear" },
+                                    false,
+                                    true,
+                                    clearing_key || saving_key || testing_here,
+                                    move |s, tx| {
+                                        *s.ai_key_input_edit() = TextEdit::new("").secure();
+                                        AI_UI.with(|u| {
+                                            let mut u = u.borrow_mut();
+                                            u.editing_key = false;
+                                            u.key_notice = None;
+                                        });
+                                        s.ai_ask(AiReq::KeyClear { provider }, tx);
+                                    },
+                                ));
                         }
                         acts
                     })),
             );
 
         if show_editor {
-            let mut key_input = rune::text_input(&mail.opencode().password, ty::UI)
+            let mut key_input = rune::text_input(&mail.ai_key_input, ty::UI)
                 .key("ai-key-input")
                 .single_line()
                 .w_full()
@@ -1366,7 +1605,33 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 .placeholder("Paste API key", i.faint)
                 .caret(i.text, k.selection())
                 .label("API key")
-                .on_edit(|s: &mut S| &mut s.opencode_edit().password);
+                .on_edit(|s: &mut S| s.ai_key_input_edit())
+                .on_input_change(|s: &mut S, _tx: &mut Tx| {
+                    AI_UI.with(|u| u.borrow_mut().key_notice = None);
+                    s.ai_clear_status();
+                })
+                .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                    if s.ai_key_input_edit().is_composing() {
+                        return true;
+                    }
+                    match ev.key {
+                        rune::Key::Enter => {
+                            submit_api_key(s, provider, tx);
+                            true
+                        }
+                        rune::Key::Escape => {
+                            *s.ai_key_input_edit() = TextEdit::new("").secure();
+                            AI_UI.with(|u| {
+                                let mut u = u.borrow_mut();
+                                u.editing_key = false;
+                                u.key_revealed = false;
+                                u.key_notice = None;
+                            });
+                            true
+                        }
+                        _ => false,
+                    }
+                });
             if !key_revealed {
                 key_input = key_input.secure();
             }
@@ -1388,6 +1653,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                         if key_revealed { "Hide" } else { "Show" },
                         false,
                         false,
+                        false,
                         |_s, _tx| {
                             AI_UI.with(|u| {
                                 let mut u = u.borrow_mut();
@@ -1397,36 +1663,38 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     )),
                 k.dark,
             );
-            let save_btn = ai_button::<S>(k, "ai-key-save", "Save", true, false, move |s, tx| {
-                let raw = s.opencode_edit().password.text.trim().to_owned();
-                if raw.is_empty() {
-                    AI_UI.with(|u| {
-                        u.borrow_mut().key_notice = Some(("Paste an API key first.".to_owned(), true));
-                    });
-                    return;
-                }
-                // Immediately wipe write-only buffer from UI state.
-                s.opencode_edit().password = TextEdit::new("").secure();
-                AI_UI.with(|u| {
-                    let mut u = u.borrow_mut();
-                    u.editing_key = false;
-                    u.key_revealed = false;
-                    u.key_notice = None;
-                });
-                s.ai_ask(
-                    AiReq::KeySet {
-                        provider,
-                        key: zeroize::Zeroizing::new(raw),
-                    },
-                    tx,
-                );
-            });
-            let test_btn = ai_button::<S>(k, "ai-key-test-edit", "Test connection", false, false, move |s, tx| {
-                s.ai_ask(AiReq::TestProvider { provider }, tx);
-            });
+            let save_btn = ai_button::<S>(
+                k,
+                "ai-key-save",
+                if saving_key { "Saving…" } else { "Save" },
+                true,
+                false,
+                saving_key,
+                move |s, tx| submit_api_key(s, provider, tx),
+            );
+            let test_disabled = testing_here || saving_key || has_unsaved_key || cfg.key_source == KeySource::None;
+            let test_label = if testing_here {
+                "Testing…"
+            } else if has_unsaved_key {
+                "Save to test"
+            } else {
+                "Test connection"
+            };
+            let test_btn = ai_button::<S>(
+                k,
+                "ai-key-test-edit",
+                test_label,
+                false,
+                false,
+                test_disabled,
+                move |s, tx| {
+                    AI_UI.with(|u| u.borrow_mut().key_notice = None);
+                    s.ai_ask(AiReq::TestProvider { provider }, tx);
+                },
+            );
             let cancel_btn = editing_key.then(|| {
-                ai_button::<S>(k, "ai-key-cancel", "Cancel", false, false, |s, _tx| {
-                    s.opencode_edit().password = TextEdit::new("").secure();
+                ai_button::<S>(k, "ai-key-cancel", "Cancel", false, false, saving_key, |s, _tx| {
+                    *s.ai_key_input_edit() = TextEdit::new("").secure();
                     AI_UI.with(|u| {
                         let mut u = u.borrow_mut();
                         u.editing_key = false;
@@ -1448,35 +1716,20 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             );
         }
 
-        // Latest connection test status or validation notice
-        if let Some(res) = mail.ai.test.as_ref().filter(|t| t.provider == provider) {
-            let line = match (res.ok, res.latency_ms) {
-                (true, Some(ms)) => format!("{} · {ms} ms", if res.message.is_empty() { "Connected" } else { &res.message }),
-                (true, None) => if res.message.is_empty() { "Connected".to_owned() } else { res.message.clone() },
-                (false, _) => if res.message.is_empty() { "Connection check failed.".to_owned() } else { res.message.clone() },
-            };
-            key_col = key_col.child(
-                row()
-                    .key("ai-test-status")
-                    .gap(6.0)
-                    .center_y()
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(if res.ok { i.accent } else { k.c.danger.fg }).a11y_hidden())
-                    .child(text(line).font(ty::META).color(if res.ok { i.muted } else { k.c.danger.fg }).wrap()),
-            );
-        } else if let Some((msg, is_err)) = key_notice {
-            key_col = key_col.child(
-                text(msg)
-                    .key("ai-key-notice")
-                    .font(ty::META)
-                    .color(if is_err { k.c.danger.fg } else { i.muted })
-                    .role(if is_err { "alert" } else { "status" }),
-            );
+        if let Some(banner) = ai_status_banner(k, mail, provider, key_notice.clone()) {
+            key_col = key_col.child(banner);
         }
 
         provider_rows.push(key_col);
     } else if provider == AiProviderId::Ollama {
-        let placeholder = cfg.custom_base_url.as_deref().unwrap_or("http://localhost:11434");
-        let url_input = rune::text_input(&mail.opencode().address, ty::UI)
+        let saved_url = cfg.custom_base_url.clone().unwrap_or_default();
+        let placeholder = if saved_url.is_empty() {
+            "http://localhost:11434"
+        } else {
+            saved_url.as_str()
+        };
+        let saved_url_esc = saved_url.clone();
+        let url_input = rune::text_input(&mail.ai_base_url_input, ty::UI)
             .key("ai-base-url")
             .single_line()
             .grow(1.0)
@@ -1485,7 +1738,28 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             .placeholder(placeholder, i.faint)
             .caret(i.text, k.selection())
             .label("Ollama server URL")
-            .on_edit(|s: &mut S| &mut s.opencode_edit().address);
+            .on_edit(|s: &mut S| s.ai_base_url_input_edit())
+            .on_input_change(|s: &mut S, _tx: &mut Tx| {
+                AI_UI.with(|u| u.borrow_mut().key_notice = None);
+                s.ai_clear_status();
+            })
+            .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                if s.ai_base_url_input_edit().is_composing() {
+                    return true;
+                }
+                match ev.key {
+                    rune::Key::Enter => {
+                        submit_ollama_url(s, tx);
+                        true
+                    }
+                    rune::Key::Escape => {
+                        *s.ai_base_url_input_edit() = TextEdit::new(&saved_url_esc);
+                        AI_UI.with(|u| u.borrow_mut().key_notice = None);
+                        true
+                    }
+                    _ => false,
+                }
+            });
         let url_well = theme::craft::well(
             row()
                 .grow(1.0)
@@ -1497,36 +1771,45 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 .child(url_input),
             k.dark,
         );
-        provider_rows.push(
-            col()
-                .key("ai-ollama-row")
-                .w_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(8.0)
-                .child(text("Local server URL").font(ty::CONTROL).color(i.text))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(url_well)
-                        .child(ai_button::<S>(k, "ai-ollama-save", "Save", true, false, |s, tx| {
-                            let url = s.opencode_edit().address.text.trim().to_owned();
-                            s.ai_ask(
-                                AiReq::ConfigSet(AiConfigPatch {
-                                    custom_base_url: (!url.is_empty()).then_some(url.clone()),
-                                    clear_custom_base_url: url.is_empty(),
-                                    ..AiConfigPatch::default()
-                                }),
-                                tx,
-                            );
-                        }))
-                        .child(ai_button::<S>(k, "ai-ollama-test", "Test connection", false, false, |s, tx| {
+        let mut ollama_col = col()
+            .key("ai-ollama-row")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(8.0)
+            .child(text("Local server URL").font(ty::CONTROL).color(i.text))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(url_well)
+                    .child(ai_button::<S>(
+                        k,
+                        "ai-ollama-save",
+                        if saving_config { "Saving…" } else { "Save" },
+                        true,
+                        false,
+                        saving_config,
+                        |s, tx| submit_ollama_url(s, tx),
+                    ))
+                    .child(ai_button::<S>(
+                        k,
+                        "ai-ollama-test",
+                        if testing_here { "Testing…" } else { "Test connection" },
+                        false,
+                        false,
+                        testing_here || saving_config,
+                        |s, tx| {
+                            AI_UI.with(|u| u.borrow_mut().key_notice = None);
                             s.ai_ask(AiReq::TestProvider { provider: AiProviderId::Ollama }, tx);
-                        })),
-                ),
-        );
+                        },
+                    )),
+            );
+        if let Some(banner) = ai_status_banner(k, mail, AiProviderId::Ollama, key_notice.clone()) {
+            ollama_col = ollama_col.child(banner);
+        }
+        provider_rows.push(ollama_col);
     }
 
     out = out.child(group_card(k, "ai-provider-grp", Some("ai-heading"), Some("Provider"), provider_rows));
@@ -1541,46 +1824,115 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         ));
     }
 
-    // ── Card 2: Models ───────────────────────────────────────────────────────────────────────
+    // ── Card 2: Models (Live Picker + Refresh + Custom Model ID) ─────────────────────────────
     if provider != AiProviderId::OpenCode {
-        let triage_now = if cfg.triage_model.is_empty() {
-            provider.default_triage_model().to_owned()
-        } else {
+        let fetched = mail.ai.models.get(&provider);
+        let fallback_models;
+        let model_slice: &[AiModelInfo] = match fetched {
+            Some(list) if !list.models.is_empty() => &list.models,
+            _ => {
+                fallback_models = provider.default_models();
+                &fallback_models
+            }
+        };
+        let (triage_shown, triage_opts) = model_picker_items(provider, model_slice, &cfg.triage_model, false);
+        let (chat_shown, chat_opts) = model_picker_items(provider, model_slice, &cfg.chat_model, true);
+        let triage_seed = if !cfg.triage_model.is_empty() && provider.model_matches(&cfg.triage_model) {
             cfg.triage_model.clone()
-        };
-        let chat_now = if cfg.chat_model.is_empty() {
-            provider.default_chat_model().to_owned()
         } else {
-            cfg.chat_model.clone()
+            provider.default_triage_model().to_owned()
         };
-        let mut triage_opts: Vec<(String, String, bool)> = triage_model_presets(provider)
-            .iter()
-            .map(|&m| (m.to_owned(), m.to_owned(), m == triage_now))
-            .collect();
-        if !triage_now.is_empty() && !triage_opts.iter().any(|(id, _, _)| id == &triage_now) {
-            triage_opts.insert(0, (triage_now.clone(), triage_now.clone(), true));
-        }
-        let mut chat_opts: Vec<(String, String, bool)> = chat_model_presets(provider)
-            .iter()
-            .map(|&m| (m.to_owned(), m.to_owned(), m == chat_now))
-            .collect();
-        if !chat_now.is_empty() && !chat_opts.iter().any(|(id, _, _)| id == &chat_now) {
-            chat_opts.insert(0, (chat_now.clone(), chat_now.clone(), true));
-        }
+        let chat_seed = if !cfg.chat_model.is_empty() && provider.model_matches(&cfg.chat_model) {
+            cfg.chat_model.clone()
+        } else {
+            provider.default_chat_model().to_owned()
+        };
 
-        let model_rows = vec![
-            card_row(
-                k,
-                "ai-triage-model",
-                "Fast triage model",
-                Some("Sorts incoming mail and writes one-line row summaries."),
-                ai_popup_button::<S>(
+        let models_status_text = if loading_models {
+            "Fetching live models…".to_owned()
+        } else if let Some(list) = fetched {
+            match list.source {
+                AiModelsSource::Live | AiModelsSource::Cached => {
+                    format!("{} live models from {}", list.models.len(), provider.label())
+                }
+                AiModelsSource::Defaults => {
+                    if let Some(err) = list.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                        format!("Defaults — {err}")
+                    } else if provider.needs_key() && cfg.key_source == KeySource::None {
+                        "Defaults — add an API key & refresh for live models".to_owned()
+                    } else {
+                        "Defaults (offline) — click Refresh to fetch live models".to_owned()
+                    }
+                }
+            }
+        } else if provider.needs_key() && cfg.key_source == KeySource::None {
+            "Defaults — add an API key & refresh for live models".to_owned()
+        } else {
+            format!("Defaults for {} — click Refresh for live models", provider.label())
+        };
+
+        let mut model_rows = Vec::new();
+
+        // Compact live-models status & Refresh row
+        model_rows.push(
+            row()
+                .key("ai-models-status")
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(models_status_text)
+                        .font(ty::META)
+                        .color(i.muted)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(ai_button::<S>(
                     k,
-                    "ai-triage-model-menu",
-                    "Fast triage model",
-                    triage_now,
-                    triage_opts,
-                    |s, model, tx| {
+                    "ai-models-refresh",
+                    if loading_models { "Refreshing…" } else { "Refresh models" },
+                    false,
+                    false,
+                    loading_models,
+                    move |s, tx| {
+                        AI_UI.with(|u| u.borrow_mut().model_notice = None);
+                        s.ai_ask(AiReq::FetchModels { provider, force_refresh: true }, tx);
+                    },
+                )),
+        );
+
+        let triage_seed_pick = triage_seed.clone();
+        model_rows.push(card_row(
+            k,
+            "ai-triage-model",
+            "Fast triage model",
+            Some("Sorts incoming mail and writes one-line row summaries."),
+            ai_popup_button::<S>(
+                k,
+                "ai-triage-model-menu",
+                "Fast triage model",
+                triage_shown,
+                triage_opts,
+                move |s, model, tx| {
+                    if model == CUSTOM_MODEL_SENTINEL {
+                        *s.ai_custom_triage_model_edit() = TextEdit::new(&triage_seed_pick);
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.editing_custom_triage = true;
+                            u.model_notice = None;
+                        });
+                        tx.focus("ai-custom-triage-model", true);
+                    } else {
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.editing_custom_triage = false;
+                            u.model_notice = None;
+                        });
                         s.ai_ask(
                             AiReq::ConfigSet(AiConfigPatch {
                                 triage_model: Some(model),
@@ -1588,22 +1940,105 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                             }),
                             tx,
                         );
-                    },
-                ),
-                true,
+                    }
+                },
             ),
-            card_row(
+            true,
+        ));
+
+        if editing_custom_triage {
+            let input = rune::text_input(&mail.ai_custom_triage_model, ty::UI)
+                .key("ai-custom-triage-model")
+                .single_line()
+                .grow(1.0)
+                .min_w(160.0)
+                .color(i.text)
+                .placeholder(provider.default_triage_model(), i.faint)
+                .caret(i.text, k.selection())
+                .label("Custom fast triage model ID")
+                .on_edit(|s: &mut S| s.ai_custom_triage_model_edit())
+                .on_input_change(|_s: &mut S, _tx: &mut Tx| {
+                    AI_UI.with(|u| u.borrow_mut().model_notice = None);
+                })
+                .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                    if s.ai_custom_triage_model_edit().is_composing() {
+                        return true;
+                    }
+                    match ev.key {
+                        rune::Key::Enter => {
+                            submit_custom_model(s, provider, false, tx);
+                            true
+                        }
+                        rune::Key::Escape => {
+                            AI_UI.with(|u| {
+                                let mut u = u.borrow_mut();
+                                u.editing_custom_triage = false;
+                                u.model_notice = None;
+                            });
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+            let well = theme::craft::well(
+                row().grow(1.0).min_w(160.0).h(32.0).px(10.0).center_y().radius(theme::craft::WELL).child(input),
+                k.dark,
+            );
+            model_rows.push(
+                row()
+                    .key("ai-custom-triage-row")
+                    .w_full()
+                    .px(16.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(well)
+                    .child(ai_button::<S>(k, "ai-custom-triage-cancel", "Cancel", false, false, false, |_s, _tx| {
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.editing_custom_triage = false;
+                            u.model_notice = None;
+                        });
+                    }))
+                    .child(ai_button::<S>(
+                        k,
+                        "ai-custom-triage-save",
+                        "Save",
+                        true,
+                        false,
+                        saving_config,
+                        move |s, tx| submit_custom_model(s, provider, false, tx),
+                    )),
+            );
+        }
+
+        let chat_seed_pick = chat_seed.clone();
+        model_rows.push(card_row(
+            k,
+            "ai-chat-model",
+            "Capable chat model",
+            Some("Answers multi-turn questions, deep thread briefs, and reply drafts."),
+            ai_popup_button::<S>(
                 k,
-                "ai-chat-model",
+                "ai-chat-model-menu",
                 "Capable chat model",
-                Some("Answers multi-turn questions, deep thread briefs, and reply drafts."),
-                ai_popup_button::<S>(
-                    k,
-                    "ai-chat-model-menu",
-                    "Capable chat model",
-                    chat_now,
-                    chat_opts,
-                    |s, model, tx| {
+                chat_shown,
+                chat_opts,
+                move |s, model, tx| {
+                    if model == CUSTOM_MODEL_SENTINEL {
+                        *s.ai_custom_chat_model_edit() = TextEdit::new(&chat_seed_pick);
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.editing_custom_chat = true;
+                            u.model_notice = None;
+                        });
+                        tx.focus("ai-custom-chat-model", true);
+                    } else {
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.editing_custom_chat = false;
+                            u.model_notice = None;
+                        });
                         s.ai_ask(
                             AiReq::ConfigSet(AiConfigPatch {
                                 chat_model: Some(model),
@@ -1611,11 +2046,95 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                             }),
                             tx,
                         );
-                    },
-                ),
-                true,
+                    }
+                },
             ),
-        ];
+            true,
+        ));
+
+        if editing_custom_chat {
+            let input = rune::text_input(&mail.ai_custom_chat_model, ty::UI)
+                .key("ai-custom-chat-model")
+                .single_line()
+                .grow(1.0)
+                .min_w(160.0)
+                .color(i.text)
+                .placeholder(provider.default_chat_model(), i.faint)
+                .caret(i.text, k.selection())
+                .label("Custom capable chat model ID")
+                .on_edit(|s: &mut S| s.ai_custom_chat_model_edit())
+                .on_input_change(|_s: &mut S, _tx: &mut Tx| {
+                    AI_UI.with(|u| u.borrow_mut().model_notice = None);
+                })
+                .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                    if s.ai_custom_chat_model_edit().is_composing() {
+                        return true;
+                    }
+                    match ev.key {
+                        rune::Key::Enter => {
+                            submit_custom_model(s, provider, true, tx);
+                            true
+                        }
+                        rune::Key::Escape => {
+                            AI_UI.with(|u| {
+                                let mut u = u.borrow_mut();
+                                u.editing_custom_chat = false;
+                                u.model_notice = None;
+                            });
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+            let well = theme::craft::well(
+                row().grow(1.0).min_w(160.0).h(32.0).px(10.0).center_y().radius(theme::craft::WELL).child(input),
+                k.dark,
+            );
+            model_rows.push(
+                row()
+                    .key("ai-custom-chat-row")
+                    .w_full()
+                    .px(16.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(well)
+                    .child(ai_button::<S>(k, "ai-custom-chat-cancel", "Cancel", false, false, false, |_s, _tx| {
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.editing_custom_chat = false;
+                            u.model_notice = None;
+                        });
+                    }))
+                    .child(ai_button::<S>(
+                        k,
+                        "ai-custom-chat-save",
+                        "Save",
+                        true,
+                        false,
+                        saving_config,
+                        move |s, tx| submit_custom_model(s, provider, true, tx),
+                    )),
+            );
+        }
+
+        if let Some((msg, is_err)) = model_notice {
+            model_rows.push(
+                row()
+                    .key("ai-model-notice")
+                    .w_full()
+                    .px(16.0)
+                    .py(8.0)
+                    .child(
+                        text(msg)
+                            .font(ty::META)
+                            .color(if is_err { k.c.danger.fg } else { i.muted })
+                            .role(if is_err { "alert" } else { "status" })
+                            .wrap(),
+                    ),
+            );
+        }
+
         out = out.child(group_card(k, "ai-models-grp", Some("ai-models"), Some("Models"), model_rows));
     }
 
@@ -1632,12 +2151,18 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         })
         .build(k);
 
+    let auto_triage_desc = if cfg.auto_triage {
+        "Auto-triage on launch & arrival: ON — new and untriaged emails catch up automatically in the background."
+    } else {
+        "Auto-triage on launch & arrival: OFF — emails are only triaged when you click Catch up or Re-triage."
+    };
+
     let triage_rows = vec![
         card_row(
             k,
             "ai-auto-triage",
             "Auto-triage inbox",
-            Some("Sort new incoming mail and keep row summaries up to date automatically."),
+            Some(auto_triage_desc),
             toggle_switch::<S>(k, "ai-auto-triage", "Auto-triage inbox", cfg.auto_triage, |s, v, tx| {
                 s.ai_ask(
                     AiReq::ConfigSet(AiConfigPatch {
@@ -1690,7 +2215,226 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     ];
     out = out.child(group_card(k, "ai-triage-grp", None, Some("Triage & reading"), triage_rows));
 
-    // ── Card 4: Daily Usage Meter & Re-triage Inbox ──────────────────────────────────────────
+    // ── Card 4: Inbox Triage Coverage & Actions ──────────────────────────────────────────────
+    let status = mail.ai.status.as_ref();
+    let progress = mail.ai.progress.as_ref();
+    let total_count = progress
+        .map(|p| p.total_count)
+        .filter(|&n| n > 0)
+        .or_else(|| status.map(|s| s.total_count))
+        .unwrap_or(0);
+    let triaged_count = progress
+        .filter(|p| p.total_count > 0 || p.triaged_count > 0)
+        .map(|p| p.triaged_count)
+        .or_else(|| status.map(|s| s.triaged_count))
+        .unwrap_or(0);
+    let untriaged_count = progress
+        .filter(|p| p.total_count > 0 || p.untriaged_count > 0 || p.triaged_count > 0)
+        .map(|p| p.untriaged_count)
+        .or_else(|| status.map(|s| s.untriaged_count))
+        .unwrap_or(0);
+    let failed_count = progress
+        .filter(|p| p.total_count > 0 || p.failed_count > 0)
+        .map(|p| p.failed_count)
+        .or_else(|| status.map(|s| s.failed_count))
+        .unwrap_or(0);
+    let pending_count = progress
+        .map(|p| p.pending)
+        .or_else(|| status.map(|s| s.pending_count))
+        .unwrap_or(0);
+    let in_flight_done = progress
+        .map(|p| p.in_flight_done)
+        .or_else(|| status.map(|s| s.in_flight_done))
+        .unwrap_or(0);
+    let in_flight_total = progress
+        .map(|p| p.in_flight_total)
+        .or_else(|| status.map(|s| s.in_flight_total))
+        .unwrap_or(0);
+    let active_mode = mail
+        .ai
+        .retriage_in_flight
+        .or_else(|| progress.and_then(|p| p.in_flight_mode))
+        .or_else(|| status.and_then(|s| s.in_flight_mode));
+    let triage_running = mail.ai.is_triage_running();
+    let paused = progress.is_some_and(|p| p.paused) || status.is_some_and(|s| s.paused);
+    let pause_reason = progress
+        .and_then(|p| p.reason.as_deref())
+        .or_else(|| status.and_then(|s| s.reason.as_deref()));
+    let last_summary = mail
+        .ai
+        .last_retriage_notice
+        .as_deref()
+        .or_else(|| progress.and_then(|p| p.last_run_summary.as_deref()))
+        .or_else(|| status.and_then(|s| s.last_run_summary.as_deref()))
+        .filter(|s| !s.trim().is_empty());
+
+    let coverage_headline = if triage_running {
+        match active_mode {
+            Some(TriageRunMode::RetriageAll) if in_flight_total > 0 => {
+                format!("Re-triaging all… {} / {}", format_tokens(in_flight_done), format_tokens(in_flight_total))
+            }
+            Some(TriageRunMode::RetriageAll) => "Re-triaging all…".to_owned(),
+            _ if in_flight_total > 0 => {
+                format!("Catching up… {} / {}", format_tokens(in_flight_done), format_tokens(in_flight_total))
+            }
+            _ if pending_count > 0 => format!("Catching up… {} left", format_tokens(pending_count)),
+            _ => "Catching up…".to_owned(),
+        }
+    } else if total_count > 0 {
+        if untriaged_count == 0 && failed_count == 0 {
+            format!("{} / {} triaged", format_tokens(triaged_count), format_tokens(total_count))
+        } else if failed_count > 0 {
+            format!(
+                "{} triaged · {} untriaged · {} failed",
+                format_tokens(triaged_count),
+                format_tokens(untriaged_count),
+                format_tokens(failed_count)
+            )
+        } else {
+            format!("{} triaged · {} untriaged", format_tokens(triaged_count), format_tokens(untriaged_count))
+        }
+    } else if triaged_count > 0 {
+        format!("{} triaged", format_tokens(triaged_count))
+    } else {
+        "No inbox threads counted yet".to_owned()
+    };
+
+    let coverage_subline: Option<(String, bool)> = if paused {
+        let why = match pause_reason {
+            Some("budget") => "Paused — daily token cap reached",
+            Some("auth") => "Paused — check API key",
+            Some("offline") => "Paused — offline",
+            Some("off") => "Auto-triage off",
+            _ => "Paused",
+        };
+        Some((why.to_owned(), !matches!(pause_reason, Some("off"))))
+    } else if !triage_running {
+        last_summary.map(|s| (s.to_owned(), false))
+    } else {
+        None
+    };
+
+    let cov_frac = if triage_running && in_flight_total > 0 {
+        (in_flight_done as f32 / in_flight_total as f32).clamp(0.0, 1.0)
+    } else if total_count > 0 {
+        (triaged_count as f32 / total_count as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_w = (content_w - 64.0).clamp(160.0, 560.0);
+
+    let mut coverage_row = col()
+        .key("ai-triage-coverage")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(text("Inbox triage coverage").font(ty::CONTROL).color(i.text))
+                .child(
+                    text(coverage_headline)
+                        .key("ai-triage-headline")
+                        .font(ty::META)
+                        .color(if triage_running { i.accent } else { i.text }),
+                ),
+        )
+        .child(
+            el()
+                .key("ai-coverage-track")
+                .w(bar_w)
+                .h(5.0)
+                .radius(2.5)
+                .fill(i.well)
+                .child(
+                    el()
+                        .key("ai-coverage-fill")
+                        .w((bar_w * cov_frac).round().max(if cov_frac > 0.0 { 4.0 } else { 0.0 }))
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(if paused && pause_reason != Some("off") { i.muted } else { i.accent }),
+                )
+                .a11y_hidden(),
+        );
+    if let Some((line, warn)) = coverage_subline {
+        coverage_row = coverage_row.child(
+            text(line)
+                .key("ai-triage-subline")
+                .font(ty::META)
+                .color(if warn { k.c.danger.fg } else { i.muted })
+                .wrap(),
+        );
+    }
+
+    let catchup_needed = untriaged_count.saturating_add(failed_count);
+    let catchup_caught_up = total_count > 0 && catchup_needed == 0;
+    let catchup_label = if triage_running && active_mode != Some(TriageRunMode::RetriageAll) {
+        "Catching up…".to_owned()
+    } else if catchup_caught_up {
+        "All caught up".to_owned()
+    } else if catchup_needed > 0 {
+        format!("Catch up untriaged ({})", format_tokens(catchup_needed))
+    } else {
+        "Catch up untriaged".to_owned()
+    };
+    let catchup_row = card_row(
+        k,
+        "ai-catchup",
+        "Catch up untriaged",
+        Some("Only triages new, pending, or failed emails — skips already-triaged threads."),
+        ai_button::<S>(
+            k,
+            "ai-catchup-btn",
+            &catchup_label,
+            true,
+            false,
+            triage_running || catchup_caught_up,
+            |s, tx| {
+                s.send(Event::RunTriageInbox(TriageRunMode::CatchUp), tx);
+            },
+        ),
+        false,
+    );
+
+    let retriage_label = if triage_running && active_mode == Some(TriageRunMode::RetriageAll) {
+        "Re-triaging…".to_owned()
+    } else if total_count > 0 {
+        format!("Re-triage all ({})", format_tokens(total_count))
+    } else {
+        "Re-triage all".to_owned()
+    };
+    let retriage_desc = if total_count > 0 {
+        format!(
+            "Re-analyzes all {} inbox threads (including already-triaged ones; keeps your manual overrides).",
+            format_tokens(total_count)
+        )
+    } else {
+        "Re-analyzes all inbox threads (including already-triaged ones; keeps your manual overrides).".to_owned()
+    };
+    let retriage_row = card_row(
+        k,
+        "ai-retriage",
+        "Re-triage all",
+        Some(&retriage_desc),
+        ai_button::<S>(
+            k,
+            "ai-retriage-btn",
+            &retriage_label,
+            false,
+            false,
+            triage_running,
+            |s, tx| {
+                s.send(Event::RunTriageInbox(TriageRunMode::RetriageAll), tx);
+            },
+        ),
+        false,
+    );
+
+    // ── Daily Token Budget Row ───────────────────────────────────────────────────────────────
     let used = mail.ai.status.as_ref().map_or(cfg.daily_tokens_used, |st| st.daily_tokens_used);
     let cap = mail.ai.status.as_ref().map_or(cfg.daily_token_cap, |st| st.daily_token_cap).max(1);
     let frac = (used as f32 / cap as f32).clamp(0.0, 1.0);
@@ -1717,7 +2461,6 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             }
         },
     );
-    let bar_w = (content_w - 64.0).clamp(160.0, 560.0);
     let usage_meter = col()
         .key("ai-usage-meter")
         .w_full()
@@ -1763,23 +2506,13 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 .a11y_hidden(),
         );
 
-    let retriage_desc = match mail.ai.progress.as_ref() {
-        Some(p) if p.active => format!("Sorting in progress ({} done, {} pending).", p.done, p.pending),
-        _ => "Re-run sorting and summaries for visible inbox threads. Your manual moves stay intact.".to_owned(),
-    };
-    let retriage_row = card_row(
+    out = out.child(group_card(
         k,
-        "ai-retriage",
-        "Re-triage inbox",
-        Some(&retriage_desc),
-        ai_button::<S>(k, "ai-retriage-btn", "Re-triage inbox", false, false, |s, tx| {
-            let keys = s.ai_retriage_keys();
-            s.ai_ask(AiReq::Retriage { keys, force: true }, tx);
-        }),
-        false,
-    );
-
-    out = out.child(group_card(k, "ai-usage-grp", None, Some("Usage & triage"), vec![usage_meter, retriage_row]));
+        "ai-usage-grp",
+        None,
+        Some("Triage status & usage"),
+        vec![coverage_row, catchup_row, retriage_row, usage_meter],
+    ));
     out
 }
 
@@ -2149,7 +2882,8 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Auto-triage inbox", subtitle: "Automatic AI sorting, row summaries, and row actions", keywords: "auto triage sorting summaries actions home tabs", section: Section::Ai, target_key: "ai-auto-triage" },
     SearchEntry { title: "Default email view", subtitle: "Open conversations in Smart, Summary, or Full mode", keywords: "read mode smart summary full reader ai", section: Section::Ai, target_key: "ai-read-mode" },
     SearchEntry { title: "Daily token budget", subtitle: "Token usage meter and background cap", keywords: "tokens budget limit usage cap meter", section: Section::Ai, target_key: "ai-usage-meter" },
-    SearchEntry { title: "Re-triage inbox", subtitle: "Re-run AI sorting and summaries on inbox threads", keywords: "retriage resort reclassify refresh ai inbox", section: Section::Ai, target_key: "ai-retriage" },
+    SearchEntry { title: "Catch up untriaged", subtitle: "Triage new, pending, or failed inbox threads", keywords: "catch up untriaged pending failed triage ai inbox", section: Section::Ai, target_key: "ai-catchup" },
+    SearchEntry { title: "Re-triage all", subtitle: "Re-run AI sorting and summaries on all inbox threads", keywords: "retriage resort reclassify refresh ai inbox all", section: Section::Ai, target_key: "ai-retriage" },
     SearchEntry { title: "OpenCode", subtitle: "Local or remote OpenCode AI server connection", keywords: "ai llm model draft sort opencode server", section: Section::Ai, target_key: "opencode-row" },
     // Inbox
     SearchEntry { title: "Bundles", subtitle: "Group newsletters and updates in the inbox", keywords: "inbox tabs categories group newsletters", section: Section::Inbox, target_key: "bundles" },
@@ -2389,8 +3123,10 @@ fn nav_item<S: AiSettingsHost>(k: &Kit, section: Section, active: bool) -> El {
             mark_section(None);
             s.set_settings_section(section);
             if section == Section::Ai {
+                let provider = s.mail().ai.config.as_ref().map_or(AiProviderId::default(), |c| c.provider);
                 s.ai_ask(AiReq::ConfigGet, tx);
                 s.ai_ask(AiReq::Status, tx);
+                s.ai_ask(AiReq::FetchModels { provider, force_refresh: false }, tx);
             }
         });
     if active {
@@ -2722,8 +3458,10 @@ fn full_settings_modal<S: AiSettingsHost>(
                     mark_section(None);
                     s.set_settings_section(sec);
                     if sec == Section::Ai {
+                        let provider = s.mail().ai.config.as_ref().map_or(AiProviderId::default(), |c| c.provider);
                         s.ai_ask(AiReq::ConfigGet, tx);
                         s.ai_ask(AiReq::Status, tx);
+                        s.ai_ask(AiReq::FetchModels { provider, force_refresh: false }, tx);
                     }
                 });
             p = if on { p.fill(i.selected) } else { p.hover(i.hover) };

@@ -518,71 +518,119 @@ fn tabs_wide(mail: &Mail) -> f32 {
     tabs_wide_of(&mail.tabs())
 }
 
-/// Calm background AI triage status text from `mail.ai.progress`: `"Sorting N…"` while active,
-/// `"Sorting paused"` when paused with pending threads, None at rest.
-fn sorting_words(progress: Option<&inbox_api::TriageProgress>, enabled: bool) -> Option<(String, bool, Option<&'static str>)> {
-    if !enabled {
-        return None;
-    }
-    let p = progress?;
-    if p.pending == 0 {
-        return None;
-    }
-    if p.paused {
-        let why = match p.reason.as_deref() {
-            Some("budget") => Some("Daily AI token limit reached — open Settings"),
-            Some("auth") => Some("AI provider needs a key — open Settings"),
-            Some("offline") => Some("Waiting to reconnect before resuming sorting"),
-            _ => Some("Background sorting is paused — open Settings"),
+/// Calm background AI triage status text from `mail.ai`:
+/// - Active catch-up / re-triage: `"Catching up 6/14…"` / `"Re-triaging 42/271…"`
+/// - Paused with pending/untriaged work: `"AI paused"`
+/// - Idle with untriaged threads remaining: `"14 untriaged"`
+/// - All caught up & idle: `None`
+fn sorting_words(ai: &crate::mail::ai_state::AiState) -> Option<(String, bool, &'static str)> {
+    let progress = ai.progress.as_ref();
+    let status = ai.status.as_ref();
+    let running = ai.is_triage_running();
+    let active_mode = ai
+        .retriage_in_flight
+        .or_else(|| progress.and_then(|p| p.in_flight_mode))
+        .or_else(|| status.and_then(|s| s.in_flight_mode));
+    let in_flight_done = progress
+        .map(|p| p.in_flight_done)
+        .or_else(|| status.map(|s| s.in_flight_done))
+        .unwrap_or(0);
+    let in_flight_total = progress
+        .map(|p| p.in_flight_total)
+        .or_else(|| status.map(|s| s.in_flight_total))
+        .unwrap_or(0);
+    let pending = progress
+        .map(|p| p.pending)
+        .or_else(|| status.map(|s| s.pending_count))
+        .unwrap_or(0);
+    let untriaged = progress
+        .filter(|p| p.total_count > 0 || p.untriaged_count > 0 || p.triaged_count > 0)
+        .map(|p| p.untriaged_count)
+        .or_else(|| status.map(|s| s.untriaged_count))
+        .unwrap_or(0);
+    let paused = progress.is_some_and(|p| p.paused) || status.is_some_and(|s| s.paused);
+    let reason = progress
+        .and_then(|p| p.reason.as_deref())
+        .or_else(|| status.and_then(|s| s.reason.as_deref()));
+
+    if running {
+        let label = match active_mode {
+            Some(inbox_api::TriageRunMode::RetriageAll) if in_flight_total > 0 => format!(
+                "Re-triaging {}/{}…",
+                crate::mail::dir::grouped(in_flight_done as usize),
+                crate::mail::dir::grouped(in_flight_total as usize)
+            ),
+            Some(inbox_api::TriageRunMode::RetriageAll) => "Re-triaging…".to_owned(),
+            _ if in_flight_total > 0 => format!(
+                "Catching up {}/{}…",
+                crate::mail::dir::grouped(in_flight_done as usize),
+                crate::mail::dir::grouped(in_flight_total as usize)
+            ),
+            _ if pending > 0 => format!("Catching up {}…", crate::mail::dir::grouped(pending as usize)),
+            _ => "Catching up…".to_owned(),
         };
-        Some(("Sorting paused".to_owned(), true, why))
-    } else if p.active {
-        Some((format!("Sorting {}…", crate::mail::dir::grouped(p.pending as usize)), false, None))
-    } else {
-        None
+        return Some((label, false, "AI triage is running — click to view status in Settings → AI"));
     }
+
+    if paused && (pending > 0 || untriaged > 0) {
+        let why = match reason {
+            Some("budget") => "Daily AI token cap reached — click to open Settings → AI",
+            Some("auth") => "AI provider needs an API key — click to open Settings → AI",
+            Some("offline") => "AI triage paused while offline — click to open Settings → AI",
+            Some("off") => "Auto-triage is off — click to open Settings → AI",
+            _ => "AI triage is paused — click to open Settings → AI",
+        };
+        return Some(("AI paused".to_owned(), true, why));
+    }
+
+    if untriaged > 0 {
+        let label = format!("{} untriaged", crate::mail::dir::grouped(untriaged as usize));
+        return Some((label, false, "Untriaged threads remaining — click to open Settings → AI"));
+    }
+
+    None
 }
 
 /// Measured width of the calm sorting status indicator in `band-end`, for `line_room`.
 fn sorting_wide(mail: &Mail) -> f32 {
-    let Some((words, _, _)) = sorting_words(mail.ai.progress.as_ref(), mail.settings().ai_home_sorting) else {
+    let Some((words, _, _)) = sorting_words(&mail.ai) else {
         return 0.0;
     };
     16.0 + 6.0 + 6.0 + measure_wide(&words, ty::META) + 10.0
 }
 
-/// Calm `"Sorting N…"` / `"Sorting paused"` status indicator in `band-end` (and `list-top`).
-/// Solid opaque styling, zero `backdrop_blur`, absent once sorting catches up.
+/// Calm AI triage status pill in `band-end` (and `list-top`): shows active catch-up/re-triage
+/// progress, `"N untriaged"`, or `"AI paused"`. Clicking jumps straight to Settings → AI.
+/// Solid opaque styling, zero `backdrop_blur`, absent once all threads are triaged and idle.
 fn triage_status(k: &Kit, mail: &Mail) -> Option<El> {
-    let (words, paused, why) = sorting_words(mail.ai.progress.as_ref(), mail.settings().ai_home_sorting)?;
+    let (words, paused, why) = sorting_words(&mail.ai)?;
     let i = theme::ink(k.dark);
-    let dot_color = if paused { i.muted } else { i.accent };
+    let running = mail.ai.is_triage_running();
+    let dot_color = if running { i.accent } else { i.muted };
     let text_color = if paused { i.muted } else { i.faint };
     let mut pill = row()
         .key("triage-status")
+        .role("button")
+        .label(words.clone())
+        .help(tooltip::unless_touch(why.to_owned()))
         .h(26.0)
         .px(8.0)
         .gap(6.0)
         .mr(10.0)
         .center_y()
         .radius(6.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
         .child(el().key("triage-dot").size(6.0, 6.0).radius(3.0).fill(dot_color).a11y_hidden())
-        .child(text(words.clone()).font(ty::META).color(text_color).a11y_hidden());
+        .child(text(words).font(ty::META).color(text_color).a11y_hidden())
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::OpenSettingsAt("ai-heading"), tx));
     if paused {
-        pill = pill
-            .role("button")
-            .label(words)
-            .help(tooltip::unless_touch(why.unwrap_or("Sorting paused").to_owned()))
-            .border(1.0, i.rule)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::OpenSettings, tx));
-        Some(k.interactive(theme::craft::press(pill)))
-    } else {
-        Some(pill.role("status").label(words))
+        pill = pill.border(1.0, i.rule);
     }
+    Some(k.interactive(theme::craft::press(pill)))
 }
 
 /// Mail that arrived above while the list is scrolled away from its top: the list holds what's
@@ -1310,15 +1358,34 @@ mod tests {
 
     #[test]
     fn sorting_status_reads_triage_progress() {
-        let idle = inbox_api::TriageProgress { active: false, pending: 0, ..Default::default() };
-        assert!(sorting_words(Some(&idle), true).is_none());
+        let mut ai = crate::mail::ai_state::AiState::default();
+        ai.progress = Some(inbox_api::TriageProgress { active: false, pending: 0, untriaged_count: 0, ..Default::default() });
+        assert!(sorting_words(&ai).is_none());
 
-        let running = inbox_api::TriageProgress { active: true, pending: 1_240, ..Default::default() };
-        assert_eq!(sorting_words(Some(&running), true), Some(("Sorting 1,240…".to_owned(), false, None)));
-        assert!(sorting_words(Some(&running), false).is_none());
+        ai.progress = Some(inbox_api::TriageProgress {
+            active: true,
+            pending: 8,
+            in_flight_mode: Some(inbox_api::TriageRunMode::CatchUp),
+            in_flight_done: 6,
+            in_flight_total: 14,
+            ..Default::default()
+        });
+        assert!(matches!(sorting_words(&ai), Some((ref w, false, _)) if w == "Catching up 6/14…"));
 
-        let stalled = inbox_api::TriageProgress { active: false, pending: 7, paused: true, reason: Some("budget".into()), ..Default::default() };
-        let res = sorting_words(Some(&stalled), true);
-        assert!(matches!(res, Some((ref w, true, Some(_))) if w == "Sorting paused"));
+        ai.progress = Some(inbox_api::TriageProgress {
+            active: true,
+            pending: 229,
+            in_flight_mode: Some(inbox_api::TriageRunMode::RetriageAll),
+            in_flight_done: 42,
+            in_flight_total: 271,
+            ..Default::default()
+        });
+        assert!(matches!(sorting_words(&ai), Some((ref w, false, _)) if w == "Re-triaging 42/271…"));
+
+        ai.progress = Some(inbox_api::TriageProgress { active: false, pending: 7, paused: true, reason: Some("budget".into()), ..Default::default() });
+        assert!(matches!(sorting_words(&ai), Some((ref w, true, _)) if w == "AI paused"));
+
+        ai.progress = Some(inbox_api::TriageProgress { active: false, pending: 0, paused: false, total_count: 271, triaged_count: 257, untriaged_count: 14, ..Default::default() });
+        assert!(matches!(sorting_words(&ai), Some((ref w, false, _)) if w == "14 untriaged"));
     }
 }

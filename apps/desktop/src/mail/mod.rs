@@ -1067,6 +1067,10 @@ pub enum Event {
     RunAiAction { key: Key, action: inbox_api::SuggestedAction },
     /// Dismiss a suggested AI action pill on a conversation.
     DismissAiAction { key: Key, action_id: String },
+    /// Re-triage one specific conversation (single-flight guarded in `App::send`).
+    RetriageThread(Key),
+    /// Run inbox-wide AI triage (`CatchUp` or `RetriageAll`, single-flight guarded in `App::send`).
+    RunTriageInbox(inbox_api::TriageRunMode),
 }
 
 /// What the reader's attachment events need of a file.
@@ -2593,6 +2597,13 @@ pub struct Mail {
     pub receipts: receipts_view::ReceiptsState,
     /// Aplos: AI chat citation grounding, 2s highlight ring timer, and prompt-injection confirmation guard.
     pub chat_grounding: chat_citations::ChatGroundingState,
+    /// Dedicated text inputs for Settings › AI (never colliding with OpenCode's fields).
+    pub ai_key_input: rune::TextEdit,
+    pub ai_base_url_input: rune::TextEdit,
+    pub ai_custom_triage_model: rune::TextEdit,
+    pub ai_custom_chat_model: rune::TextEdit,
+    /// Pending `ActionKind::Unsubscribe` action ids awaiting `UnsubscribeNow` confirmation (`message_id -> action_id`).
+    pub pending_unsub_ai_action: HashMap<String, String>,
     /// The engine's image senders once it has answered (`set_image_senders`).
     image_senders: Option<Vec<String>>,
     /// Conversations currently watched by the user (always notify on new replies).
@@ -3082,6 +3093,11 @@ impl Mail {
             newsletters: newsletters::NewsletterState::default(),
             receipts: receipts_view::ReceiptsState::default(),
             chat_grounding: chat_citations::ChatGroundingState::default(),
+            ai_key_input: rune::TextEdit::new("").secure(),
+            ai_base_url_input: rune::TextEdit::new(""),
+            ai_custom_triage_model: rune::TextEdit::new(""),
+            ai_custom_chat_model: rune::TextEdit::new(""),
+            pending_unsub_ai_action: HashMap::new(),
             image_senders: None,
             watched_threads: std::collections::HashSet::new(),
             opencode: OpenCodeState::default(),
@@ -9818,7 +9834,7 @@ impl Mail {
                     self.unified_chat.open_chat(open);
                 }
             }
-            Event::RunAiAction { .. } => {}
+            Event::RunAiAction { .. } | Event::RetriageThread(_) | Event::RunTriageInbox(_) => {}
             Event::DismissAiAction { key, action_id } => {
                 self.ai.ask(ai_state::AiReq::DismissAction { key, action_id });
                 self.revs.list += 1;
@@ -10868,7 +10884,14 @@ impl Mail {
                 }
             }
             Event::UnsubscribeNow(id) => {
+                if matches!(self.unsub.get(&id), Some(UnsubState::Sending | UnsubState::Mailing(_) | UnsubState::Done)) {
+                    return fx;
+                }
                 if let (Some(key), Some(way)) = (self.reader.key.clone(), self.unsubscribe_of(&id)) {
+                    if let Some(action_id) = self.pending_unsub_ai_action.remove(&id) {
+                        self.ai.mark_action_in_flight(key.clone(), action_id.clone());
+                        self.ai.ask(ai_state::AiReq::MarkExecuted { key: key.clone(), action_id });
+                    }
                     match way {
                         UnsubWay::Page(url) => fx.push(Effect::OpenUrl(url)),
                         UnsubWay::Agent(_) => {

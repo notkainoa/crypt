@@ -130,7 +130,7 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
     // then when: all of them quiet, none kept room for on a row without them.
     let word = column::account_word(mail, t, look.marks).map(|w| text(w).key("account-word").font(ty::META).color(i.muted).a11y_hidden());
     let when = text(column::row_date(mail.clock(), t.facts.date)).key("time").font(ty::META).color(i.faint).a11y_hidden();
-    let end = row().key("meta").gap(8.0).center_y().children(word).children(column::marks::<S>(k, mail, t, plan.has_sign_in())).child(when);
+    let end = row().key("meta").gap(8.0).center_y().children(word).children(column::marks_with_triage::<S>(k, mail, t, plan.has_sign_in(), true)).child(when);
     let top = row().key("top").w_full().h(LINE).gap(10.0).center_y().a11y_hidden().child(sender(k, t, sent)).child(end);
     let lead_ink = if unread { i.text } else { i.body };
     let line = match lead_copy {

@@ -495,6 +495,11 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
             out.push(cmd(Conversation, w::UNSUBSCRIBE, Event::Unsubscribe(id), kb("unsubscribe")));
         }
     }
+    if matches!(s.selection(), Selection::Reading { .. })
+        && let Some(open_key) = s.open_key().cloned()
+    {
+        out.push(cmd(Conversation, "Re-triage current thread", Event::RetriageThread(open_key), NO_KEYS));
+    }
     // The open conversation's HTML message, as plain text or in the browser.
     if matches!(s.selection(), Selection::Reading { .. })
         && let Some(id) = s.html_target()
@@ -682,10 +687,12 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
         out.push(cmd(Group::Settings, "Open settings", Event::OpenSettings, SETTINGS));
     }
     // Each section of Settings by name (round 17): the sheet opens scrolled to it.
-    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: General", "mac-heading"), ("Settings: Appearance", "appearance-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Images", "images"), ("Settings: Rules", super::rules::SECTION), (w::SETTINGS_ADVANCED, "advanced")] {
+    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: General", "mac-heading"), ("Settings: Appearance", "appearance-heading"), ("Settings: AI", "ai-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Images", "images"), ("Settings: Rules", super::rules::SECTION), (w::SETTINGS_ADVANCED, "advanced")] {
         let chord = (heading == SNIPPETS_SECTION).then_some(place_chord(';'));
         out.push(Command { chord, ..cmd(Group::Settings, words, Event::OpenSettingsAt(heading), NO_KEYS) });
     }
+    out.push(cmd(Group::Settings, "Catch up untriaged mail", Event::RunTriageInbox(inbox_api::TriageRunMode::CatchUp), NO_KEYS));
+    out.push(cmd(Group::Settings, "Re-triage all inbox threads", Event::RunTriageInbox(inbox_api::TriageRunMode::RetriageAll), NO_KEYS));
     // Nothing to check before there's an account (the Mac's Mailbox menu reads this too).
     if !s.directory().demo() && !s.directory().none() {
         out.push(cmd(GoTo, w::CHECK_MAIL, Event::CheckMail, CHECK_MAIL));

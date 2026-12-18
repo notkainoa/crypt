@@ -357,6 +357,9 @@ impl App {
             );
             return;
         }
+        if self.mail.ai.is_action_in_flight(&key, &action.id) {
+            return;
+        }
 
         match action.kind {
             ActionKind::QuickReply => {
@@ -482,8 +485,9 @@ impl App {
                     .and_then(|p| p.messages.iter().rev().find(|m| m.header.unsubscribe.is_some()))
                     .map(|m| m.header.id.clone());
                 if let Some(id) = msg_id {
+                    // Defer marking executed until the user confirms `Event::UnsubscribeNow`.
+                    self.mail.pending_unsub_ai_action.insert(id.clone(), action.id.clone());
                     self.dispatch_for_thread(key.clone(), Event::Unsubscribe(id), tx.as_deref_mut());
-                    self.mark_action_executed(key, &action.id);
                 } else if action.url.is_some() {
                     self.execute_url_action(key, action, anchor, confirmed, tx);
                 }
@@ -627,6 +631,7 @@ impl App {
     }
 
     fn mark_action_executed(&mut self, key: Key, action_id: &str) {
+        self.mail.ai.mark_action_in_flight(key.clone(), action_id.to_owned());
         self.mail.ai.ask(AiReq::MarkExecuted {
             key,
             action_id: action_id.to_owned(),

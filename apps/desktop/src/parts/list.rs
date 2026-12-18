@@ -908,7 +908,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             mail.pick_rev(),
             mail.snooze_rev(),
             mail.signins_rev(),
-            (mail.ai.triage_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions),
+            (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions),
             crate::shell::turn::rows_version(),
         ))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {

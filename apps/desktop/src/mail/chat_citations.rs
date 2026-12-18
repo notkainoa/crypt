@@ -3570,6 +3570,7 @@ mod tests {
             affected_count: 1,
             tainted: false, // Even if wire event says false, session taint overrides!
             executed: false,
+            thread_key: None,
             action: SuggestedAction {
                 target_bucket: Some(SidebarBucket::ReceiptsRecords),
                 ..SuggestedAction::new(

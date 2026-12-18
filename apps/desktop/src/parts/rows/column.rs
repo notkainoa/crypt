@@ -5,7 +5,7 @@
 //! list under quiet headings.
 
 use inbox_core::Density;
-use inbox_api::Summary;
+use inbox_api::{Summary, TriageState};
 use rune::{El, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
@@ -178,14 +178,57 @@ pub fn hold_words<'a>(mail: &'a Mail, key: &inbox_api::Key) -> Option<&'a str> {
     mail.sending().iter().find(|s| s.thread.as_ref() == Some(key) && s.state == crate::mail::SendingState::Holding).and_then(|s| s.waiting.as_deref()).filter(|w| crate::words::is_sends_in(w) || *w == crate::words::UNDOING)
 }
 
-/// A conversation's quiet marks: a draft waiting, an attachment, starred. Which account it's in
-/// isn't one of them: the row says that as account_mark says (beside the sender's tooltip, the
-/// row's label and the reader: acceptance O2). Returns None when empty so ~85% of rows avoid an
-/// empty flexbox node.
+/// Quiet indicator for inbox rows that haven't been triaged by AI yet (or are pending/stale/failed).
+/// Strictly `<= 17 pt` tall so row height never changes.
+pub(super) fn untriaged_mark(k: &Kit, mail: &Mail, t: &Summary, compact: bool) -> Option<El> {
+    if mail.in_sent() || mail.in_drafts() || mail.in_spam(&t.key) || mail.in_trash(&t.key) {
+        return None;
+    }
+    let (label, tip) = match t.triage.as_ref().map(|r| r.state) {
+        None => ("Untriaged", "Not yet triaged by AI — run Catch up in Settings → AI or press ⌘K."),
+        Some(TriageState::Pending) => ("Pending AI", "Queued for AI triage."),
+        Some(TriageState::Stale) => ("Pending AI", "New mail arrived — queued to refresh AI triage."),
+        Some(TriageState::Failed) => ("Untriaged", "AI triage failed — run Catch up in Settings → AI to retry."),
+        Some(TriageState::Ready | TriageState::Seeded) => return None,
+    };
+    let i = theme::ink(k.dark);
+    if compact {
+        Some(
+            row()
+                .key("triage-pending-dot")
+                .h(16.0)
+                .px(3.0)
+                .center()
+                .help(crate::parts::tooltip::unless_touch(tip.to_owned()))
+                .a11y_hidden()
+                .child(el().size(5.0, 5.0).radius(2.5).border(1.0, i.faint)),
+        )
+    } else {
+        Some(
+            row()
+                .key("triage-pending-pill")
+                .h(17.0)
+                .px(5.0)
+                .gap(4.0)
+                .center_y()
+                .radius(4.0)
+                .border(1.0, i.rule)
+                .help(crate::parts::tooltip::unless_touch(tip.to_owned()))
+                .a11y_hidden()
+                .child(el().size(4.0, 4.0).radius(2.0).fill(i.faint))
+                .child(text(label).font(ty::KEY).color(i.faint)),
+        )
+    }
+}
+
+/// A conversation's quiet marks: a draft waiting, an attachment, starred, and any untriaged/pending
+/// AI indicator. Which account it's in isn't one of them: the row says that as account_mark says
+/// (beside the sender's tooltip, the row's label and the reader: acceptance O2). Returns None when
+/// empty so ~85% of rows avoid an empty flexbox node.
 ///
 /// `skip_signin`: true when the fresh sign-in OTP action was already unified into the row's
 /// rightmost Primary pill (`action_pill::Plan::has_sign_in`), so it never draws twice.
-pub(super) fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip_signin: bool) -> Option<El> {
+pub(super) fn marks_with_triage<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip_signin: bool, compact_triage: bool) -> Option<El> {
     let sending = mail.sending_in(&t.key);
     let draft = sending.is_none() && (t.facts.draft || mail.has_draft(&t.key));
     // A fresh sign-in's own action while several are (parts/signin.rs), unless promoted to a row pill.
@@ -195,7 +238,8 @@ pub(super) fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip_signin: boo
         crate::parts::signin::row_action::<S>(k, mail, t).or_else(|| crate::parts::glance::row_mark(k, mail, t))
     };
     let back_at = mail.back_at(&t.key);
-    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && !t.facts.attachment && !t.facts.starred && !t.pinned {
+    let untriaged = untriaged_mark(k, mail, t, compact_triage);
+    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && untriaged.is_none() && !t.facts.attachment && !t.facts.starred && !t.pinned {
         return None;
     }
     let i = theme::ink(k.dark);
@@ -213,6 +257,8 @@ pub(super) fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip_signin: boo
         let clock = mail.clock();
         r = r.child(row().key("back-at").gap(4.0).center_y().help(crate::words::comes_back(&clock.when(at))).child(icon(&icons::CLOCK, 13.0).color(i.faint)).child(text(back_date(clock, at)).font(ty::META).color(i.muted)));
     }
+    // Quiet untriaged / pending AI indicator when a row has not been triaged yet.
+    r = r.children(untriaged);
     // A fresh sign-in code, or a smart card's glyph (parts/glance.rs).
     r = r.children(glance);
     if t.facts.attachment {
@@ -569,7 +615,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
     let (el_out, final_plan) = if look.narrow {
         let narrow_room = (f::width() - f::text_x() - f::end()).max(0.0);
         let plan = base_plan.fit(look, narrow_room);
-        let m_el = marks::<S>(k, mail, t, plan.has_sign_in());
+        let m_el = marks_with_triage::<S>(k, mail, t, plan.has_sign_in(), true);
         let top = row()
             .key("top")
             .w_full()
@@ -631,8 +677,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         // account word, marks, and right-aligned action pills from `one_line_room()`.
         let word_w = word.as_deref().map_or(0.0, |w| rune::text::measure(w, &[], ty::META, None).0 + 12.0);
         let word_el = word.map(|w| text(w).key("account-word").font(ty::META).color(i.muted).a11y_hidden());
-        let m_el = marks::<S>(k, mail, t, base_plan.has_sign_in());
-        let room_before_pills = one_line_room() - word_w - if m_el.is_some() { 48.0 } else { 0.0 };
+        let m_el = marks_with_triage::<S>(k, mail, t, base_plan.has_sign_in(), false);
+        let room_before_pills = one_line_room() - word_w - if m_el.is_some() { 76.0 } else { 0.0 };
         let plan = base_plan.fit(look, room_before_pills);
         let pills_w = plan.reserve(look);
         let room = room_before_pills - pills_w;

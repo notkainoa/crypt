@@ -3,9 +3,13 @@
 //! `virtual_rows_version`), and a running chat turn's events in order. Wave A keeps the contract;
 //! the views read it (Wave B3 rows, B4 reader, B5 chat sidebar).
 use inbox_api::{
-    AiChatEvent, AiChatMessage, AiChatRequest, AiChatSession, AiChatStarted, AiConfigPatch, AiConfigView, AiDraft, AiProviderId, AiProviderTestResult, Answer, Command, Fault, Key, SearchPage, TriageFeedback, TriageProgress, TriageStatus,
+    AiChatEvent, AiChatMessage, AiChatRequest, AiChatSession, AiChatStarted, AiConfigPatch, AiConfigView, AiDraft, AiModelsList, AiModelsSource, AiProviderId, AiProviderTestResult, Answer, Command, Fault, Key, SearchPage, TriageFeedback, TriageProgress, TriageRunMode, TriageStatus,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+/// Safety timeout after which a requested triage run without active progress unlocks the UI.
+pub const RETRIAGE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One Aplos request of the engine, as the app asks it (`Req::Ai`): each is one `Command`, and
 /// its answer lands in `AiState` (`answered`). Views ask with `AiState::ask` and read the state.
@@ -17,7 +21,9 @@ pub enum AiReq {
     KeySet { provider: AiProviderId, key: zeroize::Zeroizing<String> },
     KeyClear { provider: AiProviderId },
     TestProvider { provider: AiProviderId },
+    FetchModels { provider: AiProviderId, force_refresh: bool },
     Status,
+    RunInbox { mode: TriageRunMode },
     Retriage { keys: Vec<Key>, force: bool },
     Feedback(TriageFeedback),
     Signal { key: Key, signal: String },
@@ -42,7 +48,9 @@ impl AiReq {
             AiReq::KeySet { provider, key } => Command::AiKeySet { provider, key },
             AiReq::KeyClear { provider } => Command::AiKeyClear { provider },
             AiReq::TestProvider { provider } => Command::AiTestProvider { provider },
+            AiReq::FetchModels { provider, force_refresh } => Command::AiFetchModels { provider, force_refresh },
             AiReq::Status => Command::TriageStatus,
+            AiReq::RunInbox { mode } => Command::TriageRunInbox { mode },
             AiReq::Retriage { keys, force } => Command::TriageRetriage { thread_keys: keys, force },
             AiReq::Feedback(f) => Command::TriageFeedback(f),
             AiReq::Signal { key, signal } => Command::TriageRecordSignal { thread_key: key, signal },
@@ -56,6 +64,24 @@ impl AiReq {
             AiReq::DraftReply { key, instruction, tone } => Command::AiDraftReply { thread_key: key, instruction, tone },
             AiReq::UnifiedSearch { query, limit } => Command::AiUnifiedSearch { query, limit },
         }
+    }
+
+    fn surfaces_fault_toast(&self) -> bool {
+        matches!(
+            self,
+            AiReq::ConfigSet(_)
+                | AiReq::KeySet { .. }
+                | AiReq::KeyClear { .. }
+                | AiReq::TestProvider { .. }
+                | AiReq::RunInbox { .. }
+                | AiReq::Retriage { .. }
+                | AiReq::DraftReply { .. }
+                | AiReq::ChatSend(_)
+                | AiReq::ChatDelete { .. }
+                | AiReq::Feedback(_)
+                | AiReq::MarkExecuted { .. }
+                | AiReq::DismissAction { .. }
+        )
     }
 }
 
@@ -78,6 +104,29 @@ pub struct AiState {
     pub config: Option<AiConfigView>,
     pub status: Option<TriageStatus>,
     pub test: Option<AiProviderTestResult>,
+    /// Live/cached/default models per provider.
+    pub models: BTreeMap<AiProviderId, AiModelsList>,
+    /// Providers currently fetching models from the engine.
+    pub models_loading: BTreeSet<AiProviderId>,
+    /// In-flight button guards.
+    pub testing: Option<AiProviderId>,
+    pub saving_key: bool,
+    pub clearing_key: bool,
+    pub saving_config: bool,
+    saving_config_count: usize,
+    pub retriage_in_flight: Option<TriageRunMode>,
+    pub retriage_requested_at: Option<Instant>,
+    pub draft_in_flight: Option<Key>,
+    /// Last human-readable triage run summary shown in Settings and as a toast.
+    pub last_retriage_notice: Option<String>,
+    /// One-shot toast text for completed/empty/demo triage runs (drained by `App::sync_ai_state`).
+    pub pending_retriage_toast: Option<String>,
+    /// One-shot toast text for failed user-initiated AI requests (drained by `App::sync_ai_state`).
+    pub pending_fault_toast: Option<String>,
+    /// Optimistic in-flight guard for row/reader suggested action pills until `Notice::Triage` lands.
+    pub in_flight_ai_actions: HashSet<(Key, String)>,
+    /// Bumped whenever `in_flight_ai_actions` changes so virtualized row caches refresh immediately.
+    pub actions_rev: u64,
     pub sessions: Option<Vec<AiChatSession>>,
     /// A loaded chat: its id and turns.
     pub messages: Option<(String, Vec<AiChatMessage>)>,
@@ -89,7 +138,11 @@ pub struct AiState {
     pub search: Option<(String, SearchPage)>,
     /// The last request that failed, and why (a view says so and clears it).
     pub fault: Option<Fault>,
-    /// Bumped whenever an answer lands (a view's memo key part).
+    /// Bumped whenever `Answer::AiConfig` lands (drives `ai_base_url_input` sync).
+    pub config_rev: u64,
+    /// Bumped whenever `AiReq::KeySet` succeeds (clears & collapses key editor cleanly).
+    pub key_saved_rev: u64,
+    /// Bumped whenever an answer or guard state changes (a view's memo key part).
     pub rev: u64,
 }
 
@@ -98,21 +151,108 @@ impl std::fmt::Debug for AiReq {
         // Never the key.
         f.write_str(match self {
             AiReq::KeySet { .. } => "AiReq::KeySet",
+            AiReq::KeyClear { .. } => "AiReq::KeyClear",
+            AiReq::TestProvider { .. } => "AiReq::TestProvider",
+            AiReq::FetchModels { .. } => "AiReq::FetchModels",
+            AiReq::RunInbox { .. } => "AiReq::RunInbox",
+            AiReq::Retriage { .. } => "AiReq::Retriage",
+            AiReq::DraftReply { .. } => "AiReq::DraftReply",
             _ => "AiReq",
         })
     }
 }
 
 impl AiState {
-    /// Triage's progress, as the engine said it.
+    /// True if a triage run has been requested or is actively running on the engine.
+    pub fn is_triage_running(&self) -> bool {
+        self.retriage_in_flight.is_some() || self.progress.as_ref().is_some_and(|p| p.active)
+    }
+
+    /// Safety valve: clears a stale `retriage_in_flight` if more than 120s have passed without
+    /// active progress so the UI can never stay permanently locked.
+    pub fn expire_stale_retriage(&mut self, now: Instant) -> bool {
+        let active = self.progress.as_ref().is_some_and(|p| p.active);
+        if !active
+            && self.retriage_in_flight.is_some()
+            && self
+                .retriage_requested_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= RETRIAGE_TIMEOUT)
+        {
+            self.retriage_in_flight = None;
+            self.retriage_requested_at = None;
+            self.rev += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Triage's progress, as the engine said it (alias for `on_progress`).
     pub fn progress(&mut self, p: TriageProgress) {
+        self.on_progress(p);
+    }
+
+    /// Updates `self.progress`, syncs live coverage fields into `self.status`, and unlocks
+    /// `retriage_in_flight` when a run transitions to completed or paused.
+    pub fn on_progress(&mut self, p: TriageProgress) {
         self.triage_rev = self.triage_rev.max(p.triage_rev);
+        let was_running = self.retriage_in_flight.is_some()
+            || self.progress.as_ref().is_some_and(|prev| prev.active);
+
+        if let Some(st) = &mut self.status {
+            st.active = p.active;
+            st.pending_count = p.pending;
+            st.completed_count = p.done;
+            st.paused = p.paused;
+            st.reason = p.reason.clone();
+            if p.total_count > 0 || p.triaged_count > 0 || p.untriaged_count > 0 || p.failed_count > 0 {
+                st.total_count = p.total_count;
+                st.triaged_count = p.triaged_count;
+                st.untriaged_count = p.untriaged_count;
+                st.failed_count = p.failed_count;
+            }
+            st.in_flight_mode = p.in_flight_mode;
+            st.in_flight_done = p.in_flight_done;
+            st.in_flight_total = p.in_flight_total;
+            if p.last_run_summary.is_some() {
+                st.last_run_summary = p.last_run_summary.clone();
+            }
+        }
+
+        if p.active {
+            if let Some(mode) = p.in_flight_mode {
+                self.retriage_in_flight = Some(mode);
+            }
+            self.retriage_requested_at.get_or_insert_with(Instant::now);
+        } else if p.paused {
+            self.retriage_in_flight = None;
+            self.retriage_requested_at = None;
+        } else if p.pending == 0 && was_running {
+            self.retriage_in_flight = None;
+            self.retriage_requested_at = None;
+            if let Some(summary) = p.last_run_summary.clone().filter(|s| !s.trim().is_empty()) {
+                self.last_retriage_notice = Some(summary.clone());
+                self.pending_retriage_toast = Some(summary);
+            }
+            self.ask(AiReq::Status);
+        }
+
         self.progress = Some(p);
+        self.expire_stale_retriage(Instant::now());
+        self.rev += 1;
     }
 
     /// Triage changed these rows at `rev` (Notice::Triage).
     pub fn triage(&mut self, rev: u64, updated: Vec<Key>) {
         self.triage_rev = self.triage_rev.max(rev);
+        let before = self.in_flight_ai_actions.len();
+        if updated.is_empty() {
+            self.in_flight_ai_actions.clear();
+        } else {
+            self.in_flight_ai_actions.retain(|(k, _)| !updated.contains(k));
+        }
+        if self.in_flight_ai_actions.len() != before {
+            self.actions_rev += 1;
+        }
         for k in updated {
             if !self.updated.contains(&k) {
                 self.updated.push(k);
@@ -121,6 +261,22 @@ impl AiState {
         if self.updated.len() > 512 {
             self.updated.drain(..self.updated.len() - 512);
         }
+    }
+
+    /// Marks a suggested action pill as optimistically in-flight/executed to prevent double-clicks
+    /// before `Notice::Triage` round-trips. Returns `false` if already in flight.
+    pub fn mark_action_in_flight(&mut self, key: Key, action_id: String) -> bool {
+        let inserted = self.in_flight_ai_actions.insert((key, action_id));
+        if inserted {
+            self.actions_rev += 1;
+            self.rev += 1;
+        }
+        inserted
+    }
+
+    /// True if `(key, action_id)` was already clicked and is awaiting `Notice::Triage`.
+    pub fn is_action_in_flight(&self, key: &Key, action_id: &str) -> bool {
+        self.in_flight_ai_actions.iter().any(|(k, id)| k == key && id == action_id)
     }
 
     /// Rows whose triage changed since last asked.
@@ -141,8 +297,107 @@ impl AiState {
         self.chat.drain(..).collect()
     }
 
-    /// Ask the engine (sent with the app's next requests).
+    /// Ask the engine (sent with the app's next requests), coalescing duplicate in-flight mutations.
     pub fn ask(&mut self, r: AiReq) {
+        self.expire_stale_retriage(Instant::now());
+        match &r {
+            AiReq::FetchModels { provider, force_refresh } => {
+                if self.models_loading.contains(provider) {
+                    if *force_refresh {
+                        for queued in &mut self.asks {
+                            if let AiReq::FetchModels { provider: p, force_refresh: fr } = queued
+                                && p == provider
+                            {
+                                *fr = true;
+                            }
+                        }
+                    }
+                    return;
+                }
+                self.models_loading.insert(*provider);
+                self.rev += 1;
+            }
+            AiReq::TestProvider { provider } => {
+                if self.testing.is_some() {
+                    return;
+                }
+                self.testing = Some(*provider);
+                self.test = None;
+                self.fault = None;
+                self.rev += 1;
+            }
+            AiReq::KeySet { .. } => {
+                if self.saving_key {
+                    return;
+                }
+                self.saving_key = true;
+                self.test = None;
+                self.fault = None;
+                self.rev += 1;
+            }
+            AiReq::KeyClear { .. } => {
+                if self.clearing_key {
+                    return;
+                }
+                self.clearing_key = true;
+                self.test = None;
+                self.fault = None;
+                self.rev += 1;
+            }
+            AiReq::ConfigSet(_) => {
+                self.saving_config_count += 1;
+                self.saving_config = true;
+                self.test = None;
+                self.fault = None;
+                self.rev += 1;
+            }
+            AiReq::RunInbox { mode } => {
+                if self.is_triage_running() {
+                    return;
+                }
+                self.retriage_in_flight = Some(*mode);
+                self.retriage_requested_at = Some(Instant::now());
+                self.fault = None;
+                self.rev += 1;
+            }
+            AiReq::Retriage { force, .. } => {
+                if self.is_triage_running() {
+                    return;
+                }
+                self.retriage_in_flight = Some(if *force {
+                    TriageRunMode::RetriageAll
+                } else {
+                    TriageRunMode::CatchUp
+                });
+                self.retriage_requested_at = Some(Instant::now());
+                self.fault = None;
+                self.rev += 1;
+            }
+            AiReq::DraftReply { key, .. } => {
+                if self.draft_in_flight.as_ref() == Some(key) {
+                    return;
+                }
+                self.draft_in_flight = Some(key.clone());
+                self.fault = None;
+                self.rev += 1;
+            }
+            AiReq::Status => {
+                if self.asks.iter().any(|q| matches!(q, AiReq::Status)) {
+                    return;
+                }
+            }
+            AiReq::ConfigGet => {
+                if self.asks.iter().any(|q| matches!(q, AiReq::ConfigGet)) {
+                    return;
+                }
+            }
+            AiReq::ChatSessions => {
+                if self.asks.iter().any(|q| matches!(q, AiReq::ChatSessions)) {
+                    return;
+                }
+            }
+            _ => {}
+        }
         self.asks.push(r);
     }
 
@@ -151,29 +406,154 @@ impl AiState {
         std::mem::take(&mut self.asks)
     }
 
-    /// A request that couldn't be sent: asked again with the next ones (a key is never kept).
+    /// A request that couldn't be sent: asked again with the next ones (keys, chat sends, and
+    /// triage runs are never auto-retried on reconnect).
     pub fn unsent(&mut self, r: AiReq) {
-        if !matches!(r, AiReq::KeySet { .. } | AiReq::ChatSend(_)) {
-            self.asks.push(r);
+        match r {
+            AiReq::KeySet { .. } => {
+                self.saving_key = false;
+                self.rev += 1;
+            }
+            AiReq::ChatSend(_) => {}
+            AiReq::RunInbox { .. } | AiReq::Retriage { .. } => {
+                self.retriage_in_flight = None;
+                self.retriage_requested_at = None;
+                self.rev += 1;
+            }
+            other => {
+                self.asks.push(other);
+            }
         }
     }
 
     /// The engine's answer to one request.
     pub fn answered(&mut self, req: AiReq, result: Result<Answer, Fault>) {
         self.rev += 1;
+        // Clear per-request in-flight guards on BOTH Ok and Err.
+        match &req {
+            AiReq::TestProvider { provider } => {
+                if self.testing == Some(*provider) {
+                    self.testing = None;
+                }
+            }
+            AiReq::KeySet { .. } => {
+                self.saving_key = false;
+            }
+            AiReq::KeyClear { .. } => {
+                self.clearing_key = false;
+            }
+            AiReq::ConfigSet(_) => {
+                self.saving_config_count = self.saving_config_count.saturating_sub(1);
+                self.saving_config = self.saving_config_count > 0;
+            }
+            AiReq::DraftReply { key, .. } => {
+                if self.draft_in_flight.as_ref() == Some(key) {
+                    self.draft_in_flight = None;
+                }
+            }
+            AiReq::FetchModels { provider, .. } => {
+                self.models_loading.remove(provider);
+            }
+            _ => {}
+        }
+
         let answer = match result {
             Ok(a) => a,
             Err(f) => {
+                let err_sentence = crate::mail::dir::sentence(f).to_owned();
+                match &req {
+                    AiReq::RunInbox { .. } | AiReq::Retriage { .. } => {
+                        self.retriage_in_flight = None;
+                        self.retriage_requested_at = None;
+                    }
+                    AiReq::MarkExecuted { key, action_id } => {
+                        if self.in_flight_ai_actions.remove(&(key.clone(), action_id.clone())) {
+                            self.actions_rev += 1;
+                        }
+                    }
+                    AiReq::FetchModels { provider, .. } => {
+                        let entry = self.models.entry(*provider).or_insert_with(|| AiModelsList {
+                            provider: *provider,
+                            models: provider.default_models(),
+                            source: AiModelsSource::Defaults,
+                            fetched_ms: None,
+                            error: None,
+                        });
+                        entry.error = Some(err_sentence.clone());
+                    }
+                    _ => {}
+                }
+                if req.surfaces_fault_toast() {
+                    self.pending_fault_toast = Some(err_sentence);
+                }
                 self.fault = Some(f);
                 return;
             }
         };
+
         match (req, answer) {
-            (_, Answer::AiConfig(c)) => self.config = Some(c),
+            (AiReq::KeySet { provider, .. }, Answer::AiConfig(c)) => {
+                self.config = Some(c);
+                self.config_rev += 1;
+                self.key_saved_rev += 1;
+                self.ask(AiReq::FetchModels { provider, force_refresh: true });
+                self.ask(AiReq::Status);
+            }
+            (AiReq::KeyClear { provider }, Answer::AiConfig(c)) => {
+                self.config = Some(c);
+                self.config_rev += 1;
+                self.ask(AiReq::FetchModels { provider, force_refresh: true });
+                self.ask(AiReq::Status);
+            }
+            (AiReq::ConfigSet(patch), Answer::AiConfig(c)) => {
+                let refresh_models = patch.custom_base_url.is_some() || patch.clear_custom_base_url;
+                let refresh_status = patch.auto_triage.is_some()
+                    || patch.daily_token_cap.is_some()
+                    || patch.provider.is_some();
+                let provider = c.provider;
+                self.config = Some(c);
+                self.config_rev += 1;
+                if refresh_models {
+                    self.ask(AiReq::FetchModels { provider, force_refresh: true });
+                }
+                if refresh_status {
+                    self.ask(AiReq::Status);
+                }
+            }
+            (_, Answer::AiConfig(c)) => {
+                self.config = Some(c);
+                self.config_rev += 1;
+            }
+            (_, Answer::AiModels(list)) => {
+                self.models_loading.remove(&list.provider);
+                self.models.insert(list.provider, list);
+            }
             (_, Answer::TriageStatus(s)) => self.status = Some(s),
+            (_, Answer::TriageRun(outcome)) => {
+                if outcome.demo || outcome.enqueued == 0 || outcome.already_running {
+                    if !outcome.already_running {
+                        self.retriage_in_flight = None;
+                        self.retriage_requested_at = None;
+                    }
+                    if let Some(summary) = outcome.summary.filter(|s| !s.trim().is_empty()) {
+                        self.last_retriage_notice = Some(summary.clone());
+                        self.pending_retriage_toast = Some(summary);
+                    }
+                } else {
+                    self.retriage_in_flight = Some(outcome.mode);
+                    self.retriage_requested_at = Some(Instant::now());
+                }
+            }
             (_, Answer::AiTestResult(t)) => self.test = Some(t),
             (_, Answer::AiChatSessions(s)) => self.sessions = Some(s),
-            (AiReq::ChatLoad { session_id }, Answer::AiChatMessages(m)) => self.messages = Some((session_id, m)),
+            (AiReq::ChatLoad { session_id }, Answer::AiChatMessages(m)) => {
+                self.messages = Some((session_id, m));
+            }
+            (AiReq::ChatDelete { session_id }, _) => {
+                if let Some(sessions) = &mut self.sessions {
+                    sessions.retain(|s| s.id != session_id);
+                }
+            }
             (_, Answer::AiChatStarted(s)) => self.started = Some(s),
             (AiReq::DraftReply { key, .. }, Answer::AiDraft(d)) => self.draft = Some((key, d)),
             (AiReq::UnifiedSearch { query, .. }, Answer::SearchPage(p)) => self.search = Some((query, p)),
@@ -201,8 +581,188 @@ mod tests {
         s.ask(AiReq::Status);
         let asks = s.take_asks();
         assert!(matches!(asks.as_slice(), [AiReq::Status]));
+        let rev_before = s.rev;
         s.answered(AiReq::ConfigGet, Ok(Answer::AiConfig(AiConfigView::default())));
-        assert!(s.config.is_some() && s.rev == 1);
+        assert!(s.config.is_some() && s.rev == rev_before + 1);
         assert!(matches!(AiReq::Status.command(), Command::TriageStatus));
+    }
+
+    #[test]
+    fn coalesces_duplicate_in_flight_requests_and_clears_on_ok_and_err() {
+        let mut s = AiState::default();
+
+        // TestProvider coalescing + clearing on Ok and Err
+        s.ask(AiReq::TestProvider { provider: AiProviderId::Gemini });
+        s.ask(AiReq::TestProvider { provider: AiProviderId::Gemini });
+        assert_eq!(s.testing, Some(AiProviderId::Gemini));
+        assert_eq!(s.take_asks().len(), 1);
+        s.answered(
+            AiReq::TestProvider { provider: AiProviderId::Gemini },
+            Ok(Answer::AiTestResult(AiProviderTestResult {
+                provider: AiProviderId::Gemini,
+                ok: true,
+                model: None,
+                latency_ms: Some(120),
+                message: "Connected".into(),
+            })),
+        );
+        assert_eq!(s.testing, None);
+        assert!(s.test.is_some());
+
+        // Starting a new KeySet clears stale test & fault and coalesces duplicates
+        s.fault = Some(Fault::Closed);
+        s.ask(AiReq::KeySet { provider: AiProviderId::Gemini, key: zeroize::Zeroizing::new("secret".into()) });
+        s.ask(AiReq::KeySet { provider: AiProviderId::Gemini, key: zeroize::Zeroizing::new("secret2".into()) });
+        assert!(s.saving_key);
+        assert!(s.test.is_none());
+        assert!(s.fault.is_none());
+        assert_eq!(s.take_asks().len(), 1);
+
+        // On Err, saving_key clears and fault is surfaced
+        s.answered(
+            AiReq::KeySet { provider: AiProviderId::Gemini, key: zeroize::Zeroizing::new("secret".into()) },
+            Err(Fault::Invalid),
+        );
+        assert!(!s.saving_key);
+        assert!(s.fault.is_some());
+        assert_eq!(s.key_saved_rev, 0);
+
+        // KeyClear coalescing + clearing on Ok
+        s.ask(AiReq::KeyClear { provider: AiProviderId::Gemini });
+        s.ask(AiReq::KeyClear { provider: AiProviderId::Gemini });
+        assert!(s.clearing_key);
+        assert_eq!(s.take_asks().len(), 1);
+        s.answered(
+            AiReq::KeyClear { provider: AiProviderId::Gemini },
+            Ok(Answer::AiConfig(AiConfigView::default())),
+        );
+        assert!(!s.clearing_key);
+        // KeyClear triggers FetchModels(force_refresh: true) + Status
+        let followups = s.take_asks();
+        assert!(followups.iter().any(|r| matches!(r, AiReq::FetchModels { provider: AiProviderId::Gemini, force_refresh: true })));
+
+        // DraftReply coalescing for same thread key + clearing on Err
+        let k = Key::new("acct", "t1");
+        s.ask(AiReq::DraftReply { key: k.clone(), instruction: None, tone: Some("concise".into()) });
+        s.ask(AiReq::DraftReply { key: k.clone(), instruction: None, tone: Some("warm".into()) });
+        assert_eq!(s.draft_in_flight.as_ref(), Some(&k));
+        assert_eq!(s.take_asks().len(), 1);
+        s.answered(
+            AiReq::DraftReply { key: k.clone(), instruction: None, tone: None },
+            Err(Fault::Closed),
+        );
+        assert_eq!(s.draft_in_flight, None);
+    }
+
+    #[test]
+    fn models_loading_lifecycle_and_error_fallback() {
+        let mut s = AiState::default();
+
+        s.ask(AiReq::FetchModels { provider: AiProviderId::Anthropic, force_refresh: false });
+        // Duplicate while loading is coalesced (and force_refresh upgrades queued item)
+        s.ask(AiReq::FetchModels { provider: AiProviderId::Anthropic, force_refresh: true });
+        assert!(s.models_loading.contains(&AiProviderId::Anthropic));
+        let asks = s.take_asks();
+        assert_eq!(asks.len(), 1);
+        assert!(matches!(asks[0], AiReq::FetchModels { provider: AiProviderId::Anthropic, force_refresh: true }));
+
+        // Err removes from models_loading and records fallback defaults + error
+        s.answered(
+            AiReq::FetchModels { provider: AiProviderId::Anthropic, force_refresh: true },
+            Err(Fault::Offline),
+        );
+        assert!(!s.models_loading.contains(&AiProviderId::Anthropic));
+        let fallback = s.models.get(&AiProviderId::Anthropic).expect("fallback models recorded");
+        assert_eq!(fallback.source, AiModelsSource::Defaults);
+        assert!(fallback.error.is_some());
+
+        // Subsequent Ok stores live models and removes from models_loading
+        s.ask(AiReq::FetchModels { provider: AiProviderId::Anthropic, force_refresh: true });
+        assert!(s.models_loading.contains(&AiProviderId::Anthropic));
+        let _ = s.take_asks();
+        let list = AiModelsList {
+            provider: AiProviderId::Anthropic,
+            models: AiProviderId::Anthropic.default_models(),
+            source: AiModelsSource::Live,
+            fetched_ms: Some(12345),
+            error: None,
+        };
+        s.answered(
+            AiReq::FetchModels { provider: AiProviderId::Anthropic, force_refresh: true },
+            Ok(Answer::AiModels(list.clone())),
+        );
+        assert!(!s.models_loading.contains(&AiProviderId::Anthropic));
+        assert_eq!(s.models.get(&AiProviderId::Anthropic), Some(&list));
+    }
+
+    #[test]
+    fn triage_run_lifecycle_unsent_exclusion_and_timeout() {
+        let mut s = AiState::default();
+        s.status = Some(TriageStatus::default());
+
+        // RunInbox coalesces duplicates
+        s.ask(AiReq::RunInbox { mode: TriageRunMode::CatchUp });
+        s.ask(AiReq::RunInbox { mode: TriageRunMode::RetriageAll });
+        assert_eq!(s.retriage_in_flight, Some(TriageRunMode::CatchUp));
+        assert_eq!(s.take_asks().len(), 1);
+
+        // TriageRun with enqueued > 0 keeps retriage_in_flight active until terminal progress
+        s.answered(
+            AiReq::RunInbox { mode: TriageRunMode::CatchUp },
+            Ok(Answer::TriageRun(inbox_api::TriageRunOutcome {
+                mode: TriageRunMode::CatchUp,
+                enqueued: 5,
+                skipped: 10,
+                already_running: false,
+                demo: false,
+                summary: None,
+            })),
+        );
+        assert_eq!(s.retriage_in_flight, Some(TriageRunMode::CatchUp));
+
+        // Progress running then completing syncs status, clears retriage_in_flight, and queues Status refresh
+        s.on_progress(TriageProgress {
+            active: true,
+            pending: 2,
+            done: 3,
+            total_count: 15,
+            triaged_count: 13,
+            untriaged_count: 2,
+            in_flight_mode: Some(TriageRunMode::CatchUp),
+            in_flight_done: 3,
+            in_flight_total: 5,
+            ..Default::default()
+        });
+        assert_eq!(s.status.as_ref().unwrap().triaged_count, 13);
+        assert_eq!(s.retriage_in_flight, Some(TriageRunMode::CatchUp));
+
+        s.on_progress(TriageProgress {
+            active: false,
+            pending: 0,
+            done: 5,
+            total_count: 15,
+            triaged_count: 15,
+            untriaged_count: 0,
+            last_run_summary: Some("Caught up 5 threads".into()),
+            ..Default::default()
+        });
+        assert_eq!(s.retriage_in_flight, None);
+        assert_eq!(s.last_retriage_notice.as_deref(), Some("Caught up 5 threads"));
+        assert!(s.take_asks().iter().any(|r| matches!(r, AiReq::Status)));
+
+        // Unsent RunInbox / Retriage are NOT re-queued and clear retriage_in_flight
+        s.ask(AiReq::RunInbox { mode: TriageRunMode::RetriageAll });
+        let reqs = s.take_asks();
+        assert_eq!(reqs.len(), 1);
+        s.unsent(reqs.into_iter().next().unwrap());
+        assert_eq!(s.retriage_in_flight, None);
+        assert!(s.take_asks().is_empty());
+
+        // Safety timeout unlocks stale retriage_in_flight
+        s.ask(AiReq::RunInbox { mode: TriageRunMode::CatchUp });
+        let _ = s.take_asks();
+        let future = s.retriage_requested_at.unwrap() + RETRIAGE_TIMEOUT + Duration::from_secs(1);
+        assert!(s.expire_stale_retriage(future));
+        assert_eq!(s.retriage_in_flight, None);
     }
 }

@@ -424,11 +424,19 @@ fn execute_search_submit<S: UnifiedHost>(
     }
 }
 
+fn cancel_running_chat<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
+    if let Some(run_id) = s.unified_mut().cancel_active_run() {
+        s.unified_ask(AiReq::ChatCancel { run_id }, tx);
+    }
+}
+
 fn dispatch_escape<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
     match s.unified_mut().handle_escape() {
         EscOutcome::DismissedPopover => {}
         EscOutcome::CancelStream { run_id } => {
-            s.unified_ask(AiReq::ChatCancel { run_id }, tx);
+            if !run_id.is_empty() {
+                s.unified_ask(AiReq::ChatCancel { run_id }, tx);
+            }
         }
         EscOutcome::ClearDraft => {
             *s.unified_chat_edit() = TextEdit::new("");
@@ -848,6 +856,7 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
                 )
                 .child(text(format!("{}", sess.message_count)).font(ty::META).color(i.faint).a11y_hidden())
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    cancel_running_chat(s, tx);
                     s.unified_mut().active_session_id = Some(sid.clone());
                     s.unified_mut().mode = SidebarMode::AiChat;
                     s.unified_mut().rev += 1;
@@ -1216,6 +1225,7 @@ fn chat_header<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState) -> El {
         });
 
     let new_btn = icon_btn::<S>(k, "unified-chat-new", &icons::PLUS, "New chat", |s, tx| {
+        cancel_running_chat(s, tx);
         let open = s.mail().shown_key().cloned();
         s.unified_mut().new_chat(open);
         *s.unified_chat_edit() = TextEdit::new("");
@@ -1286,12 +1296,21 @@ fn history_drawer<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarSt
                         .a11y_hidden(),
                 )
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    cancel_running_chat(s, tx);
                     s.unified_mut().history_open = false;
                     s.unified_mut().active_session_id = Some(sid.clone());
                     s.unified_ask(AiReq::ChatLoad { session_id: sid.clone() }, tx);
                 });
             let del = icon_btn::<S>(k, &format!("unified-hist-del-{}", sid_del.replace('/', "_")), &icons::TRASH, "Delete chat", move |s, tx| {
+                let deleting_active = s.unified().active_session_id.as_deref() == Some(sid_del.as_str());
+                if deleting_active {
+                    cancel_running_chat(s, tx);
+                    let open = s.mail().shown_key().cloned();
+                    s.unified_mut().new_chat(open);
+                    *s.unified_chat_edit() = TextEdit::new("");
+                }
                 s.unified_mut().sessions.retain(|x| x.id != sid_del);
+                s.unified_mut().rev += 1;
                 s.unified_ask(AiReq::ChatDelete { session_id: sid_del.clone() }, tx);
             });
             box_el = box_el.child(row().w_full().gap(4.0).center_y().child(k.interactive(pick)).child(del));
@@ -1717,6 +1736,7 @@ fn chat_composer_dock<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSideb
             .cursor(rune::Cursor::Pointer)
             .child(text("New chat").font(ty::KEY).color(i.muted).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                cancel_running_chat(s, tx);
                 s.unified_mut().new_chat(Some(sk_new.clone()));
                 *s.unified_chat_edit() = TextEdit::new("");
                 tx.focus(CHAT_INPUT_KEY, false);
@@ -1838,9 +1858,7 @@ fn chat_composer_dock<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSideb
             .cursor(rune::Cursor::Pointer)
             .child(text("Stop").font(ty::META).color(i.text).a11y_hidden())
             .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                if let EscOutcome::CancelStream { run_id } = s.unified_mut().handle_escape() {
-                    s.unified_ask(AiReq::ChatCancel { run_id }, tx);
-                }
+                cancel_running_chat(s, tx);
             });
         k.interactive(stop)
     } else {

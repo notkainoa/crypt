@@ -2396,23 +2396,27 @@ fn ai_draft_line<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
     let d = c.draft.as_ref()?;
     let thread_key = d.thread_key()?;
     let arrived = mail.ai.draft.as_ref().filter(|(dk, _)| *dk == thread_key).map(|(_, ad)| ad);
+    let in_flight = mail.ai.draft_in_flight.as_ref() == Some(&thread_key);
     let pending = PENDING_AI_DRAFT.with_borrow(|p| p.as_ref().is_some_and(|(pk, _, _)| *pk == thread_key));
+    let drafting = in_flight || pending;
     let active_tone = ACTIVE_AI_TONE.with_borrow(|t| t.as_ref().filter(|(tk, _)| *tk == thread_key).map(|(_, s)| s.clone()));
 
     let draft = match arrived {
         Some(ad) => Some(ad),
-        None if pending => None,
+        None if drafting => None,
         None => return None,
     };
 
     let i = theme::ink(k.dark);
-    if let Some(ad) = draft
+    if !drafting
+        && let Some(ad) = draft
         && ad.text.trim().is_empty()
         && let Some(problem) = ad.problem.as_deref()
     {
         let words = match problem {
             "notConfigured" => "Configure an AI provider in Settings to draft replies.",
             "budget" => "Daily AI token budget reached.",
+            "rateLimited" => "Rate limited by AI provider. Try again in a moment.",
             _ => "Couldn't draft a reply right now.",
         };
         return Some(
@@ -2497,7 +2501,7 @@ fn ai_draft_line<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
         row_el = row_el.child(badge);
     }
 
-    if pending {
+    if drafting {
         row_el = row_el.child(
             text("Drafting…")
                 .key("compose-ai-drafting")
@@ -2511,35 +2515,55 @@ fn ai_draft_line<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
         let chosen = active_tone.as_deref() == Some(slug);
         let key_c = thread_key.clone();
         let tone_slug = slug.to_owned();
-        let btn = k.interactive(
+        let btn = if drafting {
             row()
                 .key(format!("compose-ai-tone-{slug}"))
                 .role("button")
                 .label(format!("Rewrite {label}"))
-                .help(tooltip::unless_touch(format!("Draft in a {slug} tone")))
-                .help_above()
+                .disabled(true)
+                .focusable(false)
                 .h(24.0)
                 .px(8.0)
                 .center()
                 .radius(6.0)
-                .fill(if chosen { i.chosen } else { rune::Color::TRANSPARENT })
-                .border(1.0, if chosen { i.chosen_edge } else { i.rule })
-                .hover(i.hover)
-                .press(i.pressed)
-                .focusable(true)
-                .focus_ring(2.0, 1.0, i.accent)
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                .cursor(rune::Cursor::Pointer)
-                .child(
-                    text(label)
-                        .font(ty::META)
-                        .color(if chosen { i.text } else { i.muted })
-                        .a11y_hidden(),
-                )
-                .on_press_tx(move |_s: &mut S, _tx: &mut Tx| {
-                    queue_draft_req(key_c.clone(), None, Some(tone_slug.clone()));
-                }),
-        );
+                .fill(if chosen { i.chip } else { rune::Color::TRANSPARENT })
+                .border(1.0, i.rule)
+                .cursor(rune::Cursor::Default)
+                .child(text(label).font(ty::META).color(i.faint).a11y_hidden())
+        } else {
+            k.interactive(
+                row()
+                    .key(format!("compose-ai-tone-{slug}"))
+                    .role("button")
+                    .label(format!("Rewrite {label}"))
+                    .help(tooltip::unless_touch(format!("Draft in a {slug} tone")))
+                    .help_above()
+                    .h(24.0)
+                    .px(8.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(if chosen { i.chosen } else { rune::Color::TRANSPARENT })
+                    .border(1.0, if chosen { i.chosen_edge } else { i.rule })
+                    .hover(i.hover)
+                    .press(i.pressed)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(
+                        text(label)
+                            .font(ty::META)
+                            .color(if chosen { i.text } else { i.muted })
+                            .a11y_hidden(),
+                    )
+                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        if s.mail().ai.draft_in_flight.as_ref() == Some(&key_c) {
+                            return;
+                        }
+                        queue_draft_req(key_c.clone(), None, Some(tone_slug.clone()));
+                    }),
+            )
+        };
         row_el = row_el.child(btn);
     }
 

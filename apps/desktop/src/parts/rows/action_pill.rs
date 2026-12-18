@@ -194,7 +194,12 @@ pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
         offered = r
             .row_actions
             .iter()
-            .filter(|a| a.live() && a.confirm != ConfirmationPolicy::Blocked && matches!(a.slot, ActionSlot::RowPrimary | ActionSlot::RowSecondary))
+            .filter(|a| {
+                a.live()
+                    && !mail.ai.is_action_in_flight(&t.key, &a.id)
+                    && a.confirm != ConfirmationPolicy::Blocked
+                    && matches!(a.slot, ActionSlot::RowPrimary | ActionSlot::RowSecondary)
+            })
             // A code on the clipboard is the sign-in pill's, not twice.
             .collect();
     }
@@ -315,12 +320,21 @@ pub fn stamp_row(r: &inbox_api::ThreadTriageRow) -> u64 {
     h.finish() | 1
 }
 
-/// What a row's pills are built for: whether Wave C's settings, a sign-in's freshness or the
-/// place put a pill there or took it away, in a number a row's cache key holds.
+/// What a row's pills are built for: whether Wave C's settings, a sign-in's freshness, the
+/// place, or optimistic in-flight action pills put a pill there or took it away, in a number a
+/// row's cache key holds.
 pub fn gate(mail: &Mail, t: &Summary) -> u64 {
     let s = mail.settings();
     let bits = [s.ai_row_actions, s.ai_row_summaries, mail.in_drafts(), mail.in_spam(&t.key), mail.in_trash(&t.key), mail.signin_of_row(&t.key).is_some()];
-    bits.iter().enumerate().fold(0, |acc, (n, b)| acc | (u64::from(*b) << n))
+    let mut flags = bits.iter().enumerate().fold(0u64, |acc, (n, b)| acc | (u64::from(*b) << n));
+    if let Some(r) = &t.triage {
+        for (idx, a) in r.row_actions.iter().take(8).enumerate() {
+            if mail.ai.is_action_in_flight(&t.key, &a.id) {
+                flags |= 1u64 << (16 + idx);
+            }
+        }
+    }
+    flags
 }
 
 /// Connects a pill to what it does (`Event::RunAiAction` executes through `app::triage_actions`
@@ -330,7 +344,11 @@ pub fn dispatch_row_action<S: Host>(s: &mut S, key: &Key, action: &PillAction, t
     match action {
         PillAction::SignInCopy { code } => s.send(Event::Glance(smart::Act::CopyCode(key.clone(), code.clone())), tx),
         PillAction::SignInOpen { link } => s.send(Event::Glance(smart::Act::SignIn(key.clone(), link.clone())), tx),
-        PillAction::Suggested(a) => s.send(Event::RunAiAction { key: key.clone(), action: a.clone() }, tx),
+        PillAction::Suggested(a) => {
+            if !s.mail().ai.is_action_in_flight(key, &a.id) {
+                s.send(Event::RunAiAction { key: key.clone(), action: a.clone() }, tx);
+            }
+        }
     }
 }
 
