@@ -227,11 +227,11 @@ pub static NEWSLETTERS: Icon = Icon {
     body: r#"<rect x="2" y="2.5" width="12" height="11" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M4.75 5.5H8V8.25H4.75Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M9.75 5.75H11.5M9.75 8.25H11.5M4.75 10.75H11.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
 };
 
-/// Triangle, square, and circle: Other (miscellaneous spillover bucket).
+/// Three leaves, offset one above the next: Other.
 pub static EVERYTHING_ELSE: Icon = Icon {
     name: "inbox-everything-else",
     view: 16.0,
-    body: r#"<path d="M8 2L10.75 6.75H5.25Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><rect x="2.25" y="9.25" width="4.5" height="4.5" rx="0.9" stroke="currentColor" stroke-width="1.25" fill="none"/><circle cx="11.5" cy="11.5" r="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
+    body: r#"<path d="M2.25 5.5L8 2.5L13.75 5.5L8 8.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M2.25 8.25L8 11.25L13.75 8.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.25 11L8 14L13.75 11" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// A summary: a line, a shorter one, then the last short: the row's one-line summary and the
