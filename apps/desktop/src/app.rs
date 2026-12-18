@@ -39,6 +39,8 @@ mod reminders;
 mod write;
 // Reply chips' requests (mail/chips.rs).
 mod chips;
+// Aplos suggested action execution, URL verification, and safe AI draft insertion.
+mod triage_actions;
 // Snippets: the message's offer and Settings › Snippets (parts/snippets.rs).
 mod snippets;
 /// Autopilot rules' asks and answers (app/rules.rs).
@@ -111,6 +113,12 @@ pub struct App {
     pub settings_section: crate::parts::settings::Section,
     /// Live search field in the Settings sidebar.
     pub settings_search: TextEdit,
+    /// Unified right-hand sidebar search & command field (`parts/unified_sidebar.rs`).
+    pub unified_search: TextEdit,
+    /// Unified right-hand sidebar multi-turn AI chat input (`parts/unified_sidebar.rs`).
+    pub unified_chat: TextEdit,
+    /// Last `mail.ai.rev` for which `apply_ai_draft_from_state()` ran.
+    ai_applied_draft_rev: u64,
     /// Effects that need a frame's Tx, taken when there was none (`App::run`).
     deferred: Vec<Effect>,
     /// Where the open conversation's page goes, asked for before it was on screen (its page in,
@@ -423,6 +431,9 @@ impl App {
             find: TextEdit::new(""),
             settings_section: crate::parts::settings::Section::default(),
             settings_search: TextEdit::new(""),
+            unified_search: TextEdit::new(""),
+            unified_chat: TextEdit::new(""),
+            ai_applied_draft_rev: 0,
             deferred: Vec::new(),
             reader_place: None,
             placed: None,
@@ -1196,6 +1207,8 @@ impl App {
                     self.ask_followups();
                     self.ask_quiet();
                     self.ask_snoozes();
+                    // Aplos AI: subscribe to triage/chat pushes and hydrate config, status, and sessions.
+                    self.ask_ai_startup();
                 }
                 // A service that couldn't be started: the app takes over once the client has ended.
                 EngineEvent::StartupFailed(_) if self.service_gone().is_some() => { changed = true; }
@@ -1233,6 +1246,7 @@ impl App {
                     self.ask_followups();
                     self.ask_quiet();
                     self.ask_snoozes();
+                    self.ask_ai_startup();
                 }
                 EngineEvent::Notice(EngineNotice::Changed { revision, accounts, threads, directory, list, reader, whole_account }) => {
                     let before = self.mail.revisions();
@@ -1244,10 +1258,10 @@ impl App {
                         changed = true;
                     }
                 }
-                // Aplos: triage changed rows (the list and reader also hear Changed for them).
+                // Aplos: triage changed rows (refresh active @home / @bucket:* lists and open reader).
                 EngineEvent::Notice(EngineNotice::Triage { rev, updated }) => {
                     changed = true;
-                    self.mail.ai.triage(rev, updated);
+                    self.mail.triage_updated(rev, updated);
                 }
                 EngineEvent::TriageProgress(progress) => {
                     changed = true;
@@ -1473,6 +1487,10 @@ impl App {
             self.check_mail();
         }
         self.sync_find_marks();
+        self.triage_actions_tick(tx.as_deref_mut());
+        if self.sync_ai_state(tx.as_deref_mut()) {
+            changed = true;
+        }
         if self.html.poll() {
             changed = true;
             // Pictures that landed above the reading place don't move the words being read.
@@ -5317,10 +5335,50 @@ impl Host for App {
         }
         // The command menu opening: the link under the pointer or with the keys, and the message's
         // links, for its Copy link rows (mail/links.rs).
-        if matches!(event, Event::ToggleCommands) {
+        if matches!(event, Event::ToggleCommands | Event::OpenUnifiedSearch) {
             let at = self.html.focus_link.clone().or_else(|| self.html.hover.clone());
             let here = crate::mail::links::here(&self.html, &self.mail, at.as_deref());
             self.mail.set_links(here);
+        }
+        // Aplos AI events handled directly on App (Unified Sidebar, suggested actions).
+        match event {
+            Event::OpenUnifiedSearch => {
+                self.open_unified_search(tx);
+                return;
+            }
+            Event::ToggleAiChat => {
+                self.toggle_ai_chat(tx);
+                return;
+            }
+            Event::RunAiAction { key, action } => {
+                let anchor = format!("row-act-{}-{}-{}", key.account, key.id, action.id);
+                self.execute_suggested_action(key, &action, anchor, false, Some(tx));
+                self.pump();
+                tx.wake_at(tx.clock());
+                return;
+            }
+            Event::DismissAiAction { key, action_id } => {
+                self.dismiss_suggested_action(key, action_id);
+                self.pump();
+                tx.wake_at(tx.clock());
+                return;
+            }
+            _ => {}
+        }
+        // Never Reply Blind / Find / Step / Print: switch Summary -> Full before acting.
+        if matches!(
+            event,
+            Event::FindHere
+                | Event::MessageStep(_)
+                | Event::ToggleAll
+                | Event::Print
+                | Event::PrintAll
+                | Event::Compose(_)
+                | Event::OpenReply
+                | Event::ReplyTo(_, _)
+        ) && let Some(key) = self.mail.open_key().cloned()
+        {
+            crate::parts::thread::summary::ensure_full(&key);
         }
         // Settings › OpenCode: the engine has it (a connect, a model, how it stands), never the
         // mail model; "Use another server…" is this sheet's own.
@@ -5479,6 +5537,18 @@ impl Host for App {
             self.metrics.opened = Some((key.clone(), Instant::now(), false));
             self.metrics.formatted = Some((key.clone(), Instant::now()));
             self.report_reader();
+        }
+        // Notify pinned AI chat when the open conversation changes (never silently re-scopes).
+        if self.mail.open_key() != was_open.as_ref() {
+            let open_info = self.mail.open_key().cloned().map(|k| {
+                let subj = self
+                    .mail
+                    .summary(&k)
+                    .map(|s| crate::words::subject(&s.facts.subject))
+                    .unwrap_or_default();
+                (k, subj)
+            });
+            self.mail.unified_chat.on_reader_changed(open_info);
         }
         self.pump();
         if self.mail.shown_key().is_some() || was_open.is_some() {
@@ -6134,6 +6204,268 @@ impl Host for App {
     }
 }
 
+impl App {
+    /// Hydrates AI settings, status, and chat sessions on engine startup / server switch.
+    fn ask_ai_startup(&mut self) {
+        use crate::mail::ai_state::AiReq;
+        self.mail.ai.ask(AiReq::Subscribe);
+        self.mail.ai.ask(AiReq::ConfigGet);
+        self.mail.ai.ask(AiReq::Status);
+        self.mail.ai.ask(AiReq::ChatSessions);
+    }
+
+    /// Opens & focuses the Unified Sidebar in SearchAndCommands mode.
+    fn open_unified_search(&mut self, tx: &mut Tx) {
+        self.mail.close_overlays();
+        self.mail.unified_chat.open_search();
+        self.unified_search.focused = true;
+        self.unified_chat.focused = false;
+        self.asked = Some((Wanted::UnifiedSearch, 0));
+        tx.focus_when_shown(crate::parts::unified_sidebar::SEARCH_INPUT_KEY, true);
+        tx.instant();
+        self.pump();
+    }
+
+    /// Toggles or focuses the Unified Sidebar in AiChat mode (seeded with active thread if open).
+    fn toggle_ai_chat(&mut self, tx: &mut Tx) {
+        use crate::mail::unified_chat::SidebarMode;
+        self.mail.close_overlays();
+        let focused_in_unified = tx.focused().is_some_and(|k| focus_has_prefix(k, "unified-"));
+        if self.mail.unified_chat.open
+            && self.mail.unified_chat.mode == SidebarMode::AiChat
+            && focused_in_unified
+        {
+            self.mail.unified_chat.open = false;
+            self.mail.unified_chat.rev += 1;
+            self.unified_chat.focused = false;
+            self.unified_search.focused = false;
+            let target = if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) {
+                thread::KEY
+            } else {
+                list::KEY
+            };
+            tx.focus(target, false);
+        } else {
+            let open = self.mail.open_key().cloned();
+            self.mail.unified_chat.open_chat(open);
+            self.unified_chat.focused = true;
+            self.unified_search.focused = false;
+            self.asked = Some((Wanted::UnifiedChat, 0));
+            tx.focus_when_shown(crate::parts::unified_sidebar::CHAT_INPUT_KEY, false);
+        }
+        tx.instant();
+        self.pump();
+    }
+
+    /// Runs the non-destructive Escape unwind ladder for the Unified Sidebar.
+    fn handle_unified_escape(&mut self, tx: &mut Tx) {
+        use crate::mail::ai_state::AiReq;
+        use crate::mail::unified_chat::EscOutcome;
+        match self.mail.unified_chat.handle_escape() {
+            EscOutcome::DismissedPopover => {}
+            EscOutcome::CancelStream { run_id } => {
+                self.mail.ai.ask(AiReq::ChatCancel { run_id });
+                self.pump();
+            }
+            EscOutcome::ClearDraft => {
+                self.unified_chat = TextEdit::new("");
+                self.unified_chat.focused = true;
+            }
+            EscOutcome::ClearQuery => {
+                self.unified_search = TextEdit::new("");
+                self.unified_search.focused = true;
+            }
+            EscOutcome::ReturnFocusToMail | EscOutcome::CloseSidebar => {
+                self.unified_chat.focused = false;
+                self.unified_search.focused = false;
+                let target = if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) {
+                    thread::KEY
+                } else {
+                    list::KEY
+                };
+                tx.focus(target, false);
+            }
+        }
+        tx.wake_at(tx.clock());
+    }
+
+    /// Drains streaming AI chat events, mirrors engine answers into `unified_chat` and
+    /// `chat_grounding`, dispatches queued follow-ups on completion, and applies arriving AI drafts.
+    fn sync_ai_state(&mut self, mut tx: Option<&mut Tx>) -> bool {
+        use crate::mail::ai_state::AiReq;
+        let mut changed = false;
+
+        if let Some(started) = self.mail.ai.started.take() {
+            self.mail
+                .unified_chat
+                .mark_run_started(started.run_id, started.session_id);
+            changed = true;
+        }
+
+        if let Some(sessions) = self.mail.ai.sessions.as_ref()
+            && self.mail.unified_chat.sessions != *sessions
+        {
+            self.mail.unified_chat.sessions = sessions.clone();
+            self.mail.unified_chat.rev += 1;
+            changed = true;
+        }
+
+        if let Some((session_id, messages)) = self.mail.ai.messages.take() {
+            self.mail.unified_chat.load_session(session_id, messages);
+            changed = true;
+        }
+
+        let events = self.mail.ai.take_chat_events();
+        let mut saw_terminal = false;
+        for (run_id, ev) in events {
+            let terminal = matches!(
+                ev,
+                inbox_api::AiChatEvent::Done { .. }
+                    | inbox_api::AiChatEvent::Cancelled { .. }
+                    | inbox_api::AiChatEvent::Error { .. }
+            );
+            if self.mail.unified_chat.apply_chat_event(&run_id, &ev) {
+                changed = true;
+            }
+            let _ = self.mail.chat_grounding.apply_chat_event(&ev);
+            saw_terminal |= terminal;
+        }
+
+        if saw_terminal
+            && !self.mail.unified_chat.is_streaming()
+            && let Some(followup) = self.mail.unified_chat.queued_followup.take()
+        {
+            let trimmed = followup.trim();
+            if !trimmed.is_empty() {
+                let req = self
+                    .mail
+                    .unified_chat
+                    .begin_user_turn(trimmed.to_owned(), inbox_core::time::now_ms());
+                self.mail.chat_grounding.start_turn(&req.scope);
+                self.mail.ai.ask(AiReq::ChatSend(req));
+                changed = true;
+            }
+        }
+
+        if self.mail.ai.draft.is_some()
+            && self.ai_applied_draft_rev != self.mail.ai.rev
+            && self.apply_ai_draft_from_state()
+        {
+            self.ai_applied_draft_rev = self.mail.ai.rev;
+            changed = true;
+        }
+
+        if self.mail.chat_grounding.highlight.tick(Instant::now()) {
+            self.mail.unified_chat.rev += 1;
+            changed = true;
+        }
+
+        if changed {
+            self.pump();
+            if let Some(tx_ref) = tx.as_deref_mut() {
+                tx_ref.wake_at(tx_ref.clock());
+            }
+        }
+        changed
+    }
+}
+
+impl crate::parts::unified_sidebar::UnifiedHost for App {
+    fn unified(&self) -> &crate::mail::unified_chat::UnifiedSidebarState {
+        &self.mail.unified_chat
+    }
+    fn unified_mut(&mut self) -> &mut crate::mail::unified_chat::UnifiedSidebarState {
+        &mut self.mail.unified_chat
+    }
+    fn unified_search_edit(&mut self) -> &mut TextEdit {
+        &mut self.unified_search
+    }
+    fn unified_chat_edit(&mut self) -> &mut TextEdit {
+        &mut self.unified_chat
+    }
+    fn unified_ask(&mut self, req: crate::mail::ai_state::AiReq, tx: &mut Tx) {
+        if let crate::mail::ai_state::AiReq::ChatSend(ref r) = req {
+            self.mail.chat_grounding.start_turn(&r.scope);
+        }
+        self.mail.ai.ask(req);
+        self.pump();
+        tx.wake_at(tx.clock());
+    }
+    fn unified_open_citation(&mut self, key: Key, message_id: Option<String>, tx: &mut Tx) {
+        let keep_focus = (!tx.mods().cmd)
+            .then(|| tx.focused().map(str::to_owned))
+            .flatten();
+        let resolved = self
+            .mail
+            .chat_grounding
+            .registry
+            .all()
+            .into_iter()
+            .find(|c| c.thread_id == key)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut c = crate::mail::chat_citations::ResolvedCitation::new(
+                    0,
+                    key.clone(),
+                    "",
+                    "",
+                    "",
+                );
+                if let Some(mid) = message_id.clone() {
+                    c = c.with_message_id(mid);
+                }
+                c
+            });
+        self.mail
+            .chat_grounding
+            .highlight
+            .trigger_with_tx(&resolved, tx);
+        if self.mail.split_on() {
+            self.send(Event::SplitShow(key.clone()), tx);
+        } else {
+            self.send(Event::Activate(crate::mail::Item::Thread(key.clone())), tx);
+        }
+        if let Some(mid) = message_id {
+            self.run(vec![Effect::RevealMessage(mid)], Some(tx));
+        }
+        if let Some(prev) = keep_focus {
+            tx.focus(prev, false);
+        }
+    }
+    fn unified_execute_proposal(&mut self, proposal: inbox_api::AiProposedAction, tx: &mut Tx) {
+        let target_key = self
+            .mail
+            .open_key()
+            .cloned()
+            .or_else(|| match &self.mail.unified_chat.scope {
+                inbox_api::AiChatScope::PinnedThread(k)
+                | inbox_api::AiChatScope::FollowOpen(Some(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                self.mail
+                    .unified_chat
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|m| m.citations.first().map(|c| c.thread_key.clone()))
+            })
+            .or_else(|| match self.mail.cursor() {
+                Some(crate::mail::Item::Thread(k)) => Some(k),
+                _ => None,
+            });
+        if let Some(key) = target_key {
+            let anchor = format!("unified-proposal-{}", proposal.id);
+            self.execute_suggested_action(key, &proposal.action, anchor, true, Some(tx));
+        }
+        self.mail
+            .unified_chat
+            .mark_proposal_executed(&proposal.id);
+        self.pump();
+        tx.wake_at(tx.clock());
+    }
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         for path in self.opened_files.borrow().iter() {
@@ -6165,6 +6497,8 @@ enum Wanted {
     Reply,
     Find,
     Query,
+    UnifiedSearch,
+    UnifiedChat,
     Form(Field),
     Rename,
 }
@@ -6270,6 +6604,14 @@ impl App {
         if self.query.focused && matches!(self.mail.overlay(), Overlay::Commands { .. }) {
             return Some(Wanted::Query);
         }
+        if self.mail.unified_chat.open {
+            if self.unified_search.focused && self.mail.unified_chat.mode == crate::mail::unified_chat::SidebarMode::SearchAndCommands {
+                return Some(Wanted::UnifiedSearch);
+            }
+            if self.unified_chat.focused && self.mail.unified_chat.mode == crate::mail::unified_chat::SidebarMode::AiChat {
+                return Some(Wanted::UnifiedChat);
+            }
+        }
         if matches!(self.mail.overlay(), Overlay::AddAccount { .. }) {
             let form = &self.accounts.form;
             for (f, e) in [(Field::Name, &form.name), (Field::Address, &form.address), (Field::Server, &form.server), (Field::Port, &form.port), (Field::Username, &form.username), (Field::OutServer, &form.out_server), (Field::OutPort, &form.out_port), (Field::Password, &form.password), (Field::Redirect, &form.redirect)] {
@@ -6299,6 +6641,31 @@ impl App {
                 let q = self.query.text.clone();
                 self.send(Event::CommandQuery(q), tx);
             }
+            Wanted::UnifiedSearch => {
+                self.unified_search.insert(text);
+                let q = self.unified_search.text.clone();
+                let trimmed = q.trim();
+                let matched = if !trimmed.is_empty() {
+                    crate::parts::commands::match_commands(&self.mail, trimmed, 5)
+                } else {
+                    Vec::new()
+                };
+                let has_strong = matched.first().is_some_and(crate::parts::commands::MatchedCommand::is_strong);
+                let top_key = matched.first().map(|m| m.row_key.as_str());
+                self.mail.unified_chat.set_query(q.clone(), has_strong, false, top_key);
+                if !trimmed.is_empty() && !trimmed.starts_with('>') {
+                    self.mail.ai.ask(crate::mail::ai_state::AiReq::UnifiedSearch {
+                        query: trimmed.to_owned(),
+                        limit: 8,
+                    });
+                    self.pump();
+                }
+            }
+            Wanted::UnifiedChat => {
+                self.unified_chat.insert(text);
+                self.mail.unified_chat.chat_draft = self.unified_chat.text.clone();
+                self.mail.unified_chat.rev += 1;
+            }
             Wanted::Form(f) => self.accounts.form.edit(f).insert(text),
             Wanted::Rename => {
                 if let Some((_, e)) = &mut self.accounts.renaming {
@@ -6319,9 +6686,27 @@ fn typed(ev: &KeyEvent) -> Option<&str> {
     }
 }
 
+/// True when any segment in a Rune focus key path starts with `prefix`.
+fn focus_has_prefix(k: &str, prefix: &str) -> bool {
+    k.split('/').any(|seg| seg.starts_with(prefix))
+}
+
 /// The text fields whose typing keys stay theirs.
 pub(crate) fn typing(tx: &Tx) -> bool {
-    matches!(tx.focused(), Some(k) if k.ends_with(thread::REPLY_KEY) || k.ends_with(commands::INPUT_KEY) || k.ends_with(crate::shell::places::FIND_KEY) || k.ends_with(thread::FIND_FIELD_KEY) || k.ends_with(crate::parts::settings::SEARCH_KEY) || k.contains("account-field") || k == "rename-field" || crate::parts::compose::is_field(k))
+    matches!(
+        tx.focused(),
+        Some(k) if k.ends_with(thread::REPLY_KEY)
+            || k.ends_with(commands::INPUT_KEY)
+            || k.ends_with(crate::shell::places::FIND_KEY)
+            || k.ends_with(thread::FIND_FIELD_KEY)
+            || k.ends_with(crate::parts::settings::SEARCH_KEY)
+            || k.ends_with(crate::parts::unified_sidebar::SEARCH_INPUT_KEY)
+            || k.ends_with(crate::parts::unified_sidebar::CHAT_INPUT_KEY)
+            || focus_has_prefix(k, "ai-")
+            || k.contains("account-field")
+            || k == "rename-field"
+            || crate::parts::compose::is_field(k)
+    )
 }
 
 /// A file or picture dropped anywhere in the window (the root's handler; the composer's own
@@ -6387,6 +6772,8 @@ enum Holder {
     Composer(Option<ComposeField>),
     /// The search place's controls (its scope and Close): letters go to its field.
     Search,
+    /// The unified right-hand Search / Commands / AI Chat sidebar (`unified-*`).
+    Unified,
     App,
 }
 
@@ -6410,6 +6797,7 @@ fn holder(s: &App, tx: &Tx) -> Holder {
         // Or to one of its controls (Shift-Tab round to Discard, a recipient selected).
         None if moving => Holder::Composer(None),
         Some(k) if (k.starts_with("find-") || k.starts_with("chip-")) && s.mail.finder().is_some() => Holder::Search,
+        Some(k) if s.mail.unified_chat.open && focus_has_prefix(k, "unified-") => Holder::Unified,
         // The search place with nothing found: the list beside it shows no match, so its
         // keys (Return there moves them to it) act on nothing, rather than on the mailbox
         // behind the search.
@@ -6451,6 +6839,84 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
     if crate::native::on_ctrl_chord(s, ev, tx) {
+        return true;
+    }
+    // Aplos Unified Sidebar & Reader AI shortcuts (before single-key and legacy command handlers).
+    if !ev.mods.alt {
+        // Cmd+K -> open/focus Unified Sidebar in SearchAndCommands (toggle closed if already empty there).
+        if ev.is_command('k') && !ev.mods.shift {
+            if s.mail.unified_chat.open
+                && s.mail.unified_chat.mode == crate::mail::unified_chat::SidebarMode::SearchAndCommands
+                && s.mail.unified_chat.query.trim().is_empty()
+                && tx.focused().is_some_and(|k| k.ends_with(crate::parts::unified_sidebar::SEARCH_INPUT_KEY))
+            {
+                s.handle_unified_escape(tx);
+            } else {
+                s.send(Event::OpenUnifiedSearch, tx);
+            }
+            return true;
+        }
+        // Cmd+L or Cmd+Shift+K -> toggle/focus Unified Sidebar in AiChat mode.
+        if (ev.is_command('l') && !ev.mods.shift) || (ev.is_command('k') && ev.mods.shift) {
+            s.send(Event::ToggleAiChat, tx);
+            return true;
+        }
+        // Cmd+Shift+F -> always open Unified Sidebar Search.
+        if ev.is_command('f') && ev.mods.shift {
+            s.send(Event::OpenUnifiedSearch, tx);
+            return true;
+        }
+        // Cmd+F -> in-thread FindHere when reading a thread (switching Summary -> Full first),
+        // Unified Sidebar Search when in the list.
+        if ev.is_command('f') && !ev.mods.shift && *s.mail.overlay() == Overlay::None {
+            if matches!(s.mail.selection(), crate::mail::Selection::Reading { .. }) {
+                if let Some(key) = s.mail.open_key().cloned() {
+                    crate::parts::thread::summary::ensure_full(&key);
+                }
+                s.send(Event::FindHere, tx);
+            } else {
+                s.send(Event::OpenUnifiedSearch, tx);
+            }
+            return true;
+        }
+    }
+    // Esc inside Unified Sidebar runs non-destructive unwind ladder (never wipes chat transcript).
+    if ev.key == rune::Key::Escape
+        && s.mail.unified_chat.open
+        && tx.focused().is_some_and(|k| focus_has_prefix(k, "unified-"))
+    {
+        s.handle_unified_escape(tx);
+        return true;
+    }
+    if let Holder::Unified = holder(s, tx) {
+        if !(ev.mods.cmd || ev.key == rune::Key::Escape) {
+            return true;
+        }
+    }
+    // V in Reader (when not typing, no modifiers, no overlay): toggle Summary | Full cleanly (preserving S = Star in list).
+    if !typing(tx)
+        && *s.mail.overlay() == Overlay::None
+        && matches!(s.mail.selection(), crate::mail::Selection::Reading { focus: crate::mail::Focus::Reader, .. })
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("v"))
+        && let Some(key) = s.mail.open_key().cloned()
+        && crate::parts::thread::summary::has_summary(&s.mail, &key)
+    {
+        let show_composer = s.composer.draft.is_some();
+        let in_summary = crate::parts::thread::summary::is_summary(&s.mail, &key, show_composer);
+        let next = if in_summary {
+            crate::parts::thread::summary::ViewMode::Full
+        } else {
+            crate::parts::thread::summary::ViewMode::Summary
+        };
+        crate::parts::thread::summary::set_mode(&key, next);
+        s.triage_actions_tick(Some(tx));
+        s.pump();
+        tx.instant();
+        tx.wake_at(tx.clock());
         return true;
     }
     // Inside the composer no key of the list's or the reader's acts: ⌥⌘C or ⇧⌘C (B for Bcc)
@@ -6959,7 +7425,11 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     let started = Instant::now();
     let before = (s.mail.revisions(), s.accounts.revision);
+    let ai_before = (s.mail.ai.rev, s.mail.ai.triage_rev, s.mail.unified_chat.rev, crate::parts::thread::summary::mode_rev());
     let (changed, more) = s.drain(now, Some(tx));
+    s.triage_actions_tick(Some(tx));
+    let ai_changed = s.sync_ai_state(Some(tx));
+    s.pump();
     #[cfg(not(target_arch = "wasm32"))]
     let changed = control::tick(s, tx) | native_control::tick(s, tx) | changed;
     // A theme file changed: the frame draws it.
@@ -7153,6 +7623,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         && s.mail.list_focused()
         && !s.mail.searching()
         && s.composer.draft.is_none()
+        && !s.unified_search.focused
+        && !s.unified_chat.focused
         && tx.focused().is_none()
     {
         // The attachment browser over the list takes it instead (parts/browse.rs).
@@ -7333,7 +7805,14 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.place_reader(tx);
     // The sidebar coming or going: the window laid out again for this frame of it.
     let sliding = crate::parts::sidebar::step(&s.mail, now, tx);
-    changed || sliding || picture_landed || entered || reader || before != (s.mail.revisions(), s.accounts.revision)
+    changed
+        || ai_changed
+        || sliding
+        || picture_landed
+        || entered
+        || reader
+        || before != (s.mail.revisions(), s.accounts.revision)
+        || ai_before != (s.mail.ai.rev, s.mail.ai.triage_rev, s.mail.unified_chat.rev, crate::parts::thread::summary::mode_rev())
 }
 
 /// INBOX_FIXTURE_BROWSER: the folder a test's stand-in browser watches. Read only for fixture

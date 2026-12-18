@@ -1649,6 +1649,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         .fill(ground)
         .children((d.engine && c.later_open).then(|| later_row::<S>(k, mail, c)))
         .children(crate::parts::write::line::<S>(k, mail, c))
+        .children(ai_draft_line::<S>(k, mail, c))
         .children(crate::parts::snippets::offer::<S>(k, mail, c))
         .children(saved_over)
         // The tools quiet on the left (Attach, Send later where the account can hold one, the
@@ -2328,5 +2329,269 @@ pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: Reade
 /// "Draft", in the muted ink: a mark, not an alarm.
 pub fn draft_word(k: &Kit) -> El {
     text("Draft").key("draft-mark").font(weight(ty::META, 560.0)).color(theme::ink(k.dark).muted)
+}
+
+const AI_DRAFT_TONES: [(&str, &str); 3] = [
+    ("Concise", "concise"),
+    ("Warm", "warm"),
+    ("Direct", "direct"),
+];
+
+thread_local! {
+    /// Queued `(thread_key, instruction, tone)` AI draft request for Wave C to submit as
+    /// `AiReq::DraftReply`.
+    static PENDING_AI_DRAFT: std::cell::RefCell<Option<(inbox_api::Key, Option<String>, Option<String>)>> = const { std::cell::RefCell::new(None) };
+    /// Active tone selection for the currently displayed AI draft (`(thread_key, tone_slug)`).
+    static ACTIVE_AI_TONE: std::cell::RefCell<Option<(inbox_api::Key, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Queues an `AiReq::DraftReply` request for Wave C's `App` loop (or tone shift).
+pub fn queue_draft_req(key: inbox_api::Key, instruction: Option<String>, tone: Option<String>) {
+    if let Some(t) = &tone {
+        ACTIVE_AI_TONE.with_borrow_mut(|slot| {
+            *slot = Some((key.clone(), t.clone()));
+        });
+    }
+    PENDING_AI_DRAFT.with_borrow_mut(|slot| {
+        *slot = Some((key, instruction, tone));
+    });
+}
+
+/// Drains a pending AI draft request queued from the composer or bottom action rail.
+pub fn take_pending_draft_req() -> Option<(inbox_api::Key, Option<String>, Option<String>)> {
+    PENDING_AI_DRAFT.with_borrow_mut(std::mem::take)
+}
+
+/// Inserts `draft_text` cleanly above an untouched signature in a single `TextEdit::undo_group`
+/// step so `⌘Z` reverts the entire AI insertion at once.
+///
+/// Respects the Existing-Draft Collision Guard: when `force_replace` is `false` and the user has
+/// already typed words above the signature, leaves the body untouched and returns `false`.
+pub fn insert_ai_draft(c: &mut Composer, draft_text: &str, force_replace: bool) -> bool {
+    if c.draft.is_none() {
+        return false;
+    }
+    let clean = draft_text.trim_end_matches(['\r', '\n']);
+    if clean.trim().is_empty() {
+        return false;
+    }
+    let end = c.words_end();
+    if !force_replace && !c.body.text[..end].trim().is_empty() {
+        return false;
+    }
+    c.body.undo_group(|e| {
+        e.set_selection(0, end);
+        e.insert(clean);
+    });
+    c.body.set_caret(clean.len());
+    c.focus(Field::Body);
+    c.edited(Field::Body);
+    true
+}
+
+/// Subtle inline `"AI draft"` indicator and 1-click tone buttons (`Concise`, `Warm`, `Direct`)
+/// shown in `compose-foot` when `mail.ai.draft` arrives for the active reply thread (or while a
+/// tone shift was requested).
+fn ai_draft_line<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
+    let d = c.draft.as_ref()?;
+    let thread_key = d.thread_key()?;
+    let arrived = mail.ai.draft.as_ref().filter(|(dk, _)| *dk == thread_key).map(|(_, ad)| ad);
+    let pending = PENDING_AI_DRAFT.with_borrow(|p| p.as_ref().is_some_and(|(pk, _, _)| *pk == thread_key));
+    let active_tone = ACTIVE_AI_TONE.with_borrow(|t| t.as_ref().filter(|(tk, _)| *tk == thread_key).map(|(_, s)| s.clone()));
+
+    let draft = match arrived {
+        Some(ad) => Some(ad),
+        None if pending => None,
+        None => return None,
+    };
+
+    let i = theme::ink(k.dark);
+    if let Some(ad) = draft
+        && ad.text.trim().is_empty()
+        && let Some(problem) = ad.problem.as_deref()
+    {
+        let words = match problem {
+            "notConfigured" => "Configure an AI provider in Settings to draft replies.",
+            "budget" => "Daily AI token budget reached.",
+            _ => "Couldn't draft a reply right now.",
+        };
+        return Some(
+            row()
+                .key("compose-ai-draft-problem")
+                .role("status")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(words).font(ty::META).color(i.muted).wrap().shrink()),
+        );
+    }
+
+    let end = c.words_end().min(c.body.text.len());
+    let existing = c.body.text[..end].trim();
+    let draft_text = draft.map(|ad| ad.text.trim()).unwrap_or("");
+    let needs_insert = !draft_text.is_empty() && existing != draft_text;
+    let has_human_words = !existing.is_empty() && needs_insert;
+
+    let mut row_el = row()
+        .key("compose-ai-draft")
+        .role("group")
+        .label("AI draft")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+
+    if has_human_words {
+        let words = draft_text.to_owned();
+        let insert_btn = k.interactive(
+            row()
+                .key("compose-ai-insert")
+                .role("button")
+                .label("Insert AI draft")
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .fill(i.chosen)
+                .border(1.0, i.chosen_edge)
+                .hover(i.hover)
+                .press(i.pressed)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(text("Insert AI draft").font(ty::META).color(i.text).a11y_hidden())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let end = s
+                        .composer()
+                        .draft
+                        .as_ref()
+                        .map(|_| s.composer().words_end())
+                        .unwrap_or(0);
+                    let edit = s.compose_edit(Field::Body);
+                    edit.undo_group(|e| {
+                        e.set_selection(0, end);
+                        e.insert(&words);
+                    });
+                    edit.set_caret(words.len());
+                    s.compose_edited(Field::Body, tx);
+                    focus_field(s, Field::Body);
+                    tx.focus(BODY_KEY.to_owned(), true);
+                }),
+        );
+        row_el = row_el.child(insert_btn);
+    } else if !draft_text.is_empty() {
+        let mut badge = row()
+            .key("compose-ai-badge")
+            .h(22.0)
+            .px(7.0)
+            .gap(5.0)
+            .center_y()
+            .radius(theme::craft::KEYCAP)
+            .fill(i.well)
+            .border(1.0, i.rule)
+            .child(text("AI draft").font(ty::META).color(i.muted));
+        if let Some(model) = draft.and_then(|ad| ad.model.as_deref()).filter(|m| !m.is_empty()) {
+            badge = badge.child(text(model.to_owned()).font(ty::META).color(i.faint));
+        }
+        row_el = row_el.child(badge);
+    }
+
+    if pending {
+        row_el = row_el.child(
+            text("Drafting…")
+                .key("compose-ai-drafting")
+                .font(ty::META)
+                .color(i.muted)
+                .role("status"),
+        );
+    }
+
+    for (label, slug) in AI_DRAFT_TONES {
+        let chosen = active_tone.as_deref() == Some(slug);
+        let key_c = thread_key.clone();
+        let tone_slug = slug.to_owned();
+        let btn = k.interactive(
+            row()
+                .key(format!("compose-ai-tone-{slug}"))
+                .role("button")
+                .label(format!("Rewrite {label}"))
+                .help(tooltip::unless_touch(format!("Draft in a {slug} tone")))
+                .help_above()
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .fill(if chosen { i.chosen } else { rune::Color::TRANSPARENT })
+                .border(1.0, if chosen { i.chosen_edge } else { i.rule })
+                .hover(i.hover)
+                .press(i.pressed)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(
+                    text(label)
+                        .font(ty::META)
+                        .color(if chosen { i.text } else { i.muted })
+                        .a11y_hidden(),
+                )
+                .on_press_tx(move |_s: &mut S, _tx: &mut Tx| {
+                    queue_draft_req(key_c.clone(), None, Some(tone_slug.clone()));
+                }),
+        );
+        row_el = row_el.child(btn);
+    }
+
+    Some(row_el)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compose::{Draft, Fields};
+
+    fn test_composer_with_sig(sig: &str) -> Composer {
+        let mut c = Composer::new(None);
+        let body = sig.to_owned();
+        c.draft = Some(Draft {
+            id: "d1".into(),
+            account: "a1".into(),
+            server: inbox_api::DraftServer::Local,
+            other: None,
+            account_words: None,
+            mode: Mode::Reply,
+            thread: Some(("a1".into(), "c1".into())),
+            revision: 0,
+            fields: Fields {
+                signature: sig.to_owned(),
+                body: body.clone(),
+                ..Fields::default()
+            },
+            engine: false,
+            parent: None,
+            begun_in: None,
+        });
+        c.body.replace_text(body);
+        c
+    }
+
+    #[test]
+    fn insert_ai_draft_preserves_signature_and_supports_one_step_undo() {
+        let sig = "\n\n-- \nAlex";
+        let mut c = test_composer_with_sig(sig);
+        assert!(insert_ai_draft(&mut c, "Thanks, Thursday works for me.", false));
+        assert_eq!(c.body.text, "Thanks, Thursday works for me.\n\n-- \nAlex");
+
+        // Collision guard refuses to overwrite existing human words when force_replace is false.
+        assert!(!insert_ai_draft(&mut c, "Different reply", false));
+        assert_eq!(c.body.text, "Thanks, Thursday works for me.\n\n-- \nAlex");
+
+        // Explicit replace works and reverts in one undo step.
+        assert!(insert_ai_draft(&mut c, "Sounds great!", true));
+        assert_eq!(c.body.text, "Sounds great!\n\n-- \nAlex");
+        c.body.undo();
+        assert_eq!(c.body.text, "Thanks, Thursday works for me.\n\n-- \nAlex");
+    }
 }
 

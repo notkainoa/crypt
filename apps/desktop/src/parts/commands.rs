@@ -111,6 +111,138 @@ pub fn active_row_key(mail: &Mail, index: usize) -> String {
     row_keys(&commands).get(index).cloned().unwrap_or_else(|| row_key(index))
 }
 
+/// One scored match from [`match_commands`], shared between the command palette and the unified
+/// right-hand sidebar (`parts/unified_sidebar.rs`).
+#[derive(Clone, Debug)]
+pub struct MatchedCommand {
+    pub command: Command,
+    /// 4-tier fuzzy match rank:
+    /// - `0`: full label starts with query (exact / label prefix)
+    /// - `1`: word-start, alias-start, or initials prefix (strong command match)
+    /// - `2`: multi-word or substring containment (weak match — never auto-selected over Search)
+    /// - `3`: ordered subsequence (`>= 3` chars, weak match)
+    pub tier: u8,
+    /// Stable Rune-safe row key for key-based cursor tracking.
+    pub row_key: String,
+}
+
+impl MatchedCommand {
+    /// True for Tier-0/1 matches that deserve default highlight over keyword Search (Wave 4C P0).
+    pub fn is_strong(&self) -> bool {
+        self.tier <= 1
+    }
+}
+
+/// Lightweight alias keywords matching the desktop command catalog for fuzzy scoring.
+fn command_aliases(event: &Event) -> &'static str {
+    match event {
+        Event::Archive => "archive done",
+        Event::Unarchive => "unarchive move back inbox",
+        Event::Delete => "delete trash remove",
+        Event::ToggleStar => "star unstar favorite",
+        Event::ToggleRead => "read unread mark",
+        Event::OpenSettings | Event::OpenSettingsAt(_) => "settings preferences options config",
+        Event::ToggleShortcuts => "shortcuts hotkeys keys help",
+        Event::ToggleSidebar => "sidebar navigation panel",
+        Event::ToggleViewLayout => "split view zen layout",
+        Event::CheckMail => "sync refresh fetch check",
+        Event::Undo => "undo revert",
+        Event::Redo => "redo",
+        _ => "",
+    }
+}
+
+/// Scores a single command label/group/alias against `raw_query` using a 4-tier fuzzy matcher.
+/// Returns `Some(tier)` (`0..=3`) on match, or `None` if it does not match.
+pub fn score_command(group_name: &str, label: &str, aliases: &str, raw_query: &str) -> Option<u8> {
+    let q = raw_query.trim().trim_start_matches('>').trim();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let words: Vec<String> = q.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Some(0);
+    }
+    let first = words[0].as_str();
+    let typed = words.join(" ");
+    let label_lower = label.to_lowercase();
+    let hay = format!("{} {} {}", group_name.to_lowercase(), label_lower, aliases.to_lowercase());
+    let initials: String = label_lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter_map(|w| w.chars().next())
+        .collect();
+    let single_alpha = words.len() == 1 && first.chars().count() >= 2 && first.chars().all(char::is_alphabetic);
+
+    // Tier 0: full label starts with query
+    if label_lower.starts_with(&typed) {
+        return Some(0);
+    }
+
+    // Check word-all containment or initials match
+    let words_match = words.iter().all(|w| hay.contains(w.as_str()));
+    let initials_match = single_alpha && initials.starts_with(first);
+    if words_match || initials_match {
+        // Tier 1: word boundary in label, alias word start, or initials prefix
+        let label_word_start = label_lower
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|w| w.starts_with(first));
+        let alias_word_start = aliases.split_whitespace().any(|w| w.to_lowercase().starts_with(first));
+        if label_word_start || alias_word_start || initials_match {
+            return Some(1);
+        }
+        return Some(2);
+    }
+
+    // Tier 3: ordered subsequence for >= 3 char single-word query
+    if words.len() == 1 && first.chars().count() >= 3 {
+        let mut needle = first.chars().peekable();
+        for ch in label_lower.chars() {
+            if needle.peek() == Some(&ch) {
+                needle.next();
+            }
+        }
+        if needle.peek().is_none() {
+            return Some(3);
+        }
+    }
+
+    None
+}
+
+/// Reusable 4-tier fuzzy command matcher over [`Mail::commands`] (zero duplication of the catalog).
+///
+/// Strips an optional leading `'>'` prefix and returns up to `limit` matches sorted by
+/// `(tier, label length)`, each tagged with a unique Rune-safe `row_key`.
+pub fn match_commands(mail: &Mail, query: &str, limit: usize) -> Vec<MatchedCommand> {
+    let commands = mail.commands();
+    let q = query.trim().trim_start_matches('>').trim();
+    let mut scored: Vec<(u8, usize, usize, Command)> = Vec::new();
+    for (idx, cmd) in commands.into_iter().enumerate() {
+        if q.is_empty() {
+            scored.push((0, idx, cmd.label.chars().count(), cmd));
+            continue;
+        }
+        if let Some(tier) = score_command(cmd.group.name(), &cmd.label, command_aliases(&cmd.event), q) {
+            scored.push((tier, cmd.label.chars().count(), idx, cmd));
+        }
+    }
+    if !q.is_empty() {
+        scored.sort_by_key(|(tier, len, idx, _)| (*tier, *len, *idx));
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(tier, _, _, command)| {
+            let base = format!("unified-cmd-{}", command.label.replace('/', "_"));
+            let occ = seen.entry(base.clone()).or_insert(0);
+            let row_key = if *occ == 0 { base } else { format!("{base}-{}", *occ) };
+            *occ += 1;
+            MatchedCommand { command, tier, row_key }
+        })
+        .collect()
+}
+
 /// Unread conversations in a mailbox, for the "Go to" rows.
 fn unread_in(mail: &Mail, scope: &MailScope) -> usize {
     match scope {
@@ -421,4 +553,21 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
     let layer_el = col().key("command-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center();
     let layer_el = if morph { layer_el.transition(rune::Transition::none()) } else { layer_el.transition(crate::shell::turn::swoop()) };
     layer.push(layer_el.child(panel));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_command_four_tiers() {
+        assert_eq!(score_command("Mail", "Archive", "archive done", "arch"), Some(0));
+        assert_eq!(score_command("Mail", "Mark done", "archive done", "arch"), Some(1));
+        assert_eq!(score_command("App", "Keyboard shortcuts", "", "ks"), Some(1));
+        assert_eq!(score_command("Mail", "Move to folder", "", "older"), Some(2));
+        assert_eq!(score_command("App", "Settings", "", "stg"), Some(3));
+        assert_eq!(score_command("App", "Settings", "", "zzzz"), None);
+        // `>` prefix is stripped cleanly
+        assert_eq!(score_command("Mail", "Archive", "", ">arch"), Some(0));
+    }
 }

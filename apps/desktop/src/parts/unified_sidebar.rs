@@ -1,0 +1,2096 @@
+//! Unified right-hand Search (`Cmd+F`), Command Palette (`Cmd+K`), and Multi-Turn Streaming AI
+//! Chat Sidebar (`parts/unified_sidebar.rs`).
+//!
+//! Surface rules (AGENTS.md + Wave 4C P0 locks):
+//! - Opaque Tier-1 sibling tray (`380pt`, resizable `320..=520pt`) with `.fill(i.sidebar)` inside
+//!   the isolated `clip_rounded` layer — **ZERO `backdrop_blur`** so Rune's 4-blur cap and
+//!   `scroll_edge_fade` stay bloom-free.
+//! - Header & bottom chat composer sit as fixed siblings OUTSIDE the scroll container.
+//! - Multi-turn assistant prose renders with **`rune::rich`** (bold, inline code, bullet lists,
+//!   clickable inline `[n]` citations that open the cited thread beside the sidebar WITHOUT
+//!   stealing focus).
+//! - Deterministic `QueryIntent` highlight + stable `active_row_key` cursor + non-destructive
+//!   `Esc` unwind ladder + explicit confirmation cards for tainted/mutating `AiProposedAction`s.
+
+use std::ops::Range;
+
+use inbox_api::{
+    AiChatMessage, AiChatMessageStatus, AiChatRole, AiChatScope, AiCitation, AiProposedAction, ConfirmationPolicy, Key, SearchHit, SidebarBucket,
+};
+use inbox_core::MailScope;
+use rune::{El, Key as RuneKey, Link, LinkPaint, PopupItem, PopupMenu, ScrollSpec, Span, TextEdit, Tx, col, el, icon, rich, row, text};
+use rune_kit::{Kit, glyphs};
+
+use crate::host::Host;
+use crate::icons;
+use crate::mail::ai_state::AiReq;
+use crate::mail::unified_chat::{
+    DEFAULT_WIDTH_PT, EscOutcome, KEY_ASK_ROW, KEY_SEARCH_ROW, KEY_SHOW_ALL_ROW, QueryIntent, SidebarMode, SubmitMode, UnifiedSidebarState,
+    classify_query, default_row_key, email_row_key, sanitize_streaming_text,
+};
+use crate::mail::{Event, Item, Mail};
+use crate::parts::commands::{self, MatchedCommand};
+use crate::parts::keycap;
+use crate::theme::Craft as _;
+use crate::theme::{self, depth, ty, weight};
+
+/// Root element key for the unified right-hand sidebar (`Holder::Unified` matches `"unified-"`).
+pub const SIDEBAR_KEY: &str = "unified-ai-sidebar";
+/// Single-line Search & Commands input key (register in `app::typing` and `Wanted`).
+pub const SEARCH_INPUT_KEY: &str = "unified-search-input";
+/// Multi-line AI Chat composer input key (register in `app::typing` and `Wanted`).
+pub const CHAT_INPUT_KEY: &str = "unified-chat-input";
+/// Scroll container key for State 1/2 results.
+pub const SEARCH_SCROLL_KEY: &str = "unified-search-scroll";
+/// Scroll container key for State 3 chat transcript (`ScrollSpec { stick_bottom: true }`).
+pub const CHAT_SCROLL_KEY: &str = "unified-chat-scroll";
+/// Left-edge resize handle key.
+pub const RESIZE_KEY: &str = "unified-resize";
+
+const HEADER_H: f32 = 44.0;
+const HYBRID_CMD_LIMIT: usize = 5;
+const COMMANDS_ONLY_LIMIT: usize = 12;
+const HYBRID_MAIL_LIMIT: usize = 6;
+const UNIFIED_SEARCH_LIMIT: usize = 8;
+
+/// Host hooks required by the unified sidebar view (Wave C implements this on `App`).
+pub trait UnifiedHost: Host {
+    fn unified(&self) -> &UnifiedSidebarState;
+    fn unified_mut(&mut self) -> &mut UnifiedSidebarState;
+    fn unified_search_edit(&mut self) -> &mut TextEdit;
+    fn unified_chat_edit(&mut self) -> &mut TextEdit;
+    /// Enqueues an `AiReq` on `Mail::ai` and triggers `pump()`.
+    fn unified_ask(&mut self, req: AiReq, tx: &mut Tx);
+    /// Opens a cited conversation beside the sidebar WITHOUT stealing keyboard focus.
+    fn unified_open_citation(&mut self, key: Key, message_id: Option<String>, tx: &mut Tx);
+    /// Executes an explicitly confirmed AI proposed action (never auto-executed for tainted actions).
+    fn unified_execute_proposal(&mut self, proposal: AiProposedAction, tx: &mut Tx);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rich text (Markdown subset + inline `[n]` citation links) via `rune::rich`
+// ---------------------------------------------------------------------------------------------
+
+/// Parsed rich-text block ready for `rune::rich`: display string, styled spans, and clickable
+/// citation links (`(byte_range, citation_index_1based)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedRichProse {
+    pub text: String,
+    pub bold: Vec<Range<usize>>,
+    pub code: Vec<Range<usize>>,
+    pub citations: Vec<(Range<usize>, u8)>,
+}
+
+/// Parses lightweight Markdown (`**bold**`, `` `code` ``, bullet `- `/`• ` normalization) and
+/// inline `[n]` citation references into byte ranges suitable for `rune::rich`.
+pub fn parse_rich_prose(raw: &str) -> ParsedRichProse {
+    let mut out = String::with_capacity(raw.len());
+    let mut bold = Vec::new();
+    let mut code = Vec::new();
+    let mut citations = Vec::new();
+
+    for (line_idx, raw_line) in raw.lines().enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let line = if let Some(rest) = raw_line.strip_prefix("- ").or_else(|| raw_line.strip_prefix("* ")) {
+            out.push_str("• ");
+            rest
+        } else if let Some(rest) = raw_line.strip_prefix("### ").or_else(|| raw_line.strip_prefix("## ")).or_else(|| raw_line.strip_prefix("# ")) {
+            let start = out.len();
+            parse_inline_segment(rest, &mut out, &mut bold, &mut code, &mut citations);
+            if out.len() > start {
+                bold.push(start..out.len());
+            }
+            continue;
+        } else {
+            raw_line
+        };
+        parse_inline_segment(line, &mut out, &mut bold, &mut code, &mut citations);
+    }
+
+    ParsedRichProse { text: out, bold, code, citations }
+}
+
+fn parse_inline_segment(
+    src: &str,
+    out: &mut String,
+    bold: &mut Vec<Range<usize>>,
+    code: &mut Vec<Range<usize>>,
+    citations: &mut Vec<(Range<usize>, u8)>,
+) {
+    let bytes = src.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        // Inline `code`
+        if bytes[pos] == b'`'
+            && let Some(rel_end) = src[pos + 1..].find('`')
+            && rel_end > 0
+        {
+            let inner = &src[pos + 1..pos + 1 + rel_end];
+            let start = out.len();
+            out.push_str(inner);
+            code.push(start..out.len());
+            pos += rel_end + 2;
+            continue;
+        }
+        // **bold**
+        if bytes[pos] == b'*'
+            && pos + 1 < bytes.len()
+            && bytes[pos + 1] == b'*'
+            && let Some(rel_end) = src[pos + 2..].find("**")
+            && rel_end > 0
+        {
+            let inner = &src[pos + 2..pos + 2 + rel_end];
+            let start = out.len();
+            parse_inline_segment(inner, out, bold, code, citations);
+            if out.len() > start {
+                bold.push(start..out.len());
+            }
+            pos += rel_end + 4;
+            continue;
+        }
+        // Inline citation `[n]` (1..=99)
+        if bytes[pos] == b'['
+            && let Some(rel_end) = src[pos + 1..].find(']')
+            && rel_end > 0
+            && rel_end <= 2
+            && src[pos + 1..pos + 1 + rel_end].bytes().all(|b| b.is_ascii_digit())
+            && let Ok(num) = src[pos + 1..pos + 1 + rel_end].parse::<u8>()
+            && num > 0
+        {
+            let start = out.len();
+            out.push('[');
+            out.push_str(&src[pos + 1..pos + 1 + rel_end]);
+            out.push(']');
+            citations.push((start..out.len(), num));
+            pos += rel_end + 2;
+            continue;
+        }
+        // Ordinary UTF-8 char
+        if let Some(ch) = src[pos..].chars().next() {
+            out.push(ch);
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Renders assistant prose with `rune::rich` and clickable `[n]` citation links.
+fn rich_prose<S: UnifiedHost>(k: &Kit, key: String, raw: &str, citations: &[AiCitation]) -> El {
+    let i = theme::ink(k.dark);
+    let parsed = parse_rich_prose(raw);
+    let mut spans: Vec<Span> = Vec::new();
+    for r in &parsed.bold {
+        spans.push(Span::new(r.start, r.end).weight(620.0).color(i.text));
+    }
+    for r in &parsed.code {
+        spans.push(Span::new(r.start, r.end).mono().color(i.text).bg(i.chip, 2.0));
+    }
+    let mut active_links: Vec<(Range<usize>, String, AiCitation)> = Vec::new();
+    for (r, num) in &parsed.citations {
+        if let Some(cite) = citations.iter().find(|c| c.index == *num) {
+            spans.push(Span::new(r.start, r.end).mono().color(i.accent).bg(i.chip, 1.5));
+            active_links.push((r.clone(), format!("cite-{num}"), cite.clone()));
+        } else {
+            spans.push(Span::new(r.start, r.end).mono().color(i.muted));
+        }
+    }
+    let mut r_el = rich(parsed.text.clone(), spans)
+        .key(key)
+        .font(ty::UI)
+        .color(i.body)
+        .wrap()
+        .w_full()
+        .selectable(true);
+    for (range, id, _) in &active_links {
+        r_el = r_el.link(Link::new(range.clone(), id.clone()).hover(LinkPaint::new().underline(i.accent)));
+    }
+    if !active_links.is_empty() {
+        let map: Vec<(String, Key, Option<String>)> = active_links
+            .into_iter()
+            .map(|(_, id, c)| (id, c.thread_key, c.message_id))
+            .collect();
+        r_el = r_el.on_link(move |s: &mut S, id: &str, tx: &mut Tx| {
+            if let Some((_, thread_key, msg_id)) = map.iter().find(|(cid, _, _)| cid == id) {
+                s.unified_open_citation(thread_key.clone(), msg_id.clone(), tx);
+            }
+        });
+    }
+    r_el
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scope formatting & switcher
+// ---------------------------------------------------------------------------------------------
+
+fn scope_label(mail: &Mail, scope: &AiChatScope) -> String {
+    match scope {
+        AiChatScope::AllMail => "All mail".to_owned(),
+        AiChatScope::PinnedThread(k) => {
+            let subj = mail
+                .summary(k)
+                .map(|s| crate::words::subject(&s.facts.subject))
+                .unwrap_or_else(|| "Pinned thread".to_owned());
+            format!("Pinned: {}", truncate_chars(&subj, 26))
+        }
+        AiChatScope::FollowOpen(Some(k)) => {
+            let subj = mail
+                .summary(k)
+                .map(|s| crate::words::subject(&s.facts.subject))
+                .unwrap_or_else(|| "Open email".to_owned());
+            format!("Follow: {}", truncate_chars(&subj, 24))
+        }
+        AiChatScope::FollowOpen(None) => "Follow open email".to_owned(),
+        AiChatScope::Bucket(b) => b.label().to_owned(),
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
+    }
+}
+
+fn scope_chip<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState, key: &str) -> El {
+    let i = theme::ink(k.dark);
+    let label = scope_label(mail, &state.scope);
+    let open_key = mail.shown_key().cloned();
+    let chip_key = key.to_owned();
+    let scope_now = state.scope.clone();
+    let btn = row()
+        .key(chip_key.clone())
+        .role("button")
+        .label(format!("Chat scope: {label}"))
+        .h(26.0)
+        .px(9.0)
+        .gap(5.0)
+        .center_y()
+        .radius(13.0)
+        .fill(i.chip)
+        .border(1.0, i.rule)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .cursor(rune::Cursor::Pointer)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(match scope_now {
+            AiChatScope::PinnedThread(_) => i.accent,
+            AiChatScope::FollowOpen(_) => i.text,
+            _ => i.muted,
+        }).a11y_hidden())
+        .child(text(label).font(ty::META).color(i.text).truncate().max_w(210.0).a11y_hidden())
+        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(i.muted).a11y_hidden())
+        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            let mut menu = PopupMenu::new();
+            if open_key.is_some() {
+                menu = menu.item(
+                    PopupItem::new("pinned", "Pinned thread")
+                        .checked(matches!(scope_now, AiChatScope::PinnedThread(_))),
+                );
+            }
+            menu = menu
+                .item(
+                    PopupItem::new("follow", "Follow open email")
+                        .checked(matches!(scope_now, AiChatScope::FollowOpen(_))),
+                )
+                .item(PopupItem::new("all", "All mail").checked(matches!(scope_now, AiChatScope::AllMail)))
+                .item(
+                    PopupItem::new("bucket-records", "Receipts & Records")
+                        .checked(matches!(scope_now, AiChatScope::Bucket(SidebarBucket::ReceiptsRecords))),
+                )
+                .item(
+                    PopupItem::new("bucket-newsletters", "Newsletters")
+                        .checked(matches!(scope_now, AiChatScope::Bucket(SidebarBucket::Newsletters))),
+                );
+            let open_key = open_key.clone();
+            tx.popup_menu(menu, &chip_key, move |s: &mut S, picked, _tx| {
+                let Some(id) = picked else { return };
+                let next = match id {
+                    "pinned" => open_key.clone().map_or(AiChatScope::AllMail, AiChatScope::PinnedThread),
+                    "follow" => AiChatScope::FollowOpen(open_key.clone()),
+                    "all" => AiChatScope::AllMail,
+                    "bucket-records" => AiChatScope::Bucket(SidebarBucket::ReceiptsRecords),
+                    "bucket-newsletters" => AiChatScope::Bucket(SidebarBucket::Newsletters),
+                    _ => return,
+                };
+                let st = s.unified_mut();
+                st.scope = next;
+                st.scope_suggestion = None;
+                st.rev += 1;
+            });
+        });
+    k.interactive(btn)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Actions & Submission helpers
+// ---------------------------------------------------------------------------------------------
+
+fn submit_chat_prompt<S: UnifiedHost>(s: &mut S, prompt: String, tx: &mut Tx) {
+    let trimmed = prompt.trim().to_owned();
+    if trimmed.is_empty() {
+        return;
+    }
+    if s.unified().is_streaming() {
+        let st = s.unified_mut();
+        st.queued_followup = Some(trimmed);
+        st.chat_draft.clear();
+        st.rev += 1;
+        *s.unified_chat_edit() = TextEdit::new("");
+        return;
+    }
+    let now_ms = s.mail().clock().now_ms;
+    let req = s.unified_mut().begin_user_turn(trimmed, now_ms);
+    s.unified_mut().chat_draft.clear();
+    *s.unified_chat_edit() = TextEdit::new("");
+    s.unified_chat_edit().focused = true;
+    s.unified_ask(AiReq::ChatSend(req), tx);
+    tx.focus_when_shown(CHAT_INPUT_KEY, false);
+}
+
+fn execute_search_submit<S: UnifiedHost>(
+    s: &mut S,
+    mode: SubmitMode,
+    matched_cmds: &[MatchedCommand],
+    mail_hits: &[SearchHit],
+    tx: &mut Tx,
+) {
+    let query = s.unified().query.trim().to_owned();
+    if query.is_empty() {
+        return;
+    }
+    match mode {
+        SubmitMode::ForceAskAi => {
+            let clean = query.trim_start_matches('>').trim().to_owned();
+            if !clean.is_empty() {
+                submit_chat_prompt(s, clean, tx);
+            }
+            return;
+        }
+        SubmitMode::ForceSearch => {
+            let clean = query.trim_start_matches('>').trim().to_owned();
+            if !clean.is_empty() {
+                s.unified_mut().record_search(&clean);
+                s.send(Event::FindWith(clean), tx);
+            }
+            return;
+        }
+        SubmitMode::Default => {}
+    }
+
+    let has_strong = matched_cmds.first().is_some_and(MatchedCommand::is_strong);
+    let zero_hits = mail_hits.is_empty() && s.mail().ai.search.as_ref().is_some_and(|(q, _)| q == &query);
+    let top_cmd_key = matched_cmds.first().map(|m| m.row_key.as_str());
+    let target_key = s
+        .unified()
+        .active_row_key
+        .clone()
+        .or_else(|| default_row_key(classify_query(&query, has_strong, zero_hits), top_cmd_key));
+
+    let Some(key) = target_key else { return };
+
+    if key == KEY_ASK_ROW {
+        let clean = query.trim_start_matches('>').trim().to_owned();
+        if !clean.is_empty() {
+            submit_chat_prompt(s, clean, tx);
+        }
+    } else if key == KEY_SEARCH_ROW || key == KEY_SHOW_ALL_ROW {
+        s.unified_mut().record_search(&query);
+        s.send(Event::FindWith(query), tx);
+    } else if let Some(cmd) = matched_cmds.iter().find(|m| m.row_key == key) {
+        s.send(cmd.command.event.clone(), tx);
+    } else if let Some(hit) = mail_hits.iter().find(|h| email_row_key(&h.row.key) == key) {
+        s.unified_mut().record_search(&query);
+        s.send(Event::Activate(Item::Thread(hit.row.key.clone())), tx);
+    } else {
+        // Fallback: re-apply deterministic default, never execute an arbitrary index.
+        let intent = classify_query(&query, has_strong, zero_hits);
+        match intent {
+            QueryIntent::AskAi => submit_chat_prompt(s, query, tx),
+            QueryIntent::CommandsOnly | QueryIntent::CommandMatch => {
+                if let Some(cmd) = matched_cmds.first() {
+                    s.send(cmd.command.event.clone(), tx);
+                }
+            }
+            _ => {
+                s.unified_mut().record_search(&query);
+                s.send(Event::FindWith(query), tx);
+            }
+        }
+    }
+}
+
+fn dispatch_escape<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
+    match s.unified_mut().handle_escape() {
+        EscOutcome::DismissedPopover => {}
+        EscOutcome::CancelStream { run_id } => {
+            s.unified_ask(AiReq::ChatCancel { run_id }, tx);
+        }
+        EscOutcome::ClearDraft => {
+            *s.unified_chat_edit() = TextEdit::new("");
+        }
+        EscOutcome::ClearQuery => {
+            *s.unified_search_edit() = TextEdit::new("");
+        }
+        EscOutcome::ReturnFocusToMail | EscOutcome::CloseSidebar => {
+            tx.focus(crate::parts::list::KEY, false);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small UI primitives
+// ---------------------------------------------------------------------------------------------
+
+fn icon_btn<S: UnifiedHost>(
+    k: &Kit,
+    key: &str,
+    glyph: &'static rune::Icon,
+    label: &str,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .help(label.to_owned())
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(glyph, 14.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(on_press);
+    k.interactive(b)
+}
+
+fn section_heading(k: &Kit, key: &str, title: &str, trailing: Option<El>) -> El {
+    let i = theme::ink(k.dark);
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .pt(12.0)
+        .pb(4.0)
+        .px(10.0)
+        .center_y()
+        .justify_between()
+        .child(text(title.to_owned()).font(ty::HEADING).color(i.faint))
+        .children(trailing)
+}
+
+fn small_badge(k: &Kit, label: &str, accent: bool) -> El {
+    let i = theme::ink(k.dark);
+    row()
+        .h(19.0)
+        .px(6.0)
+        .center()
+        .radius(5.0)
+        .fill(i.chip)
+        .border(1.0, if accent { i.accent.alpha(0.35) } else { i.rule })
+        .child(
+            text(label.to_owned())
+                .font(ty::KEY)
+                .color(if accent { i.accent } else { i.muted })
+                .a11y_hidden(),
+        )
+}
+
+// ---------------------------------------------------------------------------------------------
+// State 1 & 2: Search & Commands header + body
+// ---------------------------------------------------------------------------------------------
+
+fn search_header<S: UnifiedHost>(
+    k: &Kit,
+    state: &UnifiedSidebarState,
+    search_edit: &TextEdit,
+    matched_cmds: Vec<MatchedCommand>,
+    mail_hits: Vec<SearchHit>,
+    visible_keys: Vec<String>,
+) -> El {
+    let i = theme::ink(k.dark);
+    let has_query = !state.query.is_empty();
+    let cmds_for_key = matched_cmds;
+    let hits_for_key = mail_hits;
+    let keys_for_nav = visible_keys;
+
+    let input = rune::text_input(search_edit, ty::UI)
+        .key(SEARCH_INPUT_KEY)
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .color(i.text)
+        .placeholder("Search mail, commands, or ask AI…", i.faint)
+        .caret(i.text, k.selection())
+        .label("Search mail, commands, or ask AI")
+        .on_edit(|s: &mut S| s.unified_search_edit())
+        .on_input_change(|s: &mut S, tx: &mut Tx| {
+            let text = s.unified_search_edit().text.clone();
+            let trimmed = text.trim().to_owned();
+            let cmds = commands::match_commands(s.mail(), &trimmed, HYBRID_CMD_LIMIT);
+            let has_strong = cmds.first().is_some_and(MatchedCommand::is_strong);
+            let top_key = cmds.first().map(|m| m.row_key.clone());
+            s.unified_mut().set_query(text, has_strong, false, top_key.as_deref());
+            if !trimmed.is_empty() && !trimmed.starts_with('>') {
+                s.unified_ask(
+                    AiReq::UnifiedSearch {
+                        query: trimmed,
+                        limit: UNIFIED_SEARCH_LIMIT,
+                    },
+                    tx,
+                );
+            }
+        })
+        .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if s.unified_search_edit().is_composing() {
+                return true;
+            }
+            if tx.key_repeat() && matches!(ev.key, RuneKey::Enter | RuneKey::Escape) {
+                return true;
+            }
+            match ev.key {
+                RuneKey::Escape => {
+                    dispatch_escape(s, tx);
+                    true
+                }
+                RuneKey::Enter => {
+                    let submit_mode = if ev.mods.cmd {
+                        SubmitMode::ForceAskAi
+                    } else if ev.mods.shift {
+                        SubmitMode::ForceSearch
+                    } else {
+                        SubmitMode::Default
+                    };
+                    execute_search_submit(s, submit_mode, &cmds_for_key, &hits_for_key, tx);
+                    true
+                }
+                RuneKey::Down => {
+                    s.unified_mut().move_selection(&keys_for_nav, 1);
+                    if let Some(k) = s.unified().active_row_key.clone() {
+                        tx.scroll_into_view_in(SEARCH_SCROLL_KEY, k);
+                    }
+                    true
+                }
+                RuneKey::Up => {
+                    s.unified_mut().move_selection(&keys_for_nav, -1);
+                    if let Some(k) = s.unified().active_row_key.clone() {
+                        tx.scroll_into_view_in(SEARCH_SCROLL_KEY, k);
+                    }
+                    true
+                }
+                RuneKey::Tab if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl => {
+                    let delta = if ev.mods.shift { -1 } else { 1 };
+                    s.unified_mut().move_selection(&keys_for_nav, delta);
+                    if let Some(k) = s.unified().active_row_key.clone() {
+                        tx.scroll_into_view_in(SEARCH_SCROLL_KEY, k);
+                    }
+                    true
+                }
+                #[cfg(target_os = "macos")]
+                RuneKey::Text(ref t) if ev.mods.ctrl && !ev.mods.cmd && (t == "n" || t == "p") => {
+                    let delta = if t == "n" { 1 } else { -1 };
+                    s.unified_mut().move_selection(&keys_for_nav, delta);
+                    if let Some(k) = s.unified().active_row_key.clone() {
+                        tx.scroll_into_view_in(SEARCH_SCROLL_KEY, k);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+
+    let clear_btn = has_query.then(|| {
+        icon_btn::<S>(k, "unified-search-clear", &icons::CLOSE, "Clear search", |s, tx| {
+            *s.unified_search_edit() = TextEdit::new("");
+            s.unified_mut().set_query(String::new(), false, false, None);
+            tx.focus(SEARCH_INPUT_KEY, true);
+        })
+    });
+
+    let well = theme::craft::well(
+        row()
+            .key("unified-search-well")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(32.0)
+            .pl(9.0)
+            .pr(4.0)
+            .gap(6.0)
+            .center_y()
+            .radius(theme::craft::WELL)
+            .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
+            .child(input)
+            .children(clear_btn),
+        k.dark,
+    );
+
+    let close = icon_btn::<S>(k, "unified-close", &icons::CLOSE, "Close sidebar", |s, tx| {
+        s.unified_mut().open = false;
+        s.unified_mut().rev += 1;
+        tx.focus(crate::parts::list::KEY, false);
+    });
+
+    row()
+        .key("unified-header-search")
+        .w_full()
+        .h(HEADER_H)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .child(well)
+        .child(close)
+}
+
+/// State 1: Starter / Empty view with scope chip, 3 context-aware prompts, quick commands,
+/// recent searches, and recent AI chat sessions.
+fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState) -> El {
+    let i = theme::ink(k.dark);
+    let mut out = col().key("unified-starter").w_full().px(8.0).pb(16.0).gap(4.0);
+
+    // Explicit scope row
+    out = out.child(
+        row()
+            .key("unified-starter-scope")
+            .w_full()
+            .px(6.0)
+            .pt(8.0)
+            .pb(4.0)
+            .center_y()
+            .justify_between()
+            .child(scope_chip::<S>(k, mail, state, "unified-scope-starter"))
+            .children(state.has_chat_history().then(|| {
+                let resume = row()
+                    .key("unified-resume-chat")
+                    .role("button")
+                    .label("Resume chat")
+                    .h(26.0)
+                    .px(9.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(7.0)
+                    .craft_key(k.dark)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(text("Resume chat").font(ty::META).color(i.text).a11y_hidden())
+                    .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(i.muted).a11y_hidden())
+                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        s.unified_mut().resume_chat();
+                        tx.focus(CHAT_INPUT_KEY, false);
+                    });
+                k.interactive(resume)
+            })),
+    );
+
+    // 3 context-aware starter prompts
+    let prompts: [&str; 3] = if mail.shown_key().is_some() {
+        [
+            "Summarize key decisions in this thread",
+            "Draft a concise reply",
+            "List open questions and deadlines",
+        ]
+    } else {
+        [
+            "What needs my reply today?",
+            "Find receipts and invoices from this month",
+            "Summarize my unread newsletters",
+        ]
+    };
+
+    out = out.child(section_heading(k, "unified-sec-prompts", "Ask about your mail", None));
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let p = (*prompt).to_owned();
+        let row_el = row()
+            .key(format!("unified-starter-prompt-{idx}"))
+            .role("button")
+            .label(p.clone())
+            .w_full()
+            .min_h(36.0)
+            .px(10.0)
+            .py(7.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .fill(i.page)
+            .border(1.0, i.rule)
+            .focusable(true)
+            .focus_ring(2.0, 0.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(p.clone()).font(ty::UI).color(i.text).wrap().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+            .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(i.faint).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| submit_chat_prompt(s, p.clone(), tx));
+        out = out.child(k.interactive(row_el));
+    }
+
+    // Quick commands (context-free only per Wave 4C §11.1)
+    out = out.child(section_heading(k, "unified-sec-quick", "Quick commands", None));
+    let quick: [(&str, &str, &rune::Icon, Event); 4] = [
+        ("quick-compose", "New message", &icons::COMPOSE, Event::Compose(crate::compose::Mode::New)),
+        (
+            "quick-records",
+            "Receipts & Records",
+            &icons::TRAY,
+            Event::SetScope(MailScope::Mailbox(inbox_core::model::MailboxId::new(SidebarBucket::ReceiptsRecords.scope_str()))),
+        ),
+        (
+            "quick-newsletters",
+            "Newsletters",
+            &icons::ENVELOPE_OPEN,
+            Event::SetScope(MailScope::Mailbox(inbox_core::model::MailboxId::new(SidebarBucket::Newsletters.scope_str()))),
+        ),
+        ("quick-ai-settings", "Settings › AI", &icons::SLIDERS, Event::OpenSettingsAt("ai-heading")),
+    ];
+    for (qkey, label, glyph, event) in quick {
+        let ev = event;
+        let r = row()
+            .key(format!("unified-{qkey}"))
+            .role("button")
+            .label(label)
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .gap(9.0)
+            .center_y()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, 0.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(glyph, 14.0).color(i.muted).a11y_hidden())
+            .child(text(label).font(ty::UI).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(ev.clone(), tx));
+        out = out.child(k.interactive(r));
+    }
+
+    // Recent searches (at most 3, separate from sessions per Wave 4C §11.2)
+    if !state.recent_searches.is_empty() {
+        out = out.child(section_heading(k, "unified-sec-recents", "Recent searches", None));
+        for (idx, q) in state.recent_searches.iter().take(3).enumerate() {
+            let query = q.clone();
+            let r = row()
+                .key(format!("unified-recent-search-{idx}"))
+                .role("button")
+                .label(format!("Search {query}"))
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, i.accent)
+                .hover(i.hover)
+                .press(i.pressed)
+                .cursor(rune::Cursor::Pointer)
+                .child(icon(&glyphs::SEARCH, 13.0).color(i.faint).a11y_hidden())
+                .child(text(query.clone()).font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    *s.unified_search_edit() = TextEdit::new(&query);
+                    let cmds = commands::match_commands(s.mail(), &query, HYBRID_CMD_LIMIT);
+                    let has_strong = cmds.first().is_some_and(MatchedCommand::is_strong);
+                    let top_key = cmds.first().map(|m| m.row_key.clone());
+                    s.unified_mut().set_query(query.clone(), has_strong, false, top_key.as_deref());
+                    s.unified_ask(AiReq::UnifiedSearch { query: query.clone(), limit: UNIFIED_SEARCH_LIMIT }, tx);
+                    tx.focus(SEARCH_INPUT_KEY, true);
+                });
+            out = out.child(k.interactive(r));
+        }
+    }
+
+    // Recent AI chat sessions
+    let sessions = if !state.sessions.is_empty() {
+        state.sessions.as_slice()
+    } else {
+        mail.ai.sessions.as_deref().unwrap_or(&[])
+    };
+    if !sessions.is_empty() {
+        out = out.child(section_heading(k, "unified-sec-sessions", "Recent chats", None));
+        for sess in sessions.iter().take(4) {
+            let sid = sess.id.clone();
+            let title = if sess.title.trim().is_empty() { "Untitled chat".to_owned() } else { sess.title.clone() };
+            let r = row()
+                .key(format!("unified-session-{}", sid.replace('/', "_")))
+                .role("button")
+                .label(title.clone())
+                .w_full()
+                .min_h(40.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, i.accent)
+                .hover(i.hover)
+                .press(i.pressed)
+                .cursor(rune::Cursor::Pointer)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(text(title).font(ty::UI_MEDIUM).color(i.text).truncate().a11y_hidden())
+                        .children((!sess.preview.is_empty()).then(|| {
+                            text(sess.preview.clone()).font(ty::META).color(i.muted).truncate().a11y_hidden()
+                        })),
+                )
+                .child(text(format!("{}", sess.message_count)).font(ty::META).color(i.faint).a11y_hidden())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    s.unified_mut().active_session_id = Some(sid.clone());
+                    s.unified_mut().mode = SidebarMode::AiChat;
+                    s.unified_mut().rev += 1;
+                    s.unified_ask(AiReq::ChatLoad { session_id: sid.clone() }, tx);
+                });
+            out = out.child(k.interactive(r));
+        }
+    }
+
+    out
+}
+
+/// State 2: Live hybrid typing view — simultaneous Ask AI, Search, Commands, and Live Matching Emails.
+fn hybrid_body<S: UnifiedHost>(
+    k: &Kit,
+    mail: &Mail,
+    state: &UnifiedSidebarState,
+    matched_cmds: &[MatchedCommand],
+    mail_hits: &[SearchHit],
+    total_hits: usize,
+    active_key: Option<&str>,
+) -> El {
+    let i = theme::ink(k.dark);
+    let q = state.query.trim();
+    let commands_only = q.starts_with('>');
+    let mut out = col()
+        .key("unified-hybrid")
+        .role("listbox")
+        .label("Search and command results")
+        .w_full()
+        .px(8.0)
+        .pb(16.0)
+        .gap(2.0)
+        .motion(theme::motion::INSTANT);
+
+    if !commands_only {
+        // Search trigger row (always visible with ⇧↵ keycap)
+        let search_active = active_key == Some(KEY_SEARCH_ROW);
+        let q_for_search = q.to_owned();
+        let count_hint = (total_hits > 0).then(|| {
+            text(if total_hits == 1 { "1 result".to_owned() } else { format!("{total_hits} results") })
+                .font(ty::META)
+                .color(i.faint)
+                .a11y_hidden()
+        });
+        let mut search_row = row()
+            .key(KEY_SEARCH_ROW)
+            .role("option")
+            .label(format!("Search mail for {q}"))
+            .w_full()
+            .h(40.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .hover(i.hover)
+            .press(i.pressed)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&glyphs::SEARCH, 14.0).color(if search_active { i.text } else { i.muted }).a11y_hidden())
+            .child(
+                text(format!("Search mail for “{q}”"))
+                    .font(if search_active { ty::UI_MEDIUM } else { ty::UI })
+                    .color(if search_active { i.text } else { i.muted })
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            )
+            .children(count_hint)
+            .children((!theme::frame::touch()).then(|| keycap::chip(k, "⇧↵")))
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.unified_mut().record_search(&q_for_search);
+                s.send(Event::FindWith(q_for_search.clone()), tx);
+            });
+        if search_active {
+            search_row = theme::craft::lift(search_row, k.dark, i.cursor);
+        }
+        out = out.child(k.interactive(search_row));
+
+        // Ask AI trigger row (always visible with ⌘↵ keycap)
+        let ask_active = active_key == Some(KEY_ASK_ROW);
+        let q_for_ask = q.to_owned();
+        let mut ask_row = row()
+            .key(KEY_ASK_ROW)
+            .role("option")
+            .label(format!("Ask AI {q}"))
+            .w_full()
+            .h(40.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .hover(i.hover)
+            .press(i.pressed)
+            .cursor(rune::Cursor::Pointer)
+            .child(
+                text(if ask_active { "↵" } else { "→" })
+                    .font(ty::UI_MEDIUM)
+                    .color(if ask_active { i.accent } else { i.muted })
+                    .a11y_hidden(),
+            )
+            .child(
+                text(format!("Ask “{q}”"))
+                    .font(if ask_active { ty::UI_MEDIUM } else { ty::UI })
+                    .color(if ask_active { i.text } else { i.muted })
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            )
+            .children((!theme::frame::touch()).then(|| keycap::chip(k, "⌘↵")))
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| submit_chat_prompt(s, q_for_ask.clone(), tx));
+        if ask_active {
+            ask_row = theme::craft::lift(ask_row, k.dark, i.cursor);
+        }
+        out = out.child(k.interactive(ask_row));
+    }
+
+    // Matching Commands section
+    if !matched_cmds.is_empty() {
+        out = out.child(section_heading(
+            k,
+            "unified-sec-commands",
+            if commands_only { "Commands" } else { "Commands" },
+            None,
+        ));
+        for m in matched_cmds {
+            let active = active_key == Some(m.row_key.as_str());
+            let ev = m.command.event.clone();
+            let mut caps_el: Option<El> = None;
+            if !theme::frame::touch() {
+                if let Some(chord) = m.command.chord {
+                    let mut r = row().gap(3.0).center_y().a11y_hidden();
+                    for part in chord.split(' ') {
+                        r = r.child(keycap::chip(k, part));
+                    }
+                    caps_el = Some(r);
+                } else if let Some(hk) = m.command.keys.first() {
+                    let mut r = row().gap(3.0).center_y().a11y_hidden();
+                    for cap in crate::keys::keycaps(hk) {
+                        r = r.child(keycap::chip(k, &cap));
+                    }
+                    caps_el = Some(r);
+                }
+            }
+            let mut cmd_row = row()
+                .key(m.row_key.clone())
+                .role("option")
+                .label(m.command.label.clone())
+                .w_full()
+                .h(38.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .hover(i.hover)
+                .press(i.pressed)
+                .cursor(rune::Cursor::Pointer)
+                .child(
+                    text(m.command.label.clone())
+                        .font(if active { ty::UI_MEDIUM } else { ty::UI })
+                        .color(if active { i.text } else { i.muted })
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+                .children(caps_el)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(ev.clone(), tx));
+            if active {
+                cmd_row = theme::craft::lift(cmd_row, k.dark, i.cursor);
+            }
+            out = out.child(k.interactive(cmd_row));
+        }
+    }
+
+    // Live Matching Emails section (from `mail.ai.search`)
+    if !commands_only {
+        if !mail_hits.is_empty() {
+            let show_all_hdr = (total_hits > mail_hits.len()).then(|| {
+                let q_all = q.to_owned();
+                let link_btn = row()
+                    .key("unified-mail-show-all-hdr")
+                    .role("button")
+                    .label("Show all matching emails")
+                    .px(6.0)
+                    .h(22.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(i.hover)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(text(format!("Show all {total_hits}")).font(ty::META).color(i.accent).a11y_hidden())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.unified_mut().record_search(&q_all);
+                        s.send(Event::FindWith(q_all.clone()), tx);
+                    });
+                k.interactive(link_btn)
+            });
+            out = out.child(section_heading(
+                k,
+                "unified-sec-mail",
+                &format!("Matching mail · {total_hits}"),
+                show_all_hdr,
+            ));
+
+            for hit in mail_hits {
+                let rk = email_row_key(&hit.row.key);
+                let active = active_key == Some(rk.as_str());
+                let sender = if !hit.row.lead.is_empty() {
+                    hit.row.lead.clone()
+                } else {
+                    hit.row.facts.sender.clone()
+                };
+                let subject = crate::words::subject(&hit.row.facts.subject);
+                let date = mail.clock().list_date(hit.row.facts.date);
+                let snippet = hit
+                    .row
+                    .triage
+                    .as_ref()
+                    .and_then(|t| t.short_summary.clone())
+                    .or_else(|| hit.matches.body.as_ref().map(|e| e.text.clone()))
+                    .unwrap_or_else(|| hit.row.facts.preview.clone());
+                let bucket_label = hit.row.triage.as_ref().map(|t| match t.section {
+                    Some(sec) => sec.label(),
+                    None => t.bucket.label(),
+                });
+                let key_for_open = hit.row.key.clone();
+                let q_rec = q.to_owned();
+
+                let mut mail_row = col()
+                    .key(rk)
+                    .role("option")
+                    .label(format!("{sender}, {subject}, {date}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(2.0)
+                    .radius(8.0)
+                    .hover(i.hover)
+                    .press(i.pressed)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .children(hit.row.facts.unread.then(|| el().size(6.0, 6.0).radius(3.0).fill(i.accent).a11y_hidden()))
+                            .child(
+                                text(sender)
+                                    .font(weight(ty::UI, if hit.row.facts.unread { 620.0 } else { 520.0 }))
+                                    .color(i.text)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .a11y_hidden(),
+                            )
+                            .children(bucket_label.map(|b| small_badge(k, b, false)))
+                            .child(text(date).font(ty::META).color(i.faint).a11y_hidden()),
+                    )
+                    .child(
+                        text(subject)
+                            .font(ty::UI)
+                            .color(if active { i.text } else { i.body })
+                            .truncate()
+                            .w_full()
+                            .a11y_hidden(),
+                    )
+                    .children((!snippet.trim().is_empty()).then(|| {
+                        text(snippet)
+                            .font(ty::META)
+                            .color(i.muted)
+                            .truncate()
+                            .w_full()
+                            .a11y_hidden()
+                    }))
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.unified_mut().record_search(&q_rec);
+                        s.send(Event::Activate(Item::Thread(key_for_open.clone())), tx);
+                    });
+                if active {
+                    mail_row = theme::craft::lift(mail_row, k.dark, i.cursor);
+                }
+                out = out.child(k.interactive(mail_row));
+            }
+        } else if mail.ai.search.as_ref().is_some_and(|(sq, _)| sq == q) {
+            out = out.child(
+                row()
+                    .key("unified-no-hits")
+                    .w_full()
+                    .px(10.0)
+                    .py(12.0)
+                    .child(
+                        text(format!("No mail matches “{q}”. Press ⌘↵ to ask AI instead."))
+                            .font(ty::META)
+                            .color(i.muted)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// State 3: Header-Morph Multi-Turn AI Chat
+// ---------------------------------------------------------------------------------------------
+
+fn chat_header<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState) -> El {
+    let i = theme::ink(k.dark);
+    let title = state.session_title();
+
+    // Back to Search & Commands (1 click without destroying transcript!)
+    let back_btn = row()
+        .key("unified-chat-back")
+        .role("button")
+        .label("Search and commands")
+        .help("Search and commands")
+        .h(28.0)
+        .px(7.0)
+        .gap(4.0)
+        .center_y()
+        .radius(7.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::BACK, 13.0).color(i.muted).a11y_hidden())
+        .child(text("Search").font(ty::META).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+            s.unified_mut().switch_to_search();
+            tx.focus(SEARCH_INPUT_KEY, true);
+        });
+
+    let title_btn = row()
+        .key("unified-chat-title")
+        .role("button")
+        .label(format!("Chat session: {title}"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(28.0)
+        .px(6.0)
+        .gap(4.0)
+        .center_y()
+        .radius(7.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(title).font(ty::UI_MEDIUM).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
+        .child(icon(&icons::CHEVRON_DOWN, 11.0).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+            let next = !s.unified().history_open;
+            s.unified_mut().history_open = next;
+            s.unified_mut().rev += 1;
+            if next {
+                s.unified_ask(AiReq::ChatSessions, tx);
+            }
+        });
+
+    let new_btn = icon_btn::<S>(k, "unified-chat-new", &icons::PLUS, "New chat", |s, tx| {
+        let open = s.mail().shown_key().cloned();
+        s.unified_mut().new_chat(open);
+        *s.unified_chat_edit() = TextEdit::new("");
+        tx.focus(CHAT_INPUT_KEY, false);
+    });
+
+    // Close × on the right (NO Esc keycap per Wave 4C §5.3)
+    let close_btn = icon_btn::<S>(k, "unified-close", &icons::CLOSE, "Close sidebar", |s, tx| {
+        s.unified_mut().open = false;
+        s.unified_mut().rev += 1;
+        tx.focus(crate::parts::list::KEY, false);
+    });
+
+    row()
+        .key("unified-header-chat")
+        .w_full()
+        .h(HEADER_H)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .child(k.interactive(back_btn))
+        .child(k.interactive(title_btn))
+        .child(new_btn)
+        .child(close_btn)
+}
+
+fn history_drawer<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState) -> El {
+    let i = theme::ink(k.dark);
+    let sessions = if !state.sessions.is_empty() {
+        state.sessions.as_slice()
+    } else {
+        mail.ai.sessions.as_deref().unwrap_or(&[])
+    };
+    let mut box_el = col()
+        .key("unified-history-menu")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(4.0)
+        .fill(i.page)
+        .border(1.0, i.rule);
+    if sessions.is_empty() {
+        box_el = box_el.child(text("No previous chats yet.").font(ty::META).color(i.muted).px(4.0).py(4.0));
+    } else {
+        for sess in sessions.iter().take(8) {
+            let sid = sess.id.clone();
+            let active = state.active_session_id.as_deref() == Some(sid.as_str());
+            let title = if sess.title.trim().is_empty() { "Untitled chat".to_owned() } else { sess.title.clone() };
+            let sid_del = sid.clone();
+            let pick = row()
+                .key(format!("unified-hist-{}", sid.replace('/', "_")))
+                .role("button")
+                .label(title.clone())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h(30.0)
+                .px(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(i.hover)
+                .cursor(rune::Cursor::Pointer)
+                .child(
+                    text(title)
+                        .font(if active { ty::UI_MEDIUM } else { ty::UI })
+                        .color(if active { i.accent } else { i.text })
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    s.unified_mut().history_open = false;
+                    s.unified_mut().active_session_id = Some(sid.clone());
+                    s.unified_ask(AiReq::ChatLoad { session_id: sid.clone() }, tx);
+                });
+            let del = icon_btn::<S>(k, &format!("unified-hist-del-{}", sid_del.replace('/', "_")), &icons::TRASH, "Delete chat", move |s, tx| {
+                s.unified_mut().sessions.retain(|x| x.id != sid_del);
+                s.unified_ask(AiReq::ChatDelete { session_id: sid_del.clone() }, tx);
+            });
+            box_el = box_el.child(row().w_full().gap(4.0).center_y().child(k.interactive(pick)).child(del));
+        }
+    }
+    box_el
+}
+
+fn citations_strip<S: UnifiedHost>(k: &Kit, key_prefix: &str, citations: &[AiCitation]) -> Option<El> {
+    if citations.is_empty() {
+        return None;
+    }
+    let i = theme::ink(k.dark);
+    let mut strip = col()
+        .key(format!("{key_prefix}-sources"))
+        .w_full()
+        .pt(6.0)
+        .gap(4.0)
+        .child(text("Sources").font(ty::KEY).color(i.faint));
+    for cite in citations.iter().take(5) {
+        let tk = cite.thread_key.clone();
+        let mid = cite.message_id.clone();
+        let help_text = if cite.quote.is_empty() {
+            format!("{} · {}", cite.sender, cite.subject)
+        } else {
+            format!("{} · {}: “{}”", cite.sender, cite.date_label, cite.quote)
+        };
+        let r = row()
+            .key(format!("{key_prefix}-cite-{}", cite.index))
+            .role("button")
+            .label(format!("Source {}: {}, {}", cite.index, cite.sender, cite.subject))
+            .help(help_text)
+            .w_full()
+            .min_h(30.0)
+            .px(8.0)
+            .py(4.0)
+            .gap(7.0)
+            .center_y()
+            .radius(7.0)
+            .fill(i.page)
+            .border(1.0, i.rule)
+            .focusable(true)
+            .focus_ring(2.0, 0.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .cursor(rune::Cursor::Pointer)
+            .child(
+                row()
+                    .h(18.0)
+                    .min_w(18.0)
+                    .px(4.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(i.chip)
+                    .child(text(format!("{}", cite.index)).font(ty::KEY).color(i.accent).a11y_hidden()),
+            )
+            .child(
+                text(format!("{} · {}", cite.sender, cite.subject))
+                    .font(ty::META)
+                    .color(i.text)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            )
+            .child(text(cite.date_label.clone()).font(ty::KEY).color(i.faint).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.unified_open_citation(tk.clone(), mid.clone(), tx));
+        strip = strip.child(k.interactive(r));
+    }
+    if citations.len() > 5 {
+        strip = strip.child(
+            text(format!("+{} more sources", citations.len() - 5))
+                .font(ty::KEY)
+                .color(i.faint)
+                .px(4.0),
+        );
+    }
+    Some(strip)
+}
+
+/// Renders an explicit confirmation card for an `AiProposedAction`.
+///
+/// Safety rule: Tainted proposals (`proposal.tainted == true`) or `ConfirmPopover` / mutating
+/// proposals NEVER auto-execute — they require explicit user confirmation with a Cancel option.
+fn proposal_card<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, proposal: &AiProposedAction) -> El {
+    let i = theme::ink(k.dark);
+    let pid = proposal.id.clone();
+    let safe_id = pid.replace('/', "_");
+    let blocked = proposal.action.confirm == ConfirmationPolicy::Blocked;
+    let needs_confirm = proposal.tainted
+        || proposal.action.confirm == ConfirmationPolicy::ConfirmPopover
+        || proposal.affected_count > 1
+        || proposal.action.kind.mutates();
+    let confirming = state.confirming_proposal_id.as_deref() == Some(pid.as_str());
+
+    let mut card = col()
+        .key(format!("unified-prop-{safe_id}"))
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(10.0)
+        .fill(i.page)
+        .border(1.0, if proposal.tainted { k.c.danger.fg.alpha(0.45) } else { i.edge })
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .justify_between()
+                .child(text(proposal.label.clone()).font(ty::UI_MEDIUM).color(i.text).wrap().grow(1.0).shrink().min_w(0.0))
+                .children((proposal.affected_count > 1).then(|| small_badge(k, &format!("{} threads", proposal.affected_count), false))),
+        )
+        .children((!proposal.detail.is_empty()).then(|| {
+            text(proposal.detail.clone()).font(ty::META).color(i.muted).wrap().w_full()
+        }));
+
+    if proposal.tainted && !proposal.executed {
+        card = card.child(
+            text("Suggested from email content — confirm before running.")
+                .font(ty::KEY)
+                .color(k.c.danger.fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    if proposal.executed {
+        card = card.child(row().gap(6.0).center_y().child(small_badge(k, "Done", true)));
+    } else if blocked {
+        card = card.child(text("Blocked for safety.").font(ty::META).color(k.c.danger.fg));
+    } else if needs_confirm && !confirming {
+        let pid_arm = pid.clone();
+        let review_btn = row()
+            .key(format!("unified-prop-review-{safe_id}"))
+            .role("button")
+            .label(format!("Review {}", proposal.label))
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(7.0)
+            .craft_key(k.dark)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("Confirm action…").font(ty::META).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                s.unified_mut().confirming_proposal_id = Some(pid_arm.clone());
+                s.unified_mut().rev += 1;
+            });
+        card = card.child(row().w_full().justify_end().child(k.interactive(review_btn)));
+    } else {
+        let prop_exec = proposal.clone();
+        let cancel_btn = row()
+            .key(format!("unified-prop-cancel-{safe_id}"))
+            .role("button")
+            .label("Cancel")
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(7.0)
+            .craft_key(k.dark)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("Cancel").font(ty::META).color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut S, _tx: &mut Tx| {
+                s.unified_mut().confirming_proposal_id = None;
+                s.unified_mut().rev += 1;
+            });
+        let run_btn = row()
+            .key(format!("unified-prop-confirm-{safe_id}"))
+            .role("button")
+            .label(format!("Confirm {}", proposal.label))
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(7.0)
+            .craft_primary(k.dark)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("Confirm").font(ty::META).color(i.on_primary).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.unified_mut().mark_proposal_executed(&prop_exec.id);
+                s.unified_execute_proposal(prop_exec.clone(), tx);
+            });
+        card = card.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .justify_end()
+                .child(k.interactive(cancel_btn))
+                .child(k.interactive(run_btn)),
+        );
+    }
+
+    card
+}
+
+fn chat_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState, idx: usize, msg: &AiChatMessage) -> El {
+    let i = theme::ink(k.dark);
+    let key_base = format!("unified-turn-{idx}-{}", msg.id.replace('/', "_"));
+    match msg.role {
+        AiChatRole::User => col()
+            .key(key_base)
+            .w_full()
+            .pt(if idx == 0 { 4.0 } else { 12.0 })
+            .pb(4.0)
+            .gap(3.0)
+            .child(
+                col()
+                    .w_full()
+                    .px(11.0)
+                    .py(8.0)
+                    .radius(10.0)
+                    .fill(i.page)
+                    .border(1.0, i.rule)
+                    .child(text(msg.text.clone()).font(ty::UI_MEDIUM).color(i.text).wrap().w_full().selectable(true)),
+            )
+            .child(
+                text(scope_label(mail, &msg.scope))
+                    .font(ty::KEY)
+                    .color(i.faint)
+                    .px(4.0),
+            ),
+        AiChatRole::Assistant => {
+            let mut turn = col()
+                .key(key_base.clone())
+                .w_full()
+                .py(4.0)
+                .px(4.0)
+                .gap(6.0);
+            if !msg.text.is_empty() {
+                turn = turn.child(rich_prose::<S>(k, format!("{key_base}-prose"), &msg.text, &msg.citations));
+            }
+            if let Some(sources) = citations_strip::<S>(k, &key_base, &msg.citations) {
+                turn = turn.child(sources);
+            }
+            for prop in &msg.proposals {
+                turn = turn.child(proposal_card::<S>(k, state, prop));
+            }
+            match msg.status {
+                AiChatMessageStatus::Cancelled => {
+                    turn = turn.child(text("Stopped").font(ty::KEY).color(i.faint));
+                }
+                AiChatMessageStatus::Failed => {
+                    turn = turn.child(text("Incomplete — provider error").font(ty::KEY).color(k.c.danger.fg));
+                }
+                _ => {}
+            }
+            turn
+        }
+    }
+}
+
+fn streaming_turn_view<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState) -> Option<El> {
+    if !state.is_streaming() && state.streaming_error.is_none() {
+        return None;
+    }
+    let i = theme::ink(k.dark);
+    let mut turn = col().key("unified-streaming-turn").w_full().py(4.0).px(4.0).gap(6.0);
+
+    // Collapsible step log / live step indicator
+    if let Some(step) = state.streaming_step.as_deref() {
+        let step_count = state.streaming_steps.len();
+        let pill = row()
+            .key("unified-stream-step")
+            .role("button")
+            .label(step.to_owned())
+            .h(26.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(7.0)
+            .fill(i.chip)
+            .hover(i.hover)
+            .cursor(rune::Cursor::Pointer)
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent).a11y_hidden())
+            .child(text(step.to_owned()).font(ty::META).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
+            .children((step_count > 1).then(|| {
+                text(format!("{step_count} steps")).font(ty::KEY).color(i.faint).a11y_hidden()
+            }))
+            .on_press_tx(|s: &mut S, _tx: &mut Tx| {
+                s.unified_mut().steps_expanded = !s.unified().steps_expanded;
+                s.unified_mut().rev += 1;
+            });
+        turn = turn.child(k.interactive(pill));
+    } else if !state.streaming_steps.is_empty() {
+        let label = format!(
+            "{} {} {}",
+            state.streaming_steps.len(),
+            if state.streaming_steps.len() == 1 { "step" } else { "steps" },
+            if state.steps_expanded { "▴" } else { "▾" }
+        );
+        let toggle = row()
+            .key("unified-steps-summary")
+            .role("button")
+            .label(label.clone())
+            .h(22.0)
+            .px(6.0)
+            .center_y()
+            .radius(5.0)
+            .hover(i.hover)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(label).font(ty::KEY).color(i.faint).a11y_hidden())
+            .on_press_tx(|s: &mut S, _tx: &mut Tx| {
+                s.unified_mut().steps_expanded = !s.unified().steps_expanded;
+                s.unified_mut().rev += 1;
+            });
+        turn = turn.child(k.interactive(toggle));
+    }
+
+    if state.steps_expanded && !state.streaming_steps.is_empty() {
+        let mut log = col().key("unified-steps-list").w_full().pl(10.0).gap(2.0);
+        for (idx, step) in state.streaming_steps.iter().enumerate() {
+            log = log.child(text(format!("· {step}")).key(format!("unified-step-{idx}")).font(ty::KEY).color(i.muted).wrap());
+        }
+        turn = turn.child(log);
+    }
+
+    // Streaming prose (holding back partial `[1` citation markers!)
+    let visible = sanitize_streaming_text(&state.streaming_text);
+    if !visible.is_empty() {
+        turn = turn.child(rich_prose::<S>(k, "unified-stream-prose".to_owned(), visible, &state.streaming_citations));
+    }
+
+    if let Some(sources) = citations_strip::<S>(k, "unified-stream", &state.streaming_citations) {
+        turn = turn.child(sources);
+    }
+
+    for prop in &state.streaming_proposals {
+        turn = turn.child(proposal_card::<S>(k, state, prop));
+    }
+
+    // Calm inline error state (e.g. provider not configured)
+    if let Some((code, message)) = &state.streaming_error {
+        let not_configured = code == "notConfigured";
+        let err_text = if not_configured {
+            "Connect an AI provider in Settings › AI to ask about your mail.".to_owned()
+        } else if message.is_empty() {
+            "Couldn't complete the answer.".to_owned()
+        } else {
+            message.clone()
+        };
+        let mut card = col()
+            .key("unified-stream-error")
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .radius(9.0)
+            .fill(i.page)
+            .border(1.0, i.rule)
+            .child(text(err_text).font(ty::META).color(if not_configured { i.muted } else { k.c.danger.fg }).wrap().w_full());
+        if not_configured {
+            let open_settings = row()
+                .key("unified-open-ai-settings")
+                .role("button")
+                .label("Open AI Settings")
+                .h(28.0)
+                .px(10.0)
+                .center()
+                .radius(7.0)
+                .craft_key(k.dark)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .cursor(rune::Cursor::Pointer)
+                .child(text("Open AI Settings").font(ty::META).color(i.text).a11y_hidden())
+                .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettingsAt("ai-heading"), tx));
+            card = card.child(row().child(k.interactive(open_settings)));
+        }
+        turn = turn.child(card);
+    }
+
+    Some(turn)
+}
+
+/// Docked bottom composer + always-visible scope chip (sibling OUTSIDE `chat-scroll`, zero blur).
+fn chat_composer_dock<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState, chat_edit: &TextEdit) -> El {
+    let i = theme::ink(k.dark);
+    let streaming = state.is_streaming();
+    let has_text = !chat_edit.text.trim().is_empty();
+
+    let mut dock = col()
+        .key("unified-chat-dock")
+        .w_full()
+        .px(10.0)
+        .pt(8.0)
+        .pb(10.0)
+        .gap(6.0)
+        .fill(i.sidebar);
+
+    // Quiet scope-switch suggestion pill when user opened a different thread while PinnedThread is active
+    if let Some((suggested_key, suggested_subject)) = &state.scope_suggestion {
+        let sk_switch = suggested_key.clone();
+        let sk_new = suggested_key.clone();
+        let switch_btn = row()
+            .key("unified-scope-switch")
+            .role("button")
+            .label("Switch scope")
+            .h(22.0)
+            .px(7.0)
+            .center()
+            .radius(5.0)
+            .craft_key(k.dark)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("Switch").font(ty::KEY).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                let st = s.unified_mut();
+                st.scope = AiChatScope::PinnedThread(sk_switch.clone());
+                st.scope_suggestion = None;
+                st.rev += 1;
+            });
+        let new_btn = row()
+            .key("unified-scope-new")
+            .role("button")
+            .label("New chat about this email")
+            .h(22.0)
+            .px(7.0)
+            .center()
+            .radius(5.0)
+            .hover(i.hover)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("New chat").font(ty::KEY).color(i.muted).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.unified_mut().new_chat(Some(sk_new.clone()));
+                *s.unified_chat_edit() = TextEdit::new("");
+                tx.focus(CHAT_INPUT_KEY, false);
+            });
+        dock = dock.child(
+            row()
+                .key("unified-scope-suggestion")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .radius(8.0)
+                .fill(i.page)
+                .border(1.0, i.rule)
+                .child(
+                    text(format!("Ask about “{}”?", truncate_chars(suggested_subject, 24)))
+                        .font(ty::KEY)
+                        .color(i.muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(k.interactive(switch_btn))
+                .child(k.interactive(new_btn)),
+        );
+    }
+
+    // Queued follow-up pill (when user pressed Enter while streaming)
+    if let Some(queued) = &state.queued_followup {
+        let q_text = queued.clone();
+        dock = dock.child(
+            row()
+                .key("unified-queued-followup")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .radius(8.0)
+                .fill(i.chip)
+                .child(text("Queued:").font(ty::KEY).color(i.accent))
+                .child(text(q_text).font(ty::META).color(i.text).truncate().grow(1.0).shrink().min_w(0.0))
+                .child(icon_btn::<S>(k, "unified-queued-clear", &icons::CLOSE, "Cancel queued message", |s, _tx| {
+                    s.unified_mut().queued_followup = None;
+                    s.unified_mut().rev += 1;
+                })),
+        );
+    }
+
+    // Always-visible scope chip row
+    dock = dock.child(
+        row()
+            .key("unified-chat-scope-row")
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(scope_chip::<S>(k, mail, state, "unified-scope-chat")),
+    );
+
+    // Multi-line composer (`Enter` sends, `Shift+Enter` newline, `Esc` unwind ladder)
+    let input = rune::text_input(chat_edit, ty::UI)
+        .key(CHAT_INPUT_KEY)
+        .w_full()
+        .min_h(34.0)
+        .max_h(120.0)
+        .color(i.text)
+        .placeholder(
+            if streaming { "Queue a follow-up…" } else { "Ask about your mail…" },
+            i.faint,
+        )
+        .caret(i.text, k.selection())
+        .label("Ask about your mail")
+        .on_edit(|s: &mut S| s.unified_chat_edit())
+        .on_input_change(|s: &mut S, _tx: &mut Tx| {
+            let draft = s.unified_chat_edit().text.clone();
+            s.unified_mut().chat_draft = draft;
+        })
+        .on_input_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if s.unified_chat_edit().is_composing() {
+                return true;
+            }
+            if tx.key_repeat() && matches!(ev.key, RuneKey::Enter | RuneKey::Escape) {
+                return true;
+            }
+            match ev.key {
+                RuneKey::Escape => {
+                    dispatch_escape(s, tx);
+                    true
+                }
+                RuneKey::Enter if ev.mods.shift || ev.mods.alt => {
+                    s.unified_chat_edit().insert("\n");
+                    let draft = s.unified_chat_edit().text.clone();
+                    s.unified_mut().chat_draft = draft;
+                    true
+                }
+                RuneKey::Enter => {
+                    let prompt = s.unified_chat_edit().text.clone();
+                    submit_chat_prompt(s, prompt, tx);
+                    true
+                }
+                _ => false,
+            }
+        });
+
+    let action_btn = if streaming {
+        let stop = row()
+            .key("unified-chat-stop")
+            .role("button")
+            .label("Stop generating")
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(7.0)
+            .craft_key(k.dark)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("Stop").font(ty::META).color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                if let EscOutcome::CancelStream { run_id } = s.unified_mut().handle_escape() {
+                    s.unified_ask(AiReq::ChatCancel { run_id }, tx);
+                }
+            });
+        k.interactive(stop)
+    } else {
+        let mut send = row()
+            .key("unified-chat-send")
+            .role("button")
+            .label("Send message")
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(7.0)
+            .focusable(has_text)
+            .focus_ring(2.0, 1.0, i.accent)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("Send").font(ty::META).color(if has_text { i.on_primary } else { i.faint }).a11y_hidden());
+        if has_text {
+            send = k.interactive(send.craft_primary(k.dark)).on_press_tx(|s: &mut S, tx: &mut Tx| {
+                let prompt = s.unified_chat_edit().text.clone();
+                submit_chat_prompt(s, prompt, tx);
+            });
+        } else {
+            send = send.fill(i.chip).disabled(true);
+        }
+        send
+    };
+
+    let well = theme::craft::well(
+        row()
+            .key("unified-chat-well")
+            .w_full()
+            .pl(10.0)
+            .pr(6.0)
+            .py(6.0)
+            .gap(6.0)
+            .items_end()
+            .radius(theme::craft::WELL)
+            .child(col().grow(1.0).min_w(0.0).child(input))
+            .child(action_btn),
+        k.dark,
+    );
+
+    dock.child(well)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------------------------
+
+/// Renders the complete Unified Right-Hand Sidebar (all 3 states: Starter, Hybrid Typing,
+/// Multi-Turn Streaming AI Chat) as an opaque Tier-1 sibling tray (or overlay drawer when
+/// `overlay == true`).
+///
+/// Zero `backdrop_blur` is used anywhere inside this surface.
+pub fn view<S: UnifiedHost>(
+    k: &Kit,
+    mail: &Mail,
+    state: &UnifiedSidebarState,
+    search_edit: &TextEdit,
+    chat_edit: &TextEdit,
+    overlay: bool,
+) -> El {
+    let i = theme::ink(k.dark);
+    let q = state.query.trim();
+    let commands_only = q.starts_with('>');
+    let cmd_limit = if commands_only { COMMANDS_ONLY_LIMIT } else { HYBRID_CMD_LIMIT };
+    let matched_cmds = if state.mode == SidebarMode::SearchAndCommands && !q.is_empty() {
+        commands::match_commands(mail, q, cmd_limit)
+    } else {
+        Vec::new()
+    };
+    let (mail_hits, total_hits): (Vec<SearchHit>, usize) = if state.mode == SidebarMode::SearchAndCommands && !q.is_empty() && !commands_only {
+        match mail.ai.search.as_ref() {
+            Some((sq, page)) if sq == q => (page.hits.iter().take(HYBRID_MAIL_LIMIT).cloned().collect(), page.total),
+            _ => (Vec::new(), 0),
+        }
+    } else {
+        (Vec::new(), 0)
+    };
+
+    let mut visible_keys: Vec<String> = Vec::new();
+    if !q.is_empty() {
+        if !commands_only {
+            visible_keys.push(KEY_SEARCH_ROW.to_owned());
+            visible_keys.push(KEY_ASK_ROW.to_owned());
+        }
+        for m in &matched_cmds {
+            visible_keys.push(m.row_key.clone());
+        }
+        for hit in &mail_hits {
+            visible_keys.push(email_row_key(&hit.row.key));
+        }
+    }
+
+    let has_strong = matched_cmds.first().is_some_and(MatchedCommand::is_strong);
+    let zero_hits = mail_hits.is_empty() && mail.ai.search.as_ref().is_some_and(|(sq, _)| sq == q);
+    let top_cmd_key = matched_cmds.first().map(|m| m.row_key.as_str());
+    let active_key: Option<String> = state
+        .active_row_key
+        .clone()
+        .filter(|k| visible_keys.iter().any(|v| v == k))
+        .or_else(|| default_row_key(classify_query(q, has_strong, zero_hits), top_cmd_key));
+
+    let inner = match state.mode {
+        SidebarMode::SearchAndCommands => {
+            let header = search_header::<S>(k, state, search_edit, matched_cmds.clone(), mail_hits.clone(), visible_keys);
+            let scroll_body = if q.is_empty() {
+                starter_body::<S>(k, mail, state)
+            } else {
+                hybrid_body::<S>(k, mail, state, &matched_cmds, &mail_hits, total_hits, active_key.as_deref())
+            };
+            let scroll = col()
+                .key(SEARCH_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_edge_fade(14.0)
+                .scroll_margin(12.0)
+                .child(scroll_body);
+            col()
+                .key("unified-panel-search")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .child(header)
+                .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden())
+                .child(k.scroll_bar(scroll))
+        }
+        SidebarMode::AiChat => {
+            let header = chat_header::<S>(k, state);
+            let mut timeline = col().key("unified-chat-timeline").w_full().px(10.0).py(8.0).gap(6.0);
+            if state.messages.is_empty() && !state.is_streaming() && state.streaming_error.is_none() {
+                timeline = timeline.child(
+                    col()
+                        .w_full()
+                        .py(28.0)
+                        .px(8.0)
+                        .gap(4.0)
+                        .child(text("Ask anything about your mail").font(ty::UI_MEDIUM).color(i.text))
+                        .child(
+                            text("Answers cite specific emails you can click to read beside this pane.")
+                                .font(ty::META)
+                                .color(i.muted)
+                                .wrap()
+                                .w_full(),
+                        ),
+                );
+            } else {
+                for (idx, msg) in state.messages.iter().enumerate() {
+                    timeline = timeline.child(chat_turn_view::<S>(k, mail, state, idx, msg));
+                }
+                if let Some(live) = streaming_turn_view::<S>(k, state) {
+                    timeline = timeline.child(live);
+                }
+            }
+            let scroll = col()
+                .key(CHAT_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .scroll_edge_fade(14.0)
+                .child(timeline);
+            col()
+                .key("unified-panel-chat")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .child(header)
+                .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden())
+                .children(state.history_open.then(|| history_drawer::<S>(k, mail, state)))
+                .child(k.scroll_bar(scroll))
+                .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden())
+                .child(chat_composer_dock::<S>(k, mail, state, chat_edit))
+        }
+    };
+
+    // Opaque Tier-1 sibling tray with `.fill(i.sidebar)` inside the isolated `clip_rounded` layer.
+    let radius = if overlay { depth::SHEET } else { depth::TRAY };
+    let tray_bg = if overlay { i.raised } else { i.sidebar };
+    let surface = col()
+        .key(SIDEBAR_KEY)
+        .role("complementary")
+        .label("Search, commands, and AI chat")
+        .w(state.width_pt)
+        .h_full()
+        .min_h(0.0)
+        .radius(radius)
+        .fill(tray_bg)
+        .border(1.0, if overlay { i.edge } else { i.tray_edge })
+        .clip_rounded(radius)
+        .transition(rune::Transition::none())
+        .child(col().w_full().h_full().min_h(0.0).fill(tray_bg).child(inner));
+
+    if overlay {
+        return k.elevate(surface, &k.elevation.overlay);
+    }
+
+    // Left-edge drag resize handle (docked mode only)
+    let handle = el()
+        .key(RESIZE_KEY)
+        .role("separator")
+        .label("Resize AI sidebar")
+        .w(8.0)
+        .h_full()
+        .cursor(rune::Cursor::ResizeColumn)
+        .on_drag(|s: &mut S, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
+            rune::Phase::Down => d.data = s.unified().width_pt,
+            rune::Phase::Move => {
+                // Dragging left widens the trailing right-hand sidebar.
+                s.unified_mut().set_width(d.data - d.dx);
+                tx.instant();
+            }
+            rune::Phase::Up => {
+                if !d.cancelled() {
+                    s.unified_mut().set_width(d.data - d.dx);
+                }
+                tx.instant();
+            }
+        })
+        .on_double_press_tx(|s: &mut S, tx: &mut Tx| {
+            s.unified_mut().set_width(DEFAULT_WIDTH_PT);
+            tx.instant();
+        });
+
+    row()
+        .key("unified-docked-wrap")
+        .h_full()
+        .min_h(0.0)
+        .transition(rune::Transition::none())
+        .child(handle)
+        .child(surface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rich_prose_parses_bold_code_bullets_and_citations() {
+        let p = parse_rich_prose("- **Total:** `$42.00` [1]\nSee receipt [2]");
+        assert_eq!(p.text, "• Total: $42.00 [1]\nSee receipt [2]");
+        assert_eq!(p.bold.len(), 1);
+        assert_eq!(&p.text[p.bold[0].clone()], "Total:");
+        assert_eq!(p.code.len(), 1);
+        assert_eq!(&p.text[p.code[0].clone()], "$42.00");
+        assert_eq!(p.citations.len(), 2);
+        assert_eq!(p.citations[0].1, 1);
+        assert_eq!(&p.text[p.citations[0].0.clone()], "[1]");
+        assert_eq!(p.citations[1].1, 2);
+        assert_eq!(&p.text[p.citations[1].0.clone()], "[2]");
+    }
+}

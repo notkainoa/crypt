@@ -42,6 +42,12 @@ pub mod suggest;
 pub mod faces;
 /// Aplos: the engine's AI pushes as the app holds them (triage progress and revision, chat events).
 pub mod ai_state;
+pub mod ai_ergonomics;
+pub mod chat_citations;
+pub mod command_registry;
+pub mod newsletters;
+pub mod receipts_view;
+pub mod unified_chat;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -1045,6 +1051,22 @@ pub enum Event {
     ToggleAll,
     /// ⌘O from the command menu: the message's one file opened, or the keys on its first row.
     OpenFiles,
+    /// Settings › AI: show one-line AI summaries on inbox rows.
+    SetAiRowSummaries(bool),
+    /// Settings › AI: show contextual AI action buttons on inbox rows.
+    SetAiRowActions(bool),
+    /// Settings › AI: sort Home into Needs you, Updates, New people, and Waiting on.
+    SetAiHomeSorting(bool),
+    /// Settings › AI: default thread view (Smart, Summary, Full).
+    SetThreadReadMode(inbox_core::settings::ThreadReadMode),
+    /// Open and focus the unified right-hand Search & Commands sidebar.
+    OpenUnifiedSearch,
+    /// Toggle or focus the unified right-hand AI Chat sidebar.
+    ToggleAiChat,
+    /// Execute a suggested AI action pill on a conversation (row or reader).
+    RunAiAction { key: Key, action: inbox_api::SuggestedAction },
+    /// Dismiss a suggested AI action pill on a conversation.
+    DismissAiAction { key: Key, action_id: String },
 }
 
 /// What the reader's attachment events need of a file.
@@ -2561,6 +2583,16 @@ impl Default for OpenCodeState {
 pub struct Mail {
     /// Aplos: the engine's AI pushes (triage progress and revision, chat events).
     pub ai: ai_state::AiState,
+    /// Aplos: unified right-hand Search, Commands, and Multi-Turn AI Chat sidebar state.
+    pub unified_chat: unified_chat::UnifiedSidebarState,
+    /// Aplos: anti-jump arrival hold, 3x Summary->Full learning offers, and undo toast deck.
+    pub ergonomics: ai_ergonomics::AiErgonomics,
+    /// Aplos: `@bucket:newsletters` publication grouping & optimistic 1-click unsubscribe state.
+    pub newsletters: newsletters::NewsletterState,
+    /// Aplos: `@bucket:records` filter chips, spend rollups, and quick-copy feedback state.
+    pub receipts: receipts_view::ReceiptsState,
+    /// Aplos: AI chat citation grounding, 2s highlight ring timer, and prompt-injection confirmation guard.
+    pub chat_grounding: chat_citations::ChatGroundingState,
     /// The engine's image senders once it has answered (`set_image_senders`).
     image_senders: Option<Vec<String>>,
     /// Conversations currently watched by the user (always notify on new replies).
@@ -3045,6 +3077,11 @@ impl Mail {
         let view = settings.view();
         Mail {
             ai: ai_state::AiState::default(),
+            unified_chat: unified_chat::UnifiedSidebarState::default(),
+            ergonomics: ai_ergonomics::AiErgonomics::default(),
+            newsletters: newsletters::NewsletterState::default(),
+            receipts: receipts_view::ReceiptsState::default(),
+            chat_grounding: chat_citations::ChatGroundingState::default(),
             image_senders: None,
             watched_threads: std::collections::HashSet::new(),
             opencode: OpenCodeState::default(),
@@ -3155,8 +3192,8 @@ impl Mail {
             rows_sent: HashMap::new(),
             rows_window: 0..0,
             nav_hidden: false,
-            sidebar_pinned: false,
-            sidebar_docked: false,
+            sidebar_pinned: true,
+            sidebar_docked: true,
             preview_rests_at: None,
             bundles: false,
             finder: None,
@@ -3962,8 +3999,16 @@ impl Mail {
         }
     }
 
-    /// The list on screen is an inbox in its splits (Important, Other), one at a time.
+    /// True when viewing one of Aplos's sidebar buckets (`@bucket:records`, `@bucket:newsletters`, `@bucket:everything_else`).
+    pub fn is_aplos_bucket(&self) -> bool {
+        self.route.scope.mailbox_id().starts_with("@bucket:")
+    }
+
+    /// The list on screen is an inbox in its splits (Needs you, Updates, New people, Waiting on), one at a time.
     pub fn splits_here(&self) -> bool {
+        if self.is_aplos_bucket() {
+            return false;
+        }
         self.plain() && !self.bundles && self.route.stack.is_none() && match &self.route.scope {
             MailScope::Inboxes => true,
             MailScope::Mailbox(id) => self.dir.mailbox(id).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Inbox),
@@ -5471,6 +5516,9 @@ impl Mail {
             out.push(entry(MailScope::Starred, "Starred".into(), Glyph::Starred));
         }
         for b in dir.unified.iter().filter(|_| !one_account) {
+            if b.role == "bucket" {
+                continue;
+            }
             let role = Role::of(&b.role);
             // No All mail: Archive stands for it in every kind of account (Gmail's All mail
             // without its inbox, a folder account's Archive), so the sidebar reads the same.
@@ -5818,7 +5866,7 @@ impl Mail {
             self.last_reload = self.last_now;
             // First what changed (ListChanges): changes all below the rows held (older mail
             // downloading) leave the window as it is; anything else reloads it.
-            if self.finder.is_none() && !self.bundled_here() && !self.splits_here() && self.route.stack.is_none() && self.list.revision > 0 && self.list.held().iter().any(|r| matches!(r, Row::Thread(_))) {
+            if self.finder.is_none() && !self.bundled_here() && !self.splits_here() && !self.is_aplos_bucket() && self.route.stack.is_none() && self.list.revision > 0 && self.list.held().iter().any(|r| matches!(r, Row::Thread(_))) {
                 self.list_busy = Some(self.round);
                 out.push(Req::Changes { round: self.round, scope: self.scope_string(), since: self.list.revision });
             } else {
@@ -6289,6 +6337,23 @@ impl Mail {
                 self.rows_sent.insert(account.clone(), conversations.clone());
                 out.push(Req::RowsInView { account, conversations });
             }
+        }
+    }
+
+    /// Aplos: triage finished or updated rows; refresh active `@home` / `@bucket:*` lists and open reader.
+    pub fn triage_updated(&mut self, rev: u64, updated: Vec<Key>) {
+        let affects_open = self.reader.key.as_ref().is_some_and(|k| updated.is_empty() || updated.contains(k));
+        self.ai.triage(rev, updated);
+        if self.splits_here() || self.at_inbox() || self.is_aplos_bucket() {
+            self.revs.list += 1;
+            self.want_dir = true;
+            self.schedule_reload();
+        }
+        if affects_open
+            && let Some(key) = self.reader.key.clone()
+        {
+            self.revs.reader += 1;
+            self.want_reader.get_or_insert((key, false, None));
         }
     }
 
@@ -9717,6 +9782,47 @@ impl Mail {
                 self.settings.auto_archive_signin_codes = on;
                 self.unsub_asks.push(Req::SetAutoArchiveSignin(on));
                 self.look_changed(&mut fx);
+            }
+            Event::SetAiRowSummaries(on) => {
+                self.settings.ai_row_summaries = on;
+                self.revs.list += 1;
+                self.look_changed(&mut fx);
+            }
+            Event::SetAiRowActions(on) => {
+                self.settings.ai_row_actions = on;
+                self.revs.list += 1;
+                self.look_changed(&mut fx);
+            }
+            Event::SetAiHomeSorting(on) => {
+                self.settings.ai_home_sorting = on;
+                self.revs.list += 1;
+                self.revs.dir += 1;
+                self.look_changed(&mut fx);
+            }
+            Event::SetThreadReadMode(mode) => {
+                self.settings.thread_read_mode = mode;
+                self.revs.reader += 1;
+                self.look_changed(&mut fx);
+            }
+            Event::OpenUnifiedSearch => {
+                self.set_overlay(Overlay::None);
+                self.unified_chat.open_search();
+            }
+            Event::ToggleAiChat => {
+                self.set_overlay(Overlay::None);
+                if self.unified_chat.open && self.unified_chat.mode == unified_chat::SidebarMode::AiChat {
+                    self.unified_chat.open = false;
+                    self.unified_chat.rev += 1;
+                } else {
+                    let open = self.open_key().cloned();
+                    self.unified_chat.open_chat(open);
+                }
+            }
+            Event::RunAiAction { .. } => {}
+            Event::DismissAiAction { key, action_id } => {
+                self.ai.ask(ai_state::AiReq::DismissAction { key, action_id });
+                self.revs.list += 1;
+                self.revs.reader += 1;
             }
             Event::SetKeymapPreset(preset) => {
                 crate::keybindings::set_preset(preset);

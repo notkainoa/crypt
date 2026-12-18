@@ -5,13 +5,16 @@
 //! Compact secondary dialogs (`Overlay::AddAccount`, `Overlay::Rule`, `Overlay::DeleteLabel`) keep
 //! their focused single-column sheet in `sheet()` and `delete_label_dialog()`.
 
+use inbox_api::{AiConfigPatch, AiConfigView, AiProviderId, KeySource};
+use inbox_core::settings::ThreadReadMode;
 use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
-use rune::{Color, El, Icon, Shadow, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use crate::accounts::Accounts;
 use crate::host::Host;
 use crate::icons;
+use crate::mail::ai_state::AiReq;
 use crate::mail::{Event, Mail, Overlay};
 use crate::native::{MacChange, MacState, Notify};
 use crate::parts::accounts;
@@ -40,6 +43,7 @@ pub enum Section {
     General,
     Appearance,
     Accounts,
+    Ai,
     Inbox,
     Snippets,
     Rules,
@@ -49,10 +53,11 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 9] = [
+    const ALL: [Section; 10] = [
         Section::General,
         Section::Appearance,
         Section::Accounts,
+        Section::Ai,
         Section::Inbox,
         Section::Snippets,
         Section::Rules,
@@ -66,6 +71,7 @@ impl Section {
             Section::General => crate::words::GENERAL,
             Section::Appearance => "Appearance",
             Section::Accounts => "Accounts",
+            Section::Ai => "AI",
             Section::Inbox => "Inbox",
             Section::Snippets => crate::words::SNIPPETS,
             Section::Rules => "Rules",
@@ -80,6 +86,7 @@ impl Section {
             Section::General => "settings-nav-general",
             Section::Appearance => "settings-nav-appearance",
             Section::Accounts => "settings-nav-accounts",
+            Section::Ai => "settings-nav-ai",
             Section::Inbox => "settings-nav-inbox",
             Section::Snippets => "settings-nav-snippets",
             Section::Rules => "settings-nav-rules",
@@ -94,6 +101,7 @@ impl Section {
             Section::General => &icons::GEAR,
             Section::Appearance => &icons::APPEARANCE,
             Section::Accounts => &icons::ACCOUNT,
+            Section::Ai => &icons::SPLIT_VIEW,
             Section::Inbox => &icons::TRAY,
             Section::Snippets => &icons::DRAFT,
             Section::Rules => &icons::SLIDERS,
@@ -106,6 +114,9 @@ impl Section {
 
 /// Maps any setting or heading key (`OpenSettingsAt(key)`) to the sidebar section that owns it.
 pub fn section_for_key(key: &str) -> Section {
+    if key == "ai" || key.starts_with("ai-") || key.starts_with("opencode") {
+        return Section::Ai;
+    }
     if in_advanced(key) {
         return Section::Advanced;
     }
@@ -145,9 +156,69 @@ pub fn section_for_key(key: &str) -> Section {
 /// What lives in Settings' Advanced section, by key.
 pub fn in_advanced(key: &str) -> bool {
     key == "advanced"
-        || ["opencode", "agent", "remote-open", "client-", "clients-", "ms-client"]
+        || ["agent", "remote-open", "client-", "clients-", "ms-client"]
             .iter()
             .any(|p| key.starts_with(p))
+}
+
+/// Host bridge for `Section::Ai` settings actions (`AiReq::*` + retriage batch collection),
+/// implemented directly for [`crate::app::App`] so Settings stays decoupled from `Host`.
+pub trait AiSettingsHost: Host {
+    fn ai_ask(&mut self, req: AiReq, tx: &mut Tx);
+    fn ai_retriage_keys(&self) -> Vec<inbox_api::Key>;
+}
+
+impl AiSettingsHost for crate::app::App {
+    fn ai_ask(&mut self, req: AiReq, tx: &mut Tx) {
+        self.mail.ai.ask(req);
+        // Trigger `App::send` -> `self.pump()` so the request dispatches immediately.
+        self.send(Event::Tick, tx);
+    }
+
+    fn ai_retriage_keys(&self) -> Vec<inbox_api::Key> {
+        self.mail
+            .list()
+            .items()
+            .into_iter()
+            .filter_map(|item| match item {
+                crate::mail::Item::Thread(k) => Some(k),
+                _ => None,
+            })
+            .take(inbox_api::MAX_RETRIAGE_KEYS)
+            .collect()
+    }
+}
+
+/// Effective AI display toggles for `Section::Ai` (`Settings` defaults + any in-session edits
+/// until Wave C wires dedicated `Event::SetAi*` persistence variants).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AiDisplayPrefs {
+    pub ai_row_summaries: bool,
+    pub ai_row_actions: bool,
+    pub ai_home_sorting: bool,
+    pub thread_read_mode: ThreadReadMode,
+}
+
+#[derive(Default)]
+struct AiSettingsUi {
+    editing_key: bool,
+    key_revealed: bool,
+    key_notice: Option<(String, bool)>,
+}
+
+thread_local! {
+    static AI_UI: std::cell::RefCell<AiSettingsUi> = std::cell::RefCell::new(AiSettingsUi::default());
+}
+
+/// Reads the current AI display preferences from persisted `mail.settings()`.
+pub fn ai_display_prefs(mail: &Mail) -> AiDisplayPrefs {
+    let s = mail.settings();
+    AiDisplayPrefs {
+        ai_row_summaries: s.ai_row_summaries,
+        ai_row_actions: s.ai_row_actions,
+        ai_home_sorting: s.ai_home_sorting,
+        thread_read_mode: s.thread_read_mode,
+    }
 }
 
 /// Surface fill for grouped setting cards inside the `i.page` content pane.
@@ -1033,6 +1104,685 @@ fn accounts_section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
         ))
 }
 
+/// Curated fast-triage model presets per provider (always starts with the provider default).
+fn triage_model_presets(provider: AiProviderId) -> &'static [&'static str] {
+    match provider {
+        AiProviderId::Gemini => &["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
+        AiProviderId::Anthropic => &["claude-haiku-4-5", "claude-sonnet-4-5"],
+        AiProviderId::OpenAi => &["gpt-5-mini", "gpt-4.1-mini", "gpt-5"],
+        AiProviderId::OpenRouter => &[
+            "google/gemini-2.5-flash",
+            "anthropic/claude-haiku-4.5",
+            "openai/gpt-5-mini",
+        ],
+        AiProviderId::Ollama => &["llama3.2", "qwen2.5:7b", "mistral"],
+        AiProviderId::OpenCode => &[],
+    }
+}
+
+/// Curated capable chat model presets per provider.
+fn chat_model_presets(provider: AiProviderId) -> &'static [&'static str] {
+    match provider {
+        AiProviderId::Gemini => &["gemini-2.5-pro", "gemini-2.5-flash"],
+        AiProviderId::Anthropic => &["claude-sonnet-4-5", "claude-haiku-4-5"],
+        AiProviderId::OpenAi => &["gpt-5", "gpt-4.1", "gpt-5-mini"],
+        AiProviderId::OpenRouter => &[
+            "anthropic/claude-sonnet-4.5",
+            "google/gemini-2.5-pro",
+            "openai/gpt-5",
+        ],
+        AiProviderId::Ollama => &["llama3.2", "qwen2.5:14b", "mistral"],
+        AiProviderId::OpenCode => &[],
+    }
+}
+
+fn format_tokens(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn ai_button<S: AiSettingsHost>(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    primary: bool,
+    danger: bool,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let i = theme::ink(k.dark);
+    let mut b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(
+            text(label.to_owned())
+                .font(if primary { ty::UI_MEDIUM } else { ty::UI })
+                .color(if primary {
+                    i.on_primary
+                } else if danger {
+                    k.c.danger.fg
+                } else {
+                    i.text
+                })
+                .a11y_hidden(),
+        );
+    b = if primary {
+        b.craft_primary(k.dark)
+    } else if danger {
+        b.hover(i.hover).press(i.pressed)
+    } else {
+        b.craft_key(k.dark)
+    };
+    k.interactive(b).on_press_tx(on_press)
+}
+
+fn ai_popup_button<S: AiSettingsHost>(
+    k: &Kit,
+    key: &str,
+    a11y_label: &str,
+    shown: String,
+    items: Vec<(String, String, bool)>,
+    on_pick: impl Fn(&mut S, String, &mut Tx) + Clone + 'static,
+) -> El {
+    let i = theme::ink(k.dark);
+    let anchor = key.to_owned();
+    let b = row()
+        .key(anchor.clone())
+        .role("button")
+        .label(format!("{a11y_label}: {shown}"))
+        .min_w(196.0)
+        .max_w(260.0)
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .radius(8.0)
+        .border(1.0, i.rule)
+        .fill(i.page)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(shown).font(ty::CONTROL).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
+        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            let mut menu = PopupMenu::new();
+            for (id, name, checked) in &items {
+                menu = menu.item(PopupItem::new(id.as_str(), name.as_str()).checked(*checked));
+            }
+            let on_pick = on_pick.clone();
+            tx.popup_menu(menu, &anchor, move |s: &mut S, picked, tx| {
+                if let Some(id) = picked {
+                    on_pick(s, id.to_owned(), tx);
+                }
+            });
+        });
+    k.interactive(b)
+}
+
+fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
+    let i = theme::ink(k.dark);
+    let cfg = mail.ai.config.clone().unwrap_or_else(AiConfigView::default);
+    let provider = cfg.provider;
+    let prefs = ai_display_prefs(mail);
+    let (editing_key, key_revealed, key_notice) = AI_UI.with(|u| {
+        let u = u.borrow();
+        (u.editing_key, u.key_revealed, u.key_notice.clone())
+    });
+
+    let mut out = col().key("settings-ai").w_full().gap(20.0);
+
+    // ── Card 1: Provider & Credentials ───────────────────────────────────────────────────────
+    let mut provider_rows = Vec::new();
+    let provider_items: Vec<(String, String, bool)> = AiProviderId::ALL
+        .into_iter()
+        .map(|p| (p.slug().to_owned(), p.label().to_owned(), p == provider))
+        .collect();
+    let provider_picker = ai_popup_button::<S>(
+        k,
+        "ai-provider-menu",
+        "AI provider",
+        provider.label().to_owned(),
+        provider_items,
+        |s, slug, tx| {
+            let Some(next) = AiProviderId::from_slug(&slug) else { return };
+            // Clear any typed key immediately on provider switch so secrets never spill across providers.
+            s.opencode_edit().password = TextEdit::new("").secure();
+            AI_UI.with(|u| {
+                let mut u = u.borrow_mut();
+                u.editing_key = false;
+                u.key_revealed = false;
+                u.key_notice = None;
+            });
+            s.ai_ask(
+                AiReq::ConfigSet(AiConfigPatch {
+                    provider: Some(next),
+                    triage_model: Some(next.default_triage_model().to_owned()),
+                    chat_model: Some(next.default_chat_model().to_owned()),
+                    ..AiConfigPatch::default()
+                }),
+                tx,
+            );
+        },
+    );
+    provider_rows.push(card_row(
+        k,
+        "ai-provider",
+        "Provider",
+        Some("Choose which model provider powers sorting, summaries, and chat."),
+        provider_picker,
+        true,
+    ));
+
+    // API Key (write-only OS Keychain, zero characters ever returned from engine)
+    if provider.needs_key() {
+        let key_status_line = match cfg.key_source {
+            KeySource::Keychain => "Saved in Keychain".to_owned(),
+            KeySource::Env => match provider.env_var() {
+                Some(var) => format!("From environment ({var})"),
+                None => "From environment".to_owned(),
+            },
+            KeySource::None => "Not configured".to_owned(),
+        };
+        let show_editor = cfg.key_source == KeySource::None || editing_key;
+
+        let mut key_col = col()
+            .key("ai-key")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text("API key").font(ty::CONTROL).color(i.text))
+                            .child(text(key_status_line).key("ai-key-source").font(ty::META).color(i.muted)),
+                    )
+                    .children((!show_editor).then(|| {
+                        let mut acts = row().gap(6.0).center_y();
+                        acts = acts.child(ai_button::<S>(k, "ai-key-test", "Test connection", false, false, move |s, tx| {
+                            s.ai_ask(AiReq::TestProvider { provider }, tx);
+                        }));
+                        if cfg.key_source == KeySource::Keychain {
+                            acts = acts
+                                .child(ai_button::<S>(k, "ai-key-replace", "Replace", false, false, |s, tx| {
+                                    s.opencode_edit().password = TextEdit::new("").secure();
+                                    AI_UI.with(|u| {
+                                        let mut u = u.borrow_mut();
+                                        u.editing_key = true;
+                                        u.key_revealed = false;
+                                        u.key_notice = None;
+                                    });
+                                    tx.focus("ai-key-input", true);
+                                }))
+                                .child(ai_button::<S>(k, "ai-key-clear", "Clear", false, true, move |s, tx| {
+                                    s.opencode_edit().password = TextEdit::new("").secure();
+                                    AI_UI.with(|u| {
+                                        let mut u = u.borrow_mut();
+                                        u.editing_key = false;
+                                        u.key_notice = None;
+                                    });
+                                    s.ai_ask(AiReq::KeyClear { provider }, tx);
+                                }));
+                        }
+                        acts
+                    })),
+            );
+
+        if show_editor {
+            let mut key_input = rune::text_input(&mail.opencode().password, ty::UI)
+                .key("ai-key-input")
+                .single_line()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .color(i.text)
+                .placeholder("Paste API key", i.faint)
+                .caret(i.text, k.selection())
+                .label("API key")
+                .on_edit(|s: &mut S| &mut s.opencode_edit().password);
+            if !key_revealed {
+                key_input = key_input.secure();
+            }
+            let input_box = theme::craft::well(
+                row()
+                    .key("ai-key-well")
+                    .grow(1.0)
+                    .min_w(160.0)
+                    .h(32.0)
+                    .pl(10.0)
+                    .pr(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(theme::craft::WELL)
+                    .child(key_input)
+                    .child(ai_button::<S>(
+                        k,
+                        "ai-key-reveal",
+                        if key_revealed { "Hide" } else { "Show" },
+                        false,
+                        false,
+                        |_s, _tx| {
+                            AI_UI.with(|u| {
+                                let mut u = u.borrow_mut();
+                                u.key_revealed = !u.key_revealed;
+                            });
+                        },
+                    )),
+                k.dark,
+            );
+            let save_btn = ai_button::<S>(k, "ai-key-save", "Save", true, false, move |s, tx| {
+                let raw = s.opencode_edit().password.text.trim().to_owned();
+                if raw.is_empty() {
+                    AI_UI.with(|u| {
+                        u.borrow_mut().key_notice = Some(("Paste an API key first.".to_owned(), true));
+                    });
+                    return;
+                }
+                // Immediately wipe write-only buffer from UI state.
+                s.opencode_edit().password = TextEdit::new("").secure();
+                AI_UI.with(|u| {
+                    let mut u = u.borrow_mut();
+                    u.editing_key = false;
+                    u.key_revealed = false;
+                    u.key_notice = None;
+                });
+                s.ai_ask(
+                    AiReq::KeySet {
+                        provider,
+                        key: zeroize::Zeroizing::new(raw),
+                    },
+                    tx,
+                );
+            });
+            let test_btn = ai_button::<S>(k, "ai-key-test-edit", "Test connection", false, false, move |s, tx| {
+                s.ai_ask(AiReq::TestProvider { provider }, tx);
+            });
+            let cancel_btn = editing_key.then(|| {
+                ai_button::<S>(k, "ai-key-cancel", "Cancel", false, false, |s, _tx| {
+                    s.opencode_edit().password = TextEdit::new("").secure();
+                    AI_UI.with(|u| {
+                        let mut u = u.borrow_mut();
+                        u.editing_key = false;
+                        u.key_revealed = false;
+                        u.key_notice = None;
+                    });
+                })
+            });
+            key_col = key_col.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(input_box)
+                    .children(cancel_btn)
+                    .child(test_btn)
+                    .child(save_btn),
+            );
+        }
+
+        // Latest connection test status or validation notice
+        if let Some(res) = mail.ai.test.as_ref().filter(|t| t.provider == provider) {
+            let line = match (res.ok, res.latency_ms) {
+                (true, Some(ms)) => format!("{} · {ms} ms", if res.message.is_empty() { "Connected" } else { &res.message }),
+                (true, None) => if res.message.is_empty() { "Connected".to_owned() } else { res.message.clone() },
+                (false, _) => if res.message.is_empty() { "Connection check failed.".to_owned() } else { res.message.clone() },
+            };
+            key_col = key_col.child(
+                row()
+                    .key("ai-test-status")
+                    .gap(6.0)
+                    .center_y()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(if res.ok { i.accent } else { k.c.danger.fg }).a11y_hidden())
+                    .child(text(line).font(ty::META).color(if res.ok { i.muted } else { k.c.danger.fg }).wrap()),
+            );
+        } else if let Some((msg, is_err)) = key_notice {
+            key_col = key_col.child(
+                text(msg)
+                    .key("ai-key-notice")
+                    .font(ty::META)
+                    .color(if is_err { k.c.danger.fg } else { i.muted })
+                    .role(if is_err { "alert" } else { "status" }),
+            );
+        }
+
+        provider_rows.push(key_col);
+    } else if provider == AiProviderId::Ollama {
+        let placeholder = cfg.custom_base_url.as_deref().unwrap_or("http://localhost:11434");
+        let url_input = rune::text_input(&mail.opencode().address, ty::UI)
+            .key("ai-base-url")
+            .single_line()
+            .grow(1.0)
+            .min_w(160.0)
+            .color(i.text)
+            .placeholder(placeholder, i.faint)
+            .caret(i.text, k.selection())
+            .label("Ollama server URL")
+            .on_edit(|s: &mut S| &mut s.opencode_edit().address);
+        let url_well = theme::craft::well(
+            row()
+                .grow(1.0)
+                .min_w(160.0)
+                .h(32.0)
+                .px(10.0)
+                .center_y()
+                .radius(theme::craft::WELL)
+                .child(url_input),
+            k.dark,
+        );
+        provider_rows.push(
+            col()
+                .key("ai-ollama-row")
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(8.0)
+                .child(text("Local server URL").font(ty::CONTROL).color(i.text))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(url_well)
+                        .child(ai_button::<S>(k, "ai-ollama-save", "Save", true, false, |s, tx| {
+                            let url = s.opencode_edit().address.text.trim().to_owned();
+                            s.ai_ask(
+                                AiReq::ConfigSet(AiConfigPatch {
+                                    custom_base_url: (!url.is_empty()).then_some(url.clone()),
+                                    clear_custom_base_url: url.is_empty(),
+                                    ..AiConfigPatch::default()
+                                }),
+                                tx,
+                            );
+                        }))
+                        .child(ai_button::<S>(k, "ai-ollama-test", "Test connection", false, false, |s, tx| {
+                            s.ai_ask(AiReq::TestProvider { provider: AiProviderId::Ollama }, tx);
+                        })),
+                ),
+        );
+    }
+
+    out = out.child(group_card(k, "ai-provider-grp", Some("ai-heading"), Some("Provider"), provider_rows));
+
+    // Embedded OpenCode section when OpenCode provider is selected or deep-linked via `opencode-row`.
+    if !cfg!(target_arch = "wasm32") && (provider == AiProviderId::OpenCode || is_marked("opencode-row")) {
+        out = out.child(card_box(
+            k,
+            "ai-opencode-box",
+            Some(("opencode-heading", "OpenCode")),
+            crate::parts::opencode::section::<S>(k, mail),
+        ));
+    }
+
+    // ── Card 2: Models ───────────────────────────────────────────────────────────────────────
+    if provider != AiProviderId::OpenCode {
+        let triage_now = if cfg.triage_model.is_empty() {
+            provider.default_triage_model().to_owned()
+        } else {
+            cfg.triage_model.clone()
+        };
+        let chat_now = if cfg.chat_model.is_empty() {
+            provider.default_chat_model().to_owned()
+        } else {
+            cfg.chat_model.clone()
+        };
+        let mut triage_opts: Vec<(String, String, bool)> = triage_model_presets(provider)
+            .iter()
+            .map(|&m| (m.to_owned(), m.to_owned(), m == triage_now))
+            .collect();
+        if !triage_now.is_empty() && !triage_opts.iter().any(|(id, _, _)| id == &triage_now) {
+            triage_opts.insert(0, (triage_now.clone(), triage_now.clone(), true));
+        }
+        let mut chat_opts: Vec<(String, String, bool)> = chat_model_presets(provider)
+            .iter()
+            .map(|&m| (m.to_owned(), m.to_owned(), m == chat_now))
+            .collect();
+        if !chat_now.is_empty() && !chat_opts.iter().any(|(id, _, _)| id == &chat_now) {
+            chat_opts.insert(0, (chat_now.clone(), chat_now.clone(), true));
+        }
+
+        let model_rows = vec![
+            card_row(
+                k,
+                "ai-triage-model",
+                "Fast triage model",
+                Some("Sorts incoming mail and writes one-line row summaries."),
+                ai_popup_button::<S>(
+                    k,
+                    "ai-triage-model-menu",
+                    "Fast triage model",
+                    triage_now,
+                    triage_opts,
+                    |s, model, tx| {
+                        s.ai_ask(
+                            AiReq::ConfigSet(AiConfigPatch {
+                                triage_model: Some(model),
+                                ..AiConfigPatch::default()
+                            }),
+                            tx,
+                        );
+                    },
+                ),
+                true,
+            ),
+            card_row(
+                k,
+                "ai-chat-model",
+                "Capable chat model",
+                Some("Answers multi-turn questions, deep thread briefs, and reply drafts."),
+                ai_popup_button::<S>(
+                    k,
+                    "ai-chat-model-menu",
+                    "Capable chat model",
+                    chat_now,
+                    chat_opts,
+                    |s, model, tx| {
+                        s.ai_ask(
+                            AiReq::ConfigSet(AiConfigPatch {
+                                chat_model: Some(model),
+                                ..AiConfigPatch::default()
+                            }),
+                            tx,
+                        );
+                    },
+                ),
+                true,
+            ),
+        ];
+        out = out.child(group_card(k, "ai-models-grp", Some("ai-models"), Some("Models"), model_rows));
+    }
+
+    // ── Card 3: Triage & Reading Toggles ─────────────────────────────────────────────────────
+    let read_mode_labels: Vec<&str> = ThreadReadMode::ALL.iter().map(|m| m.name()).collect();
+    let read_mode_sel = ThreadReadMode::ALL.iter().position(|&m| m == prefs.thread_read_mode);
+    let read_mode_seg = theme::Segmented::new(&read_mode_labels, read_mode_sel)
+        .label("Default email view")
+        .width(Some(seg_w_for(&read_mode_labels, content_w)))
+        .on_pick(|s: &mut S, idx: usize, tx: &mut Tx| {
+            if let Some(&mode) = ThreadReadMode::ALL.get(idx) {
+                s.send(Event::SetThreadReadMode(mode), tx);
+            }
+        })
+        .build(k);
+
+    let triage_rows = vec![
+        card_row(
+            k,
+            "ai-auto-triage",
+            "Auto-triage inbox",
+            Some("Sort new incoming mail and keep row summaries up to date automatically."),
+            toggle_switch::<S>(k, "ai-auto-triage", "Auto-triage inbox", cfg.auto_triage, |s, v, tx| {
+                s.ai_ask(
+                    AiReq::ConfigSet(AiConfigPatch {
+                        auto_triage: Some(v),
+                        ..AiConfigPatch::default()
+                    }),
+                    tx,
+                );
+            }),
+            false,
+        ),
+        card_row(
+            k,
+            "ai-row-summaries",
+            "Row summaries",
+            Some("Show a one-line AI summary under subjects in the inbox list."),
+            toggle_switch::<S>(k, "ai-row-summaries", "Row summaries", prefs.ai_row_summaries, |s, v, tx| {
+                s.send(Event::SetAiRowSummaries(v), tx);
+            }),
+            false,
+        ),
+        card_row(
+            k,
+            "ai-row-actions",
+            "Row action buttons",
+            Some("Offer quick contextual actions directly on inbox rows."),
+            toggle_switch::<S>(k, "ai-row-actions", "Row action buttons", prefs.ai_row_actions, |s, v, tx| {
+                s.send(Event::SetAiRowActions(v), tx);
+            }),
+            false,
+        ),
+        card_row(
+            k,
+            "ai-home-sorting",
+            "Home tab sorting",
+            Some("Sort Home into Needs you, Updates, New people, and Waiting on."),
+            toggle_switch::<S>(k, "ai-home-sorting", "Home tab sorting", prefs.ai_home_sorting, |s, v, tx| {
+                s.send(Event::SetAiHomeSorting(v), tx);
+            }),
+            false,
+        ),
+        card_row(
+            k,
+            "ai-read-mode",
+            "Default email view",
+            Some("Smart opens dense or structured emails in Summary and short notes in Full."),
+            read_mode_seg,
+            true,
+        ),
+    ];
+    out = out.child(group_card(k, "ai-triage-grp", None, Some("Triage & reading"), triage_rows));
+
+    // ── Card 4: Daily Usage Meter & Re-triage Inbox ──────────────────────────────────────────
+    let used = mail.ai.status.as_ref().map_or(cfg.daily_tokens_used, |st| st.daily_tokens_used);
+    let cap = mail.ai.status.as_ref().map_or(cfg.daily_token_cap, |st| st.daily_token_cap).max(1);
+    let frac = (used as f32 / cap as f32).clamp(0.0, 1.0);
+    let cap_choices: [u64; 4] = [50_000, 150_000, 300_000, 500_000];
+    let cap_items: Vec<(String, String, bool)> = cap_choices
+        .iter()
+        .map(|&v| (v.to_string(), format!("{} tokens", format_tokens(v)), v == cap))
+        .collect();
+    let cap_menu = ai_popup_button::<S>(
+        k,
+        "ai-token-cap-menu",
+        "Daily token limit",
+        format!("{} tokens", format_tokens(cap)),
+        cap_items,
+        |s, picked, tx| {
+            if let Ok(v) = picked.parse::<u64>() {
+                s.ai_ask(
+                    AiReq::ConfigSet(AiConfigPatch {
+                        daily_token_cap: Some(v),
+                        ..AiConfigPatch::default()
+                    }),
+                    tx,
+                );
+            }
+        },
+    );
+    let bar_w = (content_w - 64.0).clamp(160.0, 560.0);
+    let usage_meter = col()
+        .key("ai-usage-meter")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text("Daily token budget").font(ty::CONTROL).color(i.text))
+                        .child(
+                            text(format!("{} / {} tokens used today", format_tokens(used), format_tokens(cap)))
+                                .font(ty::META)
+                                .color(i.muted),
+                        ),
+                )
+                .child(cap_menu),
+        )
+        .child(
+            el()
+                .key("ai-usage-track")
+                .w(bar_w)
+                .h(5.0)
+                .radius(2.5)
+                .fill(i.well)
+                .child(
+                    el()
+                        .key("ai-usage-fill")
+                        .w((bar_w * frac).round().max(if used > 0 { 4.0 } else { 0.0 }))
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(if frac >= 0.95 { k.c.danger.fg } else { i.accent }),
+                )
+                .a11y_hidden(),
+        );
+
+    let retriage_desc = match mail.ai.progress.as_ref() {
+        Some(p) if p.active => format!("Sorting in progress ({} done, {} pending).", p.done, p.pending),
+        _ => "Re-run sorting and summaries for visible inbox threads. Your manual moves stay intact.".to_owned(),
+    };
+    let retriage_row = card_row(
+        k,
+        "ai-retriage",
+        "Re-triage inbox",
+        Some(&retriage_desc),
+        ai_button::<S>(k, "ai-retriage-btn", "Re-triage inbox", false, false, |s, tx| {
+            let keys = s.ai_retriage_keys();
+            s.ai_ask(AiReq::Retriage { keys, force: true }, tx);
+        }),
+        false,
+    );
+
+    out = out.child(group_card(k, "ai-usage-grp", None, Some("Usage & triage"), vec![usage_meter, retriage_row]));
+    out
+}
+
 fn inbox_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     let settings = mail.settings();
     let org_rows = vec![
@@ -1340,14 +2090,6 @@ fn advanced_section<S: Host>(
 ) -> El {
     let native = !cfg!(target_arch = "wasm32");
     let mut out = col().key("advanced").w_full().gap(20.0);
-    if native {
-        out = out.child(card_box(
-            k,
-            "advanced-opencode",
-            None,
-            crate::parts::opencode::section::<S>(k, mail),
-        ));
-    }
     if native && remote.available {
         out = out.child(card_box(k, "advanced-agents", None, crate::parts::agents::section::<S>(k, mail, agents)));
     }
@@ -1366,8 +2108,8 @@ fn advanced_section<S: Host>(
 }
 
 fn has_advanced<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, remote: &crate::remote::Remote) -> bool {
-    !cfg!(target_arch = "wasm32")
-        || remote.available
+    remote.available
+        || crate::parts::remote::row_in_settings::<S>(k, remote).is_some()
         || accounts::clients_block::<S>(k, mail, accounts, 320.0).is_some()
 }
 
@@ -1400,6 +2142,15 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     // Accounts
     SearchEntry { title: "Connected accounts", subtitle: "Manage Gmail, Outlook, iCloud, and IMAP accounts", keywords: "email account add remove sign in sync", section: Section::Accounts, target_key: "accounts-heading" },
     SearchEntry { title: "Addresses & signatures", subtitle: "Send-as aliases and email signatures", keywords: "signature alias identity from default", section: Section::Accounts, target_key: "signatures" },
+    // AI
+    SearchEntry { title: "AI provider", subtitle: "Choose Gemini, Anthropic, OpenAI, OpenRouter, Ollama, or OpenCode", keywords: "ai llm gemini anthropic claude openai gpt openrouter ollama opencode provider", section: Section::Ai, target_key: "ai-provider" },
+    SearchEntry { title: "API key", subtitle: "Store provider API keys securely in OS Keychain", keywords: "api key secret keychain credential test connection gemini anthropic claude openai openrouter", section: Section::Ai, target_key: "ai-key" },
+    SearchEntry { title: "AI models", subtitle: "Fast triage model and capable chat model", keywords: "model flash pro sonnet haiku gpt llama triage chat", section: Section::Ai, target_key: "ai-models" },
+    SearchEntry { title: "Auto-triage inbox", subtitle: "Automatic AI sorting, row summaries, and row actions", keywords: "auto triage sorting summaries actions home tabs", section: Section::Ai, target_key: "ai-auto-triage" },
+    SearchEntry { title: "Default email view", subtitle: "Open conversations in Smart, Summary, or Full mode", keywords: "read mode smart summary full reader ai", section: Section::Ai, target_key: "ai-read-mode" },
+    SearchEntry { title: "Daily token budget", subtitle: "Token usage meter and background cap", keywords: "tokens budget limit usage cap meter", section: Section::Ai, target_key: "ai-usage-meter" },
+    SearchEntry { title: "Re-triage inbox", subtitle: "Re-run AI sorting and summaries on inbox threads", keywords: "retriage resort reclassify refresh ai inbox", section: Section::Ai, target_key: "ai-retriage" },
+    SearchEntry { title: "OpenCode", subtitle: "Local or remote OpenCode AI server connection", keywords: "ai llm model draft sort opencode server", section: Section::Ai, target_key: "opencode-row" },
     // Inbox
     SearchEntry { title: "Bundles", subtitle: "Group newsletters and updates in the inbox", keywords: "inbox tabs categories group newsletters", section: Section::Inbox, target_key: "bundles" },
     SearchEntry { title: "Morning brief", subtitle: "Quiet summary of unread mail", keywords: "digest summary brief unread", section: Section::Inbox, target_key: "morning-brief" },
@@ -1417,7 +2168,6 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Sender pictures", subtitle: "Avatars from Contacts and Gravatar", keywords: "avatars faces contacts gravatar bimi photos", section: Section::Privacy, target_key: "contact-pictures" },
     SearchEntry { title: "Blocked senders", subtitle: "Manage addresses you've blocked", keywords: "block unblock mute spam quiet", section: Section::Privacy, target_key: "blocked-heading" },
     // Advanced
-    SearchEntry { title: "OpenCode", subtitle: "AI server connection and sorting model", keywords: "ai llm model draft sort opencode server", section: Section::Advanced, target_key: "opencode-row" },
     SearchEntry { title: "Agents", subtitle: "Local AI agents, MCP setup, permissions, and hooks", keywords: "mcp claude code opencode hooks permissions", section: Section::Advanced, target_key: "agents-heading" },
     SearchEntry { title: "Servers & remote access", subtitle: "Sync across Macs and browser access", keywords: "remote sync devices qr browser keep running background", section: Section::Advanced, target_key: "remote-open" },
     SearchEntry { title: "OAuth clients", subtitle: "Custom Google and Microsoft client credentials", keywords: "google microsoft oauth client id secret", section: Section::Advanced, target_key: "clients-heading" },
@@ -1601,7 +2351,7 @@ fn sidebar_search<S: Host>(k: &Kit, search: &TextEdit, first_hit: Option<&'stati
     theme::craft::well(well, k.dark)
 }
 
-fn nav_item<S: Host>(k: &Kit, section: Section, active: bool) -> El {
+fn nav_item<S: AiSettingsHost>(k: &Kit, section: Section, active: bool) -> El {
     let i = theme::ink(k.dark);
     let mut r = row()
         .key(section.key())
@@ -1635,9 +2385,13 @@ fn nav_item<S: Host>(k: &Kit, section: Section, active: bool) -> El {
                 .min_w(0.0)
                 .a11y_hidden(),
         )
-        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             mark_section(None);
             s.set_settings_section(section);
+            if section == Section::Ai {
+                s.ai_ask(AiReq::ConfigGet, tx);
+                s.ai_ask(AiReq::Status, tx);
+            }
         });
     if active {
         r = if k.dark {
@@ -1674,7 +2428,7 @@ fn modal_close_button<S: Host>(k: &Kit) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn full_settings_modal<S: Host>(
+fn full_settings_modal<S: AiSettingsHost>(
     k: &Kit,
     mail: &Mail,
     accounts: &Accounts,
@@ -1839,6 +2593,7 @@ fn full_settings_modal<S: Host>(
             Section::General => general_section::<S>(k, mac, remote, content_w),
             Section::Appearance => appearance_section::<S>(k, mail, content_w),
             Section::Accounts => accounts_section::<S>(k, mail, accounts),
+            Section::Ai => ai_section::<S>(k, mail, content_w),
             Section::Inbox => inbox_section::<S>(k, mail, content_w),
             Section::Snippets => snippets_section::<S>(k, mail, composer),
             Section::Rules => rules_section::<S>(k, mail),
@@ -1963,9 +2718,13 @@ fn full_settings_modal<S: Host>(
                         .color(if on { i.text } else { i.muted })
                         .a11y_hidden(),
                 )
-                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     mark_section(None);
                     s.set_settings_section(sec);
+                    if sec == Section::Ai {
+                        s.ai_ask(AiReq::ConfigGet, tx);
+                        s.ai_ask(AiReq::Status, tx);
+                    }
                 });
             p = if on { p.fill(i.selected) } else { p.hover(i.hover) };
             pills = pills.child(p);
@@ -2013,6 +2772,7 @@ fn full_settings_modal<S: Host>(
                 && matches!(&ev.key, rune::Key::Text(t) if t == "/")
                 && !tx.focused().is_some_and(|f| {
                     f.ends_with(SEARCH_KEY)
+                        || f.starts_with("ai-")
                         || f.starts_with("snippet-")
                         || f.starts_with("signature-")
                         || f.starts_with("opencode-")
@@ -2060,7 +2820,7 @@ fn full_settings_modal<S: Host>(
 
 /// Mounts the Settings modal (or the Add Account / Rule editor sheet) in `layer` while open.
 #[allow(clippy::too_many_arguments)]
-pub fn settings_dialog<S: Host>(
+pub fn settings_dialog<S: AiSettingsHost>(
     k: &Kit,
     mail: &Mail,
     accounts: &Accounts,
@@ -2702,7 +3462,9 @@ mod tests {
         assert_eq!(section_for_key(crate::mail::rules::SECTION), Section::Rules);
         assert_eq!(section_for_key("keyboard-heading"), Section::Keyboard);
         assert_eq!(section_for_key("images"), Section::Privacy);
-        assert_eq!(section_for_key("opencode-row"), Section::Advanced);
+        assert_eq!(section_for_key("ai-heading"), Section::Ai);
+        assert_eq!(section_for_key("ai-provider"), Section::Ai);
+        assert_eq!(section_for_key("opencode-row"), Section::Ai);
         assert_eq!(section_for_key("agents-heading"), Section::Advanced);
     }
 
@@ -2711,6 +3473,11 @@ mod tests {
         let all = Section::ALL.to_vec();
         let hits = search_matches("dark mode", &all);
         assert!(hits.iter().any(|e| e.target_key == "mode"));
+
+        let ai_hits = search_matches("gemini api key", &all);
+        assert!(ai_hits.iter().any(|e| e.section == Section::Ai));
+        let key_hits = search_matches("keychain", &all);
+        assert!(key_hits.iter().any(|e| e.target_key == "ai-key"));
 
         let no_inbox: Vec<Section> = Section::ALL.into_iter().filter(|&s| s != Section::Inbox).collect();
         assert!(search_matches("bundles", &no_inbox).is_empty());

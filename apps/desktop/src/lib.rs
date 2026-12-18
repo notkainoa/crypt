@@ -60,6 +60,9 @@ pub mod layout;
 pub mod mailer;
 pub mod mail;
 pub mod microsoft;
+pub mod motion;
+#[cfg(test)]
+mod keymap_audit;
 mod native;
 /// The first run: the welcome and each provider's steps, in place of the app until an account of
 /// the person's own is here.

@@ -1,7 +1,8 @@
-//! Settings › Advanced › OpenCode: the server new mail is read by, in the Accounts pattern (a name,
-//! one action), with the one sentence that says what goes to it and, connected, the model new mail
-//! is sorted with as one menu. Off until Connect; another server's address and password are typed
-//! here when this Mac's OpenCode isn't running.
+//! Settings › AI › OpenCode: the OpenCode server option (embedded inside `Section::Ai` when
+//! `AiProviderId::OpenCode` is chosen), in the Accounts pattern (a name, one action), with the
+//! sentence that says what goes to it and, connected, the model new mail is sorted with as one
+//! menu. Off until Connect; another server's address and password are typed here when this Mac's
+//! OpenCode isn't running.
 
 use rune::{Anim, El, Tx, col, el, icon, row, text};
 use rune_kit::Kit;

@@ -17,6 +17,105 @@ use crate::theme;
 /// The root's key.
 const ROOT: &str = "window";
 
+/// Breakpoint and width limits for the trailing `unified-ai-sidebar` (Wave C mounts the live
+/// `parts::unified_sidebar::view` into this slot).
+pub const UNIFIED_DOCK_FROM: f32 = 960.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const UNIFIED_DEFAULT_W: f32 = 380.0;
+pub const UNIFIED_MIN_W: f32 = 320.0;
+pub const UNIFIED_MAX_W: f32 = 520.0;
+const MIN_MAIL_TRAY: f32 = 560.0;
+
+/// Resolved geometry for the trailing `unified-ai-sidebar` in a window of width `avail_w`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrailingSidebarLayout {
+    /// True when docked beside the mail tray (`avail_w >= 960pt`); false when rendered as a
+    /// trailing overlay drawer (or closed).
+    pub docked: bool,
+    /// Width reserved for the trailing sidebar panel itself (0 when closed).
+    pub sidebar_w: f32,
+    /// Remaining width available to the mail tray (Split view auto-folds to Zen when `< 960pt`).
+    pub mail_w: f32,
+}
+
+/// Computes docked vs overlay geometry for the trailing `unified-ai-sidebar`.
+pub fn trailing_sidebar_layout(avail_w: f32, open: bool, requested_w: f32) -> TrailingSidebarLayout {
+    if !open {
+        return TrailingSidebarLayout { docked: false, sidebar_w: 0.0, mail_w: avail_w };
+    }
+    let gutter = theme::depth::gutter();
+    if avail_w >= UNIFIED_DOCK_FROM {
+        let max_w = UNIFIED_MAX_W.min((avail_w - MIN_MAIL_TRAY - gutter).max(UNIFIED_MIN_W));
+        let sidebar_w = requested_w.clamp(UNIFIED_MIN_W, max_w).round();
+        let mail_w = (avail_w - sidebar_w - gutter).max(0.0);
+        TrailingSidebarLayout { docked: true, sidebar_w, mail_w }
+    } else {
+        let max_overlay = (avail_w - 32.0).max(UNIFIED_MIN_W).min(440.0);
+        let sidebar_w = requested_w.clamp(UNIFIED_MIN_W, max_overlay).round();
+        TrailingSidebarLayout { docked: false, sidebar_w, mail_w: avail_w }
+    }
+}
+
+/// Mounts the trailing `unified-ai-sidebar` either as a docked Tier-1 sibling beside `body`
+/// (`layout.docked == true`) or as a trailing overlay drawer inside `layer` (`< 960pt`).
+pub fn mount_trailing_sidebar(
+    body: El,
+    trailing: Option<El>,
+    layout: TrailingSidebarLayout,
+    head: f32,
+    dark: bool,
+    layer: &mut Vec<El>,
+) -> El {
+    let Some(panel) = trailing else {
+        return body;
+    };
+    let gutter = theme::depth::gutter();
+    if layout.docked {
+        let slot = col()
+            .key("unified-ai-slot")
+            .w(layout.sidebar_w + gutter)
+            .h_full()
+            .min_w(0.0)
+            .pt(head)
+            .pr(gutter)
+            .pb(gutter)
+            .transition(rune::Transition::none())
+            .child(panel);
+        rune::row()
+            .key("with-unified-sidebar")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .transition(rune::Transition::none())
+            .child(col().key("beside-unified").grow(1.0).min_w(0.0).h_full().transition(rune::Transition::none()).child(body))
+            .child(slot)
+    } else {
+        layer.push(
+            rune::el()
+                .key("unified-ai-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(theme::depth::scrim(dark))
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .key("unified-ai-overlay-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pt(head)
+                .pr(gutter)
+                .pb(gutter)
+                .items_end()
+                .transition(rune::Transition::none())
+                .child(panel),
+        );
+        body
+    }
+}
+
 /// What the window's chrome takes: the traffic lights' room at the band's start (macOS), the
 /// caption buttons' at its end (Windows), and the window's size as last laid out.
 #[derive(Clone, Copy, Debug)]
@@ -73,9 +172,13 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // The docked sidebar's room comes off the window's (sidebar::docked): what's beside it is
     // laid out as a window that much narrower.
     let side = crate::parts::sidebar::shown_width(mail).round();
-    let width = width - safe[1] - safe[3] - side;
+    let avail_width = width - safe[1] - safe[3] - side;
+    // Trailing unified-ai-sidebar plumbing (`s.mail.unified_chat.open` & `width_pt`).
+    let trailing_layout = trailing_sidebar_layout(avail_width, s.mail.unified_chat.open, s.mail.unified_chat.width_pt);
+    let width = trailing_layout.mail_w;
     theme::frame::set_touch(cx.hover_none());
-    // Split view where it's chosen and the window has its room; narrower, Zen (shell/split.rs).
+    // Split view where it's chosen and the mail area has its room (auto-folds Split → Zen when
+    // the docked right sidebar narrows the mail area below `SPLIT_FROM`).
     mail.set_split_wide(split::fits(width) && !cx.hover_none());
     theme::frame::set_split(split::active(s));
     theme::frame::set_width(zen::arrange(s, width).main);
@@ -85,12 +188,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // The traffic lights have a strip of their own over the band's row of controls; a short
     // window's band is one row with them in its middle.
     let (head, top) = zen::head(height);
-    // Docked and out, the sidebar holds what the band had (search, the tabs): the band goes, and
-    // the tray rises to the window's top, both on the way while the sidebar comes or goes. Not
-    // while searching or browsing files (the band has their fields). Reading in the list's
-    // place, Back and the steps stand at the conversation's own top instead (zen::reader_top).
-    let band_goes = (zen::NO_BAND || crate::parts::sidebar::docked(mail)) && mail.finder().is_none() && mail.browse_place().is_none();
-    zen::set_band(if !band_goes { 1.0 } else if zen::NO_BAND { 0.0 } else { 1.0 - side / crate::parts::sidebar::PINNED });
+    // Keep the top band (and its 4 horizontal Home tabs) visible even when the left sidebar is
+    // docked (`sidebar_docked == true` must NOT hide `list_band`).
+    let band_goes = zen::NO_BAND && mail.finder().is_none() && mail.browse_place().is_none();
+    zen::set_band(if !band_goes { 1.0 } else { 0.0 });
     // The tray's height: under the band, over the canvas's gutter at the foot.
     theme::frame::set_body(height - zen::tray_top(height) - theme::depth::gutter());
     // Where a first click into the window, which only brings it forward, may still drag it.
@@ -140,6 +241,18 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::gutter() + theme::frame::target() } else { 0.0 });
     let toggle = button_shown.then(|| zen::sidebar_button(&k, mail).transition(rune::Transition::none()).absolute(lead, top + (head - top - theme::frame::target()) / 2.0).paint_order(3));
     let mut layer = Vec::new();
+    // Trailing unified-ai-sidebar mount point (`parts::unified_sidebar::view`).
+    let trailing_panel: Option<El> = s.mail.unified_chat.open.then(|| {
+        crate::parts::unified_sidebar::view::<App>(
+            &k,
+            mail,
+            &mail.unified_chat,
+            &s.unified_search,
+            &s.unified_chat,
+            !trailing_layout.docked,
+        )
+    });
+    let body = mount_trailing_sidebar(body, trailing_panel, trailing_layout, zen::tray_top(height), dark, &mut layer);
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
     crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.
@@ -303,4 +416,37 @@ fn fault_view(dark: bool, f: inbox_api::Fault, path: &std::path::Path, test_run:
 fn test_full_screen() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| cfg!(debug_assertions) && inbox_api::lab_var_os!("INBOX_TEST_FULL_SCREEN").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_sidebar_layout_docks_wide_folds_split_and_overlays_narrow() {
+        // Closed: zero width reserved
+        let closed = trailing_sidebar_layout(1280.0, false, UNIFIED_DEFAULT_W);
+        assert!(!closed.docked);
+        assert_eq!(closed.sidebar_w, 0.0);
+        assert_eq!(closed.mail_w, 1280.0);
+
+        // Ultra-wide (1440pt): docked 380pt, mail area stays >= 960pt (3-pane Split fits)
+        let wide = trailing_sidebar_layout(1440.0, true, UNIFIED_DEFAULT_W);
+        assert!(wide.docked);
+        assert_eq!(wide.sidebar_w, 380.0);
+        assert!(split::fits(wide.mail_w));
+
+        // Standard desktop (1200pt): docked 380pt, mail area < 960pt (auto-folds Split -> Zen)
+        let mid = trailing_sidebar_layout(1200.0, true, UNIFIED_DEFAULT_W);
+        assert!(mid.docked);
+        assert_eq!(mid.sidebar_w, 380.0);
+        assert!(!split::fits(mid.mail_w));
+        assert!(mid.mail_w >= MIN_MAIL_TRAY);
+
+        // Narrow (< 960pt): overlay drawer, full mail width preserved underneath
+        let narrow = trailing_sidebar_layout(900.0, true, UNIFIED_DEFAULT_W);
+        assert!(!narrow.docked);
+        assert_eq!(narrow.mail_w, 900.0);
+        assert!(narrow.sidebar_w >= UNIFIED_MIN_W && narrow.sidebar_w <= 440.0);
+    }
 }

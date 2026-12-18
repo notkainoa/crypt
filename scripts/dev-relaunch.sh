@@ -26,6 +26,10 @@ echo "build: $(( $(date +%s) - start ))s (target: $CARGO_TARGET_DIR)"
 pkill -f "$CARGO_TARGET_DIR/debug/inbox" 2>/dev/null || true
 sleep 0.3
 
+# Pre-set MallocLargeCache=0 before launching so main.rs skips its macOS double-execve()
+# of the debug binary while preserving any caller-supplied override.
+export MallocLargeCache="${MallocLargeCache:-0}"
+
 if [[ "${REAL:-0}" == "1" ]]; then
   pid=$(INBOX_REAL_PROFILE=1 python3 -c '
 import os, subprocess, sys

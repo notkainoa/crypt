@@ -40,6 +40,8 @@ use crate::theme::{self, reading, ty, weight};
 
 /// A conversation between people as turns (the default; `Mail::turns`).
 pub mod turns;
+/// Aplos reader summary mode: `Summary | Full` switcher, structured summary card, and strip.
+pub mod summary;
 
 /// The reader's element key: it takes focus when a conversation opens.
 pub const KEY: &str = "reader";
@@ -2965,8 +2967,12 @@ pub fn page_complete(mail: &Mail, html: &Html, key: &Key) -> bool {
 }
 
 /// The conversation's messages may show: its page is here, and every message it shows in full
-/// may show (`message_ready`).
+/// may show (`message_ready`). In Summary mode, readiness depends only on the summary being
+/// present (never blocked on HTML layout).
 fn page_ready(mail: &Mail, html: &Html, key: &Key, look: ReaderLook) -> bool {
+    if summary::is_summary(mail, key, false) {
+        return true;
+    }
     let Some(page) = mail.reader().page.as_ref().filter(|p| p.key == *key) else { return false };
     let widths = message_widths(look, None);
     // Turns show every message's own words (the last thirty), and the ones shown as they came.
@@ -3489,7 +3495,7 @@ fn reply_name(name: &str, address: Option<&str>) -> String {
 /// inset button, plus icon-only Reply all when the thread reaches others and Forward) and quiet
 /// triage icons on the right (Later, More, Done).
 #[allow(clippy::too_many_arguments)]
-fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_draft: bool, no_reply: bool, own_last: bool, group: bool, can_reply: bool, can_remind: bool, can_archive: bool, measure: f32) -> El {
+fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_draft: bool, no_reply: bool, own_last: bool, group: bool, can_reply: bool, can_remind: bool, can_archive: bool, promote_done: bool, measure: f32) -> El {
     let i = theme::ink(k.dark);
     let words = draft.map(|b| b.split_whitespace().take(12).collect::<Vec<_>>().join(" ")).filter(|w| !w.is_empty());
     let spoken = match (&words, has_draft, to.is_empty(), no_reply) {
@@ -3581,7 +3587,34 @@ fn reply_box<S: Host>(k: &Kit, key: &Key, to: &str, draft: Option<&str>, has_dra
     let reply_all = (can_reply && group && !has_draft).then(|| icon_btn("reply-all", "Reply all", "A", &actions::REPLY_ALL, Event::Compose(crate::compose::Mode::ReplyAll)));
     let forward = (can_reply && !has_draft).then(|| icon_btn("reply-forward", "Forward", "F", &FORWARD, Event::Compose(crate::compose::Mode::Forward)));
     let later = can_remind.then(|| icon_btn("reply-later", "Remind me later", "H", &icons::CLOCK, Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())));
-    let done = can_archive.then(|| icon_btn("reply-done", "Done", "E", &icons::ARCHIVE, Event::Archive));
+    let done = can_archive.then(|| {
+        if promote_done {
+            let b = row()
+                .key("reply-done")
+                .role("button")
+                .label("Done")
+                .help(tooltip::unless_touch(tooltip::with_keys("Done", ["E"])))
+                .help_above()
+                .shortcut_hint("E")
+                .size(30.0, 30.0)
+                .center()
+                .radius(theme::craft::CELL)
+                .fill(i.chosen)
+                .border(1.0, i.chosen_edge)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover(card_hov)
+                .press(i.pressed)
+                .hover_group()
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(icon(&icons::ARCHIVE, 15.0).color(i.text).a11y_hidden())
+                .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::Archive, tx));
+            k.interactive(theme::craft::press(b))
+        } else {
+            icon_btn("reply-done", "Done", "E", &icons::ARCHIVE, Event::Archive)
+        }
+    });
     // Everything else done to the conversation: its menu.
     let target = key.clone();
     let more = k.interactive(theme::craft::press(
@@ -3657,11 +3690,14 @@ pub fn reaches_others(mail: &Mail, key: &Key) -> bool {
 
 /// The title, its byline and the messages. `foot` is placed inside the last expanded message
 /// card (falling back below the messages if every card is folded).
-fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&Summary>, look: ReaderLook, mut foot: Option<El>) -> El {
+fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&Summary>, look: ReaderLook, composing: bool, mut foot: Option<El>) -> El {
     let i = theme::ink(k.dark);
     let reader = mail.reader();
     let page = reader.page.as_ref().filter(|p| p.key == *key);
     let subject = conversation_title(mail, key, summary);
+    let triage = summary::eligible_triage(mail, key);
+    let has_summary = triage.is_some();
+    let in_summary = summary::is_summary(mail, key, composing);
     // The account only says something when there are several, and then by its address, as
     // Settings shows it: its name can be one the person never chose (an address's first part, a
     // command line's "workspace"), which reads as jargon under the subject (Ryan, 2026-12-01).
@@ -3677,8 +3713,8 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     meta.extend(crate::parts::followup::byline(mail, key));
     meta.extend(crate::parts::quiet::byline(mail, key));
     let watched = mail.is_watched(key);
-    let mut byline = row().key("byline").gap(8.0).center_y();
-    let has_byline = !meta.is_empty() || watched;
+    let mut byline = row().key("byline").w_full().gap(8.0).center_y().flex_wrap();
+    let has_byline = !meta.is_empty() || watched || has_summary;
     let mut spoken = meta.clone();
     if watched {
         spoken.push("Watching".to_owned());
@@ -3709,6 +3745,11 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
         );
         byline = byline.child(k.interactive(pill));
     }
+    if has_summary {
+        byline = byline
+            .child(el().grow(1.0).min_w(8.0).a11y_hidden())
+            .child(summary::switcher::<S>(k, key, in_summary));
+    }
     // A short window has room for two lines of it.
     let short = pane_height() < 560.0;
     // A subject that runs past two lines steps down, so it heads the page without shouting.
@@ -3716,6 +3757,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     // whole subject under the pointer and in its heading's name.
     let title_font = if subject.chars().count() > 90 || (short && subject.chars().count() > 40) { reading::TITLE_NARROW } else { look.title };
     let heading = text(subject.clone()).font(title_font).color(i.text).wrap().max_lines(if short { 2 } else { 4 }).help_when_truncated(subject.clone()).selectable(true).role("heading").level(1).label(subject.clone());
+    let band_byline = (short && look.title_in_band && has_byline).then(|| row().key("band-byline").w_full().px(INSET).pb(4.0).child(byline.clone()));
     let title = col()
         .key("title")
         .w_full()
@@ -3725,14 +3767,17 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
         // Nothing to say under the title (one account, no reminder): no line. No gist or
         // overview under it ("Ana asks …", "Waiting on their answer since …"): the messages
         // say it themselves (Ryan, 2026-12-02).
-        .children((has_byline && !short).then_some(byline));
+        .children((has_byline && !(short && look.title_in_band)).then_some(byline));
     // A short window (split view, a laptop's half): the subject is one line in the action line
     // instead of a title block, so the message starts in the window's top third (74).
     let mut title = Some(title);
     let mut doc = col().key("messages").w_full().children(if short { None } else { title.take() });
     if short {
         // The frame's band carries the subject in a short window (frame round 9).
-        doc = doc.children(title.take().filter(|_| !look.title_in_band)).child(el().h(if look.title_in_band { 8.0 } else { 18.0 }));
+        doc = doc
+            .children(title.take().filter(|_| !look.title_in_band))
+            .children(band_byline)
+            .child(el().h(if look.title_in_band { 8.0 } else { 18.0 }));
     } else {
         doc = doc.child(el().h(18.0));
     }
@@ -3754,6 +3799,10 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     // laid out unseen, so formatted mail prepares for its place.
     let ready = page_ready(mail, html, key, look);
     let outer = doc;
+    if in_summary && let Some(t) = triage {
+        return outer.child(summary::summary_card::<S>(k, mail, key, page, t, look));
+    }
+    let outer = outer.children(triage.and_then(|t| summary::compact_strip::<S>(k, key, t, look)));
     // A conversation between people: as turns (turns.rs).
     if mail.turns() {
         let doc = col()
@@ -3809,7 +3858,6 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     };
     doc = doc.children(earlier_row::<S>(k, mail, key));
     // While the composer is open here, it is the draft: the kept draft steps out of its way.
-    let composing = matches!(mail.reply(), Reply::Open { thread } if thread == key);
     let last_open = page.messages.iter().enumerate().rev().find(|(_, m)| !(composing && is_draft(mail, m))).map(|(idx, _)| idx).filter(|&idx| mail.shows_in_full(page, idx));
     for (idx, m) in page.messages.iter().enumerate() {
         let id = &m.header.id;
@@ -4133,10 +4181,21 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     let look = fit(look, pane);
     let summary = mail.summary(key);
     let facts = summary.map(|s| (s.facts.starred, s.facts.unread));
-    // (Turns: photos and people's pictures draw again as they decode.)
-    let version = (crate::mail::key_str(key), mail.revisions().reader, facts, theme::look(), look.measure.to_bits(), look.body.size.to_bits(), shield::revision(), mail.directory().revision, html.revision, (mail.files().photos_ready(), crate::mail::faces::revision()));
-    // (The reader's own revision covers its page, its focus and what's unfolded.)
     let open = matches!(mail.reply(), Reply::Open { thread } if thread == key);
+    let can_reply = mail.directory().rights(&key.account).reply;
+    let composing = open && composer.draft.as_ref().is_some_and(|d| d.thread_key().as_ref() == Some(key));
+    let show_composer = can_reply && composing;
+    let in_summary = summary::is_summary(mail, key, show_composer);
+    let triage_rev = mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| p.triage.as_ref()).map_or(0, |t| t.row.triage_rev);
+    let promote_done = mail
+        .reader()
+        .page
+        .as_ref()
+        .filter(|p| p.key == *key)
+        .and_then(|p| p.triage.as_ref())
+        .is_some_and(|t| t.reader_actions.iter().any(|a| a.live() && a.kind == inbox_api::ActionKind::Archive));
+    // (Turns: photos and people's pictures draw again as they decode.)
+    let version = (crate::mail::key_str(key), mail.revisions().reader, facts, theme::look(), look.measure.to_bits(), look.body.size.to_bits(), shield::revision(), mail.directory().revision, html.revision, (mail.files().photos_ready(), crate::mail::faces::revision()), (in_summary, triage_rev, summary::mode_rev()));
     let to = mail
         .reader()
         .page
@@ -4173,14 +4232,11 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // An account that can't send offers no reply box; nor does a conversation whose messages
     // aren't showing yet, or whose newest is the person's draft (pressing it carries on).
     let last_draft = mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| p.messages.last()).is_some_and(|m| is_draft(mail, m));
-    let can_reply = mail.directory().rights(&key.account).reply;
-    let composing = open && composer.draft.as_ref().is_some_and(|d| d.thread_key().as_ref() == Some(key));
     // The closed box waits for the messages and steps aside for a draft; the composer, once
     // open, always shows. It waits as the keys step too: a page still drawing its body's loading
     // lines is a guess at its height, and a box under it would move when the body lands.
     let ready = page_ready(mail, html, key, look);
     let show_bar = ready && (!last_draft || composing);
-    let show_composer = can_reply && composing;
     // The page follows the cursor in the frame it moves: the title, sender and date from what
     // the list has, the body as soon as it's here (read and formatted ahead for the next ones).
     let shown_key = crate::mail::key_str(key);
@@ -4219,7 +4275,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // The card the bar docks in stands in a back card (a new message's, `full_card`): the bar
     // sits that much higher, inside the front card.
     let shell = if !has_outgoing && last_open.is_some_and(|m| mail.was_unread(m)) { SHELL } else { 0.0 };
-    let docked_in_card = has_outgoing || (shield::failed(&whole).is_none() && has_last_open);
+    let docked_in_card = has_outgoing || (!in_summary && shield::failed(&whole).is_none() && has_last_open);
     let messages_v = hash64(&(&version, show_bar && !has_outgoing && docked_in_card));
     // A first open (launch, or the reader opening from nothing) shows its page whole or not at
     // all while its hold lasts: no title over loading lines in the first frame.
@@ -4231,7 +4287,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         const PAD_Y: f32 = 8.0;
         const BAR_H: f32 = 30.0;
         let i = theme::ink(k.dark);
-        let inner = reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, look.measure);
+        let inner = reply_box::<S>(k, key, &to, draft_words, has_draft, no_reply, own_last, group, can_reply, can_remind, can_archive, promote_done, look.measure);
         // Borderless frosted pill matching the sticky compose card (~40% pass-through, blur 20):
         // stays completely invisible while docked inside the last card (`shift == 0`), fading in
         // smoothly over the first 16pt once stuck to the viewport bottom.
@@ -4320,7 +4376,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             // Past the per-message boundaries, the conversation's own parts (its title, the
             // earlier-messages row): one that fails says so, and the app goes on.
             let foot = (show_bar && !has_outgoing && docked_in_card).then(|| el().key("card-foot-slot").w_full().h(30.0).a11y_hidden());
-            let drawn = shield::failed(&whole).is_none().then(|| shield::run(&whole, "draw", || page::<S>(k, mail, html, key, summary, look, foot))).flatten();
+            let drawn = shield::failed(&whole).is_none().then(|| shield::run(&whole, "draw", || page::<S>(k, mail, html, key, summary, look, composing, foot))).flatten();
             drawn.unwrap_or_else(|| col().key("page-failed").w_full().px(INSET).child(status_line(k, "failed", "This conversation couldn't be shown.".to_owned())))
         }))
         .children(crate::parts::compose::outgoing::<S>(
@@ -4331,7 +4387,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             (show_bar && has_outgoing).then(|| el().key("card-foot-slot").w_full().h(30.0).a11y_hidden()),
         ))
         .children(sticky_bar)
-        .children((!composing && show_bar && can_reply).then(|| crate::parts::chips::line::<S>(k, mail).map(|l| col().w_full().pt(SPACE).child(card_slot(look).0.px(INSET).child(l)))).flatten())
+        .children((!composing && show_bar).then(|| crate::parts::chips::line::<S>(k, mail).map(|l| col().w_full().pt(SPACE).child(card_slot(look).0.px(INSET).child(l)))).flatten())
         .children(sticky_composer);
     let width = look.measure;
     let title = summary.map(|s| s.facts.subject.clone()).unwrap_or_default();
@@ -4379,10 +4435,25 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
                 })
             }
         })
-        .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-            if ev.is_command('o') && !ev.mods.shift && !ev.mods.alt {
-                return open_files(s, tx);
-            }
+        .on_key({
+            let key_for_keys = key.clone();
+            move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                if summary::is_summary(s.mail(), &key_for_keys, show_composer) {
+                    let plain = !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
+                    if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && ev.mods.shift && matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("o")) {
+                        summary::ensure_full(&key_for_keys);
+                        return true;
+                    }
+                    if (ev.is_command('f') && !ev.mods.shift && !ev.mods.alt)
+                        || (ev.is_command('p') && !ev.mods.shift && !ev.mods.alt)
+                        || (plain && matches!(&ev.key, rune::Key::Text(t) if matches!(t.to_ascii_lowercase().as_str(), "n" | "p" | "i" | "q")))
+                    {
+                        summary::ensure_full(&key_for_keys);
+                    }
+                }
+                if ev.is_command('o') && !ev.mods.shift && !ev.mods.alt {
+                    return open_files(s, tx);
+                }
             let space = matches!(&ev.key, rune::Key::Text(t) if t == " ") && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl;
             // The reader itself, or a message heading in it that N or P brought the keys to (a
             // field or control inside keeps its own keys).
@@ -4429,6 +4500,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
                 return true;
             }
             false
+        }
         })
         // Text arriving above what's on screen doesn't move it.
         .scroll_anchor()

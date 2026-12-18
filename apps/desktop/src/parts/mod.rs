@@ -4,6 +4,7 @@
 
 pub mod accounts;
 pub mod actions;
+pub mod ai_ui;
 pub mod answer;
 pub mod bar;
 pub mod brief;
@@ -39,4 +40,6 @@ pub mod tips;
 pub mod unsub;
 pub mod clean;
 pub mod suggest;
+pub mod suggested_actions;
 pub mod coach;
+pub mod unified_sidebar;
