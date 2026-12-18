@@ -414,19 +414,75 @@ pub fn drawer_top(chrome: Chrome) -> f32 {
     head(chrome.height).0
 }
 
-/// A place's name in the band, and how many in it are unread.
+/// Display title for a non-Inbox sidebar place (`Receipts & Records`, `Newsletters`,
+/// `Everything Else`, `Later`, `All mail`, `Done`, `Starred`, `Drafts`, `Sent`, `Trash`, etc.).
+fn place_label(mail: &Mail) -> String {
+    let title = mail.title();
+    if !title.is_empty() && (title != "Inbox" || mail.at_inbox()) {
+        return title;
+    }
+    mail.directory().scope_title(&mail.route().scope)
+}
+
+/// Unique key for the top bar strip when viewing a non-Inbox place (or cleanup overlay), locked to
+/// `mail.page()` so the strip's vertical crossfade fires on the exact frame the email list turns.
+fn place_strip_key(mail: &Mail) -> String {
+    if mail.cleaning() {
+        return "band-strip-clean".to_owned();
+    }
+    if mail.screening() {
+        return "band-strip-screen".to_owned();
+    }
+    if mail.suggesting() {
+        return "band-strip-suggest".to_owned();
+    }
+    format!("band-strip-{}", mail.page())
+}
+
+/// A non-Inbox sidebar place rendered as a single active tab pill in the top bar: exact same
+/// height (`f::target()`), horizontal padding (`TAB_PAD`), count gap (`COUNT_GAP`), corner radius
+/// (`8.0`), `TAB_FONT` / `COUNT_FONT`, and `i.selected` active surface as `[ Needs you 15 ]`.
 fn place(k: &Kit, mail: &Mail) -> El {
     let i = theme::ink(k.dark);
-    let name = mail.title();
+    let name = place_label(mail);
     let unread = mail.band_unread();
-    row()
+    let in_search = mail.finder().is_some_and(|f| f.split.is_none());
+    let active = !mail.composing_new() && !in_search;
+    let a11y_label = if unread > 0 { format!("{name}, {unread} unread") } else { name.clone() };
+    let text_color = if active { i.text } else { i.muted };
+    let count_color = if active { i.muted } else { i.faint };
+    let pill = row()
         .key("heading")
-        .gap(8.0)
+        .role("tab")
+        .label(a11y_label)
+        .focus_selected(active)
+        .h(f::target())
+        .px(TAB_PAD)
+        .gap(COUNT_GAP)
         .center_y()
         .min_w(0.0)
         .shrink()
-        .child(text(name.clone()).key("title").font(ty::TAB_ON).color(i.text).truncate().shrink().role("heading").label(name))
-        .children((unread > 0).then(|| text(crate::mail::dir::grouped(unread)).key("unread").font(ty::META).color(i.faint).mt(2.0).role("status").label(format!("{unread} unread"))))
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(name.clone()).key("title").font(TAB_FONT).color(text_color).group_color(i.text).truncate().shrink().role("heading").label(name.clone()))
+        .children((unread > 0).then(|| text(crate::mail::dir::grouped(unread)).key("unread").font(COUNT_FONT).color(count_color).role("status").label(format!("{unread} unread"))))
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            if s.mail.finder().is_some_and(|f| f.split.is_none()) {
+                s.send(Event::FindClose, tx);
+            } else if reading(&s.mail) {
+                s.send(Event::Back, tx);
+            }
+        });
+    let pill = if active {
+        k.interactive_with(pill.fill(i.selected), rune::Color::TRANSPARENT, i.pressed)
+    } else {
+        k.interactive(pill)
+    };
+    row().key("band-place").role("tablist").label(name).center_y().min_w(0.0).shrink().child(pill)
 }
 
 /// Cached single-line text width measurement for band labels, tabs and counts (avoids repeated
@@ -496,18 +552,12 @@ pub(crate) fn tabs_wide_of(tabs: &[crate::mail::strip::Tabbed]) -> f32 {
     total
 }
 
-/// The tabs coming into the band: fading in over the page's time, as the band's end does.
-const TABS_IN: [rune::Beat; 2] = [rune::Beat::new(0.0).opacity(0.0), rune::Beat::new(0.18).opacity(1.0).easing(rune::Easing::EASE_OUT)];
-
 fn tabs(k: &Kit, mail: &Mail) -> Option<El> {
     // Their names, the one in view on a quiet pill (no well round them), as the list's own top
-    // has them (list_tabs).
+    // has them (list_tabs). Crossfade/slide on sidebar place switches is driven by
+    // `turn::band_strip` so Home tabs never double-fade or jump on horizontal tab switches.
     let r = list_tabs(k, mail)?;
-    // They come and go as the band's end does (its search, a conversation's actions): fading in
-    // on the page's curve, out quicker, inside a band whose other changes land at once.
-    // (A keyframed fade on the render clock: the tabs usually arrive with the inbox's rows, in a
-    // frame that lands at once, where a transition wouldn't play.)
-    Some(row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).animated_changes().transition(turn::reader_actions()).child(r.sequence(rune::Sequence::new(&TABS_IN))))
+    Some(row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).child(r))
 }
 
 /// The band's inner width, between its start (past the traffic lights) and its end (before
@@ -685,40 +735,36 @@ pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
 }
 
 /// What the list's band has left for the screener's line (parts/clean.rs) once everything else
-/// in it has its room: past the sidebar's button and the tabs, or past a place's name, and
-/// before Compose and search's field (split.rs `tail_wide`).
+/// in it has its room: past the sidebar's button and the tabs or active place pill, and before
+/// Compose and search's field (split.rs `tail_wide`).
 fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
-    let (inner, _) = band_inner(chrome, a.side == 0.0);
-    let inner = inner - super::split::tail_wide(s);
+    let (_, top) = head(chrome.height);
+    let trail = if top < 20.0 && a.side == 0.0 { caption_trail(chrome) } else { 0.0 };
+    let has_lead_button = !(crate::parts::sidebar::docked(mail) && mail.sidebar_pinned());
+    let inner = f::width() - tabs_band_pl(chrome, has_lead_button) - trail - super::split::tail_wide(s);
+    let button = if has_lead_button { f::target() + 6.0 } else { 0.0 };
     let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0) + sorting_wide(mail);
-    // "3 new" after the tabs or the name, with the gap before it.
+    // "3 new" after the tabs or place pill, with the gap before it.
     let n = mail.arrived();
     let chip = if n > 0 && list::scrolled() > 1.0 { 14.0 + 16.0 + 11.0 + 5.0 + wide(&format!("{n} new"), weight(ty::META, 520.0)) } else { 0.0 };
-    // The tabs stand where cleanup and the screener don't put their names (parts/clean.rs title).
-    if !mail.sender_overlay() && !mail.tabs().is_empty() {
-        let (_, top) = head(chrome.height);
-        let trail = if top < 20.0 && a.side == 0.0 { caption_trail(chrome) } else { 0.0 };
-        let has_lead_button = !(crate::parts::sidebar::docked(mail) && mail.sidebar_pinned());
-        let tabs_inner = f::width() - tabs_band_pl(chrome, has_lead_button) - trail - super::split::tail_wide(s);
-        let button = if has_lead_button { f::target() + 6.0 } else { 0.0 };
-        return tabs_inner - button - tabs_wide(mail) - chip - 12.0 - away;
-    }
-    let (_, top) = head(chrome.height);
-    let x = (f::dot_x() - f::target() / 2.0).max(if top < 20.0 { lights_lead(chrome) } else { 0.0 });
-    let words = wide(&mail.title(), ty::TAB_ON) + if mail.band_unread() > 0 { 8.0 + wide(&crate::mail::dir::grouped(mail.band_unread()), ty::META) } else { 0.0 };
-    let start = f::text_x().max(x + f::target()) - x;
-    inner - start - words - chip - 12.0 - away
+    let strip_w = if !mail.sender_overlay() && !mail.tabs().is_empty() {
+        tabs_wide(mail)
+    } else {
+        tab_wide(&place_label(mail), mail.band_unread())
+    };
+    inner - button - strip_w - chip - 12.0 - away
 }
 
-/// The list's band: the sidebar's button at its start, then the inbox's splits as tabs (a place
-/// without splits says its name instead); at its end what's passing (the screener's line, the
-/// service being away), then Compose and search's field (split.rs `band_tail`). Settings isn't
-/// in it: it's ⌘, and the drawer's foot.
+/// The list's band: the sidebar's button at its start (when collapsed/drawer), then either the
+/// horizontal Home tabs strip or a matching flush-left active tab pill for any non-Inbox sidebar
+/// place (Receipts & Records, Newsletters, Everything Else, Later, All mail, Done, Starred,
+/// Drafts, Sent, Trash, labels), wrapped in `turn::band_strip` so sidebar place switches crossfade
+/// and glide vertically in sync with the email list below.
 fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
-    let (b, gap) = band("list-bar", chrome, a.side == 0.0);
+    let i = theme::ink(k.dark);
     // The band's row height whether anything's in it or not: a conversation's actions leaving it
     // as one closes stay where they were drawn (an empty end was 0 high, and they dropped 16 pt
     // to its middle on their way out).
@@ -738,58 +784,53 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         // Split view's conversation's actions, and the view button (shell/split.rs).
         .children(super::split::band_tail(s, k));
     let title = crate::parts::clean::title(k, mail);
-    // The words at the band's start sit on the rows' text, as the glyph's first word did; past
-    // a Mac's traffic lights they follow the lights.
-    let lead = words_lead(chrome, gap);
-    match tabs(k, mail).filter(|_| title.is_none()) {
-        // The pills stand on the band's centre, on top. Each side has its own fixed region, the
-        // half of the band the pills leave, and what's in it is clipped and truncated inside it:
-        // nothing in the band runs under the pills at any width (Ryan, 2026-12-02: an account's
-        // error ran under them).
-        Some(tabs) => {
-            // Align the first Home tab pill flush with the email card's left edge when the
-            // docked sidebar is open (no lead button in the band), and directly past the sidebar
-            // toggle / drawer button (clearing macOS traffic lights) when closed.
-            let (h, top) = head(chrome.height);
-            let trail = if top < 20.0 && a.side == 0.0 { caption_trail(chrome) } else { 0.0 };
-            let lead_btn = lead_button(k, mail);
-            let has_lead_button = lead_btn.is_some();
-            let tabs = if has_lead_button { tabs.ml(6.0) } else { tabs };
-            let tabs_bar = row()
-                .key("list-bar")
-                .transition(rune::Transition::none())
-                .instant_changes()
-                .w_full()
-                .h(h)
-                .pt(top)
-                .pl(tabs_band_pl(chrome, has_lead_button))
-                .pr(trail)
-                .center_y()
-                .window_drag();
-            let start = row()
-                .key("band-start")
-                .min_w(0.0)
-                .shrink()
-                .center_y()
-                .clip_rounded(0.0)
-                .children(lead_btn.map(|b| turn::lead_slot(b.min_w(0.0))))
-                .child(tabs)
-                .children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
-            tabs_bar.child(start).child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden()).child(end)
-        }
-        // Elsewhere (Sent, a label, cleanup) the place's name opens the drawer, in the glyph's
-        // place. Account problems are the drawer's account lines', never the band's.
-        // The sidebar's button, then the place's name as words beside it (Starred, a label,
-        // cleanup), as the inbox has its button and then its tabs.
+    let (h, top) = head(chrome.height);
+    let trail = if top < 20.0 && a.side == 0.0 { caption_trail(chrome) } else { 0.0 };
+    let lead_btn = lead_button(k, mail);
+    let has_lead_button = lead_btn.is_some();
+    let (strip_key, strip_el) = match tabs(k, mail).filter(|_| title.is_none()) {
+        Some(tabs_el) => ("band-strip-home".to_owned(), tabs_el),
         None => {
-            let name = title.unwrap_or_else(|| place(k, mail));
-            let start = row().key("band-place").h(f::target()).gap(4.0).min_w(0.0).center_y().children(lead_button(k, mail)).child(row().px(8.0).min_w(0.0).shrink().center_y().clip_rounded(0.0).child(name));
-            b.child(row().key("band-start").center_y().min_w(0.0).shrink().pl(lead).child(turn::lead_slot(start)))
-                .children(arrived(k, mail).map(|e| e.ml(14.0)))
-                .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
-                .child(end)
+            let pill = match title {
+                Some(clean_title) => row()
+                    .key("band-place")
+                    .h(f::target())
+                    .px(TAB_PAD)
+                    .center_y()
+                    .min_w(0.0)
+                    .shrink()
+                    .radius(8.0)
+                    .fill(i.selected)
+                    .child(clean_title),
+                None => place(k, mail),
+            };
+            (place_strip_key(mail), pill)
         }
-    }
+    };
+    let strip = turn::band_strip(strip_el, &strip_key);
+    let strip = if has_lead_button { strip.ml(6.0) } else { strip };
+    let tabs_bar = row()
+        .key("list-bar")
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .w_full()
+        .h(h)
+        .pt(top)
+        .pl(tabs_band_pl(chrome, has_lead_button))
+        .pr(trail)
+        .center_y()
+        .window_drag();
+    let start = row()
+        .key("band-start")
+        .h_full()
+        .min_w(0.0)
+        .shrink()
+        .center_y()
+        .clip_rounded(0.0)
+        .children(lead_btn.map(|b| turn::lead_slot(b.min_w(0.0))))
+        .child(strip)
+        .children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
+    tabs_bar.child(start).child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden()).child(end)
 }
 
 /// The band over the attachment browser: back to where it was opened, its name and how many.
@@ -1430,6 +1471,71 @@ mod tests {
         //    present): matches `shell/mod.rs`'s floating sidebar toggle position.
         let fullscreen_closed = Chrome { lights: 0.0, trailing: 0.0, width: 1240.0, height: 820.0 };
         assert_eq!(tabs_band_pl(fullscreen_closed, true), f::dot_x() - f::target() / 2.0);
+    }
+
+    #[test]
+    fn non_inbox_place_renders_as_flush_left_active_tab_pill() {
+        f::set_width(1000.0);
+        f::set_safe([0.0; 4]);
+        f::set_touch(false);
+
+        let mut mail = Mail::new(
+            inbox_core::Settings::default(),
+            inbox_core::LocalClock::new(1_700_000_000_000, 0),
+            &std::collections::HashMap::new(),
+        );
+        let newsletters = inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:newsletters".to_owned()));
+        let _ = mail.step(Event::SetScope(newsletters), 0.0);
+        assert_eq!(place_label(&mail), "Newsletters");
+
+        for (scope, expected) in [
+            (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:records".to_owned())), "Receipts & Records"),
+            (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:everything_else".to_owned())), "Everything Else"),
+            (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@live".to_owned())), "All mail"),
+            (inbox_core::MailScope::Starred, "Starred"),
+            (inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:newsletters".to_owned())), "Newsletters"),
+        ] {
+            let _ = mail.step(Event::SetScope(scope), 1.0);
+            assert_eq!(place_label(&mail), expected);
+        }
+
+        struct PillState {
+            mail: Mail,
+        }
+        fn pill_view(s: &PillState, cx: &mut rune::Cx<PillState>) -> El {
+            let settings = s.mail.settings();
+            let look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(look);
+            let chrome = Chrome { lights: 0.0, trailing: 0.0, width: 1000.0, height: 820.0 };
+            let (h, top) = head(chrome.height);
+            row()
+                .key("list-bar")
+                .w(1000.0)
+                .h(h)
+                .pt(top)
+                .pl(tabs_band_pl(chrome, false))
+                .center_y()
+                .child(turn::band_strip(place(&k, &s.mail), &place_strip_key(&s.mail)))
+        }
+
+        let mut rt = rune::Runtime::new(
+            PillState { mail },
+            pill_view,
+            (1000.0, 50.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        let pill = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("heading"))
+            .expect("non-Inbox place must render active tab pill");
+        assert!(pill.rect[0].abs() < 0.5, "place pill must be flush-left at x=0, got {}", pill.rect[0]);
+        assert!((pill.rect[3] - f::target()).abs() < 0.5, "place pill must match tab height ({}), got {}", f::target(), pill.rect[3]);
+        let expected_w = tab_wide("Newsletters", 0);
+        assert!((pill.rect[2] - expected_w).abs() < 2.0, "place pill width ({}) should match tab_wide ({expected_w})", pill.rect[2]);
     }
 
     #[test]

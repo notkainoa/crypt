@@ -41,6 +41,12 @@ use crate::parts::list;
 pub const TURN: Spring = Spring::new(0.18, 0.0);
 /// How far it comes from (points).
 const TURN_BY: f32 = 24.0;
+/// Top band strip vertical crossfade/slide when switching between sidebar places (~190 ms ease-out,
+/// zero bounce), moving in sync with the email list below.
+pub const BAND_IN: Spring = Spring::new(0.19, 0.0);
+pub const BAND_OUT: Spring = Spring::new(0.14, 0.0);
+const BAND_SLIDE_BY: f32 = 10.0;
+const BAND_SECS: f64 = 0.20;
 /// How the command palette comes in at the window's top (Ryan, 2026-12-02: "a generic ⌘K
 /// palette at the top, maybe with a nice animation where it swoops down or morphs from another
 /// component"): a short fall into place (`Swoop`), or growing out of the split pills' track
@@ -479,6 +485,9 @@ thread_local! {
     static PAGE: RefCell<(String, SlideDir)> = const { RefCell::new((String::new(), SlideDir::Left)) };
     /// The UI surface that triggered the pending navigation, if any.
     static NAV_SOURCE: Cell<Option<NavSource>> = const { Cell::new(None) };
+    /// Active vertical slide direction for the top band strip during a sidebar place switch, and
+    /// the clock deadline when the glide settles (`tx.wake_at`).
+    static BAND_TURN: Cell<Option<(SlideDir, f64)>> = const { Cell::new(None) };
     /// The page the frame last tended.
     static SHOWN: RefCell<String> = const { RefCell::new(String::new()) };
     /// Until when a tab's list lands whole, its key held down.
@@ -609,6 +618,14 @@ fn relaid(mail: &crate::mail::Mail, last: &str, page: &str) -> bool {
 /// another the change moves (unless the key is held down), the page has its own scroll back and
 /// the keys are on its list, in the change that brings it.
 pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
+    let now = tx.clock();
+    if let Some((_, until)) = BAND_TURN.with(Cell::get) {
+        if now >= until {
+            BAND_TURN.with(|b| b.set(None));
+        } else {
+            tx.wake_at(until);
+        }
+    }
     let page = mail.page();
     let page = page.as_str();
     let Some(last) = SHOWN.with_borrow_mut(|s| (s != page).then(|| std::mem::replace(s, page.to_owned()))) else { return };
@@ -617,11 +634,18 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
         return;
     }
     // Tab held down: each repeat's page lands whole, the raised pill alone sliding through them.
-    let held = tx.clock() < HELD_UNTIL.with(Cell::get);
+    let held = now < HELD_UNTIL.with(Cell::get);
     // The inbox's layout changed (Bundles): the same place, so it cuts too.
     PAGE_CUT.with(|c| c.set(held || relaid(mail, &last, page)));
-    if nav_step(mail, &last, page).is_some() && !held {
+    if let Some(dir) = nav_step(mail, &last, page)
+        && !held
+    {
         PAGE_TURNING.with(|p| p.set(true));
+        if matches!(dir, SlideDir::Up | SlideDir::Down) {
+            let until = now + BAND_SECS;
+            BAND_TURN.with(|b| b.set(Some((dir, until))));
+            tx.wake_at(until);
+        }
         tx.animated();
     }
     // The keys stay with the list, or a split's results: the new page's, in the change that
@@ -667,6 +691,60 @@ pub fn page(mail: &crate::mail::Mail, page: &str, content: El) -> El {
 /// page's own directional slide (`list-page-*`).
 pub fn pages(page: El) -> El {
     col().key("list-pages").w_full().grow(1.0).min_h(0.0).transition(Transition::none()).child_exit(Transition::none()).child(page)
+}
+
+/// Vertical enter offset for the top band strip when switching sidebar places (0 under Reduce
+/// Motion or for horizontal Home tab switches).
+pub(crate) fn band_strip_offset(dir: Option<SlideDir>, reduced: bool) -> f32 {
+    if reduced {
+        return 0.0;
+    }
+    match dir {
+        Some(SlideDir::Up) => BAND_SLIDE_BY,
+        Some(SlideDir::Down) => -BAND_SLIDE_BY,
+        _ => 0.0,
+    }
+}
+
+/// Top band strip slot (`Home tabs` or single-place tab pill): stays completely still while
+/// switching horizontally between Home tabs (same `key`), and glides with a subtle vertical slide
+/// + opacity crossfade in sync with the email list whenever switching between sidebar places
+/// (different `key`). Drops vertical travel under Reduce Motion.
+pub fn band_strip(content: El, key: &str) -> El {
+    let dir = BAND_TURN.with(Cell::get).map(|(d, _)| d).or_else(|| {
+        let d = PAGE.with_borrow(|(_, d)| *d);
+        matches!(d, SlideDir::Up | SlideDir::Down).then_some(d)
+    });
+    let dy = band_strip_offset(dir, reduced());
+    let enter = if dy == 0.0 {
+        Transition::opacity()
+    } else {
+        Transition::offset(0.0, dy).combined(Transition::opacity())
+    }
+    .springs(SpringPair::new(BAND_IN, BAND_OUT));
+    let exit = if dy == 0.0 {
+        Transition::opacity()
+    } else {
+        Transition::offset(0.0, -dy).combined(Transition::opacity())
+    }
+    .springs(SpringPair::new(BAND_OUT, BAND_OUT));
+    rune::row()
+        .key("band-strip-slot")
+        .h_full()
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .animated_changes()
+        .child_exit(exit)
+        .child(
+            rune::row()
+                .key(key.to_owned())
+                .center_y()
+                .min_w(0.0)
+                .shrink()
+                .transition(enter)
+                .child(content),
+        )
 }
 
 
@@ -952,5 +1030,69 @@ mod tests {
         assert_eq!(nav_step_for(&mail, "split-updates", "split-needs_you", Some(NavSource::TopTabs)), Some(SlideDir::Right));
         assert_eq!(nav_step_for(&mail, "split-needs_you", "place-@bucket:newsletters-", Some(NavSource::Sidebar)), Some(SlideDir::Up));
         assert_eq!(nav_step_for(&mail, "place-@bucket:newsletters-", "split-needs_you", Some(NavSource::Sidebar)), Some(SlideDir::Down));
+    }
+
+    #[test]
+    fn band_strip_slides_vertically_on_sidebar_switch_and_respects_reduce_motion() {
+        // Vertical sidebar directions emit opposite vertical offsets; horizontal/None and Reduce
+        // Motion emit 0.0 vertical travel.
+        assert!(band_strip_offset(Some(SlideDir::Up), false) > 0.0);
+        assert!(band_strip_offset(Some(SlideDir::Down), false) < 0.0);
+        assert_eq!(band_strip_offset(Some(SlideDir::Left), false), 0.0);
+        assert_eq!(band_strip_offset(Some(SlideDir::Right), false), 0.0);
+        assert_eq!(band_strip_offset(Some(SlideDir::Up), true), 0.0);
+        assert_eq!(band_strip_offset(Some(SlideDir::Down), true), 0.0);
+
+        struct StripState {
+            key: &'static str,
+            dir: SlideDir,
+            reduced: bool,
+        }
+        fn strip_view(s: &StripState, _: &mut Cx<StripState>) -> El {
+            REDUCED.with(|r| r.set(s.reduced));
+            BAND_TURN.with(|b| b.set(Some((s.dir, 10.0))));
+            col()
+                .w(400.0)
+                .h(50.0)
+                .instant_changes()
+                .child(band_strip(el().key("pill").w(120.0).h(32.0).fill(Color::WHITE), s.key))
+        }
+
+        // Switching from Inbox (`band-strip-home`) down to Newsletters (`band-strip-newsletters`)
+        // enters from below (`y > rest_y`) and crossfades smoothly, while staying flush at `x == 0`.
+        let env = Env { scale: 1.0, system_dark: true };
+        let mut rt = Runtime::new(
+            StripState { key: "band-strip-home", dir: SlideDir::Up, reduced: false },
+            strip_view,
+            (400.0, 50.0),
+            env,
+        );
+        rt.frame(0.0);
+        rt.frame(0.5);
+        let rest_y = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("band-strip-home")).unwrap().rect[1];
+
+        rt.state.key = "band-strip-newsletters";
+        rt.state.dir = SlideDir::Up;
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.03);
+        let entering = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("band-strip-newsletters")).unwrap();
+        assert!(entering.rect[0].abs() < 0.5, "entering strip must remain flush-left at x=0, got {}", entering.rect[0]);
+        assert!(entering.rect[1] > rest_y + 1.0, "SlideDir::Up should enter from below rest_y ({rest_y}), got {}", entering.rect[1]);
+        assert!(entering.opacity < 0.99, "entering strip should crossfade opacity, got {}", entering.opacity);
+
+        // Under Reduce Motion, vertical travel is suppressed (`rect[1] == rest_y`).
+        rt.frame(0.5);
+        rt.state.key = "band-strip-home";
+        rt.state.dir = SlideDir::Down;
+        rt.state.reduced = true;
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.03);
+        let reduced_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("band-strip-home")).unwrap();
+        assert!((reduced_el.rect[1] - rest_y).abs() < 0.5, "Reduce Motion must drop vertical travel, got {} vs {rest_y}", reduced_el.rect[1]);
+
+        BAND_TURN.with(|b| b.set(None));
+        REDUCED.with(|r| r.set(false));
     }
 }
