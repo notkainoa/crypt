@@ -17,7 +17,7 @@ use rune_kit::Kit;
 
 use super::action_pill;
 use super::column::{self, ROW_TEXT, SENDER_READ, SENDER_UNREAD};
-use super::{Lead, RowLook, RowState, dot, snippet, thread_label};
+use super::{Lead, RowLook, RowState, snippet, thread_label};
 use crate::host::Host;
 use crate::mail::Mail;
 use crate::theme::{self, frame as f, ty, weight};
@@ -68,15 +68,6 @@ fn surface(k: &Kit, inner: El, state: RowState, beside: bool) -> El {
         (false, RowState::Selected) => inner.fill(i.selected),
         (false, RowState::Rest) => inner,
     }
-}
-
-/// The unread dot's column, or a pick's check in its place.
-fn lead(k: &Kit, picked: bool, unread: bool) -> El {
-    if picked {
-        let i = theme::ink(k.dark);
-        return row().key("dot").w(f::dot()).min_w(f::dot()).h(LINE).center().a11y_hidden().child(rune::icon(&rune_kit::glyphs::CHECK_SMALL, 14.0).key("pick-check").color(i.accent).transition(rune::Transition::none()));
-    }
-    dot(k, unread, [f::dot(), LINE], 7.0)
 }
 
 /// A sender's name's width at the unread weight, kept by name: one shaping a name, not one a
@@ -141,7 +132,7 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         column::clean_preview(&s[..end]).into_owned()
     };
     let height = row_height(look.density);
-    let room = (pane_width() - f::text_x() - f::end()).max(0.0);
+    let room = (pane_width() - super::row_text_x(look.density, true) - f::end()).max(0.0);
     let plan = action_pill::plan(mail, t, look, false).for_state(state).fit(look, room);
     let lead_copy = super::lead_of(mail, t, false);
     // Its account's word where several are in view, its marks (omitting sign-in if promoted to pill),
@@ -194,10 +185,12 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
     // `line`'s `clip_rounded(0.0)` so pill shadow and hit testing stay crisp.
     let pills = action_pill::cluster::<S>(k, t, look, state, &plan);
     let bottom = row().key("bottom").w_full().h(BOTTOM_LINE).gap(8.0).center_y().child(line).children(pills);
+    let picked = mail.is_picked(&t.key);
+    let avatar = super::row_avatar(k, mail, t, sent, picked, super::avatar_size(look.density, true)).mr(super::avatar_gap(true));
     let words = col().key("text").grow(1.0).min_w(0.0).gap(LINES_GAP).child(top).child(bottom);
     let inner_h = height - 2.0 * FILL_INSET;
-    let content = row().key("body").w_full().h_full().pt(((inner_h - LINE - BOTTOM_LINE - LINES_GAP) / 2.0).max(0.0).floor()).items_start().child(lead(k, mail.is_picked(&t.key), unread)).child(words);
-    let inner = row().key("row").w_full().h(inner_h).pl(f::pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content);
+    let content = row().key("body").w_full().h_full().center_y().child(super::unread_gutter(k, unread && !picked)).child(avatar).child(words);
+    let inner = row().key("row").w_full().h(inner_h).pl(super::row_pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content);
     let inner = surface(k, inner, state, beside);
     // A row that leaves slides out as the full-width list's do, then its room closes.
     col()

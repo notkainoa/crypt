@@ -111,7 +111,7 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> 
         .key("row")
         .w_full()
         .h(height - 2.0 * FILL_INSET)
-        .pl(f::pad())
+        .pl(super::row_pad())
         .pr(f::end() - f::inset())
         .center_y()
         .radius(theme::depth::row())
@@ -152,7 +152,7 @@ fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) -> El {
         .key("row")
         .w_full()
         .h(height - 2.0 * FILL_INSET)
-        .pl(f::pad())
+        .pl(super::row_pad())
         .pr(f::end() - f::inset())
         .radius(theme::depth::row())
         .cursor(rune::Cursor::Pointer)
@@ -466,7 +466,7 @@ fn time_column(k: &Kit, mail: &Mail, t: &Summary, headed: bool) -> El {
 /// kept on every row: the row's own marks and account word take their room from the preview
 /// only where it has them.
 pub fn one_line_room() -> f32 {
-    f::width() - f::text_x() - f::sender() - GAP - 16.0 - TIME - f::end()
+    f::width() - super::row_text_x(Density::Default, false) - f::sender() - GAP - 16.0 - TIME - f::end()
 }
 
 /// Returns `true` only when `subject` is strictly bounded to be narrower than `need_room` pt
@@ -544,18 +544,6 @@ pub fn ranged(k: &Kit, text: &str, ranges: &[(usize, usize)], shift: usize) -> V
         .collect()
 }
 
-
-/// A picked row's check where its unread dot would be.
-fn pick_or_dot(k: &Kit, picked: bool, unread: bool) -> El {
-    if picked {
-        let i = theme::ink(k.dark);
-        return row().key("dot").w(f::dot()).min_w(f::dot()).h(20.0).center().a11y_hidden().child(rune::icon(&rune_kit::glyphs::CHECK_SMALL, 14.0).key("pick-check").color(i.accent).transition(rune::Transition::none()));
-    }
-    if !unread {
-        return el().key("dot").w(f::dot()).min_w(f::dot()).h(20.0).a11y_hidden();
-    }
-    dot(k, true, [f::dot(), 20.0], 7.0)
-}
 
 /// Why a search result matched when nothing its row shows says so.
 pub enum Unseen {
@@ -651,7 +639,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
     let base_plan = action_pill::plan(mail, t, look, searching).for_state(state);
 
     let (el_out, final_plan) = if look.narrow {
-        let narrow_room = (f::width() - f::text_x() - f::end()).max(0.0);
+        let narrow_room = (f::width() - super::row_text_x(look.density, true) - f::end()).max(0.0);
         let plan = base_plan.fit(look, narrow_room);
         let m_el = marks_with_triage::<S>(k, mail, t, plan.has_sign_in(), true);
         let top = row()
@@ -707,8 +695,9 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         let pills = action_pill::cluster::<S>(k, t, look, state, &plan);
         let bottom = row().key("bottom").w_full().h(22.0).gap(8.0).center_y().child(line).children(pills);
         let text_col = col().key("text").grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom);
-        let inner_h = height - 2.0 * FILL_INSET;
-        let body = row().key("body").w_full().h_full().pt(((inner_h - 43.0) / 2.0).max(0.0).floor()).items_start().child(pick_or_dot(k, mail.is_picked(&t.key), unread)).child(text_col);
+        let picked = mail.is_picked(&t.key);
+        let avatar = super::row_avatar(k, mail, t, mail.in_sent(), picked, super::avatar_size(look.density, true)).mr(super::avatar_gap(true));
+        let body = row().key("body").w_full().h_full().center_y().child(super::unread_gutter(k, unread && !picked)).child(avatar).child(text_col);
         (frame_split_a11y(k, height, state, body), plan)
     } else {
         // The preview/tail shows only when >= 120 pt remain beside the lead words, subtracting
@@ -779,13 +768,16 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .children(show_tail.then(|| text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink().min_w(0.0)))
             }
         };
+        let picked = mail.is_picked(&t.key);
+        let avatar = super::row_avatar(k, mail, t, mail.in_sent(), picked, super::avatar_size(look.density, false)).mr(super::avatar_gap(false));
         let mut content = row()
             .key("body")
             .grow(1.0)
             .min_w(0.0)
             .h_full()
             .center_y()
-            .child(pick_or_dot(k, mail.is_picked(&t.key), unread))
+            .child(super::unread_gutter(k, unread && !picked))
+            .child(avatar)
             .child(sender(k, t, found, mail.in_sent(), account.as_deref(), initial.as_deref()).w(f::sender()).min_w(f::sender()).mr(GAP))
             .child(line);
         if word_el.is_some() || m_el.is_some() {
@@ -820,7 +812,7 @@ pub fn stack_row(k: &Kit, s: &inbox_api::Stack, density: Density, state: RowStat
         .w_full()
         .h_full()
         .center_y()
-        .child(dot(k, unread > 0, [f::dot(), 20.0], 7.0))
+        .child(dot(k, unread > 0, [super::dot_gutter(), 20.0], 6.0))
         .child(
             row()
                 .key("name")
@@ -846,7 +838,7 @@ pub fn more_row(k: &Kit, hidden: usize, unread: usize, density: Density, state: 
         .h_full()
         .gap(10.0)
         .center_y()
-        .child(el().w(f::dot()))
+        .child(el().w(super::dot_gutter()))
         .child(text(format!("{hidden} more")).font(weight(ROW_TEXT, 520.0)).color(i.muted))
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.faint));
     frame(k, row_height(density, false), state, content, Vec::new()).role("option").label(label)
@@ -866,7 +858,7 @@ pub fn header_row(k: &Kit, label: &str, first: bool, density: Density) -> El {
 
 /// A day heading's strip: the bottom `HEADING_STRIP` points of its row, the label on its foot.
 fn heading_strip() -> El {
-    row().h(HEADING_STRIP).pl(f::text_x()).items_end().pb(6.0)
+    row().h(HEADING_STRIP).pl(super::avatar_x()).items_end().pb(6.0)
 }
 
 /// How tall a day heading's strip is: the part of its row that holds at the list's top.
@@ -884,6 +876,6 @@ pub fn held_heading(k: &Kit, label: &str) -> El {
 /// What an emptied list shows: that it's empty, or where its first sync stands.
 pub fn empty_row(k: &Kit, note: Option<&str>) -> El {
     let i = theme::ink(k.dark);
-    let line = row().h(46.0).pl(f::text_x()).center_y().child(text(note.unwrap_or("No conversations").to_owned()).font(ROW_TEXT).color(i.muted).role("status"));
+    let line = row().h(46.0).pl(super::avatar_x()).center_y().child(text(note.unwrap_or("No conversations").to_owned()).font(ROW_TEXT).color(i.muted).role("status"));
     col().w_full().pt(16.0).child(line)
 }

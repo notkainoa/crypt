@@ -7,8 +7,8 @@ pub mod split_row;
 
 use inbox_core::{Density, RowTemplate};
 use inbox_api::Summary;
-use rune::{El, el, row};
-use rune_kit::Kit;
+use rune::{El, el, icon, row, text};
+use rune_kit::{Kit, glyphs};
 
 use crate::layout::Layout;
 use crate::theme;
@@ -45,6 +45,217 @@ pub fn dot(k: &Kit, on: bool, slot: [f32; 2], size: f32) -> El {
     let i = theme::ink(k.dark);
     let s = row().key("dot").w(slot[0]).min_w(slot[0]).h(slot[1]).center().a11y_hidden();
     if on { s.child(el().key("unread-dot").size(size, size).radius(size / 2.0).fill(i.accent)) } else { s }
+}
+
+/// Leading horizontal padding inside a row's fill before the unread-dot gutter.
+pub(super) fn row_pad() -> f32 {
+    if theme::frame::phone() { 2.0 } else { 4.0 }
+}
+
+/// Fixed width of the leading unread-dot gutter before the circular sender avatar, keeping avatars
+/// perfectly vertically aligned across read and unread rows.
+pub(super) fn dot_gutter() -> f32 {
+    if theme::frame::phone() { 14.0 } else { 18.0 }
+}
+
+/// X coordinate (from the list's left edge) where every row's circular avatar and day heading sit.
+pub(super) fn avatar_x() -> f32 {
+    theme::frame::inset() + row_pad() + dot_gutter()
+}
+
+/// Circular sender avatar diameter for a row of `density` and 2-line vs 1-line layout.
+pub(super) fn avatar_size(density: Density, two_line: bool) -> f32 {
+    if two_line {
+        match density {
+            Density::Compact => 28.0,
+            Density::Default | Density::Roomy => 30.0,
+        }
+    } else {
+        match density {
+            Density::Compact => 20.0,
+            Density::Default => 22.0,
+            Density::Roomy => 24.0,
+        }
+    }
+}
+
+/// Horizontal gap between the circular avatar and the sender/text column.
+pub(super) fn avatar_gap(two_line: bool) -> f32 {
+    if theme::frame::phone() {
+        10.0
+    } else if two_line {
+        12.0
+    } else {
+        10.0
+    }
+}
+
+/// X coordinate (from the list's left edge) where the row's sender/text column starts.
+pub(super) fn row_text_x(density: Density, two_line: bool) -> f32 {
+    avatar_x() + avatar_size(density, two_line) + avatar_gap(two_line)
+}
+
+/// Compact leading gutter holding the 6pt unread indicator to the left of the circular avatar.
+pub(super) fn unread_gutter(k: &Kit, unread: bool) -> El {
+    let w = dot_gutter();
+    if !unread {
+        return el().key("dot").w(w).min_w(w).h(16.0).a11y_hidden();
+    }
+    dot(k, true, [w, 16.0], 6.0)
+}
+
+fn sender_hue(seed: &str) -> f32 {
+    let h = seed
+        .bytes()
+        .fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    (h % 360) as f32
+}
+
+pub(super) fn sender_initials(name: &str, address: Option<&str>) -> String {
+    let from_name = inbox_core::format::initials(name);
+    if !from_name.is_empty() {
+        return from_name;
+    }
+    if let Some(addr) = address {
+        let from_addr = inbox_core::format::initials(addr);
+        if !from_addr.is_empty() {
+            return from_addr;
+        }
+    }
+    "?".to_owned()
+}
+
+/// Resolves the primary display name and email address to represent a thread row's circular avatar:
+/// - In Sent: the first non-`me` recipient.
+/// - Elsewhere: the first non-`me` sender, else the first non-`me` participant, else the account's
+///   owner (for self-emails, avoiding `"M"` for `"me"`).
+pub(super) fn avatar_target(mail: &crate::mail::Mail, s: &Summary, sent: bool) -> (String, Option<String>) {
+    let pick = if sent {
+        s.people.iter().find(|p| !p.me)
+    } else {
+        s.people.iter().find(|p| !p.me && p.sender).or_else(|| s.people.iter().find(|p| !p.me))
+    };
+    if let Some(p) = pick {
+        let name = without_relay(&p.name).trim();
+        let display = if name.is_empty() {
+            without_relay(&s.lead).trim().to_owned()
+        } else {
+            name.to_owned()
+        };
+        let addr = p.address.clone().or_else(|| s.facts.sender_address.clone());
+        return (display, addr);
+    }
+    if !s.people.is_empty() && s.people.iter().all(|p| p.me) {
+        if let Some(acct) = mail.directory().account(&s.key.account) {
+            let owner = acct.info.owner.trim();
+            let display = if !owner.is_empty() {
+                owner.to_owned()
+            } else {
+                acct.info.name.trim().to_owned()
+            };
+            let addr = acct.info.address.clone().or_else(|| s.facts.sender_address.clone());
+            if !display.is_empty() {
+                return (display, addr);
+            }
+        }
+    }
+    let fallback_name = {
+        let l = without_relay(&s.lead).trim();
+        if !l.is_empty() {
+            l.to_owned()
+        } else {
+            without_relay(&s.facts.sender).trim().to_owned()
+        }
+    };
+    (fallback_name, s.facts.sender_address.clone())
+}
+
+/// Circular sender avatar / brand logo for inbox & search rows (Avec-style):
+/// - When the row is multi-selected (`picked`), swaps cleanly in place to a filled accent circle
+///   with a crisp white checkmark (zero horizontal shift).
+/// - Otherwise uses Contacts / BIMI / Gravatar pictures and built-in brand logos (`mail::faces`),
+///   falling back to a crisp deterministic tinted initials circle (`theme::face`).
+pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: bool, picked: bool, size: f32) -> El {
+    use crate::mail::faces::Face;
+    let i = theme::ink(k.dark);
+    let r = size / 2.0;
+    if picked {
+        let check = if size >= 28.0 { 14.0 } else { 12.0 };
+        return row()
+            .key("row-avatar")
+            .size(size, size)
+            .min_w(size)
+            .min_h(size)
+            .radius(r)
+            .center()
+            .fill(i.accent)
+            .a11y_hidden()
+            .child(icon(&glyphs::CHECK_SMALL, check).key("pick-check").color(rune::Color::WHITE).transition(rune::Transition::none()));
+    }
+    let (sender_name, sender_address) = avatar_target(mail, s, sent);
+    let addr = sender_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| if sender_name.contains('@') { sender_name.trim() } else { "" });
+    let round_clip = |e: El| {
+        e.key("row-avatar")
+            .size(size, size)
+            .min_w(size)
+            .min_h(size)
+            .radius(r)
+            .clip_rounded(r)
+            .center()
+            .a11y_hidden()
+    };
+
+    match crate::mail::faces::face(mail, &s.key.account, addr) {
+        Face::Picture(px, [w, h]) if w > 0.0 && h > 0.0 => {
+            let scale = (size / w).max(size / h);
+            round_clip(el()).child(el().size((w * scale).round(), (h * scale).round()).pixels(&px))
+        }
+        Face::Brand(provider) => {
+            if provider == crate::parts::mark::Provider::Google && !cfg!(target_arch = "wasm32") {
+                round_clip(row())
+                    .fill(rune::Color::WHITE)
+                    .border(1.0, i.rule)
+                    .child(icon(&crate::logos::GOOGLE, (size * 0.6).round()).color(rune::Color::BLACK).a11y_hidden())
+            } else {
+                round_clip(el()).child(crate::parts::mark::provider_mark(k, provider, size))
+            }
+        }
+        _ => {
+            let seed = if !addr.is_empty() {
+                addr.to_ascii_lowercase()
+            } else {
+                sender_name.trim().to_ascii_lowercase()
+            };
+            let (bg, fg) = theme::face(k.dark, sender_hue(&seed));
+            let letters = sender_initials(&sender_name, sender_address.as_deref());
+            let two_chars = letters.chars().count() > 1;
+            let font_size = if size >= 30.0 {
+                if two_chars { 11.5 } else { 13.0 }
+            } else if size >= 26.0 {
+                if two_chars { 11.0 } else { 12.5 }
+            } else if size >= 22.0 {
+                if two_chars { 9.0 } else { 10.5 }
+            } else if two_chars {
+                8.5
+            } else {
+                9.5
+            };
+            row()
+                .key("row-avatar")
+                .size(size, size)
+                .min_w(size)
+                .min_h(size)
+                .radius(r)
+                .center()
+                .fill(bg)
+                .a11y_hidden()
+                .child(text(letters).font(rune::TextStyle::new(font_size, 620.0).lh(size)).color(fg))
+        }
+    }
 }
 
 /// Which of the person's addresses the conversation's newest message came to, when the row
@@ -457,5 +668,30 @@ mod tests {
         off_settings.ai_row_summaries = false;
         let mail_off = crate::mail::Mail::new(off_settings, inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
         assert_eq!(lead_of(&mail_off, &s, false), Lead::Subject { summary: None });
+    }
+
+    #[test]
+    fn avatar_target_initials_and_sizing_are_consistent() {
+        let mail = crate::mail::Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+        let mut s = summary_with_treatment(inbox_api::Treatment::Full, None);
+        s.people = vec![
+            inbox_api::Participant { name: "Jordan Ellis".into(), address: Some("jordan@me.example".into()), me: true, sender: true },
+            inbox_api::Participant { name: "Ana Ruiz via Team Forum".into(), address: Some("ana@fieldnote.example".into()), me: false, sender: true },
+        ];
+        assert_eq!(
+            avatar_target(&mail, &s, false),
+            ("Ana Ruiz".to_owned(), Some("ana@fieldnote.example".to_owned()))
+        );
+        assert_eq!(sender_initials("Sasha Ellis", Some("sasha@example.com")), "SE");
+        assert_eq!(sender_initials("GitHub", Some("noreply@github.com")), "G");
+        assert_eq!(sender_initials("", Some("donotreply@ucsf.edu")), "D");
+        assert_eq!(sender_initials("---", None), "?");
+        assert_eq!(sender_hue("ana@fieldnote.example"), sender_hue("ana@fieldnote.example"));
+
+        assert_eq!(avatar_size(Density::Compact, true), 28.0);
+        assert_eq!(avatar_size(Density::Default, true), 30.0);
+        assert_eq!(avatar_size(Density::Default, false), 22.0);
+        assert_eq!(avatar_size(Density::Compact, false), 20.0);
+        assert!(row_text_x(Density::Default, true) > avatar_x());
     }
 }

@@ -137,13 +137,14 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             // lands or an ephemeral code/magic link expires; `state` in the memo key below ensures
             // hover/keyboard-selection (`J`/`K`) pill reveal never serves stale hidden/visible UI.
             let triage = (crate::parts::rows::action_pill::stamp(t), crate::parts::rows::action_pill::gate(mail, t), crate::parts::rows::action_pill::tier(look));
+            let faces_rev = crate::mail::faces::revision();
             let r = if look.split {
                 // Split view's row, and whether its conversation is the one beside the list.
                 let beside = mail.split_key() == Some(&t.key);
                 let split_step = (split_row::pane_width() / 24.0).round() as i32;
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step, faces_rev), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
             } else {
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage), || column::thread_row::<S>(k, mail, t, look, state))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage, faces_rev), || column::thread_row::<S>(k, mail, t, look, state))
             };
             column::set_joined(false, false);
             if inside { col().w_full().pl(24.0).child(r) } else { r }
@@ -1006,6 +1007,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             mail.snooze_rev(),
             mail.signins_rev(),
             (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions),
+            crate::mail::faces::revision(),
             crate::shell::turn::rows_version(),
         ))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
