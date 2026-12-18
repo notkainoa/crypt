@@ -267,6 +267,8 @@ pub struct App {
     checked: Option<Instant>,
     /// Settings › Agents: the person's own agents on this Mac.
     pub agents: crate::agents::Agents,
+    /// User themes watcher has been started (deferred to `on_ready` when using a built-in theme).
+    themes_started: bool,
 }
 
 /// Timings for INBOX_METRICS=1: launch to the first list landing and to the frame after it,
@@ -357,18 +359,22 @@ impl App {
                 }
             })
         };
-        // A person's theme files: read now, so the first frame is drawn in the chosen one, and
-        // watched from here on.
+        // A person's theme files: read synchronously before frame 1 only when a custom user theme
+        // is active (or in headless runs); built-in themes start the folder watcher from `on_ready`
+        // so cold-start `init` skips unnecessary disk I/O and thread spawn.
         #[cfg(not(target_arch = "wasm32"))]
         crate::keybindings::start(&profile.path);
-        crate::themes::start(&profile.path, profile.disposable, {
-            let slot = waker.clone();
-            Arc::new(move || {
-                if let Some(w) = slot.lock().ok().and_then(|g| g.clone()) {
-                    w();
-                }
-            })
-        });
+        let themes_started = headless || settings.theme.built_in().is_none();
+        if themes_started {
+            crate::themes::start(&profile.path, profile.disposable, {
+                let slot = waker.clone();
+                Arc::new(move || {
+                    if let Some(w) = slot.lock().ok().and_then(|g| g.clone()) {
+                        w();
+                    }
+                })
+            });
+        }
         let html_ca = inbox_api::lab_var_os!("INBOX_FIXTURE_CA").map(std::path::PathBuf::from).filter(|_| profile.fixture);
         let mut html = Html::new(html_wake, &profile.path, profile.fixture, html_ca);
         // Senders whose pictures show without asking, as kept in Settings › Images.
@@ -506,6 +512,7 @@ impl App {
             ticker,
             metrics: Metrics { launch_reader: false, stage: [None; 3], stepped: None, opened: None, formatted: None, launched, landed: None, painted: false, report: std::env::var_os("INBOX_METRICS").is_some(), window: None, longest_poll: Duration::ZERO, polls: 0 },
             agents: crate::agents::Agents::new(headless),
+            themes_started,
         };
         app.sync_drafts();
         if let Some(frame) = frame {
@@ -536,13 +543,24 @@ impl App {
         app.native.prefs = mac.unwrap_or_default();
         // The mailbox the person left, before the first list is asked for (`native::session`).
         crate::native::begin(&mut app, session);
-        // Pre-warm rune::text::measure's fallback font tables once at launch (Emoji, Math, CJK,
-        // Cyrillic, Arabic) so scrolling onto the first non-ASCII subject never drops a frame.
-        let _ = rune::text::measure("\u{034F}\u{2500}\u{2728}\u{1F384}\u{FE0F}🎉∑中あ한Аب", &[], crate::parts::rows::column::ROW_TEXT, None);
+        // In headless runs, pre-warm fallback font tables synchronously for deterministic captures;
+        // in windowed launches, `native::run`'s `on_ready` runs `prewarm_fallback_fonts()` right
+        // after frame 1 so CoreText fallback loading (~70 ms) never blocks the first frame.
         if headless {
+            prewarm_fallback_fonts();
             app.settle(Duration::from_secs(30));
         }
         app
+    }
+
+    /// Deferred post-first-frame startup work invoked from `on_ready` (user themes folder watcher
+    /// when a built-in theme was active at launch).
+    pub(crate) fn on_window_ready(&mut self) {
+        if !self.themes_started {
+            self.themes_started = true;
+            let wake = self.wake_up();
+            crate::themes::start(&self.profile.path, self.profile.disposable, wake);
+        }
     }
 
     /// The Mac choices changed (`native`): kept with the settings.
@@ -8322,6 +8340,13 @@ fn run_id() -> u32 {
     return std::process::id();
     #[cfg(target_arch = "wasm32")]
     (crate::web::random() as u32)
+}
+
+/// Pre-warms `rune::text::measure`'s thread-local fallback font tables (Emoji, Math, CJK,
+/// Cyrillic, Arabic) on the main thread so scrolling onto the first non-ASCII subject never drops
+/// a frame. Invoked from `on_ready` after the first frame paints in windowed runs.
+pub(crate) fn prewarm_fallback_fonts() {
+    let _ = rune::text::measure("\u{034F}\u{2500}\u{2728}\u{1F384}\u{FE0F}🎉∑中あ한Аب", &[], crate::parts::rows::column::ROW_TEXT, None);
 }
 
 pub(crate) fn init() -> App {

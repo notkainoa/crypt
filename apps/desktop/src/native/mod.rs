@@ -89,6 +89,10 @@ pub struct Native {
     #[cfg(target_os = "windows")]
     pub(super) window: Option<rune::WindowHandle>,
     headless: bool,
+    /// True once `on_ready` has fired (after the first frame is presented): non-critical native
+    /// chrome (`NSStatusItem` XPC setup, deferred theme watcher) waits for this so frame 1 paints
+    /// without blocking on system services.
+    pub(super) ready: bool,
     menu: menu::Bar,
     /// The window's title, as last set.
     title: String,
@@ -219,6 +223,9 @@ pub fn run() {
             instance::Claim::Handed => return,
             instance::Claim::First(primary) => primary,
         };
+        // Start Metal/GPU prewarming immediately on its background thread so it overlaps with
+        // SQLite schema check, crash hook install, and screen-size queries.
+        rune::prewarm_gpu();
         inbox_mac::set_process_name("Crypt");
         // Windows: the installer registered the app's identity (its AppUserModelID, and the
         // `inbox` scheme a toast's click opens); adopting it writes nothing.
@@ -252,7 +259,9 @@ pub fn run() {
     if !headless || (cfg!(debug_assertions) && inbox_api::lab_var_os!("INBOX_TEST_CRASH_HOOK").is_some()) {
         crash::install(version());
     }
-    rune::prewarm_gpu();
+    if headless {
+        rune::prewarm_gpu();
+    }
     let size = if headless { FALLBACK_SIZE } else { window_size() };
     let spec = AppSpec {
         min_size: Some(MIN_SIZE),
@@ -295,6 +304,14 @@ pub fn run() {
             if std::mem::replace(&mut once, true) {
                 return;
             }
+            // Mark first frame presented and kick off deferred post-launch work (built-in theme
+            // folder watcher, NSStatusItem setup, and main-thread fallback font table prewarm).
+            let on_ready_app = ready.clone();
+            on_ready_app.update(move |s, _| {
+                s.native.ready = true;
+                s.on_window_ready();
+            });
+            app::prewarm_fallback_fonts();
             #[cfg(not(target_os = "windows"))]
             let _ = win;
             #[cfg(target_os = "windows")]
@@ -535,10 +552,14 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
         eprintln!("inbox: open at login {before:?}, set {v}");
     }
     // The build that last opened this profile, beside it, once the engine has it open: the
-    // newer-version window and scripts/check-migration.sh name it.
+    // newer-version window and scripts/check-migration.sh name it. Written off the main thread
+    // so `poll` never blocks on filesystem sync/rename.
     if !s.native.headless && !s.native.stamped && s.mail.ready() {
         s.native.stamped = true;
-        stamp_profile(s.profile_path());
+        let profile = s.profile_path().to_path_buf();
+        let _spawned = std::thread::Builder::new().name("inbox-stamp".into()).spawn(move || {
+            stamp_profile(&profile);
+        });
     }
     if s.mail.ready()
         && let Some(m) = s.native.mailto.take()

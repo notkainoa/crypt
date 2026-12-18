@@ -66,8 +66,10 @@ pub(super) fn install(handle: AppHandle<App>) {
 /// says when that changed.
 pub(super) fn tend(s: &mut App) {
     // A headless run has no item; INBOX_METRICS still asks, and says what it would show.
+    // Wait until `on_ready` (after frame 1 paints) before touching `NSStatusBar` over XPC so
+    // the initial `poll` never stalls the first frame.
     let metrics = std::env::var_os("INBOX_METRICS").is_some();
-    if s.native.headless && !metrics {
+    if (s.native.headless && !metrics) || (!s.native.headless && !s.native.ready) {
         return;
     }
     // A new directory, or the unread count moving (mail read here or elsewhere).
