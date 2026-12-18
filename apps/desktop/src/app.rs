@@ -808,7 +808,7 @@ impl App {
         // Scrolling and focus need a frame's Tx: without one (an answer taken while headless
         // runs settle) they wait for the next frame instead of being lost.
         let effects = if tx.is_none() {
-            let (later, now): (Vec<Effect>, Vec<Effect>) = effects.into_iter().partition(|e| matches!(e, Effect::RevealMessage(_) | Effect::KeepMessage(_) | Effect::FocusMessage(_) | Effect::FocusKey(_) | Effect::RevealKey(..) | Effect::ScrollReader(_) | Effect::ConfirmUnsubscribe(..) | Effect::RevealMatch(..)));
+            let (later, now): (Vec<Effect>, Vec<Effect>) = effects.into_iter().partition(|e| matches!(e, Effect::RevealMessage(_) | Effect::KeepMessage(_) | Effect::Focus(_) | Effect::FocusMessage(_) | Effect::FocusKey(_) | Effect::RevealKey(..) | Effect::ScrollReader(_) | Effect::ConfirmUnsubscribe(..) | Effect::RevealMatch(..)));
             self.deferred.extend(later);
             now
         } else {
@@ -2827,6 +2827,57 @@ impl App {
         if *before == Overlay::Settings && now != Overlay::Settings {
             self.snippets_closed();
         }
+        // Any modal/sheet closing back to Overlay::None (via Esc, ×, or click-outside): blur
+        // overlay TextEdits (including Settings › AI fields) and return keyboard focus to the
+        // active list or reader so J/K/E/V/1–4 work immediately without clicking the window.
+        if *before != Overlay::None && now == Overlay::None {
+            self.blur_overlay_fields();
+            if self.composer.draft.is_none()
+                && *self.mail.reply() == crate::mail::Reply::Closed
+                && self.mail.thread_find().is_none()
+                && !self.find.focused
+                && !self.unified_search.focused
+                && !self.unified_chat.focused
+                && self.wanted_field().is_none()
+            {
+                self.restore_main_focus(None);
+            }
+        }
+    }
+
+    /// Clears `.focused` on every overlay TextEdit (Settings › AI, Settings search, Command
+    /// palette) so closing an overlay via `×` or `Esc` never leaves a stale text-focus trap.
+    fn blur_overlay_fields(&mut self) {
+        self.settings_search.focused = false;
+        self.query.focused = false;
+        self.mail.ai_key_input.focused = false;
+        self.mail.ai_base_url_input.focused = false;
+        self.mail.ai_custom_triage_model.focused = false;
+        self.mail.ai_custom_chat_model.focused = false;
+        self.mail.ai_personal_context.focused = false;
+        if matches!(self.asked, Some((Wanted::Query | Wanted::Form(_) | Wanted::Rename, _))) {
+            self.asked = None;
+        }
+    }
+
+    /// Active primary mail pane focus target (Reader when reading a thread without composer, else
+    /// List / search results / attachment browser).
+    fn main_focus_target(&self) -> FocusTarget {
+        if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. })
+            && !self.mail.composing_new()
+            && self.composer.draft.is_none()
+        {
+            FocusTarget::Reader
+        } else {
+            FocusTarget::List
+        }
+    }
+
+    /// Restores keyboard focus cleanly to the active list or reader (immediately when `tx` is
+    /// available, or deferred to the next poll when invoked from `send_quiet` / `App::step`).
+    fn restore_main_focus(&mut self, tx: Option<&mut Tx>) {
+        let target = self.main_focus_target();
+        self.run(vec![Effect::Focus(target)], tx);
     }
 
     /// Steps the mail outside a handler (scenes, before the first frame).
@@ -5589,6 +5640,9 @@ impl Host for App {
             tx.instant();
         }
         self.overlay_moved(&before);
+        if !self.deferred.is_empty() {
+            self.run(Vec::new(), Some(tx));
+        }
         // The list on screen became another page at the press (a place or a split left).
         crate::shell::turn::tend(&self.mail, tx);
         if self.metrics.report
@@ -6378,6 +6432,7 @@ impl App {
     /// Opens & focuses the Unified Sidebar in SearchAndCommands mode.
     fn open_unified_search(&mut self, tx: &mut Tx) {
         self.mail.close_overlays();
+        self.blur_overlay_fields();
         self.mail.unified_chat.open_search();
         self.unified_search.focused = true;
         self.unified_chat.focused = false;
@@ -6391,6 +6446,7 @@ impl App {
     fn toggle_ai_chat(&mut self, tx: &mut Tx) {
         use crate::mail::unified_chat::SidebarMode;
         self.mail.close_overlays();
+        self.blur_overlay_fields();
         let focused_in_unified = tx.focused().is_some_and(|k| focus_has_prefix(k, "unified-"));
         if self.mail.unified_chat.open
             && self.mail.unified_chat.mode == SidebarMode::AiChat
@@ -6400,12 +6456,8 @@ impl App {
             self.mail.unified_chat.rev += 1;
             self.unified_chat.focused = false;
             self.unified_search.focused = false;
-            let target = if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) {
-                thread::KEY
-            } else {
-                list::KEY
-            };
-            tx.focus(target, false);
+            self.asked = None;
+            self.restore_main_focus(Some(tx));
         } else {
             let open = self.mail.open_key().cloned();
             self.mail.unified_chat.open_chat(open);
@@ -6441,12 +6493,10 @@ impl App {
             EscOutcome::ReturnFocusToMail | EscOutcome::CloseSidebar => {
                 self.unified_chat.focused = false;
                 self.unified_search.focused = false;
-                let target = if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) {
-                    thread::KEY
-                } else {
-                    list::KEY
-                };
-                tx.focus(target, false);
+                if matches!(self.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
+                    self.asked = None;
+                }
+                self.restore_main_focus(Some(tx));
             }
         }
         tx.wake_at(tx.clock());
@@ -6937,17 +6987,28 @@ fn focus_has_prefix(k: &str, prefix: &str) -> bool {
 pub(crate) fn typing(tx: &Tx) -> bool {
     matches!(
         tx.focused(),
-        Some(k) if k.ends_with(thread::REPLY_KEY)
-            || k.ends_with(commands::INPUT_KEY)
-            || k.ends_with(crate::shell::places::FIND_KEY)
-            || k.ends_with(thread::FIND_FIELD_KEY)
-            || k.ends_with(crate::parts::settings::SEARCH_KEY)
-            || k.ends_with(crate::parts::unified_sidebar::SEARCH_INPUT_KEY)
-            || k.ends_with(crate::parts::unified_sidebar::CHAT_INPUT_KEY)
-            || focus_has_prefix(k, "ai-")
-            || k.contains("account-field")
-            || k == "rename-field"
-            || crate::parts::compose::is_field(k)
+        Some(k) if {
+            let leaf = k.rsplit('/').next().unwrap_or(k);
+            k.ends_with(thread::REPLY_KEY)
+                || k.ends_with(commands::INPUT_KEY)
+                || k.ends_with(crate::shell::places::FIND_KEY)
+                || k.ends_with(thread::FIND_FIELD_KEY)
+                || k.ends_with(crate::parts::settings::SEARCH_KEY)
+                || k.ends_with(crate::parts::unified_sidebar::SEARCH_INPUT_KEY)
+                || k.ends_with(crate::parts::unified_sidebar::CHAT_INPUT_KEY)
+                || focus_has_prefix(k, "ai-")
+                || k.contains("account-field")
+                || leaf.ends_with("rename-field")
+                || leaf == "mac-name-field"
+                || leaf == "invite-field"
+                || leaf == "opencode-address"
+                || leaf == "opencode-password"
+                || focus_has_prefix(k, "snippet-")
+                || focus_has_prefix(k, "signature-")
+                || focus_has_prefix(k, "rule-")
+                || crate::parts::compose::is_field(k)
+                || crate::parts::compose::is_field(leaf)
+        }
     )
 }
 
@@ -7098,8 +7159,11 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
-        // Cmd+L or Cmd+Shift+K -> toggle/focus Unified Sidebar in AiChat mode.
-        if (ev.is_command('l') && !ev.mods.shift) || (ev.is_command('k') && ev.mods.shift) {
+        // Cmd+L, Cmd+Shift+L (when not composing, where Shift+Cmd+L is Send Later), or Cmd+Shift+K
+        // -> toggle/focus Unified Sidebar in AiChat mode.
+        if (ev.is_command('l') && (!ev.mods.shift || s.composer.draft.is_none()))
+            || (ev.is_command('k') && ev.mods.shift)
+        {
             s.send(Event::ToggleAiChat, tx);
             return true;
         }
@@ -7121,23 +7185,179 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
+        // Cmd+J when composer is open -> Aplos "Write from notes" (also when a non-TextEdit
+        // compose control or card background has focus, so it never falls through to legacy Write).
+        if ev.is_command('j')
+            && !ev.mods.shift
+            && !ev.mods.ctrl
+            && *s.mail.overlay() == Overlay::None
+            && s.composer.draft.is_some()
+        {
+            let tone = s.composer.ai_notes_tone;
+            s.send(Event::ComposeFromNotes { tone }, tx);
+            return true;
+        }
     }
-    // Esc inside Unified Sidebar runs non-destructive unwind ladder (never wipes chat transcript).
-    if ev.key == rune::Key::Escape
-        && s.mail.unified_chat.open
-        && tx.focused().is_some_and(|k| focus_has_prefix(k, "unified-"))
-    {
-        s.handle_unified_escape(tx);
-        return true;
+    // Deterministic Escape unwind ladder (priority order):
+    // 1. Active popover / menu / AI stream (composer From/Later popovers, unified popover/stream)
+    // 2. Inline Find (in-thread Find bar or list Finder when no modal covers it)
+    // 3. Settings / Modal overlay (or Quick Look preview)
+    // 4. Unified Search / Ask sidebar (non-destructive unwind, restores focus to list/reader)
+    // 5. Inline Compose (saves draft, closes composer, restores focus to reader/list)
+    // 6. Pending G chord -> Back / Clear selection / Dismiss notice (via event_for_key below)
+    if ev.key == rune::Key::Escape && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        if tx.key_repeat() {
+            return true;
+        }
+        // 1. Popovers / menus / active AI stream.
+        if s.composer.from_open {
+            s.composer.from_open = false;
+            s.composer.revision += 1;
+            return true;
+        }
+        if s.composer.later_open {
+            s.composer.later_open = false;
+            s.composer.later.focused = false;
+            s.composer.revision += 1;
+            return true;
+        }
+        if s.mail.unified_chat.open
+            && (s.mail.unified_chat.history_open
+                || s.mail.unified_chat.confirming_proposal_id.is_some()
+                || s.mail.unified_chat.is_streaming())
+        {
+            s.handle_unified_escape(tx);
+            return true;
+        }
+        // 2. Inline Find (when no modal overlay sits above it).
+        if *s.mail.overlay() == Overlay::None {
+            if s.mail.thread_find().is_some() {
+                s.send(Event::ThreadFindClose, tx);
+                return true;
+            }
+            if s.mail.finder().is_some()
+                && (s.find.focused || matches!(holder(s, tx), Holder::Search))
+            {
+                s.find.focused = false;
+                s.send(Event::FindClose, tx);
+                return true;
+            }
+        }
+        // 3. Quick Look preview or Settings / Modal overlays.
+        if s.preview.is_some() {
+            s.close_quick_look();
+            s.restore_main_focus(Some(tx));
+            return true;
+        }
+        if *s.mail.overlay() != Overlay::None {
+            if matches!(s.mail.overlay(), Overlay::Rule { .. })
+                && s.mail.rules().sheet.as_ref().is_some_and(|x| x.confirm)
+            {
+                s.send(Event::Rule(crate::mail::rules::Act::AskDelete(false)), tx);
+                return true;
+            }
+            if *s.mail.overlay() == Overlay::Settings && (s.cancel_remove() || s.remote_back()) {
+                return true;
+            }
+            s.send(Event::CloseOverlay, tx);
+            return true;
+        }
+        // 4. Unified Search / Ask sidebar.
+        if s.mail.unified_chat.open {
+            let focused_in_unified = tx.focused().is_some_and(|k| focus_has_prefix(k, "unified-"));
+            if focused_in_unified {
+                s.handle_unified_escape(tx);
+                return true;
+            }
+            if s.mail.unified_chat.mode == crate::mail::unified_chat::SidebarMode::SearchAndCommands {
+                s.mail.unified_chat.open = false;
+                s.mail.unified_chat.rev += 1;
+                s.unified_search.focused = false;
+                s.unified_chat.focused = false;
+                if matches!(s.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
+                    s.asked = None;
+                }
+                s.restore_main_focus(Some(tx));
+                tx.wake_at(tx.clock());
+                return true;
+            }
+        }
+        // 5. Inline Compose / New Message composer.
+        if s.composer.draft.is_some() || *s.mail.reply() != crate::mail::Reply::Closed {
+            if *s.mail.reply() != crate::mail::Reply::Closed {
+                s.send(Event::CloseReply, tx);
+            } else {
+                s.compose(ComposeAct::Close, Some(tx));
+                s.restore_main_focus(Some(tx));
+            }
+            return true;
+        }
+        // 6. Pending G navigation chord (cancel without leaving the open thread).
+        if s.mail.going() {
+            s.send(Event::Go('\0'), tx);
+            return true;
+        }
     }
     if let Holder::Unified = holder(s, tx) {
         if !(ev.mods.cmd || ev.key == rune::Key::Escape) {
             return true;
         }
     }
-    // V in Reader (when not typing, no modifiers, no overlay): toggle Summary | Full cleanly (preserving S = Star in list).
+    // 1–4 Home tabs (Needs you, Updates, New people, Waiting on) from List or Reader when not
+    // typing in any text input, overlay, composer, search, or sidebar (also handles G 1..4).
     if !typing(tx)
+        && matches!(holder(s, tx), Holder::App)
         && *s.mail.overlay() == Overlay::None
+        && !s.mail.sender_overlay()
+        && s.composer.draft.is_none()
+        && *s.mail.reply() == crate::mail::Reply::Closed
+        && s.mail.finder().is_none()
+        && s.mail.browse_place().is_none()
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && let rune::Key::Text(t) = &ev.key
+        && let Some(idx) = match t.as_str() {
+            "1" => Some(0usize),
+            "2" => Some(1),
+            "3" => Some(2),
+            "4" => Some(3),
+            _ => None,
+        }
+    {
+        if tx.key_repeat() {
+            return true;
+        }
+        if s.mail.going() {
+            s.send(Event::Go('\0'), tx);
+        }
+        let target_tab = if s.mail.settings().ai_home_sorting {
+            inbox_core::views::HOME_SECTIONS.get(idx).copied()
+        } else if idx == 0 {
+            Some(inbox_core::views::HOME_NEEDS_YOU)
+        } else {
+            None
+        };
+        if let Some(tab) = target_tab {
+            let same_tab = s.mail.splits_here() && s.mail.page() == format!("split-{tab}");
+            if same_tab && matches!(s.mail.selection(), crate::mail::Selection::Reading { .. }) {
+                s.send(Event::Back, tx);
+            } else {
+                s.send(Event::SetTab(tab), tx);
+            }
+            tx.focus_when_shown(list::KEY, false);
+        }
+        return true;
+    }
+    // V in Reader (when not typing, no modifiers, no overlay, no composer): animated two-card swap
+    // Summary <-> Full (preserving S = Star in list & reader, V = Move in list).
+    if !typing(tx)
+        && matches!(holder(s, tx), Holder::App)
+        && s.composer.draft.is_none()
+        && *s.mail.reply() == crate::mail::Reply::Closed
+        && *s.mail.overlay() == Overlay::None
+        && !s.mail.going()
         && matches!(s.mail.selection(), crate::mail::Selection::Reading { focus: crate::mail::Focus::Reader, .. })
         && !ev.mods.cmd
         && !ev.mods.ctrl
@@ -7147,18 +7367,22 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && let Some(key) = s.mail.open_key().cloned()
         && crate::parts::thread::summary::has_summary(&s.mail, &key)
     {
-        let show_composer = s.composer.draft.is_some();
-        let in_summary = crate::parts::thread::summary::is_summary(&s.mail, &key, show_composer);
+        if tx.key_repeat() {
+            return true;
+        }
+        let in_summary = crate::parts::thread::summary::is_summary(&s.mail, &key, false);
         let next = if in_summary {
             crate::parts::thread::summary::ViewMode::Full
         } else {
             crate::parts::thread::summary::ViewMode::Summary
         };
         crate::parts::thread::summary::set_mode(&key, next);
+        if next == crate::parts::thread::summary::ViewMode::Summary {
+            tx.scroll_to(thread::KEY, 0.0, 0.0);
+        }
         s.triage_actions_tick(Some(tx));
         s.pump();
-        tx.instant();
-        tx.wake_at(tx.clock());
+        tx.wake_at(tx.clock() + 1.0 / 120.0);
         return true;
     }
     // Inside the composer no key of the list's or the reader's acts: ⌥⌘C or ⇧⌘C (B for Bcc)

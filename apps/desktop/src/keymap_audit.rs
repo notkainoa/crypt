@@ -241,6 +241,12 @@ pub const APLOS_BINDINGS: &[Binding] = &[
         "toggle_ai_sidebar",
         "Toggle AI Chat Sidebar (alias)",
         Context::Global,
+        Shortcut::cmd_shift(KeyCode::Char('l')),
+    ),
+    b(
+        "toggle_ai_sidebar",
+        "Toggle AI Chat Sidebar (alias)",
+        Context::Global,
         Shortcut::cmd_shift(KeyCode::Char('k')),
     ),
     b(
@@ -690,26 +696,26 @@ pub const APLOS_BINDINGS: &[Binding] = &[
         Shortcut::cmd(KeyCode::Char('j')),
     ),
     b(
-        "reader_action_1",
-        "Reader action 1",
+        "home_section_1",
+        "Needs you",
         Context::ThreadReader,
         Shortcut::plain(KeyCode::Char('1')),
     ),
     b(
-        "reader_action_2",
-        "Reader action 2",
+        "home_section_2",
+        "Updates",
         Context::ThreadReader,
         Shortcut::plain(KeyCode::Char('2')),
     ),
     b(
-        "reader_action_3",
-        "Reader action 3",
+        "home_section_3",
+        "New people",
         Context::ThreadReader,
         Shortcut::plain(KeyCode::Char('3')),
     ),
     b(
-        "reader_action_4",
-        "Reader action 4",
+        "home_section_4",
+        "Waiting on",
         Context::ThreadReader,
         Shortcut::plain(KeyCode::Char('4')),
     ),
@@ -1398,10 +1404,11 @@ mod tests {
         );
         assert_eq!(global_search[0].shortcut.to_string(), "Cmd+Shift+F");
 
-        // Cmd+L & Cmd+Shift+K -> AI Chat Sidebar (never Cmd+J, Cmd+\, or Cmd+Shift+A)
+        // Cmd+L, Cmd+Shift+L & Cmd+Shift+K -> AI Chat Sidebar (never Cmd+J, Cmd+\, or Cmd+Shift+A)
         let ai_sidebar = bindings_for("toggle_ai_sidebar");
         let ai_keys: Vec<Shortcut> = ai_sidebar.iter().map(|entry| entry.shortcut).collect();
         assert!(ai_keys.contains(&Shortcut::cmd(KeyCode::Char('l'))));
+        assert!(ai_keys.contains(&Shortcut::cmd_shift(KeyCode::Char('l'))));
         assert!(ai_keys.contains(&Shortcut::cmd_shift(KeyCode::Char('k'))));
         assert!(!ai_keys.contains(&Shortcut::cmd(KeyCode::Char('j'))));
         assert!(!ai_keys.contains(&Shortcut::cmd(KeyCode::Char('\\'))));
@@ -1529,5 +1536,127 @@ mod tests {
         assert_eq!(Shortcut::plain(KeyCode::Backspace).to_string(), "Backspace");
         assert_eq!(Shortcut::plain(KeyCode::F6).to_string(), "F6");
         assert_eq!(Shortcut::cmd(KeyCode::Enter).to_string(), "Cmd+Enter");
+    }
+
+    #[test]
+    fn home_tabs_1_to_4_and_core_triage_invariants() {
+        // 1–4 switch Home tabs in both ThreadList and ThreadReader without colliding with any
+        // other command (including Shift+1 = '!' Spam and Shift+3 = '#' Delete).
+        for (digit, cmd_id, expected_label) in [
+            ('1', "home_section_1", "Needs you"),
+            ('2', "home_section_2", "Updates"),
+            ('3', "home_section_3", "New people"),
+            ('4', "home_section_4", "Waiting on"),
+        ] {
+            let entries = bindings_for(cmd_id);
+            assert!(
+                entries.iter().any(|e| {
+                    e.context == Context::ThreadList
+                        && e.shortcut == Shortcut::plain(KeyCode::Char(digit))
+                        && e.label == expected_label
+                }),
+                "missing ThreadList binding for {digit} -> {cmd_id}"
+            );
+            assert!(
+                entries.iter().any(|e| {
+                    e.context == Context::ThreadReader
+                        && e.shortcut == Shortcut::plain(KeyCode::Char(digit))
+                        && e.label == expected_label
+                }),
+                "missing ThreadReader binding for {digit} -> {cmd_id}"
+            );
+        }
+
+        // Core reading & triage shortcuts: J/K, R/A/F, E, Cmd+J (Write from notes in Compose & Reader).
+        for (cmd_id, ch) in [
+            ("next_thread", 'j'),
+            ("prev_thread", 'k'),
+            ("reply", 'r'),
+            ("reply_all", 'a'),
+            ("forward", 'f'),
+            ("archive", 'e'),
+        ] {
+            let entries = bindings_for(cmd_id);
+            assert!(
+                entries.iter().any(|e| e.context == Context::ThreadList
+                    && e.shortcut == Shortcut::plain(KeyCode::Char(ch))),
+                "missing ThreadList binding for {cmd_id} ({ch})"
+            );
+            assert!(
+                entries.iter().any(|e| e.context == Context::ThreadReader
+                    && e.shortcut == Shortcut::plain(KeyCode::Char(ch))),
+                "missing ThreadReader binding for {cmd_id} ({ch})"
+            );
+        }
+
+        let draft_ai = bindings_for("draft_with_ai");
+        assert!(draft_ai.iter().any(|e| e.context == Context::Compose
+            && e.shortcut == Shortcut::cmd(KeyCode::Char('j'))));
+        assert!(draft_ai.iter().any(|e| e.context == Context::ThreadReader
+            && e.shortcut == Shortcut::cmd(KeyCode::Char('j'))));
+    }
+
+    #[test]
+    fn zero_conflicts_between_aplos_and_crypt_preset_keybindings() {
+        use inbox_core::keybindings::{CUSTOMIZABLE_COMMANDS, KeybindingsConfig, KeymapPreset};
+
+        fn to_shortcut(h: inbox_core::Hotkey) -> Shortcut {
+            let key = match h.key {
+                inbox_core::Key::Char(c) => KeyCode::Char(c),
+                inbox_core::Key::Enter => KeyCode::Enter,
+                inbox_core::Key::Escape => KeyCode::Escape,
+                inbox_core::Key::Tab => KeyCode::Tab,
+                inbox_core::Key::Up => KeyCode::Up,
+                inbox_core::Key::Down => KeyCode::Down,
+                inbox_core::Key::Left => KeyCode::Left,
+                inbox_core::Key::Right => KeyCode::Right,
+                inbox_core::Key::Delete => KeyCode::Delete,
+                inbox_core::Key::Backspace => KeyCode::Backspace,
+            };
+            Shortcut {
+                primary: h.primary,
+                shift: h.shift,
+                alt: false,
+                key: key.normalized(),
+            }
+        }
+
+        let crypt = KeybindingsConfig {
+            preset: KeymapPreset::Crypt,
+            overrides: Default::default(),
+        };
+
+        // None of Crypt's customizable commands may collide with Aplos's 1–4 Home tab keys,
+        // Cmd+K (Command palette), Cmd+L / Cmd+Shift+L (Ask/Chat sidebar), or Cmd+J (Write from notes).
+        let reserved_aplos = [
+            Shortcut::plain(KeyCode::Char('1')),
+            Shortcut::plain(KeyCode::Char('2')),
+            Shortcut::plain(KeyCode::Char('3')),
+            Shortcut::plain(KeyCode::Char('4')),
+            Shortcut::cmd(KeyCode::Char('k')),
+            Shortcut::cmd(KeyCode::Char('l')),
+            Shortcut::cmd_shift(KeyCode::Char('l')),
+            Shortcut::cmd(KeyCode::Char('j')),
+        ];
+        for spec in CUSTOMIZABLE_COMMANDS {
+            for hk in crypt.keys_for(spec.id) {
+                let sc = to_shortcut(hk);
+                assert!(
+                    !reserved_aplos.contains(&sc),
+                    "Crypt command `{}` ({sc}) collides with Aplos reserved shortcut",
+                    spec.id
+                );
+            }
+        }
+
+        // Core Crypt shortcuts must match Aplos bindings cleanly.
+        assert!(crypt.keys_for("next").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('j'))));
+        assert!(crypt.keys_for("previous").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('k'))));
+        assert!(crypt.keys_for("reply").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('r'))));
+        assert!(crypt.keys_for("reply_all").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('a'))));
+        assert!(crypt.keys_for("forward").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('f'))));
+        assert!(crypt.keys_for("archive").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('e'))));
+        assert!(crypt.keys_for("find_here").contains(&inbox_core::Hotkey::primary(inbox_core::Key::Char('f'))));
+        assert!(crypt.keys_for("back").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Escape)));
     }
 }
