@@ -115,13 +115,12 @@ pub fn search_wide(compact: bool) -> f32 {
     if compact { 150.0 } else { 220.0 }
 }
 
-/// Search at the band's end, after Compose: a well as search's own field is (the band's only
-/// box), "Search" and a quiet ⌘K in it, a press opening the command menu as the keys do (its
-/// first row is "Search mail for …"). `compact`: a conversation's actions stand before it, so
-/// it gives them room.
+/// Ask at the band's end, after Compose: a well ("Ask" and a quiet ⌘K in it), a press opening the
+/// Ask sidebar as ⌘K does. `compact`: a conversation's actions stand before it, so it gives them
+/// room.
 pub fn search_bar(k: &Kit, compact: bool) -> El {
     let i = theme::ink(k.dark);
-    let words = "Search or run a command";
+    let words = "Ask or run a command";
     let hotkey = inbox_core::Hotkey::primary(inbox_core::Key::Char('k'));
     // Its keys as quiet words, as a row's end has them: the field's word stays what's read
     // first (raised keycaps were the loudest thing in the band).
@@ -145,7 +144,7 @@ pub fn search_bar(k: &Kit, compact: bool) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&glyphs::SEARCH, 16.0).color(i.muted).a11y_hidden())
-        .child(text("Search").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+        .child(text("Ask").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
         .child(caps)
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::OpenUnifiedSearch, tx));
     k.interactive(theme::craft::well(b, k.dark))

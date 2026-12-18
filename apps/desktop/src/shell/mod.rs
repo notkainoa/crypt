@@ -43,11 +43,10 @@ pub fn trailing_sidebar_layout(avail_w: f32, open: bool, requested_w: f32) -> Tr
     if !open {
         return TrailingSidebarLayout { docked: false, sidebar_w: 0.0, mail_w: avail_w };
     }
-    let gutter = theme::depth::gutter();
     if avail_w >= UNIFIED_DOCK_FROM {
-        let max_w = UNIFIED_MAX_W.min((avail_w - MIN_MAIL_TRAY - gutter).max(UNIFIED_MIN_W));
+        let max_w = UNIFIED_MAX_W.min((avail_w - MIN_MAIL_TRAY).max(UNIFIED_MIN_W));
         let sidebar_w = requested_w.clamp(UNIFIED_MIN_W, max_w).round();
-        let mail_w = (avail_w - sidebar_w - gutter).max(0.0);
+        let mail_w = (avail_w - sidebar_w).max(0.0);
         TrailingSidebarLayout { docked: true, sidebar_w, mail_w }
     } else {
         let min_overlay = UNIFIED_MIN_W.min((avail_w - 16.0).max(240.0));
@@ -57,31 +56,37 @@ pub fn trailing_sidebar_layout(avail_w: f32, open: bool, requested_w: f32) -> Tr
     }
 }
 
-/// Mounts the trailing `unified-ai-sidebar` either as a docked Tier-1 sibling beside `body`
-/// (`layout.docked == true`) or as a trailing overlay drawer inside `layer` (`< 960pt`).
+/// Mounts the trailing `unified-ai-sidebar` flush to the top of the window — either as a docked
+/// sibling beside `body` (`layout.docked == true`, zero dead top space, smooth slide-over via
+/// `slide_t`) or as a trailing overlay sheet inside `layer` (`< 960pt`).
 pub fn mount_trailing_sidebar(
     body: El,
     trailing: Option<El>,
     layout: TrailingSidebarLayout,
-    head: f32,
+    slide_t: f32,
     dark: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let Some(panel) = trailing else {
         return body;
     };
+    let t = slide_t.clamp(0.0, 1.0);
     let gutter = theme::depth::gutter();
     if layout.docked {
-        let slot = col()
+        let shown_w = (layout.sidebar_w * t).round();
+        // Flush to window top/right/bottom (`pt(0)` = zero dead top gap above Ask sidebar).
+        // Clips to `shown_w` while holding the full-width `panel` so text never squishes during
+        // the slide-over open/close glide.
+        let mut slot = col()
             .key("unified-ai-slot")
-            .w(layout.sidebar_w + gutter)
+            .w(shown_w)
             .h_full()
             .min_w(0.0)
-            .pt(head)
-            .pr(gutter)
-            .pb(gutter)
-            .transition(rune::Transition::none())
-            .child(panel);
+            .transition(rune::Transition::none());
+        if t < 1.0 {
+            slot = slot.clip_rounded(0.0);
+        }
+        let slot = slot.child(panel);
         rune::row()
             .key("with-unified-sidebar")
             .w_full()
@@ -91,6 +96,7 @@ pub fn mount_trailing_sidebar(
             .child(col().key("beside-unified").grow(1.0).min_w(0.0).h_full().transition(rune::Transition::none()).child(body))
             .child(slot)
     } else {
+        let shown_w = (layout.sidebar_w * t).round();
         layer.push(
             rune::el()
                 .key("unified-ai-scrim")
@@ -98,6 +104,7 @@ pub fn mount_trailing_sidebar(
                 .w_full()
                 .h_full()
                 .fill(theme::depth::scrim(dark))
+                .opacity(t)
                 .a11y_hidden(),
         );
         layer.push(
@@ -106,17 +113,26 @@ pub fn mount_trailing_sidebar(
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .pt(head)
+                .pt(gutter)
                 .pr(gutter)
                 .pb(gutter)
                 .items_end()
                 .transition(rune::Transition::none())
                 .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    crate::parts::unified_sidebar::begin_slide(false, tx.clock());
                     s.mail.unified_chat.open = false;
                     s.mail.unified_chat.rev += 1;
                     tx.focus(crate::parts::list::KEY, false);
                 })
-                .child(panel),
+                .child(
+                    col()
+                        .key("unified-ai-overlay-clip")
+                        .w(shown_w)
+                        .h_full()
+                        .clip_rounded(theme::depth::SHEET)
+                        .transition(rune::Transition::none())
+                        .child(panel),
+                ),
         );
         body
     }
@@ -179,9 +195,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // laid out as a window that much narrower.
     let side = crate::parts::sidebar::shown_width(mail).round();
     let avail_width = width - safe[1] - safe[3] - side;
-    // Trailing unified-ai-sidebar plumbing (`s.mail.unified_chat.open` & `width_pt`).
-    let trailing_layout = trailing_sidebar_layout(avail_width, s.mail.unified_chat.open, s.mail.unified_chat.width_pt);
-    let width = trailing_layout.mail_w;
+    // Trailing unified-ai-sidebar plumbing (`s.mail.unified_chat.open` & smooth slide-over glide).
+    let unified_slide_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
+    let unified_visible = s.mail.unified_chat.open || unified_slide_t > 0.001;
+    let trailing_layout = trailing_sidebar_layout(avail_width, unified_visible, s.mail.unified_chat.width_pt);
+    let unified_shown_w = if trailing_layout.docked { (trailing_layout.sidebar_w * unified_slide_t).round() } else { 0.0 };
+    let width = if trailing_layout.docked { (avail_width - unified_shown_w).max(0.0) } else { avail_width };
     theme::frame::set_touch(cx.hover_none());
     // Split view where it's chosen and the mail area has its room (auto-folds Split → Zen when
     // the docked right sidebar narrows the mail area below `SPLIT_FROM`).
@@ -247,8 +266,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::gutter() + theme::frame::target() } else { 0.0 });
     let toggle = button_shown.then(|| zen::sidebar_button(&k, mail).transition(rune::Transition::none()).absolute(lead, top + (head - top - theme::frame::target()) / 2.0).paint_order(3));
     let mut layer = Vec::new();
-    // Trailing unified-ai-sidebar mount point (`parts::unified_sidebar::view`).
-    let trailing_panel: Option<El> = s.mail.unified_chat.open.then(|| {
+    // Trailing unified-ai-sidebar mount point (`parts::unified_sidebar::view`), aligned flush
+    // with the top toolbar chrome (`head`) and gliding smoothly on open/close.
+    let trailing_panel: Option<El> = unified_visible.then(|| {
         crate::parts::unified_sidebar::view::<App>(
             &k,
             mail,
@@ -256,10 +276,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             &s.unified_search,
             &s.unified_chat,
             trailing_layout.sidebar_w,
+            head,
             !trailing_layout.docked,
         )
     });
-    let body = mount_trailing_sidebar(body, trailing_panel, trailing_layout, zen::tray_top(height), dark, &mut layer);
+    let body = mount_trailing_sidebar(body, trailing_panel, trailing_layout, unified_slide_t, dark, &mut layer);
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
     crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.

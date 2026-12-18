@@ -2364,7 +2364,7 @@ pub struct Finder {
 
 impl Finder {
     fn new(query: String, before: Selection) -> Finder {
-        Finder { query, everywhere: false, hits: Vec::new(), answered: String::new(), total: 0, more: false, next: None, indexing: 0, stale: false, pick: 0, in_field: true, everywhere_answered: false, generation: 0, touched: Default::default(), hushed: None, paging: false, before, gone: Vec::new(), top: Vec::new(), split: None, entities: Vec::new(), ranked: false, entity_pick: None, entity_room: 0 }
+        Finder { query, everywhere: true, hits: Vec::new(), answered: String::new(), total: 0, more: false, next: None, indexing: 0, stale: false, pick: 0, in_field: true, everywhere_answered: true, generation: 0, touched: Default::default(), hushed: None, paging: false, before, gone: Vec::new(), top: Vec::new(), split: None, entities: Vec::new(), ranked: false, entity_pick: None, entity_room: 0 }
     }
 }
 
@@ -10409,7 +10409,7 @@ impl Mail {
                 }
                 self.clear_picks();
                 self.set_overlay(Overlay::None);
-                let text = format!("{} ", text.trim());
+                let text = text.trim().to_owned();
                 fx.push(Effect::SetFind(text.clone()));
                 self.find(text, &mut fx);
                 fx.push(Effect::Focus(FocusTarget::Find));

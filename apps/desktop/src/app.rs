@@ -6451,12 +6451,14 @@ impl App {
     fn open_unified_search(&mut self, tx: &mut Tx) {
         self.mail.close_overlays();
         self.blur_overlay_fields();
+        if !self.mail.unified_chat.open {
+            crate::parts::unified_sidebar::begin_slide(true, tx.clock());
+        }
         self.mail.unified_chat.open_search();
         self.unified_search.focused = true;
         self.unified_chat.focused = false;
         self.asked = Some((Wanted::UnifiedSearch, 0));
         tx.focus_when_shown(crate::parts::unified_sidebar::SEARCH_INPUT_KEY, true);
-        tx.instant();
         self.pump();
     }
 
@@ -6470,6 +6472,7 @@ impl App {
             && self.mail.unified_chat.mode == SidebarMode::AiChat
             && focused_in_unified
         {
+            crate::parts::unified_sidebar::begin_slide(false, tx.clock());
             self.mail.unified_chat.open = false;
             self.mail.unified_chat.rev += 1;
             self.unified_chat.focused = false;
@@ -6477,6 +6480,9 @@ impl App {
             self.asked = None;
             self.restore_main_focus(Some(tx));
         } else {
+            if !self.mail.unified_chat.open {
+                crate::parts::unified_sidebar::begin_slide(true, tx.clock());
+            }
             let open = self.mail.open_key().cloned();
             self.mail.unified_chat.open_chat(open);
             self.unified_chat.focused = true;
@@ -6484,7 +6490,6 @@ impl App {
             self.asked = Some((Wanted::UnifiedChat, 0));
             tx.focus_when_shown(crate::parts::unified_sidebar::CHAT_INPUT_KEY, false);
         }
-        tx.instant();
         self.pump();
     }
 
@@ -6508,7 +6513,16 @@ impl App {
                 self.unified_search = TextEdit::new("");
                 self.unified_search.focused = true;
             }
-            EscOutcome::ReturnFocusToMail | EscOutcome::CloseSidebar => {
+            EscOutcome::ReturnFocusToMail => {
+                self.unified_chat.focused = false;
+                self.unified_search.focused = false;
+                if matches!(self.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
+                    self.asked = None;
+                }
+                self.restore_main_focus(Some(tx));
+            }
+            EscOutcome::CloseSidebar => {
+                crate::parts::unified_sidebar::begin_slide(false, tx.clock());
                 self.unified_chat.focused = false;
                 self.unified_search.focused = false;
                 if matches!(self.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
@@ -6707,6 +6721,27 @@ impl crate::parts::unified_sidebar::UnifiedHost for App {
         self.mail.ai.ask(req);
         self.pump();
         tx.wake_at(tx.clock());
+    }
+    fn unified_open_search(&mut self, query: String, focus_search: bool, tx: &mut Tx) {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.mail.unified_chat.record_search(&trimmed);
+        self.send(Event::FindWith(trimmed), tx);
+        if focus_search {
+            self.unified_chat.focused = false;
+            self.unified_search.focused = false;
+            self.find.focused = true;
+            self.asked = Some((Wanted::Find, 0));
+            tx.focus_when_shown(crate::shell::places::FIND_KEY, false);
+        } else {
+            // Keep keyboard focus in the Ask sidebar chat composer while search results render in center.
+            self.find.focused = false;
+            self.unified_chat.focused = true;
+            self.asked = Some((Wanted::UnifiedChat, 0));
+            tx.focus_when_shown(crate::parts::unified_sidebar::CHAT_INPUT_KEY, false);
+        }
     }
     fn unified_open_citation(&mut self, key: Key, message_id: Option<String>, tx: &mut Tx) {
         let keep_focus = (!tx.mods().cmd)
@@ -7295,6 +7330,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             if s.mail.unified_chat.mode == crate::mail::unified_chat::SidebarMode::SearchAndCommands {
+                crate::parts::unified_sidebar::begin_slide(false, tx.clock());
                 s.mail.unified_chat.open = false;
                 s.mail.unified_chat.rev += 1;
                 s.unified_search.focused = false;
@@ -8294,11 +8330,13 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // goes in this change, which draws it (shell/turn.rs).
     let reader = crate::shell::turn::tend_reader(s, tx);
     s.place_reader(tx);
-    // The sidebar coming or going: the window laid out again for this frame of it.
+    // The left and trailing Ask sidebars coming or going: lay the window out smoothly per frame.
     let sliding = crate::parts::sidebar::step(&s.mail, now, tx);
+    let unified_sliding = crate::parts::unified_sidebar::step(s.mail.unified_chat.open, now, tx);
     changed
         || ai_changed
         || sliding
+        || unified_sliding
         || picture_landed
         || entered
         || reader

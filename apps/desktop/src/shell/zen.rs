@@ -124,7 +124,7 @@ fn list_top(s: &App, k: &Kit) -> Option<El> {
     // rows' text.
     let start = if reach > 0.0 { reach + 10.0 } else { (f::text_x() - f::inset() - 12.0).max(8.0) };
     let compact = super::split::active(s);
-    let search = (!sidebar_out).then(|| if compact { search_glyph(k) } else { super::dock::search_bar(k, false) });
+    let search = (!sidebar_out && !mail.unified_chat.open).then(|| if compact { search_glyph(k) } else { super::dock::search_bar(k, false) });
     Some(
         row()
             .key("list-top")
@@ -245,9 +245,9 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     Some(r)
 }
 
-/// Search as its glyph alone, where the list's column is narrow (Split view).
+/// Ask as its glyph alone, where the list's column is narrow (Split view).
 fn search_glyph(k: &Kit) -> El {
-    glyph_button(k, "list-search", &rune_kit::glyphs::SEARCH, "Search or run a command", &keys::primary('k'), false, Event::OpenUnifiedSearch)
+    glyph_button(k, "list-search", &rune_kit::glyphs::SEARCH, "Ask", &keys::primary('k'), false, Event::OpenUnifiedSearch)
 }
 
 /// The window's sidebar button where the band has gone: the docked sidebar's toggle, or the
@@ -749,28 +749,6 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     }
 }
 
-/// The band while searching: the field, on the rows' text, and close.
-fn find_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
-    if s.mail.finder().is_none() {
-        return el();
-    }
-    let i = theme::ink(k.dark);
-    let (b, gap) = band("search-bar", chrome, a.side == 0.0);
-    // It goes at once as search closes, with the results under it.
-    // The field is a well in the canvas, as the splits' track is, at the same height and with
-    // the same corners: its glyph over the rows' unread dots and its words on their text
-    // (theme::craft).
-    let well = theme::craft::well(row().key("search-well").h(f::target()).grow(1.0).min_w(0.0).center_y().radius(theme::craft::KEY).pr(14.0), k.dark)
-        .child(row().size(f::target(), f::target()).center().child(icon(&glyphs::SEARCH, 16.0).color(i.muted)).a11y_hidden())
-        .child(el().w(gap).a11y_hidden())
-        .child(places::find_field(s, k));
-    b.transition(rune::Transition::none())
-        .child(well)
-        .child(el().w(10.0).a11y_hidden())
-        .children(away(s, k))
-        .child(sidebar::bare_button::<App>(k, "find-close", &icons::CLOSE, "Close search", tooltip::with_keys("Close search", ["Esc"]), &["Esc"], Event::FindClose))
-}
-
 /// The band over the attachment browser: back to where it was opened, its name and how many.
 fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
@@ -786,14 +764,12 @@ fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .child(crate::parts::sidebar::bare_button::<App>(k, "open-find", &glyphs::SEARCH, "Search files", tooltip::with_keys("Search files", ["/"]), &["/"], Event::FindOpen))
 }
 
-/// The list's band for what's on screen: search's field while searching, the attachment
-/// browser's while it's open, else the list's own.
+/// The list's band for what's on screen: the attachment browser's while it's open, else the
+/// list's own untouched band (in-card search lives inside the main email tray card).
 pub(super) fn list_band_for(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
     if mail.browse_place().is_some() {
         files_band(s, k, a, chrome)
-    } else if mail.finder().is_some() && mail.split_shown().is_none() {
-        find_band(s, k, a, chrome)
     } else {
         list_band(s, k, a, chrome)
     }

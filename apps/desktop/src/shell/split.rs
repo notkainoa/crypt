@@ -106,24 +106,27 @@ pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
     // After the conversation's keys Compose stands a step off, as Zen's steps do.
     if !f::touch() && !s.mail.directory().none() {
         let after = !out.is_empty();
-        // New message before search: the pencil bare, then search's field.
+        // New message before Ask: the pencil bare, then the Ask button (hidden while the Ask
+        // sidebar is open so two Ask boxes never appear at once).
         let compose = crate::parts::sidebar::can_compose(&s.mail).then(|| compose_button(k));
-        let bar = super::dock::search_bar(k, after);
+        let ask_bar = (!s.mail.unified_chat.open).then(|| super::dock::search_bar(k, after));
         let first = if after { zen::STEP_GAP } else { 0.0 };
-        match compose {
-            Some(c) => {
+        match (compose, ask_bar) {
+            (Some(c), Some(bar)) => {
                 out.push(c.ml(first));
                 // The bar's one rhythm: 6 pt between controls, as ☰ and the tabs have.
                 out.push(bar.ml(6.0));
             }
-            None => out.push(bar.ml(first)),
+            (Some(c), None) => out.push(c.ml(first)),
+            (None, Some(bar)) => out.push(bar.ml(first)),
+            (None, None) => {}
         }
     }
     out
 }
 
 /// What `band_tail` takes at the band's end, near enough: the conversation's agents' commands
-/// in Split view, Compose and search's field (zen.rs `line_room` leaves the rest to the
+/// in Split view, Compose and the Ask button (zen.rs `line_room` leaves the rest to the
 /// screener's line).
 pub fn tail_wide(s: &App) -> f32 {
     if f::touch() || s.mail.directory().none() {
@@ -135,8 +138,14 @@ pub fn tail_wide(s: &App) -> f32 {
         0.0
     };
     let after = agents > 0.0;
-    let compose = if crate::parts::sidebar::can_compose(&s.mail) { f::target() + 6.0 } else { 0.0 };
-    (if after { agents + zen::STEP_GAP } else { 0.0 }) + compose + super::dock::search_wide(after)
+    let ask_shown = !s.mail.unified_chat.open;
+    let compose = if crate::parts::sidebar::can_compose(&s.mail) {
+        f::target() + if ask_shown { 6.0 } else { 0.0 }
+    } else {
+        0.0
+    };
+    let ask = if ask_shown { super::dock::search_wide(after) } else { 0.0 };
+    (if after { agents + zen::STEP_GAP } else { 0.0 }) + compose + ask
 }
 
 /// Nothing chosen: one quiet line on the reader's optical centre.

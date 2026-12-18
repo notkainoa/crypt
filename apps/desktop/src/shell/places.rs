@@ -15,18 +15,13 @@ use crate::icons;
 /// The list pane's search field.
 pub const FIND_KEY: &str = "find-input";
 
-thread_local! {
-    /// Whether the filters last drew folded into one "Filters" control (`find_head`).
-    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The filters' last control as last drawn: where Shift-Tab from the search field lands, and
-/// where Tab leaves them for the field again (`app::search_cycle`), so every filter is reached.
+/// The filters' last control: where Shift-Tab from the search field lands, and where Tab leaves
+/// it for the field again (`app::search_cycle`).
 pub fn last_filter() -> &'static str {
-    if FOLDED.get() { "chip-filters" } else { "chip-files" }
+    "chip-filters"
 }
-/// The query in the band, in large type as Superhuman's search sets it (about 22 px there).
-const QUERY: rune::TextStyle = rune::TextStyle::new(20.0, 400.0).lh(26.0);
+/// The query inside the rounded in-card search pill.
+const QUERY: rune::TextStyle = ty::CONTROL;
 /// The conversation band's menu button.
 const MORE_KEY: &str = "conversation-more";
 
@@ -140,84 +135,43 @@ pub fn sending_strip(s: &App, k: &Kit) -> Option<El> {
     Some(col().key("sending-strip").w_full().child(row().h(34.0).pl(f::text_x()).items_end().pb(6.0).child(text("On its way").font(ty::HEADING).color(i.muted)).role("heading").label("On its way")).children(holding).child(el().h(16.0).w_full().a11y_hidden()))
 }
 
-/// Where to search: this mailbox or everywhere, two quiet words, the current one in the text
-/// ink. First on the filters' row.
-fn scope_toggle(s: &App, k: &Kit) -> El {
-    let mail = &s.mail;
-    let Some(f) = mail.finder() else { return el() };
-    let scope = |key: &str, words: String, on: bool, everywhere: bool| filter_word(k, key, &words, on, "radio").on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindScope(everywhere), tx));
-    row()
-        .key("find-scope")
-        .role("radiogroup")
-        .label("Where to search")
-        .gap(WORDS)
-        .center_y()
-        .child(scope("find-here", mail.title(), !f.everywhere, false))
-        .child(scope("find-everywhere", "Everywhere".into(), f.everywhere, true))
-}
-
-/// Between search's words.
-const WORDS: f32 = 20.0;
-
-/// One of search's words (where to look, a filter): on, it's stronger, as the band's tabs are.
-fn filter_word(k: &Kit, key: &str, words: &str, on: bool, role: &'static str) -> El {
+/// Clean icon-only Filter button in the in-card search subheader: opens the search filters menu
+/// with a subtle accent dot when any filter is active.
+fn filter_icon_button(k: &Kit, q: &str) -> El {
     let i = theme::ink(k.dark);
-    let (font, color) = if on { (weight(ty::UI, 600.0), i.text) } else { (ty::UI, i.muted) };
-    let w = rune::text::measure(words, &[], weight(ty::UI, 600.0), None).0.ceil();
-    row()
-        .key(key.to_owned())
-        .role(role)
-        .label(words.to_owned())
-        .checked(on)
-        .h(f::target())
-        .center_y()
-        .radius(6.0)
-        .focusable(true)
-        .focus_ring(2.0, 3.0, i.accent)
-        .hover_group()
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(text(words.to_owned()).font(font).color(color).min_w(w).group_color(i.text).a11y_hidden())
-}
-
-/// A filter under the search field: on, it holds its filter in the words.
-fn chip(k: &Kit, key: &str, words: &str, on: bool, event: Event) -> El {
-    // From… leads to its choices: a button, not a checkbox (68).
-    let role = if words.ends_with('…') { "button" } else { "checkbox" };
-    filter_word(k, key, words, on, role).on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx))
-}
-
-/// The date chip: a short menu of spans, any date filter in the words lighting it.
-fn date_chip(k: &Kit, q: &str) -> El {
-    let on = crate::mail::find::tokens(q).iter().any(crate::mail::find::date_filter_ok);
-    filter_word(k, "chip-date", "Date", on, "button")
-        .on_press_tx(|_s: &mut App, tx: &mut Tx| {
-            use rune::{PopupItem, PopupMenu};
-            let menu = PopupMenu::new()
-                .item(PopupItem::new("newer_than:7d", "In the Last Week"))
-                .item(PopupItem::new("newer_than:1m", "In the Last Month"))
-                .item(PopupItem::new("newer_than:1y", "In the Last Year"))
-                .separator()
-                .item(PopupItem::new("older_than:1y", "Older Than a Year"));
-            tx.popup_menu(menu, "chip-date", |s: &mut App, picked, tx| {
-                if let Some(f) = picked {
-                    s.send(Event::FindToggle(f.to_string()), tx);
-                }
-            });
-        })
-}
-
-/// Where the filters' row has too little room for them all (78): one "Filters" control
-/// ("Filters · 2" with two on) whose menu has every filter, ticked where it's on.
-fn filters_button(k: &Kit, q: &str) -> El {
     let has = |t: &str| crate::mail::find::has(q, t);
     let toks = crate::mail::find::tokens(q);
     let from = toks.iter().any(|t| t.op.as_deref() == Some("from"));
     let date = toks.iter().any(crate::mail::find::date_filter_ok);
-    let on = [has("is:unread"), has("is:starred"), has("has:attachment"), from, date].iter().filter(|x| **x).count();
-    let words = if on == 0 { "Filters".to_owned() } else { format!("Filters · {on}") };
     let (unread, starred, attachment) = (has("is:unread"), has("is:starred"), has("has:attachment"));
-    filter_word(k, "chip-filters", &words, on > 0, "button")
+    let on = [unread, starred, attachment, from, date].iter().filter(|x| **x).count();
+    let tip = if on > 0 { format!("Filter ({on} active)") } else { "Filter".to_owned() };
+
+    let btn = row()
+        .key("chip-filters")
+        .role("button")
+        .label(tip.clone())
+        .help(tooltip::unless_touch(tip))
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .on_key(crate::app::search_cycle)
+        .child(icon(&icons::SLIDERS, 15.0).color(if on > 0 { i.accent } else { i.muted }).group_color(i.text).a11y_hidden())
+        .children((on > 0).then(|| {
+            el()
+                .size(5.0, 5.0)
+                .radius(2.5)
+                .fill(i.accent)
+                .pin(None, Some(4.0), Some(4.0), None)
+                .a11y_hidden()
+        }))
         .on_press_tx(move |_s: &mut App, tx: &mut Tx| {
             use rune::{PopupItem, PopupMenu};
             let menu = PopupMenu::new()
@@ -229,13 +183,19 @@ fn filters_button(k: &Kit, q: &str) -> El {
                 .item(PopupItem::new("newer_than:7d", "In the Last Week"))
                 .item(PopupItem::new("newer_than:1m", "In the Last Month"))
                 .item(PopupItem::new("newer_than:1y", "In the Last Year"))
-                .item(PopupItem::new("older_than:1y", "Older Than a Year"));
+                .item(PopupItem::new("older_than:1y", "Older Than a Year"))
+                .separator()
+                .item(PopupItem::new("browse:files", "Browse Files"));
             tx.popup_menu(menu, "chip-filters", |s: &mut App, picked, tx| {
-                if let Some(f) = picked {
+                let Some(f) = picked else { return };
+                if f == "browse:files" {
+                    s.send(Event::Files(crate::mail::browse::Act::InSearch), tx);
+                } else {
                     s.send(Event::FindToggle(f.to_string()), tx);
                 }
             });
-        })
+        });
+    k.interactive(btn)
 }
 
 /// The element that has the keys while they're in search's results.
@@ -271,60 +231,61 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     }
     let look = list::look(mail);
     let q = f.query.trim();
-    let line = |key: &str, words: String, color: rune::Color| row().key(key.to_owned()).w_full().min_h(30.0).pl(f::text_x()).pr(12.0).center_y().child(text(words).font(ty::UI).color(color).wrap()).role("status");
+    let left_pad = (f::dot_x() - 10.0).max(16.0);
+    let right_pad = f::end().max(16.0);
+    let line = |key: &str, words: String, color: rune::Color| row().key(key.to_owned()).w_full().min_h(28.0).pl(left_pad).pr(right_pad).center_y().child(text(words).font(ty::UI).color(color).wrap()).role("status");
     let mut head = col().key("find-head").w_full().pb(4.0).gap(2.0);
     let mut empty: Option<El> = None;
-    // The common filters, one press each; From… and Date… lead to their choices.
-    // Where to search, then the filters, on one line that scrolls sideways where the pane is
-    // narrow: nothing truncates or wraps at any width (appearance 55).
-    // Does the whole row fit the room it has (as last laid out)? If not, the filters fold into
-    // one control rather than run off the pane cut mid-word (78).
-    let room = rune::memo::layout_size("find-chips-scroll").map_or(f32::MAX, |[w, _]| w);
-    let need = {
-        thread_local! {
-            static CHIPS_CACHE: std::cell::RefCell<(u32, String, f32)> = const { std::cell::RefCell::new((0, String::new(), 0.0)) };
-        }
-        let ui_bits = ty::UI.size.to_bits();
-        let title = mail.title();
-        let static_w = CHIPS_CACHE.with(|c| {
-            let mut g = c.borrow_mut();
-            if g.0 == ui_bits && g.1 == title {
-                return g.2;
-            }
-            let chip_w = |w: &str| rune::text::measure(w, &[], weight(ty::UI, 600.0), None).0 + WORDS;
-            let scope_w = rune::text::measure(&title, &[], weight(ty::UI, 560.0), None).0 + rune::text::measure("Everywhere", &[], ty::UI, None).0 + 34.0 + 9.0;
-            let w = 12.0 + scope_w + ["Unread", "Starred", "Has attachment", "From…", "Files"].iter().map(|w| chip_w(w)).sum::<f32>() + chip_w("Date") + 14.0;
-            *g = (ui_bits, title, w);
-            w
-        });
-        f::text_x() + static_w
-    };
-    let fold = need > room;
-    FOLDED.set(fold);
-    let chips = row()
-        .key("find-chips")
-        .on_key(crate::app::search_cycle)
-        // The chips' outer edge on the column's one left edge: the count and the rows' text
-        // start there too.
-        .pl(f::text_x())
-        .pr(12.0)
-        .gap(WORDS)
-        .center_y()
-        .child(scope_toggle(s, k))
-        .child(el().w(12.0).a11y_hidden());
-    let chips = if fold {
-        chips.child(filters_button(k, &f.query))
-    } else {
-        chips
-            .child(chip(k, "chip-unread", "Unread", crate::mail::find::has(&f.query, "is:unread"), Event::FindToggle("is:unread".into())))
-            .child(chip(k, "chip-starred", "Starred", crate::mail::find::has(&f.query, "is:starred"), Event::FindToggle("is:starred".into())))
-            .child(chip(k, "chip-attachment", "Has attachment", crate::mail::find::has(&f.query, "has:attachment"), Event::FindToggle("has:attachment".into())))
-            .child(chip(k, "chip-from", "From…", crate::mail::find::tokens(&f.query).iter().any(|t| t.op.as_deref() == Some("from")), Event::FindToggle("from:".into())))
-            .child(date_chip(k, &f.query))
-            // These results' files, in the attachment browser (parts/browse.rs).
-            .child(chip(k, "chip-files", "Files", false, Event::Files(crate::mail::browse::Act::InSearch)))
-    };
-    head = head.child(row().key("find-chips-scroll").label("Filters").w_full().scroll_x().scroll_edge_fade(16.0).child(chips));
+
+    // Rounded in-card search pill (`[ Q <query>   × ]`), leaving the top toolbar completely untouched.
+    let close_btn = k.interactive(
+        row()
+            .key("find-close")
+            .role("button")
+            .label("Close search")
+            .help(tooltip::unless_touch(tooltip::with_keys("Close search", ["Esc"])))
+            .shortcut_hint("Esc".to_owned())
+            .size(24.0, 24.0)
+            .center()
+            .radius(12.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::CLOSE, 12.5).color(i.faint).group_color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::FindClose, tx)),
+    );
+    let search_pill = theme::craft::well(
+        row()
+            .key("search-well")
+            .w_full()
+            .max_w(380.0)
+            .min_w(160.0)
+            .h(36.0)
+            .pl(12.0)
+            .pr(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(18.0)
+            .child(icon(&glyphs::SEARCH, 14.5).color(i.muted).a11y_hidden())
+            .child(find_field(s, k))
+            .child(close_btn),
+        k.dark,
+    );
+    head = head.child(
+        row()
+            .key("find-card-bar")
+            .w_full()
+            .pt(14.0)
+            .pb(6.0)
+            .pl(left_pad)
+            .pr(right_pad)
+            .center_y()
+            .child(search_pill),
+    );
     // The model reading a search that found nothing (know.rs).
     head = head.children(crate::parts::answer::reading_search(k, mail));
     // What the operator being typed can take.
@@ -399,8 +360,26 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     }
     let answered = !f.answered.is_empty() && f.answered == crate::mail::find::engine_text(q);
     if q.is_empty() {
+        head = head.child(
+            row()
+                .key("find-subheader")
+                .w_full()
+                .min_h(32.0)
+                .pl(left_pad)
+                .pr(right_pad)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    if !mail.recent().is_empty() {
+                        text("Recent searches").font(ty::HEADING).color(i.muted).role("heading").label("Recent searches")
+                    } else {
+                        el().a11y_hidden()
+                    },
+                )
+                .child(filter_icon_button(k, &f.query)),
+        );
         if !mail.recent().is_empty() {
-            head = head.child(row().key("recent-heading").h(36.0).pl(f::text_x()).items_end().pb(6.0).child(text("Recent searches").font(ty::HEADING).color(i.muted)).role("heading").label("Recent searches"));
             for (n, r) in mail.recent().iter().enumerate() {
                 let words = r.clone();
                 let b = row()
@@ -421,57 +400,88 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 head = head.child(col().w_full().px(f::inset()).child(k.interactive(b)));
             }
         }
-        // Nothing searched and nothing recent: no line explaining the interface (60, 44); the
-        // field's placeholder and the filters say what it does.
     } else if answered || (!f.answered.is_empty() && (f.total > 0 || f.stale)) {
-        // A query in flight keeps the last answer's results on screen, and its count line with
-        // them: the head holds its height, so the list doesn't jump while the person types. A
-        // sentence about a query names the one answered, not the one still being typed.
         let shown = if answered { q } else { f.answered.as_str() };
-        let count = match (f.total, f.more) {
-            // The words searched, in a sentence (65).
-            (0, _) if f.everywhere => format!("Nothing matches “{shown}” anywhere."),
-            (0, _) => format!("Nothing in {} matches “{shown}”.", mail.title()),
-            (_, true) => "More than 1,000 conversations".to_owned(),
-            (1, _) => "1 conversation".to_owned(),
-            (n, _) => format!("{} conversations", crate::mail::dir::grouped(n)),
+        let empty_msg = format!("Nothing matches “{shown}”.");
+        let results_label = match (f.total, f.more) {
+            (_, true) => "Results 1,000+".to_owned(),
+            (n, false) => format!("Results {}", crate::mail::dir::grouped(n)),
         };
-        // While older mail is still on its way, the results can't cover it: said with the count.
-        // Only while older mail is really on its way (the engine has a time left, or the account
-        // is syncing it now), not for an account that can't sync (85); after a sentence, its own.
-        // Paused for the network (metered, Low Data Mode) is said as paused, not downloading.
         let missing = |a: &&inbox_api::Account| a.info.kind != "synthetic" && matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial) && a.trouble.is_none();
         let accounts = &mail.directory().accounts;
         let partial = accounts.iter().filter(missing).any(|a| a.inventory.paused.is_none() && (a.inventory.eta.is_some() || matches!(a.sync, inbox_api::SyncState::Syncing { .. })));
         let paused = !partial && accounts.iter().filter(missing).any(|a| a.inventory.paused.is_some());
-        let count = match (partial, paused, count.ends_with('.')) {
-            (true, _, true) => format!("{count} Older mail is still downloading."),
-            (true, _, false) => format!("{count} · older mail still downloading"),
-            (false, true, true) => format!("{count} Older mail is paused."),
-            (false, true, false) => format!("{count} · older mail paused"),
-            _ => count,
-        };
-        let count_words = count.clone();
-        // Said once: the status's name (its text is drawn, not read again: 68).
-        let mut status = row().key("find-count").w_full().min_h(30.0).pl(f::text_x()).pr(12.0).gap(10.0).center_y().child(text(count.clone()).font(ty::UI).color(i.muted).a11y_hidden()).role("status").label(count);
-        // Mail changed since: the results hold still until the person asks.
-        if f.stale {
-            status = status.child(text("·").font(ty::UI).color(i.faint).a11y_hidden()).child(small_button(k, "find-refresh".into(), "Mail changed · Refresh", Event::FindRefresh));
-        }
-        // No match: one calm line on the results' optical centre with its one action, not a
-        // status over a blank page (appearance 59).
-        if answered && f.total == 0 && !f.stale {
-            let mut center = col().key("find-empty").w_full().h_full().center().pb(80.0).px(24.0).gap(12.0).child(text(count_words.clone()).font(ty::UI).color(i.muted).wrap().max_w(520.0).role("status"));
-            if !f.everywhere {
-                center = center.child(bar::button::<App>(k, "find-wider", "Search everywhere", false, row().px(10.0).child(text("Search everywhere").font(weight(ty::UI, 520.0)).color(i.text).a11y_hidden()), Event::FindScope(true)));
-            }
-            empty = Some(center);
+        let suffix = if partial {
+            Some("older mail still downloading")
+        } else if paused {
+            Some("older mail paused")
         } else {
-            head = head.child(status);
+            None
+        };
+        let mut status_left = row()
+            .key("find-count")
+            .gap(8.0)
+            .center_y()
+            .min_w(0.0)
+            .shrink()
+            .role("status")
+            .label(results_label.clone())
+            .child(text(results_label).font(weight(ty::UI, 560.0)).color(i.text).a11y_hidden());
+        if let Some(hint) = suffix {
+            status_left = status_left
+                .child(text("·").font(ty::META).color(i.faint).a11y_hidden())
+                .child(text(hint).font(ty::META).color(i.muted).a11y_hidden());
+        }
+        if f.stale {
+            status_left = status_left
+                .child(text("·").font(ty::META).color(i.faint).a11y_hidden())
+                .child(small_button(k, "find-refresh".into(), "Refresh", Event::FindRefresh));
+        }
+        let subheader = row()
+            .key("find-subheader")
+            .w_full()
+            .min_h(32.0)
+            .pl(left_pad)
+            .pr(right_pad)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .child(status_left)
+            .child(filter_icon_button(k, &f.query));
+        head = head.child(subheader);
+
+        if answered && f.total == 0 && !f.stale {
+            let note = match (partial, paused) {
+                (true, _) => format!("{empty_msg} Older mail is still downloading."),
+                (false, true) => format!("{empty_msg} Older mail is paused."),
+                _ => empty_msg,
+            };
+            empty = Some(
+                col()
+                    .key("find-empty")
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .pb(80.0)
+                    .px(24.0)
+                    .gap(12.0)
+                    .child(text(note).font(ty::UI).color(i.muted).wrap().max_w(520.0).role("status")),
+            );
         }
     } else {
-        // No earlier count to keep: the count line's room, held.
-        head = head.child(row().key("find-count").w_full().h(30.0));
+        head = head.child(
+            row()
+                .key("find-subheader")
+                .w_full()
+                .min_h(32.0)
+                .pl(left_pad)
+                .pr(right_pad)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(row().key("find-count").child(text("Searching…").font(ty::META).color(i.faint)))
+                .child(filter_icon_button(k, &f.query)),
+        );
     }
     if !q.is_empty() && empty.is_none() && f.indexing > 0 {
         head = head.child(line("find-indexing", format!("Still indexing {} messages, so some may be missing.", crate::mail::dir::grouped(f.indexing)), i.faint));
