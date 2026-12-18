@@ -395,7 +395,17 @@ impl Store {
         let has_snoozes: bool = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='snoozes')")?.query_row([], |r| r.get(0))?;
         let inboxes = self.db.prepare_cached("SELECT id FROM collections WHERE role='inbox'")?
             .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        for scope in inboxes.into_iter().chain(std::iter::once(INBOXES.to_owned())) {
+        for scope in inboxes
+            .into_iter()
+            .chain(std::iter::once(INBOXES.to_owned()))
+            .chain(
+                inbox_api::triage::BUCKET_SCOPES
+                    .iter()
+                    .copied()
+                    .filter(|s| inbox_api::triage::windowed_scope(s))
+                    .map(str::to_owned),
+            )
+        {
             counts.insert(scope.clone(), self.inbox_count_since(&scope, since, offset_ms, has_snoozes)?);
         }
         let mut boxes = Vec::new();
@@ -457,7 +467,7 @@ impl Store {
         if local_total > 0 {
             roles.insert("drafts".into());
         }
-        let unified = UNIFIED
+        let mut unified: Vec<BoxInfo> = UNIFIED
             .iter()
             .filter(|(_, _, role)| roles.contains(*role))
             .map(|(id, name, role)| {
@@ -484,6 +494,28 @@ impl Store {
                 }
             })
             .collect();
+        for bucket in inbox_api::triage::SidebarBucket::BUCKETS {
+            let scope = bucket.scope_str();
+            let label = bucket.label();
+            let count = counts.get(scope).cloned().unwrap_or_default();
+            unified.push(BoxInfo {
+                account: String::new(),
+                id: scope.into(),
+                name: label.into(),
+                leaf: label.into(),
+                role: "bucket".into(),
+                count,
+                parent: None,
+                depth: 0,
+                hidden: false,
+                backfill: BoxBackfill::Unknown,
+                assigned: false,
+                suggested_role: None,
+                color: None,
+                provider: None,
+                provider_unit: None,
+            });
+        }
         Ok(Catalog {
             accounts,
             boxes,

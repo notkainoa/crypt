@@ -1,4 +1,9 @@
-//! The existing five-account fixture, exposed through the same account-bound source as real data.
+//! The existing five-account fixture, exposed through the same account-bound source as real data,
+//! enriched with realistic mail headers (`List-Unsubscribe`, `Signals`, DKIM auth), downloadable
+//! PDF/CSV/ICS/JPEG attachments, and cohesive Aplos RAG showcase clusters.
+mod attachments;
+mod showcase;
+
 use inbox_core::{LocalClock, data, model as m};
 use inbox_source as s;
 use s::{Call, Source, SourceError};
@@ -9,9 +14,14 @@ pub struct Synthetic {
     threads: Vec<m::Thread>,
 }
 
-
 pub fn accounts(seed: u32, epoch_ms: i64, offset_seconds: i32, scale: usize) -> Vec<Synthetic> {
-    let data = data::generate(LocalClock::new(epoch_ms, offset_seconds), seed, scale);
+    let clock = LocalClock::new(epoch_ms, offset_seconds);
+    let data = data::generate(clock, seed, scale);
+    let extra = if scale == 1 {
+        showcase::threads(&clock, &data.accounts)
+    } else {
+        Vec::new()
+    };
     let mut sources: Vec<_> = data
         .accounts
         .into_iter()
@@ -26,30 +36,28 @@ pub fn accounts(seed: u32, epoch_ms: i64, offset_seconds: i32, scale: usize) -> 
             threads: vec![],
         })
         .collect();
-    for thread in data.threads {
+    for thread in data.threads.into_iter().chain(extra) {
         if let Some(source) = sources.iter_mut().find(|s| s.account.id == thread.account) {
             source.threads.push(thread);
         }
     }
+    for source in &mut sources {
+        source.threads.sort_by_key(|t| std::cmp::Reverse(t.last_ms));
+    }
     sources
 }
 
-/// The demo's photos that have pixels behind them (invented, made for the demo): a file's name,
-/// its type and its bytes. Every other demo file is a name and a size only.
-const PHOTOS: [(&str, &str, &[u8]); 4] = [
-    ("IMG_2041.jpeg", "image/jpeg", include_bytes!("../photos/shopfront.jpg")),
-    ("IMG_2042.jpeg", "image/jpeg", include_bytes!("../photos/bracket.jpg")),
-    ("IMG_2043.jpeg", "image/jpeg", include_bytes!("../photos/oldsign.jpg")),
-    ("IMG_2047.jpeg", "image/jpeg", include_bytes!("../photos/dusk.jpg")),
-];
-
-fn photo(name: &str) -> Option<(&'static str, &'static [u8])> {
-    PHOTOS.iter().find(|(n, ..)| *n == name).map(|(_, mime, bytes)| (*mime, *bytes))
-}
-
 /// The demo mailbox's source for one account, by its id.
-pub fn account(seed: u32, epoch_ms: i64, offset_seconds: i32, scale: usize, id: &str) -> Option<Synthetic> {
-    accounts(seed, epoch_ms, offset_seconds, scale).into_iter().find(|s| s.account.id.as_str() == id)
+pub fn account(
+    seed: u32,
+    epoch_ms: i64,
+    offset_seconds: i32,
+    scale: usize,
+    id: &str,
+) -> Option<Synthetic> {
+    accounts(seed, epoch_ms, offset_seconds, scale)
+        .into_iter()
+        .find(|s| s.account.id.as_str() == id)
 }
 
 fn actor(a: &m::Address) -> s::Actor {
@@ -58,19 +66,89 @@ fn actor(a: &m::Address) -> s::Actor {
         endpoint: Some(a.email.clone()),
     }
 }
+
 fn body(m: &m::Message) -> (&str, &str) {
     match &m.body {
         m::Body::Plain(x) => ("text/plain", x),
         m::Body::Html(x) => ("text/html", x),
     }
 }
+
+fn email_domain(email: &str) -> &str {
+    email.split_once('@').map_or("example", |(_, d)| d)
+}
+
+fn is_impostor_sender(email: &str) -> bool {
+    let lower = email.to_ascii_lowercase();
+    lower.ends_with("@p0stbox.example") || lower == "ana.ruiz.desk@quickpost.example"
+}
+
+fn mail_headers(t: &m::Thread, idx: usize) -> s::MailHeaders {
+    let m = &t.messages[idx];
+    let domain = email_domain(&m.from.email);
+    let mid = format!("<{}@{domain}>", m.id);
+    let refs = t.messages[..idx]
+        .iter()
+        .map(|prev| format!("<{}@{}>", prev.id, email_domain(&prev.from.email)))
+        .collect();
+    let has_unsub = matches!(
+        t.category,
+        m::Category::Newsletters | m::Category::Promotions | m::Category::Social
+    );
+    let unsubscribe = has_unsub.then(|| {
+        format!(
+            "<https://{domain}/unsubscribe/{}>, <mailto:unsubscribe@{domain}?subject=unsubscribe>",
+            m.id
+        )
+    });
+    let is_forge = m.from.email.eq_ignore_ascii_case("notifications@forgeline.example");
+    let reply_to = if is_forge {
+        vec!["reply+AB98F21C77E04D12A9@reply.forgeline.example".into()]
+    } else {
+        Vec::new()
+    };
+    let is_auto = matches!(
+        t.category,
+        m::Category::Receipts | m::Category::Deliveries | m::Category::Notifications
+    );
+    let is_bulk = matches!(
+        t.category,
+        m::Category::Newsletters | m::Category::Promotions | m::Category::Social
+    );
+    let signals = s::Signals {
+        known: true,
+        list: t.category == m::Category::Newsletters || is_forge,
+        unsubscribe: has_unsub,
+        bulk: is_bulk,
+        auto: is_auto,
+        campaign: t.category == m::Category::Promotions,
+        reply_token: is_forge,
+        mixed: !m.attachments.is_empty(),
+    };
+    // Impostor / homograph phishing threads stay unauthenticated so Crypt's impostor guard fires.
+    let authenticated = (!is_impostor_sender(&m.from.email)).then(|| domain.to_owned());
+    s::MailHeaders {
+        unsubscribe,
+        unsubscribe_post: has_unsub,
+        bcc: Vec::new(),
+        delivery_addresses: s::DeliveryHeaders::default(),
+        mid,
+        refs,
+        reply_to,
+        subject: t.subject.clone(),
+        signals,
+        authenticated,
+    }
+}
+
 /// `new`: one of an unread conversation's messages since the person last wrote in it (every one,
 /// where they never did; its newest, where they wrote last), so a demo conversation can have one
 /// new message or several.
 fn entry(t: &m::Thread, m: &m::Message, newest: bool, new: bool) -> s::Entry {
     let (mime, raw) = body(m);
     let mut parts = vec![s::Part {
-                   charset:None,cid:None,
+        charset: None,
+        cid: None,
         key: format!("{}/body", m.id),
         media_type: mime.into(),
         filename: None,
@@ -79,14 +157,17 @@ fn entry(t: &m::Thread, m: &m::Message, newest: bool, new: bool) -> s::Entry {
         downloadable: true,
     }];
     parts.extend(m.attachments.iter().map(|p| {
-        let real = photo(&p.name);
+        let real = attachments::materialize(&p.name, t, m);
         s::Part {
             charset: None,
             cid: None,
             key: p.id.clone(),
-            media_type: real.map_or("application/octet-stream", |(mime, _)| mime).into(),
+            media_type: real
+                .as_ref()
+                .map_or("application/octet-stream", |(mime, _)| *mime)
+                .into(),
             filename: Some(p.name.clone()),
-            bytes: real.map_or(p.size, |(_, b)| b.len() as u64),
+            bytes: real.as_ref().map_or(p.size, |(_, b)| b.len() as u64),
             size_estimated: false,
             downloadable: real.is_some(),
         }
@@ -198,13 +279,24 @@ impl Source for Synthetic {
                     team: t.team,
                 }));
                 let me = &self.account.address;
-                let first_new = t.messages.iter().rposition(|m| m.from.email.eq_ignore_ascii_case(me)).map_or(0, |i| i + 1).min(t.messages.len().saturating_sub(1));
-                changes.extend(
-                    t.messages
-                        .iter()
-                        .enumerate()
-                        .map(|(i, m)| s::Change::Entry(entry(t, m, i + 1 == t.messages.len(), i >= first_new))),
-                );
+                let first_new = t
+                    .messages
+                    .iter()
+                    .rposition(|m| m.from.email.eq_ignore_ascii_case(me))
+                    .map_or(0, |i| i + 1)
+                    .min(t.messages.len().saturating_sub(1));
+                for (i, m) in t.messages.iter().enumerate() {
+                    changes.push(s::Change::Entry(entry(
+                        t,
+                        m,
+                        i + 1 == t.messages.len(),
+                        i >= first_new,
+                    )));
+                    changes.push(s::Change::MailHeaders {
+                        entry: m.id.to_string(),
+                        headers: mail_headers(t, i),
+                    });
+                }
             }
             let next = from + num;
             let end = if next == self.threads.len() {
@@ -242,22 +334,54 @@ impl Source for Synthetic {
             })
         })
     }
-    /// A demo file with pixels behind it (`PHOTOS`); the rest have none.
-    fn fetch_part<'a>(&'a self, r: s::PartRequest, sink: &'a mut dyn s::PartSink) -> Call<'a, s::PartReceipt> {
+    /// Demo files backed by real bytes: embedded JPEGs plus deterministic PDF, CSV, and ICS files.
+    fn fetch_part<'a>(
+        &'a self,
+        r: s::PartRequest,
+        sink: &'a mut dyn s::PartSink,
+    ) -> Call<'a, s::PartReceipt> {
         Box::pin(async move {
-            let m = self.threads.iter().flat_map(|t| t.messages.iter()).find(|m| m.id.as_str() == r.entry).ok_or(SourceError::Gone)?;
-            let a = m.attachments.iter().find(|a| a.id == r.part).ok_or(SourceError::Unsupported)?;
-            let (_, bytes) = photo(&a.name).ok_or(SourceError::Unsupported)?;
+            let (t, m) = self
+                .threads
+                .iter()
+                .find_map(|t| {
+                    t.messages
+                        .iter()
+                        .find(|m| m.id.as_str() == r.entry)
+                        .map(|m| (t, m))
+                })
+                .ok_or(SourceError::Gone)?;
+            let a = m
+                .attachments
+                .iter()
+                .find(|a| a.id == r.part)
+                .ok_or(SourceError::Unsupported)?;
+            let (_, bytes) =
+                attachments::materialize(&a.name, t, m).ok_or(SourceError::Unsupported)?;
             if bytes.len() > r.max_bytes {
                 return Err(SourceError::Limit);
             }
-            sink.write(bytes).await?;
-            Ok(s::PartReceipt { bytes: bytes.len(), readable_text: None, truncated: false })
+            sink.write(&bytes).await?;
+            Ok(s::PartReceipt {
+                bytes: bytes.len(),
+                readable_text: None,
+                truncated: false,
+            })
         })
     }
     fn apply(&self, op: s::BoundOperation) -> Call<'_, s::ApplyReport> {
         Box::pin(async move {
-            if !matches!(op.action, s::Action::Archive | s::Action::Restore) {
+            if !matches!(
+                op.action,
+                s::Action::Archive
+                    | s::Action::Restore
+                    | s::Action::Trash
+                    | s::Action::SetRead(_)
+                    | s::Action::SetStar(_)
+                    | s::Action::AddMembership(_)
+                    | s::Action::RemoveMembership(_)
+                    | s::Action::Move { .. }
+            ) {
                 return Err(SourceError::Unsupported);
             }
             if op.memberships.iter().any(|edit| {
@@ -289,5 +413,137 @@ impl Source for Synthetic {
                     .collect(),
             })
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    fn block_on<F: Future>(f: F) -> F::Output {
+        let mut f = pin!(f);
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        match f.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("synthetic source futures are immediately ready"),
+        }
+    }
+
+    struct BufSink(Vec<u8>);
+    impl s::PartSink for BufSink {
+        fn write<'a>(&'a mut self, bytes: &'a [u8]) -> Call<'a, ()> {
+            Box::pin(async move {
+                self.0.extend_from_slice(bytes);
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn pull_emits_headers_with_unsubscribe_signals_and_impostor_unauth() {
+        let sources = accounts(data::SEED, 1_797_537_600_000, -28_800, 1);
+        assert_eq!(sources.len(), 5);
+        let mut headers_count = 0usize;
+        let mut unsub_count = 0usize;
+        let mut unauth_count = 0usize;
+        let mut showcase_ids = Vec::new();
+        for src in &sources {
+            let mut progress = s::Progress::default();
+            loop {
+                let page = block_on(src.pull(s::PullRequest {
+                    stream: STREAM.into(),
+                    progress: progress.clone(),
+                    page_size: 64,
+                    new_only: false,
+                }))
+                .expect("pull");
+                for ch in page.changes {
+                    match ch {
+                        s::Change::Conversation(c) if c.key.starts_with("aplos-") => {
+                            showcase_ids.push(c.key);
+                        }
+                        s::Change::MailHeaders { headers, .. } => {
+                            headers_count += 1;
+                            assert!(headers.signals.known);
+                            if headers.unsubscribe.is_some() && headers.unsubscribe_post {
+                                unsub_count += 1;
+                            }
+                            if headers.authenticated.is_none() {
+                                unauth_count += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match page.end {
+                    s::PageEnd::More(next) => progress.continuation = Some(next),
+                    s::PageEnd::Complete(_) => break,
+                    _ => panic!("unexpected page end"),
+                }
+            }
+        }
+        assert!(headers_count >= 269, "headers_count={headers_count}");
+        assert!(unsub_count >= 80, "unsub_count={unsub_count}");
+        assert_eq!(unauth_count, 2, "both impostor/phish threads must be unauthenticated");
+        assert!(showcase_ids.contains(&"aplos-tokyo-flight".to_owned()));
+        assert!(showcase_ids.contains(&"aplos-tokyo-hotel".to_owned()));
+        assert!(showcase_ids.contains(&"aplos-stratus-invoice".to_owned()));
+        assert!(showcase_ids.contains(&"aplos-espresso-delivery".to_owned()));
+    }
+
+    #[test]
+    fn fetch_part_serves_real_pdf_csv_ics_and_jpeg_bytes() {
+        let work = account(data::SEED, 1_797_537_600_000, -28_800, 1, "work").expect("work");
+        let mut pdf = BufSink(Vec::new());
+        let r = block_on(work.fetch_part(
+            s::PartRequest {
+                entry: "aplos-stratus-invoice-m0".into(),
+                part: "aplos-stratus-invoice-m0-a0".into(),
+                max_bytes: 1024 * 1024,
+            },
+            &mut pdf,
+        ))
+        .expect("pdf");
+        assert!(r.bytes > 200);
+        assert!(pdf.0.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.0.ends_with(b"%%EOF\n"));
+
+        let mut csv = BufSink(Vec::new());
+        block_on(work.fetch_part(
+            s::PartRequest {
+                entry: "aplos-q3-budget-m2".into(),
+                part: "aplos-q3-budget-m2-a0".into(),
+                max_bytes: 1024 * 1024,
+            },
+            &mut csv,
+        ))
+        .expect("csv");
+        let csv_text = String::from_utf8(csv.0).expect("utf8 csv");
+        assert!(csv_text.contains("Stratus Cloud"));
+        assert!(csv_text.contains("4800.00"));
+
+        let mut ics = BufSink(Vec::new());
+        block_on(work.fetch_part(
+            s::PartRequest {
+                entry: "t0010-m0".into(),
+                part: "t0010-m0-ics".into(),
+                max_bytes: 1024 * 1024,
+            },
+            &mut ics,
+        ))
+        .expect("ics");
+        let ics_text = String::from_utf8(ics.0).expect("utf8 ics");
+        assert!(ics_text.contains("BEGIN:VCALENDAR"));
+        assert!(ics_text.contains("METHOD:REQUEST"));
     }
 }

@@ -47,6 +47,7 @@ pub mod autopilot;
 pub mod pins;
 pub mod files;
 pub mod triage;
+pub mod demo_triage;
 pub use imap::ImapAccount;
 mod query;
 mod impostor;
