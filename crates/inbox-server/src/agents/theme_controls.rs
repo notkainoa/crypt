@@ -12,12 +12,14 @@ use serde_json::{Value, json};
 
 use super::tools::{ok, refusal};
 
-const BAD_NAME: &str = "its name must be lowercase letters, digits and dashes, and not slate or opencode";
+fn bad_name() -> String {
+    format!("its name must be lowercase letters, digits and dashes, and not {}", themes::built_in_ids())
+}
 
 /// A user theme by its id: its file read and checked. The error is one line for the person.
 pub(super) fn load(folder: &Path, id: &str) -> Result<ThemeFile, String> {
     if !themes::valid_id(id) {
-        return Err(BAD_NAME.to_owned());
+        return Err(bad_name());
     }
     read_file(&folder.join(format!("{id}.json")))
 }
@@ -58,7 +60,7 @@ pub(super) fn list(folder: &Path, selected: Value) -> Value {
             continue;
         }
         let id = file.trim_end_matches(".json");
-        let read = if themes::valid_id(id) { read_file(&folder.join(&file)) } else { Err(BAD_NAME.to_owned()) };
+        let read = if themes::valid_id(id) { read_file(&folder.join(&file)) } else { Err(bad_name()) };
         match read {
             Ok(theme) => own.push(json!({
                 "id": id, "name": theme.name, "built_in": false, "extends": theme.extends.id(), "accent": theme.accent, "file": file

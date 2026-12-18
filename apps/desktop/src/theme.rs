@@ -13,11 +13,11 @@
 //! [`ink`]; memos that cache drawn parts key on [`look`] so a change redraws them (the look also
 //! carries the day and the clock's settings, so a list's dates redraw at midnight).
 //!
-//! A built-in theme ([`Theme`]: OpenCode, the default, and Slate) sets the surfaces, the greys and
-//! its own accent's tuning for light and dark ([`tones`]); everything else is derived the same way
-//! for each. A person's theme file (`crate::themes`, docs/themes.md) extends one and sets any of the
-//! [`Ink`] tokens by name: page, sidebar and raised feed the derivation, the rest replace the
-//! derived colour.
+//! A built-in theme ([`Theme`]: OpenCode, the default, Slate, Cursor, and Claude) sets the surfaces,
+//! the greys and its own accent's tuning for light and dark ([`tones`]); everything else is derived
+//! the same way for each. A person's theme file (`crate::themes`, docs/themes.md) extends one and
+//! sets any of the [`Ink`] tokens by name: page, sidebar and raised feed the derivation, the rest
+//! replace the derived colour.
 //!
 //! Contrast targets, in both built-ins, on the page in light and dark and on every fill text sits on (rows
 //! under the cursor, the sidebar, raised sheets, chips): text and body at least 7:1, muted and
@@ -193,23 +193,74 @@ struct Tones {
     own: (f32, f32, f32),
     /// How far any other accent's lightness moves on these grounds to hold its contrast.
     shift: f32,
+    /// Optional theme-specific solid CTA (`primary`, `on_primary`) in oklch. Themes that leave
+    /// this `None` keep neutral derived CTAs.
+    primary: Option<((f32, f32, f32), (f32, f32, f32))>,
 }
 
 /// A built-in's tones in a mode. Each meets the module's contrast targets on every ground (the
 /// themes kit's design.py models these numbers; the app's own trees confirm them).
 fn tones(theme: Theme, dark: bool) -> Tones {
-    let t = |[canvas, float]: [(f32, f32, f32); 2], page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift| Tones { canvas, float, page, sidebar, raised, grey, text, body, muted, faint, over, own, shift };
+    let t = |[canvas, float]: [(f32, f32, f32); 2], page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift, primary| Tones {
+        canvas,
+        float,
+        page,
+        sidebar,
+        raised,
+        grey,
+        text,
+        body,
+        muted,
+        faint,
+        over,
+        own,
+        shift,
+        primary,
+    };
     match (theme, dark) {
         // Superhuman's classic pair, measured (ref-superhuman/live): a white list and a blue-white
         // side, a sky blue; in dark the #27292d list over a deeper #18191a side, the blue at #72c0ea.
-        (Theme::Slate, false) => t([(0.952, 0.006, 255.0), (1.0, 0.0, 0.0)], (0.992, 0.002, 255.0), (0.988, 0.004, 255.0), (1.0, 0.0, 0.0), (0.006, 260.0), [0.24, 0.25, 0.46, 0.495], (0.22, 0.02, 262.0), (0.51, 0.12, 242.0), -0.015),
-        (Theme::Slate, true) => t([(0.215, 0.006, 262.0), (0.33, 0.01, 264.0)], (0.28, 0.008, 265.0), (0.205, 0.004, 260.0), (0.355, 0.012, 262.0), (0.006, 265.0), [0.955, 0.925, 0.85, 0.81], (1.0, 0.0, 0.0), (0.80, 0.10, 235.0), 0.07),
+        (Theme::Slate, false) => t([(0.952, 0.006, 255.0), (1.0, 0.0, 0.0)], (0.992, 0.002, 255.0), (0.988, 0.004, 255.0), (1.0, 0.0, 0.0), (0.006, 260.0), [0.24, 0.25, 0.46, 0.495], (0.22, 0.02, 262.0), (0.51, 0.12, 242.0), -0.015, None),
+        (Theme::Slate, true) => t([(0.215, 0.006, 262.0), (0.33, 0.01, 264.0)], (0.28, 0.008, 265.0), (0.205, 0.004, 260.0), (0.355, 0.012, 262.0), (0.006, 265.0), [0.955, 0.925, 0.85, 0.81], (1.0, 0.0, 0.0), (0.80, 0.10, 235.0), 0.07, None),
         // OpenCode's desktop theme (oc-2), in four tiers: a #eeeeee canvas, the page a hair under
         // white, floats and sheets white, #161616 ink, its blue-600 (#2f5ae8); in dark the #161616
         // page in a deeper #0a0a0a canvas, floats and sheets a step up each, #a2bcff. Its faint
         // grey (#808080) is raised to 4.5:1 on every fill words sit on.
-        (Theme::OpenCode, false) => t([(0.951, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.992, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.495], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015),
-        (Theme::OpenCode, true) => t([(0.138, 0.0, 0.0), (0.245, 0.0, 0.0)], (0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.265, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02),
+        (Theme::OpenCode, false) => t([(0.951, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.992, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.495], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015, None),
+        (Theme::OpenCode, true) => t([(0.138, 0.0, 0.0), (0.245, 0.0, 0.0)], (0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.265, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02, None),
+        // Cursor IDE workbench palette: tight neutral charcoal separation in dark (#141414 canvas /
+        // #181818 tray / #222222 raised, #E8E8E8 ink, #78B4FF cool blue) and crisp #EDEDED / #FAFAFA
+        // neutral workbench in light with #1B66D1 accent.
+        (Theme::Cursor, false) => t([(0.946, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.985, 0.0, 0.0), (0.946, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.218, 0.260, 0.464, 0.488], (0.18, 0.0, 0.0), (0.529, 0.180, 258.7), -0.02, None),
+        (Theme::Cursor, true) => t([(0.191, 0.0, 0.0), (0.240, 0.0, 0.0)], (0.209, 0.0, 0.0), (0.191, 0.0, 0.0), (0.252, 0.0, 0.0), (0.0, 0.0), [0.931, 0.882, 0.780, 0.725], (1.0, 0.0, 0.0), (0.760, 0.125, 254.6), 0.025, None),
+        // Claude (Anthropic) parchment & soft low-glare charcoal: #F0EEE6 canvas / #FAF9F5 tray in
+        // light and #1F1E1D canvas / #262624 tray / #30302E raised in dark, paired with its
+        // signature restrained terracotta accent (#B8512F / #E08161) and terracotta primary CTA
+        // (#B8512F with #FAF9F5 ink — calibrated for WCAG AA >= 4.5:1 in both modes).
+        (Theme::Claude, false) => t(
+            [(0.949, 0.011, 95.2), (1.0, 0.0, 0.0)],
+            (0.982, 0.005, 95.1),
+            (0.949, 0.011, 95.2),
+            (1.0, 0.0, 0.0),
+            (0.008, 95.0),
+            [0.268, 0.305, 0.465, 0.486],
+            (0.25, 0.006, 95.0),
+            (0.558, 0.142, 38.4),
+            -0.02,
+            Some(((0.558, 0.142, 38.4), (0.982, 0.005, 95.1))),
+        ),
+        (Theme::Claude, true) => t(
+            [(0.236, 0.003, 95.0), (0.295, 0.004, 100.0)],
+            (0.268, 0.004, 106.0),
+            (0.236, 0.003, 95.0),
+            (0.309, 0.004, 106.0),
+            (0.008, 95.0),
+            [0.982, 0.918, 0.825, 0.780],
+            (1.0, 0.0, 0.0),
+            (0.700, 0.126, 39.3),
+            0.06,
+            Some(((0.558, 0.142, 38.4), (0.982, 0.005, 95.1))),
+        ),
     }
 }
 
@@ -319,7 +370,20 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
     } else {
         oklch(al, ac, ah)
     };
+    let custom_primary = m.primary.map(|((prl, prc, prh), (opl, opc, oph))| {
+        (
+            oklch(v(prl, (prl - 0.05).max(0.2)), prc, prh),
+            oklch(v(opl, (opl + 0.015).min(0.995)), opc, oph),
+        )
+    });
     let mut ink = if look.dark {
+        let (primary, on_primary) = custom_primary.unwrap_or_else(|| {
+            (
+                // Capped, so its 72% keycaps hold 4.5:1 on a lighter dark page (Slate's).
+                tinted((pl + v(0.182, 0.222)).min(v(0.41, 0.45))),
+                grey(v(m.text, (m.text + 0.045).min(0.985))),
+            )
+        });
         Ink {
             canvas: lch(m.canvas),
             float: lch(m.float),
@@ -360,12 +424,12 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             // Capped, so faint words hold 4.5:1 on a key over a lighter dark page (Slate's).
             chosen: tinted((pl + v(0.105, 0.13)).min(v(0.37, 0.40))),
             chosen_edge: fill(v(0.10, 0.40)),
-            // Capped, so its 72% keycaps hold 4.5:1 on a lighter dark page (Slate's).
-            primary: tinted((pl + v(0.182, 0.222)).min(v(0.41, 0.45))),
-            on_primary: grey(v(m.text, (m.text + 0.045).min(0.985))),
+            primary,
+            on_primary,
             primary_edge: fill(v(0.10, 0.22)),
         }
     } else {
+        let (primary, on_primary) = custom_primary.unwrap_or_else(|| (grey(v(m.text, m.text - 0.065)), tinted(pl)));
         Ink {
             canvas: lch(m.canvas),
             float: lch(m.float),
@@ -399,8 +463,8 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             track: fill(v(0.07, 0.08)),
             chosen: lch(m.raised),
             chosen_edge: fill(v(0.13, 0.62)),
-            primary: grey(v(m.text, m.text - 0.065)),
-            on_primary: tinted(pl),
+            primary,
+            on_primary,
             primary_edge: rune::Color::TRANSPARENT,
         }
     };
@@ -1176,7 +1240,7 @@ mod tests {
 
     #[test]
     fn built_in_themes_meet_wcag_aa_contrast() {
-        assert_eq!(Theme::ALL.len(), 2);
+        assert_eq!(Theme::ALL.len(), 4);
         let mut failures = Vec::new();
         for theme in Theme::ALL {
             for dark in [false, true] {
@@ -1240,5 +1304,21 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "WCAG AA contrast failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn claude_primary_cta_uses_terracotta_while_others_stay_neutral() {
+        for dark in [false, true] {
+            let claude = palette(Look { dark, theme: ThemeRef::built_in(Theme::Claude), accent: Theme::Claude.accent(), contrast: false, dates: (0, 0) });
+            let (_, claude_chroma, _) = lch_of(claude.primary);
+            assert!(claude_chroma > 0.10, "Claude primary CTA should be terracotta (chroma={claude_chroma:.3}, dark={dark})");
+            assert!(ratio(claude.on_primary, claude.primary) >= 4.5);
+
+            for neutral in [Theme::OpenCode, Theme::Slate, Theme::Cursor] {
+                let p = palette(Look { dark, theme: ThemeRef::built_in(neutral), accent: neutral.accent(), contrast: false, dates: (0, 0) });
+                let (_, ch, _) = lch_of(p.primary);
+                assert!(ch < 0.03, "{} primary CTA should remain neutral (chroma={ch:.3}, dark={dark})", neutral.name());
+            }
+        }
     }
 }

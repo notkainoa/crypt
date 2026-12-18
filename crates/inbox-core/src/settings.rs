@@ -118,16 +118,24 @@ pub enum Theme {
     #[default]
     #[serde(rename = "opencode")]
     OpenCode,
+    /// Cursor IDE's neutral charcoal editor surfaces and cool blue focus cues.
+    #[serde(rename = "cursor")]
+    Cursor,
+    /// Claude's warm parchment, soft low-glare charcoal and restrained terracotta.
+    #[serde(rename = "claude")]
+    Claude,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 2] = [Theme::OpenCode, Theme::Slate];
+    pub const ALL: [Theme; 4] = [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Claude];
 
     /// Its id in settings, files and controls.
     pub fn id(self) -> &'static str {
         match self {
             Theme::Slate => "slate",
             Theme::OpenCode => "opencode",
+            Theme::Cursor => "cursor",
+            Theme::Claude => "claude",
         }
     }
 
@@ -139,13 +147,16 @@ impl Theme {
         match self {
             Theme::Slate => "Slate",
             Theme::OpenCode => "OpenCode",
+            Theme::Cursor => "Cursor",
+            Theme::Claude => "Claude",
         }
     }
 
     /// The accent the theme comes with.
     pub fn accent(self) -> Accent {
         match self {
-            Theme::Slate | Theme::OpenCode => Accent::Blue,
+            Theme::Slate | Theme::OpenCode | Theme::Cursor => Accent::Blue,
+            Theme::Claude => Accent::Vermilion,
         }
     }
 }
@@ -629,7 +640,9 @@ mod aplos_tests {
     #[test]
     fn built_in_themes_round_trip_with_opencode_default() {
         assert_eq!(Theme::default(), Theme::OpenCode);
-        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Slate]);
+        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Claude]);
+        assert_eq!(Theme::Cursor.accent(), Accent::Blue);
+        assert_eq!(Theme::Claude.accent(), Accent::Vermilion);
         for theme in Theme::ALL {
             assert_eq!(Theme::from_id(theme.id()), Some(theme));
             let encoded = serde_json::to_string(&theme).expect("serialize theme");

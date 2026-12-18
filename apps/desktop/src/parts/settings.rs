@@ -730,7 +730,7 @@ fn themes<S: Host>(k: &Kit, current: &ThemeId, content_w: f32) -> El {
     } else {
         (content_w - 150.0).clamp(240.0, 360.0)
     };
-    let cols = if grid_w < 240.0 { 2 } else { 3 };
+    let cols = if grid_w < 240.0 || n == 4 { 2 } else { 3 };
     let w = ((grid_w - (cols as f32 - 1.0) * gap) / cols as f32).floor();
     let half = |r: theme::ThemeRef, accent: Accent, dark: bool, corners: [f32; 4]| {
         let ti = theme::palette(theme::Look { theme: r, accent, dark, ..theme::look() });
