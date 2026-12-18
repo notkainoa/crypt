@@ -3,10 +3,8 @@
 //! single-pass batched triage prompts, and streaming AI chat backend.
 
 pub mod chat_engine;
-pub mod extractors;
 pub mod glance;
 pub mod heuristic;
-pub mod ics_rsvp;
 pub mod kind_memory;
 pub mod preextract;
 pub mod provider;
