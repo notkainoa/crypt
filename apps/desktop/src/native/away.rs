@@ -36,7 +36,9 @@ mod mac {
     use inbox_core::{MailScope, PresetId, Route};
 
     use crate::native::instance;
-    use crate::native::watch::{AT_ONCE, FEED, PAGE, SUMMARY, bulk};
+    use crate::native::watch::{
+        AT_ONCE, FEED, PAGE, PageRow, SUMMARY, SignInNotice, extract_signin_notice, should_notify_arrival, wall_now_ms,
+    };
     use crate::native::{Notify, Prefs};
 
     /// How often a look is made.
@@ -54,8 +56,8 @@ mod mac {
         last: Option<i64>,
         // A change received while awaiting an answer needs another look immediately.
         changed: bool,
-        /// Each conversation on the page last look: its bundle and whether it's unread.
-        seen: HashMap<Key, (String, bool)>,
+        /// Each conversation on the page last look: its bundle, unread state, and sign-in facts.
+        seen: HashMap<Key, PageRow>,
         /// Notifications posted and still shown, by conversation.
         posted: HashMap<Key, String>,
         /// A test build's file to write what it would have posted (`INBOX_TEST_NOTIFY_LOG`).
@@ -159,20 +161,21 @@ mod mac {
             };
             let primed = self.last.is_some();
             let fresh = feed.as_ref().is_some_and(|(arrivals, _)| primed && !arrivals.is_empty());
-            // The newest page of All Inboxes, as the app asks it: each conversation's bundle and
-            // whether it's unread, for which mail notifies and what's been read since. A look with
-            // nothing posted and nothing new asks only the feed.
+            // The newest page of All Inboxes, as the app asks it: each conversation's bundle,
+            // unread state, and sign-in facts, for which mail notifies and what's been read since.
+            // A look with nothing posted and nothing new asks only the feed.
             let page = if !self.posted.is_empty() || fresh {
                 let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, passive: true, ..ViewQuery::new(PresetId::Column) };
                 match ask(client, woken, Command::View(query), &mut self.changed) {
                     Some(Answer::View(view)) => {
-                        let mut page: HashMap<Key, (String, bool)> = HashMap::new();
+                        let now_ms = if view.clock.now_ms > 0 { view.clock.now_ms } else { wall_now_ms() };
+                        let mut page: HashMap<Key, PageRow> = HashMap::new();
                         for row in &view.rows {
-                            if let Row::Thread(t) = row {
-                                page.insert(t.key.clone(), (t.facts.category.clone(), t.facts.unread));
+                            if let Row::Thread(t) | Row::Member { row: t, .. } = row {
+                                page.insert(t.key.clone(), PageRow::from_summary(t));
                             }
                         }
-                        Some(page)
+                        Some((page, now_ms))
                     }
                     // With no page there is nothing to go by: nothing is taken back or posted,
                     // and the feed's place stands, so the next look asks for the same arrivals.
@@ -183,14 +186,14 @@ mod mac {
             };
             // Read, archived or moved on: its notification goes. The summary stays until the
             // person dismisses it.
-            if let Some(page) = &page {
-                let gone: Vec<Key> = self.posted.keys().filter(|k| !page.get(*k).is_some_and(|(_, unread)| *unread)).cloned().collect();
+            if let Some((page, _)) = &page {
+                let gone: Vec<Key> = self.posted.keys().filter(|k| !page.get(*k).is_some_and(|row| row.unread)).cloned().collect();
                 let ids: Vec<String> = gone.iter().filter_map(|k| self.posted.remove(k)).collect();
                 if !ids.is_empty() {
                     if self.log.on() {
                         self.log.write(serde_json::json!({ "op": "remove", "ids": ids }));
                     } else {
-                        rune_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+                        inbox_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
                     }
                     if metrics {
                         eprintln!("inbox: away: notifications taken back: {}", ids.join(", "));
@@ -207,14 +210,14 @@ mod mac {
             }
             if arrivals.is_empty() {
                 self.last = Some(last);
-                if let Some(page) = page {
+                if let Some((page, _)) = page {
                     self.seen = page;
                 }
                 return;
             }
             // The page is read for every look that has arrivals: without it nothing is decided,
             // and the feed's place stands so the next look asks the same arrivals again.
-            let Some(page) = page else { return };
+            let Some((page, now_ms)) = page else { return };
             self.last = Some(last);
             // While the app runs it notifies; the service only learns where the feed is and takes
             // back what's been read. Nor does it post with notifications off, unasked for, or not
@@ -263,10 +266,12 @@ mod mac {
             let mut posts = Vec::new();
             for (key, a) in newest {
                 let own = accounts.iter().find(|acc| acc.info.id == key.account).is_some_and(|acc| acc.info.kind != "synthetic");
-                let category = page.get(&key).or_else(|| self.seen.get(&key)).map_or("", |(c, _)| c.as_str());
+                let row = page.get(&key).or_else(|| self.seen.get(&key));
+                let category = row.map_or("", |r| r.category.as_str());
                 // Read here already (the page says so): nothing to tell.
-                let unread = page.get(&key).is_none_or(|(_, u)| *u);
-                let wanted = if a.watched { true } else { match notify { Notify::All => !bulk(category), Notify::People => category == "People", Notify::Watched | Notify::Off => false } };
+                let unread = page.get(&key).is_none_or(|r| r.unread);
+                let signin = extract_signin_notice(&a, row, now_ms);
+                let wanted = should_notify_arrival(notify, category, a.watched, signin.is_some());
                 if metrics && own && unread {
                     let why = if !wanted { "its kind doesn't notify" } else { "notifies" };
                     eprintln!("inbox: away: new mail in {}:{} ({category}): {why}", key.account, key.id);
@@ -278,34 +283,52 @@ mod mac {
                 let sender = if a.from.trim().is_empty() { a.address.clone().unwrap_or_default() } else { a.from.clone() };
                 let subject = crate::words::subject(&a.subject);
                 // With two accounts or more, which one it came to, under the subject.
-                let own = accounts.iter().filter(|x| x.info.kind != "synthetic").count();
+                let own_count = accounts.iter().filter(|x| x.info.kind != "synthetic").count();
                 let body = match accounts.iter().find(|x| x.info.id == key.account) {
-                    Some(x) if own > 1 => format!("{subject}\n{}", x.info.name),
+                    Some(x) if own_count > 1 => format!("{subject}\n{}", x.info.name),
                     _ => subject,
                 };
-                posts.push((key, a.arrived_ms, id, sender, body));
+                posts.push((key, a.arrived_ms, id, sender, body, signin));
             }
             // Newest first; past a few, one summary says how many more.
-            posts.sort_by_key(|(_, at, _, _, _)| std::cmp::Reverse(*at));
+            posts.sort_by_key(|(_, at, _, _, _, _)| std::cmp::Reverse(*at));
             let more = posts.len().saturating_sub(AT_ONCE);
             posts.truncate(AT_ONCE);
-            let mut out: Vec<(Option<Key>, String, String, String)> = posts.into_iter().map(|(key, _, id, title, body)| (Some(key), id, title, body)).collect();
+            let mut out: Vec<(Option<Key>, String, String, String, Option<SignInNotice>)> =
+                posts.into_iter().map(|(key, _, id, title, body, signin)| (Some(key), id, title, body, signin)).collect();
             if more > 0 {
                 let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
-                out.push((None, SUMMARY.to_owned(), "Crypt".to_owned(), words));
+                out.push((None, SUMMARY.to_owned(), "Crypt".to_owned(), words, None));
             }
-            for (key, id, title, body) in out {
+            for (key, id, title, body, signin) in out {
                 let posted = if self.log.on() {
                     self.log.write(serde_json::json!({ "op": "post", "id": id, "title": title, "body": body, "app": false }));
                     true
                 } else {
-                    // No buttons: a press would launch the app just to act. A click opens the app
-                    // at the conversation, where its own handler knows what to do.
-                    let n = match &key {
-                        Some(key) => rune_mac::notify::Notification::new(id.clone(), title.clone()).body(body.clone()).info("account", key.account.clone()).info("thread", key.id.clone()),
-                        None => rune_mac::notify::Notification::new(id.clone(), title.clone()).body(body),
+                    let n = match (&key, &signin) {
+                        (Some(key), Some(SignInNotice::Code { code, shown })) => inbox_mac::notify::Notification::new(id.clone(), title.clone())
+                            .subtitle(format!("Sign-in code: {shown}"))
+                            .body(body.clone())
+                            .category(inbox_mac::notify::CATEGORY_SIGNIN_CODE_ONLY)
+                            .info(inbox_mac::notify::INFO_SIGNIN_CODE, code.clone())
+                            .info(inbox_mac::notify::INFO_ACCOUNT, key.account.clone())
+                            .info(inbox_mac::notify::INFO_THREAD, key.id.clone()),
+                        (Some(key), Some(SignInNotice::Link { url })) => inbox_mac::notify::Notification::new(id.clone(), title.clone())
+                            .subtitle("Sign-in link")
+                            .body(body.clone())
+                            .category(inbox_mac::notify::CATEGORY_SIGNIN_LINK_ONLY)
+                            .info(inbox_mac::notify::INFO_SIGNIN_LINK, url.clone())
+                            .info(inbox_mac::notify::INFO_ACCOUNT, key.account.clone())
+                            .info(inbox_mac::notify::INFO_THREAD, key.id.clone()),
+                        // Ordinary mail: no buttons while the app is closed; a click opens the app
+                        // at the conversation, where its own handler knows what to do.
+                        (Some(key), None) => inbox_mac::notify::Notification::new(id.clone(), title.clone())
+                            .body(body.clone())
+                            .info(inbox_mac::notify::INFO_ACCOUNT, key.account.clone())
+                            .info(inbox_mac::notify::INFO_THREAD, key.id.clone()),
+                        (None, _) => inbox_mac::notify::Notification::new(id.clone(), title.clone()).body(body),
                     };
-                    rune_mac::notify::post(&n)
+                    inbox_mac::notify::post(&n)
                 };
                 if metrics {
                     // Ids only: never a sender or subject in a log.

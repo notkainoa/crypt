@@ -4,6 +4,7 @@
 //! already running to the front. Every call is a no-op off macOS, and each must be made on the
 //! main thread (a menu action, `poll`), except [`activate`] and [`info`], which any thread may.
 
+pub mod notify;
 pub mod print;
 mod contacts;
 mod cursor;

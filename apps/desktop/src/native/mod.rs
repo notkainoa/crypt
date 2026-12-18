@@ -336,12 +336,19 @@ pub fn run() {
             // The menus' key equivalents go through the app's own queue (the menu bar's path
             // drops a key pressed while the bar is changing).
             keys::install(ready.clone());
-            // A click on one of the app's notifications: Rune's own where it posts them, the
-            // D-Bus daemon's on Linux.
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let clicked = ready.clone();
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            rune_mac::notify::on_click(move |click| clicked.update(move |s, tx| watch::clicked(s, click, tx)));
+            // A click on one of the app's notifications: `inbox_mac::notify` on macOS (with
+            // explicit sign-in code / sign-in link categories), Rune's on Windows, and D-Bus on
+            // Linux.
+            #[cfg(target_os = "macos")]
+            {
+                let clicked = ready.clone();
+                inbox_mac::notify::on_click(move |click| clicked.update(move |s, tx| watch::clicked_mac(s, click, tx)));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let clicked = ready.clone();
+                rune_mac::notify::on_click(move |click| clicked.update(move |s, tx| watch::clicked(s, click, tx)));
+            }
             #[cfg(target_os = "linux")]
             {
                 let clicked = ready.clone();
