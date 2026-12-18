@@ -835,7 +835,7 @@ fn resolve_llm_action(spec: &LlmActionSpec, snap: &ThreadSnapshot) -> Option<Sug
                 .code
                 .as_deref()
                 .filter(|c| numbers_copied(c, &pre.verification_source))
-                .or(pre.otp_code.as_deref())?;
+                .or_else(|| crate::ai::heuristic::effective_otp(snap))?;
             Some(build_verified_action(
                 ActionKind::CopyCode,
                 ActionSlot::RowPrimary,
@@ -853,7 +853,7 @@ fn resolve_llm_action(spec: &LlmActionSpec, snap: &ThreadSnapshot) -> Option<Sug
                 .amount
                 .as_deref()
                 .filter(|a| numbers_copied(a, &pre.verification_source))
-                .or_else(|| pre.amounts.first().map(String::as_str))?;
+                .or_else(|| crate::ai::heuristic::effective_amount(snap))?;
             Some(build_verified_action(
                 ActionKind::PayInvoice,
                 ActionSlot::RowPrimary,
@@ -973,6 +973,7 @@ mod tests {
             pre,
             hero,
             hero_from_json_ld,
+            glance_ran: true,
             thread_excerpt: body.into(),
         };
         let heuristic = classify(&snap, now);

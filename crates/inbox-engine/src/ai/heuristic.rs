@@ -11,13 +11,14 @@ use crate::ai::glance;
 use crate::ai::preextract::{AttachmentInput, LinkHint, PreExtractInput, PreExtracted, preextract};
 use crate::ai::verify::{
     SHORT_HUMAN_CHARS, apply_injection_fallback, build_verified_action, is_closing_courtesy,
-    resolve_placement, sanitize_row_actions, template_label, truncate_clean,
+    numbers_copied, resolve_placement, sanitize_row_actions, template_label, truncate_clean,
     validate_short_summary, verify_thread_summary,
 };
 use inbox_api::{
-    ActionEmphasis, ActionKind, ActionSlot, AplosJob, ConfirmationPolicy, DecidedBy, HeroFact,
-    HomeSection, MAX_QUICK_REPLIES, MAX_READER_ACTIONS, SidebarBucket, SuggestedAction,
-    SummaryEligibility, SummaryFact, ThreadSummary, Treatment, TriageState, action_id,
+    ActionEmphasis, ActionKind, ActionSlot, AplosJob, ConfirmationPolicy, DecidedBy,
+    HeroBookingKind, HeroFact, HeroPackageStage, HeroTotalKind, HomeSection, MAX_QUICK_REPLIES,
+    MAX_READER_ACTIONS, SidebarBucket, SuggestedAction, SummaryEligibility, SummaryFact,
+    ThreadSummary, Treatment, TriageState, action_id, format_date_only_utc, format_hero_wall_iso,
 };
 use inbox_store::Store;
 use inbox_store::triage::{SenderRule, TriageRecord};
@@ -56,6 +57,8 @@ pub struct ThreadSnapshot {
     pub hero: Option<HeroFact>,
     /// True when `hero` was extracted from authenticated schema.org JSON-LD markup.
     pub hero_from_json_ld: bool,
+    /// True when `glance::read_for_triage` ran on this snapshot (external, non-draft, non-impostor).
+    pub glance_ran: bool,
     pub thread_excerpt: String,
 }
 
@@ -242,7 +245,8 @@ pub fn snapshot_thread(
     } else {
         plain_text
     };
-    let (hero, hero_from_json_ld) = if !user_wrote_last && !is_draft && !has_impostor {
+    let glance_ran = !user_wrote_last && !is_draft && !has_impostor;
+    let (hero, hero_from_json_ld) = if glance_ran {
         match glance::read_for_triage(&glance::Source {
             subject: &title,
             from: newest.from.address.as_deref(),
@@ -324,8 +328,82 @@ pub fn snapshot_thread(
         pre,
         hero,
         hero_from_json_ld,
+        glance_ran,
         thread_excerpt,
     }))
+}
+
+/// Effective OTP code for heuristic facts, summaries, and actions.
+/// When `glance` ran, relies strictly on `HeroFact::Code` (never falling back to loose
+/// `pre.otp_code`, which could grab an account or order number). Preserves hyphenation from
+/// visible text if needed for verbatim `numbers_copied` checks.
+pub(crate) fn effective_otp<'a>(snap: &'a ThreadSnapshot) -> Option<&'a str> {
+    if let Some(HeroFact::Code { code, .. }) = &snap.hero {
+        if numbers_copied(code, &snap.pre.verification_source) {
+            return Some(code.as_str());
+        }
+        if let Some(pre_code) = snap.pre.otp_code.as_deref()
+            && pre_code.replace(['-', ' '], "") == *code
+            && numbers_copied(pre_code, &snap.pre.verification_source)
+        {
+            return Some(pre_code);
+        }
+        return Some(code.as_str());
+    }
+    if snap.glance_ran {
+        None
+    } else {
+        snap.pre.otp_code.as_deref()
+    }
+}
+
+/// Effective monetary total: prefers `glance`'s ranked `HeroFact::Total.amount` (which skips
+/// subtotals and picks the true grand/final total) over `pre.amounts.first()`.
+pub(crate) fn effective_amount<'a>(snap: &'a ThreadSnapshot) -> Option<&'a str> {
+    if let Some(HeroFact::Total { amount, .. }) = &snap.hero {
+        return Some(amount.as_str());
+    }
+    snap.pre.amounts.first().map(String::as_str)
+}
+
+/// Effective due date `(due_date_ms, due_date_only)`: prefers `HeroFact::Total.due` (stored as
+/// civil UTC midnight with `date_only = true`), falling back to `pre.due_date_ms` (also civil
+/// UTC midnight with `due_date_only = true`).
+pub(crate) fn effective_due(snap: &ThreadSnapshot) -> (Option<i64>, bool) {
+    if let Some(HeroFact::Total { due: Some(w), .. }) = &snap.hero {
+        return (Some(w.ms), w.date_only);
+    }
+    if let Some(ms) = snap.pre.due_date_ms {
+        return (Some(ms), snap.pre.due_date_only);
+    }
+    (None, false)
+}
+
+fn package_stage_label(stage: HeroPackageStage) -> &'static str {
+    match stage {
+        HeroPackageStage::Preparing => "Preparing to ship",
+        HeroPackageStage::Shipped => "Shipped",
+        HeroPackageStage::OutForDelivery => "Out for delivery",
+        HeroPackageStage::Delivered => "Delivered",
+        HeroPackageStage::Problem => "Delivery problem",
+    }
+}
+
+fn booking_kind_label(kind: HeroBookingKind) -> &'static str {
+    match kind {
+        HeroBookingKind::Hotel => "Hotel",
+        HeroBookingKind::Restaurant => "Restaurant",
+        HeroBookingKind::Event => "Event",
+    }
+}
+
+fn due_fact_value(wall: &inbox_api::HeroWall, verification_source: &str) -> String {
+    let short = format_date_only_utc(wall.ms);
+    if numbers_copied(&short, verification_source) {
+        short
+    } else {
+        format_hero_wall_iso(wall)
+    }
 }
 
 /// Run the deterministic Stage-0..3 offline classifier on a `ThreadSnapshot`.
@@ -417,7 +495,7 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 "Calendar invitation awaiting your RSVP",
                 false,
             ))
-        } else if pre.otp_code.is_some() && pre.trust_tier >= 2 {
+        } else if effective_otp(snap).is_some() && pre.trust_tier >= 2 {
             Some((
                 AplosJob::Update,
                 Treatment::Line,
@@ -433,7 +511,14 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 "Security alert on your account",
                 true,
             ))
-        } else if looks_delivery_problem(&subj_low, &vis_low) {
+        } else if matches!(
+            snap.hero,
+            Some(HeroFact::Package {
+                stage: HeroPackageStage::Problem,
+                ..
+            })
+        ) || looks_delivery_problem(&subj_low, &vis_low)
+        {
             Some((
                 AplosJob::Ask,
                 Treatment::Brief,
@@ -441,7 +526,9 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 "Delivery issue needs action",
                 false,
             ))
-        } else if looks_shipping_update(&subj_low, &vis_low, !pre.tracking.is_empty()) {
+        } else if matches!(snap.hero, Some(HeroFact::Package { .. }))
+            || looks_shipping_update(&subj_low, &vis_low, !pre.tracking.is_empty())
+        {
             Some((
                 AplosJob::Update,
                 Treatment::Brief,
@@ -449,7 +536,11 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 "Shipment tracking update",
                 false,
             ))
-        } else if looks_future_travel(&subj_low, &vis_low, !pre.flight_refs.is_empty()) {
+        } else if matches!(
+            snap.hero,
+            Some(HeroFact::Flight { .. } | HeroFact::Booking { .. })
+        ) || looks_future_travel(&subj_low, &vis_low, !pre.flight_refs.is_empty())
+        {
             Some((
                 AplosJob::Update,
                 Treatment::Brief,
@@ -457,7 +548,12 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 "Upcoming travel or booking itinerary",
                 false,
             ))
-        } else if looks_unpaid_bill(&subj_low, &vis_low, !pre.amounts.is_empty(), pre.due_date_ms.is_some()) {
+        } else if looks_unpaid_bill(
+            &subj_low,
+            &vis_low,
+            effective_amount(snap).is_some(),
+            effective_due(snap).0.is_some(),
+        ) {
             Some((
                 AplosJob::Ask,
                 Treatment::Brief,
@@ -465,7 +561,15 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 "Unpaid bill or invoice with amount due",
                 false,
             ))
-        } else if looks_paid_receipt(&subj_low, &vis_low) && !snap.is_human {
+        } else if (matches!(
+            snap.hero,
+            Some(HeroFact::Total {
+                kind: HeroTotalKind::Receipt | HeroTotalKind::Refund,
+                ..
+            })
+        ) || looks_paid_receipt(&subj_low, &vis_low))
+            && !snap.is_human
+        {
             Some((
                 AplosJob::Record,
                 Treatment::Hidden,
@@ -559,6 +663,7 @@ fn finalize_record(
     reader_actions: Vec<SuggestedAction>,
     quick_replies: Vec<SuggestedAction>,
 ) -> TriageRecord {
+    let (due_date_ms, due_date_only) = effective_due(snap);
     let rec = TriageRecord {
         account: snap.account.clone(),
         conversation: snap.conversation.clone(),
@@ -571,8 +676,8 @@ fn finalize_record(
         confidence,
         sure,
         short_summary,
-        due_date_ms: snap.pre.due_date_ms,
-        due_date_only: false,
+        due_date_ms,
+        due_date_only,
         awaiting_reply,
         why,
         prompt_injection_suspected: false,
@@ -689,7 +794,7 @@ fn classify_stage2(
             }
             let asks_something = pre.visible_text.contains('?')
                 || looks_human_ask(vis_low)
-                || snap.pre.due_date_ms.is_some();
+                || effective_due(snap).0.is_some();
             if asks_something {
                 (
                     AplosJob::Ask,
@@ -734,8 +839,48 @@ fn build_short_summary(
         return None;
     }
 
-    let candidate: String = if let Some(code) = &pre.otp_code {
+    let candidate: String = if let Some(code) = effective_otp(snap) {
         format!("Code {code}")
+    } else if let Some(HeroFact::Flight { number, from, to, .. }) = &snap.hero {
+        if !from.is_empty() && !to.is_empty() {
+            format!("Flight {number} ({from} → {to})")
+        } else {
+            format!("Flight {number}")
+        }
+    } else if let Some(HeroFact::Booking { kind, name, place, .. }) = &snap.hero {
+        let base = if name.is_empty() {
+            booking_kind_label(*kind).to_owned()
+        } else {
+            name.clone()
+        };
+        if let Some(p) = place {
+            format!("{base} · {p}")
+        } else {
+            base
+        }
+    } else if let Some(HeroFact::Package { stage, carrier, number, .. }) = &snap.hero {
+        let st = package_stage_label(*stage);
+        match (carrier.as_deref(), number.as_deref()) {
+            (Some(c), Some(n)) => format!("{st} · {c} {n}"),
+            (Some(c), None) => format!("{st} · {c}"),
+            (None, Some(n)) => format!("{st} · {n}"),
+            (None, None) => st.to_owned(),
+        }
+    } else if let Some(HeroFact::Total { kind, amount, due, .. }) = &snap.hero {
+        match (kind, due) {
+            (HeroTotalKind::Invoice, Some(w)) => {
+                format!("{amount} due {}", due_fact_value(w, &pre.verification_source))
+            }
+            (HeroTotalKind::Invoice, None) => format!("{amount} payment due"),
+            (HeroTotalKind::Refund, _) => format!("{amount} refund"),
+            (HeroTotalKind::Receipt, _) => {
+                if let Some(date) = pre.dates.first() {
+                    format!("{amount} on {date}")
+                } else {
+                    format!("{amount} paid")
+                }
+            }
+        }
     } else if let Some(track) = pre.tracking.first() {
         if let Some(date) = pre.dates.first() {
             format!("{} {}, arriving {date}", track.carrier, track.code)
@@ -748,15 +893,17 @@ fn build_short_summary(
         } else {
             format!("Flight {flight}")
         }
-    } else if job == AplosJob::Ask && !pre.amounts.is_empty() {
-        let amt = &pre.amounts[0];
+    } else if job == AplosJob::Ask
+        && let Some(amt) = effective_amount(snap)
+    {
         if let Some(date) = pre.dates.first() {
             format!("{amt} due {date}")
         } else {
             format!("{amt} payment due")
         }
-    } else if job == AplosJob::Record && !pre.amounts.is_empty() {
-        let amt = &pre.amounts[0];
+    } else if job == AplosJob::Record
+        && let Some(amt) = effective_amount(snap)
+    {
         if let Some(date) = pre.dates.first() {
             format!("{amt} on {date}")
         } else {
@@ -776,7 +923,104 @@ fn build_short_summary(
     if candidate.trim().is_empty() {
         return None;
     }
-    validate_short_summary(&candidate, &pre.verification_source, pre.trust_tier)
+    let verify_src = heuristic_verification_source(snap);
+    validate_short_summary(&candidate, verify_src.as_ref(), pre.trust_tier)
+}
+
+/// Verification source for heuristic summaries: visible text, plus authenticated JSON-LD hero
+/// strings when `snap.hero_from_json_ld` is true (so authenticated Flight/Booking JSON-LD facts
+/// survive `numbers_copied` without ever trusting unauthenticated markup).
+fn heuristic_verification_source<'a>(snap: &'a ThreadSnapshot) -> std::borrow::Cow<'a, str> {
+    if !snap.hero_from_json_ld {
+        return std::borrow::Cow::Borrowed(&snap.pre.verification_source);
+    }
+    let Some(hero) = &snap.hero else {
+        return std::borrow::Cow::Borrowed(&snap.pre.verification_source);
+    };
+    let mut s = snap.pre.verification_source.clone();
+    match hero {
+        HeroFact::Flight { number, airline, from, to, departs, arrives, confirmation, .. } => {
+            s.push('\n');
+            s.push_str(number);
+            if let Some(a) = airline {
+                s.push(' ');
+                s.push_str(a);
+            }
+            if !from.is_empty() {
+                s.push(' ');
+                s.push_str(from);
+            }
+            if !to.is_empty() {
+                s.push(' ');
+                s.push_str(to);
+            }
+            if let Some(d) = departs {
+                s.push(' ');
+                s.push_str(&format_hero_wall_iso(d));
+            }
+            if let Some(a) = arrives {
+                s.push(' ');
+                s.push_str(&format_hero_wall_iso(a));
+            }
+            if let Some(c) = confirmation {
+                s.push(' ');
+                s.push_str(c);
+            }
+        }
+        HeroFact::Booking { name, starts, ends, place, confirmation, .. } => {
+            s.push('\n');
+            s.push_str(name);
+            if let Some(st) = starts {
+                s.push(' ');
+                s.push_str(&format_hero_wall_iso(st));
+            }
+            if let Some(en) = ends {
+                s.push(' ');
+                s.push_str(&format_hero_wall_iso(en));
+            }
+            if let Some(p) = place {
+                s.push(' ');
+                s.push_str(p);
+            }
+            if let Some(c) = confirmation {
+                s.push(' ');
+                s.push_str(c);
+            }
+        }
+        HeroFact::Package { carrier, number, arrives, .. } => {
+            s.push('\n');
+            if let Some(c) = carrier {
+                s.push_str(c);
+                s.push(' ');
+            }
+            if let Some(n) = number {
+                s.push_str(n);
+                s.push(' ');
+            }
+            if let Some(a) = arrives {
+                s.push_str(&format_hero_wall_iso(a));
+            }
+        }
+        HeroFact::Total { amount, due, reference, .. } => {
+            s.push('\n');
+            s.push_str(amount);
+            if let Some(d) = due {
+                s.push(' ');
+                s.push_str(&format_date_only_utc(d.ms));
+                s.push(' ');
+                s.push_str(&format_hero_wall_iso(d));
+            }
+            if let Some(r) = reference {
+                s.push(' ');
+                s.push_str(r);
+            }
+        }
+        HeroFact::Code { code, .. } => {
+            s.push('\n');
+            s.push_str(code);
+        }
+    }
+    std::borrow::Cow::Owned(s)
 }
 
 fn first_substantive_line(visible_text: &str, subject: &str) -> String {
@@ -820,45 +1064,162 @@ fn build_thread_summary(
         return None;
     }
 
+    let verify_src = heuristic_verification_source(snap);
     let mut facts = Vec::new();
-    if let Some(code) = &pre.otp_code {
-        facts.push(SummaryFact {
-            label: "Code".into(),
-            value: code.clone(),
-            copyable: true,
-        });
-    }
-    if let Some(amt) = pre.amounts.first() {
-        facts.push(SummaryFact {
-            label: "Amount".into(),
-            value: amt.clone(),
-            copyable: true,
-        });
-    }
-    if let Some(date) = pre.dates.first() {
-        facts.push(SummaryFact {
-            label: if pre.due_date_ms.is_some() {
-                "Due".into()
+    match &snap.hero {
+        Some(HeroFact::Code { .. }) => {
+            if let Some(code) = effective_otp(snap) {
+                facts.push(SummaryFact {
+                    label: "Code".into(),
+                    value: code.to_owned(),
+                    copyable: true,
+                });
+            }
+        }
+        Some(HeroFact::Total { kind, amount, due, reference, .. }) => {
+            let label = match kind {
+                HeroTotalKind::Invoice => "Amount due",
+                HeroTotalKind::Refund => "Refund",
+                HeroTotalKind::Receipt => "Total",
+            };
+            facts.push(SummaryFact {
+                label: label.into(),
+                value: amount.clone(),
+                copyable: true,
+            });
+            if let Some(w) = due {
+                facts.push(SummaryFact {
+                    label: "Due".into(),
+                    value: due_fact_value(w, verify_src.as_ref()),
+                    copyable: false,
+                });
+            }
+            if let Some(r) = reference {
+                facts.push(SummaryFact {
+                    label: if *kind == HeroTotalKind::Invoice { "Invoice" } else { "Reference" }.into(),
+                    value: r.clone(),
+                    copyable: true,
+                });
+            }
+        }
+        Some(HeroFact::Package { stage, carrier, number, arrives, .. }) => {
+            facts.push(SummaryFact {
+                label: "Status".into(),
+                value: package_stage_label(*stage).into(),
+                copyable: false,
+            });
+            if let Some(c) = carrier {
+                facts.push(SummaryFact {
+                    label: "Carrier".into(),
+                    value: c.clone(),
+                    copyable: false,
+                });
+            }
+            if let Some(n) = number {
+                facts.push(SummaryFact {
+                    label: "Tracking".into(),
+                    value: n.clone(),
+                    copyable: true,
+                });
+            }
+            if let Some(w) = arrives {
+                facts.push(SummaryFact {
+                    label: "Arrives".into(),
+                    value: due_fact_value(w, verify_src.as_ref()),
+                    copyable: false,
+                });
+            }
+        }
+        Some(HeroFact::Flight { number, airline, from, to, confirmation, .. }) => {
+            let route = if !from.is_empty() && !to.is_empty() {
+                format!("{number} ({from} → {to})")
             } else {
-                "Date".into()
-            },
-            value: date.clone(),
-            copyable: false,
-        });
-    }
-    if let Some(tr) = pre.tracking.first() {
-        facts.push(SummaryFact {
-            label: tr.carrier.to_owned(),
-            value: tr.code.clone(),
-            copyable: true,
-        });
-    }
-    if let Some(fl) = pre.flight_refs.first() {
-        facts.push(SummaryFact {
-            label: "Flight".into(),
-            value: fl.clone(),
-            copyable: true,
-        });
+                number.clone()
+            };
+            facts.push(SummaryFact {
+                label: "Flight".into(),
+                value: route,
+                copyable: true,
+            });
+            if let Some(a) = airline {
+                facts.push(SummaryFact {
+                    label: "Airline".into(),
+                    value: a.clone(),
+                    copyable: false,
+                });
+            }
+            if let Some(c) = confirmation {
+                facts.push(SummaryFact {
+                    label: "Confirmation".into(),
+                    value: c.clone(),
+                    copyable: true,
+                });
+            }
+        }
+        Some(HeroFact::Booking { kind, name, place, confirmation, .. }) => {
+            if !name.is_empty() {
+                facts.push(SummaryFact {
+                    label: booking_kind_label(*kind).into(),
+                    value: name.clone(),
+                    copyable: false,
+                });
+            }
+            if let Some(p) = place {
+                facts.push(SummaryFact {
+                    label: "Place".into(),
+                    value: p.clone(),
+                    copyable: false,
+                });
+            }
+            if let Some(c) = confirmation {
+                facts.push(SummaryFact {
+                    label: "Confirmation".into(),
+                    value: c.clone(),
+                    copyable: true,
+                });
+            }
+        }
+        None => {
+            if let Some(code) = effective_otp(snap) {
+                facts.push(SummaryFact {
+                    label: "Code".into(),
+                    value: code.to_owned(),
+                    copyable: true,
+                });
+            }
+            if let Some(amt) = pre.amounts.first() {
+                facts.push(SummaryFact {
+                    label: "Amount".into(),
+                    value: amt.clone(),
+                    copyable: true,
+                });
+            }
+            if let Some(date) = pre.dates.first() {
+                facts.push(SummaryFact {
+                    label: if pre.due_date_ms.is_some() {
+                        "Due".into()
+                    } else {
+                        "Date".into()
+                    },
+                    value: date.clone(),
+                    copyable: false,
+                });
+            }
+            if let Some(tr) = pre.tracking.first() {
+                facts.push(SummaryFact {
+                    label: tr.carrier.to_owned(),
+                    value: tr.code.clone(),
+                    copyable: true,
+                });
+            }
+            if let Some(fl) = pre.flight_refs.first() {
+                facts.push(SummaryFact {
+                    label: "Flight".into(),
+                    value: fl.clone(),
+                    copyable: true,
+                });
+            }
+        }
     }
 
     let mut open_questions = Vec::new();
@@ -887,7 +1248,7 @@ fn build_thread_summary(
 
     let is_short_human = snap.is_human && pre.human_chars <= SHORT_HUMAN_CHARS;
     let eligibility = if is_short_human
-        || pre.otp_code.is_some()
+        || effective_otp(snap).is_some()
         || matches!(job, AplosJob::NewPerson | AplosJob::Read)
         || pre.trust_tier == 0
     {
@@ -911,7 +1272,7 @@ fn build_thread_summary(
         eligibility,
         provenance_msg_id: Some(snap.newest_entry_id.clone()),
     };
-    verify_thread_summary(summary, &pre.verification_source, is_short_human, false)
+    verify_thread_summary(summary, verify_src.as_ref(), is_short_human, false)
 }
 
 fn build_actions(
@@ -963,7 +1324,7 @@ fn build_actions(
     }
 
     // 2. Fresh sign-in code -> Copy {code}.
-    if let Some(code) = &pre.otp_code {
+    if let Some(code) = effective_otp(snap) {
         let copy = build_verified_action(
             ActionKind::CopyCode,
             ActionSlot::RowPrimary,
@@ -981,14 +1342,17 @@ fn build_actions(
     }
 
     // 3. Package tracking -> Track {carrier}.
-    if !pre.tracking.is_empty()
+    if (!pre.tracking.is_empty() || matches!(snap.hero, Some(HeroFact::Package { .. })))
         && let Some(link) = pre
             .links
             .iter()
             .find(|l| l.hint == LinkHint::Track)
             .or_else(|| pre.links.first())
     {
-        let carrier = pre.tracking[0].carrier;
+        let carrier = match &snap.hero {
+            Some(HeroFact::Package { carrier: Some(c), .. }) => c.as_str(),
+            _ => pre.tracking.first().map_or("package", |t| t.carrier),
+        };
         let track = build_verified_action(
             ActionKind::TrackPackage,
             ActionSlot::RowPrimary,
@@ -1007,10 +1371,9 @@ fn build_actions(
 
     // 4. Unpaid bill / invoice -> Pay {amount} (strictly requires ConfirmPopover + domain/processor check).
     if job == AplosJob::Ask
-        && !pre.amounts.is_empty()
+        && let Some(amt) = effective_amount(snap)
         && let Some(link) = pre.links.iter().find(|l| l.hint == LinkHint::Pay)
     {
-        let amt = &pre.amounts[0];
         let pay = build_verified_action(
             ActionKind::PayInvoice,
             ActionSlot::RowPrimary,
@@ -1420,6 +1783,7 @@ mod tests {
             pre,
             hero,
             hero_from_json_ld,
+            glance_ran: true,
             thread_excerpt: body.into(),
         }
     }
@@ -1522,5 +1886,217 @@ mod tests {
         assert!(r.record.row_actions.is_empty());
         assert!(r.record.why.is_none());
         assert!(!r.needs_llm);
+    }
+
+    #[test]
+    fn subtotal_tax_total_invoice_reports_grand_total_not_subtotal() {
+        let now = 1_797_552_000_000i64;
+        let snap = mk_snap(
+            "Invoice INV-2026-0941 from Stratus Cloud",
+            "Stratus Cloud",
+            "billing@stratus.example",
+            "Subtotal $3,000\nTax $420\nTotal $3,420\nDue date: Jan 5, 2027\nPay at https://billing.stratus.example/pay/941",
+            "Receipts",
+            true,
+        );
+        let r = classify(&snap, now);
+        assert_eq!(r.record.job, AplosJob::Ask);
+        assert!(r.record.due_date_only, "invoice due date must be date-only");
+
+        let expected_midnight = jiff::civil::Date::new(2027, 1, 5)
+            .unwrap()
+            .at(0, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        assert_eq!(
+            r.record.due_date_ms,
+            Some(expected_midnight),
+            "due_date_ms must be stored at UTC midnight, not 17:00 UTC"
+        );
+
+        let sum = r.record.summary.as_ref().expect("summary");
+        assert!(matches!(
+            &sum.hero,
+            Some(HeroFact::Total {
+                kind: HeroTotalKind::Invoice,
+                amount,
+                due: Some(w),
+                reference: Some(ref_id),
+                ..
+            }) if amount == "$3,420" && w.ms == expected_midnight && w.date_only && ref_id == "INV-2026-0941"
+        ));
+        let amount_fact = sum
+            .facts
+            .iter()
+            .find(|f| f.label == "Amount due")
+            .expect("Amount due fact");
+        assert_eq!(amount_fact.value, "$3,420");
+        assert!(
+            !sum.facts.iter().any(|f| f.value.contains("$3,000")),
+            "heuristic must not report subtotal $3,000"
+        );
+        let short = r.record.short_summary.as_deref().expect("short_summary");
+        assert!(short.contains("$3,420"), "short summary must show $3,420: {short}");
+        assert!(!short.contains("$3,000"), "short summary must not show subtotal: {short}");
+        let pay_btn = r
+            .record
+            .row_actions
+            .iter()
+            .find(|a| a.kind == ActionKind::PayInvoice)
+            .expect("PayInvoice action");
+        assert_eq!(pay_btn.label, "Pay $3,420");
+    }
+
+    #[test]
+    fn otp_ignores_preceding_account_number_and_picks_anchored_code() {
+        let now = 1_797_552_000_000i64;
+        let snap = mk_snap(
+            "Sign-in verification code",
+            "Kestrel Bank",
+            "security@kestrelbank.example",
+            "Account 99887766 sign-in request.\nYour verification code is 482913. Expires in 10 minutes.",
+            "Notifications",
+            true,
+        );
+        let r = classify(&snap, now);
+        assert_eq!(r.record.short_summary.as_deref(), Some("Code 482913"));
+        assert_eq!(r.record.row_actions.len(), 1);
+        assert_eq!(r.record.row_actions[0].label, "Copy 482913");
+        assert_eq!(r.record.row_actions[0].code.as_deref(), Some("482913"));
+        let sum = r.record.summary.as_ref().expect("summary");
+        assert_eq!(
+            sum.hero,
+            Some(HeroFact::Code {
+                code: "482913".into(),
+                for_what: None,
+                link: None,
+            })
+        );
+        assert!(sum.facts.iter().any(|f| f.label == "Code" && f.value == "482913"));
+        assert!(!sum.facts.iter().any(|f| f.value.contains("99887766")));
+
+        // Negative control: account number with sign-in wording but NO anchored code phrase
+        // must NOT grab 99887766 as an OTP when glance ran.
+        let non_otp = mk_snap(
+            "New sign-in alert",
+            "Kestrel Bank",
+            "security@kestrelbank.example",
+            "We noticed a sign-in to account 99887766 from a new browser.",
+            "Notifications",
+            true,
+        );
+        assert!(effective_otp(&non_otp).is_none());
+        let r2 = classify(&non_otp, now);
+        assert!(
+            !r2.record
+                .row_actions
+                .iter()
+                .any(|a| a.kind == ActionKind::CopyCode),
+            "must not emit CopyCode for account number 99887766"
+        );
+    }
+
+    #[test]
+    fn date_only_due_date_in_tokyo_utc_plus_9_never_shifts_day_or_adds_time() {
+        let now = 1_797_552_000_000i64;
+        let snap = mk_snap(
+            "Invoice INV-9001",
+            "Acme Billing",
+            "billing@acme.example",
+            "Amount due: $3,420\nDue: 2027-01-05",
+            "Receipts",
+            true,
+        );
+        let r = classify(&snap, now);
+        assert!(r.record.due_date_only);
+        let due_ms = r.record.due_date_ms.expect("due_date_ms");
+        let expected_midnight = jiff::civil::Date::new(2027, 1, 5)
+            .unwrap()
+            .at(0, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        assert_eq!(due_ms, expected_midnight);
+
+        let wall = inbox_api::HeroWall { ms: due_ms, date_only: true };
+        let tokyo = inbox_api::LocalClock::new(now, 9 * 3600);
+        let pst = inbox_api::LocalClock::new(now, -8 * 3600);
+        let utc = inbox_api::LocalClock::new(now, 0);
+
+        for clock in [&tokyo, &pst, &utc] {
+            let rendered = inbox_api::format_hero_wall(&wall, clock);
+            assert_eq!(
+                rendered, "Jan 5",
+                "date_only due date must render 'Jan 5' in every timezone (never Jan 6 or time of day)"
+            );
+            assert!(!rendered.contains("AM") && !rendered.contains("PM") && !rendered.contains(':'));
+        }
+        assert_eq!(inbox_api::format_date_only_utc(due_ms), "Jan 5");
+    }
+
+    #[test]
+    fn flight_booking_and_package_hero_facts_populate_heuristic_summary() {
+        let now = 1_797_552_000_000i64;
+        let flight_html = r#"<script type="application/ld+json">{"@context":"http://schema.org","@type":"FlightReservation","reservationNumber":"K7Q2MX","reservationFor":{"@type":"Flight","flightNumber":"418","airline":{"@type":"Airline","name":"Northwind","iataCode":"NW"},"departureAirport":{"@type":"Airport","iataCode":"SFO"},"departureTime":"2026-12-02T09:30:00-08:00","arrivalAirport":{"@type":"Airport","iataCode":"JFK"},"arrivalTime":"2026-12-02T18:05:00-05:00"}}</script>"#;
+        let pre = preextract(&PreExtractInput {
+            subject: "Flight confirmation",
+            from_name: "Northwind Air",
+            from_addr: "reservations@northwind.example",
+            plain_text: "Your booking is confirmed.",
+            html: Some(flight_html),
+            attachments: &[],
+            markup_facts: &[],
+            authenticated_domain: Some("northwind.example"),
+            has_impostor: false,
+            has_written_to: false,
+            message_date_ms: now - 60_000,
+        });
+        let (hero, hero_from_json_ld) = glance::read_for_triage(&glance::Source {
+            subject: "Flight confirmation",
+            from: Some("reservations@northwind.example"),
+            text: "Your booking is confirmed.",
+            html: Some(flight_html),
+            authenticated: Some("northwind.example"),
+            date_ms: now - 60_000,
+        })
+        .map_or((None, false), |(g, ld)| (Some(g.into()), ld));
+        assert!(hero_from_json_ld);
+        let snap = ThreadSnapshot {
+            account: "acct1".into(),
+            conversation: "c-flt".into(),
+            subject: "Flight confirmation".into(),
+            newest_entry_id: "e1".into(),
+            expect_rev: 0,
+            message_count: 1,
+            message_date_ms: now - 60_000,
+            from_name: "Northwind Air".into(),
+            from_addr: "reservations@northwind.example".into(),
+            user_wrote_last: false,
+            last_user_text: String::new(),
+            user_participated: false,
+            has_written_to: false,
+            has_unsubscribe: false,
+            is_automated: true,
+            automated_reason: Some("bulk".into()),
+            filing_bundle: "Notifications".into(),
+            has_invite: false,
+            invite_title: None,
+            sender_rule: None,
+            subject_shape: subject_shape("Flight confirmation"),
+            is_human: false,
+            pre,
+            hero,
+            hero_from_json_ld,
+            glance_ran: true,
+            thread_excerpt: "Your booking is confirmed.".into(),
+        };
+        let r = classify(&snap, now);
+        assert_eq!(r.record.job, AplosJob::Update);
+        let sum = r.record.summary.as_ref().expect("flight summary");
+        assert!(sum.facts.iter().any(|f| f.label == "Flight" && f.value == "NW 418 (SFO → JFK)"));
+        assert!(sum.facts.iter().any(|f| f.label == "Confirmation" && f.value == "K7Q2MX"));
     }
 }

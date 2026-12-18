@@ -107,6 +107,8 @@ pub struct PreExtracted {
     pub dates: Vec<String>,
     /// Parsed deadline epoch ms if explicit due wording appears with a date.
     pub due_date_ms: Option<i64>,
+    /// True when `due_date_ms` is a civil date-only deadline (stored at UTC midnight).
+    pub due_date_only: bool,
     /// Verbatim OTP / verification code when sign-in intent is present.
     pub otp_code: Option<String>,
     /// Package tracking references.
@@ -231,6 +233,7 @@ pub fn preextract(input: &PreExtractInput<'_>) -> PreExtracted {
         plain_html_diverged,
         amounts,
         dates,
+        due_date_only: due_date_ms.is_some(),
         due_date_ms,
         otp_code,
         tracking,
@@ -1169,7 +1172,7 @@ fn parse_date_window(window: &str, ref_year: i16, ref_month: i8) -> Option<i64> 
 
 fn civil_to_ms(year: i16, month: i8, day: i8) -> Option<i64> {
     let date = jiff::civil::Date::new(year, month, day).ok()?;
-    let dt = date.at(17, 0, 0, 0);
+    let dt = date.at(0, 0, 0, 0);
     let zoned = dt.to_zoned(jiff::tz::TimeZone::UTC).ok()?;
     Some(zoned.timestamp().as_millisecond())
 }

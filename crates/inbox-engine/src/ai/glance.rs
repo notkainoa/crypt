@@ -12,6 +12,10 @@
 
 use std::ops::Range;
 
+pub use inbox_api::{
+    format_date_only_utc, format_hero_wall, format_hero_wall_iso, format_hero_wall_then,
+    hero_wall_clock,
+};
 use serde_json::{Map, Value};
 
 /// What a message is read from.

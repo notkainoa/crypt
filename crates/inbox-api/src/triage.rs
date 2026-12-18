@@ -379,6 +379,75 @@ pub struct HeroWall {
     pub date_only: bool,
 }
 
+const HERO_MONTHS_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Zero-offset wall clock aligned to the user's local calendar day so a `HeroWall` renders
+/// exactly the wall time written by the sender without timezone conversion.
+pub fn hero_wall_clock(clock: &inbox_core::LocalClock) -> inbox_core::LocalClock {
+    let mut c = inbox_core::LocalClock::new(
+        clock.now_ms.saturating_add(i64::from(clock.offset_s) * 1000),
+        0,
+    );
+    c.hour12 = clock.hour12;
+    c
+}
+
+/// Format a civil date-only UTC timestamp as `"Jan 5"` (always UTC / zero offset, never shifts
+/// calendar days across timezones and never appends a time of day).
+pub fn format_date_only_utc(ms: i64) -> String {
+    let utc = inbox_core::LocalClock::new(0, 0);
+    let c = utc.civil(ms);
+    let mon = HERO_MONTHS_SHORT
+        .get(c.month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan");
+    format!("{mon} {}", c.day)
+}
+
+/// Format a `HeroWall` in canonical UTC ISO form: `"YYYY-MM-DD"` when `date_only`, else `"YYYY-MM-DD HH:MM"`.
+pub fn format_hero_wall_iso(wall: &HeroWall) -> String {
+    let utc = inbox_core::LocalClock::new(0, 0);
+    let c = utc.civil(wall.ms);
+    if wall.date_only {
+        format!("{:04}-{:02}-{:02}", c.year, c.month, c.day)
+    } else {
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", c.year, c.month, c.day, c.hour, c.minute)
+    }
+}
+
+/// Format a `HeroWall` for display using a zero-offset wall clock:
+/// - `date_only == true`: renders `"Jan 5"` in UTC (never shifts days in PST/UTC/Tokyo and never adds a time).
+/// - `date_only == false`: renders the sender's wall-clock date and time via `hero_wall_clock(clock)`.
+pub fn format_hero_wall(wall: &HeroWall, clock: &inbox_core::LocalClock) -> String {
+    if wall.date_only {
+        format_date_only_utc(wall.ms)
+    } else {
+        hero_wall_clock(clock).full_date(wall.ms)
+    }
+}
+
+/// Format the second wall time of a pair (e.g. flight arrival or booking end): collapses to the
+/// time alone when it falls on the same civil day as `first`, and stays date-only when `wall.date_only`.
+pub fn format_hero_wall_then(
+    first: Option<&HeroWall>,
+    wall: &HeroWall,
+    clock: &inbox_core::LocalClock,
+) -> String {
+    if wall.date_only {
+        return format_date_only_utc(wall.ms);
+    }
+    let wc = hero_wall_clock(clock);
+    let same_day = first
+        .is_some_and(|f| f.ms.div_euclid(86_400_000) == wall.ms.div_euclid(86_400_000));
+    if same_day {
+        wc.time(wall.ms)
+    } else {
+        wc.full_date(wall.ms)
+    }
+}
+
 /// Where a package is in transit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
