@@ -203,7 +203,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Appearance",
             name: "get_theme",
-            description: "The app's colours: the id of a theme of surfaces, greys and an accent, in light and dark. A built-in (\"opencode\", \"slate\", \"cursor\", or \"claude\") or one of the person's own themes; list_themes lists them.",
+            description: "The app's colours: the id of a theme of surfaces, greys and an accent, in light and dark. A built-in (\"opencode\", \"slate\", \"cursor\", \"claude\", or \"avec\") or one of the person's own themes; list_themes lists them.",
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({}), &[]),
@@ -221,7 +221,7 @@ pub(super) fn commands() -> Vec<Spec> {
                         "type": "string",
                         "pattern": ID_PATTERN,
                         "examples": Theme::ALL.map(Theme::id),
-                        "description": "A theme's id from list_themes: \"opencode\" (the default), \"slate\", \"cursor\", or \"claude\", built in, or a user theme's (its file's name without .json). Picking a theme also sets the accent it comes with; set_accent after it changes the accent alone."
+                        "description": "A theme's id from list_themes: \"opencode\" (the default), \"slate\", \"cursor\", \"claude\", or \"avec\", built in, or a user theme's (its file's name without .json). Picking a theme also sets the accent it comes with; set_accent after it changes the accent alone."
                     }
                 }),
                 &["value"],

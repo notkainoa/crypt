@@ -124,10 +124,13 @@ pub enum Theme {
     /// Claude's warm parchment, soft low-glare charcoal and restrained terracotta.
     #[serde(rename = "claude")]
     Claude,
+    /// Avec's borderless warm obsidian, bone-ivory ink and deep cobalt accent.
+    #[serde(rename = "avec")]
+    Avec,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Claude];
+    pub const ALL: [Theme; 5] = [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Claude, Theme::Avec];
 
     /// Its id in settings, files and controls.
     pub fn id(self) -> &'static str {
@@ -136,6 +139,7 @@ impl Theme {
             Theme::OpenCode => "opencode",
             Theme::Cursor => "cursor",
             Theme::Claude => "claude",
+            Theme::Avec => "avec",
         }
     }
 
@@ -149,13 +153,14 @@ impl Theme {
             Theme::OpenCode => "OpenCode",
             Theme::Cursor => "Cursor",
             Theme::Claude => "Claude",
+            Theme::Avec => "Avec",
         }
     }
 
     /// The accent the theme comes with.
     pub fn accent(self) -> Accent {
         match self {
-            Theme::Slate | Theme::OpenCode | Theme::Cursor => Accent::Blue,
+            Theme::Slate | Theme::OpenCode | Theme::Cursor | Theme::Avec => Accent::Blue,
             Theme::Claude => Accent::Vermilion,
         }
     }
@@ -640,9 +645,10 @@ mod aplos_tests {
     #[test]
     fn built_in_themes_round_trip_with_opencode_default() {
         assert_eq!(Theme::default(), Theme::OpenCode);
-        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Claude]);
+        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Claude, Theme::Avec]);
         assert_eq!(Theme::Cursor.accent(), Accent::Blue);
         assert_eq!(Theme::Claude.accent(), Accent::Vermilion);
+        assert_eq!(Theme::Avec.accent(), Accent::Blue);
         for theme in Theme::ALL {
             assert_eq!(Theme::from_id(theme.id()), Some(theme));
             let encoded = serde_json::to_string(&theme).expect("serialize theme");

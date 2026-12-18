@@ -13,11 +13,11 @@
 //! [`ink`]; memos that cache drawn parts key on [`look`] so a change redraws them (the look also
 //! carries the day and the clock's settings, so a list's dates redraw at midnight).
 //!
-//! A built-in theme ([`Theme`]: OpenCode, the default, Slate, Cursor, and Claude) sets the surfaces,
-//! the greys and its own accent's tuning for light and dark ([`tones`]); everything else is derived
-//! the same way for each. A person's theme file (`crate::themes`, docs/themes.md) extends one and
-//! sets any of the [`Ink`] tokens by name: page, sidebar and raised feed the derivation, the rest
-//! replace the derived colour.
+//! A built-in theme ([`Theme`]: OpenCode, the default, Slate, Cursor, Claude, and Avec) sets the
+//! surfaces, the greys and its own accent's tuning for light and dark ([`tones`]); everything else
+//! is derived the same way for each. A person's theme file (`crate::themes`, docs/themes.md)
+//! extends one and sets any of the [`Ink`] tokens by name: page, sidebar and raised feed the
+//! derivation, the rest replace the derived colour.
 //!
 //! Contrast targets, in both built-ins, on the page in light and dark and on every fill text sits on (rows
 //! under the cursor, the sidebar, raised sheets, chips): text and body at least 7:1, muted and
@@ -196,12 +196,15 @@ struct Tones {
     /// Optional theme-specific solid CTA (`primary`, `on_primary`) in oklch. Themes that leave
     /// this `None` keep neutral derived CTAs.
     primary: Option<((f32, f32, f32), (f32, f32, f32))>,
+    /// When true (in normal contrast), the floating tray relies purely on tonal separation from
+    /// the canvas with no outer hairline border and quieter internal row dividers (Avec dark).
+    borderless_tray: bool,
 }
 
 /// A built-in's tones in a mode. Each meets the module's contrast targets on every ground (the
 /// themes kit's design.py models these numbers; the app's own trees confirm them).
 fn tones(theme: Theme, dark: bool) -> Tones {
-    let t = |[canvas, float]: [(f32, f32, f32); 2], page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift, primary| Tones {
+    let t = |[canvas, float]: [(f32, f32, f32); 2], page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift, primary, borderless_tray| Tones {
         canvas,
         float,
         page,
@@ -216,23 +219,24 @@ fn tones(theme: Theme, dark: bool) -> Tones {
         own,
         shift,
         primary,
+        borderless_tray,
     };
     match (theme, dark) {
         // Superhuman's classic pair, measured (ref-superhuman/live): a white list and a blue-white
         // side, a sky blue; in dark the #27292d list over a deeper #18191a side, the blue at #72c0ea.
-        (Theme::Slate, false) => t([(0.952, 0.006, 255.0), (1.0, 0.0, 0.0)], (0.992, 0.002, 255.0), (0.988, 0.004, 255.0), (1.0, 0.0, 0.0), (0.006, 260.0), [0.24, 0.25, 0.46, 0.495], (0.22, 0.02, 262.0), (0.51, 0.12, 242.0), -0.015, None),
-        (Theme::Slate, true) => t([(0.215, 0.006, 262.0), (0.33, 0.01, 264.0)], (0.28, 0.008, 265.0), (0.205, 0.004, 260.0), (0.355, 0.012, 262.0), (0.006, 265.0), [0.955, 0.925, 0.85, 0.81], (1.0, 0.0, 0.0), (0.80, 0.10, 235.0), 0.07, None),
+        (Theme::Slate, false) => t([(0.952, 0.006, 255.0), (1.0, 0.0, 0.0)], (0.992, 0.002, 255.0), (0.988, 0.004, 255.0), (1.0, 0.0, 0.0), (0.006, 260.0), [0.24, 0.25, 0.46, 0.495], (0.22, 0.02, 262.0), (0.51, 0.12, 242.0), -0.015, None, false),
+        (Theme::Slate, true) => t([(0.215, 0.006, 262.0), (0.33, 0.01, 264.0)], (0.28, 0.008, 265.0), (0.205, 0.004, 260.0), (0.355, 0.012, 262.0), (0.006, 265.0), [0.955, 0.925, 0.85, 0.81], (1.0, 0.0, 0.0), (0.80, 0.10, 235.0), 0.07, None, false),
         // OpenCode's desktop theme (oc-2), in four tiers: a #eeeeee canvas, the page a hair under
         // white, floats and sheets white, #161616 ink, its blue-600 (#2f5ae8); in dark the #161616
         // page in a deeper #0a0a0a canvas, floats and sheets a step up each, #a2bcff. Its faint
         // grey (#808080) is raised to 4.5:1 on every fill words sit on.
-        (Theme::OpenCode, false) => t([(0.951, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.992, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.495], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015, None),
-        (Theme::OpenCode, true) => t([(0.138, 0.0, 0.0), (0.245, 0.0, 0.0)], (0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.265, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02, None),
+        (Theme::OpenCode, false) => t([(0.951, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.992, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.495], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015, None, false),
+        (Theme::OpenCode, true) => t([(0.138, 0.0, 0.0), (0.245, 0.0, 0.0)], (0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.265, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02, None, false),
         // Cursor IDE workbench palette: tight neutral charcoal separation in dark (#141414 canvas /
         // #181818 tray / #222222 raised, #E8E8E8 ink, #78B4FF cool blue) and crisp #EDEDED / #FAFAFA
         // neutral workbench in light with #1B66D1 accent.
-        (Theme::Cursor, false) => t([(0.946, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.985, 0.0, 0.0), (0.946, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.218, 0.260, 0.464, 0.488], (0.18, 0.0, 0.0), (0.529, 0.180, 258.7), -0.02, None),
-        (Theme::Cursor, true) => t([(0.191, 0.0, 0.0), (0.240, 0.0, 0.0)], (0.209, 0.0, 0.0), (0.191, 0.0, 0.0), (0.252, 0.0, 0.0), (0.0, 0.0), [0.931, 0.882, 0.780, 0.725], (1.0, 0.0, 0.0), (0.760, 0.125, 254.6), 0.025, None),
+        (Theme::Cursor, false) => t([(0.946, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.985, 0.0, 0.0), (0.946, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.218, 0.260, 0.464, 0.488], (0.18, 0.0, 0.0), (0.529, 0.180, 258.7), -0.02, None, false),
+        (Theme::Cursor, true) => t([(0.191, 0.0, 0.0), (0.240, 0.0, 0.0)], (0.209, 0.0, 0.0), (0.191, 0.0, 0.0), (0.252, 0.0, 0.0), (0.0, 0.0), [0.931, 0.882, 0.780, 0.725], (1.0, 0.0, 0.0), (0.760, 0.125, 254.6), 0.025, None, false),
         // Claude (Anthropic) parchment & soft low-glare charcoal: #F0EEE6 canvas / #FAF9F5 tray in
         // light and #1F1E1D canvas / #262624 tray / #30302E raised in dark, paired with its
         // signature restrained terracotta accent (#B8512F / #E08161) and terracotta primary CTA
@@ -248,6 +252,7 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             (0.558, 0.142, 38.4),
             -0.02,
             Some(((0.558, 0.142, 38.4), (0.982, 0.005, 95.1))),
+            false,
         ),
         (Theme::Claude, true) => t(
             [(0.236, 0.003, 95.0), (0.295, 0.004, 100.0)],
@@ -260,6 +265,37 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             (0.700, 0.126, 39.3),
             0.06,
             Some(((0.558, 0.142, 38.4), (0.982, 0.005, 95.1))),
+            false,
+        ),
+        // Avec (Option A — calibrated from BetterShot): seamless #0A0A0A shell + borderless
+        // #181716 warm obsidian tray + #222120 pills + whisper #262523 hairlines + #E6E4D9 bone
+        // ink + deep cobalt accent (hue 252.3°, tuned to >= 4.5:1 AA on #181716) and crisp
+        // #F3F3F1 / #FFFFFF warm stone light mode with #1263B8 cobalt.
+        (Theme::Avec, false) => t(
+            [(0.964, 0.003, 106.4), (1.0, 0.0, 0.0)],
+            (1.0, 0.0, 0.0),
+            (0.964, 0.003, 106.4),
+            (1.0, 0.0, 0.0),
+            (0.004, 95.0),
+            [0.191, 0.285, 0.475, 0.495],
+            (0.18, 0.003, 95.0),
+            (0.503, 0.153, 254.5),
+            -0.015,
+            None,
+            false,
+        ),
+        (Theme::Avec, true) => t(
+            [(0.145, 0.0, 0.0), (0.232, 0.002, 67.7)],
+            (0.205, 0.0025, 67.7),
+            (0.145, 0.0, 0.0),
+            (0.249, 0.0024, 67.7),
+            (0.014, 98.3),
+            [0.917, 0.862, 0.760, 0.722],
+            (1.0, 0.0, 0.0),
+            (0.615, 0.158, 252.3),
+            0.02,
+            None,
+            true,
         ),
     }
 }
@@ -387,7 +423,7 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
         Ink {
             canvas: lch(m.canvas),
             float: lch(m.float),
-            tray_edge: fill(v(0.07, 0.16)),
+            tray_edge: if m.borderless_tray && !look.contrast { rune::Color::TRANSPARENT } else { fill(v(0.07, 0.16)) },
             specular: fill(v(0.10, 0.16)),
             // A dark ground's well goes darker still: black over it, a light rim round it.
             well: oklcha(0.0, 0.0, 0.0, v(0.36, 0.5)),
@@ -404,7 +440,7 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             // pressed row over a raised panel (the switcher's count, 70).
             faint: grey(v(m.faint, m.faint + 0.12)),
             body: grey(v(m.body, (m.body + 0.06).min(0.97))),
-            rule: fill(v(0.08, 0.17)),
+            rule: fill(v(if m.borderless_tray { 0.06 } else { 0.08 }, 0.17)),
             edge: fill(v(0.13, 0.24)),
             hover: fill(v(0.045, 0.06)),
             selected: fill(v(0.075, 0.105)),
@@ -1240,7 +1276,7 @@ mod tests {
 
     #[test]
     fn built_in_themes_meet_wcag_aa_contrast() {
-        assert_eq!(Theme::ALL.len(), 4);
+        assert_eq!(Theme::ALL.len(), 5);
         let mut failures = Vec::new();
         for theme in Theme::ALL {
             for dark in [false, true] {
@@ -1314,11 +1350,15 @@ mod tests {
             assert!(claude_chroma > 0.10, "Claude primary CTA should be terracotta (chroma={claude_chroma:.3}, dark={dark})");
             assert!(ratio(claude.on_primary, claude.primary) >= 4.5);
 
-            for neutral in [Theme::OpenCode, Theme::Slate, Theme::Cursor] {
+            for neutral in [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Avec] {
                 let p = palette(Look { dark, theme: ThemeRef::built_in(neutral), accent: neutral.accent(), contrast: false, dates: (0, 0) });
                 let (_, ch, _) = lch_of(p.primary);
                 assert!(ch < 0.03, "{} primary CTA should remain neutral (chroma={ch:.3}, dark={dark})", neutral.name());
             }
         }
+        let avec_dark = palette(Look { dark: true, theme: ThemeRef::built_in(Theme::Avec), accent: Theme::Avec.accent(), contrast: false, dates: (0, 0) });
+        assert_eq!(avec_dark.tray_edge.a, 0.0, "Avec dark tray should be borderless in normal contrast");
+        let avec_dark_hc = palette(Look { dark: true, theme: ThemeRef::built_in(Theme::Avec), accent: Theme::Avec.accent(), contrast: true, dates: (0, 0) });
+        assert!(avec_dark_hc.tray_edge.a > 0.0, "Avec dark tray restores hairline under Increase Contrast");
     }
 }
