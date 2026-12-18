@@ -5,7 +5,7 @@
 //! Compact secondary dialogs (`Overlay::AddAccount`, `Overlay::Rule`, `Overlay::DeleteLabel`) keep
 //! their focused single-column sheet in `sheet()` and `delete_label_dialog()`.
 
-use inbox_api::{AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, KeySource, TriageRunMode};
+use inbox_api::{AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, KeySource, SidebarBucket, TriageCatchupScope, TriageRunMode};
 use inbox_core::settings::ThreadReadMode;
 use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
 use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text};
@@ -169,6 +169,7 @@ pub trait AiSettingsHost: Host {
     fn ai_base_url_input_edit(&mut self) -> &mut TextEdit;
     fn ai_custom_triage_model_edit(&mut self) -> &mut TextEdit;
     fn ai_custom_chat_model_edit(&mut self) -> &mut TextEdit;
+    fn ai_personal_context_edit(&mut self) -> &mut TextEdit;
     fn ai_clear_status(&mut self);
 }
 
@@ -193,6 +194,10 @@ impl AiSettingsHost for crate::app::App {
 
     fn ai_custom_chat_model_edit(&mut self) -> &mut TextEdit {
         &mut self.mail.ai_custom_chat_model
+    }
+
+    fn ai_personal_context_edit(&mut self) -> &mut TextEdit {
+        &mut self.mail.ai_personal_context
     }
 
     fn ai_clear_status(&mut self) {
@@ -2370,8 +2375,95 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         );
     }
 
-    let catchup_needed = untriaged_count.saturating_add(failed_count);
-    let catchup_caught_up = total_count > 0 && catchup_needed == 0;
+    let scope = cfg.catchup_scope;
+    let scope_counts = status.map(|st| st.scope_counts).unwrap_or_default();
+    let scope_total = scope_counts.total_for(scope);
+    let scope_untriaged = scope_counts.untriaged_for(scope);
+    let effective_total = if scope_total > 0 { scope_total } else { total_count };
+    let effective_untriaged = if scope_total > 0 { scope_untriaged } else { untriaged_count };
+
+    let mut scope_pills = row()
+        .key("ai-catchup-scope-choices")
+        .role("radiogroup")
+        .label("Catch-up scope")
+        .w_full()
+        .gap(6.0)
+        .flex_wrap();
+    for (idx, opt) in TriageCatchupScope::ALL.into_iter().enumerate() {
+        let on = opt == scope;
+        let opt_label = opt.label();
+        let mut chip = row()
+            .key(format!("ai-scope-{}", idx))
+            .role("radio")
+            .label(opt_label.to_owned())
+            .checked(on)
+            .position_in_set(idx + 1, TriageCatchupScope::ALL.len())
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(7.0)
+            .focusable(true)
+            .focus_selected(on)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(
+                text(opt_label)
+                    .font(if on { ty::UI_MEDIUM } else { ty::UI })
+                    .color(if on { i.text } else { i.muted })
+                    .a11y_hidden(),
+            )
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.ai_ask(
+                    AiReq::ConfigSet(AiConfigPatch {
+                        catchup_scope: Some(opt),
+                        ..AiConfigPatch::default()
+                    }),
+                    tx,
+                );
+            });
+        chip = if on {
+            chip.fill(i.chosen).border(1.0, i.chosen_edge)
+        } else {
+            chip.fill(i.page).border(1.0, i.rule).hover(i.hover)
+        };
+        scope_pills = scope_pills.child(k.interactive(chip));
+    }
+    let scope_preview = format!(
+        "Scope: {} — {} threads ({} untriaged)",
+        scope.label(),
+        format_tokens(effective_total),
+        format_tokens(effective_untriaged),
+    );
+    let scope_row = col()
+        .key("ai-catchup-scope")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(text("Catch-up scope").font(ty::CONTROL).color(i.text))
+                .child(
+                    text("Choose how much of your inbox Aplos covers when catching up or re-triaging.")
+                        .font(ty::META)
+                        .color(i.muted)
+                        .wrap(),
+                ),
+        )
+        .child(scope_pills)
+        .child(
+            text(scope_preview)
+                .key("ai-scope-preview")
+                .font(ty::META)
+                .color(i.muted)
+                .wrap(),
+        );
+
+    let catchup_needed = effective_untriaged.saturating_add(failed_count);
+    let catchup_caught_up = effective_total > 0 && catchup_needed == 0;
     let catchup_label = if triage_running && active_mode != Some(TriageRunMode::RetriageAll) {
         "Catching up…".to_owned()
     } else if catchup_caught_up {
@@ -2385,7 +2477,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         k,
         "ai-catchup",
         "Catch up untriaged",
-        Some("Only triages new, pending, or failed emails — skips already-triaged threads."),
+        Some("Only triages new, pending, or failed emails in the selected scope — skips already-triaged threads."),
         ai_button::<S>(
             k,
             "ai-catchup-btn",
@@ -2402,18 +2494,18 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
 
     let retriage_label = if triage_running && active_mode == Some(TriageRunMode::RetriageAll) {
         "Re-triaging…".to_owned()
-    } else if total_count > 0 {
-        format!("Re-triage all ({})", format_tokens(total_count))
+    } else if effective_total > 0 {
+        format!("Re-triage all ({})", format_tokens(effective_total))
     } else {
         "Re-triage all".to_owned()
     };
-    let retriage_desc = if total_count > 0 {
+    let retriage_desc = if effective_total > 0 {
         format!(
-            "Re-analyzes all {} inbox threads (including already-triaged ones; keeps your manual overrides).",
-            format_tokens(total_count)
+            "Re-analyzes all {} threads in the selected scope (including already-triaged ones; keeps your manual overrides).",
+            format_tokens(effective_total)
         )
     } else {
-        "Re-analyzes all inbox threads (including already-triaged ones; keeps your manual overrides).".to_owned()
+        "Re-analyzes all inbox threads in the selected scope (including already-triaged ones; keeps your manual overrides).".to_owned()
     };
     let retriage_row = card_row(
         k,
@@ -2511,8 +2603,303 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         "ai-usage-grp",
         None,
         Some("Triage status & usage"),
-        vec![coverage_row, catchup_row, retriage_row, usage_meter],
+        vec![coverage_row, scope_row, catchup_row, retriage_row, usage_meter],
     ));
+
+    // ── Card 5: Per-Account AI Toggle ────────────────────────────────────────────────────────
+    if !mail.directory().accounts.is_empty() {
+        let mut acct_rows = Vec::with_capacity(mail.directory().accounts.len());
+        for acct in &mail.directory().accounts {
+            let acct_id = acct.info.id.clone();
+            let enabled = !cfg.disabled_accounts.contains(&acct_id);
+            let title = if acct.info.name.trim().is_empty() {
+                acct.info.address.clone().unwrap_or_else(|| acct_id.clone())
+            } else {
+                acct.info.name.clone()
+            };
+            let desc = match acct.info.address.as_deref() {
+                Some(addr) if !addr.eq_ignore_ascii_case(&title) => {
+                    format!("{addr} · {}", if enabled { "AI triage enabled" } else { "AI triage off" })
+                }
+                _ => {
+                    if enabled {
+                        "AI triage enabled".to_owned()
+                    } else {
+                        "AI triage off".to_owned()
+                    }
+                }
+            };
+            let acct_for_toggle = acct_id.clone();
+            let toggle_control = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(if enabled { "Enabled" } else { "Off" })
+                        .font(ty::META)
+                        .color(if enabled { i.text } else { i.faint })
+                        .a11y_hidden(),
+                )
+                .child(toggle_switch::<S>(
+                    k,
+                    &format!("ai-account-{}", acct_id),
+                    &format!("AI triage for {title}"),
+                    enabled,
+                    move |s, next_enabled, tx| {
+                        s.ai_ask(
+                            AiReq::ConfigSet(AiConfigPatch {
+                                set_account_enabled: Some((acct_for_toggle.clone(), next_enabled)),
+                                ..AiConfigPatch::default()
+                            }),
+                            tx,
+                        );
+                        s.ai_ask(AiReq::Status, tx);
+                    },
+                ));
+            acct_rows.push(card_row(
+                k,
+                &format!("ai-account-row-{}", acct_id),
+                &title,
+                Some(&desc),
+                toggle_control,
+                false,
+            ));
+        }
+        out = out.child(group_card(
+            k,
+            "ai-accounts-grp",
+            Some("ai-accounts"),
+            Some("Accounts"),
+            acct_rows,
+        ));
+    }
+
+    // ── Card 6: Personal Context ("About me & sorting rules") ───────────────────────────────
+    {
+        let saved_ctx = cfg.personal_context.clone();
+        let current_ctx = mail.ai_personal_context.text.as_str();
+        let char_count = current_ctx.chars().count();
+        let unchanged = current_ctx.trim() == saved_ctx.trim();
+        let saved_ctx_esc = saved_ctx.clone();
+        let ctx_input = rune::text_input(&mail.ai_personal_context, ty::UI)
+            .key("ai-personal-context")
+            .w_full()
+            .min_h(84.0)
+            .color(i.text)
+            .placeholder(
+                "e.g., I'm a founder at Acme. Emails from investors and @acme.com are always high priority. Archive recruiting outreach.",
+                i.faint,
+            )
+            .caret(i.text, k.selection())
+            .label("About me and sorting rules")
+            .on_edit(|s: &mut S| s.ai_personal_context_edit())
+            .on_submit(|s: &mut S, _tx: &mut Tx| {
+                s.ai_personal_context_edit().insert("\n");
+            })
+            .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                if s.ai_personal_context_edit().is_composing() {
+                    return true;
+                }
+                if ev.key == rune::Key::Enter && ev.mods.cmd {
+                    let text = s.ai_personal_context_edit().text.trim().to_owned();
+                    s.ai_ask(
+                        AiReq::ConfigSet(AiConfigPatch {
+                            personal_context: Some(text),
+                            ..AiConfigPatch::default()
+                        }),
+                        tx,
+                    );
+                    return true;
+                }
+                if ev.key == rune::Key::Escape {
+                    *s.ai_personal_context_edit() = TextEdit::new(&saved_ctx_esc);
+                    return true;
+                }
+                false
+            });
+        let ctx_well = theme::craft::well(
+            col()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(theme::craft::WELL)
+                .child(ctx_input),
+            k.dark,
+        );
+        let over_cap = char_count > 4_000;
+        let count_line = format!("{} / 4,000 chars", format_tokens(char_count as u64));
+        let context_row = col()
+            .key("ai-personal-context-row")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .child(text("About me & sorting rules").font(ty::CONTROL).color(i.text))
+                    .child(
+                        text("Tell Aplos who you are, which senders matter most, and how you want mail prioritized or filed.")
+                            .font(ty::META)
+                            .color(i.muted)
+                            .wrap(),
+                    ),
+            )
+            .child(ctx_well)
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        text(count_line)
+                            .key("ai-personal-context-count")
+                            .font(ty::META)
+                            .color(if over_cap { k.c.danger.fg } else { i.faint }),
+                    )
+                    .child(ai_button::<S>(
+                        k,
+                        "ai-personal-context-save",
+                        if saving_config { "Saving…" } else { "Save context" },
+                        true,
+                        false,
+                        saving_config || unchanged,
+                        |s, tx| {
+                            let text = s.ai_personal_context_edit().text.trim().to_owned();
+                            s.ai_ask(
+                                AiReq::ConfigSet(AiConfigPatch {
+                                    personal_context: Some(text),
+                                    ..AiConfigPatch::default()
+                                }),
+                                tx,
+                            );
+                        },
+                    )),
+            );
+        out = out.child(group_card(
+            k,
+            "ai-context-grp",
+            Some("ai-personal-context-heading"),
+            Some("About me & sorting rules"),
+            vec![context_row],
+        ));
+    }
+
+    // ── Card 7: Learned Rules ────────────────────────────────────────────────────────────────
+    {
+        let mut rule_rows = Vec::new();
+        if mail.ai.rules.is_empty() {
+            let empty_msg = if mail.ai.rules_loading {
+                "Loading sender rules…"
+            } else {
+                "No sender rules yet — move an email and click 'Always file sender here' to teach Aplos."
+            };
+            rule_rows.push(
+                row()
+                    .key("ai-rules-empty")
+                    .w_full()
+                    .px(16.0)
+                    .py(14.0)
+                    .child(text(empty_msg).font(ty::META).color(i.muted).wrap().w_full()),
+            );
+        } else {
+            for (idx, rule) in mail.ai.rules.iter().enumerate() {
+                let dest = match (rule.bucket, rule.section) {
+                    (SidebarBucket::Home, Some(sec)) => format!("Home · {}", sec.label()),
+                    (SidebarBucket::Home, None) => "Home".to_owned(),
+                    (bucket, _) => bucket.label().to_owned(),
+                };
+                let is_user = rule.source.eq_ignore_ascii_case("user");
+                let badge_text = if is_user { "You" } else { "Learned" };
+                let badge = row()
+                    .key(format!("ai-rule-badge-{idx}"))
+                    .h(20.0)
+                    .px(7.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(if is_user { i.chosen } else { i.chip })
+                    .border(1.0, if is_user { i.chosen_edge } else { i.rule })
+                    .child(
+                        text(badge_text)
+                            .font(ty::META)
+                            .color(if is_user { i.text } else { i.muted })
+                            .a11y_hidden(),
+                    );
+                let acct = rule.account.clone();
+                let sender = rule.sender.clone();
+                let shape = rule.shape.clone();
+                let sub = if !rule.shape.is_empty() && rule.shape != "*" && !rule.shape.eq_ignore_ascii_case("any") {
+                    format!("{dest} · {}", rule.shape)
+                } else {
+                    dest
+                };
+                let del_btn = ai_button::<S>(
+                    k,
+                    &format!("ai-rule-del-{idx}"),
+                    "Remove",
+                    false,
+                    true,
+                    false,
+                    move |s, tx| {
+                        s.ai_ask(
+                            AiReq::DeleteRule {
+                                account: acct.clone(),
+                                sender: sender.clone(),
+                                shape: shape.clone(),
+                            },
+                            tx,
+                        );
+                    },
+                );
+                rule_rows.push(
+                    row()
+                        .key(format!("ai-rule-{idx}"))
+                        .w_full()
+                        .min_h(48.0)
+                        .px(16.0)
+                        .py(10.0)
+                        .gap(12.0)
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(rule.sender.clone())
+                                        .font(ty::CONTROL)
+                                        .color(i.text)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(sub)
+                                        .font(ty::META)
+                                        .color(i.muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(badge)
+                                .child(del_btn),
+                        ),
+                );
+            }
+        }
+        out = out.child(group_card(
+            k,
+            "ai-rules-grp",
+            Some("ai-learned-rules"),
+            Some("Learned rules"),
+            rule_rows,
+        ));
+    }
+
     out
 }
 
@@ -2883,7 +3270,11 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Default email view", subtitle: "Open conversations in Smart, Summary, or Full mode", keywords: "read mode smart summary full reader ai", section: Section::Ai, target_key: "ai-read-mode" },
     SearchEntry { title: "Daily token budget", subtitle: "Token usage meter and background cap", keywords: "tokens budget limit usage cap meter", section: Section::Ai, target_key: "ai-usage-meter" },
     SearchEntry { title: "Catch up untriaged", subtitle: "Triage new, pending, or failed inbox threads", keywords: "catch up untriaged pending failed triage ai inbox", section: Section::Ai, target_key: "ai-catchup" },
+    SearchEntry { title: "Catch-up scope", subtitle: "Choose 14 days, 30 days, 90 days, or everything for AI triage", keywords: "scope catchup days everything coverage triage ai", section: Section::Ai, target_key: "ai-catchup-scope" },
     SearchEntry { title: "Re-triage all", subtitle: "Re-run AI sorting and summaries on all inbox threads", keywords: "retriage resort reclassify refresh ai inbox all", section: Section::Ai, target_key: "ai-retriage" },
+    SearchEntry { title: "AI accounts", subtitle: "Enable or disable AI triage per email account", keywords: "account toggle disable enable per account ai triage", section: Section::Ai, target_key: "ai-accounts" },
+    SearchEntry { title: "About me & sorting rules", subtitle: "Personal context and custom sorting instructions for Aplos AI", keywords: "personal context about me prompt sorting instructions rules ai", section: Section::Ai, target_key: "ai-personal-context-heading" },
+    SearchEntry { title: "Learned rules", subtitle: "View and remove saved or learned sender routing rules", keywords: "learned rules sender always file routing delete remove ai", section: Section::Ai, target_key: "ai-learned-rules" },
     SearchEntry { title: "OpenCode", subtitle: "Local or remote OpenCode AI server connection", keywords: "ai llm model draft sort opencode server", section: Section::Ai, target_key: "opencode-row" },
     // Inbox
     SearchEntry { title: "Bundles", subtitle: "Group newsletters and updates in the inbox", keywords: "inbox tabs categories group newsletters", section: Section::Inbox, target_key: "bundles" },
@@ -3126,6 +3517,7 @@ fn nav_item<S: AiSettingsHost>(k: &Kit, section: Section, active: bool) -> El {
                 let provider = s.mail().ai.config.as_ref().map_or(AiProviderId::default(), |c| c.provider);
                 s.ai_ask(AiReq::ConfigGet, tx);
                 s.ai_ask(AiReq::Status, tx);
+                s.ai_ask(AiReq::ListRules, tx);
                 s.ai_ask(AiReq::FetchModels { provider, force_refresh: false }, tx);
             }
         });
@@ -3461,6 +3853,7 @@ fn full_settings_modal<S: AiSettingsHost>(
                         let provider = s.mail().ai.config.as_ref().map_or(AiProviderId::default(), |c| c.provider);
                         s.ai_ask(AiReq::ConfigGet, tx);
                         s.ai_ask(AiReq::Status, tx);
+                        s.ai_ask(AiReq::ListRules, tx);
                         s.ai_ask(AiReq::FetchModels { provider, force_refresh: false }, tx);
                     }
                 });

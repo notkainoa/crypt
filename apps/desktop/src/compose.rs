@@ -3245,6 +3245,14 @@ pub struct Composer {
     /// Settings › Snippets' open one, and the message's snippet offer (snippets.rs).
     pub snippets: crate::parts::snippets::Editor,
     pub snippet_pick: crate::snippets::Pick,
+    /// Active tone for inline AI "Write from notes" (`⌘J`).
+    pub ai_notes_tone: inbox_api::DraftTone,
+    /// Original rough shorthand notes remembered per draft `(draft_id, notes)` so switching tone
+    /// rewrites from the original notes instead of degrading on repeated rewrites.
+    pub last_rough_notes: Option<(String, String)>,
+    /// Last AI-written body per draft `(draft_id, body)` to detect whether the user edited text
+    /// since the last `⌘J` rewrite.
+    pub last_ai_written_body: Option<(String, String)>,
 }
 
 impl Composer {
@@ -3337,6 +3345,9 @@ impl Composer {
             writer: crate::write::Writer::default(),
             snippets: crate::parts::snippets::Editor::default(),
             snippet_pick: crate::snippets::Pick::default(),
+            ai_notes_tone: inbox_api::DraftTone::Concise,
+            last_rough_notes: None,
+            last_ai_written_body: None,
         }
     }
 

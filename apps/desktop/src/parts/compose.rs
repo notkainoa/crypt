@@ -164,6 +164,12 @@ fn superhuman_keys<S: Host>(s: &mut S, k: &KeyEvent, tx: &mut Tx) -> bool {
     if s.composer().draft.is_none() || k.mods.alt || k.mods.ctrl || !k.mods.cmd {
         return false;
     }
+    // ⌘J: AI "Write from notes" (expands rough shorthand/bullet notes in Reply & New Compose).
+    if !k.mods.shift && k.is_command('j') {
+        let tone = s.composer().ai_notes_tone;
+        s.send(Event::ComposeFromNotes { tone }, tx);
+        return true;
+    }
     // ⌘;: the snippets, in the command menu (";" typed in the message calls one up inline).
     if !k.mods.shift && matches!(k.key, RKey::Command(';')) {
         s.send(Event::CommandsWith("Insert snippet".into()), tx);
@@ -1658,10 +1664,12 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         .child(
             row()
                 .w_full()
-                .gap(4.0)
+                .gap(6.0)
                 .center_y()
+                .flex_wrap()
                 .child(attach_button::<S>(k).ml(-8.0))
                 .children(d.engine.then(|| later_button::<S>(k, c.later_open)))
+                .child(write_from_notes_controls::<S>(k, mail, c))
                 .children(crate::parts::followup::compose_word::<S>(k, mail, c))
                 .child(el().grow(1.0))
                 .children(saved_word)
@@ -2336,6 +2344,161 @@ const AI_DRAFT_TONES: [(&str, &str); 3] = [
     ("Warm", "warm"),
     ("Direct", "direct"),
 ];
+
+const NOTES_TONES: [(&str, inbox_api::DraftTone); 3] = [
+    ("Concise", inbox_api::DraftTone::Concise),
+    ("Warm", inbox_api::DraftTone::Warm),
+    ("Direct", inbox_api::DraftTone::Direct),
+];
+
+/// Inline AI "Write from notes" (`⌘J`) toolbar button with sparkle glyph + compact tone selector
+/// (`Concise` / `Warm` / `Direct`), available in both Reply and New Compose.
+fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
+    let i = theme::ink(k.dark);
+    let in_flight = mail.ai.compose_notes_in_flight;
+    let active_tone = c.ai_notes_tone;
+    let sc = if crate::keys::mac() { "⌘J" } else { "Ctrl+J" };
+    let btn_label = if in_flight {
+        "Writing…"
+    } else if theme::frame::phone() {
+        "Write"
+    } else {
+        "Write from notes"
+    };
+    let trigger = if in_flight {
+        row()
+            .key("compose-ai-notes")
+            .role("button")
+            .label("Writing from notes")
+            .disabled(true)
+            .focusable(false)
+            .h(28.0)
+            .px(9.0)
+            .gap(5.0)
+            .center_y()
+            .radius(7.0)
+            .fill(i.chip)
+            .border(1.0, i.rule)
+            .cursor(rune::Cursor::Default)
+            .child(icon(&icons::SPARKLE, 13.0).color(i.faint).a11y_hidden())
+            .child(text(btn_label).font(ty::UI).color(i.faint).a11y_hidden())
+    } else {
+        let mut b = row()
+            .key("compose-ai-notes")
+            .role("button")
+            .label("Write from notes")
+            .help(tooltip::unless_touch("Write from notes".to_owned()))
+            .help_above()
+            .shortcut_hint(sc)
+            .h(28.0)
+            .px(9.0)
+            .gap(5.0)
+            .center_y()
+            .radius(7.0)
+            .craft_key(k.dark)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::SPARKLE, 13.0).color(i.accent).a11y_hidden())
+            .child(text(btn_label).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                let tone = s.composer().ai_notes_tone;
+                s.send(Event::ComposeFromNotes { tone }, tx);
+            });
+        if !theme::frame::touch() && !theme::frame::phone() {
+            b = b.child(text(sc).font(ty::META).color(i.faint).a11y_hidden());
+        }
+        k.interactive(b)
+    };
+
+    let mut tones = row()
+        .key("compose-ai-notes-tones")
+        .role("radiogroup")
+        .label("Writing tone")
+        .h(28.0)
+        .px(2.0)
+        .gap(2.0)
+        .center_y()
+        .radius(7.0)
+        .fill(i.well)
+        .border(1.0, i.rule);
+    for (idx, (label, tone)) in NOTES_TONES.into_iter().enumerate() {
+        let on = active_tone == tone;
+        let slug = tone.slug();
+        let pill = if in_flight {
+            row()
+                .key(format!("compose-ai-notes-tone-{slug}"))
+                .role("radio")
+                .label(format!("{label} tone"))
+                .checked(on)
+                .position_in_set(idx + 1, NOTES_TONES.len())
+                .disabled(true)
+                .focusable(false)
+                .h(22.0)
+                .px(7.0)
+                .center()
+                .radius(5.0)
+                .fill(if on { i.chip } else { rune::Color::TRANSPARENT })
+                .cursor(rune::Cursor::Default)
+                .child(text(label).font(ty::META).color(i.faint).a11y_hidden())
+        } else {
+            let mut p = row()
+                .key(format!("compose-ai-notes-tone-{slug}"))
+                .role("radio")
+                .label(format!("{label} tone"))
+                .help(tooltip::unless_touch(format!("Write in a {slug} tone")))
+                .help_above()
+                .checked(on)
+                .position_in_set(idx + 1, NOTES_TONES.len())
+                .h(22.0)
+                .px(7.0)
+                .center()
+                .radius(5.0)
+                .tab_index(-1)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(
+                    text(label)
+                        .font(if on { weight(ty::META, 560.0) } else { ty::META })
+                        .color(if on { i.text } else { i.muted })
+                        .a11y_hidden(),
+                )
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let has_source = s.composer().has_words()
+                        || s.composer()
+                            .draft
+                            .as_ref()
+                            .zip(s.composer().last_rough_notes.as_ref())
+                            .is_some_and(|(d, (id, n))| d.id == *id && !n.trim().is_empty());
+                    {
+                        let c = s.compose_mut();
+                        c.ai_notes_tone = tone;
+                        c.revision += 1;
+                    }
+                    if has_source {
+                        s.send(Event::ComposeFromNotes { tone }, tx);
+                    }
+                });
+            p = if on {
+                p.fill(i.chosen).border(1.0, i.chosen_edge)
+            } else {
+                p.hover(i.hover)
+            };
+            k.interactive(p)
+        };
+        tones = tones.child(pill);
+    }
+
+    row()
+        .key("compose-ai-notes-group")
+        .gap(6.0)
+        .center_y()
+        .child(trigger)
+        .child(tones)
+}
 
 thread_local! {
     /// Queued `(thread_key, instruction, tone)` AI draft request for Wave C to submit as

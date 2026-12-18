@@ -364,6 +364,14 @@ pub enum UndoRef {
     Retry(String),
     /// No undo: the notice's button signs the account (its id) in again.
     SignIn(String),
+    /// No undo: after a manual Aplos bucket/section move, offers 1-click "Always file [Sender] here".
+    AlwaysFile {
+        key: Key,
+        bucket: Option<inbox_api::SidebarBucket>,
+        section: Option<inbox_api::HomeSection>,
+        sender: String,
+        label: String,
+    },
 }
 
 /// A mail action the session can still take back: Z undoes the newest first, whichever
@@ -1071,6 +1079,22 @@ pub enum Event {
     RetriageThread(Key),
     /// Run inbox-wide AI triage (`CatchUp` or `RetriageAll`, single-flight guarded in `App::send`).
     RunTriageInbox(inbox_api::TriageRunMode),
+    /// Manually move a conversation to an Aplos bucket or Home section (shows "Always file [Sender] here" toast).
+    MoveTriage {
+        key: Key,
+        bucket: Option<inbox_api::SidebarBucket>,
+        section: Option<inbox_api::HomeSection>,
+        label: String,
+    },
+    /// Save a permanent sender routing rule (`remember_sender: true`) after a manual Aplos move.
+    AlwaysFileSender {
+        key: Key,
+        bucket: Option<inbox_api::SidebarBucket>,
+        section: Option<inbox_api::HomeSection>,
+        label: String,
+    },
+    /// Expand rough composer notes into a ready-to-send email draft (`⌘J` / sparkle helper).
+    ComposeFromNotes { tone: inbox_api::DraftTone },
 }
 
 /// What the reader's attachment events need of a file.
@@ -2602,6 +2626,8 @@ pub struct Mail {
     pub ai_base_url_input: rune::TextEdit,
     pub ai_custom_triage_model: rune::TextEdit,
     pub ai_custom_chat_model: rune::TextEdit,
+    /// Multi-line "About me & sorting rules" personal context editor for Settings › AI.
+    pub ai_personal_context: rune::TextEdit,
     /// Pending `ActionKind::Unsubscribe` action ids awaiting `UnsubscribeNow` confirmation (`message_id -> action_id`).
     pub pending_unsub_ai_action: HashMap<String, String>,
     /// The engine's image senders once it has answered (`set_image_senders`).
@@ -3097,6 +3123,7 @@ impl Mail {
             ai_base_url_input: rune::TextEdit::new(""),
             ai_custom_triage_model: rune::TextEdit::new(""),
             ai_custom_chat_model: rune::TextEdit::new(""),
+            ai_personal_context: rune::TextEdit::new(""),
             pending_unsub_ai_action: HashMap::new(),
             image_senders: None,
             watched_threads: std::collections::HashSet::new(),
@@ -9834,7 +9861,12 @@ impl Mail {
                     self.unified_chat.open_chat(open);
                 }
             }
-            Event::RunAiAction { .. } | Event::RetriageThread(_) | Event::RunTriageInbox(_) => {}
+            Event::RunAiAction { .. }
+            | Event::RetriageThread(_)
+            | Event::RunTriageInbox(_)
+            | Event::MoveTriage { .. }
+            | Event::AlwaysFileSender { .. }
+            | Event::ComposeFromNotes { .. } => {}
             Event::DismissAiAction { key, action_id } => {
                 self.ai.ask(ai_state::AiReq::DismissAction { key, action_id });
                 self.revs.list += 1;
@@ -12869,6 +12901,7 @@ impl Mail {
     fn show_notice(&mut self, kind: NoticeKind, text: String, subject: Option<String>, undo: UndoRef, now: f64, fx: &mut Effects) {
         let secs = match undo {
             UndoRef::None | UndoRef::Retry(_) | UndoRef::SignIn(_) => PLAIN_SECS,
+            UndoRef::AlwaysFile { .. } => NOTICE_SECS,
             UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet => NOTICE_SECS,
             _ => UNDO_SECS,
         };
@@ -13016,7 +13049,7 @@ impl Mail {
     fn holds_back(&self, late: bool, class: NoticeClass, next: &UndoRef, now: f64) -> bool {
         let sheet = self.notice_covered();
         let up = matches!(&self.notice, Notice::Shown { due, .. } if now < *due);
-        let live_undo = matches!(&self.notice, Notice::Shown { undo, due, .. } if now < *due && !matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::Retry(_) | UndoRef::SignIn(_)) && undo != next);
+        let live_undo = matches!(&self.notice, Notice::Shown { undo, due, .. } if now < *due && !matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::Retry(_) | UndoRef::SignIn(_) | UndoRef::AlwaysFile { .. }) && undo != next);
         sheet || (late && live_undo) || (late && up && class != self.notice_class)
     }
 
@@ -13735,7 +13768,7 @@ impl Mail {
             }
         };
         match undo {
-            UndoRef::None | UndoRef::Allow(_) | UndoRef::GoOn(_) | UndoRef::Elsewhere { .. } | UndoRef::Retry(_) | UndoRef::SignIn(_) => return,
+            UndoRef::None | UndoRef::Allow(_) | UndoRef::GoOn(_) | UndoRef::Elsewhere { .. } | UndoRef::Retry(_) | UndoRef::SignIn(_) | UndoRef::AlwaysFile { .. } => return,
             // The engine takes the label change back (a deleted label is made again and put back
             // on its messages); the sidebar follows.
             // The engine takes the label change back (a deleted label is made again and put back

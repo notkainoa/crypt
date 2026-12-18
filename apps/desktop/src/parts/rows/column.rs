@@ -221,6 +221,41 @@ pub(super) fn untriaged_mark(k: &Kit, mail: &Mail, t: &Summary, compact: bool) -
     }
 }
 
+/// Subtle overdue hint on `Waiting on` rows whose follow-up threshold has elapsed.
+/// Strictly `<= 17 pt` tall so row height never changes.
+fn waiting_overdue_mark(k: &Kit, mail: &Mail, t: &Summary, compact: bool) -> Option<El> {
+    if !t.triage.as_ref().is_some_and(|r| r.waiting_overdue) {
+        return None;
+    }
+    let elapsed_days = ((mail.clock().now_ms - t.facts.date).max(0) / 86_400_000) as u64;
+    let label = if !compact && elapsed_days >= 1 {
+        format!("Overdue · {elapsed_days}d")
+    } else {
+        "Overdue".to_owned()
+    };
+    let tip = if elapsed_days >= 1 {
+        format!("Waiting {elapsed_days} days without a reply — click Follow up to draft a polite bump.")
+    } else {
+        "Follow-up overdue — click Follow up to draft a polite bump.".to_owned()
+    };
+    let i = theme::ink(k.dark);
+    Some(
+        row()
+            .key("waiting-overdue-pill")
+            .h(17.0)
+            .px(5.0)
+            .gap(4.0)
+            .center_y()
+            .radius(4.0)
+            .fill(k.alpha(k.c.warning.icon, if k.dark { 0.16 } else { 0.12 }))
+            .border(1.0, k.alpha(k.c.warning.icon, 0.35))
+            .help(crate::parts::tooltip::unless_touch(tip))
+            .a11y_hidden()
+            .child(el().size(4.0, 4.0).radius(2.0).fill(k.c.warning.icon))
+            .child(text(label).font(ty::KEY).color(i.text)),
+    )
+}
+
 /// A conversation's quiet marks: a draft waiting, an attachment, starred, and any untriaged/pending
 /// AI indicator. Which account it's in isn't one of them: the row says that as account_mark says
 /// (beside the sender's tooltip, the row's label and the reader: acceptance O2). Returns None when
@@ -239,7 +274,8 @@ pub(super) fn marks_with_triage<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip
     };
     let back_at = mail.back_at(&t.key);
     let untriaged = untriaged_mark(k, mail, t, compact_triage);
-    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && untriaged.is_none() && !t.facts.attachment && !t.facts.starred && !t.pinned {
+    let overdue = waiting_overdue_mark(k, mail, t, compact_triage);
+    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && untriaged.is_none() && overdue.is_none() && !t.facts.attachment && !t.facts.starred && !t.pinned {
         return None;
     }
     let i = theme::ink(k.dark);
@@ -257,6 +293,8 @@ pub(super) fn marks_with_triage<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip
         let clock = mail.clock();
         r = r.child(row().key("back-at").gap(4.0).center_y().help(crate::words::comes_back(&clock.when(at))).child(icon(&icons::CLOCK, 13.0).color(i.faint)).child(text(back_date(clock, at)).font(ty::META).color(i.muted)));
     }
+    // Subtle overdue waiting-on indicator (strictly <= 17 pt tall).
+    r = r.children(overdue);
     // Quiet untriaged / pending AI indicator when a row has not been triaged yet.
     r = r.children(untriaged);
     // A fresh sign-in code, or a smart card's glyph (parts/glance.rs).

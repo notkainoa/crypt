@@ -257,7 +257,23 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                 }
                 rune::Phase::Up => {
                     if s.mail().row_drag().is_some() {
-                        s.send(Event::DropRows { cancelled: d.cancelled() }, tx);
+                        if !d.cancelled()
+                            && let Some(bucket) = crate::parts::sidebar::bucket_at(d.window_point())
+                            && crate::mail::dir::bucket_scope(bucket) != s.mail().route().scope
+                        {
+                            s.send(Event::DropRows { cancelled: true }, tx);
+                            s.send(
+                                Event::MoveTriage {
+                                    key: dragged.clone(),
+                                    bucket: Some(bucket),
+                                    section: None,
+                                    label: bucket.label().to_owned(),
+                                },
+                                tx,
+                            );
+                        } else {
+                            s.send(Event::DropRows { cancelled: d.cancelled() }, tx);
+                        }
                     }
                 }
             })
@@ -341,6 +357,27 @@ pub fn conversation_menu(mail: &Mail, key: &inbox_api::Key) -> rune::PopupMenu {
             menu = menu.item(keyed(PopupItem::new("move", w::title(w::MOVE_TO, true)), "v"));
         }
     }
+    // Aplos bucket / section moves (1-click manual move + "Always file [Sender] here" toast).
+    {
+        use inbox_api::{HomeSection, SidebarBucket};
+        let cur_bucket = t.triage.as_ref().map(|tr| tr.bucket);
+        let cur_section = t.triage.as_ref().and_then(|tr| tr.section);
+        menu = menu.separator();
+        if cur_bucket != Some(SidebarBucket::Home) || cur_section != Some(HomeSection::NeedsYou) {
+            menu = menu.item(PopupItem::new("triage:needs_you", "Move to Needs you"));
+        }
+        if cur_bucket != Some(SidebarBucket::Home) || cur_section != Some(HomeSection::Updates) {
+            menu = menu.item(PopupItem::new("triage:updates", "Move to Updates"));
+        }
+        for bucket in SidebarBucket::BUCKETS {
+            if cur_bucket != Some(bucket) {
+                menu = menu.item(PopupItem::new(
+                    format!("triage:bucket:{}", bucket.slug()),
+                    format!("Move to {}", bucket.label()),
+                ));
+            }
+        }
+    }
     // The open conversation's More: Print… (as ⌘P and the File menu).
     if mail.open_key() == Some(key) {
         menu = menu.separator().item(keyed(PopupItem::new("print", w::title(w::PRINT, true)), "mod+p"));
@@ -368,6 +405,35 @@ fn contributed_items(mut menu: rune::PopupMenu, entries: Vec<crate::contributed:
         menu = menu.item(rune::PopupItem::new(format!("contributed:{}", e.id), w::title(&e.name, false)));
     }
     menu
+}
+
+/// Maps an Aplos triage-move menu item id to `Event::MoveTriage` for `key`.
+fn triage_menu_event(id: &str, key: inbox_api::Key) -> Option<Event> {
+    use inbox_api::{HomeSection, SidebarBucket};
+    match id {
+        "triage:needs_you" => Some(Event::MoveTriage {
+            key,
+            bucket: Some(SidebarBucket::Home),
+            section: Some(HomeSection::NeedsYou),
+            label: "Needs you".to_owned(),
+        }),
+        "triage:updates" => Some(Event::MoveTriage {
+            key,
+            bucket: Some(SidebarBucket::Home),
+            section: Some(HomeSection::Updates),
+            label: "Updates".to_owned(),
+        }),
+        other => {
+            let slug = other.strip_prefix("triage:bucket:")?;
+            let bucket = SidebarBucket::from_slug(slug)?;
+            Some(Event::MoveTriage {
+                key,
+                bucket: Some(bucket),
+                section: None,
+                label: bucket.label().to_owned(),
+            })
+        }
+    }
 }
 
 /// What a pick from [`conversation_menu`] does, to the cursor's conversation.
@@ -494,6 +560,10 @@ pub fn open_picks_menu<S: Host>(mail: &Mail, anchor: rune::PopupAnchor, tx: &mut
 pub fn open_alone_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune::PopupAnchor, tx: &mut rune::Tx) {
     let one = key.clone();
     tx.popup_menu(conversation_menu(mail, key), anchor, move |s: &mut S, picked, tx| {
+        if let Some(ev) = picked.and_then(|id| triage_menu_event(id, one.clone())) {
+            s.send(ev, tx);
+            return;
+        }
         match picked.and_then(menu_event) {
             // Opening it is opening it (the picks stay).
             Some(Event::OpenCursor) => s.send(Event::Activate(crate::mail::Item::Thread(one.clone())), tx),
@@ -516,6 +586,10 @@ pub fn open_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune::Popup
     // On the conversation it was opened on, wherever the cursor is by then.
     let key = key.clone();
     tx.popup_menu(menu, anchor, move |s: &mut S, picked, tx| {
+        if let Some(ev) = picked.and_then(|id| triage_menu_event(id, key.clone())) {
+            s.send(ev, tx);
+            return;
+        }
         if let Some(e) = picked.and_then(menu_event) {
             s.send(Event::Bound(key.clone(), Box::new(e)), tx);
         }

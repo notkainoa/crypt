@@ -3496,6 +3496,7 @@ mod tests {
                 due_date_ms: None,
                 due_date_only: false,
                 awaiting_reply: false,
+                waiting_overdue: false,
                 row_actions: Vec::new(),
                 why: None,
                 triage_rev: 1,

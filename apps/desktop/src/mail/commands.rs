@@ -404,6 +404,35 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                         out.push(cmd(Conversation, "Move to Inbox", Event::MoveTo(inbox), NO_KEYS));
                     }
                 }
+                if !s.command_query().is_empty() {
+                    use inbox_api::{HomeSection, SidebarBucket};
+                    for sec in [HomeSection::NeedsYou, HomeSection::Updates, HomeSection::WaitingOn] {
+                        out.push(cmd(
+                            Conversation,
+                            format!("Move to {}", sec.label()),
+                            Event::MoveTriage {
+                                key: key.clone(),
+                                bucket: Some(SidebarBucket::Home),
+                                section: Some(sec),
+                                label: sec.label().to_owned(),
+                            },
+                            NO_KEYS,
+                        ));
+                    }
+                    for bucket in SidebarBucket::BUCKETS {
+                        out.push(cmd(
+                            Conversation,
+                            format!("Move to {}", bucket.label()),
+                            Event::MoveTriage {
+                                key: key.clone(),
+                                bucket: Some(bucket),
+                                section: None,
+                                label: bucket.label().to_owned(),
+                            },
+                            NO_KEYS,
+                        ));
+                    }
+                }
             }
         }
         Some(Item::More(_)) => out.push(cmd(Conversation, "Show all", Event::OpenCursor, OPEN)),

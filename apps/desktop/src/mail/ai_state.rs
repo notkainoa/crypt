@@ -3,7 +3,7 @@
 //! `virtual_rows_version`), and a running chat turn's events in order. Wave A keeps the contract;
 //! the views read it (Wave B3 rows, B4 reader, B5 chat sidebar).
 use inbox_api::{
-    AiChatEvent, AiChatMessage, AiChatRequest, AiChatSession, AiChatStarted, AiConfigPatch, AiConfigView, AiDraft, AiModelsList, AiModelsSource, AiProviderId, AiProviderTestResult, Answer, Command, Fault, Key, SearchPage, TriageFeedback, TriageProgress, TriageRunMode, TriageStatus,
+    AiChatEvent, AiChatMessage, AiChatRequest, AiChatSession, AiChatStarted, AiConfigPatch, AiConfigView, AiDraft, AiModelsList, AiModelsSource, AiProviderId, AiProviderTestResult, Answer, Command, DraftTone, Fault, Key, RecentSearchItem, SearchPage, TriageCatchupScope, TriageFeedback, TriageProgress, TriageRunMode, TriageSenderRuleView, TriageStatus,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -23,7 +23,9 @@ pub enum AiReq {
     TestProvider { provider: AiProviderId },
     FetchModels { provider: AiProviderId, force_refresh: bool },
     Status,
-    RunInbox { mode: TriageRunMode },
+    RunInbox { mode: TriageRunMode, scope: Option<TriageCatchupScope> },
+    ListRules,
+    DeleteRule { account: String, sender: String, shape: String },
     Retriage { keys: Vec<Key>, force: bool },
     Feedback(TriageFeedback),
     Signal { key: Key, signal: String },
@@ -35,7 +37,16 @@ pub enum AiReq {
     ChatLoad { session_id: String },
     ChatDelete { session_id: String },
     DraftReply { key: Key, instruction: Option<String>, tone: Option<String> },
+    ComposeFromNotes {
+        thread_key: Option<Key>,
+        notes: String,
+        tone: DraftTone,
+        subject: Option<String>,
+        recipient: Option<String>,
+    },
     UnifiedSearch { query: String, limit: usize },
+    RecentSearches,
+    RecordRecentSearch(RecentSearchItem),
 }
 
 impl AiReq {
@@ -50,7 +61,9 @@ impl AiReq {
             AiReq::TestProvider { provider } => Command::AiTestProvider { provider },
             AiReq::FetchModels { provider, force_refresh } => Command::AiFetchModels { provider, force_refresh },
             AiReq::Status => Command::TriageStatus,
-            AiReq::RunInbox { mode } => Command::TriageRunInbox { mode },
+            AiReq::RunInbox { mode, scope } => Command::TriageRunInbox { mode, scope },
+            AiReq::ListRules => Command::TriageListRules,
+            AiReq::DeleteRule { account, sender, shape } => Command::TriageDeleteRule { account, sender, shape },
             AiReq::Retriage { keys, force } => Command::TriageRetriage { thread_keys: keys, force },
             AiReq::Feedback(f) => Command::TriageFeedback(f),
             AiReq::Signal { key, signal } => Command::TriageRecordSignal { thread_key: key, signal },
@@ -62,7 +75,12 @@ impl AiReq {
             AiReq::ChatLoad { session_id } => Command::AiChatLoad { session_id },
             AiReq::ChatDelete { session_id } => Command::AiChatDelete { session_id },
             AiReq::DraftReply { key, instruction, tone } => Command::AiDraftReply { thread_key: key, instruction, tone },
+            AiReq::ComposeFromNotes { thread_key, notes, tone, subject, recipient } => {
+                Command::AiComposeFromNotes { thread_key, notes, tone, subject, recipient }
+            }
             AiReq::UnifiedSearch { query, limit } => Command::AiUnifiedSearch { query, limit },
+            AiReq::RecentSearches => Command::AiRecentSearches,
+            AiReq::RecordRecentSearch(item) => Command::AiRecordRecentSearch(item),
         }
     }
 
@@ -74,8 +92,10 @@ impl AiReq {
                 | AiReq::KeyClear { .. }
                 | AiReq::TestProvider { .. }
                 | AiReq::RunInbox { .. }
+                | AiReq::DeleteRule { .. }
                 | AiReq::Retriage { .. }
                 | AiReq::DraftReply { .. }
+                | AiReq::ComposeFromNotes { .. }
                 | AiReq::ChatSend(_)
                 | AiReq::ChatDelete { .. }
                 | AiReq::Feedback(_)
@@ -134,6 +154,16 @@ pub struct AiState {
     pub started: Option<AiChatStarted>,
     /// The last AI-written reply, and the conversation it is for.
     pub draft: Option<(Key, AiDraft)>,
+    /// Learned and user-saved sender routing rules (Settings › AI).
+    pub rules: Vec<TriageSenderRuleView>,
+    /// True while `TriageListRules` is in flight.
+    pub rules_loading: bool,
+    /// Persisted `Last searched` threads (read by the unified search sidebar).
+    pub recent_searches: Vec<RecentSearchItem>,
+    /// True while `AiComposeFromNotes` (`⌘J`) is in flight.
+    pub compose_notes_in_flight: bool,
+    /// Latest `AiComposeFromNotes` draft awaiting insertion into the active composer.
+    pub compose_notes_result: Option<AiDraft>,
     /// The last unified search: its words and page.
     pub search: Option<(String, SearchPage)>,
     /// The last request that failed, and why (a view says so and clears it).
@@ -155,8 +185,13 @@ impl std::fmt::Debug for AiReq {
             AiReq::TestProvider { .. } => "AiReq::TestProvider",
             AiReq::FetchModels { .. } => "AiReq::FetchModels",
             AiReq::RunInbox { .. } => "AiReq::RunInbox",
+            AiReq::ListRules => "AiReq::ListRules",
+            AiReq::DeleteRule { .. } => "AiReq::DeleteRule",
             AiReq::Retriage { .. } => "AiReq::Retriage",
             AiReq::DraftReply { .. } => "AiReq::DraftReply",
+            AiReq::ComposeFromNotes { .. } => "AiReq::ComposeFromNotes",
+            AiReq::RecentSearches => "AiReq::RecentSearches",
+            AiReq::RecordRecentSearch(_) => "AiReq::RecordRecentSearch",
             _ => "AiReq",
         })
     }
@@ -351,13 +386,20 @@ impl AiState {
                 self.fault = None;
                 self.rev += 1;
             }
-            AiReq::RunInbox { mode } => {
+            AiReq::RunInbox { mode, .. } => {
                 if self.is_triage_running() {
                     return;
                 }
                 self.retriage_in_flight = Some(*mode);
                 self.retriage_requested_at = Some(Instant::now());
                 self.fault = None;
+                self.rev += 1;
+            }
+            AiReq::ListRules => {
+                if self.rules_loading || self.asks.iter().any(|q| matches!(q, AiReq::ListRules)) {
+                    return;
+                }
+                self.rules_loading = true;
                 self.rev += 1;
             }
             AiReq::Retriage { force, .. } => {
@@ -381,6 +423,14 @@ impl AiState {
                 self.fault = None;
                 self.rev += 1;
             }
+            AiReq::ComposeFromNotes { .. } => {
+                if self.compose_notes_in_flight {
+                    return;
+                }
+                self.compose_notes_in_flight = true;
+                self.fault = None;
+                self.rev += 1;
+            }
             AiReq::Status => {
                 if self.asks.iter().any(|q| matches!(q, AiReq::Status)) {
                     return;
@@ -396,6 +446,11 @@ impl AiState {
                     return;
                 }
             }
+            AiReq::RecentSearches => {
+                if self.asks.iter().any(|q| matches!(q, AiReq::RecentSearches)) {
+                    return;
+                }
+            }
             _ => {}
         }
         self.asks.push(r);
@@ -406,15 +461,28 @@ impl AiState {
         std::mem::take(&mut self.asks)
     }
 
-    /// A request that couldn't be sent: asked again with the next ones (keys, chat sends, and
-    /// triage runs are never auto-retried on reconnect).
+    /// Optimistically prepends/dedupes a recently searched thread into `self.recent_searches` so
+    /// the Search/Ask sidebar's `Last searched` section updates immediately.
+    pub fn record_recent_search_local(&mut self, item: RecentSearchItem) {
+        self.recent_searches.retain(|existing| existing.thread_key != item.thread_key);
+        self.recent_searches.insert(0, item);
+        self.recent_searches.truncate(12);
+        self.rev += 1;
+    }
+
+    /// A request that couldn't be sent: asked again with the next ones (keys, chat sends,
+    /// compose-from-notes, rule deletes, and triage runs are never auto-retried on reconnect).
     pub fn unsent(&mut self, r: AiReq) {
         match r {
             AiReq::KeySet { .. } => {
                 self.saving_key = false;
                 self.rev += 1;
             }
-            AiReq::ChatSend(_) => {}
+            AiReq::ChatSend(_) | AiReq::DeleteRule { .. } => {}
+            AiReq::ComposeFromNotes { .. } => {
+                self.compose_notes_in_flight = false;
+                self.rev += 1;
+            }
             AiReq::RunInbox { .. } | AiReq::Retriage { .. } => {
                 self.retriage_in_flight = None;
                 self.retriage_requested_at = None;
@@ -450,6 +518,12 @@ impl AiState {
                 if self.draft_in_flight.as_ref() == Some(key) {
                     self.draft_in_flight = None;
                 }
+            }
+            AiReq::ComposeFromNotes { .. } => {
+                self.compose_notes_in_flight = false;
+            }
+            AiReq::ListRules => {
+                self.rules_loading = false;
             }
             AiReq::FetchModels { provider, .. } => {
                 self.models_loading.remove(provider);
@@ -509,7 +583,9 @@ impl AiState {
                 let refresh_models = patch.custom_base_url.is_some() || patch.clear_custom_base_url;
                 let refresh_status = patch.auto_triage.is_some()
                     || patch.daily_token_cap.is_some()
-                    || patch.provider.is_some();
+                    || patch.provider.is_some()
+                    || patch.catchup_scope.is_some()
+                    || patch.set_account_enabled.is_some();
                 let provider = c.provider;
                 self.config = Some(c);
                 self.config_rev += 1;
@@ -529,6 +605,16 @@ impl AiState {
                 self.models.insert(list.provider, list);
             }
             (_, Answer::TriageStatus(s)) => self.status = Some(s),
+            (_, Answer::TriageRules(rules)) => {
+                self.rules = rules;
+            }
+            (AiReq::DeleteRule { account, sender, shape }, _) => {
+                self.rules.retain(|r| !(r.account == account && r.sender == sender && r.shape == shape));
+                self.ask(AiReq::ListRules);
+            }
+            (_, Answer::AiRecentSearches(items)) => {
+                self.recent_searches = items;
+            }
             (_, Answer::TriageRun(outcome)) => {
                 if outcome.demo || outcome.enqueued == 0 || outcome.already_running {
                     if !outcome.already_running {
@@ -556,6 +642,7 @@ impl AiState {
             }
             (_, Answer::AiChatStarted(s)) => self.started = Some(s),
             (AiReq::DraftReply { key, .. }, Answer::AiDraft(d)) => self.draft = Some((key, d)),
+            (AiReq::ComposeFromNotes { .. }, Answer::AiDraft(d)) => self.compose_notes_result = Some(d),
             (AiReq::UnifiedSearch { query, .. }, Answer::SearchPage(p)) => self.search = Some((query, p)),
             _ => {}
         }
@@ -701,14 +788,14 @@ mod tests {
         s.status = Some(TriageStatus::default());
 
         // RunInbox coalesces duplicates
-        s.ask(AiReq::RunInbox { mode: TriageRunMode::CatchUp });
-        s.ask(AiReq::RunInbox { mode: TriageRunMode::RetriageAll });
+        s.ask(AiReq::RunInbox { mode: TriageRunMode::CatchUp, scope: Some(TriageCatchupScope::ActiveAnd14Days) });
+        s.ask(AiReq::RunInbox { mode: TriageRunMode::RetriageAll, scope: None });
         assert_eq!(s.retriage_in_flight, Some(TriageRunMode::CatchUp));
         assert_eq!(s.take_asks().len(), 1);
 
         // TriageRun with enqueued > 0 keeps retriage_in_flight active until terminal progress
         s.answered(
-            AiReq::RunInbox { mode: TriageRunMode::CatchUp },
+            AiReq::RunInbox { mode: TriageRunMode::CatchUp, scope: Some(TriageCatchupScope::ActiveAnd14Days) },
             Ok(Answer::TriageRun(inbox_api::TriageRunOutcome {
                 mode: TriageRunMode::CatchUp,
                 enqueued: 5,
@@ -751,7 +838,7 @@ mod tests {
         assert!(s.take_asks().iter().any(|r| matches!(r, AiReq::Status)));
 
         // Unsent RunInbox / Retriage are NOT re-queued and clear retriage_in_flight
-        s.ask(AiReq::RunInbox { mode: TriageRunMode::RetriageAll });
+        s.ask(AiReq::RunInbox { mode: TriageRunMode::RetriageAll, scope: Some(TriageCatchupScope::Everything) });
         let reqs = s.take_asks();
         assert_eq!(reqs.len(), 1);
         s.unsent(reqs.into_iter().next().unwrap());
@@ -759,10 +846,113 @@ mod tests {
         assert!(s.take_asks().is_empty());
 
         // Safety timeout unlocks stale retriage_in_flight
-        s.ask(AiReq::RunInbox { mode: TriageRunMode::CatchUp });
+        s.ask(AiReq::RunInbox { mode: TriageRunMode::CatchUp, scope: None });
         let _ = s.take_asks();
         let future = s.retriage_requested_at.unwrap() + RETRIAGE_TIMEOUT + Duration::from_secs(1);
         assert!(s.expire_stale_retriage(future));
         assert_eq!(s.retriage_in_flight, None);
+    }
+
+    #[test]
+    fn rules_recent_searches_and_compose_from_notes_lifecycle() {
+        let mut s = AiState::default();
+
+        // ListRules coalesces and clears rules_loading on Ok and Err.
+        s.ask(AiReq::ListRules);
+        s.ask(AiReq::ListRules);
+        assert!(s.rules_loading);
+        assert_eq!(s.take_asks().len(), 1);
+        let rule = TriageSenderRuleView {
+            account: "acct1".into(),
+            sender: "news@substack.com".into(),
+            shape: "*".into(),
+            bucket: inbox_api::SidebarBucket::Newsletters,
+            section: None,
+            source: "user".into(),
+            hits: 3,
+            updated_ms: 1_700_000_000_000,
+        };
+        s.answered(AiReq::ListRules, Ok(Answer::TriageRules(vec![rule.clone()])));
+        assert!(!s.rules_loading);
+        assert_eq!(s.rules, vec![rule.clone()]);
+
+        // DeleteRule is excluded from unsent auto-retry and removes rule on Ok + queues ListRules.
+        s.unsent(AiReq::DeleteRule {
+            account: rule.account.clone(),
+            sender: rule.sender.clone(),
+            shape: rule.shape.clone(),
+        });
+        assert!(s.take_asks().is_empty());
+        s.answered(
+            AiReq::DeleteRule {
+                account: rule.account.clone(),
+                sender: rule.sender.clone(),
+                shape: rule.shape.clone(),
+            },
+            Ok(Answer::Configured),
+        );
+        assert!(s.rules.is_empty());
+        assert!(s.take_asks().iter().any(|r| matches!(r, AiReq::ListRules)));
+
+        // RecentSearches answer populates `recent_searches`; local prepend dedupes.
+        let item1 = RecentSearchItem {
+            thread_key: Key::new("acct1", "c1"),
+            sender_name: "Stripe".into(),
+            sender_address: Some("billing@stripe.com".into()),
+            subject: "Invoice".into(),
+            preview: "Invoice due Friday".into(),
+            touched_ms: 100,
+        };
+        let item2 = RecentSearchItem {
+            thread_key: Key::new("acct1", "c2"),
+            sender_name: "Alex".into(),
+            sender_address: Some("alex@acme.com".into()),
+            subject: "Q4 plan".into(),
+            preview: "Confirmed for Tuesday".into(),
+            touched_ms: 200,
+        };
+        s.answered(AiReq::RecentSearches, Ok(Answer::AiRecentSearches(vec![item1.clone()])));
+        assert_eq!(s.recent_searches, vec![item1.clone()]);
+        s.record_recent_search_local(item2.clone());
+        s.record_recent_search_local(item1.clone());
+        assert_eq!(s.recent_searches.len(), 2);
+        assert_eq!(s.recent_searches[0].thread_key, item1.thread_key);
+        assert_eq!(s.recent_searches[1].thread_key, item2.thread_key);
+
+        // ComposeFromNotes in-flight guard, Ok result routing, Err clearing, and unsent exclusion.
+        let req = AiReq::ComposeFromNotes {
+            thread_key: None,
+            notes: "- push meeting to thu\n- ask about Q4 deck".into(),
+            tone: DraftTone::Concise,
+            subject: Some("Sync".into()),
+            recipient: Some("alex@acme.com".into()),
+        };
+        s.ask(req.clone());
+        s.ask(req.clone());
+        assert!(s.compose_notes_in_flight);
+        assert_eq!(s.take_asks().len(), 1);
+        let draft = AiDraft {
+            text: "Can we move our sync to Thursday? Also, could you share the Q4 deck?".into(),
+            model: Some("gemini-2.5-flash".into()),
+            problem: None,
+        };
+        s.answered(req.clone(), Ok(Answer::AiDraft(draft.clone())));
+        assert!(!s.compose_notes_in_flight);
+        assert_eq!(s.compose_notes_result, Some(draft));
+
+        // Clears on Err too.
+        s.ask(req.clone());
+        let _ = s.take_asks();
+        assert!(s.compose_notes_in_flight);
+        s.answered(req.clone(), Err(Fault::Offline));
+        assert!(!s.compose_notes_in_flight);
+
+        // Excluded from unsent auto-retry and clears guard.
+        s.ask(req.clone());
+        let reqs = s.take_asks();
+        assert_eq!(reqs.len(), 1);
+        s.unsent(reqs.into_iter().next().unwrap());
+        assert!(!s.compose_notes_in_flight);
+        assert!(s.take_asks().is_empty());
     }
 }

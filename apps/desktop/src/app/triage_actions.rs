@@ -5,7 +5,7 @@
 //! `app/chips.rs`, `app/write.rs`, and `app/followup.rs`.
 
 use inbox_api::{
-    ActionKind, ConfirmationPolicy, Key, SuggestedAction, TriageFeedback,
+    ActionKind, ConfirmationPolicy, DraftTone, HomeSection, Key, KeySource, RecentSearchItem, SidebarBucket, SuggestedAction, TriageFeedback,
 };
 use rune::{PopupItem, PopupMenu, Tx};
 
@@ -338,6 +338,360 @@ impl App {
         self.mail.ai.ask(AiReq::DismissAction { key, action_id });
     }
 
+    /// Resolves a short, calm sender display label for a conversation (for the "Always file [Sender] here" toast).
+    fn short_sender_label(&self, key: &Key) -> Option<String> {
+        let raw = self
+            .mail
+            .summary(key)
+            .map(|s| crate::parts::rows::who(s).0)
+            .filter(|w| !w.trim().is_empty() && !w.eq_ignore_ascii_case("me"))
+            .or_else(|| {
+                self.mail
+                    .reader()
+                    .page
+                    .as_ref()
+                    .filter(|p| p.key == *key)
+                    .and_then(|p| p.messages.iter().rev().find(|m| !m.from_me))
+                    .map(|m| {
+                        let name = m.header.from.name.trim();
+                        if !name.is_empty() {
+                            crate::parts::rows::without_relay(name).to_owned()
+                        } else {
+                            m.header
+                                .from
+                                .address
+                                .as_deref()
+                                .map(crate::parts::rows::short_address)
+                                .unwrap_or_default()
+                        }
+                    })
+                    .filter(|w| !w.trim().is_empty())
+            })?;
+        let trimmed = raw.trim();
+        let short = if trimmed.chars().count() <= 18 {
+            trimmed.to_owned()
+        } else {
+            format!("{}…", trimmed.chars().take(17).collect::<String>().trim_end())
+        };
+        Some(short)
+    }
+
+    /// Manually moves a conversation to an Aplos bucket or Home section (`remember_sender: false`)
+    /// and surfaces a calm toast with a 1-click **"Always file [Sender] here"** action button.
+    pub(super) fn move_triage_thread(
+        &mut self,
+        key: Key,
+        bucket: Option<SidebarBucket>,
+        section: Option<HomeSection>,
+        label: String,
+        mut tx: Option<&mut Tx>,
+    ) {
+        if bucket.is_none() && section.is_none() {
+            return;
+        }
+        let dest = if !label.trim().is_empty() {
+            label
+        } else {
+            match (bucket, section) {
+                (Some(SidebarBucket::Home), Some(sec)) | (None, Some(sec)) => sec.label().to_owned(),
+                (Some(b), _) => b.label().to_owned(),
+                (None, None) => return,
+            }
+        };
+        self.mail.ai.ask(AiReq::Feedback(TriageFeedback {
+            thread_key: key.clone(),
+            bucket,
+            section,
+            treatment: None,
+            remember_sender: false,
+        }));
+        let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
+        let undo = match self.short_sender_label(&key) {
+            Some(sender) => UndoRef::AlwaysFile {
+                key,
+                bucket,
+                section,
+                sender,
+                label: dest.clone(),
+            },
+            None => UndoRef::None,
+        };
+        let fx = self.mail.compose_notice(
+            NoticeKind::Moved,
+            format!("Moved to {dest}"),
+            None,
+            undo,
+            crate::mail::NOTICE_SECS,
+            now,
+        );
+        self.run(fx, tx.as_deref_mut());
+    }
+
+    /// Persists a permanent sender routing rule (`remember_sender: true`) and refreshes Settings › AI rules.
+    pub(super) fn always_file_sender(
+        &mut self,
+        key: Key,
+        bucket: Option<SidebarBucket>,
+        section: Option<HomeSection>,
+        label: String,
+        mut tx: Option<&mut Tx>,
+    ) {
+        let sender = self
+            .short_sender_label(&key)
+            .unwrap_or_else(|| "this sender".to_owned());
+        self.mail.ai.ask(AiReq::Feedback(TriageFeedback {
+            thread_key: key,
+            bucket,
+            section,
+            treatment: None,
+            remember_sender: true,
+        }));
+        self.mail.ai.ask(AiReq::ListRules);
+        let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
+        let dest = if !label.trim().is_empty() {
+            label
+        } else {
+            match (bucket, section) {
+                (Some(SidebarBucket::Home), Some(sec)) | (None, Some(sec)) => sec.label().to_owned(),
+                (Some(b), _) => b.label().to_owned(),
+                (None, None) => "here".to_owned(),
+            }
+        };
+        let fx = self.mail.compose_notice(
+            NoticeKind::Info,
+            format!("Always filing {sender} in {dest}"),
+            None,
+            UndoRef::None,
+            4.0,
+            now,
+        );
+        self.run(fx, tx.as_deref_mut());
+    }
+
+    /// Records an opened thread into `mail.ai.recent_searches` optimistically and persists it to the engine.
+    pub(super) fn record_recent_search_for_thread(&mut self, key: &Key) {
+        let summary = self.mail.summary(key).cloned().or_else(|| {
+            self.mail
+                .ai
+                .search
+                .as_ref()
+                .and_then(|(_, page)| page.hits.iter().find(|h| h.row.key == *key).map(|h| h.row.clone()))
+        });
+        let item = if let Some(s) = summary {
+            let (sender_name, sender_address) = crate::parts::rows::who(&s);
+            let preview = s
+                .triage
+                .as_ref()
+                .and_then(|t| t.short_summary.clone())
+                .filter(|w| !w.trim().is_empty())
+                .unwrap_or_else(|| s.facts.preview.trim().to_owned());
+            RecentSearchItem {
+                thread_key: key.clone(),
+                sender_name,
+                sender_address,
+                subject: crate::words::subject(&s.facts.subject),
+                preview,
+                touched_ms: inbox_core::time::now_ms(),
+            }
+        } else if let Some(page) = self.mail.reader().page.as_ref().filter(|p| p.key == *key) {
+            let sender = page
+                .messages
+                .iter()
+                .rev()
+                .find(|m| !m.from_me)
+                .or_else(|| page.messages.last());
+            let sender_name = sender
+                .map(|m| {
+                    let n = m.header.from.name.trim();
+                    if !n.is_empty() {
+                        n.to_owned()
+                    } else {
+                        m.header.from.address.clone().unwrap_or_default()
+                    }
+                })
+                .unwrap_or_default();
+            let sender_address = sender.and_then(|m| m.header.from.address.clone());
+            let preview = page
+                .triage
+                .as_ref()
+                .and_then(|t| t.row.short_summary.clone())
+                .unwrap_or_default();
+            RecentSearchItem {
+                thread_key: key.clone(),
+                sender_name,
+                sender_address,
+                subject: crate::words::subject(&page.title),
+                preview,
+                touched_ms: inbox_core::time::now_ms(),
+            }
+        } else {
+            return;
+        };
+        self.mail.ai.record_recent_search_local(item.clone());
+        self.mail.ai.ask(AiReq::RecordRecentSearch(item));
+    }
+
+    /// Builds a crisp, polite follow-up bump draft for demo mode when no AI API key is configured.
+    fn build_polite_followup_bump(&self, key: &Key) -> String {
+        let first_name = self
+            .mail
+            .summary(key)
+            .and_then(|s| {
+                s.people
+                    .iter()
+                    .find(|p| !p.me)
+                    .map(|p| crate::parts::rows::without_relay(&p.name))
+                    .filter(|n| !n.is_empty() && !n.contains('@'))
+                    .and_then(|n| n.split_whitespace().next())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                self.mail
+                    .reader()
+                    .page
+                    .as_ref()
+                    .filter(|p| p.key == *key)
+                    .and_then(|p| p.messages.iter().rev().find(|m| !m.from_me))
+                    .map(|m| crate::parts::rows::without_relay(&m.header.from.name))
+                    .filter(|n| !n.is_empty() && !n.contains('@'))
+                    .and_then(|n| n.split_whitespace().next())
+                    .map(str::to_owned)
+            });
+        let raw_subject = self
+            .mail
+            .summary(key)
+            .map(|s| s.facts.subject.as_str())
+            .or_else(|| {
+                self.mail
+                    .reader()
+                    .page
+                    .as_ref()
+                    .filter(|p| p.key == *key)
+                    .map(|p| p.title.as_str())
+            })
+            .unwrap_or("");
+        let mut topic = raw_subject.trim();
+        loop {
+            let trimmed = topic.trim_start();
+            if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
+                topic = &trimmed[3..];
+            } else if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("fwd:") {
+                topic = &trimmed[4..];
+            } else if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("fw:") {
+                topic = &trimmed[3..];
+            } else {
+                topic = trimmed;
+                break;
+            }
+        }
+        let greeting = match first_name {
+            Some(name) => format!("Hi {name},"),
+            None => "Hi there,".to_owned(),
+        };
+        if topic.len() >= 4 && !topic.eq_ignore_ascii_case("(no subject)") {
+            format!("{greeting}\n\nJust following up on {topic} — let me know if you need anything from my end.")
+        } else {
+            format!("{greeting}\n\nJust checking in on my last note — let me know when you have a chance to take a look.")
+        }
+    }
+
+    /// True when running in demo mode with no AI provider API key configured.
+    fn demo_ai_unconfigured(&self) -> bool {
+        self.mail.directory().demo()
+            && self
+                .mail
+                .ai
+                .config
+                .as_ref()
+                .is_none_or(|c| c.provider.needs_key() && c.key_source == KeySource::None)
+    }
+
+    /// Handles `Event::ComposeFromNotes { tone }` (`⌘J` / sparkle button in Reply and New Compose).
+    pub(super) fn compose_from_notes(&mut self, tone: DraftTone, tx: &mut Tx) {
+        let Some(d) = self.composer.draft.clone() else {
+            return;
+        };
+        self.composer.ai_notes_tone = tone;
+        if self.mail.ai.compose_notes_in_flight {
+            return;
+        }
+        let end = self.composer.words_end().min(self.composer.body.text.len());
+        let current = self.composer.body.text[..end].trim().to_owned();
+        let reuse_original = self
+            .composer
+            .last_ai_written_body
+            .as_ref()
+            .is_some_and(|(id, body)| *id == d.id && body.trim() == current)
+            && self
+                .composer
+                .last_rough_notes
+                .as_ref()
+                .is_some_and(|(id, orig)| *id == d.id && !orig.trim().is_empty());
+        let notes = if reuse_original {
+            self.composer
+                .last_rough_notes
+                .as_ref()
+                .map(|(_, orig)| orig.clone())
+                .unwrap_or(current)
+        } else if !current.is_empty() {
+            self.composer.last_rough_notes = Some((d.id.clone(), current.clone()));
+            current
+        } else {
+            self.composer.line = Some((
+                "Type a few rough notes first, then press ⌘J.".to_owned(),
+                false,
+            ));
+            self.composer.revision += 1;
+            tx.wake_at(tx.clock());
+            return;
+        };
+        let thread_key = d.thread_key();
+        let subject = (!self.composer.subject.text.trim().is_empty())
+            .then(|| self.composer.subject.text.trim().to_owned())
+            .or_else(|| (!d.fields.subject.trim().is_empty()).then(|| d.fields.subject.clone()));
+        let recipient = d
+            .fields
+            .to
+            .first()
+            .cloned()
+            .or_else(|| (!self.composer.to.text.trim().is_empty()).then(|| self.composer.to.text.trim().to_owned()));
+        self.composer.line = None;
+        self.composer.revision += 1;
+        self.mail.ai.ask(AiReq::ComposeFromNotes {
+            thread_key,
+            notes,
+            tone,
+            subject,
+            recipient,
+        });
+        self.pump();
+        tx.wake_at(tx.clock());
+    }
+
+    /// Applies an arriving `AiComposeFromNotes` result into the active composer cleanly (with
+    /// single-step Undo preserving the user's original rough notes).
+    pub(super) fn apply_compose_notes_result(&mut self, ai_draft: inbox_api::AiDraft) {
+        if !ai_draft.text.trim().is_empty() {
+            if crate::parts::compose::insert_ai_draft(&mut self.composer, &ai_draft.text, true) {
+                self.composer.last_ai_written_body = self
+                    .composer
+                    .draft
+                    .as_ref()
+                    .map(|d| (d.id.clone(), ai_draft.text.trim().to_owned()));
+                self.composer.line = None;
+            }
+        } else if let Some(problem) = ai_draft.problem.as_deref() {
+            let msg = match problem {
+                "notConfigured" => "Configure an AI provider in Settings to write from notes.",
+                "budget" => "Daily AI token budget reached.",
+                "rateLimited" => "Rate limited by AI provider. Try again in a moment.",
+                _ => "Couldn't write from notes right now.",
+            };
+            self.composer.line = Some((msg.to_owned(), false));
+            self.composer.revision += 1;
+        }
+    }
+
     /// Executes any `SuggestedAction` across all 20 `ActionKind` variants with safe URL checks,
     /// confirmation popovers for financial/untrusted links, "Never Reply Blind" Full-mode switch,
     /// and `TriageMarkActionExecuted` bookkeeping.
@@ -385,12 +739,41 @@ impl App {
             }
             ActionKind::AiDraftReply => {
                 crate::parts::thread::summary::ensure_full(&key);
+                let is_follow_up = action.label.eq_ignore_ascii_case("Follow up")
+                    || self
+                        .mail
+                        .summary(&key)
+                        .and_then(|s| s.triage.as_ref())
+                        .is_some_and(|tr| tr.waiting_overdue);
                 self.dispatch_for_thread(key.clone(), Event::OpenReply, tx.as_deref_mut());
-                self.mail.ai.ask(AiReq::DraftReply {
-                    key: key.clone(),
-                    instruction: action.detail.clone(),
-                    tone: None,
-                });
+                if is_follow_up && self.demo_ai_unconfigured() {
+                    let body = action
+                        .draft_body
+                        .clone()
+                        .filter(|b| !b.trim().is_empty())
+                        .unwrap_or_else(|| self.build_polite_followup_bump(&key));
+                    if !self.chip_into_draft_safe(&body, false) {
+                        self.mail.ai.draft = Some((
+                            key.clone(),
+                            inbox_api::AiDraft {
+                                text: body,
+                                model: None,
+                                problem: None,
+                            },
+                        ));
+                        self.mail.ai.rev += 1;
+                    }
+                } else {
+                    self.mail.ai.ask(AiReq::DraftReply {
+                        key: key.clone(),
+                        instruction: action.detail.clone().or_else(|| {
+                            is_follow_up.then(|| {
+                                "Write a polite, concise follow-up bump checking in on this thread.".to_owned()
+                            })
+                        }),
+                        tone: is_follow_up.then(|| "concise".to_owned()),
+                    });
+                }
                 self.mark_action_executed(key, &action.id);
             }
             ActionKind::ReplyAll => {
@@ -422,16 +805,46 @@ impl App {
                     .filter(|p| p.key == key)
                     .and_then(|p| p.messages.last())
                     .is_some_and(|m| m.from_me);
-                if own_last {
+                let overdue = self
+                    .mail
+                    .summary(&key)
+                    .and_then(|s| s.triage.as_ref())
+                    .is_some_and(|tr| tr.waiting_overdue);
+                if own_last || overdue {
                     crate::parts::thread::summary::ensure_full(&key);
                     self.dispatch_for_thread(key.clone(), Event::OpenReply, tx.as_deref_mut());
                     if let Some(body) = action.draft_body.as_deref().filter(|b| !b.trim().is_empty()) {
-                        self.chip_into_draft_safe(body, false);
+                        if !self.chip_into_draft_safe(body, false) {
+                            self.mail.ai.draft = Some((
+                                key.clone(),
+                                inbox_api::AiDraft {
+                                    text: body.to_owned(),
+                                    model: None,
+                                    problem: None,
+                                },
+                            ));
+                            self.mail.ai.rev += 1;
+                        }
+                    } else if self.demo_ai_unconfigured() {
+                        let body = self.build_polite_followup_bump(&key);
+                        if !self.chip_into_draft_safe(&body, false) {
+                            self.mail.ai.draft = Some((
+                                key.clone(),
+                                inbox_api::AiDraft {
+                                    text: body,
+                                    model: None,
+                                    problem: None,
+                                },
+                            ));
+                            self.mail.ai.rev += 1;
+                        }
                     } else {
                         self.mail.ai.ask(AiReq::DraftReply {
                             key: key.clone(),
-                            instruction: action.detail.clone().or_else(|| Some("Polite follow-up".into())),
-                            tone: None,
+                            instruction: action.detail.clone().or_else(|| {
+                                Some("Write a polite, concise follow-up bump checking in on this thread.".into())
+                            }),
+                            tone: Some("concise".into()),
                         });
                     }
                 } else {
@@ -515,13 +928,18 @@ impl App {
             }
             ActionKind::MoveBucket => {
                 if action.target_bucket.is_some() || action.target_section.is_some() {
-                    self.mail.ai.ask(AiReq::Feedback(TriageFeedback {
-                        thread_key: key.clone(),
-                        bucket: action.target_bucket,
-                        section: action.target_section,
-                        treatment: None,
-                        remember_sender: false,
-                    }));
+                    let label = match (action.target_bucket, action.target_section) {
+                        (Some(SidebarBucket::Home), Some(sec)) | (None, Some(sec)) => sec.label().to_owned(),
+                        (Some(b), _) => b.label().to_owned(),
+                        (None, None) => String::new(),
+                    };
+                    self.move_triage_thread(
+                        key.clone(),
+                        action.target_bucket,
+                        action.target_section,
+                        label,
+                        tx.as_deref_mut(),
+                    );
                     self.mark_action_executed(key, &action.id);
                 }
             }

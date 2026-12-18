@@ -26,6 +26,8 @@ use crate::theme::{self, frame as f, ty, weight};
 pub const HEIGHT: f32 = 40.0;
 /// As wide as this at most (a long sentence); a short one is as wide as its words (`width_for`).
 const WIDTH: f32 = 400.0;
+/// Actionable notices with a sender name ("Always file [Sender] here") may expand up to this.
+const WIDE_ACTION_WIDTH: f32 = 520.0;
 /// What it leaves at the pane's right: the room a row's buttons under the pointer take at its
 /// end (an agent's, Copy code, Done, Remind me) and the scroll bar beside them.
 const RESERVE: f32 = 210.0;
@@ -64,14 +66,16 @@ pub fn sheet_width(region: (f32, f32)) -> f32 {
 const MIN_WIDTH: f32 = 200.0;
 
 /// Its button's words, and whether a key goes beside them (for its width).
-fn button_words(undo: &UndoRef, what: &str) -> Option<(&'static str, bool)> {
+fn button_words(undo: &UndoRef, what: &str) -> Option<(std::borrow::Cow<'static, str>, bool)> {
+    use std::borrow::Cow;
     match undo {
-        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) => Some(("Undo", true)),
-        UndoRef::GoOn(_) => Some(("Next", false)),
-        UndoRef::Allow(_) if what == crate::words::NO_ARCHIVE_FOLDER || what == crate::words::NO_TRASH_FOLDER => Some((crate::words::CHOOSE_FOLDER, false)),
-        UndoRef::Allow(_) => Some((crate::words::ALLOW_CHANGES, false)),
-        UndoRef::Retry(_) => Some(("Try again", false)),
-        UndoRef::SignIn(_) => Some(("Sign in again", false)),
+        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) => Some((Cow::Borrowed("Undo"), true)),
+        UndoRef::GoOn(_) => Some((Cow::Borrowed("Next"), false)),
+        UndoRef::Allow(_) if what == crate::words::NO_ARCHIVE_FOLDER || what == crate::words::NO_TRASH_FOLDER => Some((Cow::Borrowed(crate::words::CHOOSE_FOLDER), false)),
+        UndoRef::Allow(_) => Some((Cow::Borrowed(crate::words::ALLOW_CHANGES), false)),
+        UndoRef::Retry(_) => Some((Cow::Borrowed("Try again"), false)),
+        UndoRef::SignIn(_) => Some((Cow::Borrowed("Sign in again"), false)),
+        UndoRef::AlwaysFile { sender, .. } => Some((Cow::Owned(format!("Always file {sender} here")), false)),
         UndoRef::None | UndoRef::Elsewhere { .. } => None,
     }
 }
@@ -101,15 +105,22 @@ fn keeps_subject(room: f32, what: &str, waiting: usize, has_button: bool) -> boo
 /// (`sheet_width`) and never under MIN_WIDTH: compact, so it covers as little of the rows under
 /// it as it can (Superhuman's toasts are 180 to 250 wide). The timer's track is as wide.
 pub fn width_for(mail: &Mail, region: (f32, f32)) -> f32 {
-    let room = sheet_width(region);
-    let Notice::Shown { text: what, subject, undo, .. } = mail.notice() else { return room };
+    let base_room = sheet_width(region);
+    let Notice::Shown { text: what, subject, undo, .. } = mail.notice() else { return base_room };
+    let room = if matches!(undo, UndoRef::AlwaysFile { .. }) {
+        let avail = region.1 - 2.0 * left();
+        let cap = if f::touch() { avail } else { (region.1 - left() - RESERVE).max(avail.min(300.0)) };
+        WIDE_ACTION_WIDTH.min(cap).max(base_room)
+    } else {
+        base_room
+    };
     let waiting = mail.notices_waiting();
     let button = button_words(undo, what);
     let measure = |t: &str, f: rune::TextStyle| rune::text::measure(t, &[], f, None).0.ceil();
     let said = said_room(what).1.ceil();
     let subject = subject.as_deref().filter(|_| keeps_subject(room, what, waiting, button.is_some())).map_or(0.0, |s| 10.0 + measure(s, ty::CONTROL));
     let count = if waiting > 0 { 10.0 + 24.0 } else { 0.0 };
-    let action = button.map_or(14.0, |(words, key)| 10.0 + 10.0 + measure(words, weight(ty::CONTROL, 520.0)) + if key && !f::touch() { 8.0 + 22.0 + 6.0 } else { 10.0 } + 6.0);
+    let action = button.map_or(14.0, |(words, key)| 10.0 + 10.0 + measure(&words, weight(ty::CONTROL, 520.0)) + if key && !f::touch() { 8.0 + 22.0 + 6.0 } else { 10.0 } + 6.0);
     let content = 14.0 + 15.0 + 10.0 + said + subject + count + action;
     content.ceil().clamp(MIN_WIDTH.min(room), room)
 }
@@ -150,6 +161,7 @@ pub fn action_key(mail: &Mail) -> Option<&'static str> {
         UndoRef::Allow(_) => Some("allow-changes"),
         UndoRef::Retry(_) => Some("notice-retry"),
         UndoRef::SignIn(_) => Some("notice-sign-in"),
+        UndoRef::AlwaysFile { .. } => Some("notice-always-file"),
         UndoRef::None | UndoRef::Elsewhere { .. } => None,
     }
 }
@@ -274,6 +286,25 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
             Some(button::<S>(k, "notice-sign-in", "Sign in again", None, move |s: &mut S, tx: &mut Tx| {
                 s.send(Event::DismissNotice, tx);
                 s.account(crate::accounts::Action::SignInAgain(account.clone()), tx);
+            }))
+        }
+        UndoRef::AlwaysFile { key, bucket, section, sender, label } => {
+            let key = key.clone();
+            let bucket = *bucket;
+            let section = *section;
+            let label = label.clone();
+            let words = format!("Always file {sender} here");
+            Some(button::<S>(k, "notice-always-file", &words, None, move |s: &mut S, tx: &mut Tx| {
+                s.send(Event::DismissNotice, tx);
+                s.send(
+                    Event::AlwaysFileSender {
+                        key: key.clone(),
+                        bucket,
+                        section,
+                        label: label.clone(),
+                    },
+                    tx,
+                );
             }))
         }
         UndoRef::None | UndoRef::Elsewhere { .. } => None,

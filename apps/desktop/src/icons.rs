@@ -283,3 +283,10 @@ pub static ALL_MAIL: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="2" y="4.25" width="12" height="9" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M3 5.25L8 8.75L13 5.25M4.25 2.25H11.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// Clean 4-point sparkle star: inline AI "Write from notes" composer helper.
+pub static SPARKLE: Icon = Icon {
+    name: "inbox-sparkle",
+    view: 16.0,
+    body: r#"<path d="M8 1.5L9.45 6.55L14.5 8L9.45 9.45L8 14.5L6.55 9.45L1.5 8L6.55 6.55Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
+};

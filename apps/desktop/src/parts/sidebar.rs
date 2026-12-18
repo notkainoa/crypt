@@ -26,6 +26,9 @@ thread_local! {
     /// last put it: rows dragged from the list find their target here (a handler can't read
     /// layout).
     static NAV_RECTS: std::cell::RefCell<std::collections::HashMap<usize, [f32; 4]>> = Default::default();
+    /// Screen bounds of Aplos sidebar bucket rows (`Receipts & Records`, `Newsletters`, `Everything Else`)
+    /// so dragged conversation rows can drop directly onto a bucket and trigger `Event::MoveTriage`.
+    static BUCKET_RECTS: std::cell::RefCell<std::collections::HashMap<SidebarBucket, [f32; 4]>> = Default::default();
     /// The sidebar is open in this frame (set where a layout draws it): with it closed, clipped
     /// to nothing or another layout's, its rows' last places are no targets.
     static SIDEBAR_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -47,6 +50,14 @@ pub fn entry_at(at: [f32; 2]) -> Option<usize> {
         return None;
     }
     NAV_RECTS.with_borrow(|m| m.iter().find(|(_, [x, y, w, h])| at[0] >= *x && at[0] < x + w && at[1] >= *y && at[1] < y + h).map(|(n, _)| *n))
+}
+
+/// The Aplos sidebar bucket whose row is under `at` (window points), for drag-to-bucket triage moves.
+pub fn bucket_at(at: [f32; 2]) -> Option<SidebarBucket> {
+    if !SIDEBAR_SHOWN.with(std::cell::Cell::get) {
+        return None;
+    }
+    BUCKET_RECTS.with_borrow(|m| m.iter().find(|(_, [x, y, w, h])| at[0] >= *x && at[0] < x + w && at[1] >= *y && at[1] < y + h).map(|(b, _)| *b))
 }
 
 /// A sidebar row's height.
@@ -182,6 +193,7 @@ fn place_row<S: Host>(
     let lead = icon(glyph_icon, 16.0).color(if current { i.text } else { i.muted });
     let trailing = trailing_slot(k, unread, strong, chord);
     let a11y_label = if unread > 0 { format!("{label}, {unread} unread") } else { label.to_owned() };
+    let bucket_for_drop = scope.as_ref().and_then(dir::bucket_of);
     let mut r = nav_row(k, key.to_owned(), lead, label, current, trailing).label(a11y_label);
     r = r.on_press_tx(move |s: &mut S, tx: &mut Tx| {
         let open = matches!(s.mail().overlay(), crate::mail::Overlay::Switcher { .. });
@@ -197,7 +209,20 @@ fn place_row<S: Host>(
             s.send(ev, tx);
         }
     });
-    style_nav_row(k, r, current && !switcher_open, current && switcher_open)
+    let mut styled = style_nav_row(k, r, current && !switcher_open, current && switcher_open);
+    if let Some(bucket) = bucket_for_drop {
+        styled = styled.on_layout_tx(move |_s: &mut S, rect, tx: &mut Tx| {
+            BUCKET_RECTS.with_borrow_mut(|m| m.insert(bucket, rect));
+            tx.live_only();
+        });
+        if let Some(d) = mail.row_drag()
+            && !current
+            && bucket_at(d.at) == Some(bucket)
+        {
+            styled = styled.fill(i.selection);
+        }
+    }
+    styled
 }
 
 /// Whether an entry is where the list is: the inbox row also stands for a lone account's inbox.

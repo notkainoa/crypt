@@ -155,13 +155,14 @@ pub fn summary_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, searching: bool)
     s.triage.as_ref()?.short_summary.as_deref().map(str::trim).filter(|w| !w.is_empty())
 }
 
-/// A row's lead (`summary_of`): the summary first where the engine treats the mail as a line or
-/// a brief; a conversation read in full, or one that lives in a bucket, keeps its subject first.
+/// A row's lead (`summary_of`): whenever `ai_row_summaries` is enabled and a triaged row has a
+/// verified non-empty one-line summary, ALWAYS lead with `Lead::Summary(words)` regardless of
+/// `Treatment` (`Full`, `Hidden`, `Brief`, `Line`). Falls back to `Lead::Subject` only for
+/// untriaged, search, sent, or impostor rows, or when `ai_row_summaries` is off.
 pub fn lead_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, searching: bool) -> Lead<'a> {
-    let Some(words) = summary_of(mail, s, searching) else { return Lead::Subject { summary: None } };
-    match s.triage.as_ref().map(|r| r.treatment) {
-        Some(inbox_api::Treatment::Line | inbox_api::Treatment::Brief) => Lead::Summary(words),
-        _ => Lead::Subject { summary: Some(words) },
+    match summary_of(mail, s, searching) {
+        Some(words) => Lead::Summary(words),
+        None => Lead::Subject { summary: None },
     }
 }
 
@@ -365,5 +366,95 @@ mod tests {
         assert_eq!(column::row_height(Density::Default, true), 56.0);
         assert_eq!(column::row_height(Density::Roomy, true), 62.0);
         assert_eq!(split_row::row_height(Density::Default), 56.0);
+    }
+
+    fn summary_with_treatment(treatment: inbox_api::Treatment, short_summary: Option<&str>) -> Summary {
+        Summary {
+            key: inbox_api::Key::new("acct", "c1"),
+            facts: inbox_api::Card {
+                account: "acct".into(),
+                id: "c1".into(),
+                subject: "Original subject".into(),
+                sender: "Alex".into(),
+                sender_address: Some("alex@acme.com".into()),
+                preview: "Original preview".into(),
+                date: 1_700_000_000_000,
+                unread: true,
+                unread_count: 1,
+                messages: 1,
+                starred: false,
+                attachment: false,
+                draft: false,
+                invite: false,
+                team: false,
+                category: String::new(),
+                basis: String::new(),
+                arrived_at: None,
+            },
+            participants: "Alex".into(),
+            people: vec![inbox_api::Participant {
+                name: "Alex".into(),
+                address: Some("alex@acme.com".into()),
+                me: false,
+                sender: true,
+            }],
+            lead: "Original preview".into(),
+            mailboxes: vec!["inbox".into()],
+            fresh: false,
+            impostor: None,
+            signin: None,
+            pinned: false,
+            watched: false,
+            reply_all: false,
+            triage: Some(inbox_api::ThreadTriageRow {
+                treatment,
+                state: inbox_api::TriageState::Ready,
+                short_summary: short_summary.map(str::to_owned),
+                triage_rev: 1,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn lead_of_leads_with_summary_for_all_treatments() {
+        let mut settings = inbox_core::Settings::default();
+        settings.ai_row_summaries = true;
+        let mail = crate::mail::Mail::new(settings, inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+
+        for treatment in [
+            inbox_api::Treatment::Full,
+            inbox_api::Treatment::Hidden,
+            inbox_api::Treatment::Brief,
+            inbox_api::Treatment::Line,
+        ] {
+            let s = summary_with_treatment(treatment, Some("Invoice $42.10 due Friday"));
+            assert_eq!(
+                lead_of(&mail, &s, false),
+                Lead::Summary("Invoice $42.10 due Friday"),
+                "treatment {treatment:?} should lead with AI 1-line summary"
+            );
+        }
+
+        // Search results and impostors fall back to Subject.
+        let s = summary_with_treatment(inbox_api::Treatment::Full, Some("Invoice $42.10 due Friday"));
+        assert_eq!(lead_of(&mail, &s, true), Lead::Subject { summary: None });
+
+        let mut impostor = s.clone();
+        impostor.impostor = Some(inbox_api::Impostor::Lookalike {
+            domain: "evil.test".into(),
+            like: "paypal.com".into(),
+        });
+        assert_eq!(lead_of(&mail, &impostor, false), Lead::Subject { summary: None });
+
+        // Untriaged / empty summaries fall back to Subject.
+        let empty = summary_with_treatment(inbox_api::Treatment::Full, Some("   "));
+        assert_eq!(lead_of(&mail, &empty, false), Lead::Subject { summary: None });
+
+        // Turning ai_row_summaries off falls back to Subject.
+        let mut off_settings = inbox_core::Settings::default();
+        off_settings.ai_row_summaries = false;
+        let mail_off = crate::mail::Mail::new(off_settings, inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+        assert_eq!(lead_of(&mail_off, &s, false), Lead::Subject { summary: None });
     }
 }

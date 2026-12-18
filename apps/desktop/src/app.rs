@@ -121,6 +121,8 @@ pub struct App {
     ai_applied_draft_rev: u64,
     /// Last `mail.ai.config_rev` synced into `mail.ai_base_url_input`.
     ai_synced_config_rev: u64,
+    /// Last saved `personal_context` synced into `mail.ai_personal_context`.
+    ai_synced_personal_context: String,
     /// Last `mail.ai.key_saved_rev` that cleared & collapsed the API key editor.
     ai_synced_key_saved_rev: u64,
     /// Effects that need a frame's Tx, taken when there was none (`App::run`).
@@ -439,6 +441,7 @@ impl App {
             unified_chat: TextEdit::new(""),
             ai_applied_draft_rev: 0,
             ai_synced_config_rev: 0,
+            ai_synced_personal_context: String::new(),
             ai_synced_key_saved_rev: 0,
             deferred: Vec::new(),
             reader_place: None,
@@ -3758,7 +3761,7 @@ impl App {
     /// in to.
     #[cfg(not(target_arch = "wasm32"))]
     fn still(&self) -> bool {
-        let undo = matches!(self.mail.notice(), Notice::Shown { undo, .. } if !matches!(undo, UndoRef::None | UndoRef::GoOn(_)));
+        let undo = matches!(self.mail.notice(), Notice::Shown { undo, .. } if !matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::AlwaysFile { .. }));
         self.pending.is_empty() && self.parted.is_empty() && self.mail.idle() && !self.mail.actions_on_the_way() && !undo && self.composer.outbox.quiet() && !self.accounts.form.busy()
     }
 
@@ -3863,6 +3866,8 @@ impl App {
                         | crate::mail::ai_state::AiReq::Retriage { .. }
                         | crate::mail::ai_state::AiReq::KeySet { .. }
                         | crate::mail::ai_state::AiReq::ChatSend(_)
+                        | crate::mail::ai_state::AiReq::ComposeFromNotes { .. }
+                        | crate::mail::ai_state::AiReq::DeleteRule { .. }
                 )
         )
     }
@@ -5368,6 +5373,25 @@ impl Host for App {
             let here = crate::mail::links::here(&self.html, &self.mail, at.as_deref());
             self.mail.set_links(here);
         }
+        // Record searched/opened threads in `Last searched` whenever search or unified sidebar
+        // search has an active query.
+        let search_active = self.mail.finder().is_some()
+            || (self.mail.unified_chat.open && !self.unified_search.text.trim().is_empty());
+        if search_active {
+            let opened_key = match &event {
+                Event::Activate(crate::mail::Item::Thread(k))
+                | Event::SplitShow(k)
+                | Event::ActivateNewest(k) => Some(k.clone()),
+                Event::OpenCursor => match self.mail.cursor() {
+                    Some(crate::mail::Item::Thread(k)) => Some(k),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(key) = opened_key {
+                self.record_recent_search_for_thread(&key);
+            }
+        }
         // Aplos AI events handled directly on App (Unified Sidebar, suggested actions).
         match event {
             Event::OpenUnifiedSearch => {
@@ -5397,6 +5421,22 @@ impl Host for App {
             }
             Event::RetriageThread(key) => {
                 self.retriage_thread_guarded(key, tx);
+                return;
+            }
+            Event::MoveTriage { key, bucket, section, label } => {
+                self.move_triage_thread(key, bucket, section, label, Some(tx));
+                self.pump();
+                tx.wake_at(tx.clock());
+                return;
+            }
+            Event::AlwaysFileSender { key, bucket, section, label } => {
+                self.always_file_sender(key, bucket, section, label, Some(tx));
+                self.pump();
+                tx.wake_at(tx.clock());
+                return;
+            }
+            Event::ComposeFromNotes { tone } => {
+                self.compose_from_notes(tone, tx);
                 return;
             }
             _ => {}
@@ -6244,16 +6284,17 @@ impl Host for App {
 }
 
 impl App {
-    /// Hydrates AI settings, status, and chat sessions on engine startup / server switch.
+    /// Hydrates AI settings, status, recent searches, and chat sessions on engine startup / server switch.
     fn ask_ai_startup(&mut self) {
         use crate::mail::ai_state::AiReq;
         self.mail.ai.ask(AiReq::Subscribe);
         self.mail.ai.ask(AiReq::ConfigGet);
         self.mail.ai.ask(AiReq::Status);
         self.mail.ai.ask(AiReq::ChatSessions);
+        self.mail.ai.ask(AiReq::RecentSearches);
     }
 
-    /// Hydrates AI config, live triage status, and provider models on entering `Section::Ai`.
+    /// Hydrates AI config, live triage status, learned rules, and provider models on entering `Section::Ai`.
     fn enter_ai_settings(&mut self) {
         use crate::mail::ai_state::AiReq;
         let provider = self
@@ -6264,6 +6305,7 @@ impl App {
             .map_or(inbox_api::AiProviderId::default(), |c| c.provider);
         self.mail.ai.ask(AiReq::ConfigGet);
         self.mail.ai.ask(AiReq::Status);
+        self.mail.ai.ask(AiReq::ListRules);
         self.mail.ai.ask(AiReq::FetchModels { provider, force_refresh: false });
         self.pump();
     }
@@ -6286,7 +6328,14 @@ impl App {
             self.run(fx, Some(tx));
             return;
         }
-        self.mail.ai.ask(AiReq::RunInbox { mode });
+        let scope = Some(
+            self.mail
+                .ai
+                .config
+                .as_ref()
+                .map_or(inbox_api::TriageCatchupScope::default(), |c| c.catchup_scope),
+        );
+        self.mail.ai.ask(AiReq::RunInbox { mode, scope });
         self.pump();
         tx.wake_at(tx.clock());
     }
@@ -6421,6 +6470,15 @@ impl App {
                 if self.mail.ai_base_url_input.text != target {
                     self.mail.ai_base_url_input = TextEdit::new(target);
                 }
+                let ctx_target = cfg.personal_context.as_str();
+                if ctx_target != self.ai_synced_personal_context {
+                    let untouched = self.mail.ai_personal_context.text == self.ai_synced_personal_context
+                        || self.mail.ai_personal_context.text.trim().is_empty();
+                    self.ai_synced_personal_context = ctx_target.to_owned();
+                    if untouched || !self.mail.ai_personal_context.focused {
+                        self.mail.ai_personal_context = TextEdit::new(ctx_target);
+                    }
+                }
             }
             changed = true;
         }
@@ -6516,6 +6574,11 @@ impl App {
                 self.mail.ai.ask(AiReq::ChatSend(req));
                 changed = true;
             }
+        }
+
+        if let Some(ai_draft) = self.mail.ai.compose_notes_result.take() {
+            self.apply_compose_notes_result(ai_draft);
+            changed = true;
         }
 
         if self.mail.ai.draft.is_some()

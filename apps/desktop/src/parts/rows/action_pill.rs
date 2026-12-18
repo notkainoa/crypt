@@ -189,7 +189,7 @@ pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
         return Plan::default();
     }
     let ai = mail.settings().ai_row_actions;
-    let mut offered: Vec<&SuggestedAction> = Vec::new();
+    let mut offered: Vec<SuggestedAction> = Vec::new();
     if ai && says(t) && let Some(r) = &t.triage {
         offered = r
             .row_actions
@@ -200,8 +200,27 @@ pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
                     && a.confirm != ConfirmationPolicy::Blocked
                     && matches!(a.slot, ActionSlot::RowPrimary | ActionSlot::RowSecondary)
             })
-            // A code on the clipboard is the sign-in pill's, not twice.
+            .cloned()
             .collect();
+        // Ensure overdue Waiting-on threads always offer a 1-click "Follow up" bump pill.
+        let has_followup = offered.iter().any(|a| {
+            matches!(a.kind, ActionKind::FollowUp | ActionKind::AiDraftReply)
+                || a.label.eq_ignore_ascii_case("Follow up")
+        });
+        if r.waiting_overdue
+            && !has_followup
+            && !mail.ai.is_action_in_flight(&t.key, "waiting-followup")
+        {
+            let mut bump = SuggestedAction::new(
+                "waiting-followup",
+                ActionKind::AiDraftReply,
+                ActionSlot::RowPrimary,
+                "Follow up",
+            );
+            bump.emphasis = ActionEmphasis::Primary;
+            bump.detail = Some("Draft a polite, concise follow-up bump".to_owned());
+            offered.insert(0, bump);
+        }
     }
     let sign_in = sign_in_pill(mail, t);
     let mut pills: Vec<Pill> = Vec::new();
@@ -209,12 +228,12 @@ pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
     let primary_at = offered.iter().position(|a| a.slot == ActionSlot::RowPrimary).or_else(|| offered.iter().position(|a| a.emphasis == ActionEmphasis::Primary)).unwrap_or(0);
     if let Some(sign) = sign_in {
         pills.push(sign);
-        if let Some(second) = offered.iter().enumerate().find(|(_, a)| a.kind != ActionKind::CopyCode).map(|(_, a)| *a) {
+        if let Some(second) = offered.iter().find(|a| a.kind != ActionKind::CopyCode) {
             pills.insert(0, suggested_pill(second, false));
         }
     } else if !offered.is_empty() {
-        let primary = offered[primary_at];
-        if let Some(second) = offered.iter().enumerate().find(|(n, _)| *n != primary_at).map(|(_, a)| *a) {
+        let primary = &offered[primary_at];
+        if let Some(second) = offered.iter().enumerate().find(|(n, _)| *n != primary_at).map(|(_, a)| a) {
             pills.push(suggested_pill(second, false));
         }
         pills.push(suggested_pill(primary, true));
@@ -313,7 +332,7 @@ pub fn stamp(t: &Summary) -> u64 {
 /// `stamp` of a row's triage itself.
 pub fn stamp_row(r: &inbox_api::ThreadTriageRow) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (r.triage_rev, r.state.slug(), r.treatment.slug(), &r.short_summary, r.due_date_ms, r.due_date_only, r.awaiting_reply).hash(&mut h);
+    (r.triage_rev, r.state.slug(), r.treatment.slug(), &r.short_summary, r.due_date_ms, r.due_date_only, r.awaiting_reply, r.waiting_overdue).hash(&mut h);
     for a in &r.row_actions {
         (&a.id, &a.label, a.slot as u8, a.executed, a.dismissed).hash(&mut h);
     }
