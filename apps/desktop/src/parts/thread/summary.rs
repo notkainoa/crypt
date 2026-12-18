@@ -11,7 +11,7 @@
 //! - Late-arriving summaries never auto-flip an already-opened Full thread.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use inbox_api::{
@@ -25,8 +25,8 @@ use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::{
-    CARD_PAD, CARD_R, MESSAGE_PAD, SHELL, SPACE, bleed, card_hover, card_ink, card_pad, file_name,
-    file_size, kind, reach_width, sender_name,
+    CARD_R, SHELL, SPACE, bleed, card_hover, card_ink, card_pad, file_name, file_size, kind,
+    reach_width, sender_name,
 };
 use crate::host::Host;
 use crate::layout::ReaderLook;
@@ -34,13 +34,20 @@ use crate::mail::quote;
 use crate::mail::smart::Act as SmartAct;
 use crate::mail::{Event, Mail, files, key_str};
 use crate::parts::{glance, tooltip};
-use crate::theme::{self, reading, ty, weight};
+use crate::theme::{self, ty, weight};
 
-/// Calm horizontal lines icon for the summary header (never sparkles).
+/// Calm horizontal lines icon for the collapsed summary strip (never sparkles).
 pub static SUMMARY_LINES: Icon = Icon {
     name: "inbox-summary-lines",
     view: 16.0,
     body: r#"<path d="M2.5 4.25H13.5M2.5 8H10.5M2.5 11.75H12" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// Quiet external link arrow for hero action chips (`Track package`, etc.).
+static EXTERNAL_ARROW: Icon = Icon {
+    name: "inbox-summary-external",
+    view: 16.0,
+    body: r#"<path d="M5.5 3.5H12.5V10.5M12.25 3.75L4 12" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// Per-thread reader view choice.
@@ -51,7 +58,6 @@ pub enum ViewMode {
 }
 
 const MAX_OVERRIDES: usize = 256;
-const MAX_WHY_OPEN: usize = 64;
 const MAX_SWAPS: usize = 64;
 const MAX_HEIGHTS: usize = 128;
 
@@ -60,7 +66,7 @@ pub const STRIP_H: f32 = 34.0;
 /// Duration of the smooth two-card swap animation between Summary and Full.
 pub const SWAP_DURATION: Duration = Duration::from_millis(240);
 /// Default expanded height fallback when a card hasn't been laid out yet.
-const DEFAULT_SUMMARY_H: f32 = 220.0;
+const DEFAULT_SUMMARY_H: f32 = 128.0;
 const DEFAULT_FULL_H: f32 = 340.0;
 const MAX_ANIMATED_FULL_H: f32 = 560.0;
 
@@ -86,9 +92,7 @@ thread_local! {
     static SWAP_FRAME: Cell<u64> = const { Cell::new(0) };
     /// Last measured expanded heights `(summary_h, full_h)` per thread for smooth height interpolation.
     static CARD_HEIGHTS: RefCell<HashMap<String, (Option<f32>, Option<f32>)>> = RefCell::new(HashMap::new());
-    /// Threads with `"Why it's here"` disclosure expanded.
-    static WHY_OPEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// Monotonic revision bumped on mode/disclosure/animation changes (hashed into `messages_v`).
+    /// Monotonic revision bumped on mode/animation changes (hashed into `messages_v`).
     static MODE_REV: Cell<u64> = const { Cell::new(1) };
     /// Pending `"see_full"` signal keys for Wave C to flush via `AiReq::Signal`.
     static SEE_FULL_SIGNALS: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
@@ -422,24 +426,6 @@ pub fn is_summary(mail: &Mail, key: &Key, show_composer: bool) -> bool {
     })
 }
 
-fn is_why_open(key: &Key) -> bool {
-    let ks = key_str(key);
-    WHY_OPEN.with_borrow(|s| s.contains(&ks))
-}
-
-fn toggle_why(key: &Key) {
-    let ks = key_str(key);
-    WHY_OPEN.with_borrow_mut(|s| {
-        if !s.remove(&ks) {
-            if s.len() >= MAX_WHY_OPEN {
-                s.clear();
-            }
-            s.insert(ks);
-        }
-    });
-    bump_rev();
-}
-
 /// Formats a calm, understated triage provenance badge from `state`, `model`, and `decided_by`.
 pub fn format_provenance(triage: &ThreadTriage) -> Option<String> {
     if triage.row.state == TriageState::Stale {
@@ -482,7 +468,31 @@ pub fn format_provenance(triage: &ThreadTriage) -> Option<String> {
     }
 }
 
-/// Formats the due-date pill label in the Summary card header.
+/// Formats the due-date badge value (`"Today"`, `"Tomorrow"`, `"Thu"`, or `"Jan 5"`).
+/// When `due_date_only` is true, renders strictly from the UTC civil day with zero timezone shift
+/// and never fabricates a synthetic clock time.
+pub fn format_due_chip_value(due_ms: i64, due_date_only: bool, clock: &LocalClock) -> String {
+    if due_date_only {
+        const DAY_MS: i64 = 86_400_000;
+        const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let today_days = (clock.now_ms + i64::from(clock.offset_s) * 1000).div_euclid(DAY_MS);
+        let due_days = due_ms.div_euclid(DAY_MS);
+        match due_days - today_days {
+            0 => "Today".to_owned(),
+            1 => "Tomorrow".to_owned(),
+            2..=6 => {
+                // 1970-01-01 was Thursday (4).
+                let dow = (due_days + 4).rem_euclid(7) as usize;
+                SHORT_DAYS[dow].to_owned()
+            }
+            _ => format_date_only_utc(due_ms),
+        }
+    } else {
+        clock.when(due_ms)
+    }
+}
+
+/// Formats the due-date pill label (`"Due Jan 5"` when `due_date_only`, else `"Due <when>"`).
 /// When `due_date_only` is true, renders the UTC civil date (`"Due Jan 5"`) with zero timezone
 /// shift and no synthetic clock time.
 pub fn format_due_badge(due_ms: i64, due_date_only: bool, clock: &LocalClock) -> String {
@@ -1015,25 +1025,53 @@ pub fn fact_duplicated_by_hero(fact: &SummaryFact, hero: &HeroFact, clock: &Loca
 
 fn hero_action_button<S: Host>(k: &Kit, btn: HeroButton) -> El {
     let i = theme::ink(k.dark);
+    let glyph = match btn.act {
+        SmartAct::Open(_) => &EXTERNAL_ARROW,
+        _ => &glance::COPY,
+    };
     let event = Event::Glance(btn.act);
-    k.interactive(
-        row()
-            .key(btn.key.to_owned())
-            .role("button")
-            .label(btn.spoken)
-            .h(28.0)
-            .px(8.0)
-            .center_y()
-            .radius(7.0)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(btn.label).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)),
-    )
+    let chip = row()
+        .key(btn.key.to_owned())
+        .role("button")
+        .label(btn.spoken)
+        .h(26.0)
+        .px(9.0)
+        .gap(6.0)
+        .center_y()
+        .radius(theme::craft::CELL)
+        .fill(i.well)
+        .border(1.0, i.rule)
+        .hover(card_hover(k.dark))
+        .press(i.pressed)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(glyph, 12.0).color(i.muted).a11y_hidden())
+        .child(text(btn.label).font(weight(ty::META, 520.0)).color(i.text).a11y_hidden())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
+    k.interactive(theme::craft::press(chip))
 }
 
+fn due_well_chip(k: &Kit, label: Option<&str>, value: String) -> El {
+    let i = theme::ink(k.dark);
+    let mut chip = row()
+        .key("summary-due")
+        .h(22.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .shrink()
+        .radius(6.0)
+        .fill(i.well)
+        .border(1.0, i.rule);
+    if let Some(lbl) = label {
+        chip = chip.child(text(lbl).font(ty::META).color(i.faint));
+    }
+    chip.child(text(value).font(weight(ty::META, 520.0)).color(i.text))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hero_fact_block<S: Host>(
     k: &Kit,
     mail: &Mail,
@@ -1042,6 +1080,8 @@ fn hero_fact_block<S: Host>(
     triage: &ThreadTriage,
     hero: &HeroFact,
     look: ReaderLook,
+    due_chip: Option<El>,
+    file_chips: Vec<El>,
 ) -> El {
     let i = theme::ink(k.dark);
     let code_st = if matches!(hero, HeroFact::Code { .. }) {
@@ -1049,24 +1089,61 @@ fn hero_fact_block<S: Host>(
     } else {
         CodeStatus { fresh: true, expiry_note: None }
     };
-    let hd = build_hero_display(hero, key, mail.clock(), &code_st);
+    let mut hd = build_hero_display(hero, key, mail.clock(), &code_st);
+    // Avoid duplicating "Due ..." in the quiet metadata line when the top-right Due chip shows it.
+    if due_chip.is_some()
+        && let HeroFact::Total { kind: HeroTotalKind::Invoice, reference, .. } = hero
+    {
+        hd.quiet = reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| format!("Invoice {r}"))
+            .into_iter()
+            .collect();
+    }
     let title_font = weight(look.body, 600.0);
     let title_font = if hd.is_code {
         title_font.features("'tnum' 1")
     } else {
         title_font
     };
-    let buttons = (!hd.buttons.is_empty()).then(|| {
+
+    let mut chip_items: Vec<El> = hd
+        .buttons
+        .into_iter()
+        .take(2)
+        .map(|b| hero_action_button::<S>(k, b))
+        .collect();
+    chip_items.extend(file_chips);
+    let chips_row = (!chip_items.is_empty()).then(|| {
         row()
             .key("summary-hero-buttons")
             .w_full()
-            .gap(4.0)
-            .ml(-8.0)
-            .pt(4.0)
+            .gap(6.0)
+            .pt(8.0)
             .center_y()
             .flex_wrap()
-            .children(hd.buttons.into_iter().take(2).map(|b| hero_action_button::<S>(k, b)))
+            .children(chip_items)
     });
+
+    let title_row = row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(
+            text(hd.title)
+                .key("summary-hero-title")
+                .font(title_font)
+                .color(if hd.muted_expired { i.faint } else { i.text })
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .selectable(true)
+                .selection_color(k.selection()),
+        )
+        .children(due_chip);
 
     row()
         .key("summary-hero")
@@ -1091,16 +1168,7 @@ fn hero_fact_block<S: Host>(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .child(
-                    text(hd.title)
-                        .key("summary-hero-title")
-                        .font(title_font)
-                        .color(if hd.muted_expired { i.faint } else { i.text })
-                        .wrap()
-                        .w_full()
-                        .selectable(true)
-                        .selection_color(k.selection()),
-                )
+                .child(title_row)
                 .children(hd.lines.into_iter().enumerate().map(|(n, l)| {
                     text(l)
                         .key(format!("summary-hero-line-{n}"))
@@ -1117,7 +1185,7 @@ fn hero_fact_block<S: Host>(
                         .wrap()
                         .w_full()
                 }))
-                .children(buttons),
+                .children(chips_row),
         )
 }
 
@@ -1479,21 +1547,17 @@ pub fn collect_thread_files<'a>(page: &'a ReaderPage) -> Vec<(&'a str, &'a inbox
     out
 }
 
-/// Compact `.flex_wrap()` attachment strip for Summary mode.
-fn files_in_thread_strip<S: Host>(k: &Kit, page: &ReaderPage) -> Option<El> {
+/// Real attachment filename chips in Concept D's dark well-chip style (merged directly into the
+/// card's bottom chip row with no extra "Files in thread" heading label).
+fn file_well_chips<S: Host>(k: &Kit, page: &ReaderPage) -> Vec<El> {
     let thread_files = collect_thread_files(page);
     if thread_files.is_empty() {
-        return None;
+        return Vec::new();
     }
     let i = theme::ink(k.dark);
     let total = thread_files.len();
-    let shown = total.min(8);
-    let mut pills = row()
-        .key("summary-files-row")
-        .w_full()
-        .gap(6.0)
-        .flex_wrap()
-        .center_y();
+    let shown = total.min(6);
+    let mut chips = Vec::with_capacity(shown + 1);
     for (msg_id, a) in thread_files.into_iter().take(shown) {
         let name = file_name(&a.name, a.original_name.as_deref());
         let (_, glyph) = kind(&a.mime, &a.name);
@@ -1509,11 +1573,11 @@ fn files_in_thread_strip<S: Host>(k: &Kit, page: &ReaderPage) -> Option<El> {
             .role("button")
             .label(format!("Open {name}, {size}"))
             .help(tooltip::unless_touch(format!("{name} · {size}")))
-            .h(28.0)
-            .px(8.0)
+            .h(26.0)
+            .px(9.0)
             .gap(6.0)
             .center_y()
-            .max_w(240.0)
+            .max_w(250.0)
             .radius(theme::craft::CELL)
             .fill(i.well)
             .border(1.0, i.rule)
@@ -1523,10 +1587,10 @@ fn files_in_thread_strip<S: Host>(k: &Kit, page: &ReaderPage) -> Option<El> {
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(icon(glyph, 13.0).color(i.muted).a11y_hidden())
+            .child(icon(glyph, 12.0).color(i.muted).a11y_hidden())
             .child(
                 text(name)
-                    .font(ty::META)
+                    .font(weight(ty::META, 520.0))
                     .color(i.text)
                     .truncate()
                     .shrink()
@@ -1537,23 +1601,16 @@ fn files_in_thread_strip<S: Host>(k: &Kit, page: &ReaderPage) -> Option<El> {
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 s.send(Event::OpenFile(mid.clone(), pid.clone()), tx);
             });
-        pills = pills.child(k.interactive(theme::craft::press(pill)));
+        chips.push(k.interactive(theme::craft::press(pill)));
     }
     if total > shown {
-        pills = pills.child(
+        chips.push(
             text(format!("+{} more", total - shown))
                 .font(ty::META)
                 .color(i.faint),
         );
     }
-    Some(
-        col()
-            .key("summary-files")
-            .w_full()
-            .gap(6.0)
-            .child(text("Files in thread").font(ty::META).color(i.faint))
-            .child(pills),
-    )
+    chips
 }
 
 /// Human-friendly explanation for `"Why it's here"`.
@@ -1581,7 +1638,12 @@ pub fn format_why_explanation(triage: &ThreadTriage) -> String {
 }
 
 /// Builds the inner body of `summary_card` (shared by steady-state `summary_card` and
-/// `animated_summary_slot`).
+/// `animated_summary_slot`):
+/// - Zero noisy chrome (no "Summary" header, no "Triaged · Demo" badge, no "Why it's here",
+///   no separate "Open questions" or redundant human "Facts" table).
+/// - Consistent top-right dark well-chip for due dates across every card shape.
+/// - Structured Hero layout (Concept A) with dark well-chips & real attachment filenames (Concept D).
+/// - Adaptive monochrome bullets (V2) for multi-ask human mail, clean 1-sentence prose for single asks.
 fn summary_card_body<S: Host>(
     k: &Kit,
     mail: &Mail,
@@ -1592,63 +1654,71 @@ fn summary_card_body<S: Host>(
 ) -> El {
     let i = theme::ink(k.dark);
     let summary = triage.summary.as_ref();
-    let narrow = look.measure < reading::NARROW;
+    let clock = mail.clock();
 
-    // 1. Header row: quiet lines glyph + "Summary" + optional due-date badge + provenance badge.
-    let mut head = row()
-        .key("summary-head")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(icon(&SUMMARY_LINES, 14.0).color(i.muted).a11y_hidden())
-        .child(text("Summary").font(weight(ty::META, 600.0)).color(i.muted));
-    if let Some(due_ms) = triage.row.due_date_ms {
-        let due_words = format_due_badge(due_ms, triage.row.due_date_only, mail.clock());
-        head = head.child(
-            row()
-                .key("summary-due")
-                .h(20.0)
-                .px(8.0)
-                .center_y()
-                .min_w(0.0)
-                .shrink()
-                .radius(theme::craft::KEYCAP)
-                .fill(i.well)
-                .border(1.0, i.rule)
-                .child(text(due_words).font(ty::META).color(i.text).truncate().shrink().min_w(0.0)),
-        );
-    }
-    head = head.child(el().grow(1.0).min_w(0.0).a11y_hidden());
-    if let Some(prov) = format_provenance(triage) {
-        let mut badge = row()
-            .key("summary-provenance")
-            .h(20.0)
-            .px(7.0)
-            .center_y()
-            .min_w(0.0)
-            .shrink()
-            .radius(theme::craft::KEYCAP)
-            .fill(i.well)
-            .border(1.0, i.rule)
-            .child(text(prov).font(ty::META).color(i.faint).truncate().shrink().min_w(0.0));
-        if let Some(model) = triage.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            badge = badge.help(tooltip::unless_touch(format!("Model: {model}")));
-        }
-        head = head.child(badge);
+    // Consistent top-right Due well-chip: prefers `triage.row.due_date_ms`, falling back to
+    // `HeroFact::Total` invoice due date when absent.
+    let due_chip = triage
+        .row
+        .due_date_ms
+        .map(|ms| format_due_chip_value(ms, triage.row.due_date_only, clock))
+        .or_else(|| {
+            summary.and_then(|s| match s.hero.as_ref() {
+                Some(HeroFact::Total { kind: HeroTotalKind::Invoice, due: Some(w), .. }) => {
+                    Some(format_due_chip_value(w.ms, w.date_only, clock))
+                }
+                _ => None,
+            })
+        })
+        .map(|val| due_well_chip(k, Some("Due"), val));
+
+    let file_chips = file_well_chips::<S>(k, page);
+
+    // 1. Structured Hero card (Invoice, 2FA Code, Flight, Package, Booking): Concept A layout
+    //    with Concept D well-chips (copy/track + real attachment filenames merged in one row).
+    if let Some(s) = summary
+        && let Some(hero) = s.hero.as_ref()
+    {
+        return col()
+            .key("summary-card-body")
+            .w_full()
+            .child(hero_fact_block::<S>(
+                k, mail, key, page, triage, hero, look, due_chip, file_chips,
+            ));
     }
 
-    let mut body = col().key("summary-card-body").w_full().gap(14.0).child(head);
+    let mut body = col().key("summary-card-body").w_full().gap(10.0);
 
-    // 2. Typed HeroFact block (0 ms deterministic fact above the lead prose) + lead takeaway prose.
+    // 2. Human email: adaptive monochrome bullets (when >= 2 distinct asks) or crisp prose lead,
+    //    with the consistent top-right Due well-chip anchored to the first line.
     if let Some(s) = summary {
-        if let Some(hero) = s.hero.as_ref() {
-            body = body.child(hero_fact_block::<S>(k, mail, key, page, triage, hero, look));
-        }
-
-        let lead = s.lead.trim().to_owned();
-        if !lead.is_empty() {
-            body = body.child(
+        let primary = if s.bullets.len() >= 2 {
+            let mut list = col().key("summary-bullets").grow(1.0).shrink().min_w(0.0).gap(8.0);
+            for (idx, item) in s.bullets.iter().enumerate().take(4) {
+                list = list.child(
+                    row()
+                        .key(format!("summary-bullet-{idx}"))
+                        .w_full()
+                        .gap(9.0)
+                        .items_start()
+                        .child(text("•").font(look.body).color(i.faint).a11y_hidden())
+                        .child(
+                            text(item.clone())
+                                .font(look.body)
+                                .color(i.text)
+                                .wrap()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .selectable(true)
+                                .selection_color(k.selection()),
+                        ),
+                );
+            }
+            Some(list)
+        } else {
+            let lead = s.lead.trim().to_owned();
+            (!lead.is_empty()).then(|| {
                 text(lead.clone())
                     .key("summary-lead")
                     .font(look.body)
@@ -1656,212 +1726,37 @@ fn summary_card_body<S: Host>(
                     .wrap()
                     .max_lines(6)
                     .help_when_truncated(lead)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
                     .selectable(true)
                     .selection_color(k.selection())
-                    .w_full(),
-            );
-        }
-
-        // 3. Key Facts grid (`SummaryFact`), deduplicated against `hero`.
-        let visible_facts: Vec<&SummaryFact> = s
-            .facts
-            .iter()
-            .filter(|f| {
-                s.hero
-                    .as_ref()
-                    .is_none_or(|h| !fact_duplicated_by_hero(f, h, mail.clock()))
             })
-            .take(8)
-            .collect();
-        if !visible_facts.is_empty() {
-            let label_w = if narrow { 96.0 } else { 120.0 };
-            let mut facts_col = col().key("summary-facts").w_full().gap(6.0);
-            for (idx, fact) in visible_facts.into_iter().enumerate() {
-                let val = fact.value.clone();
-                let copy_btn = fact.copyable.then(|| {
-                    let v = val.clone();
-                    let btn = row()
-                        .key(format!("summary-fact-copy-{idx}"))
-                        .role("button")
-                        .label(format!("Copy {}", fact.label))
-                        .help(tooltip::unless_touch(format!("Copy {}", fact.label)))
-                        .h(22.0)
-                        .px(7.0)
-                        .gap(4.0)
-                        .center_y()
-                        .radius(theme::craft::KEYCAP)
-                        .fill(i.well)
-                        .border(1.0, i.rule)
-                        .hover(card_hover(k.dark))
-                        .press(i.pressed)
-                        .focusable(true)
-                        .focus_ring(2.0, 1.0, i.accent)
-                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                        .cursor(rune::Cursor::Pointer)
-                        .child(icon(&glance::COPY, 11.0).color(i.muted).a11y_hidden())
-                        .child(text("Copy").font(ty::META).color(i.muted).a11y_hidden())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            s.send(Event::Glance(SmartAct::Copy(v.clone(), "Value")), tx);
-                        });
-                    k.interactive(theme::craft::press(btn))
-                });
-                let fact_row = row()
-                    .key(format!("summary-fact-{idx}"))
+        };
+
+        if let Some(content) = primary {
+            body = body.child(
+                row()
+                    .key("summary-primary")
                     .w_full()
-                    .gap(10.0)
+                    .gap(12.0)
                     .items_start()
-                    .child(
-                        text(fact.label.clone())
-                            .font(ty::META)
-                            .color(i.faint)
-                            .w(label_w)
-                            .shrink()
-                            .truncate()
-                            .help_when_truncated(fact.label.clone()),
-                    )
-                    .child(
-                        text(val)
-                            .font(look.body)
-                            .color(i.text)
-                            .wrap()
-                            .max_lines(3)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .selectable(true)
-                            .selection_color(k.selection()),
-                    )
-                    .children(copy_btn);
-                facts_col = facts_col.child(fact_row);
-            }
-            body = body.child(facts_col);
-        }
-
-        // 4. Open Questions list (when non-empty).
-        if !s.open_questions.is_empty() {
-            let mut q_col = col()
-                .key("summary-questions")
-                .w_full()
-                .gap(5.0)
-                .child(text("Open questions").font(ty::META).color(i.faint));
-            for (idx, q) in s.open_questions.iter().enumerate().take(6) {
-                q_col = q_col.child(
-                    row()
-                        .key(format!("summary-question-{idx}"))
-                        .w_full()
-                        .gap(8.0)
-                        .items_start()
-                        .child(text("•").font(ty::UI).color(i.muted).a11y_hidden())
-                        .child(
-                            text(q.clone())
-                                .font(ty::UI)
-                                .color(i.body)
-                                .wrap()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .selectable(true)
-                                .selection_color(k.selection()),
-                        ),
-                );
-            }
-            body = body.child(q_col);
-        }
-
-        // 5. Settled list (when non-empty).
-        if !s.settled.is_empty() {
-            let mut s_col = col()
-                .key("summary-settled")
-                .w_full()
-                .gap(5.0)
-                .child(text("Settled").font(ty::META).color(i.faint));
-            for (idx, item) in s.settled.iter().enumerate().take(6) {
-                s_col = s_col.child(
-                    row()
-                        .key(format!("summary-settled-{idx}"))
-                        .w_full()
-                        .gap(8.0)
-                        .items_start()
-                        .child(text("✓").font(ty::META).color(i.muted).a11y_hidden())
-                        .child(
-                            text(item.clone())
-                                .font(ty::UI)
-                                .color(i.muted)
-                                .wrap()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .selectable(true)
-                                .selection_color(k.selection()),
-                        ),
-                );
-            }
-            body = body.child(s_col);
+                    .child(content)
+                    .children(due_chip),
+            );
         }
     }
 
-    // 6. Files in thread strip (attachments are never hidden in Summary mode).
-    body = body.children(files_in_thread_strip::<S>(k, page));
-
-    // 7. Footer: "Why it's here" disclosure (the slim "See full email" card sits directly below).
-    let why_open = is_why_open(key);
-    let key_for_why = key.clone();
-    let why_btn = k.interactive(
-        row()
-            .key("summary-why-toggle")
-            .role("button")
-            .label("Why it's here")
-            .expanded(why_open)
-            .h(26.0)
-            .px(6.0)
-            .ml(-6.0)
-            .gap(4.0)
-            .center_y()
-            .radius(theme::craft::CELL)
-            .hover(card_hover(k.dark))
-            .press(i.pressed)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_group()
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text("Why it's here").font(ty::META).color(i.faint).group_color(i.muted).a11y_hidden())
-            .child(
-                icon(
-                    if why_open {
-                        &rune_kit::glyphs::CHEVRON_UP
-                    } else {
-                        &crate::icons::CHEVRON_DOWN
-                    },
-                    11.0,
-                )
-                .color(i.faint)
-                .group_color(i.muted)
-                .a11y_hidden(),
-            )
-            .on_press_tx(move |_s: &mut S, _tx: &mut Tx| {
-                toggle_why(&key_for_why);
-            }),
-    );
-
-    let foot_row = row()
-        .key("summary-foot")
-        .w_full()
-        .pt(4.0)
-        .gap(8.0)
-        .center_y()
-        .child(why_btn);
-    body = body.child(foot_row);
-
-    if why_open {
-        let why_line = format_why_explanation(triage);
+    // 3. Real attachment filename chips directly underneath (no divider bar, no extra heading).
+    if !file_chips.is_empty() {
         body = body.child(
-            text(why_line)
-                .key("summary-why-body")
-                .font(ty::META)
-                .color(i.muted)
-                .wrap()
-                .w_full(),
+            row()
+                .key("summary-files-row")
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .children(file_chips),
         );
     }
 
@@ -1889,8 +1784,7 @@ pub fn summary_card<S: Host>(
         .w(reach_width(look, reach))
         .ml(-reach)
         .px(card_pad(look, reach))
-        .pt(MESSAGE_PAD)
-        .pb(CARD_PAD)
+        .py(16.0)
         .mb(SPACE)
         .radius(CARD_R)
         .fill(card_ink(k.dark))
@@ -1955,8 +1849,7 @@ pub fn animated_summary_slot<S: Host>(
                 .key("summary-swap-body")
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
                 .px(pad)
-                .pt(MESSAGE_PAD)
-                .pb(CARD_PAD)
+                .py(16.0)
                 .opacity(full_alpha)
                 .child(summary_card_body::<S>(k, mail, key, page, triage, look)),
         );
@@ -2421,5 +2314,25 @@ mod tests {
         assert!(fact_duplicated_by_hero(&inv_fact, &hero, &clock));
         assert!(fact_duplicated_by_hero(&due_fact, &hero, &clock));
         assert!(!fact_duplicated_by_hero(&vendor_fact, &hero, &clock));
+    }
+
+    #[test]
+    fn format_due_chip_value_renders_concise_civil_dates_without_synthetic_times() {
+        // 2027-01-05 is a Tuesday: 2027-01-05 00:00:00 UTC = 1_799_107_200_000 ms.
+        const DAY_MS: i64 = 86_400_000;
+        let tue_utc = 1_799_107_200_000_i64;
+        // Local noon on Tuesday in Pacific (UTC-8), UTC, and Tokyo (UTC+9).
+        let clocks = [
+            LocalClock::new(tue_utc + 20 * 3_600_000, -8 * 3600), // Tue 12:00 PST
+            LocalClock::new(tue_utc + 12 * 3_600_000, 0),         // Tue 12:00 UTC
+            LocalClock::new(tue_utc + 3 * 3_600_000, 9 * 3600),   // Tue 12:00 JST
+        ];
+        for clock in &clocks {
+            assert_eq!(format_due_chip_value(tue_utc, true, clock), "Today");
+            assert_eq!(format_due_chip_value(tue_utc + DAY_MS, true, clock), "Tomorrow");
+            assert_eq!(format_due_chip_value(tue_utc + 2 * DAY_MS, true, clock), "Thu");
+            assert_eq!(format_due_chip_value(tue_utc + 4 * DAY_MS, true, clock), "Sat");
+            assert_eq!(format_due_chip_value(tue_utc + 10 * DAY_MS, true, clock), "Jan 15");
+        }
     }
 }
