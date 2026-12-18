@@ -883,6 +883,26 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::ToggleShortcuts);
         crate::parts::shortcuts::open_at_end();
     }),
+    // Aplos Receipts & Records (top-bar category tabs + Export modal).
+    ("records", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_RECORDS);
+    }),
+    ("records-export", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_RECORDS);
+        s.step(Event::OpenReceiptsExport);
+    }),
+    // Aplos Newsletters (pure list + hover Unsubscribe + Clean up modal).
+    ("newsletters", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_NEWSLETTERS);
+    }),
+    ("newsletters-cleanup", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_NEWSLETTERS);
+        s.step(Event::OpenNewslettersCleanup);
+    }),
 ];
 
 /// The inbox's tab that lists a conversation whose subject has `words` (Important, then Other),
