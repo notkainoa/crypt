@@ -1,4 +1,5 @@
 //! Embedded on-device backend. The handle neither opens files nor waits for the worker.
+pub mod ai;
 mod api;
 pub mod hooks;
 mod knowing;

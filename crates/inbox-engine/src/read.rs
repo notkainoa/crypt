@@ -688,7 +688,7 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
     }
     let mut unified = cat.unified;
     for u in &mut unified {
-        let members: Vec<F> = if u.role == "all" || u.role == "inbox" || u.role == "flagged" {
+        let members: Vec<F> = if u.role == "all" || u.role == "inbox" || u.role == "flagged" || u.role == "bucket" {
             accounts.iter().map(|a| match a.backfill {
                 BackfillState::Local | BackfillState::Complete => F::Complete,
                 BackfillState::NotStarted if a.last_synced_ms.is_none() => F::Unknown,

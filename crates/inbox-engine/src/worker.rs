@@ -119,6 +119,17 @@ pub(super) enum Push {
         ends_page: bool,
         ack: oneshot::Sender<Result<()>>,
     },
+    /// Off-actor async LLM triage batch completed: settle tokens + CAS-fenced records on actor.
+    TriageSettle {
+        provider: AiProviderId,
+        reserved_tokens: u64,
+        result: crate::ai::triage_prompt::TriageBatchResult,
+    },
+    /// Off-actor streaming AI chat turn completed: settle tokens + persist message on actor.
+    ChatSettle {
+        reserved_tokens: u64,
+        settlement: crate::ai::chat_engine::ChatRunSettlement,
+    },
 }
 struct Watch {
     cooldown: Arc<std::sync::Mutex<pacing::Cooldown>>,
@@ -500,6 +511,19 @@ enum Done {
         run: unsub_agent::Run,
         result: Result<unsub_agent::Outcome>,
     },
+    /// Aplos provider connectivity test completed off-actor.
+    AiTested {
+        id: u64,
+        result: AiProviderTestResult,
+    },
+    /// Aplos smart reply draft completed off-actor.
+    AiDrafted {
+        id: u64,
+        provider: Option<AiProviderId>,
+        reserved_tokens: u64,
+        usage: crate::ai::provider::TokenUsage,
+        draft: AiDraft,
+    },
 }
 enum Bodies {
     PrefetchLimit,
@@ -654,6 +678,10 @@ struct Worker {
     /// Pending coalesced Notice::Changed merged across back-to-back queued commands.
     pending_change: Option<PendingChange>,
     coalescing: bool,
+    /// Aplos off-actor async triage state (worker/ai_triage.rs).
+    triage: ai_triage::TriageRunner,
+    /// Active streaming AI chat runs keyed by `run_id` (worker/ai_chat.rs).
+    chat_runs: BTreeMap<String, crate::ai::provider::CancelToken>,
 }
 #[allow(clippy::too_many_arguments, reason = "the worker's start: one call, each channel the engine hands it")]
 pub(super) fn run(
@@ -749,9 +777,9 @@ attach::clean_partial(&o.profile);
     if o.automatic_sync&&!fixture&&let Ok((named,_))=inbox_store::plan::credential_handles(&o.profile){for h in named{secrets::tag(&h,true);}}
     }
     store.init_local_journal()?;
-    let(push,incoming)=mpsc::channel(4);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
+    let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
-      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).is_ok_and(|v|v.trim()=="1"),pending_change:None,coalescing:false};
+      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).is_ok_and(|v|v.trim()=="1"),pending_change:None,coalescing:false,triage:Default::default(),chat_runs:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
     crate::log::ok_or_note("store: collect_blobs failed", w.store.collect_blobs(&w.dir));
@@ -782,6 +810,15 @@ attach::clean_partial(&o.profile);
     w.arrivals.cursor=w.store.newest_arrival()?;
     w.prefetch_images(true);
     w.store.enable_projection(clock.offset_s)?;
+    if (w.demo || w.store.demo_complete().unwrap_or(false))
+        && w.store.triage_counts().ok().is_some_and(|(_, done)| done == 0)
+    {
+        let _ = w.store.seed_demo_triage(clock.now_ms);
+    }
+    crate::log::ok_or_note("settle stale chat messages", w.store.settle_stale_chat_messages());
+    if w.store.triage_counts().ok().is_some_and(|(q, _)| q > 0) {
+        w.triage_kick();
+    }
     w.meta.read_flags.has_followups.store(w.store.has_followups()?, std::sync::atomic::Ordering::Release);
     w.revision=w.store.version()?;w.restore_warm()?;
     *w.meta.store.lock().unwrap_or_else(|p|p.into_inner())=Some(Store::open(&w.dir,false)?);
@@ -856,10 +893,14 @@ attach::clean_partial(&o.profile);
       // New mail for OpenCode to read (Settings › OpenCode), when the person connected one.
       let open_due=w.open_due();
       let arrival_due=w.arrival_deadline();
+      let triage_due=w.triage_due();
+      let triage_hold_due=w.triage_hold_due();
       // Index existing mail for search in small transactions while nothing else is waiting.
       let indexing=w.store.search_backlog().unwrap_or(0)>0;
       tokio::select!{
         _=w.meta.fresh_notify.notified()=>{crate::log::ok_or_note("fresh reset failed",w.flush_pending_fresh());},
+        _=tokio::time::sleep_until(triage_due.unwrap_or_else(Instant::now).into()),if triage_due.is_some()=>w.triage_tick(),
+        _=tokio::time::sleep_until(triage_hold_due.unwrap_or_else(Instant::now).into()),if triage_hold_due.is_some()=>{crate::log::ok_or_note("release triage holds",w.aplos_release_holds());},
         _=tokio::time::sleep_until(arrival_due.unwrap_or_else(Instant::now).into()),if arrival_due.is_some()=>w.release_arrivals(),
         _=tokio::time::sleep_until(expiry.unwrap_or_else(Instant::now).into()),if expiry.is_some()=>w.prepared.retain(|_,p|p.expires>Instant::now()),
         _=tokio::time::sleep(Duration::from_millis(5)),if indexing=>{crate::log::ok_or_note("search index step failed", w.store.index_some());},
@@ -909,6 +950,7 @@ attach::clean_partial(&o.profile);
       if w.last_command.elapsed()>=Duration::from_secs(60) || (w.fixture && inbox_source::lab_var_os!("INBOX_TEST_SCRUB_NOW").is_some()){if w.peers.is_some(){w.idle_scrub_here();}else{w.idle_scrub();}}
     }
     w.flush_change();
+    w.cancel_all_chats();
     if w.peers.is_some(){w.leave_now();}
     w.flush_drafts_at_quit().await;
     w.withdraw_sends(None);
@@ -1032,6 +1074,9 @@ impl Worker {
     }
     async fn seed(&mut self) -> Result<()> {
         if self.store.demo_complete()? {
+            let _ = self
+                .store
+                .seed_demo_triage(jiff::Timestamp::now().as_millisecond());
             return Ok(());
         }
         let cfg = self.store.demo()?;
@@ -1058,6 +1103,9 @@ impl Worker {
             self.store
                 .record_sync_time(&d.account, jiff::Timestamp::now().as_millisecond())?;
         }
+        let _ = self
+            .store
+            .seed_demo_triage(jiff::Timestamp::now().as_millisecond());
         Ok(())
     }
     fn flush_pending_fresh(&mut self) -> Result<()> {
@@ -1550,7 +1598,10 @@ impl Worker {
             Command::AiConfigSet(patch) => self.aplos_config_set(patch)?,
             Command::AiKeySet { provider, key } => self.aplos_key_set(provider, key)?,
             Command::AiKeyClear { provider } => self.aplos_key_clear(provider)?,
-            Command::AiTestProvider { provider } => self.aplos_test_provider(provider)?,
+            Command::AiTestProvider { provider } => {
+                self.aplos_test_provider(id, provider)?;
+                return Ok(());
+            }
             Command::TriageStatus => self.aplos_status()?,
             Command::TriageRetriage { thread_keys, force } => self.aplos_retriage(thread_keys, force)?,
             Command::TriageFeedback(fb) => self.aplos_feedback(fb)?,
@@ -1562,7 +1613,10 @@ impl Worker {
             Command::AiChatSessions => self.aplos_chat_sessions()?,
             Command::AiChatLoad { session_id } => self.aplos_chat_load(&session_id)?,
             Command::AiChatDelete { session_id } => self.aplos_chat_delete(&session_id)?,
-            Command::AiDraftReply { thread_key, instruction, tone } => self.aplos_draft_reply(thread_key, instruction, tone)?,
+            Command::AiDraftReply { thread_key, instruction, tone } => {
+                self.aplos_draft_reply(id, thread_key, instruction, tone)?;
+                return Ok(());
+            }
             Command::AttachBytes { draft, name, mime, bytes, id: Some(file) } => {
                 self.attach_bytes_as(id, &file, &draft, name, mime, bytes)?;
                 return Ok(());
@@ -3021,6 +3075,7 @@ impl Worker {
                 // Settings › OpenCode: a verdict held while its row was on screen is filed once
                 // the list showing it has gone.
                 crate::log::ok_or_note("OpenCode's held verdict not filed", self.open_apply());
+                crate::log::ok_or_note("release triage holds", self.aplos_release_holds());
                 self.warm(&a)?;
                 Answer::Configured
             }
@@ -3033,6 +3088,7 @@ impl Worker {
                 conversations.retain(|c| seen.insert(c.clone()));
                 let a = self.account_id(&account)?;
                 if self.in_view.get(&a) != Some(&conversations) {
+                    self.aplos_note_in_view(&a, &conversations);
                     self.in_view.insert(a.clone(), conversations);
                     self.warm(&a)?;
                 }
@@ -3947,6 +4003,7 @@ impl Worker {
                     // Mac fetches the account, as above).
                     if d.added > 0 && self.fetches(&a) {
                         self.screen_turn();
+                        self.aplos_enqueue_arrivals(&a, &keys);
                     }
                     if d.added + d.removed + d.flags + d.labels > 0 {
                         // The conversations are named (the launch sync's too), so a reader's
@@ -3995,6 +4052,15 @@ impl Worker {
                 .await;
                 let _sent = ack.send(result);
             }
+            Push::TriageSettle {
+                provider,
+                reserved_tokens,
+                result,
+            } => self.aplos_triage_settle(provider, reserved_tokens, result),
+            Push::ChatSettle {
+                reserved_tokens,
+                settlement,
+            } => self.aplos_chat_settle(reserved_tokens, settlement),
         }
     }
     /// Once per Gmail account, after a round that caught up: which messages have files, by
@@ -4992,6 +5058,9 @@ impl Worker {
                     }
                     if r.is_ok() && let Some(seq) = job.arrival {
                         self.arrival_body_stored(seq, &key, &msg);
+                        let mut one = BTreeSet::new();
+                        one.insert(key.clone());
+                        self.aplos_enqueue_arrivals(&key.account, &one);
                     } else if r.is_ok() {
                         self.image_prefetch.forget_message(&key.account, &msg);
                         self.prefetch_images(false);
@@ -5001,6 +5070,10 @@ impl Worker {
             }
             Done::RuleRead { id, generation, local, merged } => self.finish_rule_read(id, generation, local, merged),
             Done::UnsubscribedAgent { id, a, message, run, result } => self.unsub_agent_done(id, a, message, run, result),
+            Done::AiTested { id, result } => self.reply(id, Ok(Answer::AiTestResult(result))),
+            Done::AiDrafted { id, provider, reserved_tokens, usage, draft } => {
+                self.finish_ai_draft(id, provider, reserved_tokens, usage, draft);
+            }
         }
     }
 }
