@@ -580,20 +580,8 @@ fn style_nav_row(k: &Kit, r: El, selected: bool, soft_current: bool) -> El {
     }
 }
 
-/// Quiet section heading inside the sidebar ("Mail").
-fn section_heading(k: &Kit, key: &str, name: &str) -> El {
-    let i = theme::ink(k.dark);
-    row()
-        .key(key.to_owned())
-        .h(28.0)
-        .pt(8.0)
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0)
-        .items_end()
-        .pb(4.0)
-        .child(text(name.to_owned()).font(ty::META).color(i.faint))
-        .role("heading")
-        .label(name.to_owned())
-}
+/// Quiet vertical gap separating the primary triage buckets from the mail archive/utility rows.
+const SECTION_GAP: f32 = 12.0;
 
 /// A top-level Aplos bucket or virtual place row (Later, Receipts & Records, Newsletters,
 /// Other, All mail).
@@ -1150,7 +1138,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
         }
         // Mail section: All mail, Done (Archive), Drafts, Sent, (Scheduled), Starred, Spam, Trash.
         let all_sc = all_mail_scope(mail);
-        body = body.child(section_heading(k, "nav-mail-heading", "Mail"));
+        body = body.child(el().key("nav-mail-gap").h(SECTION_GAP).a11y_hidden());
         body = body.child(place_row::<S>(
             k,
             mail,
