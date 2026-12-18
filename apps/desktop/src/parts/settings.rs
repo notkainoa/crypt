@@ -5,7 +5,11 @@
 //! Compact secondary dialogs (`Overlay::AddAccount`, `Overlay::Rule`, `Overlay::DeleteLabel`) keep
 //! their focused single-column sheet in `sheet()` and `delete_label_dialog()`.
 
-use inbox_api::{AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, KeySource, SidebarBucket, TriageCatchupScope, TriageRunMode};
+use inbox_api::{
+    AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, AiTaskTier, KeySource,
+    ReasoningLevel, SidebarBucket, TriageCatchupScope, TriageRunMode, curated_latest_models,
+    reasoning_description, reasoning_resolved_label,
+};
 use inbox_core::settings::ThreadReadMode;
 use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
 use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text};
@@ -224,6 +228,7 @@ struct AiSettingsUi {
     key_notice: Option<(String, bool)>,
     editing_custom_triage: bool,
     editing_custom_chat: bool,
+    show_all_models: bool,
     model_notice: Option<(String, bool)>,
 }
 
@@ -1140,6 +1145,7 @@ fn accounts_section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
 }
 
 const CUSTOM_MODEL_SENTINEL: &str = "__custom_model__";
+const TOGGLE_ALL_MODELS_SENTINEL: &str = "__toggle_all_models__";
 
 fn format_tokens(n: u64) -> String {
     let s = n.to_string();
@@ -1364,12 +1370,19 @@ fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Op
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AiMenuEntry {
+    Item(String, String, bool),
+    Separator,
+}
+
 fn model_picker_items(
     provider: AiProviderId,
     models: &[AiModelInfo],
     current: &str,
     for_chat: bool,
-) -> (String, Vec<(String, String, bool)>) {
+    show_all: bool,
+) -> (String, Vec<AiMenuEntry>, usize) {
     let active = if !current.is_empty() && provider.model_matches(current) {
         current.to_owned()
     } else if for_chat {
@@ -1377,34 +1390,64 @@ fn model_picker_items(
     } else {
         provider.default_triage_model().to_owned()
     };
-    let mut items: Vec<(String, String, bool)> = models
+    let (latest, hidden) = curated_latest_models(provider, models, &[active.as_str()]);
+    let hidden_count = hidden.len();
+    let visible_models: &[AiModelInfo] = if show_all || hidden_count == 0 {
+        models
+    } else {
+        &latest
+    };
+    let mut items: Vec<AiMenuEntry> = visible_models
         .iter()
         .map(|m| {
             let label = match m.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(name) if name != m.id => format!("{name} ({})", m.id),
                 _ => m.id.clone(),
             };
-            (m.id.clone(), label, m.id == active)
+            AiMenuEntry::Item(m.id.clone(), label, m.id == active)
         })
         .collect();
-    if !active.is_empty() && !items.iter().any(|(id, _, _)| id == &active) {
-        items.insert(0, (active.clone(), active.clone(), true));
+    if !active.is_empty()
+        && !items
+            .iter()
+            .any(|e| matches!(e, AiMenuEntry::Item(id, _, _) if id == &active))
+    {
+        items.insert(0, AiMenuEntry::Item(active.clone(), active.clone(), true));
     }
-    items.push((CUSTOM_MODEL_SENTINEL.to_owned(), "Custom model ID…".to_owned(), false));
+    if !items.is_empty() {
+        items.push(AiMenuEntry::Separator);
+    }
+    if hidden_count > 0 {
+        let toggle_label = if show_all {
+            "Show latest per family only".to_owned()
+        } else {
+            format!("Show more (+{hidden_count} older)…")
+        };
+        items.push(AiMenuEntry::Item(
+            TOGGLE_ALL_MODELS_SENTINEL.to_owned(),
+            toggle_label,
+            false,
+        ));
+    }
+    items.push(AiMenuEntry::Item(
+        CUSTOM_MODEL_SENTINEL.to_owned(),
+        "Custom model ID…".to_owned(),
+        false,
+    ));
     let shown = models
         .iter()
         .find(|m| m.id == active)
         .and_then(|m| m.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .map_or_else(|| active.clone(), str::to_owned);
-    (shown, items)
+    (shown, items, hidden_count)
 }
 
-fn ai_popup_button<S: AiSettingsHost>(
+fn ai_popup_entries_button<S: AiSettingsHost>(
     k: &Kit,
     key: &str,
     a11y_label: &str,
     shown: String,
-    items: Vec<(String, String, bool)>,
+    items: Vec<AiMenuEntry>,
     on_pick: impl Fn(&mut S, String, &mut Tx) + Clone + 'static,
 ) -> El {
     let i = theme::ink(k.dark);
@@ -1432,8 +1475,15 @@ fn ai_popup_button<S: AiSettingsHost>(
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
         .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
             let mut menu = PopupMenu::new();
-            for (id, name, checked) in &items {
-                menu = menu.item(PopupItem::new(id.as_str(), name.as_str()).checked(*checked));
+            for entry in &items {
+                match entry {
+                    AiMenuEntry::Item(id, name, checked) => {
+                        menu = menu.item(PopupItem::new(id.as_str(), name.as_str()).checked(*checked));
+                    }
+                    AiMenuEntry::Separator => {
+                        menu = menu.separator();
+                    }
+                }
             }
             let on_pick = on_pick.clone();
             tx.popup_menu(menu, &anchor, move |s: &mut S, picked, tx| {
@@ -1445,23 +1495,127 @@ fn ai_popup_button<S: AiSettingsHost>(
     k.interactive(b)
 }
 
+fn ai_popup_button<S: AiSettingsHost>(
+    k: &Kit,
+    key: &str,
+    a11y_label: &str,
+    shown: String,
+    items: Vec<(String, String, bool)>,
+    on_pick: impl Fn(&mut S, String, &mut Tx) + Clone + 'static,
+) -> El {
+    let entries = items
+        .into_iter()
+        .map(|(id, name, checked)| AiMenuEntry::Item(id, name, checked))
+        .collect();
+    ai_popup_entries_button(k, key, a11y_label, shown, entries, on_pick)
+}
+
+fn ai_reasoning_row<S: AiSettingsHost>(
+    k: &Kit,
+    key: &str,
+    title: &str,
+    level: ReasoningLevel,
+    tier: AiTaskTier,
+    model_id: &str,
+    content_w: f32,
+    on_pick: impl Fn(&mut S, ReasoningLevel, &mut Tx) + Clone + 'static,
+) -> El {
+    let i = theme::ink(k.dark);
+    let marked = is_marked(key);
+    let labels: Vec<&str> = ReasoningLevel::ALL.iter().map(|r| r.label()).collect();
+    let sel = ReasoningLevel::ALL.iter().position(|&r| r == level);
+    let seg_w = seg_w_for(&labels, content_w);
+    let seg = theme::Segmented::new(&labels, sel)
+        .label(title.to_owned())
+        .width(Some(seg_w))
+        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+            if let Some(&lvl) = ReasoningLevel::ALL.get(idx) {
+                on_pick(s, lvl, tx);
+            }
+        })
+        .build(k);
+
+    let mut heading_row = row().gap(8.0).center_y().flex_wrap().child(
+        text(title.to_owned())
+            .font(if marked { weight(ty::CONTROL, 600.0) } else { ty::CONTROL })
+            .color(if marked { i.accent } else { i.text })
+            .a11y_hidden(),
+    );
+    if level == ReasoningLevel::Auto {
+        let resolved = reasoning_resolved_label(level, tier, model_id);
+        heading_row = heading_row.child(
+            row()
+                .key(format!("{key}-auto-badge"))
+                .h(20.0)
+                .px(7.0)
+                .center()
+                .radius(6.0)
+                .fill(i.chip)
+                .border(1.0, i.rule)
+                .child(text(resolved).font(ty::META).color(i.muted)),
+        );
+    }
+
+    let desc = reasoning_description(level, tier, model_id);
+    let label_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(180.0)
+        .gap(3.0)
+        .child(heading_row)
+        .child(text(desc).font(ty::META).color(i.muted).wrap().w_full().a11y_hidden());
+
+    if theme::frame::phone() {
+        return col()
+            .key(key.to_owned())
+            .role("presentation")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(label_col)
+            .child(seg);
+    }
+    row()
+        .key(key.to_owned())
+        .role("presentation")
+        .w_full()
+        .min_h(52.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(16.0)
+        .center_y()
+        .justify_between()
+        .flex_wrap()
+        .child(label_col)
+        .child(seg)
+}
+
 fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     let i = theme::ink(k.dark);
     let cfg = mail.ai.config.clone().unwrap_or_else(AiConfigView::default);
     let provider = cfg.provider;
     let prefs = ai_display_prefs(mail);
-    let (editing_key, key_revealed, key_notice, editing_custom_triage, editing_custom_chat, model_notice) =
-        AI_UI.with(|u| {
-            let u = u.borrow();
-            (
-                u.editing_key,
-                u.key_revealed,
-                u.key_notice.clone(),
-                u.editing_custom_triage,
-                u.editing_custom_chat,
-                u.model_notice.clone(),
-            )
-        });
+    let (
+        editing_key,
+        key_revealed,
+        key_notice,
+        editing_custom_triage,
+        editing_custom_chat,
+        show_all_models,
+        model_notice,
+    ) = AI_UI.with(|u| {
+        let u = u.borrow();
+        (
+            u.editing_key,
+            u.key_revealed,
+            u.key_notice.clone(),
+            u.editing_custom_triage,
+            u.editing_custom_chat,
+            u.show_all_models,
+            u.model_notice.clone(),
+        )
+    });
     let testing_here = mail.ai.testing.is_some();
     let saving_key = mail.ai.saving_key;
     let clearing_key = mail.ai.clearing_key;
@@ -1496,6 +1650,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 u.key_notice = None;
                 u.editing_custom_triage = false;
                 u.editing_custom_chat = false;
+                u.show_all_models = false;
                 u.model_notice = None;
             });
             // Omit `triage_model` and `chat_model` so per-provider memory restores remembered models.
@@ -1853,7 +2008,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         ));
     }
 
-    // ── Card 2: Models (Live Picker + Refresh + Custom Model ID) ─────────────────────────────
+    // ── Card 2: Models & Reasoning (Curated Latest-Per-Family + Show More + Reasoning) ──────
     if provider != AiProviderId::OpenCode {
         let fetched = mail.ai.models.get(&provider);
         let fallback_models;
@@ -1864,8 +2019,6 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 &fallback_models
             }
         };
-        let (triage_shown, triage_opts) = model_picker_items(provider, model_slice, &cfg.triage_model, false);
-        let (chat_shown, chat_opts) = model_picker_items(provider, model_slice, &cfg.chat_model, true);
         let triage_seed = if !cfg.triage_model.is_empty() && provider.model_matches(&cfg.triage_model) {
             cfg.triage_model.clone()
         } else {
@@ -1876,13 +2029,29 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         } else {
             provider.default_chat_model().to_owned()
         };
+        let (curated_models, hidden_models) =
+            curated_latest_models(provider, model_slice, &[triage_seed.as_str(), chat_seed.as_str()]);
+        let total_hidden = hidden_models.len();
+        let (triage_shown, triage_opts, _) =
+            model_picker_items(provider, model_slice, &cfg.triage_model, false, show_all_models);
+        let (chat_shown, chat_opts, _) =
+            model_picker_items(provider, model_slice, &cfg.chat_model, true, show_all_models);
 
         let models_status_text = if loading_models {
             "Fetching live models…".to_owned()
         } else if let Some(list) = fetched {
             match list.source {
                 AiModelsSource::Live | AiModelsSource::Cached => {
-                    format!("{} live models from {}", list.models.len(), provider.label())
+                    if total_hidden > 0 && !show_all_models {
+                        format!(
+                            "Showing {} latest per family ({} older hidden) · {}",
+                            curated_models.len(),
+                            total_hidden,
+                            provider.label()
+                        )
+                    } else {
+                        format!("Showing all {} live models from {}", list.models.len(), provider.label())
+                    }
                 }
                 AiModelsSource::Defaults => {
                     if let Some(err) = list.error.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1896,13 +2065,54 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             }
         } else if provider.needs_key() && cfg.key_source == KeySource::None {
             "Defaults — add an API key & refresh for live models".to_owned()
+        } else if total_hidden > 0 && !show_all_models {
+            format!(
+                "Showing {} latest defaults ({} older hidden) · {}",
+                curated_models.len(),
+                total_hidden,
+                provider.label()
+            )
         } else {
             format!("Defaults for {} — click Refresh for live models", provider.label())
         };
 
         let mut model_rows = Vec::new();
 
-        // Compact live-models status & Refresh row
+        // Compact live-models status, Show more / Show latest toggle & Refresh row
+        let mut status_actions = row().gap(6.0).center_y().flex_wrap();
+        if total_hidden > 0 {
+            let toggle_label = if show_all_models {
+                "Show latest only".to_owned()
+            } else {
+                format!("Show more (+{total_hidden})")
+            };
+            status_actions = status_actions.child(ai_button::<S>(
+                k,
+                "ai-models-toggle-all",
+                &toggle_label,
+                false,
+                false,
+                false,
+                |_s, _tx| {
+                    AI_UI.with(|u| {
+                        let mut u = u.borrow_mut();
+                        u.show_all_models = !u.show_all_models;
+                    });
+                },
+            ));
+        }
+        status_actions = status_actions.child(ai_button::<S>(
+            k,
+            "ai-models-refresh",
+            if loading_models { "Refreshing…" } else { "Refresh models" },
+            false,
+            false,
+            loading_models,
+            move |s, tx| {
+                AI_UI.with(|u| u.borrow_mut().model_notice = None);
+                s.ai_ask(AiReq::FetchModels { provider, force_refresh: true }, tx);
+            },
+        ));
         model_rows.push(
             row()
                 .key("ai-models-status")
@@ -1922,18 +2132,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                         .shrink()
                         .min_w(160.0),
                 )
-                .child(ai_button::<S>(
-                    k,
-                    "ai-models-refresh",
-                    if loading_models { "Refreshing…" } else { "Refresh models" },
-                    false,
-                    false,
-                    loading_models,
-                    move |s, tx| {
-                        AI_UI.with(|u| u.borrow_mut().model_notice = None);
-                        s.ai_ask(AiReq::FetchModels { provider, force_refresh: true }, tx);
-                    },
-                )),
+                .child(status_actions),
         );
 
         let triage_seed_pick = triage_seed.clone();
@@ -1942,14 +2141,19 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             "ai-triage-model",
             "Fast triage model",
             Some("Sorts incoming mail and writes one-line row summaries."),
-            ai_popup_button::<S>(
+            ai_popup_entries_button::<S>(
                 k,
                 "ai-triage-model-menu",
                 "Fast triage model",
                 triage_shown,
                 triage_opts,
                 move |s, model, tx| {
-                    if model == CUSTOM_MODEL_SENTINEL {
+                    if model == TOGGLE_ALL_MODELS_SENTINEL {
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.show_all_models = !u.show_all_models;
+                        });
+                    } else if model == CUSTOM_MODEL_SENTINEL {
                         *s.ai_custom_triage_model_edit() = TextEdit::new(&triage_seed_pick);
                         AI_UI.with(|u| {
                             let mut u = u.borrow_mut();
@@ -2043,20 +2247,44 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             );
         }
 
+        model_rows.push(ai_reasoning_row::<S>(
+            k,
+            "ai-triage-reasoning",
+            "Triage reasoning",
+            cfg.triage_reasoning,
+            AiTaskTier::Triage,
+            &triage_seed,
+            content_w,
+            |s, level, tx| {
+                s.ai_ask(
+                    AiReq::ConfigSet(AiConfigPatch {
+                        triage_reasoning: Some(level),
+                        ..AiConfigPatch::default()
+                    }),
+                    tx,
+                );
+            },
+        ));
+
         let chat_seed_pick = chat_seed.clone();
         model_rows.push(card_row(
             k,
             "ai-chat-model",
             "Capable chat model",
             Some("Answers multi-turn questions, deep thread briefs, and reply drafts."),
-            ai_popup_button::<S>(
+            ai_popup_entries_button::<S>(
                 k,
                 "ai-chat-model-menu",
                 "Capable chat model",
                 chat_shown,
                 chat_opts,
                 move |s, model, tx| {
-                    if model == CUSTOM_MODEL_SENTINEL {
+                    if model == TOGGLE_ALL_MODELS_SENTINEL {
+                        AI_UI.with(|u| {
+                            let mut u = u.borrow_mut();
+                            u.show_all_models = !u.show_all_models;
+                        });
+                    } else if model == CUSTOM_MODEL_SENTINEL {
                         *s.ai_custom_chat_model_edit() = TextEdit::new(&chat_seed_pick);
                         AI_UI.with(|u| {
                             let mut u = u.borrow_mut();
@@ -2149,6 +2377,25 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     )),
             );
         }
+
+        model_rows.push(ai_reasoning_row::<S>(
+            k,
+            "ai-chat-reasoning",
+            "Chat reasoning",
+            cfg.chat_reasoning,
+            AiTaskTier::Chat,
+            &chat_seed,
+            content_w,
+            |s, level, tx| {
+                s.ai_ask(
+                    AiReq::ConfigSet(AiConfigPatch {
+                        chat_reasoning: Some(level),
+                        ..AiConfigPatch::default()
+                    }),
+                    tx,
+                );
+            },
+        ));
 
         if let Some((msg, is_err)) = model_notice {
             model_rows.push(
@@ -3300,7 +3547,8 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     // AI
     SearchEntry { title: "AI provider", subtitle: "Choose Gemini, Anthropic, OpenAI, OpenRouter, Ollama, or OpenCode", keywords: "ai llm gemini anthropic claude openai gpt openrouter ollama opencode provider", section: Section::Ai, target_key: "ai-provider" },
     SearchEntry { title: "API key", subtitle: "Store provider API keys securely in OS Keychain", keywords: "api key secret keychain credential test connection gemini anthropic claude openai openrouter", section: Section::Ai, target_key: "ai-key" },
-    SearchEntry { title: "AI models", subtitle: "Fast triage model and capable chat model", keywords: "model flash pro sonnet haiku gpt llama triage chat", section: Section::Ai, target_key: "ai-models" },
+    SearchEntry { title: "AI models", subtitle: "Fast triage model and capable chat model", keywords: "model flash pro sonnet haiku opus fable gpt llama triage chat show more", section: Section::Ai, target_key: "ai-models" },
+    SearchEntry { title: "AI reasoning", subtitle: "Reasoning and thinking level for triage and chat (Auto, Off, Low, Medium, High)", keywords: "reasoning thinking effort auto off low medium high triage chat", section: Section::Ai, target_key: "ai-triage-reasoning" },
     SearchEntry { title: "Auto-triage inbox", subtitle: "Automatic AI sorting, row summaries, and row actions", keywords: "auto triage sorting summaries actions home tabs", section: Section::Ai, target_key: "ai-auto-triage" },
     SearchEntry { title: "Default email view", subtitle: "Open conversations in Smart, Summary, or Full mode", keywords: "read mode smart summary full reader ai", section: Section::Ai, target_key: "ai-read-mode" },
     SearchEntry { title: "Daily token budget", subtitle: "Token usage meter and background cap", keywords: "tokens budget limit usage cap meter", section: Section::Ai, target_key: "ai-usage-meter" },
@@ -4651,5 +4899,77 @@ mod tests {
         let no_inbox: Vec<Section> = Section::ALL.into_iter().filter(|&s| s != Section::Inbox).collect();
         assert!(search_matches("bundles", &no_inbox).is_empty());
         assert!(!search_matches("bundles", &all).is_empty());
+
+        let reasoning_hits = search_matches("reasoning thinking", &all);
+        assert!(reasoning_hits.iter().any(|e| e.target_key == "ai-triage-reasoning"));
+    }
+
+    #[test]
+    fn model_picker_curates_latest_per_family_and_offers_show_more() {
+        let mk = |id: &str, name: &str| AiModelInfo {
+            id: id.to_owned(),
+            display_name: Some(name.to_owned()),
+            created_at: None,
+            recommended_triage: false,
+            recommended_chat: false,
+        };
+        let models = vec![
+            mk("claude-opus-4-7", "Claude Opus 4.7"),
+            mk("claude-opus-4-1", "Claude Opus 4.1"),
+            mk("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            mk("claude-sonnet-4-5-20250929", "Claude Sonnet 4.5"),
+            mk("claude-haiku-4-5", "Claude Haiku 4.5"),
+            mk("claude-3-5-haiku-20241022", "Claude 3.5 Haiku"),
+            mk("claude-fable-4-5", "Claude Fable 4.5"),
+            mk("claude-fable-4-1", "Claude Fable 4.1"),
+        ];
+
+        // Collapsed (default): shows strictly 4 latest-per-family + separator + Show more (+4) + Custom.
+        let (shown, entries, hidden) = model_picker_items(
+            AiProviderId::Anthropic,
+            &models,
+            "claude-haiku-4-5",
+            false,
+            false,
+        );
+        assert_eq!(shown, "Claude Haiku 4.5");
+        assert_eq!(hidden, 4);
+        let item_ids: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| match e {
+                AiMenuEntry::Item(id, _, _) => Some(id.as_str()),
+                AiMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            item_ids,
+            vec![
+                "claude-opus-4-7",
+                "claude-sonnet-4-6",
+                "claude-haiku-4-5",
+                "claude-fable-4-5",
+                TOGGLE_ALL_MODELS_SENTINEL,
+                CUSTOM_MODEL_SENTINEL,
+            ]
+        );
+
+        // Expanded: shows all 8 models + toggle back + Custom.
+        let (_, expanded_entries, expanded_hidden) = model_picker_items(
+            AiProviderId::Anthropic,
+            &models,
+            "claude-haiku-4-5",
+            false,
+            true,
+        );
+        assert_eq!(expanded_hidden, 4);
+        let expanded_ids: Vec<&str> = expanded_entries
+            .iter()
+            .filter_map(|e| match e {
+                AiMenuEntry::Item(id, _, _) => Some(id.as_str()),
+                AiMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(expanded_ids.len(), 10);
+        assert!(expanded_ids.contains(&"claude-3-5-haiku-20241022"));
     }
 }
