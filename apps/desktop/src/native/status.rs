@@ -75,7 +75,7 @@ pub(super) fn tend(s: &mut App) {
     let st = &s.native.status;
     // Asked once the mail is ready: before then a count would be the empty store's.
     if s.mail.ready() && st.request.is_none() && st.asked_at != Some(revision) {
-        let query = ViewQuery { route: Route { scope: MailScope::Inboxes, tab: Some("important"), ..Route::default() }, limit: 40, passive: true, ..ViewQuery::new(PresetId::Splits) };
+        let query = ViewQuery { route: Route { scope: MailScope::Inboxes, tab: Some("needs_you"), ..Route::default() }, limit: 40, passive: true, ..ViewQuery::new(PresetId::Splits) };
         let request = s.submit_native(Command::View(query));
         let st = &mut s.native.status;
         st.request = request;
@@ -130,7 +130,11 @@ pub(super) fn answer(s: &mut App, id: u64, result: &Result<Answer, Fault>) -> bo
     st.request = None;
     if let Ok(Answer::View(page)) = result {
         st.answered = true;
-        st.count = page.tabs.iter().find(|tab| tab.id == "important").map(|tab| tab.unread);
+        st.count = page
+            .tabs
+            .iter()
+            .find(|tab| tab.id == "needs_you" || tab.id == "important")
+            .map(|tab| tab.unread);
         st.latest = page.rows.iter().filter_map(|row| match row {
             Row::Thread(t) if t.facts.unread => {
                 let (who, _) = crate::parts::rows::who(t);

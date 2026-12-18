@@ -123,12 +123,14 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             column::set_joined(joined.0, joined.1);
             // A fresh sign-in's action on the row, and its spoken words (parts/signin.rs).
             let signin = mail.signin_row_state(&t.key);
+            // Per-row AI triage fingerprint & pill tier so only updated rows rebuild when triage lands.
+            let triage = (crate::parts::rows::action_pill::stamp(t), crate::parts::rows::action_pill::gate(mail, t), crate::parts::rows::action_pill::tier(look));
             let r = if look.split {
                 // Split view's row, and whether its conversation is the one beside the list.
                 let beside = mail.split_key() == Some(&t.key);
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
             } else {
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin), || column::thread_row::<S>(k, mail, t, look, state))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage), || column::thread_row::<S>(k, mail, t, look, state))
             };
             column::set_joined(false, false);
             if inside { col().w_full().pl(24.0).child(r) } else { r }
@@ -180,7 +182,18 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                     tx.live_only();
                     return;
                 }
+                let before = {
+                    let m = s.mail();
+                    (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
+                };
                 s.send(Event::Hover(under.clone(), at), tx);
+                let after = {
+                    let m = s.mail();
+                    (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
+                };
+                if before == after {
+                    tx.live_only();
+                }
             })
         }
         _ => row,
@@ -235,6 +248,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                 rune::Phase::Down => s.send(Event::RowPress, tx),
                 rune::Phase::Move => {
                     if s.mail().row_drag().is_none() && d.dx.hypot(d.dy) < DRAG_START {
+                        tx.live_only();
                         return;
                     }
                     let at = d.window_point();
@@ -886,7 +900,17 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
                 build_row(&kit, s, i, look)
             },
         )
-        .virtual_rows_version((mail.list().version, look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits()), mail.directory().row_meta_rev, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev(), crate::shell::turn::rows_version()))
+        .virtual_rows_version((
+            mail.list().version,
+            look,
+            (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits(), crate::parts::rows::action_pill::tier(look)),
+            mail.directory().row_meta_rev,
+            mail.pick_rev(),
+            mail.snooze_rev(),
+            mail.signins_rev(),
+            (mail.ai.triage_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions),
+            crate::shell::turn::rows_version(),
+        ))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
             let before = s.mail().list().version;
             s.visible_rows(r);
@@ -920,6 +944,8 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         .on_hover_change(|s: &mut S, inside: bool, tx: &mut rune::Tx| {
             if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
                 s.send(Event::Unhover, tx);
+            } else {
+                tx.live_only();
             }
         })
         // Moving down, a row of what comes next stays in view (W15).

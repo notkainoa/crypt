@@ -1,6 +1,7 @@
 //! List rows: the rows' states, the unread dot, the hover actions and how the list builds them;
 //! the template is `column`'s.
 
+pub mod action_pill;
 pub mod column;
 pub mod split_row;
 
@@ -124,6 +125,119 @@ pub fn thread_description(s: &Summary) -> String {
     snippet(s).trim().chars().take(200).collect()
 }
 
+/// The row's description with the AI's summary where the row says one (`lead_of`), else its
+/// preview: a screen reader reads the same words the row leads with.
+pub fn description_of(mail: &crate::mail::Mail, s: &Summary, searching: bool) -> String {
+    match lead_of(mail, s, searching) {
+        Lead::Summary(words) | Lead::Subject { summary: Some(words) } => words.trim().chars().take(200).collect(),
+        Lead::Subject { summary: None } => thread_description(s),
+    }
+}
+
+/// What a row's words lead with: the AI's one-line summary, or Crypt's subject and preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lead<'a> {
+    /// The summary first, in the row's strongest ink; the subject after it where there is room.
+    Summary(&'a str),
+    /// The subject first as it always was; the summary, where there is one, in the preview's place.
+    Subject { summary: Option<&'a str> },
+}
+
+/// The summary a row may say: the engine decided it (or kept it as it was while it decides
+/// again), the person has row summaries on, and nothing doubts it: not a result of search (the
+/// words matched are the row's own), not a message that looks like someone it isn't, not Sent.
+/// Pending, failed, absent or off: nothing, and the row is exactly what it was. Never a
+/// placeholder, a shimmer or an error.
+pub fn summary_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, searching: bool) -> Option<&'a str> {
+    if searching || s.impostor.is_some() || mail.in_sent() || !mail.settings().ai_row_summaries || !action_pill::says(s) {
+        return None;
+    }
+    s.triage.as_ref()?.short_summary.as_deref().map(str::trim).filter(|w| !w.is_empty())
+}
+
+/// A row's lead (`summary_of`): the summary first where the engine treats the mail as a line or
+/// a brief; a conversation read in full, or one that lives in a bucket, keeps its subject first.
+pub fn lead_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, searching: bool) -> Lead<'a> {
+    let Some(words) = summary_of(mail, s, searching) else { return Lead::Subject { summary: None } };
+    match s.triage.as_ref().map(|r| r.treatment) {
+        Some(inbox_api::Treatment::Line | inbox_api::Treatment::Brief) => Lead::Summary(words),
+        _ => Lead::Subject { summary: Some(words) },
+    }
+}
+
+/// Bounds text to at most `max_bytes` on a UTF-8 character boundary so single-line rows never
+/// shape hundreds of clipped characters per frame.
+pub fn cap_chars(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Returns `true` only when `subject` adds non-redundant context after `summary` (for the muted
+/// `· Subject` tail on 1-line summary rows). Suppresses generic/empty subjects and subjects whose
+/// content words are already covered (>= 70%) by `summary`.
+pub fn subject_adds_context(subject: &str, summary: &str) -> bool {
+    let stripped = strip_re_fwd(subject).trim();
+    if stripped.len() < 4 {
+        return false;
+    }
+    let lower_subj = stripped.to_ascii_lowercase();
+    if matches!(
+        lower_subj.as_str(),
+        "update"
+            | "updates"
+            | "notification"
+            | "reminder"
+            | "alert"
+            | "message"
+            | "hello"
+            | "hi"
+            | "follow up"
+            | "follow-up"
+            | "no subject"
+            | "(no subject)"
+    ) {
+        return false;
+    }
+    let lower_sum = summary.to_ascii_lowercase();
+    if lower_sum.contains(&lower_subj) {
+        return false;
+    }
+    let subj_words: Vec<&str> = lower_subj
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !is_stop_word(w))
+        .collect();
+    if subj_words.is_empty() {
+        return false;
+    }
+    let matched = subj_words.iter().filter(|w| lower_sum.contains(*w)).count();
+    matched * 10 < subj_words.len() * 7
+}
+
+fn strip_re_fwd(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
+            s = &trimmed[3..];
+        } else if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("fwd:") {
+            s = &trimmed[4..];
+        } else if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("fw:") {
+            s = &trimmed[3..];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_stop_word(w: &str) -> bool {
+    matches!(w, "the" | "and" | "for" | "with" | "from" | "your" | "you" | "this" | "that" | "has" | "have" | "are" | "was" | "will" | "about" | "into")
+}
+
 /// The text a row shows after the subject: the newest message's start, or nothing while the
 /// engine hasn't read it (an IMAP message before its text arrives).
 pub fn snippet(s: &Summary) -> &str {
@@ -220,4 +334,36 @@ pub fn who(s: &Summary) -> (String, Option<String>) {
         }).collect::<Vec<_>>().join(", ")
     };
     (if to { format!("To {words}") } else { words }, address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subject_adds_context_skips_redundant_or_generic_subjects() {
+        assert!(!subject_adds_context("Re: Update", "Q4 roadmap moved to Friday"));
+        assert!(!subject_adds_context("Fwd: Invoice due Friday", "Invoice due Friday ($42.10)"));
+        assert!(!subject_adds_context("No subject", "Quick question on deploy"));
+        assert!(subject_adds_context("Q4 Stripe Billing Portal", "Invoice $42.10 due Friday"));
+    }
+
+    #[test]
+    fn cap_chars_respects_utf8_boundaries() {
+        let s = "Hello — world — café";
+        let capped = cap_chars(s, 8);
+        assert!(capped.len() <= 8);
+        assert!(s.starts_with(capped));
+    }
+
+    #[test]
+    fn row_heights_are_fixed_and_uniform() {
+        assert_eq!(column::row_height(Density::Compact, false), 34.0);
+        assert_eq!(column::row_height(Density::Default, false), 38.0);
+        assert_eq!(column::row_height(Density::Roomy, false), 42.0);
+        assert_eq!(column::row_height(Density::Compact, true), 52.0);
+        assert_eq!(column::row_height(Density::Default, true), 56.0);
+        assert_eq!(column::row_height(Density::Roomy, true), 62.0);
+        assert_eq!(split_row::row_height(Density::Default), 56.0);
+    }
 }

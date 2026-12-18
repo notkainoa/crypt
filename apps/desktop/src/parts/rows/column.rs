@@ -9,7 +9,8 @@ use inbox_api::Summary;
 use rune::{El, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
-use super::{RowLook, RowState, dot, snippet, thread_label};
+use super::action_pill;
+use super::{Lead, RowLook, RowState, dot, snippet, thread_label};
 use crate::host::Host;
 use crate::icons;
 use crate::mail::Mail;
@@ -40,17 +41,20 @@ fn step(d: Density, by: f32) -> f32 {
     }
 }
 
-/// A conversation's row: one line in 34 points (30 compact, 40 roomy), a little tighter than
-/// Superhuman's 36 so the list reads as lines rather than bars (Ryan, 2026-12-02: "the thickness
-/// on each of these rows looks bad"); on a phone's width two (who and when, then the subject
-/// and the message's start) in 56 (52, 62).
+/// A conversation's row, and every row of its list, the same height in every state: one line in
+/// 38 points (34 compact, 42 roomy), its surface 34 inside the lozenge's 2 pt inset so a 24 pt
+/// action pill has 5 pt of air above and below it; on a phone's width or in Split view's column
+/// two (who and when, then the summary or the subject and the message's start) in 56 (52, 62).
+/// The cursor, a pick, hover and the row's own actions never change it: the list's rows are
+/// estimated at this height (`parts/list.rs` `estimate`), held headings read it, and a row that
+/// grew would move the scroll under the hand.
 pub fn row_height(d: Density, two: bool) -> f32 {
     let by = match d {
         Density::Compact => -4.0,
         Density::Default => 0.0,
-        Density::Roomy => 6.0,
+        Density::Roomy => if two { 6.0 } else { 4.0 },
     };
-    if two { 56.0 + by } else { 34.0 + by }
+    if two { 56.0 + by } else { 38.0 + by }
 }
 
 /// How far a lone filled row's fill (the cursor's, a pick's) stands in from the row's top and
@@ -83,7 +87,11 @@ pub fn set_joined(above: bool, below: bool) {
 /// conversation beside it. Nothing under the pointer: no fill and no quick actions (Ryan,
 /// 2026-12-02: "I hate this hover activity"); a press opens the row, the keys, its menu and the
 /// floating bar (shell/dock.rs) act on it.
-fn frame(k: &Kit, height: f32, state: RowState, content: El) -> El {
+///
+/// `after` mounts right-aligned interactive siblings (such as always-visible action pills and the
+/// fixed time column) directly in `inner` **after** `content.a11y_hidden()`, outside any clipped
+/// text container so screen readers, hit testing, and pill keycap shadows stay clean.
+fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> El {
     let i = theme::ink(k.dark);
     // The row's words are its label (thread_label); its parts aren't read again one by one
     // (appearance 42). The keys and the menu do what they do.
@@ -99,7 +107,17 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El) -> El {
         RowState::Selected => Some(i.selected),
         RowState::Focused => Some(i.list_cursor),
     };
-    let mut inner = row().key("row").w_full().h(height - 2.0 * FILL_INSET).pl(f::pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content.a11y_hidden());
+    let mut inner = row()
+        .key("row")
+        .w_full()
+        .h(height - 2.0 * FILL_INSET)
+        .pl(f::pad())
+        .pr(f::end() - f::inset())
+        .center_y()
+        .radius(theme::depth::row())
+        .cursor(rune::Cursor::Pointer)
+        .child(content.a11y_hidden())
+        .children(after);
     let mut joins = Vec::new();
     if let Some(color) = fill {
         // The cursor's row is lifted a hair off the tray (theme::craft::lift) where it stands
@@ -120,6 +138,40 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El) -> El {
     col().w_full().px(f::inset()).py(FILL_INSET).child(inner).children(joins).arrives_whole().transition(crate::shell::turn::row())
 }
 
+/// Same visual frame as [`frame`], without wrapping `body` in `a11y_hidden()` so a 2-line row can
+/// mark its own text lines `a11y_hidden()` while leaving its right-side action pill sibling live.
+fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) -> El {
+    let i = theme::ink(k.dark);
+    let (above, below) = JOINED.with(std::cell::Cell::get);
+    let fill = match state {
+        RowState::Rest => None,
+        RowState::Selected => Some(i.selected),
+        RowState::Focused => Some(i.list_cursor),
+    };
+    let mut inner = row()
+        .key("row")
+        .w_full()
+        .h(height - 2.0 * FILL_INSET)
+        .pl(f::pad())
+        .pr(f::end() - f::inset())
+        .radius(theme::depth::row())
+        .cursor(rune::Cursor::Pointer)
+        .child(body);
+    let mut joins = Vec::new();
+    if let Some(color) = fill {
+        inner = if state == RowState::Focused && !above { theme::craft::lift(inner, k.dark, color) } else { inner.fill(color) };
+        if above || below {
+            let r = theme::depth::row();
+            let (top, bottom) = (if above { 0.0 } else { r }, if below { 0.0 } else { r });
+            inner = inner.corners([top, top, bottom, bottom]);
+        }
+        let join = |top: bool| el().pin(Some(f::inset()), top.then_some(0.0), Some(f::inset()), (!top).then_some(0.0)).h(FILL_INSET).fill(color).a11y_hidden();
+        joins.extend(above.then(|| join(true)));
+        joins.extend(below.then(|| join(false)));
+    }
+    col().w_full().px(f::inset()).py(FILL_INSET).child(inner).children(joins).arrives_whole().transition(crate::shell::turn::row())
+}
+
 /// A conversation's message in its hold: the seconds it has left, as its notice and its card
 /// count them, or "Undoing…" (N1); None once it's going ("Sending…").
 pub fn hold_words<'a>(mail: &'a Mail, key: &inbox_api::Key) -> Option<&'a str> {
@@ -130,11 +182,18 @@ pub fn hold_words<'a>(mail: &'a Mail, key: &inbox_api::Key) -> Option<&'a str> {
 /// isn't one of them: the row says that as account_mark says (beside the sender's tooltip, the
 /// row's label and the reader: acceptance O2). Returns None when empty so ~85% of rows avoid an
 /// empty flexbox node.
-pub(super) fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
+///
+/// `skip_signin`: true when the fresh sign-in OTP action was already unified into the row's
+/// rightmost Primary pill (`action_pill::Plan::has_sign_in`), so it never draws twice.
+pub(super) fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip_signin: bool) -> Option<El> {
     let sending = mail.sending_in(&t.key);
     let draft = sending.is_none() && (t.facts.draft || mail.has_draft(&t.key));
-    // A fresh sign-in's own action while several are (parts/signin.rs), in its code's place.
-    let glance = crate::parts::signin::row_action::<S>(k, mail, t).or_else(|| crate::parts::glance::row_mark(k, mail, t));
+    // A fresh sign-in's own action while several are (parts/signin.rs), unless promoted to a row pill.
+    let glance = if skip_signin {
+        crate::parts::glance::row_mark(k, mail, t)
+    } else {
+        crate::parts::signin::row_action::<S>(k, mail, t).or_else(|| crate::parts::glance::row_mark(k, mail, t))
+    };
     let back_at = mail.back_at(&t.key);
     if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && !t.facts.attachment && !t.facts.starred && !t.pinned {
         return None;
@@ -499,89 +558,170 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
     } else {
         (subject, preview)
     };
+    let searching = found.matches.is_some();
+    let lead = super::lead_of(mail, t, searching);
     let height = row_height(look.density, look.narrow);
     let account = if look.marks { super::account_named(mail, t) } else { None };
     let initial = account.as_deref().filter(|_| account_mark() == AccountMark::Initial).map(|n| account_initial(mail, n));
     let word = account_word(mail, t, look.marks);
-    let content = if look.narrow {
+    let base_plan = action_pill::plan(mail, t, look, searching);
+
+    let (el_out, final_plan) = if look.narrow {
+        let narrow_room = (f::width() - f::text_x() - f::end()).max(0.0);
+        let plan = base_plan.fit(look, narrow_room);
+        let m_el = marks::<S>(k, mail, t, plan.has_sign_in());
         let top = row()
             .key("top")
             .w_full()
             .h(19.0)
             .gap(10.0)
             .center_y()
+            .a11y_hidden()
             .child(sender(k, t, found, mail.in_sent(), account.as_deref(), initial.as_deref()).grow(1.0).shrink())
-            .child(row().gap(10.0).center_y().children(word.clone().map(|w| text(w).key("account-word").font(ty::META).color(i.muted).a11y_hidden())).children(marks::<S>(k, mail, t)).child(row().key("meta").w(TIME).justify_end().child(time(k, mail, t, found.matches.is_none()))));
-        // Clipped, so a matched word's tint ends with the text it marks (2R4).
-        let text_col = col()
-            .key("text")
-            .grow(1.0)
-            .min_w(0.0)
-            .clip_rounded(0.0)
-            .gap(1.0)
-            .child(top)
-            .child(
+            .child(row().gap(10.0).center_y().children(word.clone().map(|w| text(w).key("account-word").font(ty::META).color(i.muted).a11y_hidden())).children(m_el).child(row().key("meta").w(TIME).justify_end().child(time(k, mail, t, !searching))));
+        let line = match lead {
+            Lead::Summary(ai_raw) => {
+                let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
+                let tail_subj = (!subject.is_empty() && super::subject_adds_context(&subject, &shown)).then(|| format!("· {subject}"));
+                let mut lead_t = text(shown).key("subject").font(subject_font).color(i.text).help_when_truncated(ai_raw.to_owned());
+                lead_t = if tail_subj.is_some() { lead_t.truncate().shrink() } else { lead_t.truncate_fade().grow(1.0).shrink().min_w(0.0) };
                 row()
                     .key("line")
-                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_rounded(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .a11y_hidden()
+                    .child(lead_t)
+                    .children(tail_subj.map(|s| text(s).key("snippet").font(subject_font).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0)))
+            }
+            Lead::Subject { summary: Some(ai_raw) } => {
+                let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
+                row()
+                    .key("line")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_rounded(0.0)
                     .gap(SNIPPET_GAP)
-                    .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate().shrink())
-                    .child(text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink().min_w(0.0)),
-            );
-        row().key("body").w_full().h_full().pt((height - 38.0) / 2.0).items_start().child(pick_or_dot(k, mail.is_picked(&t.key), unread)).child(text_col)
+                    .center_y()
+                    .a11y_hidden()
+                    .child(text(subject).key("subject").font(subject_font).color(i.text).truncate().shrink())
+                    .child(text(shown).key("snippet").font(subject_font).color(i.faint).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink().min_w(0.0))
+            }
+            Lead::Subject { summary: None } => row()
+                .key("line")
+                .grow(1.0)
+                .min_w(0.0)
+                .clip_rounded(0.0)
+                .gap(SNIPPET_GAP)
+                .center_y()
+                .a11y_hidden()
+                .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate().shrink())
+                .child(text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink().min_w(0.0)),
+        };
+        let pills = action_pill::cluster::<S>(k, t, look, state, &plan);
+        let bottom = row().key("bottom").w_full().h(22.0).gap(8.0).center_y().child(line).children(pills);
+        let text_col = col().key("text").grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom);
+        let inner_h = height - 2.0 * FILL_INSET;
+        let body = row().key("body").w_full().h_full().pt(((inner_h - 43.0) / 2.0).max(0.0).floor()).items_start().child(pick_or_dot(k, mail.is_picked(&t.key), unread)).child(text_col);
+        (frame_split_a11y(k, height, state, body), plan)
     } else {
-        // The preview where it has room to say something: under about 120 pt beside the subject
-        // it's left out rather than cut to a word ("Merg", "Th": appearance 61).
-        // What this row has after its preview, and only that: its account's word, its marks,
-        // then the time. Nothing is kept for what it doesn't have, so the preview runs up to
-        // them (Ryan, 2026-12-02: "these need to … extend as much as possible for the preview
-        // text"; a 116 pt column kept for which address mail came to left a gap on every row).
+        // The preview/tail shows only when >= 120 pt remain beside the lead words, subtracting
+        // account word, marks, and right-aligned action pills from `one_line_room()`.
         let word_w = word.as_deref().map_or(0.0, |w| rune::text::measure(w, &[], ty::META, None).0 + 12.0);
         let word_el = word.map(|w| text(w).key("account-word").font(ty::META).color(i.muted).a11y_hidden());
-        let m_el = marks::<S>(k, mail, t);
-        let room = one_line_room() - word_w - if m_el.is_some() { 48.0 } else { 0.0 };
-        // Conservative upper bound avoids shaping `subject` twice (at 1x in view, then 2x in
-        // layout) whenever it clearly leaves >= 120 pt for the preview across SF Pro / Segoe UI /
-        // Inter; anything near the threshold or with unfamiliar scripts falls back to exact measure.
-        let need_room = room - SNIPPET_GAP - 120.0;
-        let preview_fits = if room <= 0.0 || subject.is_empty() {
-            true
-        } else if need_room <= 0.0 {
-            false
-        } else if subject_clearly_fits(&subject, subject_font.size, need_room) {
-            true
-        } else if subject_clearly_overflows(&subject, subject_font.size, need_room) {
-            false
-        } else {
-            let subject_w = rune::text::measure(&subject, &[], subject_font, None).0;
-            room - subject_w - SNIPPET_GAP >= 120.0
+        let m_el = marks::<S>(k, mail, t, base_plan.has_sign_in());
+        let room_before_pills = one_line_room() - word_w - if m_el.is_some() { 48.0 } else { 0.0 };
+        let plan = base_plan.fit(look, room_before_pills);
+        let pills_w = plan.reserve(look);
+        let room = room_before_pills - pills_w;
+        let tail_fits = |lead_words: &str, gap: f32| -> bool {
+            let need_room = room - gap - 120.0;
+            if room <= 0.0 || lead_words.is_empty() {
+                true
+            } else if need_room <= 0.0 {
+                false
+            } else if subject_clearly_fits(lead_words, subject_font.size, need_room) {
+                true
+            } else if subject_clearly_overflows(lead_words, subject_font.size, need_room) {
+                false
+            } else {
+                let lead_w = rune::text::measure(lead_words, &[], subject_font, None).0;
+                room - lead_w - gap >= 120.0
+            }
         };
-        let line = row()
-            .key("line")
+        let line = match lead {
+            Lead::Summary(ai_raw) => {
+                let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
+                let show_tail = !subject.is_empty() && super::subject_adds_context(&subject, &shown) && tail_fits(&shown, 8.0);
+                let mut lead_t = text(shown).key("subject").font(subject_font).color(i.text).help_when_truncated(ai_raw.to_owned()).truncate_fade().shrink();
+                if !show_tail {
+                    lead_t = lead_t.grow(1.0).min_w(0.0);
+                }
+                row()
+                    .key("line")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_rounded(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(lead_t)
+                    .children(show_tail.then(|| text(format!("· {subject}")).key("snippet").font(subject_font).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0)))
+            }
+            Lead::Subject { summary: Some(ai_raw) } => {
+                let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
+                let show_tail = tail_fits(&subject, SNIPPET_GAP);
+                row()
+                    .key("line")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_rounded(0.0)
+                    .gap(SNIPPET_GAP)
+                    .center_y()
+                    .child(text(subject).key("subject").font(subject_font).color(i.text).truncate_fade().shrink())
+                    .children(show_tail.then(|| text(shown).key("snippet").font(subject_font).color(i.faint).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink()))
+            }
+            Lead::Subject { summary: None } => {
+                let show_tail = tail_fits(&subject, SNIPPET_GAP);
+                row()
+                    .key("line")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_rounded(0.0)
+                    .gap(SNIPPET_GAP)
+                    .center_y()
+                    .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate_fade().shrink())
+                    .children(show_tail.then(|| text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink()))
+            }
+        };
+        let mut content = row()
+            .key("body")
             .grow(1.0)
             .min_w(0.0)
-            .clip_rounded(0.0)
-            .gap(SNIPPET_GAP)
-            .center_y()
-            .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate_fade().shrink())
-            .children(preview_fits.then(|| text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink()));
-        let time_el = time_column(k, mail, t, found.matches.is_none());
-        let end = if m_el.is_none() && word_el.is_none() {
-            time_el.ml(16.0)
-        } else {
-            row().gap(12.0).ml(16.0).h_full().center_y().children(word_el).children(m_el).child(time_el)
-        };
-        row()
-            .key("body")
-            .w_full()
             .h_full()
             .center_y()
             .child(pick_or_dot(k, mail.is_picked(&t.key), unread))
             .child(sender(k, t, found, mail.in_sent(), account.as_deref(), initial.as_deref()).w(f::sender()).min_w(f::sender()).mr(GAP))
-            .child(line)
-            .child(end)
+            .child(line);
+        if word_el.is_some() || m_el.is_some() {
+            content = content.child(row().gap(12.0).ml(12.0).h_full().center_y().children(word_el).children(m_el));
+        }
+        // Mount always-visible 0/1/2 pills and fixed time column as siblings AFTER `content.a11y_hidden()`,
+        // outside `line`'s `clip_rounded(0.0)` so pill keycap shadows and hit areas stay clean.
+        let pills_el = action_pill::cluster::<S>(k, t, look, state, &plan);
+        let time_gap = if pills_el.is_some() { action_pill::CLUSTER_GAP } else { 16.0 };
+        let mut after: Vec<El> = Vec::with_capacity(2);
+        if let Some(p) = pills_el {
+            after.push(p.ml(action_pill::CLUSTER_GAP));
+        }
+        after.push(time_column(k, mail, t, !searching).ml(time_gap).a11y_hidden());
+        (frame(k, height, state, content, after), plan)
     };
-    frame(k, height, state, content).role("option").label(thread_label(mail, t, look.marks)).description(super::thread_description(t))
+    el_out
+        .role("option")
+        .label(action_pill::spoken_label(thread_label(mail, t, look.marks), &final_plan))
+        .description(super::description_of(mail, t, searching))
 }
 
 /// A stack (bundles are off in the default layout; kept for an older route): its name, how many
@@ -608,7 +748,7 @@ pub fn stack_row(k: &Kit, s: &inbox_api::Stack, density: Density, state: RowStat
         )
         .child(el().w(GAP))
         .child(text(s.senders.join(", ")).key("senders").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink());
-    frame(k, row_height(density, false), state, content).role("option").label(label)
+    frame(k, row_height(density, false), state, content, Vec::new()).role("option").label(label)
 }
 
 /// The row that holds back the rest of a section ("21 more"), for an older route.
@@ -624,7 +764,7 @@ pub fn more_row(k: &Kit, hidden: usize, unread: usize, density: Density, state: 
         .child(el().w(f::dot()))
         .child(text(format!("{hidden} more")).font(weight(ROW_TEXT, 520.0)).color(i.muted))
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.faint));
-    frame(k, row_height(density, false), state, content).role("option").label(label)
+    frame(k, row_height(density, false), state, content, Vec::new()).role("option").label(label)
 }
 
 /// A day's heading ("Today", "Earlier this week", "October"): quiet, on the rows' text edge,

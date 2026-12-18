@@ -15,15 +15,18 @@ use inbox_core::Density;
 use rune::{El, col, row, text};
 use rune_kit::Kit;
 
+use super::action_pill;
 use super::column::{self, ROW_TEXT, SENDER_READ, SENDER_UNREAD};
-use super::{RowLook, RowState, dot, snippet, thread_label};
+use super::{Lead, RowLook, RowState, dot, snippet, thread_label};
 use crate::host::Host;
 use crate::mail::Mail;
 use crate::theme::{self, frame as f, ty, weight};
 
-/// A row's two lines, and the air between them.
+/// A row's two lines (top 19 pt + bottom 22 pt for summary & optional 22 pt action pill), and the
+/// air between them. Fits identically inside every density (52 / 56 / 62 pt) with zero expansion.
 const LINE: f32 = 19.0;
-const LINES_GAP: f32 = 1.0;
+const BOTTOM_LINE: f32 = 22.0;
+const LINES_GAP: f32 = 2.0;
 /// How far the row's fill stands in from its pitch, top and bottom.
 const FILL_INSET: f32 = 2.0;
 /// The most of a preview a row's one line can show.
@@ -120,25 +123,63 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         column::clean_preview(&s[..end]).into_owned()
     };
     let height = row_height(look.density);
-    // Its account's word where several are in view, its marks, then when: all of them quiet,
-    // none kept room for on a row without them.
+    let room = (f::width() - f::text_x() - f::end()).max(0.0);
+    let plan = action_pill::plan(mail, t, look, false).fit(look, room);
+    let lead_copy = super::lead_of(mail, t, false);
+    // Its account's word where several are in view, its marks (omitting sign-in if promoted to pill),
+    // then when: all of them quiet, none kept room for on a row without them.
     let word = column::account_word(mail, t, look.marks).map(|w| text(w).key("account-word").font(ty::META).color(i.muted).a11y_hidden());
     let when = text(column::row_date(mail.clock(), t.facts.date)).key("time").font(ty::META).color(i.faint).a11y_hidden();
-    let end = row().key("meta").gap(8.0).center_y().children(word).children(column::marks::<S>(k, mail, t)).child(when);
-    let top = row().key("top").w_full().h(LINE).gap(10.0).center_y().child(sender(k, t, sent)).child(end);
-    let line = row()
-        .key("line")
-        .w_full()
-        .h(LINE)
-        .gap(8.0)
-        .center_y()
-        .child(text(subject).key("subject").font(ROW_TEXT).color(if unread { i.text } else { i.body }).truncate().shrink().min_w(0.0))
-        .child(text(preview).key("snippet").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0));
-    // Clipped, so nothing in a line reaches past the column's edge.
-    let words = col().key("text").grow(1.0).min_w(0.0).clip_rounded(0.0).gap(LINES_GAP).child(top).child(line);
+    let end = row().key("meta").gap(8.0).center_y().children(word).children(column::marks::<S>(k, mail, t, plan.has_sign_in())).child(when);
+    let top = row().key("top").w_full().h(LINE).gap(10.0).center_y().a11y_hidden().child(sender(k, t, sent)).child(end);
+    let lead_ink = if unread { i.text } else { i.body };
+    let line = match lead_copy {
+        Lead::Summary(ai_raw) => {
+            let shown = column::clean_preview(super::cap_chars(ai_raw, PREVIEW_CHARS)).into_owned();
+            row()
+                .key("line")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(LINE)
+                .clip_rounded(0.0)
+                .center_y()
+                .a11y_hidden()
+                .child(text(shown).key("subject").font(ROW_TEXT).color(lead_ink).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink().min_w(0.0))
+        }
+        Lead::Subject { summary: Some(ai_raw) } => {
+            let shown = column::clean_preview(super::cap_chars(ai_raw, PREVIEW_CHARS)).into_owned();
+            row()
+                .key("line")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(LINE)
+                .clip_rounded(0.0)
+                .gap(8.0)
+                .center_y()
+                .a11y_hidden()
+                .child(text(subject).key("subject").font(ROW_TEXT).color(lead_ink).truncate().shrink().min_w(0.0))
+                .child(text(shown).key("snippet").font(ROW_TEXT).color(i.faint).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink().min_w(0.0))
+        }
+        Lead::Subject { summary: None } => row()
+            .key("line")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(LINE)
+            .clip_rounded(0.0)
+            .gap(8.0)
+            .center_y()
+            .a11y_hidden()
+            .child(text(subject).key("subject").font(ROW_TEXT).color(lead_ink).truncate().shrink().min_w(0.0))
+            .child(text(preview).key("snippet").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0)),
+    };
+    // Mount any primary action pill on line 2 as a sibling AFTER `line.a11y_hidden()`, outside
+    // `line`'s `clip_rounded(0.0)` so pill shadow and hit testing stay crisp.
+    let pills = action_pill::cluster::<S>(k, t, look, state, &plan);
+    let bottom = row().key("bottom").w_full().h(BOTTOM_LINE).gap(8.0).center_y().child(line).children(pills);
+    let words = col().key("text").grow(1.0).min_w(0.0).gap(LINES_GAP).child(top).child(bottom);
     let inner_h = height - 2.0 * FILL_INSET;
-    let content = row().key("body").w_full().h_full().pt(((inner_h - 2.0 * LINE - LINES_GAP) / 2.0).floor()).items_start().child(lead(k, mail.is_picked(&t.key), unread)).child(words);
-    let inner = row().key("row").w_full().h(inner_h).pl(f::pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content.a11y_hidden());
+    let content = row().key("body").w_full().h_full().pt(((inner_h - LINE - BOTTOM_LINE - LINES_GAP) / 2.0).max(0.0).floor()).items_start().child(lead(k, mail.is_picked(&t.key), unread)).child(words);
+    let inner = row().key("row").w_full().h(inner_h).pl(f::pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content);
     let inner = surface(k, inner, state, beside);
     // A row that leaves slides out as the full-width list's do, then its room closes.
     col()
@@ -149,6 +190,6 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         .arrives_whole()
         .transition(crate::shell::turn::row())
         .role("option")
-        .label(thread_label(mail, t, look.marks))
-        .description(super::thread_description(t))
+        .label(action_pill::spoken_label(thread_label(mail, t, look.marks), &plan))
+        .description(super::description_of(mail, t, false))
 }

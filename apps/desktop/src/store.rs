@@ -36,17 +36,21 @@ pub struct Saved {
     pub session: Option<crate::native::Session>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// The frame as the person left it: whether its right column is hidden, and what it keeps.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Frame {
     #[serde(default)]
     pub nav_hidden: bool,
     /// The sidebar stays open beside the list (sidebar::docked).
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sidebar: bool,
     /// The sidebar is docked in the window (a toggle opens and closes it), not a drawer that
     /// slides over the list.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sidebar_docked: bool,
     /// Bundled mail collects into rows in the inbox.
     #[serde(default)]
@@ -78,6 +82,25 @@ pub struct Frame {
     /// The first minutes' coach was finished or skipped: it doesn't show again.
     #[serde(default)]
     pub coached: bool,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            nav_hidden: false,
+            sidebar: true,
+            sidebar_docked: true,
+            bundles: false,
+            recent: Vec::new(),
+            welcomed: false,
+            labels: crate::mail::LabelFold::default(),
+            ops_following: Vec::new(),
+            signing_in: Vec::new(),
+            microsoft: Vec::new(),
+            agent_unsubscribe: false,
+            coached: false,
+        }
+    }
 }
 
 /// The settings kept, or the defaults. Kept before themes (no `theme`): they open in the default

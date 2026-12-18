@@ -3,9 +3,15 @@
 
 use inbox_core::MailScope;
 use inbox_core::model::MailboxId;
-use inbox_api::{Account, Authority, BoxInfo, Count, Delta, DirectoryPage, FailureKind, Fault, SyncState};
+use inbox_core::views::{BUCKET_EVERYTHING_ELSE, BUCKET_NEWSLETTERS, BUCKET_RECORDS};
+use inbox_api::{Account, Authority, BoxInfo, Count, Delta, DirectoryPage, FailureKind, Fault, SidebarBucket, SyncState};
 
 /// A mailbox's role, from the engine's role names.
+///
+/// Note: Aplos sidebar buckets (`BUCKET_RECORDS`, `BUCKET_NEWSLETTERS`, `BUCKET_EVERYTHING_ELSE`)
+/// are resolved via [`is_bucket_scope`], [`bucket_of`], [`bucket_scope`], and [`bucket_counted`]
+/// so Wave B3 compiles cleanly without editing exhaustive matches on `Role` in non-owned files
+/// (`mail/mod.rs` / `mail/commands.rs`); Wave C can unify them into `Role::Bucket` if desired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Inbox,
@@ -39,6 +45,41 @@ impl Role {
     pub fn counted(self) -> bool {
         matches!(self, Role::Inbox | Role::Other)
     }
+}
+
+/// Whether `scope` is one of the three Aplos sidebar bucket scopes (`@bucket:records`,
+/// `@bucket:newsletters`, `@bucket:everything_else`).
+pub fn is_bucket_scope(scope: &MailScope) -> bool {
+    matches!(scope, MailScope::Mailbox(id) if matches!(id.as_str(), BUCKET_RECORDS | BUCKET_NEWSLETTERS | BUCKET_EVERYTHING_ELSE))
+}
+
+/// Maps a `MailScope` to its Aplos [`SidebarBucket`] (None for non-bucket mailboxes/labels).
+pub fn bucket_of(scope: &MailScope) -> Option<SidebarBucket> {
+    match scope {
+        MailScope::Mailbox(id) => match id.as_str() {
+            BUCKET_RECORDS => Some(SidebarBucket::ReceiptsRecords),
+            BUCKET_NEWSLETTERS => Some(SidebarBucket::Newsletters),
+            BUCKET_EVERYTHING_ELSE => Some(SidebarBucket::EverythingElse),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Canonical `MailScope` for an Aplos [`SidebarBucket`].
+pub fn bucket_scope(bucket: SidebarBucket) -> MailScope {
+    match bucket {
+        SidebarBucket::Home => MailScope::Inboxes,
+        SidebarBucket::ReceiptsRecords => MailScope::Mailbox(MailboxId::new(BUCKET_RECORDS.to_owned())),
+        SidebarBucket::Newsletters => MailScope::Mailbox(MailboxId::new(BUCKET_NEWSLETTERS.to_owned())),
+        SidebarBucket::EverythingElse => MailScope::Mailbox(MailboxId::new(BUCKET_EVERYTHING_ELSE.to_owned())),
+    }
+}
+
+/// Whether a sidebar bucket shows an unread count badge (`Home` shows `Needs you`, `Everything
+/// Else` shows unread; `Receipts & Records` and `Newsletters` stay quiet).
+pub fn bucket_counted(bucket: SidebarBucket) -> bool {
+    matches!(bucket, SidebarBucket::Home | SidebarBucket::EverythingElse)
 }
 
 /// What the person may do to an account's mail from here.
@@ -512,16 +553,32 @@ impl Dir {
         }
     }
 
-    /// "Inbox", "Starred", an account's name for its inbox, or a mailbox's name.
+    /// Unread count for an Aplos sidebar bucket (`0` while quiet or uncounted).
+    pub fn bucket_unread(&self, bucket: SidebarBucket) -> usize {
+        if !bucket_counted(bucket) {
+            return 0;
+        }
+        self.shown_unread(&bucket_scope(bucket))
+    }
+
+    /// "Inbox", "Starred", a sidebar bucket's name, an account's name for its inbox, or a mailbox's name.
     pub fn scope_title(&self, scope: &MailScope) -> String {
         match scope {
             MailScope::Inboxes => "Inbox".into(),
             MailScope::Starred => "Starred".into(),
-            MailScope::Mailbox(id) => match self.mailbox(id) {
-                Some(b) if Role::of(&b.role) == Role::Inbox => self.account(&b.account).map_or_else(|| "Inbox".into(), |a| a.info.name.clone()),
-                Some(b) => b.name.clone(),
-                None => "Inbox".into(),
-            },
+            MailScope::Mailbox(id) => {
+                if let Some(bucket) = bucket_of(scope) {
+                    return bucket.label().into();
+                }
+                if id.as_str() == "@live" {
+                    return "All mail".into();
+                }
+                match self.mailbox(id) {
+                    Some(b) if Role::of(&b.role) == Role::Inbox => self.account(&b.account).map_or_else(|| "Inbox".into(), |a| a.info.name.clone()),
+                    Some(b) => b.name.clone(),
+                    None => "Inbox".into(),
+                }
+            }
         }
     }
 
@@ -686,5 +743,34 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Busy => "Another copy of Crypt has this mail open. Quit it, then try again.",
         Fault::RateLimited(_) => "The server asked Crypt to slow down. Trying again shortly.",
         Fault::Full | Fault::Closed => "Crypt is busy. Try again in a moment.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_helpers_match_aplos_scopes() {
+        let rec = bucket_scope(SidebarBucket::ReceiptsRecords);
+        let news = bucket_scope(SidebarBucket::Newsletters);
+        let other = bucket_scope(SidebarBucket::EverythingElse);
+        assert!(is_bucket_scope(&rec));
+        assert!(is_bucket_scope(&news));
+        assert!(is_bucket_scope(&other));
+        assert!(!is_bucket_scope(&MailScope::Inboxes));
+        assert_eq!(bucket_of(&rec), Some(SidebarBucket::ReceiptsRecords));
+        assert_eq!(bucket_of(&news), Some(SidebarBucket::Newsletters));
+        assert_eq!(bucket_of(&other), Some(SidebarBucket::EverythingElse));
+        assert!(bucket_counted(SidebarBucket::Home));
+        assert!(bucket_counted(SidebarBucket::EverythingElse));
+        assert!(!bucket_counted(SidebarBucket::ReceiptsRecords));
+        assert!(!bucket_counted(SidebarBucket::Newsletters));
+
+        let dir = Dir::default();
+        assert_eq!(dir.scope_title(&rec), "Receipts & Records");
+        assert_eq!(dir.scope_title(&news), "Newsletters");
+        assert_eq!(dir.scope_title(&other), "Everything Else");
+        assert_eq!(dir.scope_title(&MailScope::Mailbox(MailboxId::new("@live".to_owned()))), "All mail");
     }
 }

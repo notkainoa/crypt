@@ -100,13 +100,14 @@ pub fn set_top_row(h: f32, toggle_reach: f32) {
     TOP_ROW.set((h, toggle_reach));
 }
 
-/// Experiment (with NO_BAND): the inbox's tabs at the list's own top, over its first day's
-/// heading and still as it scrolls, rather than in the sidebar. false puts them under Inbox.
-pub const TABS_IN_LIST: bool = false;
+/// Keep the 4 horizontal Aplos Home tabs visible over Inbox even when the sidebar is docked
+/// (`band_shown() == 0.0`). Rendered in `list-top` outside the list's scroll viewport (opaque,
+/// zero `backdrop_blur`) so sidebar buckets and Home tabs never duplicate each other.
+pub const TABS_IN_LIST: bool = true;
 
 /// The list's own top row where the band has gone: past the window's sidebar button, the tabs
-/// (TABS_IN_LIST) or the place's name; search at its end while no sidebar is out. Outside the
-/// list's scroll, so it stays as the rows scroll under it.
+/// (TABS_IN_LIST) or the place's name; calm sorting status and search at its end. Outside the
+/// list's scroll, so it stays still as the rows scroll under it.
 fn list_top(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
     if band_shown() > 0.0 || mail.directory().none() {
@@ -114,7 +115,8 @@ fn list_top(s: &App, k: &Kit) -> Option<El> {
     }
     let sidebar_out = crate::parts::sidebar::shown_width(mail) > 0.0;
     let lead = if TABS_IN_LIST { Some(list_tabs(k, mail).unwrap_or_else(|| place(k, mail).ml(12.0))) } else { None };
-    if sidebar_out && lead.is_none() {
+    let status = triage_status(k, mail);
+    if sidebar_out && lead.is_none() && status.is_none() {
         return None;
     }
     let (h, reach) = TOP_ROW.get();
@@ -129,17 +131,38 @@ fn list_top(s: &App, k: &Kit) -> Option<El> {
             .w_full()
             .h(h)
             .pl(start)
-            .pr(8.0)
+            .pr(12.0)
             .gap(8.0)
             .center_y()
+            .fill(theme::ink(k.dark).page)
             .transition(rune::Transition::none())
-            .children(lead.map(|l| row().key("list-top-lead").grow(1.0).min_w(0.0).shrink().clip_rounded(0.0).child(l)))
+            .children(lead.map(|l| row().key("list-top-lead").grow(1.0).min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).child(l)))
+            .children(status)
             .children(search),
     )
 }
 
-/// The inbox's tabs at the list's top: their names, the one in view on a quiet pill (no well).
-/// Pressed over an open conversation they go back to the list on that tab, as the band's did.
+/// Help description for each canonical Home tab.
+fn home_tab_help(key: &str) -> Option<&'static str> {
+    match key {
+        "split-needs_you" => Some("Direct replies, questions, or decisions waiting on you"),
+        "split-updates" => Some("Status updates, deliveries, and notifications"),
+        "split-new_people" => Some("First-time senders and introductions"),
+        "split-waiting_on" => Some("Threads waiting on a reply from someone else"),
+        _ => None,
+    }
+}
+
+/// Visible unread badge count for a tab: shown on `Needs you` (and quietly on non-empty tabs
+/// with unread mail).
+fn tab_badge(t: &crate::mail::strip::Tabbed) -> Option<usize> {
+    (t.unread > 0).then_some(t.unread)
+}
+
+/// The inbox's tabs at the list's top (or in the band): all 4 Home sections always visible even
+/// at 0 count, single-weight `TAB_FONT`, active `i.selected` pill with `k.interactive_with` so
+/// hover never overwrites the active fill, tabular `ty::META` count badges, and a quiet hairline
+/// divider before custom splits / pinned labels.
 fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     let tabs = mail.tabs();
     if tabs.is_empty() {
@@ -147,12 +170,38 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     }
     let i = theme::ink(k.dark);
     let mut r = row().key("list-tabs").role("tablist").label("Inbox").gap(TAB_GAP).center_y();
+    let mut saw_home = false;
+    let mut divider_done = false;
     for t in tabs {
+        let is_home = t.key.starts_with("split-");
+        if is_home {
+            saw_home = true;
+        } else if saw_home && !divider_done {
+            divider_done = true;
+            r = r.child(row().key("tabs-divider").px(DIVIDER_PAD).center().a11y_hidden().child(el().w(DIVIDER_W).h(DIVIDER_H).fill(i.rule)));
+        }
         // Writing a new message is on none of them.
         let active = t.active && !mail.composing_new();
         let event = t.event.clone();
+        let badge = tab_badge(&t);
+        let is_needs_you = t.key == "split-needs_you";
+        let section_empty = is_home && mail.splits_here() && badge.is_none() && t.key.strip_prefix("split-").is_some_and(|id| mail.home_section_total(id) == 0);
         let label = if t.unread > 0 { format!("{}, {} unread", t.name, t.unread) } else { t.name.clone() };
-        let b = row()
+        let text_color = if active {
+            i.text
+        } else if section_empty {
+            i.faint
+        } else {
+            i.muted
+        };
+        let count_color = if is_needs_you && !active {
+            i.accent
+        } else if active {
+            i.muted
+        } else {
+            i.faint
+        };
+        let mut b = row()
             .key(format!("list-{}", t.key))
             .role("tab")
             .label(label)
@@ -160,16 +209,16 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             // The band's height, as every control in it.
             .h(f::target())
             .px(TAB_PAD)
+            .gap(COUNT_GAP)
             .center_y()
             .radius(8.0)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
-            .hover(if active { i.selected } else { i.hover })
-            .press(i.pressed)
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text(t.name).font(TAB_FONT).color(if active { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
+            .child(text(t.name).font(TAB_FONT).color(text_color).group_color(i.text).a11y_hidden())
+            .children(badge.map(|n| text(crate::mail::dir::grouped(n)).key("tab-count").font(COUNT_FONT).color(count_color).a11y_hidden()))
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                 // Another tab or place takes what's open with it itself, once its list is on
                 // screen (Mail::go_to); the tab in view, or one of the person's own splits, goes
@@ -182,15 +231,23 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
                 }
                 s.send(event.clone(), tx);
             });
-        let b = if active { b.fill(i.selected) } else { b };
-        r = r.child(k.interactive(b));
+        if let Some(tip) = home_tab_help(&t.key) {
+            b = b.help(tooltip::unless_touch(tip.to_owned()));
+        }
+        // Hover never overwrites the active pill's `i.selected` fill.
+        let b = if active {
+            k.interactive_with(b.fill(i.selected), rune::Color::TRANSPARENT, i.pressed)
+        } else {
+            k.interactive(b)
+        };
+        r = r.child(b);
     }
     Some(r)
 }
 
 /// Search as its glyph alone, where the list's column is narrow (Split view).
 fn search_glyph(k: &Kit) -> El {
-    glyph_button(k, "list-search", &rune_kit::glyphs::SEARCH, "Search or run a command", &keys::primary('k'), false, Event::ToggleCommands)
+    glyph_button(k, "list-search", &rune_kit::glyphs::SEARCH, "Search or run a command", &keys::primary('k'), false, Event::OpenUnifiedSearch)
 }
 
 /// The window's sidebar button where the band has gone: the docked sidebar's toggle, or the
@@ -380,17 +437,49 @@ fn measure_wide(words: &str, font: rune::TextStyle) -> f32 {
     })
 }
 
-/// A tab's side padding, and the gap between tabs: the 6 pt the band keeps between all its
-/// controls (the sidebar's button and the first tab, Compose and search).
+/// A tab's side padding, the gap between tabs, count badge metrics, and the divider before custom
+/// splits / pinned labels.
 const TAB_PAD: f32 = 12.0;
 const TAB_GAP: f32 = 6.0;
+const COUNT_GAP: f32 = 6.0;
+const DIVIDER_W: f32 = 1.0;
+const DIVIDER_H: f32 = 14.0;
+const DIVIDER_PAD: f32 = 6.0;
 /// Every tab's name, the one on screen too: one weight, so only the chosen tab's fill (and the
 /// name's ink) says which is chosen (Ryan, 2026-12-02: "the bold stuff is an anti-signal").
 const TAB_FONT: rune::TextStyle = ty::UI;
+/// Tabular figures for unread badges inside tabs (`ty::META` carries `'tnum' 1`).
+const COUNT_FONT: rune::TextStyle = ty::META;
 
-/// A tab's width: its name and the padding round it.
-fn tab_wide(name: &str) -> f32 {
-    2.0 * TAB_PAD + measure_wide(name, TAB_FONT)
+/// A tab's exact width: its name, its padding, and its optional tabular count badge.
+pub(crate) fn tab_wide(name: &str, unread: usize) -> f32 {
+    let badge = if unread > 0 { COUNT_GAP + measure_wide(&crate::mail::dir::grouped(unread), COUNT_FONT) } else { 0.0 };
+    2.0 * TAB_PAD + measure_wide(name, TAB_FONT) + badge
+}
+
+/// Total horizontal width of a tab slice, including gaps, count badges, and the optional hairline
+/// divider before custom splits / pinned labels.
+pub(crate) fn tabs_wide_of(tabs: &[crate::mail::strip::Tabbed]) -> f32 {
+    if tabs.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    let mut saw_home = false;
+    let mut divider_done = false;
+    for (idx, t) in tabs.iter().enumerate() {
+        if idx > 0 {
+            total += TAB_GAP;
+        }
+        let is_home = t.key.starts_with("split-");
+        if is_home {
+            saw_home = true;
+        } else if saw_home && !divider_done {
+            divider_done = true;
+            total += 2.0 * DIVIDER_PAD + DIVIDER_W + TAB_GAP;
+        }
+        total += tab_wide(&t.name, tab_badge(t).unwrap_or(0));
+    }
+    total
 }
 
 /// The tabs coming into the band: fading in over the page's time, as the band's end does.
@@ -426,11 +515,74 @@ fn side_room(mail: &Mail, chrome: Chrome) -> f32 {
 
 /// The tabs' whole width, as `list_tabs` lays them out.
 fn tabs_wide(mail: &Mail) -> f32 {
-    let tabs = mail.tabs();
-    if tabs.is_empty() {
-        return 0.0;
+    tabs_wide_of(&mail.tabs())
+}
+
+/// Calm background AI triage status text from `mail.ai.progress`: `"Sorting N…"` while active,
+/// `"Sorting paused"` when paused with pending threads, None at rest.
+fn sorting_words(progress: Option<&inbox_api::TriageProgress>, enabled: bool) -> Option<(String, bool, Option<&'static str>)> {
+    if !enabled {
+        return None;
     }
-    tabs.iter().map(|t| tab_wide(&t.name)).sum::<f32>() + TAB_GAP * (tabs.len() - 1) as f32
+    let p = progress?;
+    if p.pending == 0 {
+        return None;
+    }
+    if p.paused {
+        let why = match p.reason.as_deref() {
+            Some("budget") => Some("Daily AI token limit reached — open Settings"),
+            Some("auth") => Some("AI provider needs a key — open Settings"),
+            Some("offline") => Some("Waiting to reconnect before resuming sorting"),
+            _ => Some("Background sorting is paused — open Settings"),
+        };
+        Some(("Sorting paused".to_owned(), true, why))
+    } else if p.active {
+        Some((format!("Sorting {}…", crate::mail::dir::grouped(p.pending as usize)), false, None))
+    } else {
+        None
+    }
+}
+
+/// Measured width of the calm sorting status indicator in `band-end`, for `line_room`.
+fn sorting_wide(mail: &Mail) -> f32 {
+    let Some((words, _, _)) = sorting_words(mail.ai.progress.as_ref(), mail.settings().ai_home_sorting) else {
+        return 0.0;
+    };
+    16.0 + 6.0 + 6.0 + measure_wide(&words, ty::META) + 10.0
+}
+
+/// Calm `"Sorting N…"` / `"Sorting paused"` status indicator in `band-end` (and `list-top`).
+/// Solid opaque styling, zero `backdrop_blur`, absent once sorting catches up.
+fn triage_status(k: &Kit, mail: &Mail) -> Option<El> {
+    let (words, paused, why) = sorting_words(mail.ai.progress.as_ref(), mail.settings().ai_home_sorting)?;
+    let i = theme::ink(k.dark);
+    let dot_color = if paused { i.muted } else { i.accent };
+    let text_color = if paused { i.muted } else { i.faint };
+    let mut pill = row()
+        .key("triage-status")
+        .h(26.0)
+        .px(8.0)
+        .gap(6.0)
+        .mr(10.0)
+        .center_y()
+        .radius(6.0)
+        .child(el().key("triage-dot").size(6.0, 6.0).radius(3.0).fill(dot_color).a11y_hidden())
+        .child(text(words.clone()).font(ty::META).color(text_color).a11y_hidden());
+    if paused {
+        pill = pill
+            .role("button")
+            .label(words)
+            .help(tooltip::unless_touch(why.unwrap_or("Sorting paused").to_owned()))
+            .border(1.0, i.rule)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::OpenSettings, tx));
+        Some(k.interactive(theme::craft::press(pill)))
+    } else {
+        Some(pill.role("status").label(words))
+    }
 }
 
 /// Mail that arrived above while the list is scrolled away from its top: the list holds what's
@@ -478,7 +630,7 @@ fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
     let (inner, lead) = band_inner(chrome, a.side == 0.0);
     let inner = inner - super::split::tail_wide(s);
-    let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0);
+    let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0) + sorting_wide(mail);
     // "3 new" after the tabs or the name, with the gap before it.
     let n = mail.arrived();
     let chip = if n > 0 && list::scrolled() > 1.0 { 14.0 + 16.0 + 11.0 + 5.0 + wide(&format!("{n} new"), weight(ty::META, 520.0)) } else { 0.0 };
@@ -509,6 +661,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .h(f::target())
         .center_y()
         .justify_end()
+        .children(triage_status(k, mail))
         .children(crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome)))
         .children(away(s, k))
         // The first download, quietly, while the inbox is already in use (onboard::backfill: the
@@ -618,6 +771,60 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     // Sent leads with what's on its way; Drafts is the drafts themselves.
     if mail.in_sent() && mail.finder().is_none() && let Some(strip) = places::sending_strip(s, k) {
         body = col().key("list-body-sent").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
+    }
+    // Aplos Receipts & Records (`@bucket:records`): understated summary header strip & filter chips.
+    if crate::mail::receipts_view::is_records_scope(&mail.route().scope) && mail.finder().is_none() {
+        let summaries: Vec<inbox_api::Summary> = mail
+            .list()
+            .held()
+            .iter()
+            .filter_map(|r| match r {
+                inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let rv = crate::mail::receipts_view::ReceiptsView::build(&summaries, &mail.receipts, mail.clock());
+        let strip = crate::mail::receipts_view::summary_header_strip::<App>(
+            k,
+            &mail.receipts,
+            &rv,
+            |s: &mut App, action: crate::mail::receipts_view::ReceiptsUiAction, tx: &mut Tx| {
+                let now_ms = inbox_core::time::now_ms();
+                match &action {
+                    crate::mail::receipts_view::ReceiptsUiAction::CopyOrder(copy) => {
+                        tx.copy(copy.code.clone());
+                        s.mail.receipts.mark_copied(copy.thread_key.clone(), now_ms);
+                    }
+                    crate::mail::receipts_view::ReceiptsUiAction::ExportCsv => {
+                        let rows: Vec<inbox_api::Summary> = s
+                            .mail
+                            .list()
+                            .held()
+                            .iter()
+                            .filter_map(|r| match r {
+                                inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } => Some(t.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let view = crate::mail::receipts_view::ReceiptsView::build(&rows, &s.mail.receipts, s.mail.clock());
+                        let export = view.export_csv(&s.mail.receipts);
+                        tx.copy(export.content);
+                    }
+                    _ => {
+                        s.mail.receipts.apply(&action, now_ms);
+                    }
+                }
+                tx.wake_at(tx.clock());
+            },
+        );
+        body = col().key("list-body-records").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
+    }
+    // Aplos Newsletters (`@bucket:newsletters`): publication rollup & 1-click Unsubscribe strip.
+    if inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id()) == Some(inbox_api::SidebarBucket::Newsletters)
+        && mail.finder().is_none()
+        && let Some(strip) = newsletters_header_strip(k, mail)
+    {
+        body = col().key("list-body-newsletters").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
     }
     // Left for a place still on its way, their rows stay until its page lands, out of reach.
     if mail.drafts_shown() && mail.finder().is_none() {
@@ -929,4 +1136,189 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
         return split.transition(rune::Transition::offset(0.0, 22.0).combined(rune::Transition::opacity()).springs(rune::SpringPair::new(rune::Spring::new(0.6, 0.0), rune::Spring::NONE))).enter_delay(0.2);
     }
     split
+}
+
+/// Understated opaque header strip for `@bucket:newsletters`: publication rollup, sort cycle pill,
+/// and 1-click unsubscribe pills for active publications (zero `backdrop_blur`).
+fn newsletters_header_strip(k: &Kit, mail: &Mail) -> Option<El> {
+    let summaries: Vec<inbox_api::Summary> = mail
+        .list()
+        .held()
+        .iter()
+        .filter_map(|r| match r {
+            inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    if summaries.is_empty() {
+        return None;
+    }
+    let now_ms = mail.clock().now_ms;
+    let groups = mail.newsletters.groups(&summaries, now_ms);
+    if groups.is_empty() {
+        return None;
+    }
+    let stats = crate::mail::newsletters::summary_stats(&groups);
+    let i = theme::ink(k.dark);
+
+    let pub_label = if stats.publication_count == 1 {
+        "1 publication".to_owned()
+    } else {
+        format!("{} publications", stats.publication_count)
+    };
+    let summary_text = if stats.unread_issue_count > 0 {
+        format!("{pub_label} · {} unread", stats.unread_issue_count)
+    } else {
+        pub_label
+    };
+
+    let sort_label = mail.newsletters.sort.label();
+    let sort_btn = k.interactive(
+        row()
+            .key("newsletters-sort-btn")
+            .role("button")
+            .label(format!("Sort newsletters: {sort_label}"))
+            .h(24.0)
+            .px(8.0)
+            .center_y()
+            .radius(theme::craft::CELL)
+            .border(1.0, i.rule)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(sort_label).font(ty::META).color(i.muted).a11y_hidden())
+            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                s.mail.newsletters.cycle_sort();
+                tx.wake_at(tx.clock());
+            }),
+    );
+
+    let top = row()
+        .key("newsletters-head-top")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(text("Newsletters").font(weight(ty::UI, 600.0)).color(i.text))
+                .child(text(summary_text).font(ty::META).color(i.muted)),
+        )
+        .child(sort_btn);
+
+    let mut chips = row().key("newsletters-pubs").w_full().flex_wrap().gap(6.0).center_y();
+    for group in groups.iter().take(4) {
+        let sender_key = group.sender_key.clone();
+        let display = group.display_name.clone();
+        let cadence = group.cadence_label.clone();
+        let unsubbed = group.unsubscribed;
+        let target = group.unsubscribe_target.clone();
+        let pill_key = format!("nl-pub-{}", sender_key.replace('/', "_"));
+        let mut pill = row()
+            .key(pill_key)
+            .h(26.0)
+            .pl(8.0)
+            .pr(6.0)
+            .gap(6.0)
+            .center_y()
+            .radius(theme::craft::CELL)
+            .fill(i.chip)
+            .child(text(display.clone()).font(ty::META).color(i.text))
+            .child(text(cadence).font(ty::META).color(i.faint));
+        if !unsubbed && let Some(tk) = target {
+            let sk = sender_key.clone();
+            let g_clone = group.clone();
+            let unsub_btn = k.interactive(
+                row()
+                    .key(format!("nl-unsub-{}", sk.replace('/', "_")))
+                    .role("button")
+                    .label(format!("Unsubscribe from {display}"))
+                    .h(20.0)
+                    .px(6.0)
+                    .center_y()
+                    .radius(4.0)
+                    .border(1.0, i.rule)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(text("Unsubscribe").font(ty::META).color(i.muted).a11y_hidden())
+                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                        if let Some(plan) = s.mail.newsletters.begin_unsubscribe_group(&g_clone) {
+                            let mut act = inbox_api::SuggestedAction::new(
+                                format!("nl-unsub-{}", plan.sender_key),
+                                inbox_api::ActionKind::Unsubscribe,
+                                inbox_api::ActionSlot::ReaderAction,
+                                "Unsubscribe",
+                            );
+                            act.detail = Some(format!("Unsubscribe from {}", plan.display_name));
+                            s.send(Event::RunAiAction { key: tk.clone(), action: act }, tx);
+                        }
+                        tx.wake_at(tx.clock());
+                    }),
+            );
+            pill = pill.child(unsub_btn);
+        } else if unsubbed {
+            pill = pill.child(text("Unsubscribed").font(ty::META).color(i.faint));
+        }
+        chips = chips.child(pill);
+    }
+
+    Some(
+        col()
+            .key("newsletters-header-strip")
+            .w_full()
+            .fill(i.page)
+            .child(
+                col()
+                    .w_full()
+                    .px(f::inset())
+                    .py(10.0)
+                    .gap(8.0)
+                    .child(top)
+                    .child(chips),
+            )
+            .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail::strip::Tabbed;
+
+    fn tab(key: &str, name: &str, unread: usize) -> Tabbed {
+        Tabbed { key: key.to_owned(), name: name.to_owned(), active: false, unread, event: Event::Back }
+    }
+
+    #[test]
+    fn tab_wide_includes_count_badge_and_divider() {
+        let bare = tab_wide("Needs you", 0);
+        let with_count = tab_wide("Needs you", 12);
+        assert!(with_count > bare + COUNT_GAP, "expected count badge to expand tab_wide ({with_count} vs {bare})");
+
+        let four_home = vec![
+            tab("split-needs_you", "Needs you", 4),
+            tab("split-updates", "Updates", 0),
+            tab("split-new_people", "New people", 2),
+            tab("split-waiting_on", "Waiting on", 0),
+        ];
+        let w_home = tabs_wide_of(&four_home);
+        let mut with_pin = four_home.clone();
+        with_pin.push(tab("pin-vip", "VIP", 1));
+        let w_pin = tabs_wide_of(&with_pin);
+        let expected_extra = TAB_GAP + 2.0 * DIVIDER_PAD + DIVIDER_W + TAB_GAP + tab_wide("VIP", 1);
+        assert!((w_pin - w_home - expected_extra).abs() < 0.01);
+    }
+
+    #[test]
+    fn sorting_status_reads_triage_progress() {
+        let idle = inbox_api::TriageProgress { active: false, pending: 0, ..Default::default() };
+        assert!(sorting_words(Some(&idle), true).is_none());
+
+        let running = inbox_api::TriageProgress { active: true, pending: 1_240, ..Default::default() };
+        assert_eq!(sorting_words(Some(&running), true), Some(("Sorting 1,240…".to_owned(), false, None)));
+        assert!(sorting_words(Some(&running), false).is_none());
+
+        let stalled = inbox_api::TriageProgress { active: false, pending: 7, paused: true, reason: Some("budget".into()), ..Default::default() };
+        let res = sorting_words(Some(&stalled), true);
+        assert!(matches!(res, Some((ref w, true, Some(_))) if w == "Sorting paused"));
+    }
 }

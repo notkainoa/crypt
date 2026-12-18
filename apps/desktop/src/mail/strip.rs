@@ -32,28 +32,63 @@ impl Mail {
             _ => None,
         };
         let on_pin = pins.iter().any(|b| Some(b.id.as_str()) == here);
+        let sorting = self.settings().ai_home_sorting;
         let mut out: Vec<Tabbed> = if self.splits_here() {
-            let splits = self.splits();
-            if splits.is_empty() {
-                // Not here yet: no tabs.
-                if !self.ready() {
-                    return Vec::new();
-                }
-                // An inbox with nothing in it keeps its first split's tab, as it was when its last
-                // conversation left (Superhuman keeps the tabs at zero): the band doesn't change
-                // place under the person.
-                match PresetId::Splits.spec().sections.first() {
-                    Some(first) => vec![Tabbed { key: format!("split-{}", first.id), name: first.name.to_owned(), active: true, unread: 0, event: Event::SetTab(first.id) }],
-                    None if !pins.is_empty() => vec![Tabbed { key: "split-inbox".into(), name: self.title(), active: true, unread: 0, event: Event::SetScope(self.route.scope.clone()) }],
-                    None => return Vec::new(),
-                }
+            if !self.ready() && self.list.sections.is_empty() {
+                return Vec::new();
+            }
+            if !sorting {
+                // AI Home sorting off: collapse cleanly to a single Inbox tab (preserving custom splits & pins).
+                vec![Tabbed {
+                    key: format!("split-{}", inbox_core::views::HOME_NEEDS_YOU),
+                    name: "Inbox".to_owned(),
+                    active: true,
+                    unread: self.dir.shown_unread(&self.route.scope),
+                    event: Event::SetTab(inbox_core::views::HOME_NEEDS_YOU),
+                }]
             } else {
-                let marked = self.marked_tab();
-                splits.into_iter().map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: Some(s.id) == marked, unread: s.count.unread, event: Event::SetTab(s.id) }).collect()
+                // Always keep all 4 canonical Home tabs visible (Needs you · Updates · New people ·
+                // Waiting on), even at 0 count, so the strip stays still as mail is triaged.
+                let marked = self.marked_tab().or_else(|| PresetId::Splits.spec().sections.first().map(|s| s.id));
+                PresetId::Splits
+                    .spec()
+                    .sections
+                    .iter()
+                    .map(|sec| {
+                        let unread = self.home_section_count(sec.id).unread;
+                        Tabbed {
+                            key: format!("split-{}", sec.id),
+                            name: sec.name.to_owned(),
+                            active: Some(sec.id) == marked,
+                            unread,
+                            event: Event::SetTab(sec.id),
+                        }
+                    })
+                    .collect()
             }
         } else if on_pin {
-            // The Feed is named where it holds something, and from a label that's unknown.
-            PresetId::Splits.spec().sections.iter().filter(|s| s.id != "feed").map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: false, unread: 0, event: Event::SetTab(s.id) }).collect()
+            if !sorting {
+                vec![Tabbed {
+                    key: format!("split-{}", inbox_core::views::HOME_NEEDS_YOU),
+                    name: "Inbox".to_owned(),
+                    active: false,
+                    unread: 0,
+                    event: Event::SetTab(inbox_core::views::HOME_NEEDS_YOU),
+                }]
+            } else {
+                PresetId::Splits
+                    .spec()
+                    .sections
+                    .iter()
+                    .map(|sec| Tabbed {
+                        key: format!("split-{}", sec.id),
+                        name: sec.name.to_owned(),
+                        active: false,
+                        unread: 0,
+                        event: Event::SetTab(sec.id),
+                    })
+                    .collect()
+            }
         } else {
             return Vec::new();
         };
@@ -64,6 +99,54 @@ impl Mail {
             out.push(Tabbed { key: format!("pin-{}", b.id), name, active: Some(b.id.as_str()) == here, unread: self.dir.shown_unread(&scope), event: Event::SetScope(scope) });
         }
         out
+    }
+
+    /// Live `(total, unread)` count for a Home section slug (`needs_you`, `updates`, `new_people`,
+    /// `waiting_on`), adjusted for optimistically removed rows when it is the active tab.
+    fn home_section_count(&self, id: &str) -> inbox_api::Count {
+        if let Some(s) = self.list.sections.iter().find(|s| s.id == id) {
+            return if Some(s.id) == self.list.active_tab { self.list.less(&s.count) } else { s.count.clone() };
+        }
+        inbox_api::Count::default()
+    }
+
+    /// Total items in a Home section (`0` when empty or not yet loaded).
+    pub fn home_section_total(&self, id: &str) -> usize {
+        self.home_section_count(id).total
+    }
+
+    /// Unread badge count for the sidebar's **Inbox** row: uses the `Needs you` section's unread
+    /// count once Home sections have loaded (and AI Home sorting is on), falling back to the
+    /// directory's inbox unread count before the first Home page arrives or when AI sorting is off.
+    pub fn needs_you_unread(&self) -> usize {
+        if self.settings().ai_home_sorting
+            && let Some(s) = self.list.sections.iter().find(|s| s.id == inbox_core::views::HOME_NEEDS_YOU)
+        {
+            return if Some(s.id) == self.list.active_tab { self.list.less(&s.count).unread } else { s.count.unread };
+        }
+        self.dir.shown_unread(&MailScope::Inboxes)
+    }
+
+    /// Number of conversations currently snoozed / waiting in Later.
+    pub fn snoozed_count(&self) -> usize {
+        self.snoozes.len()
+    }
+
+    /// Scope of the Reminders / Later mailbox for the active account (or the first account that has
+    /// one in All accounts).
+    pub fn reminders_scope(&self) -> Option<MailScope> {
+        let current = self.dir.account_of(&self.route.scope).filter(|_| self.dir.accounts.len() > 1).map(|a| a.info.id.as_str());
+        self.dir
+            .boxes
+            .iter()
+            .find(|b| b.name == REMINDERS && current.is_none_or(|acct| b.account == acct))
+            .map(|b| MailScope::Mailbox(m::MailboxId::new(b.id.clone())))
+    }
+
+    /// Active sidebar bucket when viewing `@bucket:records`, `@bucket:newsletters`, or
+    /// `@bucket:everything_else`.
+    pub fn active_bucket(&self) -> Option<inbox_api::SidebarBucket> {
+        dir::bucket_of(&self.route.scope)
     }
 
     /// The split the band marks: always matches the split whose rows are on screen so a new

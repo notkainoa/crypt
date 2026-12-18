@@ -209,3 +209,77 @@ pub static TERMINAL: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M4.5 6.25L6.75 8.25L4.5 10.25M8.25 10.25H11.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+// Aplos Home, the sidebar's buckets and the rows' suggested actions: the same box, stroke and
+// caps as the glyphs above, drawn from the shapes the things are (no sparkles).
+
+/// A receipt slip with a notched foot and two lines of figures: Receipts & Records.
+pub static RECEIPTS: Icon = Icon {
+    name: "inbox-receipts",
+    view: 16.0,
+    body: r#"<path d="M3.5 2.5C3.5 1.95 3.95 1.5 4.5 1.5H11.5C12.05 1.5 12.5 1.95 12.5 2.5V14.5L10.5 13.25L8.75 14.5L7 13.25L5.25 14.5L3.5 13.25V2.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M5.75 5H10.25M5.75 7.75H10.25M5.75 10.5H8" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// A folded sheet with a headline block and columns: Newsletters.
+pub static NEWSLETTERS: Icon = Icon {
+    name: "inbox-newsletters",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.5" width="12" height="11" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M4.75 5.5H8V8.25H4.75Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M9.75 5.75H11.5M9.75 8.25H11.5M4.75 10.75H11.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// Three leaves, offset one above the next: Everything Else.
+pub static EVERYTHING_ELSE: Icon = Icon {
+    name: "inbox-everything-else",
+    view: 16.0,
+    body: r#"<path d="M2.25 5.5L8 2.5L13.75 5.5L8 8.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M2.25 8.25L8 11.25L13.75 8.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.25 11L8 14L13.75 11" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// A summary: a line, a shorter one, then the last short: the row's one-line summary and the
+/// reader's Summary segment.
+pub static SUMMARY_LINES: Icon = Icon {
+    name: "inbox-summary-lines",
+    view: 16.0,
+    body: r#"<path d="M2.5 4H13.5M2.5 8H11M2.5 12H7.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// The inbox's tray with its mail sorted into lines above it: Home with its tabs sorted.
+pub static AI_INBOX: Icon = Icon {
+    name: "inbox-ai-inbox",
+    view: 16.0,
+    body: r#"<path d="M4.5 2.5H11.5M5.75 4.75H10.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M2 10L3.75 7H12.25L14 10V13.5H2Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M2 10H5.5L6.5 11.5H9.5L10.5 10H14" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/>"#,
+};
+
+/// An arrow leaving a box: a link that opens outside the app.
+pub static EXTERNAL: Icon = Icon {
+    name: "inbox-external",
+    view: 16.0,
+    body: r#"<path d="M9.5 2.5H13.5V6.5M13.5 2.5L7.5 8.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 9V12.5C12.5 13.05 12.05 13.5 11.5 13.5H3.5C2.95 13.5 2.5 13.05 2.5 12.5V4.5C2.5 3.95 2.95 3.5 3.5 3.5H7" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// A card with its stripe and number: Pay.
+pub static CREDIT_CARD: Icon = Icon {
+    name: "inbox-credit-card",
+    view: 16.0,
+    body: r#"<rect x="1.75" y="3.5" width="12.5" height="9" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M1.75 6.5H14.25M4.5 9.75H7.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// A bell struck through: muted.
+pub static BELL_OFF: Icon = Icon {
+    name: "inbox-bell-off",
+    view: 16.0,
+    body: r#"<path d="M6.1 2.7C6.68 2.4 7.32 2.25 8 2.25C10.35 2.25 12 4.1 12 6.5V8.6M13.25 11.25H2.75L4 9.5V6.5C4 5.95 4.09 5.44 4.26 4.98" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.5 11.75C6.75 12.8 7.3 13.5 8 13.5C8.7 13.5 9.25 12.8 9.5 11.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M2.5 2.5L13.5 13.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// A paper plane with a small clock: Scheduled send.
+pub static SEND_CLOCK: Icon = Icon {
+    name: "inbox-send-clock",
+    view: 16.0,
+    body: r#"<path d="M13.25 6.25L2.5 2.5L5 7.75L9 8L5.5 9.75L6.25 13L8.1 11.6" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="11.5" cy="11.5" r="2.75" stroke="currentColor" stroke-width="1.15" fill="none"/><path d="M11.5 10.35V11.6L12.35 12.15" stroke="currentColor" stroke-width="1.15" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Stacked envelopes: All mail.
+pub static ALL_MAIL: Icon = Icon {
+    name: "inbox-all-mail",
+    view: 16.0,
+    body: r#"<rect x="2" y="4.25" width="12" height="9" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M3 5.25L8 8.75L13 5.25M4.25 2.25H11.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

@@ -147,7 +147,7 @@ pub fn search_bar(k: &Kit, compact: bool) -> El {
         .child(icon(&glyphs::SEARCH, 16.0).color(i.muted).a11y_hidden())
         .child(text("Search").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
         .child(caps)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleCommands, tx));
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::OpenUnifiedSearch, tx));
     k.interactive(theme::craft::well(b, k.dark))
 }
 
