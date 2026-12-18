@@ -3953,7 +3953,7 @@ fn page<S: Host>(
     // Steady Full mode: slim Summary card (when triaged with summary) or quiet untriaged strip
     // (when untriaged / Pending / Failed) above the full email.
     let top_strip = match triage {
-        Some(t) => summary::compact_strip::<S>(k, key, t, look),
+        Some(t) => summary::compact_strip::<S>(k, mail, key, page, t, look),
         None => summary::untriaged_strip::<S>(k, mail, key, page, look),
     };
     outer.children(top_strip).child(full_email)

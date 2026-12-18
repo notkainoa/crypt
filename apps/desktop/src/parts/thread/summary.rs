@@ -15,10 +15,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use inbox_api::{
-    AplosJob, DecidedBy, Key, ReaderPage, SidebarBucket, SummaryEligibility, ThreadTriage,
-    TriageState,
+    AplosJob, DecidedBy, HeroBookingKind, HeroFact, HeroPackageStage, HeroTotalKind, Key,
+    ReaderPage, SidebarBucket, SummaryEligibility, SummaryFact, ThreadTriage, TriageState,
+    format_date_only_utc, format_hero_wall, format_hero_wall_iso, format_hero_wall_then,
 };
 use inbox_core::settings::ThreadReadMode;
+use inbox_core::time::LocalClock;
 use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
@@ -480,21 +482,685 @@ pub fn format_provenance(triage: &ThreadTriage) -> Option<String> {
     }
 }
 
+/// Formats the due-date pill label in the Summary card header.
+/// When `due_date_only` is true, renders the UTC civil date (`"Due Jan 5"`) with zero timezone
+/// shift and no synthetic clock time.
+pub fn format_due_badge(due_ms: i64, due_date_only: bool, clock: &LocalClock) -> String {
+    if due_date_only {
+        format!("Due {}", format_date_only_utc(due_ms))
+    } else {
+        format!("Due {}", clock.when(due_ms))
+    }
+}
+
+/// Live freshness state for a `HeroFact::Code`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeStatus {
+    pub fresh: bool,
+    /// Optional countdown note such as `"expires in 12 min"` when fresh with a stated expiry.
+    pub expiry_note: Option<String>,
+}
+
+/// Evaluates whether a `HeroFact::Code` is still fresh at `now_ms`, matching `smart::fresh_code`
+/// and `inbox_core::signin` rules (5 min clock skew, 60 min max window, plus any stated expiry).
+pub fn code_status(now_ms: i64, date_ms: i64, stated_expires_ms: Option<i64>) -> CodeStatus {
+    let age = now_ms.saturating_sub(date_ms);
+    if !(-inbox_core::signin::AHEAD_MS..crate::mail::smart::CODE_FRESH_MS).contains(&age) {
+        return CodeStatus { fresh: false, expiry_note: None };
+    }
+    if let Some(exp) = stated_expires_ms {
+        let ends = inbox_core::signin::ends(date_ms, Some(exp));
+        if now_ms >= ends {
+            return CodeStatus { fresh: false, expiry_note: None };
+        }
+        let left = ((ends - now_ms).max(0) + 59_999) / 60_000;
+        return CodeStatus {
+            fresh: true,
+            expiry_note: Some(format!("expires in {left} min")),
+        };
+    }
+    CodeStatus { fresh: true, expiry_note: None }
+}
+
+/// Resolves `CodeStatus` for `page`/`triage` using the provenance (or newest external) message's
+/// timestamp and any stated expiry from `Summary.signin` or the message body.
+pub(crate) fn code_status_for_page(
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    triage: &ThreadTriage,
+) -> CodeStatus {
+    let msg = triage
+        .summary
+        .as_ref()
+        .and_then(|s| s.provenance_msg_id.as_deref())
+        .and_then(|id| page.messages.iter().find(|m| m.header.id == id))
+        .or_else(|| page.messages.iter().rev().find(|m| !m.from_me))
+        .or_else(|| page.messages.last());
+    let Some(m) = msg else {
+        return CodeStatus { fresh: true, expiry_note: None };
+    };
+    let date_ms = m.header.date;
+    let stated_expires = mail
+        .summary(key)
+        .and_then(|s| s.signin.as_ref().and_then(|si| si.expires))
+        .or_else(|| {
+            let text = m.header.text.as_deref().unwrap_or(&m.header.preview);
+            inbox_core::signin::lasts(text)
+                .or_else(|| inbox_core::signin::lasts(&m.header.preview))
+                .map(|dur| date_ms.saturating_add(dur))
+        });
+    code_status(mail.clock().now_ms, date_ms, stated_expires)
+}
+
+fn hero_glyph(hero: &HeroFact) -> &'static Icon {
+    match hero {
+        HeroFact::Code { .. } => &glance::KEY,
+        HeroFact::Package { .. } => &glance::PACKAGE,
+        HeroFact::Flight { .. } => &glance::PLANE,
+        HeroFact::Booking { .. } => &glance::TICKET,
+        HeroFact::Total { .. } => &glance::RECEIPT,
+    }
+}
+
+fn package_stage_words(stage: HeroPackageStage) -> &'static str {
+    match stage {
+        HeroPackageStage::Preparing => "Preparing to ship",
+        HeroPackageStage::Shipped => "On its way",
+        HeroPackageStage::OutForDelivery => "Out for delivery",
+        HeroPackageStage::Delivered => "Delivered",
+        HeroPackageStage::Problem => "Delivery problem",
+    }
+}
+
+fn booking_kind_words(kind: HeroBookingKind) -> &'static str {
+    match kind {
+        HeroBookingKind::Event => "Event booking",
+        HeroBookingKind::Restaurant => "Table booking",
+        HeroBookingKind::Hotel => "Hotel booking",
+    }
+}
+
+fn spaced_code(code: &str) -> String {
+    code.chars().map(String::from).collect::<Vec<_>>().join(" ")
+}
+
+/// Compact 1-line hero summary prefix for `compact_strip` (Full mode's slim top Summary card).
+/// Returns `None` for an expired `HeroFact::Code` so stale codes don't take over the strip.
+pub fn compact_hero_label(hero: &HeroFact, clock: &LocalClock, code_fresh: bool) -> Option<String> {
+    match hero {
+        HeroFact::Code { code, .. } => {
+            if !code_fresh || code.trim().is_empty() {
+                return None;
+            }
+            Some(format!("Code {}", code.trim()))
+        }
+        HeroFact::Total { kind, amount, due, .. } => {
+            let kind_word = match kind {
+                HeroTotalKind::Invoice => "invoice",
+                HeroTotalKind::Receipt => "receipt",
+                HeroTotalKind::Refund => "refund",
+            };
+            match (kind, due) {
+                (HeroTotalKind::Invoice, Some(d)) => {
+                    Some(format!("{amount} {kind_word} · due {}", format_hero_wall(d, clock)))
+                }
+                (_, Some(d)) => Some(format!("{amount} {kind_word} · {}", format_hero_wall(d, clock))),
+                (_, None) => Some(format!("{amount} {kind_word}")),
+            }
+        }
+        HeroFact::Flight { number, from, to, .. } => {
+            let from = from.trim();
+            let to = to.trim();
+            if !from.is_empty() && !to.is_empty() {
+                Some(format!("{number} · {from} → {to}"))
+            } else {
+                Some(format!("Flight {number}"))
+            }
+        }
+        HeroFact::Package { stage, carrier, .. } => {
+            let st = package_stage_words(*stage);
+            match carrier.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                Some(c) => Some(format!("{st} · {c}")),
+                None => Some(st.to_owned()),
+            }
+        }
+        HeroFact::Booking { kind, name, starts, .. } => {
+            let base = if !name.trim().is_empty() {
+                name.trim()
+            } else {
+                booking_kind_words(*kind)
+            };
+            match starts {
+                Some(s) => Some(format!("{base} · {}", format_hero_wall(s, clock))),
+                None => Some(base.to_owned()),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HeroButton {
+    key: &'static str,
+    label: String,
+    spoken: String,
+    act: SmartAct,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HeroDisplay {
+    title: String,
+    a11y_label: String,
+    lines: Vec<String>,
+    quiet: Vec<String>,
+    buttons: Vec<HeroButton>,
+    is_code: bool,
+    muted_expired: bool,
+}
+
+fn build_hero_display(
+    hero: &HeroFact,
+    key: &Key,
+    clock: &LocalClock,
+    code_st: &CodeStatus,
+) -> HeroDisplay {
+    match hero {
+        HeroFact::Code { code, for_what, .. } => {
+            let spelled = spaced_code(code);
+            let service = for_what.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if code_st.fresh {
+                let mut meta_parts: Vec<String> = Vec::new();
+                if let Some(svc) = service {
+                    meta_parts.push(svc.to_owned());
+                }
+                meta_parts.push("Sign-in code".to_owned());
+                if let Some(exp) = &code_st.expiry_note {
+                    meta_parts.push(exp.clone());
+                }
+                HeroDisplay {
+                    title: code.clone(),
+                    a11y_label: format!("Sign-in code {spelled}"),
+                    lines: vec![],
+                    quiet: vec![meta_parts.join(" · ")],
+                    buttons: vec![HeroButton {
+                        key: "summary-hero-copy",
+                        label: glance::COPY_CODE.to_owned(),
+                        spoken: format!("Copy the code {spelled}"),
+                        act: SmartAct::CopyCode(key.clone(), code.clone()),
+                    }],
+                    is_code: true,
+                    muted_expired: false,
+                }
+            } else {
+                let quiet = match service {
+                    Some(svc) => format!("{svc} · Sign-in code · expired"),
+                    None => "Sign-in code · expired".to_owned(),
+                };
+                HeroDisplay {
+                    title: code.clone(),
+                    a11y_label: format!("Expired sign-in code {spelled}"),
+                    lines: vec![],
+                    quiet: vec![quiet],
+                    buttons: vec![],
+                    is_code: true,
+                    muted_expired: true,
+                }
+            }
+        }
+        HeroFact::Total { kind, amount, due, reference, .. } => {
+            let kind_word = match kind {
+                HeroTotalKind::Receipt => "Receipt",
+                HeroTotalKind::Invoice => "Invoice",
+                HeroTotalKind::Refund => "Refund",
+            };
+            let title = format!("{amount} · {kind_word}");
+            let mut quiet_parts = Vec::new();
+            if let Some(d) = due {
+                let prefix = if *kind == HeroTotalKind::Invoice { "Due " } else { "" };
+                quiet_parts.push(format!("{prefix}{}", format_hero_wall(d, clock)));
+            }
+            let ref_clean = reference.as_deref().map(str::trim).filter(|r| !r.is_empty());
+            if let Some(r) = ref_clean {
+                match kind {
+                    HeroTotalKind::Invoice => quiet_parts.push(format!("Invoice {r}")),
+                    _ => quiet_parts.push(format!("Order {r}")),
+                }
+            }
+            let mut buttons = Vec::new();
+            if let Some(r) = ref_clean {
+                let (btn_lbl, notice_what) = if *kind == HeroTotalKind::Invoice {
+                    ("Copy invoice #", "Invoice number")
+                } else {
+                    ("Copy reference", "Reference")
+                };
+                buttons.push(HeroButton {
+                    key: "summary-hero-copy",
+                    label: btn_lbl.to_owned(),
+                    spoken: format!("Copy {notice_what} {r}"),
+                    act: SmartAct::Copy(r.to_owned(), notice_what),
+                });
+            }
+            HeroDisplay {
+                title,
+                a11y_label: format!("{kind_word}: {amount}"),
+                lines: vec![],
+                quiet: (!quiet_parts.is_empty())
+                    .then(|| quiet_parts.join(" · "))
+                    .into_iter()
+                    .collect(),
+                buttons,
+                is_code: false,
+                muted_expired: false,
+            }
+        }
+        HeroFact::Package { stage, carrier, item, number, arrives, link } => {
+            let st = package_stage_words(*stage);
+            let carrier_clean = carrier.as_deref().map(str::trim).filter(|c| !c.is_empty());
+            let title = match carrier_clean {
+                Some(c) => format!("{st} · {c}"),
+                None => st.to_owned(),
+            };
+            let mut lines = Vec::new();
+            if *stage != HeroPackageStage::Delivered
+                && let Some(a) = arrives
+            {
+                lines.push(format!("Arrives {}", format_hero_wall(a, clock)));
+            }
+            if let Some(it) = item.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(it.to_owned());
+            }
+            let num_clean = number.as_deref().map(str::trim).filter(|n| !n.is_empty());
+            let quiet = num_clean
+                .map(|n| format!("Tracking {n}"))
+                .into_iter()
+                .collect();
+            let mut buttons = Vec::new();
+            if let Some(u) = link.as_deref().map(str::trim).filter(|u| crate::parts::chips::is_safe_https_url(u)) {
+                buttons.push(HeroButton {
+                    key: "summary-hero-open",
+                    label: "Track package".to_owned(),
+                    spoken: "Track package (opens in the browser)".to_owned(),
+                    act: SmartAct::Open(u.to_owned()),
+                });
+            }
+            if let Some(n) = num_clean {
+                buttons.push(HeroButton {
+                    key: "summary-hero-copy",
+                    label: "Copy number".to_owned(),
+                    spoken: "Copy the tracking number".to_owned(),
+                    act: SmartAct::Copy(n.to_owned(), "Tracking number"),
+                });
+            }
+            HeroDisplay {
+                a11y_label: format!("Package: {title}"),
+                title,
+                lines,
+                quiet,
+                buttons,
+                is_code: false,
+                muted_expired: false,
+            }
+        }
+        HeroFact::Flight { number, airline, from, to, departs, arrives, confirmation, .. } => {
+            let from_c = from.trim();
+            let to_c = to.trim();
+            let title = if !from_c.is_empty() && !to_c.is_empty() {
+                format!("{number} · {from_c} → {to_c}")
+            } else {
+                format!("Flight {number}")
+            };
+            let mut lines = Vec::new();
+            match (departs, arrives) {
+                (Some(d), Some(a)) => lines.push(format!(
+                    "Leaves {} · arrives {}",
+                    format_hero_wall(d, clock),
+                    format_hero_wall_then(Some(d), a, clock)
+                )),
+                (Some(d), None) => lines.push(format!("Leaves {}", format_hero_wall(d, clock))),
+                (None, Some(a)) => lines.push(format!("Arrives {}", format_hero_wall(a, clock))),
+                (None, None) => {}
+            }
+            let airline_c = airline.as_deref().map(str::trim).filter(|a| !a.is_empty());
+            let conf_c = confirmation.as_deref().map(str::trim).filter(|c| !c.is_empty());
+            let quiet_str = match (airline_c, conf_c) {
+                (Some(a), Some(c)) => format!("{a} · confirmation {c}"),
+                (None, Some(c)) => format!("Confirmation {c}"),
+                (Some(a), None) => a.to_owned(),
+                (None, None) => String::new(),
+            };
+            let buttons = conf_c
+                .map(|c| HeroButton {
+                    key: "summary-hero-copy",
+                    label: "Copy confirmation".to_owned(),
+                    spoken: "Copy the confirmation".to_owned(),
+                    act: SmartAct::Copy(c.to_owned(), "Confirmation"),
+                })
+                .into_iter()
+                .collect();
+            HeroDisplay {
+                a11y_label: format!("Flight: {title}"),
+                title,
+                lines,
+                quiet: (!quiet_str.is_empty()).then_some(quiet_str).into_iter().collect(),
+                buttons,
+                is_code: false,
+                muted_expired: false,
+            }
+        }
+        HeroFact::Booking { kind, name, starts, ends, place, confirmation, .. } => {
+            let kind_word = booking_kind_words(*kind);
+            let name_c = name.trim();
+            let title = if !name_c.is_empty() {
+                name_c.to_owned()
+            } else {
+                kind_word.to_owned()
+            };
+            let mut lines = Vec::new();
+            match (starts, ends) {
+                (Some(s), Some(e)) => lines.push(format!(
+                    "{} to {}",
+                    format_hero_wall(s, clock),
+                    format_hero_wall_then(Some(s), e, clock)
+                )),
+                (Some(s), None) => lines.push(format_hero_wall(s, clock)),
+                _ => {}
+            }
+            if let Some(p) = place.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                lines.push(p.to_owned());
+            }
+            let conf_c = confirmation.as_deref().map(str::trim).filter(|c| !c.is_empty());
+            let quiet_str = match (!name_c.is_empty(), conf_c) {
+                (true, Some(c)) => format!("{kind_word} · confirmation {c}"),
+                (false, Some(c)) => format!("Confirmation {c}"),
+                (true, None) => kind_word.to_owned(),
+                (false, None) => String::new(),
+            };
+            let buttons = conf_c
+                .map(|c| HeroButton {
+                    key: "summary-hero-copy",
+                    label: "Copy confirmation".to_owned(),
+                    spoken: "Copy the confirmation".to_owned(),
+                    act: SmartAct::Copy(c.to_owned(), "Confirmation"),
+                })
+                .into_iter()
+                .collect();
+            HeroDisplay {
+                a11y_label: format!("{kind_word}: {title}"),
+                title,
+                lines,
+                quiet: (!quiet_str.is_empty()).then_some(quiet_str).into_iter().collect(),
+                buttons,
+                is_code: false,
+                muted_expired: false,
+            }
+        }
+    }
+}
+
+fn norm_fact_token(s: &str) -> String {
+    s.trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Returns `true` when `fact` repeats a value already surfaced in `hero`, so `summary_card`
+/// doesn't echo the exact same amount, due date, code, tracking number, or confirmation right
+/// underneath the hero block.
+pub fn fact_duplicated_by_hero(fact: &SummaryFact, hero: &HeroFact, clock: &LocalClock) -> bool {
+    let label = fact.label.trim().to_ascii_lowercase();
+    let val = norm_fact_token(&fact.value);
+    if val.is_empty() {
+        return false;
+    }
+    match hero {
+        HeroFact::Code { code, .. } => {
+            val == norm_fact_token(code)
+                || matches!(label.as_str(), "code" | "verification code" | "sign-in code" | "passcode" | "otp")
+        }
+        HeroFact::Total { amount, due, reference, .. } => {
+            if val == norm_fact_token(amount) {
+                return true;
+            }
+            if let Some(r) = reference
+                && val == norm_fact_token(r)
+            {
+                return true;
+            }
+            if let Some(d) = due {
+                if matches!(label.as_str(), "due" | "due date") {
+                    return true;
+                }
+                if val == norm_fact_token(&format_hero_wall(d, clock))
+                    || val == norm_fact_token(&format_hero_wall_iso(d))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        HeroFact::Package { stage, carrier, item, number, arrives, .. } => {
+            if val == norm_fact_token(package_stage_words(*stage)) || label == "status" {
+                return true;
+            }
+            if let Some(n) = number
+                && val == norm_fact_token(n)
+            {
+                return true;
+            }
+            if let Some(c) = carrier
+                && val == norm_fact_token(c)
+            {
+                return true;
+            }
+            if let Some(it) = item
+                && val == norm_fact_token(it)
+            {
+                return true;
+            }
+            if let Some(a) = arrives
+                && (val == norm_fact_token(&format_hero_wall(a, clock))
+                    || val == norm_fact_token(&format_hero_wall_iso(a)))
+            {
+                return true;
+            }
+            false
+        }
+        HeroFact::Flight { number, airline, from, to, confirmation, .. } => {
+            if val == norm_fact_token(number)
+                || (label == "flight" && val.contains(&norm_fact_token(number)))
+            {
+                return true;
+            }
+            if let Some(a) = airline
+                && val == norm_fact_token(a)
+            {
+                return true;
+            }
+            if let Some(c) = confirmation
+                && val == norm_fact_token(c)
+            {
+                return true;
+            }
+            if !from.is_empty()
+                && !to.is_empty()
+                && label == "route"
+                && val.contains(&norm_fact_token(from))
+                && val.contains(&norm_fact_token(to))
+            {
+                return true;
+            }
+            false
+        }
+        HeroFact::Booking { name, place, confirmation, .. } => {
+            if !name.trim().is_empty() && val == norm_fact_token(name) {
+                return true;
+            }
+            if let Some(p) = place
+                && val == norm_fact_token(p)
+            {
+                return true;
+            }
+            if let Some(c) = confirmation
+                && val == norm_fact_token(c)
+            {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn hero_action_button<S: Host>(k: &Kit, btn: HeroButton) -> El {
+    let i = theme::ink(k.dark);
+    let event = Event::Glance(btn.act);
+    k.interactive(
+        row()
+            .key(btn.key.to_owned())
+            .role("button")
+            .label(btn.spoken)
+            .h(28.0)
+            .px(8.0)
+            .center_y()
+            .radius(7.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(btn.label).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)),
+    )
+}
+
+fn hero_fact_block<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    triage: &ThreadTriage,
+    hero: &HeroFact,
+    look: ReaderLook,
+) -> El {
+    let i = theme::ink(k.dark);
+    let code_st = if matches!(hero, HeroFact::Code { .. }) {
+        code_status_for_page(mail, key, page, triage)
+    } else {
+        CodeStatus { fresh: true, expiry_note: None }
+    };
+    let hd = build_hero_display(hero, key, mail.clock(), &code_st);
+    let title_font = weight(look.body, 600.0);
+    let title_font = if hd.is_code {
+        title_font.features("'tnum' 1")
+    } else {
+        title_font
+    };
+    let buttons = (!hd.buttons.is_empty()).then(|| {
+        row()
+            .key("summary-hero-buttons")
+            .gap(4.0)
+            .ml(-8.0)
+            .pt(4.0)
+            .center_y()
+            .children(hd.buttons.into_iter().take(2).map(|b| hero_action_button::<S>(k, b)))
+    });
+
+    row()
+        .key("summary-hero")
+        .role("group")
+        .label(hd.a11y_label)
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            row()
+                .h(look.body.line_height)
+                .center_y()
+                .child(
+                    icon(hero_glyph(hero), 15.0)
+                        .color(if hd.muted_expired { i.faint } else { i.muted })
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            col()
+                .gap(3.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text(hd.title)
+                        .key("summary-hero-title")
+                        .font(title_font)
+                        .color(if hd.muted_expired { i.faint } else { i.text })
+                        .wrap()
+                        .w_full()
+                        .selectable(true)
+                        .selection_color(k.selection()),
+                )
+                .children(hd.lines.into_iter().enumerate().map(|(n, l)| {
+                    text(l)
+                        .key(format!("summary-hero-line-{n}"))
+                        .font(look.body)
+                        .color(i.body)
+                        .wrap()
+                        .w_full()
+                }))
+                .children(hd.quiet.into_iter().enumerate().map(|(n, l)| {
+                    text(l)
+                        .key(format!("summary-hero-quiet-{n}"))
+                        .font(ty::UI)
+                        .color(if hd.muted_expired { i.faint } else { i.muted })
+                        .wrap()
+                        .w_full()
+                }))
+                .children(buttons),
+        )
+}
+
 /// Inner content of the slim 1-line Summary strip (shared between steady `compact_strip` and the
 /// animated two-card swap).
-fn compact_strip_content(k: &Kit, triage: &ThreadTriage, lead: &str) -> El {
+fn compact_strip_content(
+    k: &Kit,
+    clock: &LocalClock,
+    triage: &ThreadTriage,
+    lead: &str,
+    code_fresh: bool,
+) -> El {
     let i = theme::ink(k.dark);
     let tail = if triage.row.state == TriageState::Stale {
         "Updating…".to_owned()
     } else {
         format_provenance(triage).unwrap_or_else(|| "Summary".to_owned())
     };
-    row()
+    let hero_prefix = triage
+        .summary
+        .as_ref()
+        .and_then(|s| s.hero.as_ref())
+        .and_then(|h| compact_hero_label(h, clock, code_fresh).map(|lbl| (hero_glyph(h), lbl)));
+    let glyph = hero_prefix.as_ref().map(|(g, _)| *g).unwrap_or(&SUMMARY_LINES);
+
+    let mut content = row()
         .w_full()
         .h(STRIP_H)
         .gap(8.0)
         .center_y()
-        .child(icon(&SUMMARY_LINES, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .child(icon(glyph, 13.0).color(i.muted).group_color(i.text).a11y_hidden());
+
+    if let Some((_, badge)) = hero_prefix {
+        content = content
+            .child(
+                text(badge)
+                    .key("compact-strip-hero")
+                    .font(weight(ty::UI, 600.0))
+                    .color(i.text)
+                    .a11y_hidden(),
+            )
+            .child(text("·").font(ty::UI).color(i.faint).a11y_hidden());
+    }
+
+    content
         .child(
             text(lead.to_owned())
                 .font(ty::UI)
@@ -517,19 +1183,38 @@ fn compact_strip_content(k: &Kit, triage: &ThreadTriage, lead: &str) -> El {
 
 /// Quiet 1-line summary lead strip rendered above messages when reading in `Full` mode and a
 /// summary exists. Clicking smoothly animates into `Summary` mode.
-pub fn compact_strip<S: Host>(k: &Kit, key: &Key, triage: &ThreadTriage, look: ReaderLook) -> Option<El> {
+pub fn compact_strip<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    triage: &ThreadTriage,
+    look: ReaderLook,
+) -> Option<El> {
     let summary = triage.summary.as_ref()?;
     let lead = summary.lead.trim();
     if lead.is_empty() {
         return None;
     }
+    let code_fresh = summary
+        .hero
+        .as_ref()
+        .is_none_or(|h| !matches!(h, HeroFact::Code { .. }) || code_status_for_page(mail, key, page, triage).fresh);
+    let hero_spoken = summary
+        .hero
+        .as_ref()
+        .and_then(|h| compact_hero_label(h, mail.clock(), code_fresh));
+    let spoken = match hero_spoken {
+        Some(h) => format!("Summary: {h}, {lead}. Open summary view"),
+        None => format!("Summary: {lead}. Open summary view"),
+    };
     let i = theme::ink(k.dark);
     let reach = bleed(look, 0.0);
     let key_clone = key.clone();
     let strip = row()
         .key("summary-compact-strip")
         .role("button")
-        .label(format!("Summary: {lead}. Open summary view"))
+        .label(spoken)
         .help(tooltip::unless_touch(tooltip::with_keys("Expand summary", ["V"])))
         .shortcut_hint("V")
         .w(reach_width(look, reach))
@@ -547,7 +1232,7 @@ pub fn compact_strip<S: Host>(k: &Kit, key: &Key, triage: &ThreadTriage, look: R
         .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(compact_strip_content(k, triage, lead))
+        .child(compact_strip_content(k, mail.clock(), triage, lead, code_fresh))
         .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
             set_mode(&key_clone, ViewMode::Summary);
             tx.scroll_to(super::KEY, 0.0, 0.0);
@@ -911,7 +1596,7 @@ fn summary_card_body<S: Host>(
         .child(icon(&SUMMARY_LINES, 14.0).color(i.muted).a11y_hidden())
         .child(text("Summary").font(weight(ty::META, 600.0)).color(i.muted));
     if let Some(due_ms) = triage.row.due_date_ms {
-        let due_words = format!("Due {}", mail.clock().when(due_ms));
+        let due_words = format_due_badge(due_ms, triage.row.due_date_only, mail.clock());
         head = head.child(
             row()
                 .key("summary-due")
@@ -943,8 +1628,12 @@ fn summary_card_body<S: Host>(
 
     let mut body = col().key("summary-card-body").w_full().gap(14.0).child(head);
 
-    // 2. Lead takeaway prose.
+    // 2. Typed HeroFact block (0 ms deterministic fact above the lead prose) + lead takeaway prose.
     if let Some(s) = summary {
+        if let Some(hero) = s.hero.as_ref() {
+            body = body.child(hero_fact_block::<S>(k, mail, key, page, triage, hero, look));
+        }
+
         let lead = s.lead.trim().to_owned();
         if !lead.is_empty() {
             body = body.child(
@@ -961,11 +1650,21 @@ fn summary_card_body<S: Host>(
             );
         }
 
-        // 3. Key Facts grid (`SummaryFact`).
-        if !s.facts.is_empty() {
+        // 3. Key Facts grid (`SummaryFact`), deduplicated against `hero`.
+        let visible_facts: Vec<&SummaryFact> = s
+            .facts
+            .iter()
+            .filter(|f| {
+                s.hero
+                    .as_ref()
+                    .is_none_or(|h| !fact_duplicated_by_hero(f, h, mail.clock()))
+            })
+            .take(8)
+            .collect();
+        if !visible_facts.is_empty() {
             let label_w = if narrow { 96.0 } else { 120.0 };
             let mut facts_col = col().key("summary-facts").w_full().gap(6.0);
-            for (idx, fact) in s.facts.iter().enumerate().take(8) {
+            for (idx, fact) in visible_facts.into_iter().enumerate() {
                 let val = fact.value.clone();
                 let copy_btn = fact.copyable.then(|| {
                     let v = val.clone();
@@ -1218,6 +1917,14 @@ pub fn animated_summary_slot<S: Host>(
         .clip_rounded(CARD_R);
 
     if strip_alpha > 0.01 {
+        let code_fresh = triage
+            .summary
+            .as_ref()
+            .and_then(|su| su.hero.as_ref())
+            .is_none_or(|h| {
+                !matches!(h, HeroFact::Code { .. })
+                    || code_status_for_page(mail, key, page, triage).fresh
+            });
         slot = slot.child(
             row()
                 .key("summary-swap-strip")
@@ -1227,7 +1934,7 @@ pub fn animated_summary_slot<S: Host>(
                 .center_y()
                 .opacity(strip_alpha)
                 .a11y_hidden()
-                .child(compact_strip_content(k, triage, lead)),
+                .child(compact_strip_content(k, mail.clock(), triage, lead, code_fresh)),
         );
     }
     if full_alpha > 0.01 {
@@ -1506,5 +2213,201 @@ mod tests {
         assert!(ensure_full(&k));
         assert!(!is_swapping(&k));
         assert_eq!(swap_progress(&k, Instant::now()), None);
+    }
+
+    #[test]
+    fn format_due_badge_respects_date_only_across_timezones() {
+        // 2027-01-05 00:00:00 UTC = 1_799_107_200_000 ms
+        let jan5_utc = 1_799_107_200_000_i64;
+        // 2027-01-05 17:00:00 UTC (even if stored mid-day UTC, UTC civil date is still Jan 5)
+        let jan5_17_utc = jan5_utc + 17 * 3_600_000;
+
+        let pacific = LocalClock::new(jan5_utc, -8 * 3600); // UTC-8
+        let utc = LocalClock::new(jan5_utc, 0);
+        let tokyo = LocalClock::new(jan5_utc, 9 * 3600); // UTC+9
+
+        for clock in [&pacific, &utc, &tokyo] {
+            assert_eq!(format_due_badge(jan5_utc, true, clock), "Due Jan 5");
+            assert_eq!(format_due_badge(jan5_17_utc, true, clock), "Due Jan 5");
+        }
+
+        // Non-date-only delegates to `clock.when(...)`.
+        let dated = format_due_badge(jan5_17_utc, false, &pacific);
+        assert!(dated.starts_with("Due "));
+        assert_ne!(dated, "Due Jan 5");
+    }
+
+    #[test]
+    fn hero_total_and_compact_label_never_shift_date_only_timezone() {
+        // 2027-01-05 00:00:00 UTC
+        let jan5_utc = 1_799_107_200_000_i64;
+        let hero = HeroFact::Total {
+            kind: HeroTotalKind::Invoice,
+            amount: "$3,420".into(),
+            due: Some(inbox_api::HeroWall { ms: jan5_utc, date_only: true }),
+            reference: Some("INV-2026-0941".into()),
+            link: Some("https://pay.stratuscloud.example/inv/2026-0941".into()),
+        };
+        let key = Key::new("acct-1", "inv-1");
+        let fresh = CodeStatus { fresh: true, expiry_note: None };
+
+        for offset_s in [-8 * 3600, 0, 9 * 3600] {
+            let clock = LocalClock::new(jan5_utc, offset_s);
+            assert_eq!(
+                compact_hero_label(&hero, &clock, true).as_deref(),
+                Some("$3,420 invoice · due Jan 5")
+            );
+            let disp = build_hero_display(&hero, &key, &clock, &fresh);
+            assert_eq!(disp.title, "$3,420 · Invoice");
+            assert_eq!(disp.quiet, vec!["Due Jan 5 · Invoice INV-2026-0941"]);
+            assert_eq!(disp.buttons.len(), 1);
+            assert_eq!(
+                disp.buttons[0].act,
+                SmartAct::Copy("INV-2026-0941".into(), "Invoice number")
+            );
+        }
+    }
+
+    #[test]
+    fn hero_flight_package_booking_format_cleanly() {
+        // 2027-03-10 09:30 UTC (wall clock 9:30 AM) and 17:45 UTC (wall clock 5:45 PM)
+        let mar10_0930 = 1_804_671_000_000_i64;
+        let mar10_1745 = mar10_0930 + (8 * 60 + 15) * 60_000;
+        let mut clock = LocalClock::new(mar10_0930, -8 * 3600);
+        clock.hour12 = true;
+        let key = Key::new("acct-1", "trip-1");
+        let fresh = CodeStatus { fresh: true, expiry_note: None };
+
+        let flight = HeroFact::Flight {
+            number: "UA 418".into(),
+            airline: Some("United Airlines".into()),
+            from: "SFO".into(),
+            to: "JFK".into(),
+            departs: Some(inbox_api::HeroWall { ms: mar10_0930, date_only: false }),
+            arrives: Some(inbox_api::HeroWall { ms: mar10_1745, date_only: false }),
+            confirmation: Some("K9M2LP".into()),
+            link: None,
+        };
+        assert_eq!(
+            compact_hero_label(&flight, &clock, true).as_deref(),
+            Some("UA 418 · SFO → JFK")
+        );
+        let fd = build_hero_display(&flight, &key, &clock, &fresh);
+        assert_eq!(fd.title, "UA 418 · SFO → JFK");
+        assert_eq!(fd.lines.len(), 1);
+        assert!(fd.lines[0].contains("9:30"));
+        assert!(fd.lines[0].contains("5:45"));
+        assert_eq!(fd.quiet, vec!["United Airlines · confirmation K9M2LP"]);
+        assert_eq!(fd.buttons.len(), 1);
+        assert_eq!(fd.buttons[0].act, SmartAct::Copy("K9M2LP".into(), "Confirmation"));
+
+        let pkg = HeroFact::Package {
+            stage: HeroPackageStage::OutForDelivery,
+            carrier: Some("UPS".into()),
+            item: Some("Fellow Stagg EKG Pro".into()),
+            number: Some("1Z999AA10123456784".into()),
+            arrives: Some(inbox_api::HeroWall { ms: 1_799_107_200_000, date_only: true }),
+            link: Some("https://www.ups.com/track?tracknum=1Z999AA10123456784".into()),
+        };
+        assert_eq!(
+            compact_hero_label(&pkg, &clock, true).as_deref(),
+            Some("Out for delivery · UPS")
+        );
+        let pd = build_hero_display(&pkg, &key, &clock, &fresh);
+        assert_eq!(pd.title, "Out for delivery · UPS");
+        assert_eq!(pd.lines, vec!["Arrives Jan 5", "Fellow Stagg EKG Pro"]);
+        assert_eq!(pd.quiet, vec!["Tracking 1Z999AA10123456784"]);
+        assert_eq!(pd.buttons.len(), 2);
+        assert!(matches!(pd.buttons[0].act, SmartAct::Open(_)));
+        assert_eq!(
+            pd.buttons[1].act,
+            SmartAct::Copy("1Z999AA10123456784".into(), "Tracking number")
+        );
+
+        let booking = HeroFact::Booking {
+            kind: HeroBookingKind::Hotel,
+            name: "The Ace Hotel".into(),
+            starts: Some(inbox_api::HeroWall { ms: 1_799_107_200_000, date_only: true }),
+            ends: Some(inbox_api::HeroWall { ms: 1_799_107_200_000 + 2 * 86_400_000, date_only: true }),
+            place: Some("Brooklyn, NY".into()),
+            confirmation: Some("ACE-8841".into()),
+            link: None,
+        };
+        assert_eq!(
+            compact_hero_label(&booking, &clock, true).as_deref(),
+            Some("The Ace Hotel · Jan 5")
+        );
+        let bd = build_hero_display(&booking, &key, &clock, &fresh);
+        assert_eq!(bd.title, "The Ace Hotel");
+        assert_eq!(bd.lines, vec!["Jan 5 to Jan 7", "Brooklyn, NY"]);
+        assert_eq!(bd.quiet, vec!["Hotel booking · confirmation ACE-8841"]);
+        assert_eq!(bd.buttons.len(), 1);
+    }
+
+    #[test]
+    fn hero_code_fresh_vs_expired_routes_copy_code_and_hides_when_expired() {
+        let base_ms = 1_800_000_000_000_i64;
+        let expires_ms = base_ms + 15 * 60_000;
+        let clock = LocalClock::new(base_ms + 5 * 60_000, 0);
+        let key = Key::new("acct-1", "otp-1");
+        let hero = HeroFact::Code {
+            code: "482913".into(),
+            for_what: Some("Harbor".into()),
+            link: None,
+        };
+
+        // 5 min after arrival with 15 min expiry -> fresh, "expires in 10 min".
+        let st_fresh = code_status(base_ms + 5 * 60_000, base_ms, Some(expires_ms));
+        assert!(st_fresh.fresh);
+        assert_eq!(st_fresh.expiry_note.as_deref(), Some("expires in 10 min"));
+        assert_eq!(compact_hero_label(&hero, &clock, true).as_deref(), Some("Code 482913"));
+
+        let d_fresh = build_hero_display(&hero, &key, &clock, &st_fresh);
+        assert_eq!(d_fresh.title, "482913");
+        assert_eq!(d_fresh.a11y_label, "Sign-in code 4 8 2 9 1 3");
+        assert!(!d_fresh.muted_expired);
+        assert_eq!(d_fresh.quiet, vec!["Harbor · Sign-in code · expires in 10 min"]);
+        assert_eq!(d_fresh.buttons.len(), 1);
+        assert_eq!(d_fresh.buttons[0].label, glance::COPY_CODE);
+        assert_eq!(
+            d_fresh.buttons[0].act,
+            SmartAct::CopyCode(key.clone(), "482913".into())
+        );
+
+        // Past stated expiry (16 min later) -> expired, muted, no Copy button, hidden from compact strip.
+        let st_expired = code_status(base_ms + 16 * 60_000, base_ms, Some(expires_ms));
+        assert!(!st_expired.fresh);
+        assert_eq!(compact_hero_label(&hero, &clock, false), None);
+
+        let d_expired = build_hero_display(&hero, &key, &clock, &st_expired);
+        assert!(d_expired.muted_expired);
+        assert_eq!(d_expired.quiet, vec!["Harbor · Sign-in code · expired"]);
+        assert!(d_expired.buttons.is_empty());
+
+        // No stated expiry, > 60 min old -> expired.
+        let st_old = code_status(base_ms + 65 * 60_000, base_ms, None);
+        assert!(!st_old.fresh);
+    }
+
+    #[test]
+    fn fact_dedup_suppresses_hero_duplicates_and_keeps_distinct_facts() {
+        let jan5_utc = 1_799_107_200_000_i64;
+        let clock = LocalClock::new(jan5_utc, 0);
+        let hero = HeroFact::Total {
+            kind: HeroTotalKind::Invoice,
+            amount: "$3,420.00".into(),
+            due: Some(inbox_api::HeroWall { ms: jan5_utc, date_only: true }),
+            reference: Some("INV-2026-0941".into()),
+            link: None,
+        };
+        let amount_fact = SummaryFact { label: "Amount due".into(), value: "$3,420.00".into(), copyable: true };
+        let inv_fact = SummaryFact { label: "Invoice".into(), value: "#INV-2026-0941".into(), copyable: true };
+        let due_fact = SummaryFact { label: "Due".into(), value: "In 3 days".into(), copyable: false };
+        let vendor_fact = SummaryFact { label: "Who to pay".into(), value: "Stratus Cloud".into(), copyable: false };
+
+        assert!(fact_duplicated_by_hero(&amount_fact, &hero, &clock));
+        assert!(fact_duplicated_by_hero(&inv_fact, &hero, &clock));
+        assert!(fact_duplicated_by_hero(&due_fact, &hero, &clock));
+        assert!(!fact_duplicated_by_hero(&vendor_fact, &hero, &clock));
     }
 }

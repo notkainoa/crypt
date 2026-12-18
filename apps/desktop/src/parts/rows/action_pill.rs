@@ -313,7 +313,7 @@ pub fn stamp(t: &Summary) -> u64 {
 /// `stamp` of a row's triage itself.
 pub fn stamp_row(r: &inbox_api::ThreadTriageRow) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (r.triage_rev, r.state.slug(), r.treatment.slug(), &r.short_summary, r.due_date_ms, r.awaiting_reply).hash(&mut h);
+    (r.triage_rev, r.state.slug(), r.treatment.slug(), &r.short_summary, r.due_date_ms, r.due_date_only, r.awaiting_reply).hash(&mut h);
     for a in &r.row_actions {
         (&a.id, &a.label, a.slot as u8, a.executed, a.dismissed).hash(&mut h);
     }
