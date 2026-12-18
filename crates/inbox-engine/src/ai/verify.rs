@@ -770,7 +770,8 @@ pub fn validate_why(raw: &str, visible_source: &str, trust_tier: u8) -> Option<S
     Some(truncate_clean(&s, 140))
 }
 
-/// Filter a `ThreadSummary`'s facts and text against `visible_source`.
+/// Filter a `ThreadSummary`'s facts, bullets, and text against `visible_source`, and deduplicate
+/// redundant facts/open-questions that merely repeat `lead` or `bullets`.
 pub fn verify_thread_summary(
     mut summary: ThreadSummary,
     visible_source: &str,
@@ -780,23 +781,76 @@ pub fn verify_thread_summary(
     if prompt_injection {
         return None;
     }
-    summary.facts.retain(|f| {
-        !f.label.trim().is_empty()
-            && !f.value.trim().is_empty()
-            && numbers_copied(&f.value, visible_source)
-    });
-    summary.facts.truncate(8);
-    summary.open_questions.retain(|q| !q.trim().is_empty() && numbers_copied(q, visible_source));
-    summary.open_questions.truncate(5);
-    summary.settled.retain(|q| !q.trim().is_empty() && numbers_copied(q, visible_source));
-    summary.settled.truncate(5);
     if !numbers_copied(&summary.lead, visible_source) {
         summary.lead.clear();
     }
+
+    // Verify and deduplicate optional action bullets (only kept when >= 2 distinct points).
+    let mut cleaned_bullets: Vec<String> = Vec::new();
+    for raw in summary.bullets.drain(..) {
+        let trimmed = raw
+            .trim()
+            .trim_start_matches(['•', '-', '*', '–', '—'])
+            .trim()
+            .to_owned();
+        if trimmed.is_empty() || !numbers_copied(&trimmed, visible_source) {
+            continue;
+        }
+        let dup = cleaned_bullets
+            .iter()
+            .any(|existing| text_substantially_overlaps(&trimmed, existing));
+        if !dup {
+            cleaned_bullets.push(truncate_clean(&trimmed, 160));
+            if cleaned_bullets.len() >= 4 {
+                break;
+            }
+        }
+    }
+    if cleaned_bullets.len() >= 2 {
+        summary.bullets = cleaned_bullets;
+    }
+
+    // Build combined primary summary text (`lead` + `bullets`) for anti-repetition filtering.
+    let mut primary_corpus = summary.lead.clone();
+    for b in &summary.bullets {
+        if !primary_corpus.is_empty() {
+            primary_corpus.push(' ');
+        }
+        primary_corpus.push_str(b);
+    }
+    let primary_norm = normalize_overlap_text(&primary_corpus);
+
+    summary.facts.retain(|f| {
+        let label = f.label.trim();
+        let value = f.value.trim();
+        if label.is_empty() || value.is_empty() || !numbers_copied(value, visible_source) {
+            return false;
+        }
+        // Drop non-copyable facts whose value is already stated in the lead/bullets (e.g.
+        // `Deadline: Thursday`, `Section: Sync reliability`).
+        if !f.copyable && fact_value_in_primary(value, &primary_norm) {
+            return false;
+        }
+        true
+    });
+    summary.facts.truncate(8);
+
+    summary.open_questions.retain(|q| {
+        let trimmed = q.trim();
+        !trimmed.is_empty()
+            && numbers_copied(trimmed, visible_source)
+            && !text_substantially_overlaps(trimmed, &primary_corpus)
+    });
+    summary.open_questions.truncate(5);
+
+    summary.settled.retain(|q| !q.trim().is_empty() && numbers_copied(q, visible_source));
+    summary.settled.truncate(5);
+
     if is_short_human {
         summary.eligibility = SummaryEligibility::Skip;
     }
     if summary.lead.is_empty()
+        && summary.bullets.is_empty()
         && summary.facts.is_empty()
         && summary.open_questions.is_empty()
         && summary.hero.is_none()
@@ -805,6 +859,97 @@ pub fn verify_thread_summary(
     } else {
         Some(summary)
     }
+}
+
+fn normalize_overlap_text(s: &str) -> String {
+    s.to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fact_value_in_primary(value: &str, primary_norm: &str) -> bool {
+    if primary_norm.is_empty() {
+        return false;
+    }
+    let val_norm = normalize_overlap_text(value);
+    if val_norm.is_empty() {
+        return false;
+    }
+    if primary_norm.contains(&val_norm) {
+        return true;
+    }
+    let val_words: Vec<&str> = val_norm
+        .split_whitespace()
+        .filter(|w| w.len() >= 3 && !is_overlap_stopword(w))
+        .collect();
+    if val_words.is_empty() {
+        return false;
+    }
+    let primary_words: Vec<&str> = primary_norm.split_whitespace().collect();
+    let matched = val_words
+        .iter()
+        .filter(|w| primary_words.iter().any(|p| p == *w))
+        .count();
+    matched * 100 >= val_words.len() * 80
+}
+
+fn text_substantially_overlaps(candidate: &str, reference: &str) -> bool {
+    let ref_norm = normalize_overlap_text(reference);
+    let cand_norm = normalize_overlap_text(candidate);
+    if ref_norm.is_empty() || cand_norm.is_empty() {
+        return false;
+    }
+    if ref_norm.contains(&cand_norm) {
+        return true;
+    }
+    let ref_words: Vec<&str> = ref_norm
+        .split_whitespace()
+        .filter(|w| w.len() >= 3 && !is_overlap_stopword(w))
+        .collect();
+    let cand_words: Vec<&str> = cand_norm
+        .split_whitespace()
+        .filter(|w| w.len() >= 3 && !is_overlap_stopword(w))
+        .collect();
+    if cand_words.is_empty() || ref_words.is_empty() {
+        return false;
+    }
+    let matched = cand_words
+        .iter()
+        .filter(|w| ref_words.iter().any(|r| r == *w))
+        .count();
+    matched * 100 >= cand_words.len() * 65
+}
+
+fn is_overlap_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "your"
+            | "you"
+            | "are"
+            | "was"
+            | "were"
+            | "will"
+            | "can"
+            | "should"
+            | "whether"
+            | "before"
+            | "after"
+            | "about"
+            | "into"
+            | "onto"
+            | "also"
+    )
 }
 
 fn is_emoji_char(c: char) -> bool {
@@ -1826,5 +1971,50 @@ mod tests {
             ..single_ctx
         };
         assert!(sanitize_reader_actions(vec![draft, reply_all], &fyi_ctx).is_empty());
+    }
+
+    #[test]
+    fn verify_thread_summary_dedupes_redundant_facts_questions_and_validates_bullets() {
+        let src = "Hi — can you send 2-3 bullets on Sync reliability goals by Thursday, and decide whether offline edits ship before the conflict viewer? Budget ref $42.10.";
+        let summary = ThreadSummary {
+            lead: "Priya wants 2-3 bullets on Sync reliability goals and whether offline edits ship before the conflict viewer by Thursday.".into(),
+            bullets: vec![
+                "- Send 2-3 bullets on Sync reliability goals".into(),
+                "• Decide whether offline edits ship before the conflict viewer".into(),
+            ],
+            facts: vec![
+                inbox_api::SummaryFact { label: "Deadline".into(), value: "Thursday".into(), copyable: false },
+                inbox_api::SummaryFact { label: "Section".into(), value: "Sync reliability".into(), copyable: false },
+                inbox_api::SummaryFact { label: "Budget".into(), value: "$42.10".into(), copyable: true },
+            ],
+            open_questions: vec![
+                "Should offline edits ship before or after the conflict viewer?".into(),
+                "Who owns the roadmap review?".into(),
+            ],
+            ..ThreadSummary::default()
+        };
+        let verified = verify_thread_summary(summary, src, false, false).expect("valid summary");
+        assert_eq!(verified.bullets.len(), 2);
+        assert_eq!(verified.bullets[0], "Send 2-3 bullets on Sync reliability goals");
+        // Redundant non-copyable facts ("Thursday", "Sync reliability") stripped; copyable "$42.10" kept.
+        assert_eq!(verified.facts.len(), 1);
+        assert_eq!(verified.facts[0].value, "$42.10");
+        // Redundant open question repeating the offline-edits clause stripped; distinct question kept.
+        assert_eq!(verified.open_questions, vec!["Who owns the roadmap review?"]);
+
+        // Single bullet collapses to empty so single-item asks render as prose.
+        let single_bullet = ThreadSummary {
+            lead: "Oskar wants color sign-off on the menu-board proof.".into(),
+            bullets: vec!["Approve menu-board proof".into()],
+            ..ThreadSummary::default()
+        };
+        let verified_single = verify_thread_summary(
+            single_bullet,
+            "Oskar wants color sign-off on the menu-board proof.",
+            false,
+            false,
+        )
+        .expect("valid summary");
+        assert!(verified_single.bullets.is_empty());
     }
 }

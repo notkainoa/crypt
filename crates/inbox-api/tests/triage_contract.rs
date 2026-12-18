@@ -502,6 +502,7 @@ fn thread_triage_row_and_full_normalization_limits_and_injection_scrub() {
         row: raw_row,
         summary: Some(ThreadSummary {
             lead: "Acme invoice #42 for $120 due Friday.".into(),
+            bullets: vec![],
             hero: None,
             facts: vec![SummaryFact { label: "Total".into(), value: "$120.00".into(), copyable: true }],
             open_questions: vec!["Approve payment?".into()],

@@ -3786,6 +3786,7 @@ mod tests {
             row: s.triage.clone().unwrap(),
             summary: Some(ThreadSummary {
                 lead: "Annual hosting invoice from Fastly.".to_owned(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![
                     SummaryFact {

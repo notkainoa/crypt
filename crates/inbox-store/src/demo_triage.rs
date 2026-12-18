@@ -876,6 +876,19 @@ fn civil_midnight_offset(now_ms: i64, days: i64) -> i64 {
     (now_ms.div_euclid(DAY_MS) + days) * DAY_MS
 }
 
+/// Civil UTC midnight of the next upcoming `target_dow` (`0 = Sun, 1 = Mon, ..., 4 = Thu, 6 = Sat`)
+/// strictly after `now_ms`'s UTC date (1..=7 days ahead).
+fn next_weekday_midnight(now_ms: i64, target_dow: i64) -> i64 {
+    let today = now_ms.div_euclid(DAY_MS);
+    // 1970-01-01 was Thursday (4).
+    let today_dow = (today + 4).rem_euclid(7);
+    let mut delta = (target_dow - today_dow).rem_euclid(7);
+    if delta == 0 {
+        delta = 7;
+    }
+    (today + delta) * DAY_MS
+}
+
 /// Civil wall-clock timestamp encoded as UTC milliseconds (Howard Hinnant algorithm).
 fn civil_wall_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> i64 {
     let y = year - i64::from(month <= 2);
@@ -1030,6 +1043,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Nonstop ANA NH 107 (SFO→Tokyo Haneda Terminal 3, Seat 14A) confirmed for Jan 11, $1,480.00 paid.".into(),
+                bullets: vec![],
                 hero: Some(HeroFact::Flight {
                     number: "NH 107".into(),
                     airline: Some("ANA".into()),
@@ -1074,6 +1088,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "4-night stay at Hotel Aoyama Tokyo (Jan 12–16, ¥168,000 / $1,120.00) awaiting front-desk reply on 5:30 PM check-in.".into(),
+                bullets: vec![],
                 hero: Some(HeroFact::Booking {
                     kind: HeroBookingKind::Hotel,
                     name: "Hotel Aoyama Tokyo".into(),
@@ -1115,6 +1130,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Tokyo Rust Meetup co-organizer Akira Mori asks if you can give a casual 20-min talk on SQLite sync on Jan 14.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![
                     fact("Sender", "Akira Mori (Kissa Labs)", false),
@@ -1131,7 +1147,8 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         "aplos-q3-budget" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
             r.confidence = 0.97;
-            r.due_date_ms = Some(now_ms + 4 * HOUR_MS);
+            r.due_date_ms = Some(civil_midnight_offset(now_ms, 0));
+            r.due_date_only = true;
             r.short_summary = Some("Priya needs sign-off on Option B ($4,800/mo cloud cap, $18/mo Pro) by 5:00 PM today.".into());
             r.why = Some("Direct approval request from Priya with a 5:00 PM today deadline".into());
             r.row_actions = vec![
@@ -1149,19 +1166,12 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                 quick_reply("Let's review at 3 PM", "Can we do a quick 10-minute sanity check on the Databench cap at 3 PM before signing off?"),
             ];
             r.summary = Some(ThreadSummary {
-                lead: "Finance validated <$1.35/user/mo AI cost; Priya needs your green light on Option B ($4,800/mo cap) by 5:00 PM today.".into(),
+                lead: "Finance validated <$1.35/user/mo AI cost; Priya needs your green light on Option B ($4,800/mo cap, $18/mo Pro) by 5:00 PM today.".into(),
+                bullets: vec![],
                 hero: None,
-                facts: vec![
-                    fact("Option B cap", "$4,800/mo", true),
-                    fact("Pro tier", "$18/mo (<$1.35/user AI cost)", true),
-                    fact("Deadline", "Today at 5:00 PM", false),
-                    fact("Attachment", "Q3-Cloud-Budget-v3.csv", false),
-                ],
-                open_questions: vec!["Final sign-off on Option B before tomorrow's board deck lock".into()],
-                settled: vec![
-                    "Groq inference unit cost validated under $1.35/user/mo".into(),
-                    "Agreed to drop legacy Starter tier".into(),
-                ],
+                facts: vec![],
+                open_questions: vec![],
+                settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
             });
@@ -1191,7 +1201,8 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                 reader_act(ActionKind::Snooze, "Remind me in 2 days", "aplos-stratus-invoice:snooze"),
             ];
             r.summary = Some(ThreadSummary {
-                lead: "Unpaid December cloud bill #INV-2026-0941 from Stratus Cloud ($2,480 compute + $940 S3) due in 3 days.".into(),
+                lead: "Unpaid December cloud bill #INV-2026-0941 from Stratus Cloud ($2,480 compute + $940 S3).".into(),
+                bullets: vec![],
                 hero: Some(HeroFact::Total {
                     kind: HeroTotalKind::Invoice,
                     amount: "$3,420.00".into(),
@@ -1199,13 +1210,8 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                     reference: Some("INV-2026-0941".into()),
                     link: Some("https://pay.stratuscloud.example/inv/2026-0941".into()),
                 }),
-                facts: vec![
-                    fact("Amount due", "$3,420.00", true),
-                    fact("Invoice", "#INV-2026-0941", true),
-                    fact("Who to pay", "Stratus Cloud", false),
-                    fact("Due", "In 3 days", false),
-                ],
-                open_questions: vec!["Confirm $600 committed-use credit with Elena before paying".into()],
+                facts: vec![],
+                open_questions: vec![],
                 settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
@@ -1232,6 +1238,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Elena confirmed $600.00 Q4 credit eligibility; awaiting revised #INV-2026-0941 showing $2,820.00 net due.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![
                     fact("Waiting on", "Elena Vance (Stratus Cloud)", false),
@@ -1257,6 +1264,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Paid Groq Cloud receipt #2941-8803 for $412.50 covering 185M inference tokens; balance $0.00.".into(),
+                bullets: vec![],
                 hero: Some(HeroFact::Total {
                     kind: HeroTotalKind::Receipt,
                     amount: "$412.50".into(),
@@ -1287,6 +1295,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Paid Harbor Coffee & Gear order #HC-40918 ($219.00) shipping to 14 Alder Row, Apt 3B.".into(),
+                bullets: vec![],
                 hero: Some(HeroFact::Total {
                     kind: HeroTotalKind::Receipt,
                     amount: "$219.00".into(),
@@ -1321,6 +1330,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Fellow Stagg EKG Pro order (#HC-40918) left Northfield depot at 7:42 AM; arriving 1:00–3:00 PM today.".into(),
+                bullets: vec![],
                 hero: Some(HeroFact::Package {
                     stage: HeroPackageStage::OutForDelivery,
                     carrier: Some("Parcelpath".into()),
@@ -1362,6 +1372,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Sent Brandt-Cycles-SOW.pdf (£2,800 fee, £1,400 deposit, Feb 10 target) 5 days ago; awaiting signature.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![
                     fact("Client", "Theo Brandt (Brandt Cycles)", false),
@@ -1397,6 +1408,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         ];
         r.summary = Some(ThreadSummary {
             lead: "Single-use Kestrel Bank verification code 705218, expires in 10 minutes.".into(),
+            bullets: vec![],
             hero: Some(HeroFact::Code {
                 code: "705218".into(),
                 for_what: Some("Kestrel Bank".into()),
@@ -1423,6 +1435,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         ];
         r.summary = Some(ThreadSummary {
             lead: "Enter device code W3K9-QT2F at forgeline.example/login/device within 15 minutes.".into(),
+            bullets: vec![],
             hero: Some(HeroFact::Code {
                 code: "W3K9-QT2F".into(),
                 for_what: Some("Forgeline CLI".into()),
@@ -1450,6 +1463,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         ];
         r.summary = Some(ThreadSummary {
             lead: "Single-use sign-in link for Harbor, valid for 15 minutes.".into(),
+            bullets: vec![],
             hero: None,
             facts: vec![fact("Service", "Harbor", false), fact("Expires", "15 minutes", false)],
             open_questions: vec![],
@@ -1468,6 +1482,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         r.reader_actions = vec![reader_act(ActionKind::Archive, "Archive expired code", "lumen-otp:archive")];
         r.summary = Some(ThreadSummary {
             lead: "Lumen sign-in code 482913 expired over an hour ago; safe to archive.".into(),
+            bullets: vec![],
             hero: Some(HeroFact::Code {
                 code: "482913".into(),
                 for_what: Some("Lumen".into()),
@@ -1494,6 +1509,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         ];
         r.summary = Some(ThreadSummary {
             lead: "Northwind Air flight NW 418 from San Francisco (SFO) to New York (JFK), Ref K7Q2MX, check-in opens 24h prior.".into(),
+            bullets: vec![],
             hero: Some(HeroFact::Flight {
                 number: "NW 418".into(),
                 airline: Some("Northwind Air".into()),
@@ -1529,6 +1545,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         ];
         r.summary = Some(ThreadSummary {
             lead: "2 tickets confirmed for The Lantern Quartet at Fieldhouse Hall (doors 7:30 PM); show email at door.".into(),
+            bullets: vec![],
             hero: Some(HeroFact::Booking {
                 kind: HeroBookingKind::Event,
                 name: "The Lantern Quartet".into(),
@@ -1570,6 +1587,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         ];
         r.summary = Some(ThreadSummary {
             lead: "Studio North invoice INV-2041 for €1.204,00 (€1.000,00 design retainer + €204,00 illustration).".into(),
+            bullets: vec![],
             hero: Some(HeroFact::Total {
                 kind: HeroTotalKind::Invoice,
                 amount: "€1.204,00".into(),
@@ -1601,6 +1619,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         ];
         r.summary = Some(ThreadSummary {
             lead: "Fieldnotes Weekly Issue 48 essays on durable notebooks, single-bench workshops, and concise instructions.".into(),
+            bullets: vec![],
             hero: None,
             facts: vec![fact("Publication", "Fieldnotes Weekly", false), fact("Issue", "Issue 48", false)],
             open_questions: vec![],
@@ -1640,6 +1659,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         ];
         r.summary = Some(ThreadSummary {
             lead: format!("{who} scheduled {} in {} — skim the options before joining.", inv.title, inv.location),
+            bullets: vec![],
             hero: None,
             facts: vec![
                 fact("Event", inv.title.clone(), false),
@@ -1675,6 +1695,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "New lead from Theo Brandt wanting hours, service prices, and repair booking to replace a 2014 site.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![
                     fact("Lead", "Theo Brandt (Brandt Cycles)", false),
@@ -1699,6 +1720,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             r.reader_actions = vec![reader_act(ActionKind::AddToCalendar, "Add Sunday 7:30 outing", "lucy:cal")];
             r.summary = Some(ThreadSummary {
                 lead: "Prospective rower Lucy Brennan confirmed she will come along Sunday at 7:30 AM with the novice four.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![fact("Session", "Sunday at 7:30 AM", false), fact("Group", "Novice four", false)],
                 open_questions: vec![],
@@ -1728,6 +1750,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Post-interview follow-up from Noor Haddad with attached PDF on same-paragraph conflict merging.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![fact("Candidate", "Noor Haddad", false), fact("Attachment", "merge-approach-note.pdf", false)],
                 open_questions: vec![],
@@ -1751,6 +1774,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Settled on £260 single-sided painted pine sign before opening on the 12th; Mira sent 4 photos and asks for a sketch before cutting.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![
                     fact("Agreed price", "£260 (single-sided painted pine)", true),
@@ -1771,11 +1795,12 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         _ => {}
     }
 
-    // 3. High-signal Needs You human asks (with realistic deadlines + paired/single buttons)
+    // 3. High-signal Needs You human asks (with realistic date-only deadlines + paired/single buttons)
     match t {
         "Q1 planning doc, your section" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(now_ms + 2 * DAY_MS);
+            r.due_date_ms = Some(next_weekday_midnight(now_ms, 4));
+            r.due_date_only = true;
             r.short_summary = Some("Priya asks for sync reliability goals, rough sizing, and offline-edits sequencing by Thursday.".into());
             r.why = Some("Direct request from Priya with a Thursday deadline".into());
             r.row_actions = vec![
@@ -1791,10 +1816,14 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                 quick_reply("Ship offline edits first", "I think offline edits should ship before the conflict viewer so we get real telemetry first. I'll write up the reasoning in the doc."),
             ];
             r.summary = Some(ThreadSummary {
-                lead: "Priya wants 2–3 bullets on sync reliability goals, sizing, and whether offline edits ship before the conflict viewer by Thursday.".into(),
+                lead: "Priya wants 2–3 bullets on Sync reliability goals and sizing, plus whether offline edits ship before the conflict viewer.".into(),
+                bullets: vec![
+                    "Send 2–3 bullets on Sync reliability goals and rough sizing".into(),
+                    "Decide whether offline edits ship before the conflict viewer".into(),
+                ],
                 hero: None,
-                facts: vec![fact("Deadline", "Thursday", false), fact("Section", "Sync reliability", false)],
-                open_questions: vec!["Should offline edits ship before or after the conflict viewer?".into()],
+                facts: vec![],
+                open_questions: vec![],
                 settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
@@ -1803,7 +1832,8 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Wren & Fox menu boards" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(now_ms + 3 * DAY_MS);
+            r.due_date_ms = Some(civil_midnight_offset(now_ms, 3));
+            r.due_date_only = true;
             r.short_summary = Some("Juliet wants slightly larger prices and sourdough instead of cinnamon bun by the 5th.".into());
             r.why = Some("Client revision request ahead of printing on the 8th".into());
             r.row_actions = vec![
@@ -1820,10 +1850,14 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Juliet loves the boards and asks for bigger prices plus a sourdough drawing swap by the 5th (printing on the 8th).".into(),
+                bullets: vec![
+                    "Make menu prices slightly larger and swap cinnamon bun for a sourdough drawing".into(),
+                    "Deliver print-ready files by the 5th ahead of printing on the 8th".into(),
+                ],
                 hero: None,
-                facts: vec![fact("Files due", "5th", false), fact("Print date", "8th", false)],
-                open_questions: vec!["Confirm files can be delivered by the 5th".into()],
-                settled: vec!["Overall menu board design approved".into()],
+                facts: vec![],
+                open_questions: vec![],
+                settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
             });
@@ -1831,7 +1865,8 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Class trip consent form" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(now_ms + 2 * DAY_MS);
+            r.due_date_ms = Some(civil_midnight_offset(now_ms, 2));
+            r.due_date_only = true;
             r.short_summary = Some("Return Pip's Riverside Museum consent form and pay £8 by Friday 5 December.".into());
             r.why = Some("School permission form and £8 fee with deadline".into());
             r.row_actions = vec![
@@ -1844,14 +1879,11 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                 reader_act(ActionKind::Snooze, "Remind me tonight", "t0015-snooze"),
             ];
             r.summary = Some(ThreadSummary {
-                lead: "Class 3 visits Riverside Museum on Wed 10 Dec; sign consent PDF and pay £8 by Friday 5 Dec.".into(),
+                lead: "Class 3 visits Riverside Museum on Wed 10 Dec; sign the consent form and pay £8 by Friday 5 Dec.".into(),
+                bullets: vec![],
                 hero: None,
-                facts: vec![
-                    fact("Fee", "£8", true),
-                    fact("Form due", "Friday 5 December", false),
-                    fact("Trip date", "Wednesday 10 December", false),
-                ],
-                open_questions: vec!["Return signed consent form and pay £8".into()],
+                facts: vec![],
+                open_questions: vec![],
                 settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
@@ -1860,7 +1892,8 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Pip's party on Saturday" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(now_ms + 2 * DAY_MS);
+            r.due_date_ms = Some(next_weekday_midnight(now_ms, 6));
+            r.due_date_only = true;
             r.short_summary = Some("Sasha asks you to pick up the paid cake on Mill Road (from 9 AM) and grab 7 candles.".into());
             r.why = Some("Family task for Saturday's 4 PM party".into());
             r.row_actions = vec![
@@ -1877,14 +1910,14 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Pick up paid cake at Mill Road bakery (under Ellis, ready from 9 AM) plus candles for age 7 before 4 PM party.".into(),
-                hero: None,
-                facts: vec![
-                    fact("Bakery", "Mill Road (under Ellis, paid)", false),
-                    fact("Party time", "Saturday at 4:00 PM", false),
-                    fact("Also grab", "Candles (7)", false),
+                bullets: vec![
+                    "Pick up the paid cake at Mill Road bakery under Ellis (ready from 9 AM)".into(),
+                    "Grab number-7 candles before Saturday's 4 PM party".into(),
                 ],
-                open_questions: vec!["Grab candles (age 7)".into()],
-                settled: vec!["Cake already paid for; pickup confirmed before 1 PM".into()],
+                hero: None,
+                facts: vec![],
+                open_questions: vec![],
+                settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
             });
@@ -1892,7 +1925,8 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Larkspur rollout: field teams in March" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(now_ms + 2 * DAY_MS);
+            r.due_date_ms = Some(civil_midnight_offset(now_ms, 2));
+            r.due_date_only = true;
             r.short_summary = Some("Kemi attached the 140-device March rollout plan and asks 2 offline-sync questions.".into());
             r.why = Some("Customer technical questions ahead of March rollout".into());
             r.row_actions = vec![
@@ -1909,15 +1943,13 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             ];
             r.summary = Some(ThreadSummary {
                 lead: "Larkspur plans 140 field devices in March and asks whether concurrent offline edits and change attribution work.".into(),
+                bullets: vec![
+                    "Confirm whether a notebook can be edited on two offline devices at once".into(),
+                    "Confirm whether users can see who changed what after reconnecting (140-device March rollout)".into(),
+                ],
                 hero: None,
-                facts: vec![
-                    fact("Rollout", "140 devices in March", true),
-                    fact("Contact", "Kemi Adebayo (Larkspur Research)", false),
-                ],
-                open_questions: vec![
-                    "Can a notebook be edited on two devices while both are offline?".into(),
-                    "Can users see who changed what after reconnecting?".into(),
-                ],
+                facts: vec![],
+                open_questions: vec![],
                 settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
@@ -1926,7 +1958,8 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Proof for Wren & Fox" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(now_ms + DAY_MS);
+            r.due_date_ms = Some(civil_midnight_offset(now_ms, 1));
+            r.due_date_only = true;
             r.short_summary = Some("Oskar attached the menu-board proof — check darker green on page 2 to approve printing.".into());
             r.why = Some("Print proof waiting on your color sign-off".into());
             r.row_actions = vec![
@@ -1942,10 +1975,11 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                 quick_reply("Lighten page 2 green 5%", "Could you lift the green on page 2 by about 5% before running the full batch?"),
             ];
             r.summary = Some(ThreadSummary {
-                lead: "Inkwell Print attached proof-wren-and-fox.pdf and asks for color approval (page 2 green runs slightly darker).".into(),
+                lead: "Oskar at Inkwell Print wants color sign-off on the menu-board proof — page 2's green runs slightly darker.".into(),
+                bullets: vec![],
                 hero: None,
-                facts: vec![fact("Printer", "Oskar Feld (Inkwell Print)", false), fact("Attachment", "proof-wren-and-fox.pdf", false)],
-                open_questions: vec!["Approve page 2 green or request adjustment before printing".into()],
+                facts: vec![],
+                open_questions: vec![],
                 settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
@@ -1966,11 +2000,12 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                 quick_reply("Will review this afternoon", "I'll give it a quick review right after lunch."),
             ];
             r.summary = Some(ThreadSummary {
-                lead: "Marcus pinned the clock fixture and dropped the retry wrapper (12 green CI runs); PR is ready for review.".into(),
+                lead: "Marcus pinned the clock fixture and dropped the retry wrapper (12 green CI runs) — asking for a quick 10-minute PR review.".into(),
+                bullets: vec![],
                 hero: None,
-                facts: vec![fact("Green runs", "12 in a row", false), fact("Reviewers", "Jordan, Tomás", false)],
-                open_questions: vec!["10-minute PR review requested".into()],
-                settled: vec!["Clock pinned in merge fixture".into(), "Retry wrapper removed".into()],
+                facts: vec![],
+                open_questions: vec![],
+                settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
                 provenance_msg_id: prov,
             });
@@ -2001,7 +2036,8 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                     ("Nothing else from me", "All my 4.13 changes are in and reviewed."),
                 ),
             };
-            r.due_date_ms = Some(now_ms + due_days * DAY_MS);
+            r.due_date_ms = Some(civil_midnight_offset(now_ms, due_days));
+            r.due_date_only = true;
             r.short_summary = Some(short.into());
             r.why = Some("Actionable request with an upcoming deadline".into());
             r.row_actions = vec![
@@ -2015,8 +2051,9 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             r.quick_replies = vec![quick_reply(reply1.0, reply1.1), quick_reply(reply2.0, reply2.1)];
             r.summary = Some(ThreadSummary {
                 lead: lead.into(),
+                bullets: vec![],
                 hero: None,
-                facts: vec![fact("Deadline", format!("In {due_days} days"), false)],
+                facts: vec![],
                 open_questions: vec![],
                 settled: vec![],
                 eligibility: SummaryEligibility::Recommended,
@@ -2086,6 +2123,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             r.quick_replies = qr;
             r.summary = Some(ThreadSummary {
                 lead: short.into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![],
                 open_questions: vec![],
@@ -2103,6 +2141,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             r.reader_actions = vec![with_detail(reader_act(ActionKind::ViewAttachment, "Open invoice-2026-031.pdf", "inv-031-pdf"), "invoice-2026-031.pdf")];
             r.summary = Some(ThreadSummary {
                 lead: "Amara confirmed payment of Invoice 2026-031 and noted the planning committee liked the drawings.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![fact("Invoice", "2026-031", true), fact("Status", "Paid", false)],
                 open_questions: vec![],
@@ -2121,6 +2160,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             r.reader_actions = vec![reader_act(ActionKind::AddToCalendar, "Add to calendar", "boiler:cal")];
             r.summary = Some(ThreadSummary {
                 lead: "Annual boiler service booked for Thursday the 4th between 8 and 12; you already confirmed access.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![fact("Window", "Thursday 4th, 8:00–12:00", false), fact("Access", "Kitchen & upstairs airing cupboard", false)],
                 open_questions: vec![],
@@ -2138,6 +2178,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             r.reader_actions = vec![reader_act(ActionKind::AddToCalendar, "Pickup Thursday PM", "printrun:cal")];
             r.summary = Some(ThreadSummary {
                 lead: "Oskar is printing all 6 matte boards matching test 3 (+8% green lift) for Thursday afternoon delivery.".into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![
                     fact("Quantity", "6 boards (matte)", false),
@@ -2220,6 +2261,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             }
             r.summary = Some(ThreadSummary {
                 lead: short.into(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![],
                 open_questions: vec![],
@@ -2281,6 +2323,7 @@ fn build_receipt(conv: &ConvInfo) -> TriageRecord {
     });
     r.summary = Some(ThreadSummary {
         lead: short,
+        bullets: vec![],
         hero,
         facts,
         open_questions: vec![],
@@ -2341,6 +2384,7 @@ fn build_delivery(conv: &ConvInfo) -> TriageRecord {
     }
     r.summary = Some(ThreadSummary {
         lead: short,
+        bullets: vec![],
         hero: Some(HeroFact::Package {
             stage: if delivered { HeroPackageStage::Delivered } else { HeroPackageStage::Shipped },
             carrier: Some(courier.to_owned()),
@@ -2387,6 +2431,7 @@ fn build_newsletter(conv: &ConvInfo) -> TriageRecord {
     ));
     r.summary = Some(ThreadSummary {
         lead: short,
+        bullets: vec![],
         hero: None,
         facts: vec![fact("Publication", pub_name.to_owned(), false)],
         open_questions: vec![],
@@ -2416,6 +2461,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
             }
             r.summary = Some(ThreadSummary {
                 lead: r.short_summary.clone().unwrap_or_default(),
+                bullets: vec![],
                 hero: None,
                 facts: vec![fact("Status", "Merged into main", false)],
                 open_questions: vec![],
@@ -2437,6 +2483,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
         r.reader_actions.push(reader_act(ActionKind::Snooze, "Review later", &format!("{}:snooze", conv.id)));
         r.summary = Some(ThreadSummary {
             lead: r.short_summary.clone().unwrap_or_default(),
+            bullets: vec![],
             hero: None,
             facts: vec![fact("Source", "Forgeline", false)],
             open_questions: vec!["Review requested".into()],
@@ -2462,6 +2509,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
         r.reader_actions.push(reader_act(ActionKind::Snooze, "Snooze 2h", &format!("{}:snooze", conv.id)));
         r.summary = Some(ThreadSummary {
             lead: r.short_summary.clone().unwrap_or_default(),
+            bullets: vec![],
             hero: None,
             facts: vec![fact("Alert", sender.to_owned(), false)],
             open_questions: vec![],
@@ -2483,6 +2531,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
     r.reader_actions.push(reader_act(ActionKind::Archive, "Archive", &format!("{}:arch", conv.id)));
     r.summary = Some(ThreadSummary {
         lead: r.short_summary.clone().unwrap_or_default(),
+        bullets: vec![],
         hero: None,
         facts: vec![fact("Source", sender.to_owned(), false)],
         open_questions: vec![],
@@ -2507,6 +2556,7 @@ fn build_promotion(conv: &ConvInfo) -> TriageRecord {
     r.reader_actions.push(reader_act(ActionKind::Archive, "Archive", &format!("{}:arch", conv.id)));
     r.summary = Some(ThreadSummary {
         lead: short,
+        bullets: vec![],
         hero: None,
         facts: vec![fact("Sender", brand.to_owned(), false)],
         open_questions: vec![],
@@ -2530,6 +2580,7 @@ fn build_social(conv: &ConvInfo) -> TriageRecord {
     r.reader_actions.push(reader_act(ActionKind::Archive, "Archive", &format!("{}:arch", conv.id)));
     r.summary = Some(ThreadSummary {
         lead: short,
+        bullets: vec![],
         hero: None,
         facts: vec![fact("Network", app.to_owned(), false)],
         open_questions: vec![],
@@ -2567,6 +2618,7 @@ fn build_generic_people(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
     r.reader_actions = vec![reader_act(ActionKind::Snooze, "Snooze", &format!("{}:snooze", conv.id))];
     r.summary = Some(ThreadSummary {
         lead: short,
+        bullets: vec![],
         hero: None,
         facts: vec![fact("From", who.to_owned(), false)],
         open_questions: vec![],

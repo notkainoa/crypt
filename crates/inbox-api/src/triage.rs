@@ -565,8 +565,12 @@ pub struct SummaryFact {
 /// A conversation's reader summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
-    /// The one-sentence takeaway.
+    /// The one-sentence takeaway (also shown on the collapsed summary strip and search index).
     pub lead: String,
+    /// Optional 2–3 tight, non-overlapping action items for multi-ask human emails.
+    /// Empty for single-item asks (which render `lead` as clean prose) and structured hero mail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bullets: Vec<String>,
     /// Deterministic typed hero fact from the newest non-impostor message (preserved across LLM merges).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hero: Option<HeroFact>,
@@ -1908,9 +1912,20 @@ mod tests {
             assert_eq!(back.hero, Some(hero));
         }
 
-        // Backward compatibility: older JSON without `hero` or `due_date_only` deserializes cleanly.
+        // Backward compatibility: older JSON without `hero`, `bullets`, or `due_date_only` deserializes cleanly.
         let legacy_sum: ThreadSummary = serde_json::from_str(r#"{"lead":"Legacy"}"#).unwrap();
         assert!(legacy_sum.hero.is_none());
+        assert!(legacy_sum.bullets.is_empty());
+
+        let bullet_sum = ThreadSummary {
+            lead: "Two asks".into(),
+            bullets: vec!["First ask".into(), "Second ask".into()],
+            ..ThreadSummary::default()
+        };
+        let bullet_json = serde_json::to_string(&bullet_sum).unwrap();
+        assert!(bullet_json.contains(r#""bullets":["First ask","Second ask"]"#));
+        let bullet_back: ThreadSummary = serde_json::from_str(&bullet_json).unwrap();
+        assert_eq!(bullet_back.bullets, bullet_sum.bullets);
 
         let row = ThreadTriageRow {
             due_date_ms: Some(wall_date.ms),

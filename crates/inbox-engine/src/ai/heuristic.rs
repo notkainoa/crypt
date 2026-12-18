@@ -1694,6 +1694,7 @@ fn build_thread_summary(
 
     let summary = ThreadSummary {
         lead,
+        bullets: Vec::new(),
         hero: snap.hero.clone(),
         facts,
         open_questions,

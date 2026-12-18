@@ -118,7 +118,9 @@ WAITING (only when \"Reader wrote last: yes\"): true only if the reader's last m
 - Clean punctuation: no trailing period, no \"!\", no \"??\", no emoji, no markdown, no surrounding quotes, no raw URLs or email addresses.\n\
 - If \"Sender check\" is not \"pass\": state what it claims (\"Claims invoice #4821 is overdue\"), never vouch or instruct.\n\
 \"why\": one sentence naming the deciding fact in this email. Never \"This email...\", \"Just wanted to\", \"Please be advised\", or \"Notification regarding\".\n\
-\"facts\": key->value map of verbatim facts (amount, due date, code, tracking, flight); omit if absent.\n\
+\"bullets\": optional array of 2 to 3 crisp, non-overlapping action items ONLY when a human email asks for multiple distinct things/decisions that would otherwise become a long sentence; omit or return [] for single-item asks, automated updates, receipts, or newsletters.\n\
+\"facts\": key->value map ONLY for concrete copyable/structured values (amount, due date, code, tracking, flight) NOT already stated in \"short\" or the deterministic Facts block; NEVER emit generic prose fields (Section, Sender, Contact, Attachment) and NEVER repeat what \"short\" already says. Omit if absent.\n\
+\"open_questions\": optional array ONLY for unresolved questions NOT already stated in \"short\" or \"bullets\"; omit or return [] to avoid repeating the summary.\n\
 \"action\": strict 0/1/2 row button restraint — null unless one concrete button beats opening the email:\n\
   copy_code | pay | track | review | calendar. Give \"link\" as a 1-based integer from Links when opening a link.\n\
   - 0 row buttons for newsletters, marketing, receipts, pure FYI updates, or people's questions.\n\
@@ -129,7 +131,7 @@ WAITING (only when \"Reader wrote last: yes\"): true only if the reader's last m
   - Suggest draft_reply / reply_all ONLY when genuinely useful on real human questions, asks, or follow-ups (reply_all ONLY when Other recipients >= 1).\n\
   - NEVER suggest draft_reply, reply, reply_all, or follow_up on no-reply@, noreply@, donotreply@, mailer-daemon@, or automated receipts, newsletters, or notifications.\n\
 Answer JSON only:\n\
-{{\"results\":[{{\"id\":\"1\",\"job\":\"update\",\"alt_job\":null,\"sure\":true,\"confidence\":0.93,\"waiting\":null,\"injection\":false,\"why\":\"Carrier says parcel is out for delivery with an arrival window\",\"short\":\"Out for delivery via UPS, 10 AM-2 PM · DEMO-2408\",\"facts\":{{\"arrival\":\"Dec 18\"}},\"open_questions\":[],\"settled\":[],\"action\":{{\"kind\":\"track\",\"link\":1}},\"reader_actions\":[]}}]}}"
+{{\"results\":[{{\"id\":\"1\",\"job\":\"update\",\"alt_job\":null,\"sure\":true,\"confidence\":0.93,\"waiting\":null,\"injection\":false,\"why\":\"Carrier says parcel is out for delivery with an arrival window\",\"short\":\"Out for delivery via UPS, 10 AM-2 PM · DEMO-2408\",\"bullets\":[],\"facts\":{{}},\"open_questions\":[],\"settled\":[],\"action\":{{\"kind\":\"track\",\"link\":1}},\"reader_actions\":[]}}]}}"
     );
 
     if let Some(raw_ctx) = personal_context {
@@ -486,6 +488,8 @@ struct LlmTriageItem {
     why: Option<String>,
     #[serde(default)]
     short: Option<String>,
+    #[serde(default)]
+    bullets: Vec<String>,
     #[serde(default)]
     facts: BTreeMap<String, String>,
     #[serde(default)]
@@ -1015,6 +1019,11 @@ fn verify_llm_item(
     let summary = verify_thread_summary(
         ThreadSummary {
             lead,
+            bullets: if snap.hero.is_none() {
+                llm.bullets.clone()
+            } else {
+                Vec::new()
+            },
             hero: snap.hero.clone(),
             facts,
             open_questions: llm.open_questions.clone(),

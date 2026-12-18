@@ -1315,6 +1315,7 @@ fn triage_fts_search_prefix_facts_injection_exclusion_and_rebuild() {
     inv.why = Some("CFO asked for sign-off".into());
     inv.summary = Some(ThreadSummary {
         lead: "Approve Acme Q4 software license invoice".into(),
+        bullets: vec![],
         hero: None,
         facts: vec![
             SummaryFact { label: "Reference".into(), value: "INV-99421".into(), copyable: true },

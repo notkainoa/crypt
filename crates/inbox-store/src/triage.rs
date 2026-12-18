@@ -453,6 +453,7 @@ impl TriageRecord {
         text.extend(self.why.clone());
         if let Some(s) = &self.summary {
             text.push(s.lead.clone());
+            text.extend(s.bullets.iter().cloned());
             text.extend(s.open_questions.iter().cloned());
             text.extend(s.settled.iter().cloned());
         }

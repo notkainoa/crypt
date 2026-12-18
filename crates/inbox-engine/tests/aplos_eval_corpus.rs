@@ -654,6 +654,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     None,
                 )],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Canopy Cloud declined $49.00 on Visa 4242 (Invoice #CC-9014); update card by Dec 19 to avoid site suspension".into(),
                     facts: vec![
@@ -750,6 +751,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     None,
                 )],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "One-time Kestrel Bank sign-in code 705218".into(),
                     facts: vec![fact("Code", "705218", true)],
@@ -848,6 +850,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     ),
                 ],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Unpaid Studio North invoice INV-2041 for €1,204.00 due Dec 21".into(),
                     facts: vec![
@@ -956,6 +959,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("First-time personal contact introduced by teammate Marcus Bell"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Marcus Bell introduced Elena Vance (Kestrel Labs), asking for a 20-min chat Tue Dec 22 on SQLite attachment eviction".into(),
                     facts: vec![
@@ -1062,6 +1066,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     Some("felix@quarrylegal.example"),
                 )],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "You asked Felix Brandauer whether Exhibit B permits Dublin failover before the Dec 18 Larkspur deadline".into(),
                     facts: vec![
@@ -1160,6 +1165,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Closing courtesy reply expects no answer from Nora"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Boiler service confirmed for Mon Dec 21 (9:00–11:00 AM) with home access confirmed".into(),
                     facts: vec![fact("Appointment", "Mon Dec 21, 9:00–11:00 AM", false)],
@@ -1306,6 +1312,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Priya asked you for final sign-off on RFC-042 by 5:00 PM"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Priya needs your final call by 5:00 PM Dec 17: Option A (205 ms p95 with paragraph spans) vs Option B (server Wi-Fi tombstones)".into(),
                     facts: vec![
@@ -1392,6 +1399,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Broadcast publication headers with no personal ask"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Priya Raman #14 argues sub-8ms local commits and honest staleness cues define offline responsiveness".into(),
                     facts: vec![fact("Issue", "Distributed Notes #14", false)],
@@ -1471,6 +1479,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Unsolicited outbound sales sequence with campaign Feedback-ID"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Unsolicited ScaleVelocity sales sequence pitching a 15-min CI build demo".into(),
                     facts: vec![],
@@ -1553,6 +1562,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     None,
                 )],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Postbox blocked a password-matched login from Bucharest (198.51.100.42) and paused app-password creation".into(),
                     facts: vec![
@@ -1661,6 +1671,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     ),
                 ],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Priya invited you, Hana, and Tomás to Q1 Sync Architecture Sign-off on Fri Dec 18, 2:00–3:00 PM in Room 2B".into(),
                     facts: vec![
@@ -1748,6 +1759,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("ICS METHOD:CANCEL notice removes the event from calendar"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Dev canceled Dec 17 4:00 PM December All-Hands; Larkspur demo moves to Jan 7 at 10:00 AM".into(),
                     facts: vec![
@@ -1827,6 +1839,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     None,
                 )],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Swift Courier missed Inkwell Print parcel S749201844 (signature required); held at Northfield Depot until Dec 22".into(),
                     facts: vec![
@@ -1936,6 +1949,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     None,
                 )],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Tomás and Olu requested your approval on sync-core PR #482 focusing on batch.rs cursor rollback".into(),
                     facts: vec![
@@ -2014,6 +2028,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Direct @mention question on assigned Linear issue FLD-319"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "On FLD-319 (due Dec 18), Hana asks whether shortcut M should auto-accept with undo or open the diff popover".into(),
                     facts: vec![
@@ -2098,6 +2113,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Completed paid retail receipt with no action needed"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Paid £27.98 on Visa 4242 at Pinecone Books (Order #PB-40912) for two books".into(),
                     facts: vec![
@@ -2223,6 +2239,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Newest human reply from Oskar asks for confirmation before 3:00 PM"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Order #IK-3109 (£340.00 paid) can switch to 350gsm cotton for +£28.00 if you confirm by Dec 17 3:00 PM".into(),
                     facts: vec![
@@ -2302,6 +2319,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Completed parcel delivery notice; no action needed"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Parcelpath left Harbor Coffee Co. parcel P384920115 on the front porch at 9:42 AM".into(),
                     facts: vec![
@@ -2386,6 +2404,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Subscribed technical digest with one-click list unsubscribe headers"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Ferrous Weekly #162: zero-copy MIME (-72% RSS), structured async cancellation, and sans-I/O IMAP".into(),
                     facts: vec![fact("Issue", "Ferrous Weekly #162", false)],
@@ -2477,6 +2496,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     ),
                 ],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Claire Lindholm (Oakridge Press) asks about Feb/Mar studio availability for a fascia sign and woodcut colophon".into(),
                     facts: vec![
@@ -2555,6 +2575,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Bulk retail campaign with discount code"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Atlas Outdoor 48-hour sale taking 40% off merino layers and shells with code SOLSTICE40".into(),
                     facts: vec![],
@@ -2704,6 +2725,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                     None,
                 )],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Return Class 3 museum consent PDF and pay £8.00 before Fri Dec 18 at 4:00 PM for Dec 22 trip".into(),
                     facts: vec![
@@ -2858,6 +2880,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Upcoming travel itinerary departing Dec 20"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Sun Dec 20: Northwind Air NW 418 SFO to JFK at 9:30 AM (K7Q2MX, Seat 14A) + Driftwood Hotel Soho (DH-88210)".into(),
                     facts: vec![
@@ -2947,6 +2970,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Paid SaaS invoice with $0.00 balance due"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Paid $142.50 to Nimbus Compute on Dec 3 (Invoice #NC-2026-1204)".into(),
                     facts: vec![
@@ -3032,6 +3056,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Paid monthly SaaS cluster receipt"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Paid $89.00 on Dec 8 for Vektor DB Cloud (Receipt #VK-88310)".into(),
                     facts: vec![
@@ -3117,6 +3142,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Paid monthly SaaS subscription receipt"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Paid $34.00 on Dec 12 for MetricFlow Indie Analytics (Receipt #MF-4419)".into(),
                     facts: vec![
@@ -3216,6 +3242,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Update thread where you asked a follow-up question expecting an answer"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "You asked Nora Lindqvist to confirm the IBAN last 4 digits and clearing date for refund #LD-772 (£185.00)".into(),
                     facts: vec![
@@ -3300,6 +3327,7 @@ fn golden_corpus() -> Vec<GoldenEmail> {
                 Some("Paid hardware receipt without any sender alert"),
                 vec![],
                 Some(ThreadSummary {
+                    bullets: vec![],
                     hero: None,
                     lead: "Paid $4,200.00 on Mastercard 5519 to Cedar Hardware (Order #CH-8812) for Studio Workstation 16".into(),
                     facts: vec![
