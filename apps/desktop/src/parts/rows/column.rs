@@ -868,22 +868,9 @@ pub fn header_row(k: &Kit, label: &str, first: bool, density: Density) -> El {
 /// A day's heading aligned to either the circular avatar edge (`avatars = true`) or the text-only
 /// ledger edge (`avatars = false`, e.g. Receipts & Records).
 pub fn header_row_aligned(k: &Kit, label: &str, first: bool, density: Density, avatars: bool) -> El {
-    header_row_with_action(k, label, first, density, avatars, None)
-}
-
-/// A day's heading with an optional quiet right-aligned trailing action (e.g., `Subscriptions`
-/// inline on the first heading in Newsletters).
-pub fn header_row_with_action(k: &Kit, label: &str, first: bool, density: Density, avatars: bool, trailing: Option<El>) -> El {
     let i = theme::ink(k.dark);
     let top = if first { 2.0 } else { 22.0 + step(density, 4.0) };
-    let heading = heading_strip(avatars)
-        .w_full()
-        .pr((f::end() - f::inset()).max(16.0))
-        .role("heading")
-        .label(label.to_owned())
-        .child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint).a11y_hidden())
-        .child(el().grow(1.0).min_w(8.0).a11y_hidden())
-        .children(trailing);
+    let heading = heading_strip(avatars).role("heading").label(label.to_owned()).child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint).a11y_hidden());
     // Its key names the row under it, so mail landing above that row makes a new heading: gone the
     // frame it's replaced, never fading beside its replacement (a second "Today" for two frames).
     // One whose first row the person took out keeps its key (mail::List::kept_headings).
@@ -908,20 +895,8 @@ pub fn held_heading(k: &Kit, label: &str) -> El {
 
 /// Held day heading aligned to match [`header_row_aligned`].
 pub fn held_heading_aligned(k: &Kit, label: &str, avatars: bool) -> El {
-    held_heading_with_action(k, label, avatars, None)
-}
-
-/// Held day heading with an optional quiet right-aligned trailing action (matches
-/// [`header_row_with_action`] so the action stays interactive and visible at rest and while stuck).
-pub fn held_heading_with_action(k: &Kit, label: &str, avatars: bool, trailing: Option<El>) -> El {
     let i = theme::ink(k.dark);
-    heading_strip(avatars)
-        .w_full()
-        .pr((f::end() - f::inset()).max(16.0))
-        .fill(i.page)
-        .child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint).a11y_hidden())
-        .child(el().grow(1.0).min_w(8.0).a11y_hidden())
-        .children(trailing)
+    heading_strip(avatars).w_full().fill(i.page).a11y_hidden().child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint))
 }
 
 /// What an emptied list shows: that it's empty, or where its first sync stands.

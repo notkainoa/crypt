@@ -73,9 +73,10 @@ pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
     }
 }
 
-/// Quiet inline `Subscriptions` / `Clean up N` button mounted on the first day heading inside
-/// `@bucket:newsletters` (keeps the top bar 100% uniform while aligning flush with timestamps).
-fn newsletters_heading_action<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
+/// Pinned top-right `Manage subscriptions` button for `@bucket:newsletters`, anchored to the
+/// `HELD_HEIGHT` (`34pt`) sticky header band inside `list-frame` so it stays flush with
+/// timestamps even when scrolled far back through older issues.
+fn newsletters_sticky_action<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     if inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
         != Some(inbox_api::SidebarBucket::Newsletters)
         || mail.finder().is_some()
@@ -87,57 +88,77 @@ fn newsletters_heading_action<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     let groups = mail.newsletters.groups(&summaries, mail.clock().now_ms);
     let suggested = crate::mail::newsletters::suggested_unsubscribe_count(&groups);
     let i = theme::ink(k.dark);
-    let (a11y, tip, words) = if suggested > 0 {
+    let (a11y, tip) = if suggested > 0 {
         (
-            format!("Clean up, {suggested} suggested to unsubscribe"),
-            format!("Review {suggested} neglected newsletters and subscriptions"),
-            "Clean up",
+            format!("Manage subscriptions, {suggested} suggested to unsubscribe"),
+            format!("Manage newsletter subscriptions ({suggested} suggested to unsubscribe)"),
         )
     } else {
         (
-            "Subscriptions".to_owned(),
-            "Review newsletter subscriptions and unsubscribe".to_owned(),
-            "Subscriptions",
+            "Manage subscriptions".to_owned(),
+            "Manage newsletter subscriptions and unsubscribe".to_owned(),
         )
     };
-    let b = rune::row()
-        .key("newsletters-inline-cleanup-btn")
-        .role("button")
-        .label(a11y)
-        .help(crate::parts::tooltip::unless_touch(tip))
-        .h(22.0)
-        .px(7.0)
-        .mr(-7.0)
-        .mb(-3.0)
-        .gap(5.0)
-        .center_y()
-        .radius(5.0)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_group()
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(rune::text(words).font(theme::ty::META).color(i.muted).group_color(i.text).a11y_hidden())
-        .children((suggested > 0).then(|| {
-            rune::row()
-                .key("newsletters-inline-cleanup-count")
-                .h(16.0)
-                .px(5.0)
-                .center()
-                .radius(8.0)
-                .fill(i.chip)
-                .child(
-                    rune::text(crate::mail::dir::grouped(suggested))
-                        .font(theme::ty::META)
-                        .color(i.muted)
-                        .group_color(i.text)
-                        .a11y_hidden(),
-                )
-        }))
-        .on_press_tx(|s: &mut S, tx: &mut rune::Tx| {
-            s.send(Event::OpenNewslettersCleanup, tx);
-        });
-    Some(k.interactive(theme::craft::press(b)))
+    let btn = k.interactive(theme::craft::press(
+        rune::row()
+            .key("newsletters-sticky-manage-btn")
+            .role("button")
+            .label(a11y)
+            .help(crate::parts::tooltip::unless_touch(tip))
+            .h(22.0)
+            .px(7.0)
+            .mr(-7.0)
+            .mb(-3.0)
+            .gap(5.0)
+            .center_y()
+            .radius(5.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(
+                rune::text("Manage subscriptions")
+                    .font(theme::ty::META)
+                    .color(i.muted)
+                    .group_color(i.text)
+                    .a11y_hidden(),
+            )
+            .children((suggested > 0).then(|| {
+                rune::row()
+                    .key("newsletters-sticky-manage-count")
+                    .h(16.0)
+                    .px(5.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(i.chip)
+                    .child(
+                        rune::text(crate::mail::dir::grouped(suggested))
+                            .font(theme::ty::META)
+                            .color(i.muted)
+                            .group_color(i.text)
+                            .a11y_hidden(),
+                    )
+            }))
+            .on_press_tx(|s: &mut S, tx: &mut rune::Tx| {
+                s.send(Event::OpenNewslettersCleanup, tx);
+            }),
+    ));
+    let trail_pad = (frame::end() - frame::inset() - 10.0).max(6.0);
+    Some(
+        rune::row()
+            .key("newsletters-sticky-manage-bar")
+            .pin(None, Some(0.0), Some(10.0), None)
+            .h(HELD_HEIGHT)
+            .pt(HELD_CROWN)
+            .pb(6.0)
+            .pl(12.0)
+            .pr(trail_pad)
+            .items_end()
+            .fill(i.page)
+            .transition(rune::Transition::none())
+            .child(btn),
+    )
 }
 
 fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
@@ -162,15 +183,8 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         Row::Heading { label, count, .. } => {
             let first = i == 0 && !list.keeps_air(&key);
             let _ = count;
-            let trailing = if first { newsletters_heading_action::<S>(k, mail) } else { None };
             // It slots back in with the rows after a conversation closes (shell/turn.rs slot).
-            let heading = if trailing.is_some() {
-                column::header_row_with_action(k, label, first, look.density, look.avatars, trailing)
-                    .key(key)
-                    .transition(heading_out())
-            } else {
-                memo(key, (label, first, look.density, look.avatars, style), || column::header_row_aligned(k, label, first, look.density, look.avatars).transition(heading_out()))
-            };
+            let heading = memo(key, (label, first, look.density, look.avatars, style), || column::header_row_aligned(k, label, first, look.density, look.avatars).transition(heading_out()));
             let heading = crate::shell::turn::slot(heading, None, i, first_in_sight(mail));
             if inbox_html_rune::touch() {
                 return heading;
@@ -983,14 +997,13 @@ fn held_strip_top(row_rect: [f32; 4], column_y: f32) -> f32 {
 /// `HELD_HEIGHT` (`34pt`) so `Today` starts at `y = 0.0` with zero jump on initial scroll,
 /// pixel-exact alignment with `column::header_row`'s label (`pt(HELD_CROWN)` + `column::held_heading`),
 /// and an inert `HELD_FADE_HEIGHT` bottom fade skirt revealed only while stuck (`stuck_reveal`).
-fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool, trailing: Option<El>) -> El {
+fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool) -> El {
     let i = theme::ink(k.dark);
-    let has_action = trailing.is_some();
     // Only the inner heading opts back into animated changes so `turn::slot_lead` crossfade still
     // animates on conversation close, while the outer sticky band stays inside `instant_changes`
     // and never springs its layout rect when virtual rows above mount or measure.
     let heading = crate::shell::turn::slot_lead(
-        column::held_heading_with_action(k, label, avatars, trailing)
+        column::held_heading_aligned(k, label, avatars)
             .transition(rune::Transition::none())
             .animated_changes(),
     );
@@ -1003,12 +1016,13 @@ fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool, trailing: Option<El>)
         .a11y_hidden()
         .transition(rune::Transition::none())
         .stuck_reveal(HELD_FADE_REVEAL);
-    let mut band = col()
+    col()
         .key("band")
         .w_full()
         .h(HELD_HEIGHT)
         .pt(HELD_CROWN)
         .fill(i.page)
+        .a11y_hidden()
         .transition(rune::Transition::none())
         .sticky_top(0.0)
         .child(heading)
@@ -1022,11 +1036,7 @@ fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool, trailing: Option<El>)
             } else {
                 tx.live_only();
             }
-        });
-    if !has_action {
-        band = band.a11y_hidden();
-    }
-    band
+        })
 }
 
 /// Day headings held at the list's top, iOS and macOS style: the day of the first row in sight
@@ -1058,19 +1068,16 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail, avatars: bool) -> Vec<El> {
         if bottom - top < HELD_HEIGHT {
             continue;
         }
-        let trailing = if n == 0 { newsletters_heading_action::<S>(k, mail) } else { None };
-        let has_action = trailing.is_some();
-        let mut wrap = col()
-            .key(format!("held-{}", list.vkey(i)))
-            .pin(Some(0.0), Some(top), Some(0.0), None)
-            .h(bottom - top)
-            .transition(rune::Transition::none())
-            .instant_changes()
-            .child(held_band::<S>(k, label, avatars, trailing));
-        if !has_action {
-            wrap = wrap.a11y_hidden();
-        }
-        out.push(wrap);
+        out.push(
+            col()
+                .key(format!("held-{}", list.vkey(i)))
+                .pin(Some(0.0), Some(top), Some(0.0), None)
+                .h(bottom - top)
+                .a11y_hidden()
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .child(held_band::<S>(k, label, avatars)),
+        );
     }
     out
 }
@@ -1396,7 +1403,17 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .a11y_hidden()
             .transition(rune::Transition::none())
     });
-    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(viewport)).children(top_veil).children(bubble)
+    let nl_sticky = newsletters_sticky_action::<S>(k, mail);
+    col()
+        .key("list-frame")
+        .transition(rune::Transition::none())
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(k.scroll_bar(viewport))
+        .children(top_veil)
+        .children(nl_sticky)
+        .children(bubble)
 }
 
 #[cfg(test)]
