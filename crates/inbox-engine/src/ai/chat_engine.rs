@@ -971,6 +971,7 @@ fn parse_and_gate_proposals(
             affected_count: 1,
             tainted,
             executed: false,
+            thread_key: Some(src.thread_key.clone()),
             action: act,
         });
     }
@@ -1252,6 +1253,7 @@ fn build_demo_proposals(
                 affected_count: 1,
                 tainted,
                 executed: false,
+                thread_key: Some(src.thread_key.clone()),
                 action: act,
             });
             continue;
@@ -1271,6 +1273,7 @@ fn build_demo_proposals(
                 affected_count: 1,
                 tainted: false, // Drafting never mutates or sends mail
                 executed: false,
+                thread_key: Some(src.thread_key.clone()),
                 action: act,
             });
         }
@@ -1388,6 +1391,7 @@ mod tests {
         let props = parse_and_gate_proposals(raw, &ctx, true);
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].action.kind, ActionKind::Archive);
+        assert_eq!(props[0].thread_key, Some(Key::new("acct1", "c1")));
         assert!(props[0].tainted, "mutating proposal after reading mail MUST be tainted");
         assert_eq!(props[0].action.confirm, ConfirmationPolicy::ConfirmPopover);
     }

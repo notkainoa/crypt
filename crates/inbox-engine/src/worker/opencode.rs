@@ -214,7 +214,7 @@ impl Open {
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
-    fn models(&self) -> Vec<OpenCodeModel> {
+    pub(super) fn models(&self) -> Vec<OpenCodeModel> {
         self.link.models.lines().filter_map(parse_model).collect()
     }
     pub(super) fn model(&self) -> Option<OpenCodeModel> {
@@ -274,7 +274,7 @@ fn allowed(url: &str) -> bool {
 /// $XDG_STATE_HOME/opencode/service.json (~/.local/state by default), and a named runtime's to
 /// service-<name>.json beside it. Read again at every connect, never kept.
 #[cfg(not(target_os = "windows"))]
-fn local() -> Option<(String, Zeroizing<String>)> {
+pub(crate) fn local() -> Option<(String, Zeroizing<String>)> {
     #[derive(serde::Deserialize)]
     struct Registration {
         url: String,
@@ -328,7 +328,7 @@ fn local() -> Option<(String, Zeroizing<String>)> {
 /// service-<name>.json beside it; %XDG_STATE_HOME% and %LOCALAPPDATA% are looked in too. Read
 /// again at every connect, never kept.
 #[cfg(target_os = "windows")]
-fn local() -> Option<(String, Zeroizing<String>)> {
+pub(crate) fn local() -> Option<(String, Zeroizing<String>)> {
     #[derive(serde::Deserialize)]
     struct Registration {
         url: String,

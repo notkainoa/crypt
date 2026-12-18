@@ -98,6 +98,13 @@ pub struct SenderRule {
     pub at_ms: i64,
 }
 
+/// Remembered per-provider model choices (`StoredAiConfig.provider_models`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredProviderModels {
+    pub triage_model: String,
+    pub chat_model: String,
+}
+
 /// The AI settings as kept (`ai_provider_config`): never a key, only each provider's keychain
 /// handle and where its key comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +117,9 @@ pub struct StoredAiConfig {
     pub daily_token_cap: u64,
     /// Per provider slug: the keychain item's handle (a UUID) and the key's source.
     pub keys: std::collections::BTreeMap<String, StoredKey>,
+    /// Per provider slug: last chosen triage and chat models, preserved across provider switches.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub provider_models: std::collections::BTreeMap<String, StoredProviderModels>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,7 +131,16 @@ pub struct StoredKey {
 impl Default for StoredAiConfig {
     fn default() -> Self {
         let v = AiConfigView::default();
-        Self { provider: v.provider, triage_model: v.triage_model, chat_model: v.chat_model, custom_base_url: None, auto_triage: v.auto_triage, daily_token_cap: v.daily_token_cap, keys: Default::default() }
+        Self {
+            provider: v.provider,
+            triage_model: v.triage_model,
+            chat_model: v.chat_model,
+            custom_base_url: None,
+            auto_triage: v.auto_triage,
+            daily_token_cap: v.daily_token_cap,
+            keys: Default::default(),
+            provider_models: Default::default(),
+        }
     }
 }
 
@@ -140,29 +159,60 @@ impl StoredAiConfig {
         }
     }
 
-    /// The patch applied. A new provider without models named takes its defaults.
+    /// The patch applied. Remembers models per provider, clears custom base URL on provider
+    /// switch unless explicitly provided, and normalizes model ids against the active provider.
     pub fn apply(&mut self, p: &AiConfigPatch) {
-        if let Some(provider) = p.provider
-            && provider != self.provider
+        let prev = self.provider;
+        if let Some(next) = p.provider
+            && next != prev
         {
-            self.provider = provider;
+            self.provider_models.insert(
+                prev.slug().to_owned(),
+                StoredProviderModels {
+                    triage_model: prev.normalize_model(&self.triage_model, false),
+                    chat_model: prev.normalize_model(&self.chat_model, true),
+                },
+            );
+            self.provider = next;
+            let remembered = self.provider_models.get(next.slug()).cloned();
             if p.triage_model.is_none() {
-                provider.default_triage_model().clone_into(&mut self.triage_model);
+                self.triage_model = remembered
+                    .as_ref()
+                    .map(|m| m.triage_model.trim())
+                    .filter(|m| next.model_matches(m))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| next.default_triage_model().to_owned());
             }
             if p.chat_model.is_none() {
-                provider.default_chat_model().clone_into(&mut self.chat_model);
+                self.chat_model = remembered
+                    .as_ref()
+                    .map(|m| m.chat_model.trim())
+                    .filter(|m| next.model_matches(m))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| next.default_chat_model().to_owned());
+            }
+            if p.custom_base_url.is_none() {
+                self.custom_base_url = None;
             }
         }
         if let Some(m) = &p.triage_model {
-            self.triage_model = m.trim().to_owned();
+            self.triage_model = self.provider.normalize_model(m, false);
         }
         if let Some(m) = &p.chat_model {
-            self.chat_model = m.trim().to_owned();
+            self.chat_model = self.provider.normalize_model(m, true);
         }
+        self.provider_models.insert(
+            self.provider.slug().to_owned(),
+            StoredProviderModels {
+                triage_model: self.triage_model.clone(),
+                chat_model: self.chat_model.clone(),
+            },
+        );
         if p.clear_custom_base_url {
             self.custom_base_url = None;
         } else if let Some(u) = &p.custom_base_url {
-            self.custom_base_url = Some(u.trim().to_owned()).filter(|u| !u.is_empty());
+            let cleaned = u.trim().trim_end_matches('/').to_owned();
+            self.custom_base_url = if cleaned.is_empty() { None } else { Some(cleaned) };
         }
         if let Some(on) = p.auto_triage {
             self.auto_triage = on;
@@ -172,6 +222,45 @@ impl StoredAiConfig {
         }
     }
 }
+
+/// Coverage of AI triage across visible inbox conversations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TriageCoverage {
+    /// Total visible inbox conversations.
+    pub total: u64,
+    /// Inbox conversations with a fresh decision (`ready` or `seeded`).
+    pub triaged: u64,
+    /// Inbox conversations needing triage (no row, `pending`, `stale`, or `failed`).
+    pub untriaged: u64,
+    /// Inbox conversations in `failed` / `error` state.
+    pub failed: u64,
+    /// Conversations currently queued in `triage_queue`.
+    pub pending: u64,
+}
+
+const INBOX_CONVS_SLOT_CTE: &str = "WITH inbox_convs(a, id, sort_ms) AS (
+    SELECT s.a, s.id, s.date
+    FROM scope_slot s
+    WHERE s.scope = '@inboxes'
+      AND s.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+)";
+
+const INBOX_CONVS_FALLBACK_CTE: &str = "WITH inbox_convs(a, id, sort_ms) AS (
+    SELECT c.a, c.id, c.last_ms
+    FROM conversations c
+    WHERE c.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+      AND EXISTS(
+          SELECT 1 FROM entries e
+          JOIN memberships m ON (m.a, m.entry) = (e.a, e.id)
+          JOIN collections b ON (b.a, b.id) = (m.a, m.box)
+          WHERE e.a = c.a AND e.conversation = c.id AND b.role = 'inbox'
+            AND NOT EXISTS(
+                SELECT 1 FROM memberships m2
+                JOIN collections b2 ON (b2.a, b2.id) = (m2.a, m2.box)
+                WHERE (m2.a, m2.entry) = (e.a, e.id) AND b2.role IN ('junk', 'trash')
+            )
+      )
+)";
 
 /// A queued conversation (`triage_queue`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -733,13 +822,18 @@ impl Store {
     // ----- triage_queue -----
 
     /// Queue conversations (coalesced: a queued one keeps its place, at the better priority).
+    /// A `"forced"` reason upgrades in place even at equal priority and resets backoff/attempts.
     pub fn enqueue_triage(&mut self, keys: &[(String, String)], priority: i64, reason: &str, now_ms: i64) -> Result<usize> {
         let tx = self.db.transaction()?;
         let mut n = 0;
         for (a, c) in keys {
             n += tx.execute(
                 "INSERT INTO triage_queue(a,conversation,priority,reason,enqueued_ms) VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(a,conversation) DO UPDATE SET priority=min(priority,excluded.priority),reason=CASE WHEN excluded.priority<priority THEN excluded.reason ELSE reason END",
+                 ON CONFLICT(a,conversation) DO UPDATE SET
+                   priority=min(priority,excluded.priority),
+                   reason=CASE WHEN excluded.reason='forced' OR excluded.priority<priority THEN excluded.reason ELSE reason END,
+                   not_before_ms=CASE WHEN excluded.reason='forced' THEN 0 ELSE not_before_ms END,
+                   attempts=CASE WHEN excluded.reason='forced' THEN 0 ELSE attempts END",
                 params![a, c, priority, reason, now_ms],
             )?;
         }
@@ -783,6 +877,115 @@ impl Store {
         }
         let (q, d): (i64, i64) = self.db.prepare_cached("SELECT (SELECT count(*) FROM triage_queue),(SELECT count(*) FROM thread_triage WHERE state IN ('ready','seeded'))")?.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok((q.max(0) as u64, d.max(0) as u64))
+    }
+
+    fn inbox_convs_cte(&self) -> Result<&'static str> {
+        if self.has_table("scope_slot")? {
+            Ok(INBOX_CONVS_SLOT_CTE)
+        } else {
+            Ok(INBOX_CONVS_FALLBACK_CTE)
+        }
+    }
+
+    /// Triage coverage across all visible inbox conversations (`@inboxes`).
+    pub fn triage_coverage(&self) -> Result<TriageCoverage> {
+        let cte = self.inbox_convs_cte()?;
+        if !self.has_table("thread_triage")? {
+            let total: i64 = self.db.prepare_cached(&format!("{cte} SELECT count(*) FROM inbox_convs"))?.query_row([], |r| r.get(0))?;
+            let total = total.max(0) as u64;
+            return Ok(TriageCoverage { total, triaged: 0, untriaged: total, failed: 0, pending: 0 });
+        }
+        let sql = format!(
+            "{cte}
+             SELECT
+               count(*),
+               coalesce(sum(CASE WHEN t.state IN ('ready','seeded','done') THEN 1 ELSE 0 END), 0),
+               coalesce(sum(CASE WHEN t.state IN ('failed','error') THEN 1 ELSE 0 END), 0)
+             FROM inbox_convs ic
+             LEFT JOIN thread_triage t ON (t.a, t.conversation) = (ic.a, ic.id)"
+        );
+        let (total, triaged, failed): (i64, i64, i64) = self.db.prepare_cached(&sql)?.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let pending: i64 = if self.has_table("triage_queue")? {
+            self.db.prepare_cached("SELECT count(*) FROM triage_queue")?.query_row([], |r| r.get(0))?
+        } else {
+            0
+        };
+        let total = total.max(0) as u64;
+        let triaged = triaged.max(0) as u64;
+        let failed = failed.max(0) as u64;
+        let pending = pending.max(0) as u64;
+        Ok(TriageCoverage { total, triaged, untriaged: total.saturating_sub(triaged), failed, pending })
+    }
+
+    /// Visible inbox conversations eligible for a triage run, newest first.
+    /// - `CatchUp`: conversations with no `thread_triage` row or non-ready state (`pending`, `stale`, `failed`/`error`).
+    /// - `RetriageAll`: all visible inbox conversations.
+    pub fn inbox_triage_targets(&self, mode: TriageRunMode, limit: Option<usize>) -> Result<Vec<(String, String)>> {
+        if limit == Some(0) {
+            return Ok(vec![]);
+        }
+        let cte = self.inbox_convs_cte()?;
+        let limit_sql = limit.map_or(-1_i64, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let sql = match mode {
+            TriageRunMode::RetriageAll => format!(
+                "{cte}
+                 SELECT ic.a, ic.id
+                 FROM inbox_convs ic
+                 ORDER BY ic.sort_ms DESC, ic.a, ic.id
+                 LIMIT ?1"
+            ),
+            TriageRunMode::CatchUp if self.has_table("thread_triage")? => format!(
+                "{cte}
+                 SELECT ic.a, ic.id
+                 FROM inbox_convs ic
+                 LEFT JOIN thread_triage t ON (t.a, t.conversation) = (ic.a, ic.id)
+                 WHERE t.conversation IS NULL OR t.state NOT IN ('ready','seeded','done')
+                 ORDER BY ic.sort_ms DESC, ic.a, ic.id
+                 LIMIT ?1"
+            ),
+            TriageRunMode::CatchUp => format!(
+                "{cte}
+                 SELECT ic.a, ic.id
+                 FROM inbox_convs ic
+                 ORDER BY ic.sort_ms DESC, ic.a, ic.id
+                 LIMIT ?1"
+            ),
+        };
+        let mut st = self.db.prepare_cached(&sql)?;
+        Ok(st.query_map([limit_sql], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Earliest `not_before_ms` among queued triage items (`None` if the queue is empty).
+    pub fn next_triage_due_ms(&self) -> Result<Option<i64>> {
+        if !self.has_table("triage_queue")? {
+            return Ok(None);
+        }
+        Ok(self.db.prepare_cached("SELECT min(not_before_ms) FROM triage_queue")?.query_row([], |r| r.get::<_, Option<i64>>(0))?)
+    }
+
+    /// Number of queued triage items ready to run by `now_ms`.
+    pub fn triage_ready_count(&self, now_ms: i64) -> Result<u64> {
+        if !self.has_table("triage_queue")? {
+            return Ok(0);
+        }
+        let n: i64 = self.db.prepare_cached("SELECT count(*) FROM triage_queue WHERE not_before_ms<=?1")?.query_row([now_ms], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// True when the profile has at least one synthetic demo account and zero real accounts.
+    pub fn has_only_synthetic_accounts(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM accounts WHERE kind='synthetic') AND NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')")?
+            .query_row([], |r| r.get(0))?)
+    }
+
+    /// True when `account` exists and is a synthetic demo account.
+    pub fn is_synthetic_account(&self, account: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1 AND kind='synthetic')")?
+            .query_row([account], |r| r.get(0))?)
     }
 
     // ----- suggested actions -----
@@ -1079,9 +1282,12 @@ fn put_rule(tx: &Transaction<'_>, rule: &SenderRule) -> Result<()> {
 /// Keep a decision in the caller's transaction (fences, history, index); see `put_thread_triage`.
 fn put_record(tx: &Transaction<'_>, rec: &TriageRecord, expect_rev: Option<u64>, now_ms: i64) -> Result<TriageCommit> {
     let (a, c) = (&rec.account, &rec.conversation);
-    let current: Option<(i64, String)> = tx.prepare_cached("SELECT rev,content_hash FROM thread_triage WHERE a=?1 AND conversation=?2")?.query_row(params![a, c], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let current: Option<(i64, String, String)> = tx
+        .prepare_cached("SELECT rev,content_hash,state FROM thread_triage WHERE a=?1 AND conversation=?2")?
+        .query_row(params![a, c], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
     if let Some(expect) = expect_rev
-        && current.as_ref().map_or(0, |(r, _)| r.max(&0).unsigned_abs()) != expect
+        && current.as_ref().map_or(0, |(r, _, _)| r.max(&0).unsigned_abs()) != expect
     {
         return Ok(TriageCommit::Stale);
     }
@@ -1091,10 +1297,20 @@ fn put_record(tx: &Transaction<'_>, rec: &TriageRecord, expect_rev: Option<u64>,
         return Ok(TriageCommit::Stale);
     }
     let hash = rec.content_hash();
-    if let Some((rev, kept)) = &current
+    if let Some((rev, kept, existing_state)) = &current
         && *kept == hash
     {
-        tx.execute("UPDATE thread_triage SET seen_upto=coalesce(?3,seen_upto),decided_from_entry=coalesce(?4,decided_from_entry) WHERE a=?1 AND conversation=?2", params![a, c, rec.seen_upto, rec.decided_from_entry])?;
+        if existing_state != rec.state.slug() {
+            tx.execute(
+                "UPDATE thread_triage SET state=?3,seen_upto=coalesce(?4,seen_upto),decided_from_entry=coalesce(?5,decided_from_entry),updated_ms=?6 WHERE a=?1 AND conversation=?2",
+                params![a, c, rec.state.slug(), rec.seen_upto, rec.decided_from_entry, now_ms],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE thread_triage SET seen_upto=coalesce(?3,seen_upto),decided_from_entry=coalesce(?4,decided_from_entry) WHERE a=?1 AND conversation=?2",
+                params![a, c, rec.seen_upto, rec.decided_from_entry],
+            )?;
+        }
         return Ok(TriageCommit::Unchanged { rev: rev.max(&0).unsigned_abs() });
     }
     let rev: i64 = tx.query_row("SELECT coalesce(max(rev),0)+1 FROM thread_triage", [], |r| r.get(0))?;
@@ -1461,5 +1677,158 @@ mod tests {
         assert_eq!(st.chat_sessions(10).unwrap()[0].message_count, 2);
         assert!(st.delete_chat_session("s1").unwrap());
         assert!(st.chat_messages("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn ai_config_per_provider_memory_base_url_reset_and_slash_trim() {
+        let mut cfg = StoredAiConfig::default();
+        assert_eq!(cfg.provider, AiProviderId::Gemini);
+
+        // Customize Gemini models + custom URL with trailing slashes.
+        cfg.apply(&AiConfigPatch {
+            triage_model: Some(" gemini-2.5-flash-lite ".into()),
+            chat_model: Some("gemini-2.5-pro".into()),
+            custom_base_url: Some(" https://proxy.example.com/v1/// ".into()),
+            ..AiConfigPatch::default()
+        });
+        assert_eq!(cfg.triage_model, "gemini-2.5-flash-lite");
+        assert_eq!(cfg.chat_model, "gemini-2.5-pro");
+        assert_eq!(cfg.custom_base_url.as_deref(), Some("https://proxy.example.com/v1"));
+
+        // Switch to Ollama with its own custom URL: Gemini's custom models are saved.
+        cfg.apply(&AiConfigPatch {
+            provider: Some(AiProviderId::Ollama),
+            custom_base_url: Some("http://localhost:11434/".into()),
+            ..AiConfigPatch::default()
+        });
+        assert_eq!(cfg.provider, AiProviderId::Ollama);
+        assert_eq!(cfg.triage_model, AiProviderId::Ollama.default_triage_model());
+        assert_eq!(cfg.custom_base_url.as_deref(), Some("http://localhost:11434"));
+
+        // Switch to Anthropic WITHOUT custom_base_url: Ollama's custom URL MUST be cleared.
+        cfg.apply(&AiConfigPatch {
+            provider: Some(AiProviderId::Anthropic),
+            triage_model: Some("claude-haiku-4-5".into()),
+            chat_model: Some("claude-opus-4-1".into()),
+            ..AiConfigPatch::default()
+        });
+        assert_eq!(cfg.provider, AiProviderId::Anthropic);
+        assert_eq!(cfg.custom_base_url, None, "custom_base_url must clear on provider switch");
+        assert_eq!(cfg.chat_model, "claude-opus-4-1");
+
+        // Switch back to Gemini: remembered custom Gemini triage model is restored!
+        cfg.apply(&AiConfigPatch { provider: Some(AiProviderId::Gemini), ..AiConfigPatch::default() });
+        assert_eq!(cfg.provider, AiProviderId::Gemini);
+        assert_eq!(cfg.triage_model, "gemini-2.5-flash-lite");
+        assert_eq!(cfg.chat_model, "gemini-2.5-pro");
+        assert_eq!(cfg.custom_base_url, None);
+
+        // Switch back to Anthropic: remembered custom Anthropic chat model is restored!
+        cfg.apply(&AiConfigPatch { provider: Some(AiProviderId::Anthropic), ..AiConfigPatch::default() });
+        assert_eq!(cfg.chat_model, "claude-opus-4-1");
+
+        // Cross-provider model passed in patch is normalized to active provider default.
+        cfg.apply(&AiConfigPatch {
+            triage_model: Some("gemini-2.5-flash".into()),
+            chat_model: Some("gpt-5".into()),
+            ..AiConfigPatch::default()
+        });
+        assert_eq!(cfg.triage_model, AiProviderId::Anthropic.default_triage_model());
+        assert_eq!(cfg.chat_model, AiProviderId::Anthropic.default_chat_model());
+    }
+
+    #[test]
+    fn v1_mark_stale_then_identical_put_restores_ready_without_bumping_rev() {
+        let (_d, mut st) = store("v1-stale");
+        mail(&mut st, "c1", "e1", "ann", "People", true);
+        let t = now();
+        let r = rec("c1", AplosJob::Ask);
+        let TriageCommit::Written { rev } = st.put_thread_triage(&r, None, t).unwrap() else {
+            panic!("expected Written");
+        };
+        let hist_before: i64 = st.db.query_row("SELECT count(*) FROM thread_triage_history", [], |row| row.get(0)).unwrap();
+
+        assert_eq!(st.mark_triage_stale(&[("acct1".into(), "c1".into())], t + 100).unwrap(), 1);
+        assert_eq!(st.triage_record("acct1", "c1").unwrap().unwrap().0.state, TriageState::Stale);
+
+        // Re-putting identical content must restore state='ready' without bumping rev or duplicating history.
+        let commit = st.put_thread_triage(&r, Some(rev), t + 200).unwrap();
+        assert_eq!(commit, TriageCommit::Unchanged { rev });
+        let (after, after_rev) = st.triage_record("acct1", "c1").unwrap().unwrap();
+        assert_eq!(after.state, TriageState::Ready);
+        assert_eq!(after_rev, rev);
+        let hist_after: i64 = st.db.query_row("SELECT count(*) FROM thread_triage_history", [], |row| row.get(0)).unwrap();
+        assert_eq!(hist_after, hist_before);
+    }
+
+    #[test]
+    fn v3_forced_enqueue_upgrades_same_priority_and_clears_backoff() {
+        let (_d, mut st) = store("v3-forced");
+        let t = now();
+        st.enqueue_triage(&[("acct1".into(), "c1".into())], 0, "visible", t).unwrap();
+        st.defer_triage("acct1", "c1", t + 60_000).unwrap();
+
+        assert_eq!(st.next_triage_due_ms().unwrap(), Some(t + 60_000));
+        assert_eq!(st.triage_ready_count(t + 1_000).unwrap(), 0);
+        assert!(st.next_triage_batch(10, t + 1_000).unwrap().is_empty());
+
+        // Forced re-enqueue at the SAME priority 0 must upgrade reason='forced' and reset not_before_ms & attempts.
+        st.enqueue_triage(&[("acct1".into(), "c1".into())], 0, "forced", t + 1_000).unwrap();
+        assert_eq!(st.next_triage_due_ms().unwrap(), Some(0));
+        assert_eq!(st.triage_ready_count(t + 1_000).unwrap(), 1);
+        let batch = st.next_triage_batch(10, t + 1_000).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].priority, 0);
+        assert_eq!(batch[0].reason, "forced");
+        assert_eq!(batch[0].attempts, 0);
+    }
+
+    #[test]
+    fn triage_coverage_and_inbox_targets_handle_catchup_retriage_and_failed() {
+        let (_d, mut st) = store("coverage");
+        let t = now();
+
+        assert!(st.has_only_synthetic_accounts().unwrap());
+        assert!(st.is_synthetic_account("acct1").unwrap());
+        assert!(!st.is_synthetic_account("missing").unwrap());
+        assert_eq!(st.next_triage_due_ms().unwrap(), None);
+
+        // 4 inbox conversations + 1 archived (non-inbox) conversation.
+        mail(&mut st, "c-ready", "e1", "ann", "People", true);
+        mail(&mut st, "c-stale", "e2", "bob", "People", true);
+        mail(&mut st, "c-failed", "e3", "carol", "People", true);
+        mail(&mut st, "c-new", "e4", "dave", "People", true);
+        mail(&mut st, "c-archived", "e5", "eve", "People", false);
+
+        st.put_thread_triage(&rec("c-ready", AplosJob::Ask), None, t).unwrap();
+        st.put_thread_triage(&rec("c-stale", AplosJob::Update), None, t).unwrap();
+        st.mark_triage_stale(&[("acct1".into(), "c-stale".into())], t + 1).unwrap();
+        let mut failed_rec = rec("c-failed", AplosJob::Other);
+        failed_rec.state = TriageState::Failed;
+        st.put_thread_triage(&failed_rec, None, t).unwrap();
+
+        st.enqueue_triage(&[("acct1".into(), "c-new".into())], 1, "arrival", t).unwrap();
+
+        let cov = st.triage_coverage().unwrap();
+        assert_eq!(cov, TriageCoverage { total: 4, triaged: 1, untriaged: 3, failed: 1, pending: 1 });
+
+        let catchup = st.inbox_triage_targets(TriageRunMode::CatchUp, None).unwrap();
+        let catchup_ids: Vec<&str> = catchup.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(catchup_ids.len(), 3);
+        assert!(catchup_ids.contains(&"c-stale"));
+        assert!(catchup_ids.contains(&"c-failed"));
+        assert!(catchup_ids.contains(&"c-new"));
+        assert!(!catchup_ids.contains(&"c-ready"));
+        assert!(!catchup_ids.contains(&"c-archived"));
+
+        let retriage = st.inbox_triage_targets(TriageRunMode::RetriageAll, None).unwrap();
+        let retriage_ids: Vec<&str> = retriage.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(retriage_ids.len(), 4);
+        assert!(retriage_ids.contains(&"c-ready"));
+        assert!(!retriage_ids.contains(&"c-archived"));
+
+        let limited = st.inbox_triage_targets(TriageRunMode::RetriageAll, Some(2)).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert!(st.inbox_triage_targets(TriageRunMode::RetriageAll, Some(0)).unwrap().is_empty());
     }
 }

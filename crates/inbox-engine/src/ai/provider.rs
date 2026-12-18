@@ -10,11 +10,14 @@
 //! - API keys are held in `Zeroizing<String>` and sent only in headers (never query parameters).
 //! - SSE streaming uses `Response::chunk().await` with bounded byte buffers and UTF-8 safe decoding.
 
-use inbox_api::{AiDraft, AiProviderId, AiProviderTestResult};
+use inbox_api::{AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel};
 use inbox_store::triage::StoredAiConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::error::Error as StdError;
 use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -22,6 +25,8 @@ use zeroize::Zeroizing;
 
 /// Maximum buffered response body for non-streaming calls (2 MiB).
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum buffered response body for model catalog endpoints (8 MiB, e.g. OpenRouter).
+pub const MAX_MODELS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum buffered bytes for a single SSE frame (512 KiB).
 const MAX_SSE_EVENT_BYTES: usize = 512 * 1024;
 /// Maximum total streamed response text (256 KiB).
@@ -142,18 +147,18 @@ pub enum ProviderError {
     NotConfigured(&'static str),
     #[error("Invalid base URL: {0}")]
     InvalidUrl(String),
-    #[error("Authentication failed: {0}")]
+    #[error("{0}")]
     Auth(String),
-    #[error("Rate limited: {message}")]
+    #[error("{message}")]
     RateLimited {
         retry_after_ms: Option<i64>,
         message: String,
     },
     #[error("Request too large for model context: {0}")]
     ContextTooLong(String),
-    #[error("Provider HTTP error ({status}): {message}")]
+    #[error("{message}")]
     Http { status: u16, message: String },
-    #[error("Network error: {0}")]
+    #[error("{0}")]
     Network(String),
     #[error("Malformed provider response: {0}")]
     Malformed(String),
@@ -167,7 +172,7 @@ impl ProviderError {
         match self {
             Self::NotConfigured(_) => "notConfigured",
             Self::Auth(_) => "auth",
-            Self::RateLimited { .. } => "budget",
+            Self::RateLimited { .. } => "rateLimited",
             Self::Network(_) => "offline",
             Self::InvalidUrl(_) | Self::ContextTooLong(_) | Self::Http { .. } | Self::Malformed(_) => {
                 "provider"
@@ -204,8 +209,10 @@ pub fn default_base_url(provider: AiProviderId) -> &'static str {
     }
 }
 
-/// Validate a custom base URL (or return the provider's default).
-/// Refuses embedded credentials and non-HTTPS URLs except loopback for local/test servers.
+/// Validate and normalize a custom base URL (or return the provider's default).
+/// Refuses embedded credentials, query strings, fragments, and non-HTTPS URLs except loopback
+/// (or HTTP for local Ollama/OpenCode servers). Bare `localhost:PORT` / `127.0.0.1:PORT` is
+/// normalized to `http://...` for loopback / Ollama / OpenCode.
 pub fn resolve_base_url(
     provider: AiProviderId,
     custom: Option<&str>,
@@ -214,10 +221,32 @@ pub fn resolve_base_url(
         Some(u) => u,
         None => return Ok(default_base_url(provider).to_owned()),
     };
-    let parsed = url::Url::parse(raw).map_err(|e| ProviderError::InvalidUrl(e.to_string()))?;
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ProviderError::InvalidUrl(
+            "base URL cannot contain whitespace or control characters".into(),
+        ));
+    }
+    let normalized_input = if raw.contains("://") {
+        raw.to_owned()
+    } else if looks_like_bare_loopback(raw)
+        || matches!(provider, AiProviderId::Ollama | AiProviderId::OpenCode)
+    {
+        format!("http://{raw}")
+    } else {
+        return Err(ProviderError::InvalidUrl(
+            "custom base URL must include https:// (or http:// on localhost)".into(),
+        ));
+    };
+    let parsed = url::Url::parse(&normalized_input)
+        .map_err(|e| ProviderError::InvalidUrl(e.to_string()))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ProviderError::InvalidUrl(
             "credentials in base URL are not allowed".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ProviderError::InvalidUrl(
+            "query parameters and fragments are not allowed in base URL".into(),
         ));
     }
     let host = parsed
@@ -233,7 +262,25 @@ pub fn resolve_base_url(
             ));
         }
     }
-    Ok(raw.trim_end_matches('/').to_owned())
+    Ok(normalized_input.trim_end_matches('/').to_owned())
+}
+
+fn looks_like_bare_loopback(raw: &str) -> bool {
+    let authority = raw.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    is_loopback_host(host)
+}
+
+/// True when `url` parses cleanly and points to a loopback address (`localhost`, `127.0.0.1`, `::1`).
+pub fn is_loopback_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -245,8 +292,77 @@ fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn strip_trailing_segments<'a>(mut base: &'a str, suffixes: &[&str]) -> &'a str {
+    loop {
+        base = base.trim_end_matches('/');
+        let mut stripped = false;
+        for suf in suffixes {
+            if base.len() >= suf.len()
+                && base[base.len() - suf.len()..].eq_ignore_ascii_case(suf)
+            {
+                base = &base[..base.len() - suf.len()];
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            return base.trim_end_matches('/');
+        }
+    }
+}
+
+pub(crate) fn gemini_root(base: &str) -> &str {
+    strip_trailing_segments(base, &["/v1beta/models", "/v1beta"])
+}
+
+pub(crate) fn anthropic_root(base: &str) -> &str {
+    strip_trailing_segments(base, &["/v1/messages", "/v1/models", "/v1"])
+}
+
+pub(crate) fn ollama_root(base: &str) -> &str {
+    strip_trailing_segments(
+        base,
+        &[
+            "/v1/chat/completions",
+            "/v1/models",
+            "/v1",
+            "/api/tags",
+            "/api/chat",
+            "/api",
+        ],
+    )
+}
+
+pub(crate) fn openai_chat_endpoint(provider: AiProviderId, base: &str) -> String {
+    let clean = if provider == AiProviderId::Ollama {
+        let root = ollama_root(base);
+        return format!("{root}/v1/chat/completions");
+    } else {
+        base.trim_end_matches('/')
+    };
+    if clean.ends_with("/chat/completions") {
+        let prefix = &clean[..clean.len() - "/chat/completions".len()];
+        let prefix = strip_trailing_segments(prefix, &["/v1"]);
+        format!("{prefix}/v1/chat/completions")
+    } else {
+        let prefix = strip_trailing_segments(clean, &["/v1/models", "/models", "/v1"]);
+        format!("{prefix}/v1/chat/completions")
+    }
+}
+
+pub(crate) fn openai_models_endpoint(base: &str) -> String {
+    let clean = base.trim_end_matches('/');
+    let prefix = strip_trailing_segments(clean, &["/v1/chat/completions", "/chat/completions", "/v1/models", "/models", "/v1"]);
+    format!("{prefix}/v1/models")
+}
+
+pub(crate) fn ollama_tags_endpoint(base: &str) -> String {
+    format!("{}/api/tags", ollama_root(base))
+}
+
 /// Resolve a live `ProviderTarget` from stored config + keychain/env.
-/// Returns `None` if the selected provider requires an API key and none is available.
+/// Returns `None` if the selected provider requires an API key and none is available,
+/// or for `OpenCode` (which routes through `worker/opencode.rs`).
 pub fn resolve_target(
     dir: &Path,
     fixture: bool,
@@ -256,26 +372,34 @@ pub fn resolve_target(
     allow_prompts: bool,
 ) -> Result<Option<ProviderTarget>, ProviderError> {
     let provider = provider_override.unwrap_or(config.provider);
-    let model = if provider == config.provider {
-        let m = if for_chat {
-            config.chat_model.trim()
+    if provider == AiProviderId::OpenCode {
+        return Ok(None);
+    }
+    let raw_model = if provider == config.provider {
+        if for_chat {
+            config.chat_model.as_str()
         } else {
-            config.triage_model.trim()
-        };
-        if m.is_empty() {
-            if for_chat {
-                provider.default_chat_model().to_owned()
-            } else {
-                provider.default_triage_model().to_owned()
-            }
+            config.triage_model.as_str()
+        }
+    } else if let Some(pm) = config.provider_models.get(provider.slug()) {
+        if for_chat {
+            pm.chat_model.as_str()
         } else {
-            m.to_owned()
+            pm.triage_model.as_str()
         }
     } else if for_chat {
-        provider.default_chat_model().to_owned()
+        provider.default_chat_model()
     } else {
-        provider.default_triage_model().to_owned()
+        provider.default_triage_model()
     };
+    let trimmed_raw = raw_model.trim();
+    let model = provider.normalize_model(trimmed_raw, for_chat);
+    if !trimmed_raw.is_empty() && model != trimmed_raw {
+        crate::log::note(
+            "AI model mismatch normalized",
+            format!("{}: {:?} -> {}", provider.slug(), trimmed_raw, model),
+        );
+    }
     let custom = (provider == config.provider)
         .then_some(config.custom_base_url.as_deref())
         .flatten();
@@ -350,20 +474,204 @@ fn require_key(target: &ProviderTarget) -> Result<&str, ProviderError> {
         .ok_or_else(|| ProviderError::NotConfigured(target.provider.label()))
 }
 
-/// Read an HTTP response body up to `MAX_RESPONSE_BYTES` via `Response::chunk().await`.
-async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+/// Scrub API keys, secret query parameters (`key=`, `api_key=`, `token=`), and common key
+/// prefixes (`sk-...`, `AIza...`) from error messages before logging or displaying them.
+pub fn redact_secrets(msg: &str, active_key: Option<&str>) -> String {
+    let mut out = msg.to_owned();
+    if let Some(key) = active_key.map(str::trim).filter(|k| k.len() >= 4) {
+        out = out.replace(key, "[REDACTED]");
+    }
+    out = scrub_query_secrets(&out);
+    out = scrub_key_prefixes(&out);
+    out
+}
+
+fn scrub_query_secrets(input: &str) -> String {
+    const NAMES: &[&str] = &["api_key=", "key=", "token="];
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0
+            || matches!(
+                bytes[i - 1],
+                b'?' | b'&' | b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'{' | b',' | b';'
+            );
+        let mut matched = None;
+        if prev_ok {
+            for name in NAMES {
+                if bytes.len() - i >= name.len()
+                    && input[i..i + name.len()].eq_ignore_ascii_case(name)
+                {
+                    matched = Some(*name);
+                    break;
+                }
+            }
+        }
+        if let Some(name) = matched {
+            out.push_str(&input[i..i + name.len()]);
+            i += name.len();
+            let val_start = i;
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b'&' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';'
+                )
+            {
+                i += 1;
+            }
+            if i > val_start {
+                out.push_str("[REDACTED]");
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn scrub_key_prefixes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let prefix_len = if boundary && input[i..].starts_with("sk-") {
+            Some((3usize, 6usize))
+        } else if boundary && input[i..].starts_with("AIza") {
+            Some((4usize, 6usize))
+        } else {
+            None
+        };
+        if let Some((plen, min_rest)) = prefix_len {
+            let mut j = i + plen;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j - (i + plen) >= min_rest {
+                out.push_str("[REDACTED]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Read an HTTP response body up to `max_bytes` via `Response::chunk().await`.
+pub(crate) async fn read_bounded_limit(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ProviderError> {
     let mut out = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| ProviderError::Network(e.to_string()))?
+        .map_err(|e| ProviderError::Network(redact_secrets(&e.without_url().to_string(), None)))?
     {
-        if out.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(ProviderError::Malformed("response exceeded size cap".into()));
         }
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+/// Read an HTTP response body up to `MAX_RESPONSE_BYTES` via `Response::chunk().await`.
+async fn read_bounded(resp: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+    read_bounded_limit(resp, MAX_RESPONSE_BYTES).await
+}
+
+fn error_chain_has_connection_refused(err: &(dyn StdError + 'static)) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        let s = e.to_string().to_ascii_lowercase();
+        if s.contains("connection refused") {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn error_chain_has_dns(err: &(dyn StdError + 'static)) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let s = e.to_string().to_ascii_lowercase();
+        if s.contains("dns error")
+            || s.contains("failed to lookup")
+            || s.contains("nodename nor servname")
+            || s.contains("name or service not known")
+            || s.contains("no such host")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Classify a `reqwest::Error` into a crisp, redacted, human-friendly `ProviderError::Network`.
+pub fn classify_reqwest_error(
+    provider: AiProviderId,
+    base_url: &str,
+    err: reqwest::Error,
+) -> ProviderError {
+    classify_reqwest_error_with_key(provider, base_url, err, None)
+}
+
+fn classify_reqwest_error_with_key(
+    provider: AiProviderId,
+    base_url: &str,
+    err: reqwest::Error,
+    active_key: Option<&str>,
+) -> ProviderError {
+    let clean = err.without_url();
+    let refused = error_chain_has_connection_refused(&clean);
+    let dns = error_chain_has_dns(&clean);
+    let msg = if provider == AiProviderId::Ollama && (refused || clean.is_connect()) {
+        format!(
+            "Could not connect to Ollama at {}. Make sure Ollama is running.",
+            redact_secrets(base_url, active_key)
+        )
+    } else if clean.is_timeout() {
+        format!("Request to {} timed out. Try again.", provider.label())
+    } else if clean.is_connect() || refused || dns {
+        format!(
+            "Could not reach {}. Check your internet connection or custom URL.",
+            provider.label()
+        )
+    } else {
+        redact_secrets(&clean.to_string(), active_key)
+    };
+    ProviderError::Network(msg)
+}
+
+fn format_retry_after(ms: i64) -> String {
+    let secs = ((ms.max(1000) + 999) / 1000) as u64;
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    }
 }
 
 fn parse_retry_after(resp: &reqwest::Response) -> Option<i64> {
@@ -382,29 +690,64 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<i64> {
     })
 }
 
-fn classify_http_error(
+pub(crate) fn classify_http_error(
+    provider: AiProviderId,
     status: reqwest::StatusCode,
     retry_after_ms: Option<i64>,
     body: &[u8],
+    active_key: Option<&str>,
 ) -> ProviderError {
-    let raw = String::from_utf8_lossy(&body[..body.len().min(600)]);
-    let snippet = extract_error_message(&raw).unwrap_or_else(|| raw.trim().to_owned());
+    let raw = String::from_utf8_lossy(&body[..body.len().min(1024)]);
+    let raw_trimmed = raw.trim();
+    let snippet_raw = if raw_trimmed.starts_with('<') {
+        String::new()
+    } else {
+        extract_error_message(raw_trimmed).unwrap_or_else(|| raw_trimmed.chars().take(240).collect())
+    };
+    let snippet = if snippet_raw.trim_start().starts_with('<') {
+        String::new()
+    } else {
+        redact_secrets(snippet_raw.trim(), active_key)
+    };
     let lower = snippet.to_ascii_lowercase();
     match status.as_u16() {
-        401 | 403 => ProviderError::Auth(if snippet.is_empty() {
-            format!("HTTP {}", status.as_u16())
+        401 => ProviderError::Auth(format!(
+            "Invalid API key for {}. Check your key in Settings → AI.",
+            provider.label()
+        )),
+        403 => ProviderError::Auth(format!(
+            "Access denied by {} (403). Your key may lack permission or billing for this model.",
+            provider.label()
+        )),
+        404 => ProviderError::Http {
+            status: 404,
+            message: format!(
+                "Model or endpoint not found on {} (404). Try refreshing models.",
+                provider.label()
+            ),
+        },
+        429 => {
+            let message = if let Some(ms) = retry_after_ms {
+                format!(
+                    "Rate limited by {}. Try again in {}.",
+                    provider.label(),
+                    format_retry_after(ms)
+                )
+            } else if !snippet.is_empty() {
+                format!("Rate limited by {}: {}", provider.label(), snippet)
+            } else {
+                format!("Rate limited by {}. Try again shortly.", provider.label())
+            };
+            ProviderError::RateLimited {
+                retry_after_ms,
+                message,
+            }
+        }
+        413 => ProviderError::ContextTooLong(if snippet.is_empty() {
+            "Request too large for model context.".into()
         } else {
             snippet
         }),
-        429 => ProviderError::RateLimited {
-            retry_after_ms,
-            message: if snippet.is_empty() {
-                "rate limited".into()
-            } else {
-                snippet
-            },
-        },
-        413 => ProviderError::ContextTooLong(snippet),
         400 if lower.contains("context")
             || lower.contains("token")
             || lower.contains("too long")
@@ -416,9 +759,9 @@ fn classify_http_error(
         code => ProviderError::Http {
             status: code,
             message: if snippet.is_empty() {
-                format!("HTTP {code}")
+                format!("{} returned HTTP {code}", provider.label())
             } else {
-                snippet
+                format!("{} error ({code}): {snippet}", provider.label())
             },
         },
     }
@@ -604,7 +947,8 @@ async fn complete_gemini(
     let key = require_key(target)?;
     let url = format!(
         "{}/v1beta/models/{}:generateContent",
-        target.base_url, req.model
+        gemini_root(&target.base_url),
+        req.model
     );
     let payload = serde_json::to_vec(&gemini_body(req))
         .map_err(|e| ProviderError::Malformed(e.to_string()))?;
@@ -615,12 +959,12 @@ async fn complete_gemini(
         .body(payload)
         .send()
         .await
-        .map_err(|e| ProviderError::Network(e.to_string()))?;
+        .map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(key)))?;
     let status = resp.status();
     let retry_after = parse_retry_after(&resp);
     let bytes = read_bounded(resp).await?;
     if !status.is_success() {
-        return Err(classify_http_error(status, retry_after, &bytes));
+        return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
     }
     let parsed: GeminiResponse =
         serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed(e.to_string()))?;
@@ -652,7 +996,8 @@ where
     let key = require_key(target)?;
     let url = format!(
         "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
-        target.base_url, req.model
+        gemini_root(&target.base_url),
+        req.model
     );
     let payload = serde_json::to_vec(&gemini_body(req))
         .map_err(|e| ProviderError::Malformed(e.to_string()))?;
@@ -663,17 +1008,17 @@ where
             .header("x-goog-api-key", key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload)
-            .send() => r.map_err(|e| ProviderError::Network(e.to_string()))?,
+            .send() => r.map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(key)))?,
     };
     let status = resp.status();
     let retry_after = parse_retry_after(&resp);
     if !status.is_success() {
         let bytes = read_bounded(resp).await?;
-        return Err(classify_http_error(status, retry_after, &bytes));
+        return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
     }
     let mut full = String::new();
     let mut usage = TokenUsage::default();
-    read_sse_stream(resp, cancel, |data| {
+    read_sse_stream(resp, target.provider, &target.base_url, Some(key), cancel, |data| {
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
@@ -777,7 +1122,7 @@ async fn complete_anthropic(
     req: &CompletionRequest,
 ) -> Result<CompletionResponse, ProviderError> {
     let key = require_key(target)?;
-    let url = format!("{}/v1/messages", target.base_url);
+    let url = format!("{}/v1/messages", anthropic_root(&target.base_url));
     let payload = serde_json::to_vec(&anthropic_body(req, false))
         .map_err(|e| ProviderError::Malformed(e.to_string()))?;
     let resp = client
@@ -788,12 +1133,12 @@ async fn complete_anthropic(
         .body(payload)
         .send()
         .await
-        .map_err(|e| ProviderError::Network(e.to_string()))?;
+        .map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(key)))?;
     let status = resp.status();
     let retry_after = parse_retry_after(&resp);
     let bytes = read_bounded(resp).await?;
     if !status.is_success() {
-        return Err(classify_http_error(status, retry_after, &bytes));
+        return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
     }
     let parsed: AnthropicResponse =
         serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed(e.to_string()))?;
@@ -830,7 +1175,7 @@ where
     F: FnMut(&str),
 {
     let key = require_key(target)?;
-    let url = format!("{}/v1/messages", target.base_url);
+    let url = format!("{}/v1/messages", anthropic_root(&target.base_url));
     let payload = serde_json::to_vec(&anthropic_body(req, true))
         .map_err(|e| ProviderError::Malformed(e.to_string()))?;
     let resp = tokio::select! {
@@ -841,17 +1186,17 @@ where
             .header("anthropic-version", "2023-06-01")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload)
-            .send() => r.map_err(|e| ProviderError::Network(e.to_string()))?,
+            .send() => r.map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(key)))?,
     };
     let status = resp.status();
     let retry_after = parse_retry_after(&resp);
     if !status.is_success() {
         let bytes = read_bounded(resp).await?;
-        return Err(classify_http_error(status, retry_after, &bytes));
+        return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
     }
     let mut full = String::new();
     let mut usage = TokenUsage::default();
-    read_sse_stream(resp, cancel, |data| {
+    read_sse_stream(resp, target.provider, &target.base_url, Some(key), cancel, |data| {
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
@@ -891,7 +1236,7 @@ where
                     .unwrap_or("stream error");
                 return Err(ProviderError::Http {
                     status: 500,
-                    message: msg.to_owned(),
+                    message: redact_secrets(msg, Some(key)),
                 });
             }
             _ => {}
@@ -1000,16 +1345,6 @@ fn openai_body<'a>(
     }
 }
 
-fn openai_endpoint(base: &str) -> String {
-    if base.ends_with("/v1") {
-        format!("{base}/chat/completions")
-    } else if base.ends_with("/chat/completions") {
-        base.to_owned()
-    } else {
-        format!("{base}/v1/chat/completions")
-    }
-}
-
 async fn complete_openai_compat(
     client: &reqwest::Client,
     target: &ProviderTarget,
@@ -1018,7 +1353,8 @@ async fn complete_openai_compat(
     if target.provider.needs_key() {
         let _ = require_key(target)?;
     }
-    let url = openai_endpoint(&target.base_url);
+    let active_key = target.api_key.as_deref().map(String::as_str).filter(|k| !k.is_empty());
+    let url = openai_chat_endpoint(target.provider, &target.base_url);
     let mut with_json = req.json_mode;
     for attempt in 0..2 {
         let payload = serde_json::to_vec(&openai_body(req, false, with_json))
@@ -1026,7 +1362,7 @@ async fn complete_openai_compat(
         let mut builder = client
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if let Some(key) = target.api_key.as_deref().filter(|k| !k.is_empty()) {
+        if let Some(key) = active_key {
             builder = builder.bearer_auth(key);
         }
         if target.provider == AiProviderId::OpenRouter {
@@ -1038,7 +1374,7 @@ async fn complete_openai_compat(
             .body(payload)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, active_key))?;
         let status = resp.status();
         let retry_after = parse_retry_after(&resp);
         let bytes = read_bounded(resp).await?;
@@ -1048,7 +1384,7 @@ async fn complete_openai_compat(
                 with_json = false;
                 continue;
             }
-            return Err(classify_http_error(status, retry_after, &bytes));
+            return Err(classify_http_error(target.provider, status, retry_after, &bytes, active_key));
         }
         let parsed: OpenAiResponse =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed(e.to_string()))?;
@@ -1087,13 +1423,14 @@ where
     if target.provider.needs_key() {
         let _ = require_key(target)?;
     }
-    let url = openai_endpoint(&target.base_url);
+    let active_key = target.api_key.as_deref().map(String::as_str).filter(|k| !k.is_empty());
+    let url = openai_chat_endpoint(target.provider, &target.base_url);
     let payload = serde_json::to_vec(&openai_body(req, true, false))
         .map_err(|e| ProviderError::Malformed(e.to_string()))?;
     let mut builder = client
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
-    if let Some(key) = target.api_key.as_deref().filter(|k| !k.is_empty()) {
+    if let Some(key) = active_key {
         builder = builder.bearer_auth(key);
     }
     if target.provider == AiProviderId::OpenRouter {
@@ -1103,17 +1440,17 @@ where
     }
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        r = builder.body(payload).send() => r.map_err(|e| ProviderError::Network(e.to_string()))?,
+        r = builder.body(payload).send() => r.map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, active_key))?,
     };
     let status = resp.status();
     let retry_after = parse_retry_after(&resp);
     if !status.is_success() {
         let bytes = read_bounded(resp).await?;
-        return Err(classify_http_error(status, retry_after, &bytes));
+        return Err(classify_http_error(target.provider, status, retry_after, &bytes, active_key));
     }
     let mut full = String::new();
     let mut usage = TokenUsage::default();
-    read_sse_stream(resp, cancel, |data| {
+    read_sse_stream(resp, target.provider, &target.base_url, active_key, cancel, |data| {
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
@@ -1219,6 +1556,9 @@ fn parse_sse_frame(raw: &[u8]) -> Option<String> {
 
 async fn read_sse_stream<F>(
     mut resp: reqwest::Response,
+    provider: AiProviderId,
+    base_url: &str,
+    active_key: Option<&str>,
     cancel: &mut CancelToken,
     mut on_event: F,
 ) -> Result<(), ProviderError>
@@ -1229,7 +1569,7 @@ where
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            c = resp.chunk() => c.map_err(|e| ProviderError::Network(e.to_string()))?,
+            c = resp.chunk() => c.map_err(|e| classify_reqwest_error_with_key(provider, base_url, e, active_key))?,
         };
         match next {
             Some(chunk) => {
@@ -1249,6 +1589,897 @@ where
 }
 
 // =================================================================================================
+// Live Provider Model Discovery & Pure Parsers
+// =================================================================================================
+
+/// Fetch available models from a provider's live catalog endpoint (or local daemon/cached list
+/// for OpenCode). Always disables redirects (`build_client(TEST_TIMEOUT)`) and sends API keys
+/// strictly in headers (never query parameters).
+pub async fn fetch_models(
+    provider: AiProviderId,
+    base_url: &str,
+    api_key: Option<&str>,
+    opencode_cached: &[OpenCodeModel],
+) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let client = build_client(TEST_TIMEOUT)?;
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    match provider {
+        AiProviderId::Gemini => fetch_gemini_models(&client, base_url, key).await,
+        AiProviderId::Anthropic => fetch_anthropic_models(&client, base_url, key).await,
+        AiProviderId::OpenAi => fetch_openai_models(&client, base_url, key).await,
+        AiProviderId::OpenRouter => fetch_openrouter_models(&client, base_url, key).await,
+        AiProviderId::Ollama => fetch_ollama_models(&client, base_url).await,
+        AiProviderId::OpenCode => fetch_opencode_models(&client, base_url, key, opencode_cached).await,
+    }
+}
+
+async fn fetch_gemini_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let key = api_key.ok_or_else(|| ProviderError::NotConfigured(AiProviderId::Gemini.label()))?;
+    let root = gemini_root(base_url);
+    let mut all = Vec::new();
+    let mut page_token: Option<String> = None;
+
+    for _page in 0..3 {
+        let mut url = url::Url::parse(&format!("{root}/v1beta/models"))
+            .map_err(|e| ProviderError::InvalidUrl(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("pageSize", "100");
+            if let Some(tok) = page_token.as_deref() {
+                pairs.append_pair("pageToken", tok);
+            }
+        }
+        let resp = client
+            .get(url)
+            .header("x-goog-api-key", key)
+            .send()
+            .await
+            .map_err(|e| classify_reqwest_error_with_key(AiProviderId::Gemini, base_url, e, Some(key)))?;
+        let status = resp.status();
+        let retry_after = parse_retry_after(&resp);
+        let bytes = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(classify_http_error(
+                AiProviderId::Gemini,
+                status,
+                retry_after,
+                &bytes,
+                Some(key),
+            ));
+        }
+        let (page_models, next_token) = parse_gemini_models_page(&bytes)?;
+        all.extend(page_models);
+        match next_token.filter(|t| !t.trim().is_empty()) {
+            Some(tok) => page_token = Some(tok),
+            None => break,
+        }
+    }
+    Ok(finalize_gemini_models(all))
+}
+
+async fn fetch_anthropic_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let key = api_key.ok_or_else(|| ProviderError::NotConfigured(AiProviderId::Anthropic.label()))?;
+    let url = format!("{}/v1/models?limit=100", anthropic_root(base_url));
+    let resp = client
+        .get(&url)
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error_with_key(AiProviderId::Anthropic, base_url, e, Some(key)))?;
+    let status = resp.status();
+    let retry_after = parse_retry_after(&resp);
+    let bytes = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(classify_http_error(
+            AiProviderId::Anthropic,
+            status,
+            retry_after,
+            &bytes,
+            Some(key),
+        ));
+    }
+    parse_anthropic_models(&bytes)
+}
+
+async fn fetch_openai_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let key = api_key.ok_or_else(|| ProviderError::NotConfigured(AiProviderId::OpenAi.label()))?;
+    let url = openai_models_endpoint(base_url);
+    let resp = client
+        .get(&url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error_with_key(AiProviderId::OpenAi, base_url, e, Some(key)))?;
+    let status = resp.status();
+    let retry_after = parse_retry_after(&resp);
+    let bytes = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(classify_http_error(
+            AiProviderId::OpenAi,
+            status,
+            retry_after,
+            &bytes,
+            Some(key),
+        ));
+    }
+    parse_openai_models(&bytes)
+}
+
+async fn fetch_openrouter_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let url = openai_models_endpoint(base_url);
+    let mut builder = client
+        .get(&url)
+        .header("HTTP-Referer", "https://aplos.mail")
+        .header("X-Title", "Aplos Mail");
+    if let Some(key) = api_key {
+        builder = builder.bearer_auth(key);
+    }
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error_with_key(AiProviderId::OpenRouter, base_url, e, api_key))?;
+    let status = resp.status();
+    let retry_after = parse_retry_after(&resp);
+    let bytes = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(classify_http_error(
+            AiProviderId::OpenRouter,
+            status,
+            retry_after,
+            &bytes,
+            api_key,
+        ));
+    }
+    parse_openrouter_models(&bytes)
+}
+
+async fn fetch_ollama_models(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let url = ollama_tags_endpoint(base_url);
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error_with_key(AiProviderId::Ollama, base_url, e, None))?;
+    let status = resp.status();
+    let retry_after = parse_retry_after(&resp);
+    let bytes = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(classify_http_error(
+            AiProviderId::Ollama,
+            status,
+            retry_after,
+            &bytes,
+            None,
+        ));
+    }
+    parse_ollama_models(&bytes)
+}
+
+async fn fetch_opencode_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    opencode_cached: &[OpenCodeModel],
+) -> Result<Vec<AiModelInfo>, ProviderError> {
+    // 1. Try local OpenCode registration (`~/.local/state/opencode/service.json`).
+    if let Some((local_url, password)) = crate::worker::opencode::local()
+        && let Ok(resp) = client
+            .get(format!("{local_url}/api/model?types=decision"))
+            .basic_auth("opencode", Some(password.as_str()))
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(bytes) = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await
+        && let Ok(models) = parse_opencode_models(&bytes)
+        && !models.is_empty()
+    {
+        return Ok(models);
+    }
+
+    // 2. Try configured `base_url` as OpenCode `/api/model?types=decision`.
+    let clean_base = base_url.trim_end_matches('/');
+    if !clean_base.is_empty() {
+        let mut req = client.get(format!("{clean_base}/api/model?types=decision"));
+        if let Some(key) = api_key {
+            req = req.basic_auth("opencode", Some(key));
+        }
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+            && let Ok(bytes) = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await
+            && let Ok(models) = parse_opencode_models(&bytes)
+            && !models.is_empty()
+        {
+            return Ok(models);
+        }
+
+        // 3. Try OpenAI-compatible `{base}/v1/models` on `base_url`.
+        let mut req = client.get(openai_models_endpoint(clean_base));
+        if let Some(key) = api_key {
+            req = req.bearer_auth(key);
+        }
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+            && let Ok(bytes) = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await
+            && let Ok(models) = parse_opencode_models(&bytes)
+            && !models.is_empty()
+        {
+            return Ok(models);
+        }
+    }
+
+    // 4. Fallback to cached OpenCode models already fetched by `worker/opencode.rs`.
+    if !opencode_cached.is_empty() {
+        return Ok(opencode_models_to_info(opencode_cached));
+    }
+
+    Ok(Vec::new())
+}
+
+fn opencode_models_to_info(models: &[OpenCodeModel]) -> Vec<AiModelInfo> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(models.len());
+    for m in models {
+        let id = if m.provider.trim().is_empty() || m.id.contains('/') {
+            m.id.trim().to_owned()
+        } else {
+            format!("{}/{}", m.provider.trim(), m.id.trim())
+        };
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let name = m.name.trim();
+        out.push(AiModelInfo {
+            display_name: (!name.is_empty()).then(|| name.to_owned()),
+            id,
+            created_at: None,
+            recommended_triage: false,
+            recommended_chat: false,
+        });
+    }
+    if let Some(first) = out.first_mut() {
+        first.recommended_triage = true;
+        first.recommended_chat = true;
+    }
+    out
+}
+
+fn parse_rfc3339_seconds(s: &str) -> Option<i64> {
+    jiff::Timestamp::from_str(s.trim())
+        .ok()
+        .map(|ts| ts.as_second())
+}
+
+#[derive(Deserialize)]
+struct GeminiModelsPage {
+    #[serde(default)]
+    models: Vec<GeminiModelEntry>,
+    #[serde(default, rename = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GeminiModelEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(default, rename = "supportedGenerationMethods")]
+    supported_generation_methods: Vec<String>,
+}
+
+const GEMINI_EXCLUDED: &[&str] = &[
+    "embedding",
+    "imagen",
+    "veo",
+    "tts",
+    "aqa",
+    "robotics",
+    "lyria",
+    "chirp",
+    "bisheng",
+    "vision",
+    "image-generation",
+    "audio",
+];
+
+fn parse_gemini_models_page(
+    body: &[u8],
+) -> Result<(Vec<AiModelInfo>, Option<String>), ProviderError> {
+    let page: GeminiModelsPage = serde_json::from_slice(body)
+        .map_err(|e| ProviderError::Malformed(format!("invalid Gemini models JSON: {e}")))?;
+    let mut out = Vec::new();
+    for m in page.models {
+        if !m
+            .supported_generation_methods
+            .iter()
+            .any(|g| g == "generateContent")
+        {
+            continue;
+        }
+        let id = m.name.trim().strip_prefix("models/").unwrap_or(m.name.trim());
+        if id.is_empty() || !AiProviderId::Gemini.model_matches(id) {
+            continue;
+        }
+        let lower = id.to_ascii_lowercase();
+        if GEMINI_EXCLUDED.iter().any(|bad| lower.contains(bad)) {
+            continue;
+        }
+        let display_name = m
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(AiModelInfo {
+            id: id.to_owned(),
+            display_name,
+            created_at: None,
+            recommended_triage: false,
+            recommended_chat: false,
+        });
+    }
+    Ok((out, page.next_page_token))
+}
+
+fn gemini_version_tuple(id: &str) -> (u8, u32, u32) {
+    let lower = id.to_ascii_lowercase();
+    let (family, rest) = if let Some(r) = lower.strip_prefix("gemini-") {
+        (2u8, r)
+    } else if let Some(r) = lower.strip_prefix("gemma-") {
+        (1u8, r)
+    } else {
+        (0u8, lower.as_str())
+    };
+    let ver_part = rest.split('-').next().unwrap_or("");
+    let mut nums = ver_part.split('.');
+    let major = nums
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = nums
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (family, major, minor)
+}
+
+fn gemini_sort_key(id: &str) -> (u8, u32, u32, u8, u8, u8) {
+    let lower = id.to_ascii_lowercase();
+    let (family, major, minor) = gemini_version_tuple(&lower);
+    let stability = if lower.contains("exp") || lower.contains("experimental") {
+        0u8
+    } else if lower.contains("preview") {
+        1u8
+    } else {
+        2u8
+    };
+    // Prefer canonical un-dated aliases (e.g. `gemini-2.5-flash`) over dated snapshots (`-001`, `-05-20`).
+    let canonical = if lower.ends_with("-latest")
+        || lower
+            .rsplit('-')
+            .next()
+            .is_some_and(|seg| seg.len() >= 2 && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        0u8
+    } else {
+        1u8
+    };
+    let variant = if lower.contains("flash-lite") {
+        1u8
+    } else if lower.contains("flash") {
+        2u8
+    } else if lower.contains("pro") {
+        3u8
+    } else {
+        0u8
+    };
+    (family, major, minor, stability, variant, canonical)
+}
+
+fn finalize_gemini_models(models: Vec<AiModelInfo>) -> Vec<AiModelInfo> {
+    let mut seen = BTreeSet::new();
+    let mut unique: Vec<AiModelInfo> = models
+        .into_iter()
+        .filter(|m| seen.insert(m.id.clone()))
+        .collect();
+    unique.sort_by(|a, b| {
+        gemini_sort_key(&b.id)
+            .cmp(&gemini_sort_key(&a.id))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    // Mark recommended_triage: newest stable flash / flash-lite (falling back to preview, then any flash).
+    if let Some(idx) = unique
+        .iter()
+        .position(|m| {
+            let l = m.id.to_ascii_lowercase();
+            l.contains("flash")
+                && !l.contains("exp")
+                && !l.contains("experimental")
+                && !l.contains("preview")
+        })
+        .or_else(|| {
+            unique.iter().position(|m| {
+                let l = m.id.to_ascii_lowercase();
+                l.contains("flash") && !l.contains("exp") && !l.contains("experimental")
+            })
+        })
+        .or_else(|| {
+            unique
+                .iter()
+                .position(|m| m.id.to_ascii_lowercase().contains("flash"))
+        })
+    {
+        unique[idx].recommended_triage = true;
+    }
+    // Mark recommended_chat: newest stable pro / flagship (falling back to preview, then first model).
+    if let Some(idx) = unique
+        .iter()
+        .position(|m| {
+            let l = m.id.to_ascii_lowercase();
+            l.contains("pro")
+                && !l.contains("exp")
+                && !l.contains("experimental")
+                && !l.contains("preview")
+        })
+        .or_else(|| {
+            unique.iter().position(|m| {
+                let l = m.id.to_ascii_lowercase();
+                l.contains("pro") && !l.contains("exp") && !l.contains("experimental")
+            })
+        })
+        .or_else(|| {
+            unique
+                .iter()
+                .position(|m| m.id.to_ascii_lowercase().contains("pro"))
+        })
+        .or_else(|| (!unique.is_empty()).then_some(0))
+    {
+        unique[idx].recommended_chat = true;
+    }
+    unique
+}
+
+/// Pure parser for Gemini's `GET /v1beta/models` response.
+pub fn parse_gemini_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let (models, _) = parse_gemini_models_page(body)?;
+    Ok(finalize_gemini_models(models))
+}
+
+#[derive(Deserialize)]
+struct AnthropicModelsResponse {
+    #[serde(default)]
+    data: Vec<AnthropicModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicModelEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    created_at: Option<serde_json::Value>,
+}
+
+/// Pure parser for Anthropic's `GET /v1/models` response.
+pub fn parse_anthropic_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let parsed: AnthropicModelsResponse = serde_json::from_slice(body)
+        .map_err(|e| ProviderError::Malformed(format!("invalid Anthropic models JSON: {e}")))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in parsed.data {
+        let id = m.id.trim();
+        if id.is_empty()
+            || !AiProviderId::Anthropic.model_matches(id)
+            || !seen.insert(id.to_owned())
+        {
+            continue;
+        }
+        let created_at = m.created_at.as_ref().and_then(|v| match v {
+            serde_json::Value::String(s) => parse_rfc3339_seconds(s),
+            serde_json::Value::Number(n) => n.as_i64(),
+            _ => None,
+        });
+        let display_name = m
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(AiModelInfo {
+            id: id.to_owned(),
+            display_name,
+            created_at,
+            recommended_triage: false,
+            recommended_chat: false,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if let Some(idx) = out
+        .iter()
+        .position(|m| m.id.to_ascii_lowercase().contains("haiku"))
+    {
+        out[idx].recommended_triage = true;
+    }
+    if let Some(idx) = out
+        .iter()
+        .position(|m| m.id.to_ascii_lowercase().contains("sonnet"))
+        .or_else(|| {
+            out.iter()
+                .position(|m| m.id.to_ascii_lowercase().contains("opus"))
+        })
+        .or_else(|| (!out.is_empty()).then_some(0))
+    {
+        out[idx].recommended_chat = true;
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct OpenAiModelsResponse {
+    #[serde(default)]
+    data: Vec<OpenAiModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiModelEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    created: Option<i64>,
+}
+
+const OPENAI_EXCLUDED: &[&str] = &[
+    "embedding",
+    "whisper",
+    "tts",
+    "dall-e",
+    "moderation",
+    "babbage",
+    "davinci",
+    "realtime",
+    "audio",
+    "sora",
+    "transcribe",
+    "image",
+    "omni-moderation",
+    "search-api",
+];
+
+/// Pure parser for OpenAI's `GET /v1/models` response.
+pub fn parse_openai_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let parsed: OpenAiModelsResponse = serde_json::from_slice(body)
+        .map_err(|e| ProviderError::Malformed(format!("invalid OpenAI models JSON: {e}")))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in parsed.data {
+        let id = m.id.trim();
+        if id.is_empty()
+            || !AiProviderId::OpenAi.model_matches(id)
+            || !seen.insert(id.to_owned())
+        {
+            continue;
+        }
+        let lower = id.to_ascii_lowercase();
+        if OPENAI_EXCLUDED.iter().any(|bad| lower.contains(bad)) {
+            continue;
+        }
+        out.push(AiModelInfo {
+            id: id.to_owned(),
+            display_name: None,
+            created_at: m.created,
+            recommended_triage: false,
+            recommended_chat: false,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if let Some(idx) = out.iter().position(|m| {
+        let l = m.id.to_ascii_lowercase();
+        l.contains("mini") || l.contains("nano")
+    }) {
+        out[idx].recommended_triage = true;
+    }
+    if let Some(idx) = out
+        .iter()
+        .position(|m| {
+            let l = m.id.to_ascii_lowercase();
+            (l.starts_with("gpt-5") || l.starts_with("gpt-4") || l.starts_with("o3") || l.starts_with("o4"))
+                && !l.contains("mini")
+                && !l.contains("nano")
+        })
+        .or_else(|| (!out.is_empty()).then_some(0))
+    {
+        out[idx].recommended_chat = true;
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct OpenRouterModelsResponse {
+    #[serde(default)]
+    data: Vec<OpenRouterModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct OpenRouterModelEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    created: Option<i64>,
+    #[serde(default)]
+    architecture: Option<OpenRouterArchitecture>,
+}
+
+#[derive(Deserialize)]
+struct OpenRouterArchitecture {
+    #[serde(default)]
+    modality: Option<String>,
+    #[serde(default)]
+    output_modalities: Option<Vec<String>>,
+}
+
+const OPENROUTER_EXCLUDED: &[&str] = &[
+    "embedding",
+    "whisper",
+    "tts",
+    "dall-e",
+    "imagen",
+    "flux",
+    "stable-diffusion",
+    "veo",
+    "sora",
+    "moderation",
+];
+
+fn openrouter_tier(id: &str) -> u8 {
+    let l = id.to_ascii_lowercase();
+    if l == "openrouter/auto" {
+        return 3;
+    }
+    if l.starts_with("anthropic/claude-")
+        || l.starts_with("google/gemini-")
+        || l.starts_with("openai/gpt-5")
+        || l.starts_with("openai/gpt-4")
+        || l.starts_with("openai/o3")
+        || l.starts_with("openai/o4")
+    {
+        return 2;
+    }
+    if l.starts_with("meta-llama/")
+        || l.starts_with("deepseek/")
+        || l.starts_with("qwen/")
+        || l.starts_with("mistralai/")
+        || l.starts_with("x-ai/")
+    {
+        return 1;
+    }
+    0
+}
+
+/// Pure parser for OpenRouter's `GET /api/v1/models` response.
+pub fn parse_openrouter_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let parsed: OpenRouterModelsResponse = serde_json::from_slice(body)
+        .map_err(|e| ProviderError::Malformed(format!("invalid OpenRouter models JSON: {e}")))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in parsed.data {
+        let id = m.id.trim();
+        if id.is_empty()
+            || !AiProviderId::OpenRouter.model_matches(id)
+            || !seen.insert(id.to_owned())
+        {
+            continue;
+        }
+        let lower = id.to_ascii_lowercase();
+        if OPENROUTER_EXCLUDED.iter().any(|bad| lower.contains(bad)) {
+            continue;
+        }
+        if let Some(arch) = &m.architecture {
+            if let Some(outs) = &arch.output_modalities
+                && !outs.is_empty()
+                && !outs.iter().any(|o| o.eq_ignore_ascii_case("text"))
+            {
+                continue;
+            }
+            if let Some(mod_str) = arch.modality.as_deref() {
+                let ml = mod_str.to_ascii_lowercase();
+                if let Some((_, out_side)) = ml.split_once("->")
+                    && !out_side.contains("text")
+                {
+                    continue;
+                }
+            }
+        }
+        let display_name = m
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(AiModelInfo {
+            id: id.to_owned(),
+            display_name,
+            created_at: m.created,
+            recommended_triage: false,
+            recommended_chat: false,
+        });
+    }
+    out.sort_by(|a, b| {
+        openrouter_tier(&b.id)
+            .cmp(&openrouter_tier(&a.id))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if let Some(idx) = out
+        .iter()
+        .position(|m| m.id == "google/gemini-2.5-flash")
+        .or_else(|| {
+            out.iter().position(|m| {
+                let l = m.id.to_ascii_lowercase();
+                (l.starts_with("google/gemini-") && l.contains("flash"))
+                    || (l.starts_with("openai/gpt-") && l.contains("mini"))
+            })
+        })
+    {
+        out[idx].recommended_triage = true;
+    }
+    if let Some(idx) = out
+        .iter()
+        .position(|m| m.id == "anthropic/claude-sonnet-4.5")
+        .or_else(|| {
+            out.iter().position(|m| {
+                let l = m.id.to_ascii_lowercase();
+                l.starts_with("anthropic/claude-sonnet") || l.starts_with("openai/gpt-5")
+            })
+        })
+        .or_else(|| (!out.is_empty()).then_some(0))
+    {
+        out[idx].recommended_chat = true;
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct OllamaTagsResponse {
+    #[serde(default)]
+    models: Vec<OllamaTagEntry>,
+}
+
+#[derive(Deserialize)]
+struct OllamaTagEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    modified_at: Option<serde_json::Value>,
+}
+
+/// Pure parser for Ollama's `GET /api/tags` response.
+pub fn parse_ollama_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let parsed: OllamaTagsResponse = serde_json::from_slice(body)
+        .map_err(|e| ProviderError::Malformed(format!("invalid Ollama tags JSON: {e}")))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in parsed.models {
+        let name = m.name.trim();
+        if name.is_empty()
+            || !AiProviderId::Ollama.model_matches(name)
+            || !seen.insert(name.to_owned())
+        {
+            continue;
+        }
+        let created_at = m.modified_at.as_ref().and_then(|v| match v {
+            serde_json::Value::String(s) => parse_rfc3339_seconds(s),
+            serde_json::Value::Number(n) => n.as_i64(),
+            _ => None,
+        });
+        out.push(AiModelInfo {
+            id: name.to_owned(),
+            display_name: Some(name.to_owned()),
+            created_at,
+            recommended_triage: false,
+            recommended_chat: false,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if let Some(first) = out.first_mut() {
+        first.recommended_triage = true;
+        first.recommended_chat = true;
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct OpenCodeModelsResponse {
+    #[serde(default)]
+    data: Vec<OpenCodeModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeModelEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "providerID", alias = "providerId", alias = "provider")]
+    provider: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    created: Option<i64>,
+}
+
+/// Pure parser for OpenCode's `GET /api/model?types=decision` or OpenAI-compatible `/v1/models` response.
+pub fn parse_opencode_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderError> {
+    let parsed: OpenCodeModelsResponse = serde_json::from_slice(body)
+        .map_err(|e| ProviderError::Malformed(format!("invalid OpenCode models JSON: {e}")))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in parsed.data {
+        let raw_id = m.id.trim();
+        if raw_id.is_empty() {
+            continue;
+        }
+        let id = match m.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) if !raw_id.contains('/') => format!("{p}/{raw_id}"),
+            _ => raw_id.to_owned(),
+        };
+        if !AiProviderId::OpenCode.model_matches(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let display_name = m
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(AiModelInfo {
+            id,
+            display_name,
+            created_at: m.created,
+            recommended_triage: false,
+            recommended_chat: false,
+        });
+    }
+    if let Some(first) = out.first_mut() {
+        first.recommended_triage = true;
+        first.recommended_chat = true;
+    }
+    Ok(out)
+}
+
+// =================================================================================================
 // High-Level Provider Operations: test_provider & draft_reply
 // =================================================================================================
 
@@ -1258,12 +2489,17 @@ pub async fn test_provider(
     target: Option<&ProviderTarget>,
 ) -> AiProviderTestResult {
     let Some(target) = target else {
+        let message = if provider == AiProviderId::OpenCode {
+            "OpenCode is managed in Settings → OpenCode.".into()
+        } else {
+            format!("No API key configured for {}", provider.label())
+        };
         return AiProviderTestResult {
             provider,
             ok: false,
             model: None,
             latency_ms: None,
-            message: format!("No API key configured for {}", provider.label()),
+            message,
         };
     };
     let start = Instant::now();
@@ -1291,7 +2527,10 @@ pub async fn test_provider(
             ok: false,
             model: Some(target.model.clone()),
             latency_ms: Some(start.elapsed().as_millis() as u64),
-            message: e.to_string(),
+            message: redact_secrets(
+                &e.to_string(),
+                target.api_key.as_deref().map(String::as_str),
+            ),
         },
     }
 }
@@ -1862,5 +3101,336 @@ mod tests {
         assert!(res.ok, "expected ok ping: {res:?}");
         assert!(res.latency_ms.is_some());
         assert_eq!(res.model.as_deref(), Some("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn parse_gemini_models_filters_sorts_and_marks_recommendations() {
+        let body = br#"{
+            "models": [
+                {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/imagen-3.0-generate-002", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/veo-2.0", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-pro-vision", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.0-flash-exp-image-generation", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.0-flash", "displayName": "Gemini 2.0 Flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-lite", "displayName": "Gemini 2.5 Flash-Lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-pro-exp-03-25", "displayName": "Gemini 2.5 Pro Exp", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3-pro", "displayName": "Gemini 3 Pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3-flash", "displayName": "Gemini 3 Flash", "supportedGenerationMethods": ["generateContent"]}
+            ]
+        }"#;
+        let models = parse_gemini_models(body).expect("parse gemini");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-3-pro",
+                "gemini-3-flash",
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-pro-exp-03-25",
+                "gemini-2.0-flash",
+            ]
+        );
+        assert!(models.iter().any(|m| m.id == "gemini-3-flash" && m.recommended_triage));
+        assert!(models.iter().any(|m| m.id == "gemini-3-pro" && m.recommended_chat));
+        assert!(parse_gemini_models(br#"{"models":[]}"#).expect("empty").is_empty());
+        assert!(parse_gemini_models(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_anthropic_openai_openrouter_ollama_and_opencode_models() {
+        // Anthropic
+        let anth = br#"{
+            "data": [
+                {"id": "claude-3-5-haiku-20241022", "display_name": "Claude 3.5 Haiku", "created_at": "2024-10-22T00:00:00Z"},
+                {"id": "claude-sonnet-4-5-20250929", "display_name": "Claude Sonnet 4.5", "created_at": "2025-09-29T00:00:00Z"},
+                {"id": "claude-haiku-4-5-20251001", "display_name": "Claude Haiku 4.5", "created_at": "2025-10-01T00:00:00Z"}
+            ]
+        }"#;
+        let a_models = parse_anthropic_models(anth).expect("anthropic");
+        assert_eq!(a_models[0].id, "claude-haiku-4-5-20251001");
+        assert!(a_models[0].recommended_triage);
+        assert_eq!(a_models[1].id, "claude-sonnet-4-5-20250929");
+        assert!(a_models[1].recommended_chat);
+        assert!(a_models[0].created_at.unwrap() > a_models[2].created_at.unwrap());
+        assert!(parse_anthropic_models(br#"{"data":[]}"#).expect("empty").is_empty());
+        assert!(parse_anthropic_models(b"{").is_err());
+
+        // OpenAI
+        let oai = br#"{
+            "data": [
+                {"id": "text-embedding-3-large", "created": 1750000000},
+                {"id": "whisper-1", "created": 1750000000},
+                {"id": "tts-1-hd", "created": 1750000000},
+                {"id": "dall-e-3", "created": 1750000000},
+                {"id": "omni-moderation-latest", "created": 1750000000},
+                {"id": "gpt-4o-realtime-preview", "created": 1750000000},
+                {"id": "gpt-4o-audio-preview", "created": 1750000000},
+                {"id": "sora-2", "created": 1750000000},
+                {"id": "gpt-image-1", "created": 1750000000},
+                {"id": "gpt-4.1", "created": 1744000000},
+                {"id": "gpt-5-mini", "created": 1754500000},
+                {"id": "gpt-5", "created": 1754600000}
+            ]
+        }"#;
+        let o_models = parse_openai_models(oai).expect("openai");
+        let o_ids: Vec<&str> = o_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(o_ids, vec!["gpt-5", "gpt-5-mini", "gpt-4.1"]);
+        assert!(o_models[0].recommended_chat);
+        assert!(o_models[1].recommended_triage);
+        assert!(parse_openai_models(br#"{"data":[]}"#).expect("empty").is_empty());
+        assert!(parse_openai_models(b"bad").is_err());
+
+        // OpenRouter
+        let or = br#"{
+            "data": [
+                {"id": "black-forest-labs/flux-pro", "name": "Flux Pro", "created": 1755000000, "architecture": {"output_modalities": ["image"]}},
+                {"id": "obscure/model-a", "name": "Obscure A", "created": 1756000000, "architecture": {"output_modalities": ["text"]}},
+                {"id": "google/gemini-2.5-flash", "name": "Google: Gemini 2.5 Flash", "created": 1750000000, "architecture": {"output_modalities": ["text"]}},
+                {"id": "anthropic/claude-sonnet-4.5", "name": "Anthropic: Claude Sonnet 4.5", "created": 1754000000, "architecture": {"output_modalities": ["text"]}},
+                {"id": "openrouter/auto", "name": "OpenRouter Auto", "created": 1700000000}
+            ]
+        }"#;
+        let or_models = parse_openrouter_models(or).expect("openrouter");
+        let or_ids: Vec<&str> = or_models.iter().map(|m| m.id.as_str()).collect();
+        assert!(!or_ids.contains(&"black-forest-labs/flux-pro"));
+        assert_eq!(or_ids[0], "openrouter/auto");
+        assert_eq!(or_ids[1], "anthropic/claude-sonnet-4.5");
+        assert_eq!(or_ids[2], "google/gemini-2.5-flash");
+        assert_eq!(or_ids[3], "obscure/model-a");
+        assert!(or_models.iter().any(|m| m.id == "google/gemini-2.5-flash" && m.recommended_triage));
+        assert!(or_models.iter().any(|m| m.id == "anthropic/claude-sonnet-4.5" && m.recommended_chat));
+        assert!(parse_openrouter_models(b"not-json").is_err());
+
+        // Ollama
+        let oll = br#"{
+            "models": [
+                {"name": "mistral:latest", "modified_at": "2025-01-01T00:00:00Z"},
+                {"name": "llama3.2:latest", "modified_at": "2025-11-10T12:00:00Z"}
+            ]
+        }"#;
+        let oll_models = parse_ollama_models(oll).expect("ollama");
+        assert_eq!(oll_models[0].id, "llama3.2:latest");
+        assert_eq!(oll_models[1].id, "mistral:latest");
+        assert!(oll_models[0].recommended_triage && oll_models[0].recommended_chat);
+        assert!(parse_ollama_models(br#"{"models":[]}"#).expect("empty").is_empty());
+        assert!(parse_ollama_models(b"nope").is_err());
+
+        // OpenCode
+        let oc = br#"{"data":[{"id":"jev-1.13-free","providerID":"opencode","name":"Jev 1.13 Free"}]}"#;
+        let oc_models = parse_opencode_models(oc).expect("opencode");
+        assert_eq!(oc_models.len(), 1);
+        assert_eq!(oc_models[0].id, "opencode/jev-1.13-free");
+        assert_eq!(oc_models[0].display_name.as_deref(), Some("Jev 1.13 Free"));
+    }
+
+    #[tokio::test]
+    async fn fetch_models_gemini_pagination_and_ollama_tags_and_no_key_in_url() {
+        let page1 = r#"{"models":[{"name":"models/gemini-2.0-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"tok2"}"#;
+        let page2 = r#"{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":""}"#;
+        let (base_url, mut reqs) = spawn_mock_http(vec![
+            ("200 OK", "application/json", page1),
+            ("200 OK", "application/json", page2),
+        ])
+        .await;
+        let models = fetch_models(
+            AiProviderId::Gemini,
+            &format!("{base_url}/v1beta/"),
+            Some("AIzaSecretPaginated12345"),
+            &[],
+        )
+        .await
+        .expect("gemini paginated");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-2.5-flash");
+        let r1 = reqs.recv().await.expect("r1");
+        let first_line1 = r1.lines().next().unwrap_or("");
+        assert!(first_line1.contains("/v1beta/models?pageSize=100"));
+        assert!(!first_line1.contains("/v1beta/v1beta"));
+        assert!(!first_line1.contains("AIzaSecretPaginated12345"));
+        assert!(r1.to_ascii_lowercase().contains("x-goog-api-key: aizasecretpaginated12345"));
+        let r2 = reqs.recv().await.expect("r2");
+        assert!(r2.lines().next().unwrap_or("").contains("pageToken=tok2"));
+
+        // Ollama strips `/v1` and `/api` before calling `/api/tags`.
+        let (oll_base, mut oll_reqs) = spawn_mock_http(vec![(
+            "200 OK",
+            "application/json",
+            r#"{"models":[{"name":"qwen2.5:7b","modified_at":"2025-11-12T00:00:00Z"}]}"#,
+        )])
+        .await;
+        let oll_models = fetch_models(
+            AiProviderId::Ollama,
+            &format!("{oll_base}/v1"),
+            None,
+            &[],
+        )
+        .await
+        .expect("ollama tags");
+        assert_eq!(oll_models.len(), 1);
+        assert_eq!(oll_models[0].id, "qwen2.5:7b");
+        let or1 = oll_reqs.recv().await.expect("oll req");
+        assert!(or1.lines().next().unwrap_or("").starts_with("GET /api/tags "));
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_active_key_query_params_and_key_prefixes() {
+        let msg = "failed GET https://api.example/v1?key=AIzaAbCdEfGh1234&token=tok_secret_999 with sk-proj-abc123456789 and custom-secret-val";
+        let redacted = redact_secrets(msg, Some("custom-secret-val"));
+        assert!(!redacted.contains("AIzaAbCdEfGh1234"), "redacted: {redacted}");
+        assert!(!redacted.contains("tok_secret_999"), "redacted: {redacted}");
+        assert!(!redacted.contains("sk-proj-abc123456789"), "redacted: {redacted}");
+        assert!(!redacted.contains("custom-secret-val"), "redacted: {redacted}");
+        assert!(redacted.contains("key=[REDACTED]"));
+        assert!(redacted.contains("token=[REDACTED]"));
+        // Normal English words ending in `sk-` must NOT be mangled.
+        assert_eq!(
+            redact_secrets("task-123456789 is done", None),
+            "task-123456789 is done"
+        );
+    }
+
+    #[test]
+    fn base_url_normalization_and_endpoint_builders_prevent_duplicates_and_queries() {
+        assert_eq!(
+            resolve_base_url(AiProviderId::Ollama, Some("localhost:11434/")).expect("bare localhost"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            resolve_base_url(AiProviderId::Ollama, Some("127.0.0.1:11434")).expect("bare ip"),
+            "http://127.0.0.1:11434"
+        );
+        assert!(resolve_base_url(AiProviderId::Gemini, Some("https://proxy.example.com?key=abc")).is_err());
+        assert!(resolve_base_url(AiProviderId::OpenAi, Some("https://proxy.example.com#frag")).is_err());
+
+        assert_eq!(
+            gemini_root("https://generativelanguage.googleapis.com/v1beta/"),
+            "https://generativelanguage.googleapis.com"
+        );
+        assert_eq!(
+            anthropic_root("https://api.anthropic.com/v1/"),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            openai_models_endpoint("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            openai_chat_endpoint(AiProviderId::OpenAi, "https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            ollama_tags_endpoint("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434/api/tags"
+        );
+        assert_eq!(
+            ollama_tags_endpoint("http://127.0.0.1:11434/api/"),
+            "http://127.0.0.1:11434/api/tags"
+        );
+        assert_eq!(
+            openai_chat_endpoint(AiProviderId::Ollama, "http://127.0.0.1:11434/api"),
+            "http://127.0.0.1:11434/v1/chat/completions"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_error_messages_are_human_friendly_html_free_and_rate_limit_distinct() {
+        let e401 = classify_http_error(
+            AiProviderId::OpenAi,
+            reqwest::StatusCode::UNAUTHORIZED,
+            None,
+            b"<html><body>401 Unauthorized sk-secret-12345678</body></html>",
+            Some("sk-secret-12345678"),
+        );
+        assert!(e401.is_auth());
+        assert_eq!(e401.code(), "auth");
+        assert!(e401.to_string().contains("Invalid API key for OpenAI"));
+        assert!(!e401.to_string().contains("sk-secret"));
+
+        let e403 = classify_http_error(
+            AiProviderId::Anthropic,
+            reqwest::StatusCode::FORBIDDEN,
+            None,
+            b"forbidden",
+            None,
+        );
+        assert!(e403.is_auth());
+        assert!(e403.to_string().contains("Access denied by Anthropic (403)"));
+
+        let e404 = classify_http_error(
+            AiProviderId::Gemini,
+            reqwest::StatusCode::NOT_FOUND,
+            None,
+            b"<html>Not Found</html>",
+            None,
+        );
+        assert!(e404.to_string().contains("Model or endpoint not found on Google Gemini (404)"));
+        assert!(!e404.to_string().contains("<html>"));
+
+        let e429 = classify_http_error(
+            AiProviderId::OpenAi,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Some(12_000),
+            b"slow down",
+            None,
+        );
+        assert_eq!(e429.code(), "rateLimited");
+        assert!(e429.to_string().contains("12s"));
+
+        // Real connection refused against an unbound loopback port -> Ollama friendly message.
+        let unused_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            l.local_addr().expect("addr").port()
+        };
+        let url = format!("http://127.0.0.1:{unused_port}");
+        let err = fetch_models(AiProviderId::Ollama, &url, None, &[])
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code(), "offline");
+        assert!(
+            err.to_string().contains("Make sure Ollama is running"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_target_guards_provider_model_mismatch_and_opencode() {
+        let dir = std::env::temp_dir().join(format!("aplos-target-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = StoredAiConfig::default();
+        cfg.provider = AiProviderId::Ollama;
+        // Simulate corrupted/mismatched model persisted for Ollama.
+        cfg.triage_model = "claude-haiku-4-5".into();
+        cfg.chat_model = "gpt-5".into();
+        cfg.provider_models.insert(
+            AiProviderId::Ollama.slug().into(),
+            inbox_store::triage::StoredProviderModels {
+                triage_model: "qwen2.5:7b".into(),
+                chat_model: "llama3.2".into(),
+            },
+        );
+
+        let t = resolve_target(&dir, true, &cfg, None, false, false)
+            .expect("ok")
+            .expect("ollama needs no key");
+        assert_eq!(t.model, AiProviderId::Ollama.default_triage_model());
+
+        // Provider override checks `provider_models`.
+        cfg.provider = AiProviderId::Gemini;
+        let t_override = resolve_target(&dir, true, &cfg, Some(AiProviderId::Ollama), false, false)
+            .expect("ok")
+            .expect("ollama override");
+        assert_eq!(t_override.model, "qwen2.5:7b");
+
+        // OpenCode always returns Ok(None) from resolve_target.
+        let t_oc = resolve_target(&dir, true, &cfg, Some(AiProviderId::OpenCode), false, false)
+            .expect("ok");
+        assert!(t_oc.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

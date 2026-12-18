@@ -13,9 +13,9 @@ use wasm_bindgen::JsCast;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 
 use inbox_api::wire::{ClientMessage, FRAME_LIMIT};
-use inbox_api::{Event, Fault};
+use inbox_api::{Command, Event, Fault};
 
-use crate::{Link, Out, Shared, Step, Target};
+use crate::{AI_ASK, Link, Out, Shared, Step, Target};
 
 /// The first wait before another attempt, doubled each close.
 const WAIT_MS: u32 = 100;
@@ -39,6 +39,7 @@ impl Transport {
             socket: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
             opened: Cell::new(false),
+            asked_ai: Cell::new(false),
             fails: Cell::new(0),
             wait_ms: Cell::new(WAIT_MS),
             timer: Cell::new(None),
@@ -82,6 +83,8 @@ struct Web {
     queue: RefCell<VecDeque<(u64, String)>>,
     /// Whether this socket fired open: a close before it never reached the service's upgrade.
     opened: Cell<bool>,
+    /// Whether `Command::AiSubscribe` has been sent on the current connection.
+    asked_ai: Cell<bool>,
     /// How many connections in a row closed before opening.
     fails: Cell<u32>,
     wait_ms: Cell<u32>,
@@ -113,6 +116,7 @@ impl Web {
             socket.set_onclose(handlers.close.as_js_value().dyn_ref::<Function>());
         }
         self.opened.set(false);
+        self.asked_ai.set(false);
         *self.socket.borrow_mut() = Some(socket);
     }
 
@@ -135,6 +139,22 @@ impl Web {
             return;
         }
         let Some(socket) = self.socket.borrow().as_ref().cloned() else { return; };
+        // Aplos pushes, once on each connection (an older service answers Invalid, unheard).
+        if !self.asked_ai.get() {
+            self.asked_ai.set(true);
+            let message = ClientMessage {
+                id: AI_ASK,
+                at: None,
+                key: None,
+                command: Command::AiSubscribe,
+            };
+            if let Ok(text) = serde_json::to_string(&message)
+                && socket.send_with_str(&text).is_err()
+            {
+                self.lost();
+                return;
+            }
+        }
         loop {
             let next = self.queue.borrow_mut().pop_front();
             let Some((id, text)) = next else { break; };

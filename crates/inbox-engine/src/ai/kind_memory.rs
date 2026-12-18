@@ -2012,6 +2012,18 @@ impl DailyTokenSnapshot {
             paused: !auto_triage || used >= self.daily_cap,
             daily_tokens_used: used,
             daily_token_cap: self.daily_cap,
+            total_count: pending_count.saturating_add(completed_count),
+            triaged_count: completed_count,
+            untriaged_count: pending_count,
+            auto_catchup_enabled: auto_triage,
+            reason: if !auto_triage {
+                Some("off".into())
+            } else if used >= self.daily_cap {
+                Some("budget".into())
+            } else {
+                None
+            },
+            ..TriageStatus::default()
         }
     }
 
@@ -2031,6 +2043,10 @@ impl DailyTokenSnapshot {
             paused: pause_reason.is_some(),
             reason: pause_reason.map(|r| r.as_str().to_owned()),
             triage_rev,
+            total_count: pending.saturating_add(done),
+            triaged_count: done,
+            untriaged_count: pending,
+            ..TriageProgress::default()
         }
     }
 }

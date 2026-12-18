@@ -30,7 +30,7 @@ mod later;
 mod unreadable;
 mod microsoft;
 mod invites;
-mod opencode;
+pub(crate) mod opencode;
 mod sending;
 mod followup;
 mod quiet;
@@ -121,9 +121,21 @@ pub(super) enum Push {
     },
     /// Off-actor async LLM triage batch completed: settle tokens + CAS-fenced records on actor.
     TriageSettle {
+        epoch: u64,
         provider: AiProviderId,
+        lane: &'static str,
         reserved_tokens: u64,
+        pairs: Vec<(String, String)>,
         result: crate::ai::triage_prompt::TriageBatchResult,
+    },
+    /// Off-actor async LLM triage batch panicked, timed out, or was cancelled before settling.
+    TriageAborted {
+        epoch: u64,
+        provider: AiProviderId,
+        lane: &'static str,
+        reserved_tokens: u64,
+        pairs: Vec<(String, String)>,
+        reason: &'static str,
     },
     /// Off-actor streaming AI chat turn completed: settle tokens + persist message on actor.
     ChatSettle {
@@ -516,6 +528,12 @@ enum Done {
         id: u64,
         result: AiProviderTestResult,
     },
+    /// Aplos provider model catalog fetch completed off-actor.
+    AiModelsFetched {
+        id: u64,
+        provider: AiProviderId,
+        list: AiModelsList,
+    },
     /// Aplos smart reply draft completed off-actor.
     AiDrafted {
         id: u64,
@@ -680,8 +698,8 @@ struct Worker {
     coalescing: bool,
     /// Aplos off-actor async triage state (worker/ai_triage.rs).
     triage: ai_triage::TriageRunner,
-    /// Active streaming AI chat runs keyed by `run_id` (worker/ai_chat.rs).
-    chat_runs: BTreeMap<String, crate::ai::provider::CancelToken>,
+    /// Active streaming AI chat runs keyed by `run_id` -> `(session_id, cancel_token)` (worker/ai_chat.rs).
+    chat_runs: BTreeMap<String, (String, crate::ai::provider::CancelToken)>,
 }
 #[allow(clippy::too_many_arguments, reason = "the worker's start: one call, each channel the engine hands it")]
 pub(super) fn run(
@@ -816,6 +834,7 @@ attach::clean_partial(&o.profile);
         let _ = w.store.seed_demo_triage(clock.now_ms);
     }
     crate::log::ok_or_note("settle stale chat messages", w.store.settle_stale_chat_messages());
+    w.aplos_auto_catchup();
     if w.store.triage_counts().ok().is_some_and(|(q, _)| q > 0) {
         w.triage_kick();
     }
@@ -950,6 +969,7 @@ attach::clean_partial(&o.profile);
       if w.last_command.elapsed()>=Duration::from_secs(60) || (w.fixture && inbox_source::lab_var_os!("INBOX_TEST_SCRUB_NOW").is_some()){if w.peers.is_some(){w.idle_scrub_here();}else{w.idle_scrub();}}
     }
     w.flush_change();
+    w.cancel_triage();
     w.cancel_all_chats();
     if w.peers.is_some(){w.leave_now();}
     w.flush_drafts_at_quit().await;
@@ -1602,7 +1622,12 @@ impl Worker {
                 self.aplos_test_provider(id, provider)?;
                 return Ok(());
             }
+            Command::AiFetchModels { provider, force_refresh } => {
+                self.aplos_fetch_models(id, provider, force_refresh)?;
+                return Ok(());
+            }
             Command::TriageStatus => self.aplos_status()?,
+            Command::TriageRunInbox { mode } => self.aplos_run_inbox(mode)?,
             Command::TriageRetriage { thread_keys, force } => self.aplos_retriage(thread_keys, force)?,
             Command::TriageFeedback(fb) => self.aplos_feedback(fb)?,
             Command::TriageRecordSignal { thread_key, signal } => self.aplos_signal(thread_key, signal)?,
@@ -4053,10 +4078,21 @@ impl Worker {
                 let _sent = ack.send(result);
             }
             Push::TriageSettle {
+                epoch,
                 provider,
+                lane,
                 reserved_tokens,
+                pairs,
                 result,
-            } => self.aplos_triage_settle(provider, reserved_tokens, result),
+            } => self.aplos_triage_settle(epoch, provider, lane, reserved_tokens, pairs, result),
+            Push::TriageAborted {
+                epoch,
+                provider,
+                lane,
+                reserved_tokens,
+                pairs,
+                reason,
+            } => self.aplos_triage_aborted(epoch, provider, lane, reserved_tokens, pairs, reason),
             Push::ChatSettle {
                 reserved_tokens,
                 settlement,
@@ -4102,6 +4138,7 @@ impl Worker {
             if self.peers.is_some() {
                 self.read_to_its_end(a);
             }
+            self.aplos_auto_catchup();
         }
         if r.as_ref()
             .is_err_and(|f| f.unavailable() || *f == Fault::AuthRequired)
@@ -5071,6 +5108,9 @@ impl Worker {
             Done::RuleRead { id, generation, local, merged } => self.finish_rule_read(id, generation, local, merged),
             Done::UnsubscribedAgent { id, a, message, run, result } => self.unsub_agent_done(id, a, message, run, result),
             Done::AiTested { id, result } => self.reply(id, Ok(Answer::AiTestResult(result))),
+            Done::AiModelsFetched { id, provider, list } => {
+                self.finish_ai_models(id, provider, list);
+            }
             Done::AiDrafted { id, provider, reserved_tokens, usage, draft } => {
                 self.finish_ai_draft(id, provider, reserved_tokens, usage, draft);
             }

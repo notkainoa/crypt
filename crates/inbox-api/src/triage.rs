@@ -696,8 +696,35 @@ pub struct TriageFeedback {
     pub remember_sender: bool,
 }
 
-/// How triage stands (`Command::TriageStatus`).
+fn default_true() -> bool {
+    true
+}
+
+/// How an inbox-wide triage run chooses conversations (`Command::TriageRunInbox`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageRunMode {
+    #[default]
+    CatchUp,
+    RetriageAll,
+}
+
+/// Outcome of an inbox-wide triage run (`Answer::TriageRun`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageRunOutcome {
+    pub mode: TriageRunMode,
+    pub enqueued: u64,
+    pub skipped: u64,
+    #[serde(default)]
+    pub already_running: bool,
+    #[serde(default)]
+    pub demo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// How triage stands (`Command::TriageStatus`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriageStatus {
     /// Triage is running now.
     pub active: bool,
@@ -707,6 +734,49 @@ pub struct TriageStatus {
     pub paused: bool,
     pub daily_tokens_used: u64,
     pub daily_token_cap: u64,
+    #[serde(default)]
+    pub total_count: u64,
+    #[serde(default)]
+    pub triaged_count: u64,
+    #[serde(default)]
+    pub untriaged_count: u64,
+    #[serde(default)]
+    pub failed_count: u64,
+    #[serde(default = "default_true")]
+    pub auto_catchup_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_mode: Option<TriageRunMode>,
+    #[serde(default)]
+    pub in_flight_done: u64,
+    #[serde(default)]
+    pub in_flight_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Default for TriageStatus {
+    fn default() -> Self {
+        Self {
+            active: false,
+            pending_count: 0,
+            completed_count: 0,
+            paused: false,
+            daily_tokens_used: 0,
+            daily_token_cap: 0,
+            total_count: 0,
+            triaged_count: 0,
+            untriaged_count: 0,
+            failed_count: 0,
+            auto_catchup_enabled: true,
+            in_flight_mode: None,
+            in_flight_done: 0,
+            in_flight_total: 0,
+            last_run_summary: None,
+            reason: None,
+        }
+    }
 }
 
 /// Triage's progress, pushed to connections that asked (`ServerMessage::TriageProgress`, after
@@ -718,12 +788,28 @@ pub struct TriageProgress {
     pub done: u64,
     #[serde(default)]
     pub paused: bool,
-    /// Why it paused, in the app's words' key (\"budget\", \"auth\", \"off\", \"offline\").
+    /// Why it paused, in the app's words' key ("budget", "auth", "off", "offline").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The newest triage revision committed (a row cache's key part).
     #[serde(default)]
     pub triage_rev: u64,
+    #[serde(default)]
+    pub total_count: u64,
+    #[serde(default)]
+    pub triaged_count: u64,
+    #[serde(default)]
+    pub untriaged_count: u64,
+    #[serde(default)]
+    pub failed_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_mode: Option<TriageRunMode>,
+    #[serde(default)]
+    pub in_flight_done: u64,
+    #[serde(default)]
+    pub in_flight_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_summary: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -816,6 +902,146 @@ impl AiProviderId {
             AiProviderId::OpenCode => "",
         }
     }
+    /// Curated fallback models offered when live discovery is unavailable.
+    pub fn default_models(self) -> Vec<AiModelInfo> {
+        let model = |id: &str, name: &str, triage: bool, chat: bool| AiModelInfo {
+            id: id.to_owned(),
+            display_name: Some(name.to_owned()),
+            created_at: None,
+            recommended_triage: triage,
+            recommended_chat: chat,
+        };
+        match self {
+            AiProviderId::Gemini => vec![
+                model("gemini-2.5-flash", "Gemini 2.5 Flash", true, false),
+                model("gemini-2.5-pro", "Gemini 2.5 Pro", false, true),
+                model("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", false, false),
+                model("gemini-2.0-flash", "Gemini 2.0 Flash", false, false),
+            ],
+            AiProviderId::Anthropic => vec![
+                model("claude-haiku-4-5", "Claude Haiku 4.5", true, false),
+                model("claude-sonnet-4-5", "Claude Sonnet 4.5", false, true),
+                model("claude-opus-4-1", "Claude Opus 4.1", false, false),
+            ],
+            AiProviderId::OpenAi => vec![
+                model("gpt-5-mini", "GPT-5 mini", true, false),
+                model("gpt-5", "GPT-5", false, true),
+                model("gpt-4.1-mini", "GPT-4.1 mini", false, false),
+                model("gpt-4.1", "GPT-4.1", false, false),
+            ],
+            AiProviderId::OpenRouter => vec![
+                model("google/gemini-2.5-flash", "Google: Gemini 2.5 Flash", true, false),
+                model("anthropic/claude-sonnet-4.5", "Anthropic: Claude Sonnet 4.5", false, true),
+                model("openai/gpt-5-mini", "OpenAI: GPT-5 mini", false, false),
+                model("openai/gpt-5", "OpenAI: GPT-5", false, false),
+                model("openrouter/auto", "OpenRouter Auto", false, false),
+            ],
+            AiProviderId::Ollama => vec![
+                model("llama3.2", "Llama 3.2", true, true),
+                model("qwen2.5:7b", "Qwen 2.5 7B", false, false),
+                model("gemma3:4b", "Gemma 3 4B", false, false),
+                model("mistral", "Mistral", false, false),
+            ],
+            AiProviderId::OpenCode => Vec::new(),
+        }
+    }
+    /// Whether `model` is a safe, plausible model id for this provider (rejects path/query
+    /// injection and cross-provider model ids).
+    pub fn model_matches(self, model: &str) -> bool {
+        if model.is_empty() {
+            return self == AiProviderId::OpenCode;
+        }
+        if model.chars().any(|c| c.is_whitespace() || c.is_control())
+            || model.contains('?')
+            || model.contains('#')
+            || model.contains("..")
+            || model.contains('\\')
+        {
+            return false;
+        }
+        let lower = model.to_ascii_lowercase();
+        match self {
+            AiProviderId::Gemini => {
+                if model.contains('/') {
+                    return false;
+                }
+                const FOREIGN: &[&str] = &[
+                    "claude-", "gpt-", "o1", "o3", "o4-", "chatgpt-", "llama", "qwen", "mistral", "mixtral",
+                    "deepseek", "phi", "command-", "anthropic/", "openai/", "google/", "meta-llama/",
+                ];
+                !FOREIGN.iter().any(|p| lower.starts_with(p))
+            }
+            AiProviderId::Anthropic => !model.contains('/') && lower.starts_with("claude-"),
+            AiProviderId::OpenAi => {
+                if model.contains('/') {
+                    return false;
+                }
+                const FOREIGN: &[&str] = &[
+                    "claude-", "gemini-", "gemma-", "learnlm-", "llama", "qwen", "mistral", "mixtral", "deepseek",
+                    "command-",
+                ];
+                !FOREIGN.iter().any(|p| lower.starts_with(p))
+            }
+            AiProviderId::OpenRouter => {
+                !model.starts_with('/') && !model.ends_with('/') && model.contains('/') && !model.contains("//")
+            }
+            AiProviderId::Ollama => {
+                if model.starts_with('/') || model.ends_with('/') || model.contains("//") {
+                    return false;
+                }
+                const CLOUD: &[&str] = &["claude-", "gpt-4", "gpt-5", "gemini-", "o1-", "o3-", "o4-"];
+                !CLOUD.iter().any(|p| lower.starts_with(p))
+            }
+            AiProviderId::OpenCode => true,
+        }
+    }
+    /// Trims `model`; returns it when valid for this provider, otherwise the provider's default.
+    pub fn normalize_model(self, model: &str, for_chat: bool) -> String {
+        let trimmed = model.trim();
+        if self.model_matches(trimmed) {
+            trimmed.to_owned()
+        } else if for_chat {
+            self.default_chat_model().to_owned()
+        } else {
+            self.default_triage_model().to_owned()
+        }
+    }
+}
+
+/// Where a provider's model list came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiModelsSource {
+    Live,
+    Cached,
+    #[default]
+    Defaults,
+}
+
+/// One model offered by a provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended_triage: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended_chat: bool,
+}
+
+/// A provider's available models (`Answer::AiModels`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelsList {
+    pub provider: AiProviderId,
+    pub models: Vec<AiModelInfo>,
+    pub source: AiModelsSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Where the provider's key comes from. The key itself never travels back.
@@ -939,6 +1165,8 @@ pub struct AiProposedAction {
     pub tainted: bool,
     #[serde(default)]
     pub executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_key: Option<Key>,
     pub action: SuggestedAction,
 }
 
@@ -1173,5 +1401,75 @@ mod tests {
         assert!(AiChatEvent::Done { seq: 3, message_id: "m".into() }.is_terminal());
         assert!(!AiChatEvent::Token { seq: 1, text: "a".into() }.is_terminal());
         assert_eq!(AiChatEvent::Cancelled { seq: 9 }.seq(), 9);
+    }
+
+    #[test]
+    fn provider_model_matching_normalization_and_defaults() {
+        for p in AiProviderId::ALL {
+            let defaults = p.default_models();
+            if p == AiProviderId::OpenCode {
+                assert!(defaults.is_empty());
+                assert!(p.model_matches(""));
+                assert!(p.model_matches("anthropic/claude-sonnet-4.5"));
+                assert_eq!(p.normalize_model("  ", false), "");
+                assert_eq!(p.normalize_model("custom-model", true), "custom-model");
+            } else {
+                assert!(!defaults.is_empty(), "{p:?} should have default models");
+                assert!(p.model_matches(p.default_triage_model()), "{p:?} triage default must match");
+                assert!(p.model_matches(p.default_chat_model()), "{p:?} chat default must match");
+                assert!(
+                    defaults.iter().any(|m| m.id == p.default_triage_model() && m.recommended_triage),
+                    "{p:?} default_models must mark recommended_triage"
+                );
+                assert!(
+                    defaults.iter().any(|m| m.id == p.default_chat_model() && m.recommended_chat),
+                    "{p:?} default_models must mark recommended_chat"
+                );
+                for m in &defaults {
+                    assert!(p.model_matches(&m.id), "{p:?} default model {} must match", m.id);
+                }
+                assert!(!p.model_matches(""));
+                assert!(!p.model_matches("   "));
+            }
+            for bad in ["../foo", "foo?key=x", "foo#bar", "foo bar", "foo\nbar", "foo\0bar", "a\\b"] {
+                assert!(!p.model_matches(bad), "{p:?} must reject unsafe model {bad:?}");
+                assert_eq!(p.normalize_model(bad, false), p.default_triage_model());
+                assert_eq!(p.normalize_model(bad, true), p.default_chat_model());
+            }
+        }
+
+        // Cross-provider rejections & normalizations.
+        assert!(AiProviderId::Gemini.model_matches("gemini-2.5-flash"));
+        assert!(!AiProviderId::Gemini.model_matches("claude-sonnet-4-5"));
+        assert!(!AiProviderId::Gemini.model_matches("google/gemini-2.5-flash"));
+        assert!(!AiProviderId::Gemini.model_matches("gpt-5"));
+        assert_eq!(AiProviderId::Gemini.normalize_model("claude-sonnet-4-5", true), "gemini-2.5-pro");
+
+        assert!(AiProviderId::Anthropic.model_matches("claude-haiku-4-5"));
+        assert!(!AiProviderId::Anthropic.model_matches("gemini-2.5-flash"));
+        assert!(!AiProviderId::Anthropic.model_matches("gpt-5"));
+        assert!(!AiProviderId::Anthropic.model_matches("anthropic/claude-sonnet-4.5"));
+        assert_eq!(AiProviderId::Anthropic.normalize_model("gpt-5", false), "claude-haiku-4-5");
+
+        assert!(AiProviderId::OpenAi.model_matches("gpt-5-mini"));
+        assert!(AiProviderId::OpenAi.model_matches("o4-mini"));
+        assert!(!AiProviderId::OpenAi.model_matches("claude-sonnet-4-5"));
+        assert!(!AiProviderId::OpenAi.model_matches("gemini-2.5-flash"));
+        assert!(!AiProviderId::OpenAi.model_matches("openai/gpt-5"));
+
+        assert!(AiProviderId::OpenRouter.model_matches("google/gemini-2.5-flash"));
+        assert!(AiProviderId::OpenRouter.model_matches("openrouter/auto"));
+        assert!(!AiProviderId::OpenRouter.model_matches("gemini-2.5-flash"));
+        assert!(!AiProviderId::OpenRouter.model_matches("claude-sonnet-4-5"));
+        assert!(!AiProviderId::OpenRouter.model_matches("/google/gemini-2.5-flash"));
+        assert!(!AiProviderId::OpenRouter.model_matches("google/gemini-2.5-flash/"));
+        assert_eq!(AiProviderId::OpenRouter.normalize_model("gemini-2.5-flash", false), "google/gemini-2.5-flash");
+
+        assert!(AiProviderId::Ollama.model_matches("llama3.2"));
+        assert!(AiProviderId::Ollama.model_matches("qwen2.5:7b"));
+        assert!(AiProviderId::Ollama.model_matches("hf.co/org/model:q4"));
+        assert!(!AiProviderId::Ollama.model_matches("claude-sonnet-4-5"));
+        assert!(!AiProviderId::Ollama.model_matches("gpt-5"));
+        assert!(!AiProviderId::Ollama.model_matches("gemini-2.5-flash"));
     }
 }

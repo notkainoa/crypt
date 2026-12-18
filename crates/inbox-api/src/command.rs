@@ -871,8 +871,19 @@ pub enum Command {
     AiKeyClear { provider: crate::triage::AiProviderId },
     /// Try a provider with its key now (one small request). Local only. Answers `AiTestResult`.
     AiTestProvider { provider: crate::triage::AiProviderId },
+    /// Fetch the models a provider offers (live, cached, or defaults). Local only. Answers `AiModels`.
+    AiFetchModels {
+        provider: crate::triage::AiProviderId,
+        #[serde(default)]
+        force_refresh: bool,
+    },
     /// How triage stands. Answers `TriageStatus`.
     TriageStatus,
+    /// Run AI triage across the inbox (catch up or re-triage all). Answers `TriageRun`.
+    TriageRunInbox {
+        #[serde(default)]
+        mode: crate::triage::TriageRunMode,
+    },
     /// Triage these conversations again (at most `MAX_RETRIAGE_KEYS`); `force` even when nothing
     /// changed since the last decision. Answers `Configured` at once; rows follow.
     TriageRetriage { thread_keys: Vec<Key>, force: bool },
@@ -1084,10 +1095,11 @@ impl Command {
             Self::WriteDraft { .. } => false,
             Self::SuggestReplies { .. } => false,
             // This Mac's AI settings and keychain: only a client here changes or tries them.
-            Self::AiConfigSet(_) | Self::AiKeySet { .. } | Self::AiKeyClear { .. } | Self::AiTestProvider { .. } => true,
+            Self::AiConfigSet(_) | Self::AiKeySet { .. } | Self::AiKeyClear { .. } | Self::AiTestProvider { .. } | Self::AiFetchModels { .. } => true,
             Self::AiSubscribe
             | Self::AiConfigGet
             | Self::TriageStatus
+            | Self::TriageRunInbox { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
             | Self::TriageRecordSignal { .. }
@@ -1296,6 +1308,8 @@ impl Command {
             | Self::AiKeySet { .. }
             | Self::AiKeyClear { .. }
             | Self::AiTestProvider { .. }
+            | Self::AiFetchModels { .. }
+            | Self::TriageRunInbox { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
             | Self::TriageRecordSignal { .. }
@@ -1484,7 +1498,9 @@ impl Command {
             | Self::AiKeySet { .. }
             | Self::AiKeyClear { .. }
             | Self::AiTestProvider { .. }
+            | Self::AiFetchModels { .. }
             | Self::TriageStatus
+            | Self::TriageRunInbox { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
             | Self::TriageRecordSignal { .. }

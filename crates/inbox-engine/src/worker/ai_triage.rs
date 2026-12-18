@@ -9,11 +9,12 @@
 use super::*;
 use crate::ai::{
     heuristic::{self, ThreadSnapshot},
-    provider::{self, DraftInput, DraftMessage, TokenUsage},
+    provider::{self, CancelToken, DraftInput, DraftMessage, TokenUsage},
     secrets,
     triage_prompt::{self, BATCH_SIZE, TriageBatchItem, TriageBatchResult},
 };
 use inbox_store::triage::{SenderRule, TriageCommit, TriageRecord};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Minimum interval between non-terminal `Event::TriageProgress` pushes (<= 2/sec).
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
@@ -22,11 +23,27 @@ const VISIBLE_HOLD_MS: i64 = 4_000;
 /// Poison-thread threshold: after this many consecutive failures, settle with heuristic for 1h.
 const MAX_THREAD_FAILURES: u32 = 3;
 const POISON_COOLDOWN_MS: i64 = 3_600_000;
+/// TTL for in-memory cached live provider model catalogs (10 minutes).
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(600);
+/// Hard wall-clock timeout for a single off-actor triage LLM batch.
+const TRIAGE_BATCH_TIMEOUT: Duration = Duration::from_secs(90);
+/// Debounce window to coalesce back-to-back manual re-triage requests.
+const RETRIAGE_COOLDOWN: Duration = Duration::from_millis(800);
 
 /// Per-worker runtime state for the off-actor triage pipeline.
 #[derive(Default)]
 pub(super) struct TriageRunner {
     pub(super) in_flight: usize,
+    pub(super) active_flag: Arc<AtomicBool>,
+    pub(super) batch_epoch: u64,
+    pub(super) in_flight_mode: Option<TriageRunMode>,
+    pub(super) last_run_mode: Option<TriageRunMode>,
+    pub(super) in_flight_done: u64,
+    pub(super) in_flight_total: u64,
+    pub(super) last_run_summary: Option<String>,
+    pub(super) retriage_cooldown_until: Option<Instant>,
+    pub(super) cancel: Option<CancelToken>,
+    pub(super) model_cache: BTreeMap<AiProviderId, (Instant, AiModelsList)>,
     pub(super) processing: BTreeSet<(String, String)>,
     pub(super) auth_paused: Option<AiProviderId>,
     pub(super) backoff_until: Option<Instant>,
@@ -34,6 +51,65 @@ pub(super) struct TriageRunner {
     pub(super) next_hold_release: Option<Instant>,
     pub(super) last_progress: Option<Instant>,
     pub(super) failures: BTreeMap<(String, String), (u32, i64)>,
+}
+
+/// RAII guard moved into every spawned off-actor triage batch task.
+/// If the task panics or is dropped before settling, clears `active_flag` immediately and notifies
+/// the writer actor via `Push::TriageAborted` so `in_flight`, `processing`, and reserved tokens
+/// are ALWAYS recovered cleanly.
+pub(super) struct TriageBatchGuard {
+    settled: bool,
+    active_flag: Arc<AtomicBool>,
+    push: mpsc::Sender<Push>,
+    epoch: u64,
+    provider: AiProviderId,
+    lane: &'static str,
+    reserved_tokens: u64,
+    pairs: Vec<(String, String)>,
+}
+
+impl TriageBatchGuard {
+    fn new(
+        active_flag: Arc<AtomicBool>,
+        push: mpsc::Sender<Push>,
+        epoch: u64,
+        provider: AiProviderId,
+        lane: &'static str,
+        reserved_tokens: u64,
+        pairs: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            settled: false,
+            active_flag,
+            push,
+            epoch,
+            provider,
+            lane,
+            reserved_tokens,
+            pairs,
+        }
+    }
+
+    fn mark_settled(&mut self) {
+        self.settled = true;
+        self.active_flag.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for TriageBatchGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.active_flag.store(false, Ordering::Release);
+            let _sent = self.push.try_send(Push::TriageAborted {
+                epoch: self.epoch,
+                provider: self.provider,
+                lane: self.lane,
+                reserved_tokens: self.reserved_tokens,
+                pairs: std::mem::take(&mut self.pairs),
+                reason: "aborted",
+            });
+        }
+    }
 }
 
 impl Worker {
@@ -50,18 +126,32 @@ impl Worker {
             return Err(Fault::Invalid);
         }
         let current = self.store.ai_config()?;
-        let next_provider = patch.provider.unwrap_or(current.provider);
-        if !patch.clear_custom_base_url
-            && let Some(u) = patch.custom_base_url.as_deref()
-            && !u.trim().is_empty()
-            && provider::resolve_base_url(next_provider, Some(u)).is_err()
+        let mut preview = current.clone();
+        preview.apply(&patch);
+        // Validate the effective (next_provider, effective_custom_base_url) after applying patch
+        // so carried-over URLs are validated too.
+        if let Some(u) = preview.custom_base_url.as_deref()
+            && provider::resolve_base_url(preview.provider, Some(u)).is_err()
         {
             return Err(Fault::Invalid);
         }
+        let base_url_changed = patch.clear_custom_base_url
+            || patch.custom_base_url.is_some()
+            || preview.custom_base_url != current.custom_base_url;
+        let auto_triage_enabled_now = !current.auto_triage && preview.auto_triage;
+
         self.store.patch_ai_config(&patch, submission::now())?;
+        if base_url_changed {
+            self.triage.model_cache.remove(&current.provider);
+            self.triage.model_cache.remove(&preview.provider);
+        }
         self.triage.auth_paused = None;
         self.triage.backoff_until = None;
+        if auto_triage_enabled_now {
+            self.aplos_auto_catchup();
+        }
         self.triage_kick();
+        self.emit_triage_progress(true, None);
         Ok(Answer::AiConfig(self.aplos_config_view()?))
     }
 
@@ -85,6 +175,7 @@ impl Worker {
             KeySource::Keychain,
             submission::now(),
         )?;
+        self.triage.model_cache.remove(&provider);
         if self.triage.auth_paused == Some(provider) {
             self.triage.auth_paused = None;
         }
@@ -103,10 +194,152 @@ impl Worker {
         secrets::clear_key(&self.dir, self.fixture, provider, existing)?;
         self.store
             .set_ai_key_source(provider, None, KeySource::None, submission::now())?;
+        self.triage.model_cache.remove(&provider);
         if self.triage.auth_paused == Some(provider) {
             self.triage.auth_paused = None;
         }
         Ok(Answer::AiConfig(self.aplos_config_view()?))
+    }
+
+    /// Fetch available models for `provider` (cached, live off-actor via `self.jobs`, or defaults).
+    pub(super) fn aplos_fetch_models(
+        &mut self,
+        id: u64,
+        provider: AiProviderId,
+        force_refresh: bool,
+    ) -> Result<()> {
+        if !force_refresh
+            && let Some((fetched_at, cached)) = self.triage.model_cache.get(&provider)
+            && fetched_at.elapsed() < MODEL_CACHE_TTL
+        {
+            let mut list = cached.clone();
+            list.source = AiModelsSource::Cached;
+            self.reply(id, Ok(Answer::AiModels(list)));
+            return Ok(());
+        }
+
+        let cfg = self.store.ai_config()?;
+        let custom_base = (provider == cfg.provider)
+            .then_some(cfg.custom_base_url.as_deref())
+            .flatten();
+        let base_url = match provider::resolve_base_url(provider, custom_base) {
+            Ok(u) => u,
+            Err(e) => {
+                self.reply(
+                    id,
+                    Ok(Answer::AiModels(AiModelsList {
+                        provider,
+                        models: provider.default_models(),
+                        source: AiModelsSource::Defaults,
+                        fetched_ms: None,
+                        error: Some(e.to_string()),
+                    })),
+                );
+                return Ok(());
+            }
+        };
+
+        let local_loopback = matches!(provider, AiProviderId::Ollama | AiProviderId::OpenCode)
+            && provider::is_loopback_url(&base_url);
+        if self.path == NetworkPath::Offline && !local_loopback {
+            self.reply(
+                id,
+                Ok(Answer::AiModels(AiModelsList {
+                    provider,
+                    models: provider.default_models(),
+                    source: AiModelsSource::Defaults,
+                    fetched_ms: None,
+                    error: Some(format!(
+                        "Offline — showing default {} models.",
+                        provider.label()
+                    )),
+                })),
+            );
+            return Ok(());
+        }
+
+        let resolved_key = secrets::resolve_key(&self.dir, self.fixture, &cfg, provider, true);
+        if provider.needs_key() && provider != AiProviderId::OpenRouter && resolved_key.is_none() {
+            self.reply(
+                id,
+                Ok(Answer::AiModels(AiModelsList {
+                    provider,
+                    models: provider.default_models(),
+                    source: AiModelsSource::Defaults,
+                    fetched_ms: None,
+                    error: Some(format!(
+                        "No API key configured for {} — showing defaults.",
+                        provider.label()
+                    )),
+                })),
+            );
+            return Ok(());
+        }
+
+        let opencode_cached = self.open.models();
+        let key_opt = resolved_key.map(|k| k.secret);
+        self.jobs.spawn(async move {
+            let key_ref = key_opt.as_deref().map(String::as_str);
+            let list = match provider::fetch_models(provider, &base_url, key_ref, &opencode_cached)
+                .await
+            {
+                Ok(models) if !models.is_empty() => AiModelsList {
+                    provider,
+                    models,
+                    source: AiModelsSource::Live,
+                    fetched_ms: Some(submission::now()),
+                    error: None,
+                },
+                Ok(_) => match provider {
+                    AiProviderId::Ollama => AiModelsList {
+                        provider,
+                        models: Vec::new(),
+                        source: AiModelsSource::Live,
+                        fetched_ms: Some(submission::now()),
+                        error: Some(
+                            "No local Ollama models found — run `ollama pull llama3.2`.".into(),
+                        ),
+                    },
+                    AiProviderId::OpenCode => AiModelsList {
+                        provider,
+                        models: Vec::new(),
+                        source: AiModelsSource::Live,
+                        fetched_ms: Some(submission::now()),
+                        error: Some(
+                            "No OpenCode models found — connect OpenCode in Settings.".into(),
+                        ),
+                    },
+                    _ => AiModelsList {
+                        provider,
+                        models: provider.default_models(),
+                        source: AiModelsSource::Defaults,
+                        fetched_ms: Some(submission::now()),
+                        error: Some(format!(
+                            "No compatible text models returned by {} — showing defaults.",
+                            provider.label()
+                        )),
+                    },
+                },
+                Err(e) => AiModelsList {
+                    provider,
+                    models: provider.default_models(),
+                    source: AiModelsSource::Defaults,
+                    fetched_ms: None,
+                    error: Some(provider::redact_secrets(&e.to_string(), key_ref)),
+                },
+            };
+            Done::AiModelsFetched { id, provider, list }
+        });
+        Ok(())
+    }
+
+    pub(super) fn finish_ai_models(&mut self, id: u64, provider: AiProviderId, list: AiModelsList) {
+        if list.source == AiModelsSource::Live && !list.models.is_empty() {
+            self.triage
+                .model_cache
+                .insert(provider, (Instant::now(), list.clone()));
+        }
+        self.reply(id, Ok(Answer::AiModels(list)));
     }
 
     /// Lightweight connectivity test against `provider` (runs off-actor in `self.jobs`).
@@ -262,41 +495,301 @@ impl Worker {
 
     pub(super) fn aplos_status(&self) -> Result<Answer> {
         let (pending, done) = self.store.triage_counts()?;
+        let cov = self.store.triage_coverage()?;
         let c = self.store.ai_config()?;
         let used = self.store.ai_tokens_today(submission::now())?;
-        let paused = !c.auto_triage
-            || used >= c.daily_token_cap
-            || self.triage.auth_paused == Some(c.provider);
+        let pause_reason = self.current_triage_pause_reason(&c, used);
         Ok(Answer::TriageStatus(TriageStatus {
-            active: self.triage.in_flight > 0,
+            active: self.triage.in_flight > 0 || self.triage.active_flag.load(Ordering::Acquire),
             pending_count: pending,
             completed_count: done,
-            paused,
+            paused: pause_reason.is_some(),
             daily_tokens_used: used,
             daily_token_cap: c.daily_token_cap,
+            total_count: cov.total,
+            triaged_count: cov.triaged,
+            untriaged_count: cov.untriaged,
+            failed_count: cov.failed,
+            auto_catchup_enabled: c.auto_triage,
+            in_flight_mode: self.triage.in_flight_mode,
+            in_flight_done: self.triage.in_flight_done,
+            in_flight_total: self.triage.in_flight_total,
+            last_run_summary: self.triage.last_run_summary.clone(),
+            reason: pause_reason.map(str::to_owned),
+        }))
+    }
+
+    fn current_triage_pause_reason(
+        &self,
+        cfg: &inbox_store::triage::StoredAiConfig,
+        used: u64,
+    ) -> Option<&'static str> {
+        if !cfg.auto_triage {
+            Some("off")
+        } else if self.triage.auth_paused == Some(cfg.provider) {
+            Some("auth")
+        } else if used >= cfg.daily_token_cap {
+            Some("budget")
+        } else if self.path == NetworkPath::Offline
+            && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode)
+        {
+            Some("offline")
+        } else {
+            None
+        }
+    }
+
+    /// Run inbox-wide triage (`CatchUp` for untriaged threads, or `RetriageAll` for the full inbox).
+    /// Handles synthetic/demo profiles synchronously with zero live LLM calls and coalesces
+    /// duplicate concurrent live triggers cleanly.
+    pub(super) fn aplos_run_inbox(&mut self, mode: TriageRunMode) -> Result<Answer> {
+        let now = submission::now();
+        let is_demo = self.demo
+            || (self.store.has_only_synthetic_accounts()? && !secrets::demo_live_ai_allowed());
+
+        if is_demo {
+            if self.triage.in_flight > 0 || self.triage.active_flag.load(Ordering::Acquire) {
+                self.emit_triage_progress(true, None);
+                return Ok(Answer::TriageRun(TriageRunOutcome {
+                    mode,
+                    enqueued: 0,
+                    skipped: 0,
+                    already_running: true,
+                    demo: true,
+                    summary: Some("Triage pass already running".into()),
+                }));
+            }
+            let (processed, skipped, updated) = self.store.retriage_demo_inbox(mode, now)?;
+            let cov = self.store.triage_coverage()?;
+            let summary = match mode {
+                TriageRunMode::CatchUp if processed == 0 => {
+                    format!("All {} threads already triaged (demo mode)", cov.total)
+                }
+                TriageRunMode::CatchUp => {
+                    format!(
+                        "Caught up {} thread{} (demo mode)",
+                        processed,
+                        if processed == 1 { "" } else { "s" }
+                    )
+                }
+                TriageRunMode::RetriageAll => {
+                    format!(
+                        "Re-triaged {} thread{} (demo mode)",
+                        processed,
+                        if processed == 1 { "" } else { "s" }
+                    )
+                }
+            };
+            self.triage.last_run_summary = Some(summary.clone());
+            if !updated.is_empty() {
+                let keys: Vec<Key> = updated.into_iter().map(|(a, c)| Key::new(a, c)).collect();
+                self.aplos_changed(keys)?;
+            }
+            self.emit_triage_progress(true, None);
+            return Ok(Answer::TriageRun(TriageRunOutcome {
+                mode,
+                enqueued: processed,
+                skipped,
+                already_running: false,
+                demo: true,
+                summary: Some(summary),
+            }));
+        }
+
+        // Live mode single-flight check: coalesce duplicate active or cooldown-window runs without
+        // touching SQLite.
+        let running = self.triage.in_flight > 0 || self.triage.active_flag.load(Ordering::Acquire);
+        let in_cooldown = self
+            .triage
+            .retriage_cooldown_until
+            .is_some_and(|until| Instant::now() < until);
+        let same_mode_active =
+            (running || self.triage.in_flight_total > 0) && self.triage.in_flight_mode == Some(mode);
+        let same_mode_cooldown = in_cooldown && self.triage.last_run_mode == Some(mode);
+        if same_mode_active || (running && in_cooldown) || same_mode_cooldown {
+            self.emit_triage_progress(true, None);
+            return Ok(Answer::TriageRun(TriageRunOutcome {
+                mode,
+                enqueued: 0,
+                skipped: 0,
+                already_running: true,
+                demo: false,
+                summary: Some("Triage pass already running".into()),
+            }));
+        }
+
+        let raw_targets = self.store.inbox_triage_targets(mode, None)?;
+        let raw_count = raw_targets.len() as u64;
+        let cov = self.store.triage_coverage()?;
+        let targets: Vec<(String, String)> = raw_targets
+            .into_iter()
+            .filter(|pair| !self.triage.processing.contains(pair))
+            .collect();
+
+        if targets.is_empty() {
+            let summary = format!("All {} threads triaged", cov.triaged);
+            self.triage.last_run_summary = Some(summary.clone());
+            if self.triage.in_flight == 0 {
+                self.triage.in_flight_mode = None;
+                self.triage.in_flight_done = 0;
+                self.triage.in_flight_total = 0;
+            }
+            self.emit_triage_progress(true, None);
+            return Ok(Answer::TriageRun(TriageRunOutcome {
+                mode,
+                enqueued: 0,
+                skipped: cov.triaged,
+                already_running: false,
+                demo: false,
+                summary: Some(summary),
+            }));
+        }
+
+        let enqueued = targets.len() as u64;
+        let skipped = match mode {
+            TriageRunMode::CatchUp => cov.triaged,
+            TriageRunMode::RetriageAll => raw_count.saturating_sub(enqueued),
+        };
+        match mode {
+            TriageRunMode::RetriageAll => {
+                self.store.mark_triage_stale(&targets, now)?;
+                for pair in &targets {
+                    self.triage.failures.remove(pair);
+                }
+                self.store.enqueue_triage(&targets, 0, "forced", now)?;
+            }
+            TriageRunMode::CatchUp => {
+                for pair in &targets {
+                    self.triage.failures.remove(pair);
+                }
+                self.store.enqueue_triage(&targets, 0, "catchup", now)?;
+            }
+        }
+
+        self.triage.in_flight_mode = Some(mode);
+        self.triage.last_run_mode = Some(mode);
+        self.triage.in_flight_done = 0;
+        self.triage.in_flight_total = enqueued;
+        self.triage.retriage_cooldown_until = Some(Instant::now() + RETRIAGE_COOLDOWN);
+        self.triage.backoff_until = None;
+        self.triage_kick();
+        self.emit_triage_progress(true, None);
+
+        Ok(Answer::TriageRun(TriageRunOutcome {
+            mode,
+            enqueued,
+            skipped,
+            already_running: false,
+            demo: false,
+            summary: None,
         }))
     }
 
     /// Queue conversations for triage now (priority 0); `force` marks their decisions stale.
+    /// Deduplicates keys, skips in-flight pairs, and routes synthetic demo accounts to the
+    /// handcrafted demo generator with zero live LLM calls.
     pub(super) fn aplos_retriage(&mut self, keys: Vec<Key>, force: bool) -> Result<Answer> {
         if keys.is_empty() || keys.len() > MAX_RETRIAGE_KEYS {
             return Err(Fault::Invalid);
         }
-        let pairs: Vec<(String, String)> = keys
-            .iter()
-            .map(|k| (k.account.clone(), k.id.clone()))
-            .collect();
         let now = submission::now();
-        if force {
-            self.store.mark_triage_stale(&pairs, now)?;
-            for p in &pairs {
-                self.triage.failures.remove(p);
+        let allow_live_demo = secrets::demo_live_ai_allowed();
+        let mut seen = BTreeSet::new();
+        let mut demo_pairs = Vec::new();
+        let mut live_pairs = Vec::new();
+
+        for k in keys {
+            let pair = (k.account, k.id);
+            if !seen.insert(pair.clone()) {
+                continue;
+            }
+            if self.triage.processing.contains(&pair) {
+                continue;
+            }
+            let is_synth =
+                self.demo || (self.store.is_synthetic_account(&pair.0)? && !allow_live_demo);
+            if is_synth {
+                demo_pairs.push(pair);
+            } else {
+                live_pairs.push(pair);
             }
         }
-        self.store
-            .enqueue_triage(&pairs, 0, if force { "forced" } else { "asked" }, now)?;
-        self.triage_kick();
+
+        if !demo_pairs.is_empty() {
+            let updated = self.store.retriage_demo_keys(&demo_pairs, now)?;
+            if !updated.is_empty() {
+                let changed_keys: Vec<Key> =
+                    updated.into_iter().map(|(a, c)| Key::new(a, c)).collect();
+                self.aplos_changed(changed_keys)?;
+            }
+        }
+
+        if !live_pairs.is_empty() {
+            if force {
+                self.store.mark_triage_stale(&live_pairs, now)?;
+                for p in &live_pairs {
+                    self.triage.failures.remove(p);
+                }
+            }
+            self.store
+                .enqueue_triage(&live_pairs, 0, if force { "forced" } else { "asked" }, now)?;
+            self.triage.backoff_until = None;
+            self.triage_kick();
+        }
+
+        self.emit_triage_progress(true, None);
         Ok(Answer::Configured)
+    }
+
+    /// Automatically enqueue untriaged inbox threads when `auto_triage` is enabled (on startup,
+    /// sync completion, or when the user enables `auto_triage`).
+    pub(super) fn aplos_auto_catchup(&mut self) {
+        let Ok(cfg) = self.store.ai_config() else {
+            return;
+        };
+        if !cfg.auto_triage {
+            return;
+        }
+        let is_demo = self.demo
+            || (self.store.has_only_synthetic_accounts().unwrap_or(false)
+                && !secrets::demo_live_ai_allowed());
+        if is_demo {
+            return;
+        }
+        let Ok(raw_targets) = self.store.inbox_triage_targets(TriageRunMode::CatchUp, Some(200))
+        else {
+            return;
+        };
+        let targets: Vec<(String, String)> = raw_targets
+            .into_iter()
+            .filter(|(a, c)| self.fetches(a) && !self.triage.processing.contains(&(a.clone(), c.clone())))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let now = submission::now();
+        if crate::log::ok_or_note(
+            "enqueue startup catchup triage",
+            self.store
+                .enqueue_triage(&targets, 2, "startup_catchup", now),
+        )
+        .is_some()
+        {
+            if self.triage.in_flight == 0 && self.triage.in_flight_mode.is_none() {
+                self.triage.in_flight_mode = Some(TriageRunMode::CatchUp);
+                self.triage.in_flight_done = 0;
+                self.triage.in_flight_total = targets.len() as u64;
+            }
+            self.triage_kick();
+        }
+    }
+
+    /// Cancel any in-flight triage batch cleanly during worker shutdown.
+    pub(super) fn cancel_triage(&mut self) {
+        if let Some(cancel) = self.triage.cancel.take() {
+            cancel.cancel();
+        }
+        self.triage.active_flag.store(false, Ordering::Release);
     }
 
     /// The person moved a conversation: kept above any triage, the list told at once.
@@ -458,7 +951,8 @@ impl Worker {
     /// - Kind-memory / high-confidence fast paths / offline / no-key commit immediately via
     ///   sub-millisecond heuristics.
     /// - Live LLM items reserve daily tokens up front and dispatch strictly off-actor via
-    ///   `tokio::spawn`, settling back through `Push::TriageSettle`.
+    ///   `tokio::spawn` with a 90s timeout, cancellation token, and RAII drop guard, settling back
+    ///   through `Push::TriageSettle` or `Push::TriageAborted`.
     pub(super) fn triage_tick(&mut self) {
         self.triage.next_tick = None;
         if self.triage.in_flight > 0 {
@@ -481,6 +975,13 @@ impl Worker {
             }
         };
         if queued.is_empty() {
+            // V5: schedule next_tick from earliest deferred item if any remain.
+            if let Ok(Some(due_ms)) = self.store.next_triage_due_ms() {
+                let delay_ms = (due_ms - now).clamp(50, 3_600_000) as u64;
+                self.triage.next_tick = Some(Instant::now() + Duration::from_millis(delay_ms));
+            } else if self.triage.in_flight_mode.is_some() {
+                self.finish_triage_run(None, None);
+            }
             return;
         }
 
@@ -492,8 +993,9 @@ impl Worker {
             }
         };
 
-        let live_target = if self.path == NetworkPath::Offline
-            || self.triage.auth_paused == Some(cfg.provider)
+        let offline_blocks_provider = self.path == NetworkPath::Offline
+            && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode);
+        let live_target = if offline_blocks_provider || self.triage.auth_paused == Some(cfg.provider)
         {
             None
         } else {
@@ -503,6 +1005,7 @@ impl Worker {
         };
 
         let mut llm_batch: Vec<TriageBatchItem> = Vec::new();
+        let mut llm_batch_manual = false;
         let mut to_dequeue: Vec<(String, String)> = Vec::new();
         let mut updated_keys: Vec<Key> = Vec::new();
 
@@ -536,15 +1039,19 @@ impl Worker {
             let demo_background_skip = secrets::is_demo_env()
                 && !secrets::demo_live_ai_allowed()
                 && q.priority > 0;
+            let is_manual = q.reason == "forced" || q.reason == "catchup";
             let forced_explicit = q.priority == 0 && q.reason == "forced";
             let can_call_llm = live_target.is_some()
                 && (cfg.auto_triage || q.priority == 0)
                 && (outcome.needs_llm || forced_explicit)
-                && outcome.record.prompt_injection_suspected == false
+                && !outcome.record.prompt_injection_suspected
                 && !poisoned
                 && !demo_background_skip;
 
             if can_call_llm && llm_batch.len() < BATCH_SIZE {
+                if is_manual {
+                    llm_batch_manual = true;
+                }
                 llm_batch.push(TriageBatchItem {
                     snapshot: snap,
                     heuristic: outcome,
@@ -556,14 +1063,31 @@ impl Worker {
             }
         }
 
+        let dequeued_count = to_dequeue.len() as u64;
         if !to_dequeue.is_empty() {
             crate::log::ok_or_note("dequeue triage", self.store.dequeue_triage(&to_dequeue));
+            self.triage.in_flight_done = self.triage.in_flight_done.saturating_add(dequeued_count);
+            if self.triage.in_flight_total > 0 {
+                self.triage.in_flight_done = self.triage.in_flight_done.min(self.triage.in_flight_total);
+            }
         }
+
+        let mut llm_dispatched = false;
+        let mut budget_paused = false;
 
         if !llm_batch.is_empty()
             && let Some(target) = live_target
         {
             // Conservative upfront token reservation (Wave 4A C4).
+            // Manual forced/catchup runs use the interactive lane with +25% reserve headroom.
+            let (lane, reserve_cap) = if llm_batch_manual {
+                (
+                    "interactive",
+                    cfg.daily_token_cap.saturating_add(cfg.daily_token_cap / 4),
+                )
+            } else {
+                ("background", cfg.daily_token_cap)
+            };
             let est_in: u64 = llm_batch
                 .iter()
                 .map(|i| provider::estimate_tokens(&i.snapshot.pre.visible_text).min(1500))
@@ -572,46 +1096,103 @@ impl Worker {
             let est_out = (llm_batch.len() as u64) * 350;
             let reserve = est_in.saturating_add(est_out);
 
-            match self
-                .store
-                .reserve_ai_tokens(now, "background", reserve, cfg.daily_token_cap)
-            {
+            match self.store.reserve_ai_tokens(now, lane, reserve, reserve_cap) {
                 Ok(true) => {
-                    for item in &llm_batch {
-                        self.triage
-                            .processing
-                            .insert((item.snapshot.account.clone(), item.snapshot.conversation.clone()));
+                    let batch_pairs: Vec<(String, String)> = llm_batch
+                        .iter()
+                        .map(|item| {
+                            (
+                                item.snapshot.account.clone(),
+                                item.snapshot.conversation.clone(),
+                            )
+                        })
+                        .collect();
+                    for pair in &batch_pairs {
+                        self.triage.processing.insert(pair.clone());
                     }
+                    self.triage.batch_epoch = self.triage.batch_epoch.saturating_add(1);
+                    let epoch = self.triage.batch_epoch;
                     self.triage.in_flight += 1;
+                    self.triage.active_flag.store(true, Ordering::Release);
+                    let mut cancel = CancelToken::new();
+                    self.triage.cancel = Some(cancel.clone());
                     self.emit_triage_progress(true, None);
+                    llm_dispatched = true;
+
                     let push = self.push.clone();
+                    let active_flag = self.triage.active_flag.clone();
                     let provider_id = target.provider;
                     tokio::spawn(async move {
-                        let result = triage_prompt::run_triage_batch(&target, llm_batch, now).await;
-                        let _sent = push
-                            .send(Push::TriageSettle {
-                                provider: provider_id,
-                                reserved_tokens: reserve,
-                                result,
-                            })
-                            .await;
+                        let mut guard = TriageBatchGuard::new(
+                            active_flag,
+                            push.clone(),
+                            epoch,
+                            provider_id,
+                            lane,
+                            reserve,
+                            batch_pairs.clone(),
+                        );
+                        let outcome = tokio::select! {
+                            _ = cancel.cancelled() => Err("cancelled"),
+                            res = tokio::time::timeout(
+                                TRIAGE_BATCH_TIMEOUT,
+                                triage_prompt::run_triage_batch(&target, llm_batch, now),
+                            ) => match res {
+                                Ok(result) => Ok(result),
+                                Err(_) => Err("timeout"),
+                            },
+                        };
+                        match outcome {
+                            Ok(result) => {
+                                guard.mark_settled();
+                                let _sent = push
+                                    .send(Push::TriageSettle {
+                                        epoch,
+                                        provider: provider_id,
+                                        lane,
+                                        reserved_tokens: reserve,
+                                        pairs: batch_pairs,
+                                        result,
+                                    })
+                                    .await;
+                            }
+                            Err(reason) => {
+                                guard.mark_settled();
+                                let _sent = push
+                                    .send(Push::TriageAborted {
+                                        epoch,
+                                        provider: provider_id,
+                                        lane,
+                                        reserved_tokens: reserve,
+                                        pairs: batch_pairs,
+                                        reason,
+                                    })
+                                    .await;
+                            }
+                        }
                     });
                 }
                 Ok(false) => {
-                    // Daily token budget reached -> settle with heuristic immediately (Wave 4A O1).
-                    let mut budget_done = Vec::new();
-                    for item in &llm_batch {
-                        let mut rec = item.heuristic.record.clone();
-                        if rec.state == TriageState::Pending {
-                            rec.state = TriageState::Seeded;
-                        }
-                        self.commit_single_record(&item.snapshot, &rec, now, &mut updated_keys);
-                        budget_done.push((
-                            item.snapshot.account.clone(),
-                            item.snapshot.conversation.clone(),
-                        ));
-                    }
-                    crate::log::ok_or_note("dequeue budget-settled", self.store.dequeue_triage(&budget_done));
+                    // Daily token budget reached: do NOT overwrite existing Ready/Seeded LLM
+                    // records with bare heuristic downgrade! Dequeue & pause cleanly.
+                    let budget_done: Vec<(String, String)> = llm_batch
+                        .iter()
+                        .map(|item| {
+                            (
+                                item.snapshot.account.clone(),
+                                item.snapshot.conversation.clone(),
+                            )
+                        })
+                        .collect();
+                    crate::log::ok_or_note(
+                        "dequeue budget-paused triage",
+                        self.store.dequeue_triage(&budget_done),
+                    );
+                    self.triage.in_flight_mode = None;
+                    self.triage.in_flight_done = 0;
+                    self.triage.in_flight_total = 0;
+                    self.triage.backoff_until = Some(Instant::now() + Duration::from_secs(60));
+                    budget_paused = true;
                     self.emit_triage_progress(true, Some("budget"));
                 }
                 Err(e) => {
@@ -625,22 +1206,47 @@ impl Worker {
             self.emit_triage_progress(false, None);
         }
 
-        // If more work remains and no LLM batch is in flight, yield briefly then continue.
-        if self.triage.in_flight == 0
-            && self.store.triage_counts().ok().is_some_and(|(q, _)| q > 0)
-        {
-            self.triage.next_tick = Some(Instant::now() + Duration::from_millis(50));
+        if self.triage.in_flight == 0 && !budget_paused {
+            let now2 = submission::now();
+            let ready_now = self.store.triage_ready_count(now2).unwrap_or(0);
+            if ready_now > 0 {
+                // V5: if rows were returned but zero progress was made (all skipped), back off 5s.
+                let made_progress = dequeued_count > 0 || llm_dispatched;
+                let wait = if made_progress {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(5)
+                };
+                self.triage.next_tick = Some(Instant::now() + wait);
+            } else if let Ok(Some(due_ms)) = self.store.next_triage_due_ms() {
+                let delay_ms = (due_ms - now2).clamp(50, 3_600_000) as u64;
+                self.triage.next_tick = Some(Instant::now() + Duration::from_millis(delay_ms));
+            } else if dequeued_count > 0 || self.triage.in_flight_mode.is_some() {
+                // V6: always emit terminal TriageProgress when queue drains — even if all results
+                // were Unchanged!
+                self.finish_triage_run(None, None);
+            }
         }
     }
 
     /// Settle a finished off-actor LLM triage batch back on the single writer actor.
     pub(super) fn aplos_triage_settle(
         &mut self,
+        _epoch: u64,
         provider: AiProviderId,
+        lane: &'static str,
         reserved_tokens: u64,
+        pairs: Vec<(String, String)>,
         result: TriageBatchResult,
     ) {
         self.triage.in_flight = self.triage.in_flight.saturating_sub(1);
+        if self.triage.in_flight == 0 {
+            self.triage.active_flag.store(false, Ordering::Release);
+            self.triage.cancel = None;
+        }
+        for p in &pairs {
+            self.triage.processing.remove(p);
+        }
         let now = submission::now();
 
         // Wave 4A R8: persist token usage in its own transaction BEFORE result commits.
@@ -654,7 +1260,7 @@ impl Worker {
             "settle_ai_tokens",
             self.store.settle_ai_tokens(
                 now,
-                "background",
+                lane,
                 provider.slug(),
                 &result.model,
                 reserved_tokens,
@@ -744,8 +1350,13 @@ impl Worker {
             }
         }
 
+        let settled_count = to_dequeue.len() as u64;
         if !to_dequeue.is_empty() {
             crate::log::ok_or_note("dequeue settled triage", self.store.dequeue_triage(&to_dequeue));
+            self.triage.in_flight_done = self.triage.in_flight_done.saturating_add(settled_count);
+            if self.triage.in_flight_total > 0 {
+                self.triage.in_flight_done = self.triage.in_flight_done.min(self.triage.in_flight_total);
+            }
         }
         if !stale_requeue.is_empty() {
             crate::log::ok_or_note(
@@ -757,13 +1368,112 @@ impl Worker {
             crate::log::ok_or_note("aplos_changed", self.aplos_changed(updated_keys));
         }
 
-        self.emit_triage_progress(true, pause_reason);
-
-        if self.triage.auth_paused.is_none()
-            && self.store.triage_counts().ok().is_some_and(|(q, _)| q > 0)
-        {
-            self.triage_kick();
+        let pending = self.store.triage_counts().map(|(q, _)| q).unwrap_or(0);
+        if pending == 0 && self.triage.in_flight == 0 {
+            // V6: terminal progress when queue drains, even if all results were Unchanged.
+            self.finish_triage_run(Some(provider), pause_reason);
+        } else {
+            self.emit_triage_progress(true, pause_reason);
+            if self.triage.auth_paused.is_none() {
+                self.triage_kick();
+            }
         }
+    }
+
+    /// Recover cleanly when an off-actor triage batch panicked, timed out, or was cancelled.
+    pub(super) fn aplos_triage_aborted(
+        &mut self,
+        _epoch: u64,
+        provider: AiProviderId,
+        lane: &'static str,
+        reserved_tokens: u64,
+        pairs: Vec<(String, String)>,
+        reason: &'static str,
+    ) {
+        self.triage.in_flight = self.triage.in_flight.saturating_sub(1);
+        if self.triage.in_flight == 0 {
+            self.triage.active_flag.store(false, Ordering::Release);
+            self.triage.cancel = None;
+        }
+        let now = submission::now();
+        for p in &pairs {
+            self.triage.processing.remove(p);
+        }
+        if reserved_tokens > 0 {
+            crate::log::ok_or_note(
+                "release aborted triage tokens",
+                self.store.settle_ai_tokens(
+                    now,
+                    lane,
+                    provider.slug(),
+                    "",
+                    reserved_tokens,
+                    0,
+                    0,
+                    0,
+                ),
+            );
+        }
+        crate::log::note("AI triage batch aborted", reason);
+
+        if reason == "timeout" || reason == "aborted" {
+            let defer_ms = if reason == "timeout" { 30_000 } else { 15_000 };
+            for (a, c) in &pairs {
+                crate::log::ok_or_note(
+                    "defer aborted triage item",
+                    self.store.defer_triage(a, c, now + defer_ms),
+                );
+            }
+            self.triage.backoff_until =
+                Some(Instant::now() + Duration::from_millis(defer_ms as u64));
+        }
+
+        let pending = self.store.triage_counts().map(|(q, _)| q).unwrap_or(0);
+        if pending == 0 && self.triage.in_flight == 0 {
+            self.triage.in_flight_mode = None;
+            self.triage.in_flight_done = 0;
+            self.triage.in_flight_total = 0;
+            self.emit_triage_progress(true, None);
+        } else {
+            self.emit_triage_progress(true, None);
+            if reason != "cancelled" && self.triage.auth_paused.is_none() {
+                self.triage_kick();
+            }
+        }
+    }
+
+    fn finish_triage_run(
+        &mut self,
+        provider: Option<AiProviderId>,
+        pause_reason: Option<&'static str>,
+    ) {
+        let cov = self.store.triage_coverage().unwrap_or_default();
+        let done = self.triage.in_flight_done;
+        let mode = self.triage.in_flight_mode;
+        let summary = if done > 0 {
+            let via = provider
+                .map(|p| format!(" via {}", p.label()))
+                .unwrap_or_default();
+            match mode {
+                Some(TriageRunMode::RetriageAll) => format!(
+                    "Re-triaged {} thread{}{via}",
+                    done,
+                    if done == 1 { "" } else { "s" }
+                ),
+                _ => format!(
+                    "Caught up {} thread{}{via}",
+                    done,
+                    if done == 1 { "" } else { "s" }
+                ),
+            }
+        } else {
+            format!("All {} threads triaged", cov.triaged)
+        };
+        self.triage.last_run_summary = Some(summary);
+        self.triage.in_flight_mode = None;
+        self.triage.in_flight_done = 0;
+        self.triage.in_flight_total = 0;
+        self.emit_triage_progress(true, pause_reason);
     }
 
     fn commit_single_record(
@@ -814,6 +1524,16 @@ impl Worker {
     }
 
     fn reinforce_kind_memory(&mut self, item: &crate::ai::triage_prompt::TriageItemOutcome, now: i64) {
+        // V7: never reinforce kind memory from a conversation the user explicitly overrode.
+        if self
+            .store
+            .triage_override(&item.account, &item.conversation)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return;
+        }
         let existing = self
             .store
             .sender_rule(&item.account, &item.sender, &item.subject_shape)
@@ -846,7 +1566,7 @@ impl Worker {
         crate::log::ok_or_note("put_sender_rule kind_memory", self.store.put_sender_rule(&rule));
     }
 
-    fn emit_triage_progress(&mut self, force: bool, reason: Option<&'static str>) {
+    pub(super) fn emit_triage_progress(&mut self, force: bool, reason: Option<&'static str>) {
         if !force
             && self
                 .triage
@@ -857,29 +1577,97 @@ impl Worker {
         }
         self.triage.last_progress = Some(Instant::now());
         let (pending, done) = self.store.triage_counts().unwrap_or((0, 0));
+        let cov = self.store.triage_coverage().unwrap_or_default();
         let rev = self.store.triage_rev().unwrap_or(0);
         let cfg = self.store.ai_config().unwrap_or_default();
         let used = self.store.ai_tokens_today(submission::now()).unwrap_or(0);
-        let pause_reason = reason.or_else(|| {
-            if !cfg.auto_triage {
-                Some("off")
-            } else if self.triage.auth_paused == Some(cfg.provider) {
-                Some("auth")
-            } else if used >= cfg.daily_token_cap {
-                Some("budget")
-            } else if self.path == NetworkPath::Offline {
-                Some("offline")
-            } else {
-                None
-            }
-        });
+        let pause_reason = reason.or_else(|| self.current_triage_pause_reason(&cfg, used));
         self.event(Event::TriageProgress(TriageProgress {
-            active: self.triage.in_flight > 0,
+            active: self.triage.in_flight > 0 || self.triage.active_flag.load(Ordering::Acquire),
             pending,
             done,
             paused: pause_reason.is_some(),
             reason: pause_reason.map(str::to_owned),
             triage_rev: rev,
+            total_count: cov.total,
+            triaged_count: cov.triaged,
+            untriaged_count: cov.untriaged,
+            failed_count: cov.failed,
+            in_flight_mode: self.triage.in_flight_mode,
+            in_flight_done: self.triage.in_flight_done,
+            in_flight_total: self.triage.in_flight_total,
+            last_run_summary: self.triage.last_run_summary.clone(),
         }));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn triage_batch_guard_recovers_active_flag_and_sends_aborted_on_panic() {
+        let (push_tx, mut push_rx) = mpsc::channel(4);
+        let active_flag = Arc::new(AtomicBool::new(true));
+        let flag_clone = active_flag.clone();
+        let pairs = vec![("acct1".to_owned(), "conv1".to_owned())];
+        let pairs_clone = pairs.clone();
+
+        let handle = tokio::spawn(async move {
+            let _guard = TriageBatchGuard::new(
+                flag_clone,
+                push_tx,
+                7,
+                AiProviderId::Gemini,
+                "interactive",
+                1234,
+                pairs_clone,
+            );
+            panic!("simulated LLM batch panic");
+        });
+        assert!(handle.await.is_err(), "task should panic");
+        assert!(
+            !active_flag.load(Ordering::Acquire),
+            "RAII guard must clear active_flag on panic"
+        );
+        match push_rx.recv().await.expect("TriageAborted sent") {
+            Push::TriageAborted {
+                epoch,
+                provider,
+                lane,
+                reserved_tokens,
+                pairs: got_pairs,
+                reason,
+            } => {
+                assert_eq!(epoch, 7);
+                assert_eq!(provider, AiProviderId::Gemini);
+                assert_eq!(lane, "interactive");
+                assert_eq!(reserved_tokens, 1234);
+                assert_eq!(got_pairs, pairs);
+                assert_eq!(reason, "aborted");
+            }
+            _ => panic!("expected Push::TriageAborted"),
+        }
+    }
+
+    #[tokio::test]
+    async fn triage_batch_guard_does_not_send_aborted_when_settled() {
+        let (push_tx, mut push_rx) = mpsc::channel(4);
+        let active_flag = Arc::new(AtomicBool::new(true));
+        {
+            let mut guard = TriageBatchGuard::new(
+                active_flag.clone(),
+                push_tx,
+                1,
+                AiProviderId::OpenAi,
+                "background",
+                500,
+                vec![("acct1".to_owned(), "conv1".to_owned())],
+            );
+            guard.mark_settled();
+        }
+        assert!(!active_flag.load(Ordering::Acquire));
+        assert!(push_rx.try_recv().is_err());
     }
 }

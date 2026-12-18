@@ -75,7 +75,7 @@ pub fn sanitize_key(raw: &Zeroizing<String>) -> Result<Zeroizing<String>, Fault>
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_KEY_BYTES
-        || trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
     {
         return Err(Fault::Invalid);
     }
@@ -165,7 +165,10 @@ pub fn env_key(provider: AiProviderId) -> Option<Zeroizing<String>> {
     let var = provider.env_var()?;
     let val = std::env::var(var).ok()?;
     let trimmed = val.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_KEY_BYTES {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_KEY_BYTES
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
         return None;
     }
     Some(Zeroizing::new(trimmed.to_owned()))
@@ -320,6 +323,11 @@ mod tests {
     fn sanitize_key_rejects_empty_newlines_and_oversized() {
         assert!(sanitize_key(&Zeroizing::new("   ".into())).is_err());
         assert!(sanitize_key(&Zeroizing::new("sk-abc\ndef".into())).is_err());
+        assert!(sanitize_key(&Zeroizing::new("sk-abc def".into())).is_err());
+        assert!(sanitize_key(&Zeroizing::new("sk-abc\tdef".into())).is_err());
+        assert!(sanitize_key(&Zeroizing::new("sk-abc\u{200b}def".into())).is_err());
+        assert!(sanitize_key(&Zeroizing::new("sk-émoji".into())).is_err());
+        assert!(sanitize_key(&Zeroizing::new("sk-abc\x07def".into())).is_err());
         assert!(sanitize_key(&Zeroizing::new("a".repeat(MAX_KEY_BYTES + 1))).is_err());
         let ok = sanitize_key(&Zeroizing::new("  sk-test-123  ".into())).expect("valid");
         assert_eq!(ok.as_str(), "sk-test-123");

@@ -587,6 +587,9 @@ struct HubThread {
     /// Aplos: each running chat turn's run id, and the connection that sent it: its events go
     /// there alone (ServerMessage::AiChat), until the last.
     chat_runs: BTreeMap<String, u64>,
+    /// Aplos: bounded buffer for `Event::AiChat` frames that arrive before the corresponding
+    /// `Answer::AiChatStarted` reply registers `chat_runs`, flushed in order upon registration.
+    pending_chat_events: BTreeMap<String, (Instant, Vec<inbox_api::AiChatEvent>)>,
 }
 
 struct Client {
@@ -655,6 +658,7 @@ fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, acc
         signals: BTreeMap::new(),
         tap,
         chat_runs: BTreeMap::new(),
+        pending_chat_events: BTreeMap::new(),
     };
     while let Ok(control) = controls.recv() {
         match control {
@@ -1162,9 +1166,22 @@ impl HubThread {
         match owner {
             Owner::Internal => {}
             Owner::Conn { conn, client, .. } => {
-                // A chat turn began: its events are this connection's, from now on.
-                if let Ok(Answer::AiChatStarted(started)) = &result {
-                    self.chat_runs.insert(started.run_id.clone(), conn);
+                // A chat turn began: register its run and prepare any early buffered events to
+                // flush immediately AFTER sending `AiChatStarted` so frame order stays causal.
+                let started_run_id = match &result {
+                    Ok(Answer::AiChatStarted(started)) => Some(started.run_id.clone()),
+                    _ => None,
+                };
+                let buffered_chat = started_run_id
+                    .as_deref()
+                    .and_then(|run_id| self.pending_chat_events.remove(run_id))
+                    .map(|(_, events)| events)
+                    .unwrap_or_default();
+                let buffered_ended = buffered_chat.iter().any(inbox_api::AiChatEvent::is_terminal);
+                if let Some(run_id) = &started_run_id
+                    && !buffered_ended
+                {
+                    self.chat_runs.insert(run_id.clone(), conn);
                 }
                 let local = match self.clients.get_mut(&conn) {
                     Some(state) => {
@@ -1177,6 +1194,11 @@ impl HubThread {
                 if let (Some(local), Some(state)) = (local, self.clients.get(&conn)) {
                     let result = self.answer(local, result);
                     send_reply(&state.out, client, result);
+                    if let Some(run_id) = started_run_id {
+                        for event in buffered_chat {
+                            send_frame(&state.out, ServerMessage::AiChat { run_id: run_id.clone(), event });
+                        }
+                    }
                 }
             }
             Owner::One { answer, local } => {
@@ -1242,13 +1264,29 @@ impl HubThread {
     }
 
     /// Aplos: one event of a chat turn, to the connection that sent it alone (never dropped:
-    /// a reply-class frame); the run is forgotten at its last event.
+    /// a reply-class frame); the run is forgotten at its last event. If an event arrives before
+    /// `Answer::AiChatStarted` registers `chat_runs`, buffer it briefly for ordered flush.
     fn chat_event(&mut self, run_id: String, event: inbox_api::AiChatEvent) {
         let last = event.is_terminal();
         let conn = if last { self.chat_runs.remove(&run_id) } else { self.chat_runs.get(&run_id).copied() };
-        let Some(conn) = conn else { return };
-        if let Some(state) = self.clients.get(&conn) {
-            send_frame(&state.out, ServerMessage::AiChat { run_id, event });
+        if let Some(conn) = conn {
+            if let Some(state) = self.clients.get(&conn) {
+                send_frame(&state.out, ServerMessage::AiChat { run_id, event });
+            }
+            return;
+        }
+        // Buffer early events arriving before `AiChatStarted` reply, with strict age & size caps.
+        let now = Instant::now();
+        self.pending_chat_events
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(30));
+        if self.pending_chat_events.len() < 32 || self.pending_chat_events.contains_key(&run_id) {
+            let entry = self
+                .pending_chat_events
+                .entry(run_id)
+                .or_insert_with(|| (now, Vec::new()));
+            if entry.1.len() < 256 {
+                entry.1.push(event);
+            }
         }
     }
 
@@ -1293,6 +1331,7 @@ impl HubThread {
         }
         self.foreground_after = None;
         self.signals.clear();
+        self.pending_chat_events.clear();
         self.broadcast(ServerMessage::Stopped);
         let _ignored = self.halted.send_replace(true);
     }

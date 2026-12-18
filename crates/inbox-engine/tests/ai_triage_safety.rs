@@ -1785,6 +1785,7 @@ fn chat_taint_forces_confirmation_on_all_mutations_and_prevents_turn2_laundering
             affected_count: 1,
             tainted: false, // Simulate LLM/caller trying to launder taint!
             executed: false,
+            thread_key: None,
             action: SuggestedAction::new("p1", kind, ActionSlot::ReaderAction, "Do"),
         };
         let guarded = session.enforce_proposal(raw_proposal);
@@ -1804,6 +1805,7 @@ fn chat_taint_forces_confirmation_on_all_mutations_and_prevents_turn2_laundering
         affected_count: 1,
         tainted: false,
         executed: false,
+        thread_key: None,
         action: SuggestedAction::new("p-ro", ActionKind::OpenLink, ActionSlot::ReaderAction, "Open"),
     });
     assert!(read_only.tainted);

@@ -28,6 +28,41 @@ impl Worker {
         }
 
         let now = submission::now();
+        // Resolve config & reserve interactive tokens BEFORE inserting into `chat_runs` or
+        // replying `AiChatStarted`, so any store error returns cleanly with zero leaked runs and
+        // zero double-reply.
+        let cfg = self.store.ai_config()?;
+        let live_target = if self.path == NetworkPath::Offline
+            && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode)
+        {
+            None
+        } else {
+            provider::resolve_target(&self.dir, self.fixture, &cfg, None, true, true)
+                .ok()
+                .flatten()
+        };
+
+        let mut budget_denied = false;
+        let (target, reserved_tokens) = match live_target {
+            Some(t) => {
+                // Interactive lane gets a 25% headroom reserve above the daily background cap.
+                let est = provider::estimate_tokens(text).saturating_add(2_500);
+                let interactive_cap = cfg
+                    .daily_token_cap
+                    .saturating_add(cfg.daily_token_cap / 4);
+                if self
+                    .store
+                    .reserve_ai_tokens(now, "interactive", est, interactive_cap)?
+                {
+                    (Some(t), est)
+                } else {
+                    budget_denied = true;
+                    (None, 0)
+                }
+            }
+            None => (None, 0),
+        };
+
         let session_id = match req.session_id {
             Some(s) if !s.trim().is_empty() => s,
             _ => {
@@ -53,8 +88,41 @@ impl Worker {
         // Load multi-turn history before inserting the new streaming placeholder.
         let history = self.store.chat_messages(&session_id)?;
 
-        // Persist streaming assistant placeholder so a crash/restart settles it cleanly (Wave 4A O5).
         let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+        let run_id = uuid::Uuid::new_v4().to_string();
+
+        if budget_denied {
+            // Daily budget exhausted -> persist failed turn, reply started, emit terminal error.
+            self.store.put_chat_message(&AiChatMessage {
+                id: assistant_msg_id,
+                session_id: session_id.clone(),
+                role: AiChatRole::Assistant,
+                text: String::new(),
+                scope: req.scope,
+                status: AiChatMessageStatus::Failed,
+                created_ms: now + 1,
+                ..AiChatMessage::default()
+            })?;
+            self.reply(
+                id,
+                Ok(Answer::AiChatStarted(AiChatStarted {
+                    run_id: run_id.clone(),
+                    session_id,
+                })),
+            );
+            self.event(Event::AiChat {
+                run_id,
+                event: AiChatEvent::Error {
+                    seq: 0,
+                    code: "budget".into(),
+                    message: "Daily AI token limit reached. Raise the limit in Settings → AI."
+                        .into(),
+                },
+            });
+            return Ok(());
+        }
+
+        // Persist streaming assistant placeholder so a crash/restart settles it cleanly (Wave 4A O5).
         self.store.put_chat_message(&AiChatMessage {
             id: assistant_msg_id.clone(),
             session_id: session_id.clone(),
@@ -66,11 +134,12 @@ impl Worker {
             ..AiChatMessage::default()
         })?;
 
-        let run_id = uuid::Uuid::new_v4().to_string();
         let cancel = CancelToken::new();
-        self.chat_runs.insert(run_id.clone(), cancel.clone());
+        self.chat_runs
+            .insert(run_id.clone(), (session_id.clone(), cancel.clone()));
 
         // Answer `AiChatStarted` immediately without blocking on retrieval or LLM I/O.
+        // No fallible `?` operations remain after this point.
         self.reply(
             id,
             Ok(Answer::AiChatStarted(AiChatStarted {
@@ -78,58 +147,6 @@ impl Worker {
                 session_id: session_id.clone(),
             })),
         );
-
-        // Resolve live chat target (None -> live local-RAG `DemoAiChatBackend`).
-        let cfg = self.store.ai_config()?;
-        let live_target = if self.path == NetworkPath::Offline {
-            None
-        } else {
-            provider::resolve_target(&self.dir, self.fixture, &cfg, None, true, true)
-                .ok()
-                .flatten()
-        };
-
-        let (target, reserved_tokens) = match live_target {
-            Some(t) => {
-                // Interactive lane gets a 25% headroom reserve above the daily background cap.
-                let est = provider::estimate_tokens(text).saturating_add(2_500);
-                let interactive_cap = cfg
-                    .daily_token_cap
-                    .saturating_add(cfg.daily_token_cap / 4);
-                if self
-                    .store
-                    .reserve_ai_tokens(now, "interactive", est, interactive_cap)?
-                {
-                    (Some(t), est)
-                } else {
-                    // Daily budget exhausted -> inform user cleanly via error event and fail turn.
-                    self.chat_runs.remove(&run_id);
-                    crate::log::ok_or_note(
-                        "mark budget-failed chat message",
-                        self.store.put_chat_message(&AiChatMessage {
-                            id: assistant_msg_id,
-                            session_id,
-                            role: AiChatRole::Assistant,
-                            text: String::new(),
-                            scope: req.scope,
-                            status: AiChatMessageStatus::Failed,
-                            created_ms: now + 1,
-                            ..AiChatMessage::default()
-                        }),
-                    );
-                    self.event(Event::AiChat {
-                        run_id,
-                        event: AiChatEvent::Error {
-                            seq: 0,
-                            code: "budget".into(),
-                            message: "Daily AI token limit reached. Raise the limit in Settings → AI.".into(),
-                        },
-                    });
-                    return Ok(());
-                }
-            }
-            None => (None, 0),
-        };
 
         let params = ChatRunParams {
             dir: self.dir.clone(),
@@ -202,7 +219,7 @@ impl Worker {
         if run_id.is_empty() {
             return Err(Fault::Invalid);
         }
-        if let Some(tok) = self.chat_runs.get(&run_id) {
+        if let Some((_, tok)) = self.chat_runs.get(&run_id) {
             tok.cancel();
         }
         Ok(Answer::Configured)
@@ -210,7 +227,7 @@ impl Worker {
 
     /// Cancel all active chat runs cleanly during engine shutdown.
     pub(super) fn cancel_all_chats(&mut self) {
-        for tok in self.chat_runs.values() {
+        for (_, tok) in self.chat_runs.values() {
             tok.cancel();
         }
         self.chat_runs.clear();
@@ -225,6 +242,14 @@ impl Worker {
     }
 
     pub(super) fn aplos_chat_delete(&mut self, session_id: &str) -> Result<Answer> {
+        self.chat_runs.retain(|_, (sess, tok)| {
+            if sess == session_id {
+                tok.cancel();
+                false
+            } else {
+                true
+            }
+        });
         self.store.delete_chat_session(session_id)?;
         Ok(Answer::Configured)
     }

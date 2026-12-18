@@ -8,9 +8,10 @@ use crate::{Result, Store};
 use inbox_api::triage::{
     ActionEmphasis, ActionKind, ActionSlot, AplosJob, ConfirmationPolicy, DecidedBy, HomeSection,
     SHORT_SUMMARY_MAX_CHARS, SidebarBucket, SuggestedAction, SummaryEligibility, SummaryFact,
-    ThreadSummary, Treatment, TriageState, action_id,
+    ThreadSummary, Treatment, TriageRunMode, TriageState, action_id,
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
+use std::collections::HashSet;
 
 const DEMO_MODEL: &str = "aplos-demo-seed-v1";
 const DEMO_PROMPT_VERSION: u32 = 1;
@@ -22,6 +23,124 @@ impl Store {
     /// accounts, rebuilds `triage_fts`, and reconciles Aplos projection scopes.
     pub fn seed_demo_triage(&mut self, now_ms: i64) -> Result<usize> {
         seed_demo_triage(self, now_ms)
+    }
+
+    /// Re-triages specific conversations belonging to `synthetic` demo accounts using the
+    /// handcrafted demo generator (`model = "aplos-demo-seed-v1"`, `state = Seeded`).
+    /// Preserves `triage_overrides`, `triage_sender_rules`, `triage_learning`, and pins;
+    /// dequeues processed keys from `triage_queue`; and republishes Aplos projection scopes.
+    pub fn retriage_demo_keys(&mut self, keys: &[(String, String)], now_ms: i64) -> Result<Vec<(String, String)>> {
+        if keys.is_empty() || !self.has_table("thread_triage")? {
+            return Ok(Vec::new());
+        }
+        let candidates = load_synthetic_by_keys(self, keys)?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut updated = Vec::with_capacity(candidates.len());
+        let mut any_written = false;
+        for conv in &candidates {
+            let mut rec = build_record(conv, now_ms);
+            rec.decided_from_entry = self.triage_input_entry(&conv.account, &conv.id)?;
+            match self.put_thread_triage(&rec, None, now_ms)? {
+                TriageCommit::Written { .. } => {
+                    any_written = true;
+                    updated.push((conv.account.clone(), conv.id.clone()));
+                }
+                TriageCommit::Unchanged { .. } => {
+                    updated.push((conv.account.clone(), conv.id.clone()));
+                }
+                TriageCommit::Stale => {}
+            }
+        }
+
+        if !updated.is_empty() {
+            self.dequeue_triage(&updated)?;
+            if any_written {
+                self.rebuild_triage_fts()?;
+            }
+            if self.indexed {
+                let tx = self.db.transaction()?;
+                for (a, c) in &updated {
+                    tx.execute("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)", params![a, c])?;
+                }
+                crate::triage::reconcile_aplos(&tx)?;
+                Store::publish(&tx, false)?;
+                tx.commit()?;
+            }
+        }
+
+        Ok(updated)
+    }
+
+    /// Runs demo triage across synthetic inbox conversations.
+    /// - `CatchUp`: processes only synthetic inbox conversations without a fresh (`ready`/`seeded`)
+    ///   triage decision, skipping already-triaged threads.
+    /// - `RetriageAll`: refreshes all synthetic inbox conversations with handcrafted demo records
+    ///   while preserving `triage_overrides`, `triage_sender_rules`, `triage_learning`, and pins.
+    ///
+    /// Returns `(processed_count, skipped_count, updated_pairs)`.
+    #[allow(clippy::type_complexity)]
+    pub fn retriage_demo_inbox(&mut self, mode: TriageRunMode, now_ms: i64) -> Result<(u64, u64, Vec<(String, String)>)> {
+        if !self.has_table("thread_triage")? {
+            return Ok((0, 0, Vec::new()));
+        }
+
+        let rows: Vec<(String, String, Option<String>)> = if self.has_table("scope_slot")? {
+            let mut st = self.db.prepare(
+                "SELECT s.a, s.id, t.state
+                 FROM scope_slot s
+                 JOIN accounts ac ON ac.id = s.a
+                 LEFT JOIN thread_triage t ON (t.a, t.conversation) = (s.a, s.id)
+                 WHERE s.scope = '@inboxes' AND ac.kind = 'synthetic'
+                 ORDER BY s.date DESC, s.a, s.id",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            let mut st = self.db.prepare(
+                "SELECT c.a, c.id, t.state
+                 FROM conversations c
+                 JOIN accounts ac ON ac.id = c.a
+                 LEFT JOIN thread_triage t ON (t.a, t.conversation) = (c.a, c.id)
+                 WHERE ac.kind = 'synthetic'
+                   AND EXISTS(
+                       SELECT 1 FROM entries e
+                       JOIN memberships m ON (m.a, m.entry) = (e.a, e.id)
+                       JOIN collections b ON (b.a, b.id) = (m.a, m.box)
+                       WHERE e.a = c.a AND e.conversation = c.id AND b.role = 'inbox'
+                         AND NOT EXISTS(
+                             SELECT 1 FROM memberships m2
+                             JOIN collections b2 ON (b2.a, b2.id) = (m2.a, m2.box)
+                             WHERE (m2.a, m2.entry) = (e.a, e.id) AND b2.role IN ('junk', 'trash')
+                         )
+                   )
+                 ORDER BY c.last_ms DESC, c.a, c.id",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+
+        let mut to_process = Vec::new();
+        let mut skipped = 0u64;
+        for (a, id, state) in rows {
+            match mode {
+                TriageRunMode::CatchUp => {
+                    if matches!(state.as_deref(), Some("ready" | "seeded" | "done")) {
+                        skipped += 1;
+                    } else {
+                        to_process.push((a, id));
+                    }
+                }
+                TriageRunMode::RetriageAll => {
+                    to_process.push((a, id));
+                }
+            }
+        }
+
+        let updated = self.retriage_demo_keys(&to_process, now_ms)?;
+        Ok((updated.len() as u64, skipped, updated))
     }
 }
 
@@ -140,7 +259,36 @@ fn load_untriaged_synthetic(store: &Store) -> Result<Vec<ConvInfo>> {
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    hydrate_conv_infos(store, raw)
+}
 
+fn load_synthetic_by_keys(store: &Store, keys: &[(String, String)]) -> Result<Vec<ConvInfo>> {
+    let mut seen = HashSet::with_capacity(keys.len());
+    let mut raw = Vec::with_capacity(keys.len());
+    let mut st = store.db.prepare_cached(
+        "SELECT c.a, c.id, c.title, c.category, ac.endpoint
+         FROM conversations c
+         JOIN accounts ac ON ac.id = c.a
+         WHERE c.a = ?1 AND c.id = ?2 AND ac.kind = 'synthetic'",
+    )?;
+    for (a, id) in keys {
+        if !seen.insert((a.as_str(), id.as_str())) {
+            continue;
+        }
+        if let Some(row) = st
+            .query_row(params![a, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .optional()?
+        {
+            raw.push(row);
+        }
+    }
+    hydrate_conv_infos(store, raw)
+}
+
+fn hydrate_conv_infos(
+    store: &Store,
+    raw: Vec<(String, String, String, String, Option<String>)>,
+) -> Result<Vec<ConvInfo>> {
     let has_compose_headers: bool = store.has_table("compose_headers")?;
     let mut out = Vec::with_capacity(raw.len());
 
@@ -2187,5 +2335,68 @@ mod tests {
         assert!(stratus_hits.iter().any(|(a, c, _)| a == "work" && c == "aplos-stratus-invoice"));
         let kettle_hits = st.triage_search("PP84920173", 10).expect("fts tracking");
         assert!(kettle_hits.iter().any(|(a, c, _)| a == "personal" && c == "aplos-espresso-delivery"));
+    }
+
+    #[test]
+    fn retriage_demo_inbox_catchup_and_retriage_all_preserve_overrides() {
+        let (_dir, mut st, now) = seed_full_demo_store("retriage-demo");
+        assert_eq!(st.seed_demo_triage(now).expect("seed"), 26);
+
+        // CatchUp on an already-seeded demo inbox processes 0 and skips all 26.
+        let (processed, skipped, updated) = st.retriage_demo_inbox(TriageRunMode::CatchUp, now + 100).expect("catchup");
+        assert_eq!((processed, skipped), (0, 26));
+        assert!(updated.is_empty());
+
+        // Set a manual override + sender rule + learning signal + pin before retriage.
+        st.set_triage_override(
+            &inbox_api::triage::TriageFeedback {
+                thread_key: inbox_api::Key::new("work", "aplos-q3-budget"),
+                bucket: Some(SidebarBucket::Newsletters),
+                section: None,
+                treatment: Some(Treatment::Full),
+                remember_sender: true,
+            },
+            now + 200,
+        )
+        .expect("override");
+        st.record_triage_signal("work", "aplos-q3-budget", "see_full", now + 200).expect("signal");
+
+        // Mark one stale and enqueue it, mark another failed: CatchUp should refresh only those 2 and dequeue.
+        st.mark_triage_stale(&[("personal".into(), "aplos-tokyo-flight".into())], now + 300).expect("stale");
+        st.enqueue_triage(&[("personal".into(), "aplos-tokyo-flight".into())], 0, "forced", now + 300).expect("enqueue");
+        st.db
+            .execute(
+                "UPDATE thread_triage SET state='failed' WHERE a='personal' AND conversation='aplos-espresso-delivery'",
+                [],
+            )
+            .expect("set failed");
+
+        let (processed, skipped, updated) = st.retriage_demo_inbox(TriageRunMode::CatchUp, now + 400).expect("catchup 2");
+        assert_eq!((processed, skipped), (2, 24));
+        assert_eq!(updated.len(), 2);
+        assert_eq!(st.triage_counts().expect("counts").0, 0, "processed keys must be dequeued");
+        assert_eq!(
+            st.triage_record("personal", "aplos-tokyo-flight").expect("read").expect("some").0.state,
+            TriageState::Seeded
+        );
+        assert_eq!(
+            st.triage_record("personal", "aplos-espresso-delivery").expect("read").expect("some").0.state,
+            TriageState::Seeded
+        );
+
+        // RetriageAll refreshes all 26 synthetic inbox conversations while preserving manual overrides & rules!
+        let (processed_all, skipped_all, updated_all) =
+            st.retriage_demo_inbox(TriageRunMode::RetriageAll, now + 500).expect("retriage all");
+        assert_eq!((processed_all, skipped_all), (26, 0));
+        assert_eq!(updated_all.len(), 26);
+
+        let ov = st.triage_override("work", "aplos-q3-budget").expect("ov").expect("override preserved");
+        assert_eq!(ov.bucket, Some(SidebarBucket::Newsletters));
+        assert_eq!(ov.treatment, Some(Treatment::Full));
+        let tt = st.thread_triage("work", "aplos-q3-budget").expect("tt").expect("some");
+        assert_eq!(tt.row.bucket, SidebarBucket::Newsletters);
+        assert_eq!(tt.row.decided_by, DecidedBy::User);
+        assert_eq!(tt.model.as_deref(), Some(DEMO_MODEL));
+        assert!(st.sender_rule("work", "priya@fieldnote.example", "").expect("rule").is_some());
     }
 }

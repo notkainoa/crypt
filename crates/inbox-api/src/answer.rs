@@ -218,8 +218,12 @@ pub enum Answer {
     AiConfig(crate::triage::AiConfigView),
     /// Aplos: a provider's connection test.
     AiTestResult(crate::triage::AiProviderTestResult),
+    /// Aplos: a provider's available models (AiFetchModels).
+    AiModels(crate::triage::AiModelsList),
     /// Aplos: how triage stands.
     TriageStatus(crate::triage::TriageStatus),
+    /// Aplos: outcome of an inbox triage run (TriageRunInbox).
+    TriageRun(crate::triage::TriageRunOutcome),
     /// Aplos: a chat turn began; its events follow.
     AiChatStarted(crate::triage::AiChatStarted),
     /// Aplos: kept chats, newest first.

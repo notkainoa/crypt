@@ -341,6 +341,8 @@ impl Worker {
         // Back online: what came meanwhile, now (IMAP's IDLE went with the connection).
         if back {
             self.freshen("network");
+            self.triage_kick();
+            self.emit_triage_progress(true, None);
         }
         Ok(())
     }

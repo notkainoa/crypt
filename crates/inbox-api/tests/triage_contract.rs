@@ -724,8 +724,32 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         paused: false,
         daily_tokens_used: 42_000,
         daily_token_cap: 150_000,
+        total_count: 250,
+        triaged_count: 230,
+        untriaged_count: 20,
+        failed_count: 2,
+        auto_catchup_enabled: true,
+        in_flight_mode: Some(TriageRunMode::CatchUp),
+        in_flight_done: 6,
+        in_flight_total: 20,
+        last_run_summary: Some("Triaged 18 threads".into()),
+        reason: None,
     };
     assert_eq!(round_trip(&status), status);
+
+    // Backwards-compatible deserialization of older TriageStatus JSON without new fields.
+    let legacy_status: TriageStatus = serde_json::from_str(
+        r#"{"active":false,"pending_count":3,"completed_count":10,"paused":false,"daily_tokens_used":100,"daily_token_cap":150000}"#,
+    )
+    .expect("legacy TriageStatus deserializes");
+    assert!(legacy_status.auto_catchup_enabled);
+    assert_eq!(legacy_status.total_count, 0);
+    assert_eq!(legacy_status.triaged_count, 0);
+    assert_eq!(legacy_status.untriaged_count, 0);
+    assert_eq!(legacy_status.failed_count, 0);
+    assert_eq!(legacy_status.in_flight_mode, None);
+    assert_eq!(legacy_status.last_run_summary, None);
+    assert_eq!(legacy_status.reason, None);
 
     let progress = TriageProgress {
         active: false,
@@ -734,8 +758,56 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         paused: true,
         reason: Some("budget".into()),
         triage_rev: 99,
+        total_count: 60,
+        triaged_count: 50,
+        untriaged_count: 10,
+        failed_count: 1,
+        in_flight_mode: Some(TriageRunMode::RetriageAll),
+        in_flight_done: 50,
+        in_flight_total: 60,
+        last_run_summary: Some("Paused on budget".into()),
     };
     assert_eq!(round_trip(&progress), progress);
+
+    // Backwards-compatible deserialization of older TriageProgress JSON without new fields.
+    let legacy_progress: TriageProgress =
+        serde_json::from_str(r#"{"active":true,"pending":4,"done":9,"paused":false,"triage_rev":11}"#)
+            .expect("legacy TriageProgress deserializes");
+    assert_eq!(legacy_progress.total_count, 0);
+    assert_eq!(legacy_progress.in_flight_mode, None);
+    assert_eq!(legacy_progress.last_run_summary, None);
+
+    // TriageRunMode, TriageRunOutcome, and model discovery DTOs.
+    for (mode, wire) in [(TriageRunMode::CatchUp, "\"catch_up\""), (TriageRunMode::RetriageAll, "\"retriage_all\"")] {
+        assert_eq!(serde_json::to_string(&mode).unwrap(), wire);
+        assert_eq!(round_trip(&mode), mode);
+    }
+    let run_outcome = TriageRunOutcome {
+        mode: TriageRunMode::CatchUp,
+        enqueued: 12,
+        skipped: 40,
+        already_running: false,
+        demo: false,
+        summary: Some("Queued 12 untriaged threads".into()),
+    };
+    assert_eq!(round_trip(&run_outcome), run_outcome);
+
+    for (src, wire) in [
+        (AiModelsSource::Live, "\"live\""),
+        (AiModelsSource::Cached, "\"cached\""),
+        (AiModelsSource::Defaults, "\"defaults\""),
+    ] {
+        assert_eq!(serde_json::to_string(&src).unwrap(), wire);
+        assert_eq!(round_trip(&src), src);
+    }
+    let models_list = AiModelsList {
+        provider: AiProviderId::Gemini,
+        models: AiProviderId::Gemini.default_models(),
+        source: AiModelsSource::Live,
+        fetched_ms: Some(1_760_000_000_000),
+        error: None,
+    };
+    assert_eq!(round_trip(&models_list), models_list);
 
     let test_res = AiProviderTestResult {
         provider: AiProviderId::Anthropic,
@@ -804,6 +876,7 @@ fn ai_chat_scope_messages_sessions_and_events_round_trip() {
         affected_count: 3,
         tainted: true,
         executed: false,
+        thread_key: Some(Key::new("acct1", "c7")),
         action: SuggestedAction::new("act-a", ActionKind::Archive, ActionSlot::ReaderAction, "Archive"),
     };
     let msg = AiChatMessage {
@@ -888,6 +961,7 @@ fn server_message_unknown_forward_compat_and_aplos_wire_frames() {
         paused: false,
         reason: None,
         triage_rev: 8,
+        ..TriageProgress::default()
     });
     let sm = ServerMessage::from(progress_ev);
     let back: ServerMessage = serde_json::from_str(&serde_json::to_string(&sm).unwrap()).unwrap();
@@ -927,6 +1001,13 @@ fn server_message_unknown_forward_compat_and_aplos_wire_frames() {
             latency_ms: Some(120),
             message: "Connected".into(),
         }),
+        Answer::AiModels(AiModelsList {
+            provider: AiProviderId::Gemini,
+            models: AiProviderId::Gemini.default_models(),
+            source: AiModelsSource::Defaults,
+            fetched_ms: None,
+            error: None,
+        }),
         Answer::TriageStatus(TriageStatus {
             active: false,
             pending_count: 0,
@@ -934,6 +1015,15 @@ fn server_message_unknown_forward_compat_and_aplos_wire_frames() {
             paused: false,
             daily_tokens_used: 500,
             daily_token_cap: DEFAULT_DAILY_TOKEN_CAP,
+            ..TriageStatus::default()
+        }),
+        Answer::TriageRun(TriageRunOutcome {
+            mode: TriageRunMode::CatchUp,
+            enqueued: 5,
+            skipped: 20,
+            already_running: false,
+            demo: true,
+            summary: Some("Caught up 5 threads".into()),
         }),
         Answer::AiChatStarted(AiChatStarted { run_id: "r1".into(), session_id: "s1".into() }),
         Answer::AiChatSessions(vec![AiChatSession {
@@ -1022,7 +1112,27 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
             false,
             false,
         ),
+        (
+            "AiFetchModels",
+            Command::AiFetchModels { provider: AiProviderId::Gemini, force_refresh: true },
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
         ("TriageStatus", Command::TriageStatus, false, true, false, false, false, false),
+        (
+            "TriageRunInbox",
+            Command::TriageRunInbox { mode: TriageRunMode::CatchUp },
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
         (
             "TriageRetriage",
             Command::TriageRetriage { thread_keys: vec![key.clone()], force: true },
@@ -1150,7 +1260,7 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
         ),
     ];
 
-    assert_eq!(table.len(), 19, "all 19 Wave A Aplos commands accounted for");
+    assert_eq!(table.len(), 21, "all 21 Aplos commands accounted for");
 
     for (name, cmd, local_only, portable, server_scoped, is_read, is_ui_read, agent_forbidden) in table {
         assert_eq!(cmd.local_only(), local_only, "{name}.local_only()");
@@ -1186,4 +1296,58 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
     // Representative non-Aplos commands are not agent_forbidden.
     assert!(!Command::Directory.agent_forbidden());
     assert!(!Command::Search("hi".into()).agent_forbidden());
+}
+
+#[test]
+fn ai_provider_model_validation_and_legacy_proposal_compat() {
+    // Older AiProposedAction JSON without `thread_key` deserializes with `thread_key: None`.
+    let legacy_prop: AiProposedAction = serde_json::from_str(
+        r#"{
+            "id": "p-old",
+            "label": "Archive",
+            "detail": "Archive 1 thread",
+            "affected_count": 1,
+            "tainted": false,
+            "action": {"id":"act-1","kind":"archive","slot":"reader_action","label":"Archive"}
+        }"#,
+    )
+    .expect("legacy AiProposedAction parses");
+    assert_eq!(legacy_prop.thread_key, None);
+
+    // Every provider rejects cross-provider model ids and path/query injection.
+    assert!(!AiProviderId::Gemini.model_matches("claude-sonnet-4-5"));
+    assert!(!AiProviderId::Gemini.model_matches("google/gemini-2.5-flash"));
+    assert!(AiProviderId::Gemini.model_matches("gemini-2.5-flash"));
+    assert_eq!(AiProviderId::Gemini.normalize_model("claude-sonnet-4-5", false), "gemini-2.5-flash");
+    assert_eq!(AiProviderId::Gemini.normalize_model("google/gemini-2.5-flash", true), "gemini-2.5-pro");
+
+    assert!(!AiProviderId::Anthropic.model_matches("gemini-2.5-flash"));
+    assert!(!AiProviderId::Anthropic.model_matches("gpt-5"));
+    assert!(AiProviderId::Anthropic.model_matches("claude-sonnet-4-5"));
+    assert_eq!(AiProviderId::Anthropic.normalize_model("gpt-5", true), "claude-sonnet-4-5");
+
+    assert!(!AiProviderId::OpenAi.model_matches("claude-sonnet-4-5"));
+    assert!(!AiProviderId::OpenAi.model_matches("gemini-2.5-flash"));
+    assert!(AiProviderId::OpenAi.model_matches("gpt-5-mini"));
+    assert_eq!(AiProviderId::OpenAi.normalize_model("gemini-2.5-flash", false), "gpt-5-mini");
+
+    assert!(!AiProviderId::OpenRouter.model_matches("gemini-2.5-flash"));
+    assert!(!AiProviderId::OpenRouter.model_matches("claude-sonnet-4-5"));
+    assert!(AiProviderId::OpenRouter.model_matches("google/gemini-2.5-flash"));
+    assert_eq!(AiProviderId::OpenRouter.normalize_model("gemini-2.5-flash", false), "google/gemini-2.5-flash");
+
+    assert!(!AiProviderId::Ollama.model_matches("claude-sonnet-4-5"));
+    assert!(!AiProviderId::Ollama.model_matches("gpt-5"));
+    assert!(!AiProviderId::Ollama.model_matches("gemini-2.5-flash"));
+    assert!(AiProviderId::Ollama.model_matches("llama3.2:latest"));
+    assert!(AiProviderId::Ollama.model_matches("hf.co/bartowski/model:Q4_K_M"));
+
+    assert!(AiProviderId::OpenCode.model_matches(""));
+    assert!(AiProviderId::OpenCode.model_matches("provider/model"));
+
+    for p in AiProviderId::ALL {
+        for injected in ["../foo", "models/../../etc", "foo?key=x", "foo#frag", "bad model", "a\tb", "a\nb"] {
+            assert!(!p.model_matches(injected), "{p:?} must reject {injected:?}");
+        }
+    }
 }

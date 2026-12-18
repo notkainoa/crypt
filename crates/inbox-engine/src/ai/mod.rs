@@ -337,4 +337,453 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    fn triage_run_inbox_demo_catchup_retriage_all_preserves_overrides() {
+        use inbox_api::{HomeSection, SidebarBucket, TriageFeedback, TriageRunMode};
+
+        let prof = TempEngineProfile::new("demo-run-inbox");
+        {
+            let mut st = inbox_store::Store::create(&prof.0, None, true).expect("create store");
+            st.init_credentials().expect("creds");
+            st.init_google().expect("google");
+            st.init_outbox().expect("outbox");
+            st.init_submissions().expect("submissions");
+            st.init_attachments().expect("attachments");
+            st.init_search().expect("search");
+            st.enable_projection(0).expect("projection");
+
+            let disc = inbox_source::Discovery {
+                account: "demo1".into(),
+                name: "Demo".into(),
+                source_kind: "synthetic".into(),
+                identity: inbox_source::Actor {
+                    name: "Jordan Ellis".into(),
+                    endpoint: Some("jordan@fieldnote.example".into()),
+                },
+                mark_hue: 0.5,
+                filing: inbox_source::Filing::Labels,
+                capabilities: vec![(inbox_source::Feature::Archive, inbox_source::Support::Native)],
+                stream: "main".into(),
+                collections: vec![
+                    inbox_source::Collection {
+                        key: "demo1:inbox".into(),
+                        name: "Inbox".into(),
+                        role: inbox_source::Role::Inbox,
+                    },
+                    inbox_source::Collection {
+                        key: "demo1:all".into(),
+                        name: "All Mail".into(),
+                        role: inbox_source::Role::All,
+                    },
+                ],
+                label_colors: vec![],
+            };
+            st.register(&disc).expect("register");
+            let now = inbox_api::LocalClock::now().now_ms;
+            for (conv, entry, subj) in [
+                ("c1", "e1", "Q4 launch review"),
+                ("c2", "e2", "Order receipt #9012"),
+            ] {
+                let page = inbox_source::ChangePage {
+                    changes: vec![
+                        inbox_source::Change::Conversation(inbox_source::Conversation {
+                            key: conv.into(),
+                            title: subj.into(),
+                            last_ms: now - 10_000,
+                            category: "People".into(),
+                            team: false,
+                        }),
+                        inbox_source::Change::Entry(inbox_source::Entry {
+                            size_estimate: None,
+                            key: entry.into(),
+                            conversation: conv.into(),
+                            author: inbox_source::Actor {
+                                name: "Maya".into(),
+                                endpoint: Some("maya@acme.com".into()),
+                            },
+                            to: vec![],
+                            cc: vec![],
+                            date_ms: now - 10_000,
+                            preview: subj.into(),
+                            unread: true,
+                            starred: false,
+                            collections: vec!["demo1:inbox".into(), "demo1:all".into()],
+                            parts: vec![],
+                            quoted: None,
+                            invite: None,
+                        }),
+                    ],
+                    end: inbox_source::PageEnd::Complete("1".into()),
+                };
+                st.ingest("demo1", "main", page).expect("ingest");
+            }
+            st.checkpoint().expect("checkpoint");
+        }
+
+        let mut opts = Options::new(prof.0.clone());
+        opts.fixture = true;
+        opts.automatic_sync = false;
+        opts.demo = false;
+        opts.prefetch = false;
+        opts.network_path = inbox_api::NetworkPath::Offline;
+
+        let mut engine = Engine::start(opts, || {}).expect("engine start");
+        let ready_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(Instant::now() < ready_deadline);
+            match engine.try_event() {
+                Some(Event::Ready) => break,
+                Some(Event::StartupFailed(f)) => panic!("startup failed: {f:?}"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+
+        let ask = |e: &mut Engine, cmd: Command| -> Answer {
+            let id = e.submit(cmd).expect("submit");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "command timed out");
+                match e.try_event() {
+                    Some(Event::Reply { id: rid, result }) if rid == id => {
+                        return result.expect("ok");
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+
+        // 1. First CatchUp triages both untriaged synthetic threads in demo mode.
+        let Answer::TriageRun(r1) = ask(
+            &mut engine,
+            Command::TriageRunInbox {
+                mode: TriageRunMode::CatchUp,
+            },
+        ) else {
+            panic!("expected TriageRun");
+        };
+        assert!(r1.demo);
+        assert!(!r1.already_running);
+        assert_eq!(r1.enqueued, 2);
+        assert_eq!(r1.skipped, 0);
+        assert!(r1.summary.as_deref().is_some_and(|s| s.contains("Caught up 2 threads")));
+
+        // 2. Second CatchUp skips both already-triaged threads.
+        let Answer::TriageRun(r2) = ask(
+            &mut engine,
+            Command::TriageRunInbox {
+                mode: TriageRunMode::CatchUp,
+            },
+        ) else {
+            panic!("expected TriageRun");
+        };
+        assert!(r2.demo);
+        assert_eq!(r2.enqueued, 0);
+        assert_eq!(r2.skipped, 2);
+        assert!(r2.summary.as_deref().is_some_and(|s| s.contains("already triaged")));
+
+        // 3. Apply a user override on c1, then RetriageAll — override must be preserved!
+        let _ = ask(
+            &mut engine,
+            Command::TriageFeedback(TriageFeedback {
+                thread_key: Key::new("demo1", "c1"),
+                bucket: Some(SidebarBucket::Home),
+                section: Some(HomeSection::WaitingOn),
+                treatment: None,
+                remember_sender: false,
+            }),
+        );
+        let Answer::TriageRun(r3) = ask(
+            &mut engine,
+            Command::TriageRunInbox {
+                mode: TriageRunMode::RetriageAll,
+            },
+        ) else {
+            panic!("expected TriageRun");
+        };
+        assert!(r3.demo);
+        assert_eq!(r3.enqueued, 2);
+        assert!(r3.summary.as_deref().is_some_and(|s| s.contains("Re-triaged 2 threads")));
+
+        let Answer::TriageStatus(st) = ask(&mut engine, Command::TriageStatus) else {
+            panic!("expected TriageStatus");
+        };
+        assert_eq!(st.total_count, 2);
+        assert_eq!(st.triaged_count, 2);
+        assert_eq!(st.untriaged_count, 0);
+        assert!(st.last_run_summary.is_some());
+
+        // Verify user override survived RetriageAll.
+        let Answer::Reader(page) = ask(
+            &mut engine,
+            Command::Reader {
+                key: Key::new("demo1", "c1"),
+                after: None,
+            },
+        ) else {
+            panic!("expected Reader");
+        };
+        let triage = page.triage.expect("triage present");
+        assert_eq!(triage.row.section, Some(HomeSection::WaitingOn));
+        assert_eq!(triage.row.decided_by, inbox_api::DecidedBy::User);
+    }
+
+    #[test]
+    fn live_triage_single_flight_coalescing_and_model_cache_lifecycle() {
+        use inbox_api::{AiModelsSource, TriageRunMode};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Spin up a lightweight loopback mock HTTP server serving both Ollama `/api/tags` and
+        // `/v1/chat/completions` (with a slight delay on chat completions so single-flight is exercised).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let tag_hits = Arc::new(AtomicUsize::new(0));
+        let tag_hits_srv = tag_hits.clone();
+        let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv_bg = stop_srv.clone();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_srv_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let mut buf = [0u8; 8192];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if first.contains("/api/tags") {
+                            tag_hits_srv.fetch_add(1, Ordering::Relaxed);
+                            let body = r#"{"models":[{"name":"llama3.2:latest","modified_at":"2025-11-10T00:00:00Z"}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes());
+                        } else {
+                            // Slow completion response to test single-flight coalescing.
+                            std::thread::sleep(Duration::from_millis(350));
+                            let body = r#"{"model":"llama3.2:latest","choices":[{"message":{"content":"{\"results\":[{\"id\":\"1\",\"job\":\"ask\",\"alt_job\":null,\"sure\":true,\"confidence\":0.92,\"waiting\":false,\"injection\":false,\"why\":\"Asks for confirmation\",\"short\":\"Confirm launch plan\",\"facts\":{},\"open_questions\":[],\"settled\":[],\"action\":null}]}"}}],"usage":{"prompt_tokens":50,"completion_tokens":20}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let prof = TempEngineProfile::new("live-single-flight");
+        {
+            let mut st = inbox_store::Store::create(&prof.0, None, true).expect("create store");
+            st.init_credentials().expect("creds");
+            st.init_google().expect("google");
+            st.init_outbox().expect("outbox");
+            st.init_submissions().expect("submissions");
+            st.init_attachments().expect("attachments");
+            st.init_search().expect("search");
+            st.enable_projection(0).expect("projection");
+
+            // Use a non-synthetic source_kind so live mode triggers (not demo shortcut).
+            let disc = inbox_source::Discovery {
+                account: "acct-live".into(),
+                name: "Work".into(),
+                source_kind: "imap".into(),
+                identity: inbox_source::Actor {
+                    name: "Jordan Ellis".into(),
+                    endpoint: Some("jordan@work.example".into()),
+                },
+                mark_hue: 0.5,
+                filing: inbox_source::Filing::Folders,
+                capabilities: vec![(inbox_source::Feature::Archive, inbox_source::Support::Native)],
+                stream: "main".into(),
+                collections: vec![
+                    inbox_source::Collection {
+                        key: "acct-live:inbox".into(),
+                        name: "Inbox".into(),
+                        role: inbox_source::Role::Inbox,
+                    },
+                    inbox_source::Collection {
+                        key: "acct-live:all".into(),
+                        name: "All Mail".into(),
+                        role: inbox_source::Role::All,
+                    },
+                ],
+                label_colors: vec![],
+            };
+            st.register(&disc).expect("register");
+            let now = inbox_api::LocalClock::now().now_ms;
+            let body = "Could you review the launch checklist before Friday?";
+            let page = inbox_source::ChangePage {
+                changes: vec![
+                    inbox_source::Change::Conversation(inbox_source::Conversation {
+                        key: "c1".into(),
+                        title: "Launch checklist".into(),
+                        last_ms: now - 5_000,
+                        category: "People".into(),
+                        team: false,
+                    }),
+                    inbox_source::Change::Entry(inbox_source::Entry {
+                        size_estimate: None,
+                        key: "e1".into(),
+                        conversation: "c1".into(),
+                        author: inbox_source::Actor {
+                            name: "Alex".into(),
+                            endpoint: Some("alex@work.example".into()),
+                        },
+                        to: vec![],
+                        cc: vec![],
+                        date_ms: now - 5_000,
+                        preview: body.into(),
+                        unread: true,
+                        starred: false,
+                        collections: vec!["acct-live:inbox".into(), "acct-live:all".into()],
+                        parts: vec![],
+                        quoted: None,
+                        invite: None,
+                    }),
+                ],
+                end: inbox_source::PageEnd::Complete("1".into()),
+            };
+            st.ingest("acct-live", "main", page).expect("ingest");
+            st.checkpoint().expect("checkpoint");
+        }
+
+        let mut opts = Options::new(prof.0.clone());
+        opts.fixture = true;
+        opts.automatic_sync = false;
+        opts.demo = false;
+        opts.prefetch = false;
+        opts.network_path = inbox_api::NetworkPath::Unmetered;
+
+        let mut engine = Engine::start(opts, || {}).expect("engine start");
+        let ready_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(Instant::now() < ready_deadline);
+            match engine.try_event() {
+                Some(Event::Ready) => break,
+                Some(Event::StartupFailed(f)) => panic!("startup failed: {f:?}"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+
+        let ask = |e: &mut Engine, cmd: Command| -> Answer {
+            let id = e.submit(cmd).expect("submit");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "command timed out");
+                match e.try_event() {
+                    Some(Event::Reply { id: rid, result }) if rid == id => {
+                        return result.expect("ok");
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+
+        // Configure Ollama pointing at our loopback mock server (auto_triage off first to control run).
+        let _ = ask(
+            &mut engine,
+            Command::AiConfigSet(AiConfigPatch {
+                provider: Some(AiProviderId::Ollama),
+                triage_model: Some("llama3.2:latest".into()),
+                custom_base_url: Some(format!("http://{addr}")),
+                auto_triage: Some(false),
+                ..AiConfigPatch::default()
+            }),
+        );
+
+        // 1. Live AiFetchModels -> Live, second call -> Cached (zero extra HTTP hit),
+        //    force_refresh -> Live (extra HTTP hit), base_url change invalidates cache.
+        let Answer::AiModels(m1) = ask(
+            &mut engine,
+            Command::AiFetchModels {
+                provider: AiProviderId::Ollama,
+                force_refresh: false,
+            },
+        ) else {
+            panic!("expected AiModels");
+        };
+        assert_eq!(m1.source, AiModelsSource::Live);
+        assert_eq!(m1.models.len(), 1);
+        assert_eq!(m1.models[0].id, "llama3.2:latest");
+        assert_eq!(tag_hits.load(Ordering::Relaxed), 1);
+
+        let Answer::AiModels(m2) = ask(
+            &mut engine,
+            Command::AiFetchModels {
+                provider: AiProviderId::Ollama,
+                force_refresh: false,
+            },
+        ) else {
+            panic!("expected AiModels");
+        };
+        assert_eq!(m2.source, AiModelsSource::Cached);
+        assert_eq!(tag_hits.load(Ordering::Relaxed), 1, "cache hit must not hit network");
+
+        let Answer::AiModels(m3) = ask(
+            &mut engine,
+            Command::AiFetchModels {
+                provider: AiProviderId::Ollama,
+                force_refresh: true,
+            },
+        ) else {
+            panic!("expected AiModels");
+        };
+        assert_eq!(m3.source, AiModelsSource::Live);
+        assert_eq!(tag_hits.load(Ordering::Relaxed), 2);
+
+        // 2. Live TriageRunInbox single-flight coalescing: first starts, immediate second coalesces!
+        let Answer::TriageRun(run1) = ask(
+            &mut engine,
+            Command::TriageRunInbox {
+                mode: TriageRunMode::RetriageAll,
+            },
+        ) else {
+            panic!("expected TriageRun");
+        };
+        assert!(!run1.demo);
+        assert!(!run1.already_running);
+        assert_eq!(run1.enqueued, 1);
+
+        let Answer::TriageRun(run2) = ask(
+            &mut engine,
+            Command::TriageRunInbox {
+                mode: TriageRunMode::RetriageAll,
+            },
+        ) else {
+            panic!("expected TriageRun");
+        };
+        assert!(run2.already_running, "duplicate RetriageAll must coalesce cleanly");
+        assert_eq!(run2.enqueued, 0);
+
+        // Wait for live triage to settle and verify enriched status.
+        let settle_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let Answer::TriageStatus(st) = ask(&mut engine, Command::TriageStatus) else {
+                panic!("expected TriageStatus");
+            };
+            if !st.active && st.triaged_count >= 1 && st.pending_count == 0 {
+                assert!(st.last_run_summary.is_some());
+                break;
+            }
+            assert!(Instant::now() < settle_deadline, "live triage did not settle: {st:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
+    }
 }

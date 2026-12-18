@@ -1250,6 +1250,7 @@ fn ai_chat_sessions_messages_streaming_settlement_and_cascade_delete() {
         affected_count: 1,
         tainted: false,
         executed: false,
+        thread_key: Some(Key::new("acct1", "c-flight")),
         action: SuggestedAction::new("act-cal", ActionKind::AddToCalendar, ActionSlot::ReaderAction, "Add"),
     }];
     asst_msg.status = AiChatMessageStatus::Done;
