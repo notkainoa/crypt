@@ -482,21 +482,59 @@ fn dispatch_rail_item<S: Host>(s: &mut S, key: &Key, item: &RailItem, tx: &mut T
     );
 }
 
-/// Builds the contextual AI action & quick-reply pill buttons for the unified bottom action bar.
-/// Returns an empty `Vec` when nothing is offered or the inline composer is open.
-pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
-    if *mail.reply() != Reply::Closed {
-        return Vec::new();
+/// Whether plain `1`/`2`/`3` keyboard shortcuts currently belong to the reader's bottom
+/// suggestion rail: Zen mode with an open thread (`!split_on()`), or Split view when the reader
+/// pane holds focus (`Focus::Reader`).
+pub fn reader_shortcuts_active(mail: &Mail) -> bool {
+    match mail.selection() {
+        crate::mail::Selection::Reading { focus, .. } => {
+            !mail.split_on() || *focus == crate::mail::Focus::Reader
+        }
+        _ => false,
     }
-    let Some(key) = mail.open_key().cloned() else {
-        return Vec::new();
-    };
+}
+
+/// Resolves the open thread key and currently visible bottom rail items using the exact same
+/// `Reply::Closed`, `open_key`, `in_summary`, and `can_reply` rules as `buttons()`.
+pub fn visible_items(mail: &Mail) -> Option<(Key, Vec<RailItem>)> {
+    if *mail.reply() != Reply::Closed {
+        return None;
+    }
+    let key = mail.open_key()?.clone();
     let in_summary = crate::parts::thread::summary::is_summary(mail, &key, false);
     let can_reply = mail.directory().rights(&key.account).reply;
     let items = collect_rail_items(mail, &key, in_summary, can_reply);
     if items.is_empty() {
-        return Vec::new();
+        return None;
     }
+    Some((key, items))
+}
+
+/// Triggers the `idx`-th (`0..KEYS.len()`) visible bottom AI suggestion or quick-reply pill using
+/// the exact same `visible_items` order and `dispatch_rail_item` path (optimistic `LOCAL_DONE` /
+/// RSVP double-click guards, `Event::Chip` vs `Event::RunAiAction`) as clicking the pill.
+/// Returns `true` if a pill existed at `idx`.
+pub fn trigger_shortcut<S: Host>(s: &mut S, idx: usize, tx: &mut Tx) -> bool {
+    if idx >= KEYS.len() {
+        return false;
+    }
+    let Some((key, items)) = visible_items(s.mail()) else {
+        return false;
+    };
+    let Some(item) = items.get(idx).cloned() else {
+        return false;
+    };
+    dispatch_rail_item(s, &key, &item, tx);
+    true
+}
+
+/// Builds the contextual AI action & quick-reply pill buttons for the unified bottom action bar.
+/// Returns an empty `Vec` when nothing is offered or the inline composer is open.
+pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
+    let Some((key, items)) = visible_items(mail) else {
+        return Vec::new();
+    };
+    let show_hints = reader_shortcuts_active(mail);
     let i = theme::ink(k.dark);
     let chip_max_w = (crate::parts::thread::pane() - 180.0).clamp(160.0, 260.0);
     let mut out = Vec::with_capacity(items.len());
@@ -505,7 +543,7 @@ pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
         let a = &item.action;
         let btn_key = format!("reply-chip-{n}");
         let tip_text = a.detail.as_deref().unwrap_or(&a.label);
-        let hint = KEYS.get(n).copied();
+        let hint = show_hints.then(|| KEYS.get(n).copied()).flatten();
         let spoken = if item.legacy_chip_idx.is_some() {
             crate::words::chip_label(&a.label)
         } else {
@@ -833,5 +871,446 @@ mod tests {
             false,
         );
         assert_eq!(fallback_full.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["p1"]);
+    }
+
+    struct ChipTestHost {
+        mail: Mail,
+        sent: Vec<Event>,
+    }
+
+    impl Host for ChipTestHost {
+        fn mail(&self) -> &Mail { &self.mail }
+        fn send(&mut self, event: Event, _tx: &mut Tx) { self.sent.push(event); }
+        fn send_quiet(&mut self, event: Event) { self.sent.push(event); }
+        fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+        fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+        fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+        fn mac(&self) -> crate::native::MacState { unreachable!() }
+        fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
+        fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+        fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+        fn remote_back(&mut self) -> bool { false }
+        fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+        fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+        fn html(&self) -> &crate::html::Html { unreachable!() }
+        fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
+        fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+        fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+        fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+        fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+        fn compose_enter(&mut self, _: crate::compose::Field) {}
+        fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+        fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+        fn compose_hide_people(&mut self) {}
+        fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+        fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+        fn compose_toggle(&mut self, _: bool) {}
+        fn compose_show_bcc(&mut self) {}
+        fn compose_keep_this(&mut self) {}
+        fn compose_open_other(&mut self, _: &mut Tx) {}
+        fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+        fn compose_line(&mut self, _: &str) {}
+        fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+        fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+        fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+        fn compose_all_files(&mut self) {}
+        fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+        fn cancel_remove(&mut self) -> bool { false }
+        fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+        fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+        fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+        fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+        fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+        fn compose_moving(&mut self, _: f64) {}
+        fn compose_from_open(&mut self) {}
+        fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+        fn compose_later_open(&mut self, _: bool) {}
+        fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_later_unread(&mut self) {}
+        fn compose_from(&mut self, _: String, _: String) {}
+        fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+        fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+        fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+        fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+        fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+        fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+    }
+
+    fn make_test_mail(key: &Key, triage: inbox_api::ThreadTriage) -> Mail {
+        const NOW_MS: i64 = 1_700_000_000_000;
+        let clock = inbox_core::LocalClock::new(NOW_MS, 0);
+        let mut mail = Mail::new(
+            inbox_core::Settings::default(),
+            clock,
+            &std::collections::HashMap::new(),
+        );
+        let dir = inbox_api::DirectoryPage {
+            repairing: false,
+            network: inbox_api::NetworkPath::default(),
+            download_anyway: false,
+            disk_full: false,
+            damaged: false,
+            repaired: None,
+            failed_sign_in: None,
+            revision: 1,
+            accounts: vec![inbox_api::Account {
+                step_check: None,
+                send_limit: None,
+                trouble: None,
+                google_client: None,
+                google_built_in: false,
+                microsoft_registration: None,
+                server: None,
+                client_adoption: None,
+                old_grant: None,
+                inventory: inbox_api::Inventory::default(),
+                repair: inbox_api::RepairStatus::default(),
+                identities: Vec::new(),
+                identity_facts: Vec::new(),
+                write_rights: inbox_api::WriteRights::default(),
+                backfill: inbox_api::BackfillState::Complete,
+                last_checked_ms: None,
+                info: inbox_api::AccountInfo {
+                    id: key.account.clone(),
+                    name: "Work".into(),
+                    kind: "google".into(),
+                    owner: "Me".into(),
+                    address: Some("me@example.com".into()),
+                    hue: 0.0,
+                    filing: "label".into(),
+                },
+                rights: inbox_api::Capabilities {
+                    can_send: true,
+                    open: true,
+                    mark: inbox_api::Authority::Remote,
+                    star: inbox_api::Authority::Remote,
+                    archive: inbox_api::Authority::Remote,
+                    trash: inbox_api::Authority::Remote,
+                    remote_writes: true,
+                    server: Vec::new(),
+                },
+                sync: inbox_api::SyncState::Idle,
+                last_synced_ms: None,
+                prefetch: inbox_api::PrefetchStatus::default(),
+                pending_changes: 0,
+            }],
+            boxes: Vec::new(),
+            unified: Vec::new(),
+            inbox: inbox_api::Count { total: 1, unread: 1 },
+            provider_inbox: None,
+            provider_starred: None,
+            starred: inbox_api::Count::default(),
+        };
+        mail.engine_ready();
+        let _ = mail.answer(crate::mail::Req::Directory, Ok(inbox_api::Answer::Directory(dir)), 0.0);
+
+        let summary = inbox_api::Summary {
+            key: key.clone(),
+            facts: inbox_api::Card {
+                account: key.account.clone(),
+                id: key.id.clone(),
+                subject: "Weekend plans?".into(),
+                sender: "Alex".into(),
+                sender_address: Some("alex@example.com".into()),
+                preview: "Cinema or long lunch?".into(),
+                date: NOW_MS - 60_000,
+                unread: true,
+                unread_count: 1,
+                messages: 1,
+                starred: false,
+                attachment: false,
+                draft: false,
+                invite: false,
+                team: false,
+                category: String::new(),
+                basis: String::new(),
+                arrived_at: None,
+            },
+            participants: "Alex".into(),
+            people: Vec::new(),
+            lead: "Alex".into(),
+            mailboxes: vec!["inbox".into()],
+            fresh: true,
+            impostor: None,
+            signin: None,
+            pinned: false,
+            watched: false,
+            reply_all: false,
+            triage: Some(triage.row.clone()),
+        };
+        if let Some(view_req) = mail
+            .pump()
+            .into_iter()
+            .find(|r| matches!(r, crate::mail::Req::View { .. }))
+        {
+            let page = inbox_api::ListPage {
+                first_ordinal: 0,
+                first_conversation: 0,
+                revision: 1,
+                epoch: 1,
+                clock,
+                title: "Needs you".into(),
+                rows_total: 1,
+                count: inbox_api::Count { total: 1, unread: 1 },
+                rows: vec![inbox_api::Row::Thread(summary)],
+                next: None,
+                sections: vec![
+                    inbox_api::Section {
+                        id: inbox_core::views::HOME_NEEDS_YOU,
+                        name: "Needs you",
+                        count: inbox_api::Count { total: 1, unread: 1 },
+                    },
+                    inbox_api::Section {
+                        id: inbox_core::views::HOME_UPDATES,
+                        name: "Updates",
+                        count: inbox_api::Count::default(),
+                    },
+                ],
+                tabs: Vec::new(),
+                active_tab: Some(inbox_core::views::HOME_NEEDS_YOU),
+            };
+            let _ = mail.answer(view_req, Ok(inbox_api::Answer::View(page)), 0.0);
+        }
+
+        let header = inbox_api::Header {
+            automated: None,
+            images_allowed: false,
+            unsubscribe: None,
+            problem: None,
+            arrived_at: None,
+            starred: false,
+            size_estimate: None,
+            unread: true,
+            parts: Vec::new(),
+            mailboxes: Vec::new(),
+            id: "msg-1".into(),
+            date: NOW_MS - 60_000,
+            from: inbox_api::mail::Person {
+                name: "Alex".into(),
+                address: Some("alex@example.com".into()),
+            },
+            to: vec![inbox_api::mail::Person {
+                name: "Me".into(),
+                address: Some("me@example.com".into()),
+            }],
+            cc: Vec::new(),
+            preview: "Cinema or long lunch?".into(),
+            quoted: None,
+            invite: None,
+            attachments: Vec::new(),
+            mime: None,
+            fetchable: true,
+            text: Some("Cinema or long lunch?".into()),
+            clipped: false,
+        };
+        let reader_page = inbox_api::ReaderPage {
+            earlier: None,
+            failure: None,
+            failed: 0,
+            ready: 1,
+            start: None,
+            focus: None,
+            key: key.clone(),
+            title: "Weekend plans?".into(),
+            revision: 1,
+            total: 1,
+            messages: vec![inbox_api::ReaderMessage {
+                text_cut: None,
+                from_raw: "Alex <alex@example.com>".into(),
+                headers: inbox_api::MessageHeaders::default(),
+                text: inbox_api::TextState::Here,
+                from_me: false,
+                header,
+                content: inbox_api::ContentState::Loaded,
+                markup: Vec::new(),
+                authenticated_domain: None,
+                impostor: None,
+            }],
+            next: None,
+            triage: Some(triage),
+        };
+        let _ = mail.step(Event::Activate(crate::mail::Item::Thread(key.clone())), 0.5);
+        let _ = mail.answer(
+            crate::mail::Req::Reader { key: key.clone(), after: None },
+            Ok(inbox_api::Answer::Reader(reader_page)),
+            1.0,
+        );
+        mail
+    }
+
+    #[test]
+    fn trigger_shortcut_dispatches_ai_actions_and_quick_replies_in_visible_order() {
+        let key = Key::new("acct-ai-shortcuts", "thread-ai-1");
+        let mut triage = inbox_api::ThreadTriage::default();
+        // Archive is deduped against the permanent Done button; PayInvoice stays at index 0.
+        let archive = SuggestedAction::new("dup-arch", ActionKind::Archive, ActionSlot::ReaderAction, "Done");
+        let mut pay = SuggestedAction::new("act-pay", ActionKind::PayInvoice, ActionSlot::ReaderAction, "Pay $42");
+        pay.url = Some("https://checkout.stripe.com/c/pay/cs_test_123".into());
+        let mut qr1 = SuggestedAction::new("qr-1", ActionKind::QuickReply, ActionSlot::QuickReply, "Cinema sounds great");
+        qr1.draft_body = Some("Cinema sounds great, see you there!".into());
+        let mut qr2 = SuggestedAction::new("qr-2", ActionKind::QuickReply, ActionSlot::QuickReply, "Long lunch");
+        qr2.draft_body = Some("Let's do a long lunch instead.".into());
+        triage.reader_actions = vec![archive, pay.clone()];
+        triage.quick_replies = vec![qr1.clone(), qr2.clone()];
+
+        let mail = make_test_mail(&key, triage);
+        let (vis_key, items) = visible_items(&mail).expect("rail items should be visible");
+        assert_eq!(vis_key, key);
+        assert_eq!(
+            items.iter().map(|i| i.action.id.as_str()).collect::<Vec<_>>(),
+            ["act-pay", "qr-1", "qr-2"]
+        );
+
+        // Command table stays aligned with visible_items for 1/2/3 shortcuts.
+        assert_eq!(
+            mail.event_for_key(inbox_core::Hotkey::plain(inbox_core::Key::Char('1'))),
+            Some(Event::RunAiAction { key: key.clone(), action: pay.clone() })
+        );
+        assert_eq!(
+            mail.event_for_key(inbox_core::Hotkey::plain(inbox_core::Key::Char('2'))),
+            Some(Event::RunAiAction { key: key.clone(), action: qr1.clone() })
+        );
+        assert_eq!(
+            mail.event_for_key(inbox_core::Hotkey::plain(inbox_core::Key::Char('3'))),
+            Some(Event::RunAiAction { key: key.clone(), action: qr2.clone() })
+        );
+
+        let mut host = ChipTestHost { mail, sent: Vec::new() };
+        let mut tx = rune::Tx::default();
+
+        assert!(trigger_shortcut(&mut host, 0, &mut tx));
+        assert!(trigger_shortcut(&mut host, 1, &mut tx));
+        assert!(trigger_shortcut(&mut host, 2, &mut tx));
+        assert!(!trigger_shortcut(&mut host, 3, &mut tx));
+
+        assert_eq!(
+            host.sent,
+            vec![
+                Event::RunAiAction { key: key.clone(), action: pay },
+                Event::RunAiAction { key: key.clone(), action: qr1 },
+                Event::RunAiAction { key: key.clone(), action: qr2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn trigger_shortcut_dispatches_legacy_chips_and_guards_local_done_and_open_reply() {
+        let key = Key::new("acct-legacy-shortcuts", "thread-legacy-1");
+        let mut triage = inbox_api::ThreadTriage::default();
+        let mut open_link = SuggestedAction::new("act-open", ActionKind::OpenLink, ActionSlot::ReaderAction, "Open doc");
+        open_link.url = Some("https://docs.example.com/spec".into());
+        triage.reader_actions = vec![open_link.clone()];
+
+        let mut mail = make_test_mail(&key, triage);
+        // Supply legacy OpenCode reply chips (no triage quick_replies exist, so they follow reader_actions).
+        assert_eq!(mail.chips_to_ask(), Some(key.clone()));
+        mail.chips_asked(Some(42));
+        mail.chips_answer(42, "msg-1", vec!["Sounds good!".into(), "Let's do Friday".into()]);
+
+        let (_, before) = visible_items(&mail).expect("rail items should include OpenLink + legacy chips");
+        assert_eq!(before.len(), 3);
+        assert_eq!(before[0].legacy_chip_idx, None);
+        assert_eq!(before[1].legacy_chip_idx, Some(0));
+        assert_eq!(before[2].legacy_chip_idx, Some(1));
+
+        let mut host = ChipTestHost { mail, sent: Vec::new() };
+        let mut tx = rune::Tx::default();
+
+        // Triggering pill 0 (`OpenLink`) dispatches `RunAiAction` and marks it locally done.
+        assert!(trigger_shortcut(&mut host, 0, &mut tx));
+        assert_eq!(
+            host.sent,
+            vec![Event::RunAiAction { key: key.clone(), action: open_link }]
+        );
+        host.sent.clear();
+
+        // Now legacy chips shift into slots 0 and 1, and slot 2 is empty.
+        assert!(trigger_shortcut(&mut host, 0, &mut tx));
+        assert!(trigger_shortcut(&mut host, 1, &mut tx));
+        assert!(!trigger_shortcut(&mut host, 2, &mut tx));
+        assert_eq!(host.sent, vec![Event::Chip(0), Event::Chip(1)]);
+
+        // Opening inline reply hides all bottom pills and disables shortcuts.
+        let _ = host.mail.step(Event::OpenReply, 2.0);
+        assert!(visible_items(&host.mail).is_none());
+        assert!(!trigger_shortcut(&mut host, 0, &mut tx));
+    }
+
+    #[test]
+    fn number_key_routing_distinguishes_reader_from_list_and_split_focus() {
+        use crate::app::{NumberKeyTarget, route_number_key};
+
+        let key = Key::new("acct-route", "thread-route-1");
+        let mut triage = inbox_api::ThreadTriage::default();
+        triage.quick_replies = vec![SuggestedAction::new(
+            "qr-route",
+            ActionKind::QuickReply,
+            ActionSlot::QuickReply,
+            "Sounds good",
+        )];
+
+        let mut mail = make_test_mail(&key, triage);
+
+        // 1. Zen reader (thread open, `!split_on()`): `1`–`5` belong to reader (1..3 trigger pills,
+        //    4..5 / missing pills stay quietly in reader without kicking user out to another tab).
+        mail.set_split_wide(false);
+        assert!(reader_shortcuts_active(&mail));
+        for idx in 0..5 {
+            assert_eq!(route_number_key(&mail, idx), NumberKeyTarget::ReaderPill(idx));
+        }
+
+        // 2. Mid-`G` navigation chord (`G 1..5`): jumps Home tabs even while reading.
+        mail.set_key_repeat(false, 1.5);
+        let _ = mail.step(Event::GoNext, 1.5);
+        assert!(mail.going());
+        for idx in 0..5 {
+            assert_eq!(route_number_key(&mail, idx), NumberKeyTarget::HomeTab(idx));
+        }
+        let _ = mail.step(Event::Go('\0'), 1.6);
+
+        // 3. Zen inbox list (`Event::Back` -> `Selection::Cursor`): `1`–`5` switch Home tabs.
+        let _ = mail.step(Event::Back, 2.0);
+        assert!(!reader_shortcuts_active(&mail));
+        for idx in 0..5 {
+            assert_eq!(route_number_key(&mail, idx), NumberKeyTarget::HomeTab(idx));
+        }
+
+        // 4. Split view (`set_split_wide(true)`):
+        //    - Clicking a row (`SplitShow` -> `Selection::Cursor`): list keeps focus -> Home tabs.
+        mail.set_split_wide(true);
+        let _ = mail.step(Event::SplitShow(key.clone()), 3.0);
+        assert!(!reader_shortcuts_active(&mail));
+        for idx in 0..5 {
+            assert_eq!(route_number_key(&mail, idx), NumberKeyTarget::HomeTab(idx));
+        }
+
+        //    - Pressing Enter (`OpenCursor` -> `Selection::Reading { focus: Focus::Reader }`):
+        //      reader holds focus -> `1`–`3` trigger reader pills.
+        let _ = mail.step(Event::OpenCursor, 3.5);
+        assert!(reader_shortcuts_active(&mail));
+        for idx in 0..3 {
+            assert_eq!(route_number_key(&mail, idx), NumberKeyTarget::ReaderPill(idx));
+        }
+
+        //    - Moving focus back to list (`FocusList` -> `Selection::Reading { focus: Focus::List }`):
+        //      list owns `1`–`5` Home tabs again, and `commands` drops `1`–`3` bindings from pills.
+        let _ = mail.step(Event::FocusList, 4.0);
+        assert!(!reader_shortcuts_active(&mail));
+        assert_eq!(route_number_key(&mail, 0), NumberKeyTarget::HomeTab(0));
+        assert_eq!(
+            mail.event_for_key(inbox_core::Hotkey::plain(inbox_core::Key::Char('1'))),
+            None
+        );
     }
 }

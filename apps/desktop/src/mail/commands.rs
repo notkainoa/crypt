@@ -341,11 +341,33 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                     out.push(cmd(Conversation, w::REPLY_ALL, Event::Compose(crate::compose::Mode::ReplyAll), if matches!(s.selection(), Selection::Reading { .. }) && *s.reply() == Reply::Closed { let mut v = vec![Hotkey::plain(Key::Enter)]; v.extend(kb("reply_all")); v } else { kb("reply_all") }));
                     out.push(cmd(Conversation, w::FORWARD, Event::Compose(crate::compose::Mode::Forward), kb("forward")));
                     out.push(cmd(Conversation, w::WRITE_DRAFT, Event::Write(crate::write::Act::Start), WRITE));
-                    for (n, words) in s.chips().iter().enumerate().take(CHIPS.len()) {
-                        out.push(cmd(Conversation, w::chip_label(words), Event::Chip(n), CHIPS[n]));
-                    }
                     if crate::native::forward_attachment::target(s).is_some() {
                         out.push(cmd(Conversation, w::FORWARD_ATTACHMENT, Event::ForwardAttachment, NO_KEYS));
+                    }
+                }
+                if !s.picking()
+                    && let Some((rail_key, items)) = crate::parts::chips::visible_items(s)
+                    && rail_key == key
+                {
+                    let reader_keys = crate::parts::chips::reader_shortcuts_active(s);
+                    for (n, item) in items.into_iter().enumerate() {
+                        let keys = if reader_keys {
+                            CHIPS.get(n).copied().unwrap_or(NO_KEYS)
+                        } else {
+                            NO_KEYS
+                        };
+                        let (label, event) = if let Some(idx) = item.legacy_chip_idx {
+                            (w::chip_label(&item.action.label), Event::Chip(idx))
+                        } else {
+                            (
+                                item.action.label.clone(),
+                                Event::RunAiAction {
+                                    key: rail_key.clone(),
+                                    action: item.action,
+                                },
+                            )
+                        };
+                        out.push(cmd(Conversation, label, event, keys));
                     }
                 }
                 // An account that can't change its mail (IMAP and Microsoft until the engine's
@@ -948,7 +970,7 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
         line(w::FOLD, one(&kb("fold_message"))),
         line("Show or fold all messages", one(&kb("all_messages"))),
         line(w::WRITE_DRAFT, one(WRITE)),
-        line("Suggested replies", chips),
+        line("Suggested actions & replies", chips),
     ]));
     out.push(("Reading", vec![
         line("Next or previous message", pair(&kb("next_message"), &kb("previous_message"))),
@@ -1431,6 +1453,7 @@ fn alias(event: &Event) -> &'static str {
         Event::ToggleSwitcher => "folders switch mailbox sidebar menu drawer labels",
         Event::Write(_) => "ai write reply compose opencode help",
         Event::Chip(_) => "quick short reply",
+        Event::RunAiAction { .. } => "suggested action quick reply ai",
         Event::Snippet(_) => "snippet canned saved reply template",
         Event::Rule(super::rules::Act::New(_)) => "rule rules autopilot filter automate automation when if",
         Event::Split(_) => "tab split saved search filter tab",

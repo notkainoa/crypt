@@ -5462,6 +5462,20 @@ impl Host for App {
             }
         }
         // Aplos AI events handled directly on App (Unified Sidebar, suggested actions).
+        if let Some(index) = match &event {
+            Event::CommandRun => match self.mail.overlay() {
+                Overlay::Commands { active, .. } => Some(*active),
+                _ => None,
+            },
+            Event::CommandPick(i) => Some(*i),
+            _ => None,
+        } && let Some(cmd) = self.mail.filtered_commands().into_iter().nth(index)
+            && let Event::RunAiAction { key, action } = cmd.event
+        {
+            self.send(Event::CloseOverlay, tx);
+            self.send(Event::RunAiAction { key, action }, tx);
+            return;
+        }
         match event {
             Event::OpenUnifiedSearch => {
                 self.open_unified_search(tx);
@@ -7260,6 +7274,30 @@ pub(crate) fn on_modifiers(_s: &mut App, mods: rune::Mods, tx: &mut Tx) {
     }
 }
 
+/// Where a plain `1`–`5` key press routes when `Holder::App` is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NumberKeyTarget {
+    /// Trigger the `idx`-th contextual bottom reader pill (if `idx < parts::chips::KEYS.len()`),
+    /// staying quietly in the reader when no pill sits at `idx`.
+    ReaderPill(usize),
+    /// Switch to the `idx`-th Home tab (Needs you, Updates, New people, Waiting on, Sign-ins).
+    HomeTab(usize),
+    /// Do not intercept (e.g. search results list while not reading a thread).
+    PassThrough,
+}
+
+/// Decides whether a plain `1`–`5` digit (`idx = 0..=4`) targets the open reader's bottom
+/// suggestion pills or Home tabs.
+pub(crate) fn route_number_key(mail: &crate::mail::Mail, idx: usize) -> NumberKeyTarget {
+    if !mail.going() && crate::parts::chips::reader_shortcuts_active(mail) {
+        NumberKeyTarget::ReaderPill(idx)
+    } else if mail.finder().is_none() {
+        NumberKeyTarget::HomeTab(idx)
+    } else {
+        NumberKeyTarget::PassThrough
+    }
+}
+
 /// Keys the focused control passed on, or every key while nothing has focus.
 pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The key that just opened a field doesn't type into it (4N7, 4B2): held, or pressed twice.
@@ -7470,56 +7508,77 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    // 1–4 Home tabs (Needs you, Updates, New people, Waiting on) from List or Reader when not
-    // typing in any text input, overlay, composer, search, or sidebar (also handles G 1..4).
+    // Plain 1–5 digits when not typing in any text input, overlay, composer, or sidebar:
+    // - While actively reading a conversation (Zen reader, or Split view with Reader focus) and
+    //   not mid-`G` chord: `1`–`3` trigger the visible bottom AI action / quick-reply pills via
+    //   `parts::chips::trigger_shortcut`, and `1`–`5` stay quietly in the reader if no pill sits
+    //   at that index (never accidentally kicking the user out to another Home tab).
+    // - Otherwise (inbox list, Split view with List focus, or `G 1..5`): `1`–`5` switch Home tabs
+    //   (Needs you, Updates, New people, Waiting on, Sign-ins).
     if !typing(tx)
         && matches!(holder(s, tx), Holder::App)
         && *s.mail.overlay() == Overlay::None
         && !s.mail.sender_overlay()
         && s.composer.draft.is_none()
         && *s.mail.reply() == crate::mail::Reply::Closed
-        && s.mail.finder().is_none()
         && s.mail.browse_place().is_none()
         && !ev.mods.cmd
         && !ev.mods.ctrl
         && !ev.mods.alt
         && !ev.mods.shift
         && let rune::Key::Text(t) = &ev.key
-        && let Some(idx) = match t.as_str() {
-            "1" => Some(0usize),
-            "2" => Some(1),
-            "3" => Some(2),
-            "4" => Some(3),
-            "5" => Some(4),
+        && let Some((digit, idx)) = match t.as_str() {
+            "1" => Some(('1', 0usize)),
+            "2" => Some(('2', 1)),
+            "3" => Some(('3', 2)),
+            "4" => Some(('4', 3)),
+            "5" => Some(('5', 4)),
             _ => None,
         }
     {
-        if tx.key_repeat() {
-            return true;
-        }
-        if s.mail.going() {
-            s.send(Event::Go('\0'), tx);
-        }
-        let target_tab = if idx == 4 {
-            (!s.mail.signins().is_empty()).then_some(crate::mail::signin::HOME_SIGNINS)
-        } else if s.mail.settings().ai_home_sorting {
-            inbox_core::views::HOME_SECTIONS.get(idx).copied()
-        } else if idx == 0 {
-            Some(inbox_core::views::HOME_NEEDS_YOU)
-        } else {
-            None
-        };
-        if let Some(tab) = target_tab {
-            crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::TopTabs);
-            let same_tab = s.mail.splits_here() && s.mail.page() == format!("split-{tab}");
-            if same_tab && matches!(s.mail.selection(), crate::mail::Selection::Reading { .. }) {
-                s.send(Event::Back, tx);
-            } else {
-                s.send(Event::SetTab(tab), tx);
+        match route_number_key(&s.mail, idx) {
+            NumberKeyTarget::ReaderPill(pill_idx) => {
+                if tx.key_repeat() {
+                    return true;
+                }
+                if pill_idx < crate::parts::chips::KEYS.len()
+                    && crate::parts::chips::trigger_shortcut(s, pill_idx, tx)
+                    && s.wanted_field().is_some()
+                {
+                    s.opener = Some((digit, false));
+                }
+                return true;
             }
-            tx.focus_when_shown(list::KEY, false);
+            NumberKeyTarget::HomeTab(tab_idx) => {
+                if tx.key_repeat() {
+                    return true;
+                }
+                if s.mail.going() {
+                    s.send(Event::Go('\0'), tx);
+                }
+                let target_tab = if tab_idx == 4 {
+                    (!s.mail.signins().is_empty()).then_some(crate::mail::signin::HOME_SIGNINS)
+                } else if s.mail.settings().ai_home_sorting {
+                    inbox_core::views::HOME_SECTIONS.get(tab_idx).copied()
+                } else if tab_idx == 0 {
+                    Some(inbox_core::views::HOME_NEEDS_YOU)
+                } else {
+                    None
+                };
+                if let Some(tab) = target_tab {
+                    crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::TopTabs);
+                    let same_tab = s.mail.splits_here() && s.mail.page() == format!("split-{tab}");
+                    if same_tab && matches!(s.mail.selection(), crate::mail::Selection::Reading { .. }) {
+                        s.send(Event::Back, tx);
+                    } else {
+                        s.send(Event::SetTab(tab), tx);
+                    }
+                    tx.focus_when_shown(list::KEY, false);
+                }
+                return true;
+            }
+            NumberKeyTarget::PassThrough => {}
         }
-        return true;
     }
     // V in Reader (when not typing, no modifiers, no overlay, no composer): animated two-card swap
     // Summary <-> Full (preserving S = Star in list & reader, V = Move in list).
