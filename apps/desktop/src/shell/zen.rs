@@ -317,6 +317,18 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
     (b, (f::text_x().max(x + f::target()) - x - f::target()).max(0.0))
 }
 
+/// Leading inset (from the tray's left edge) for the top `list-bar` when showing Home tabs:
+/// - Docked sidebar open (`!has_lead_button`): flush with the main email card's left edge (`0.0`),
+///   while still clearing macOS traffic lights (`lights_lead`) if ever present.
+/// - Collapsed sidebar or drawer mode (`has_lead_button`): aligned with the window's sidebar
+///   button (`(f::dot_x() - f::target() / 2.0).max(lights_lead)`), so it clears macOS traffic
+///   lights and stays locked to `shell/mod.rs`'s floating toggle.
+fn tabs_band_pl(chrome: Chrome, has_lead_button: bool) -> f32 {
+    let (_, top) = head(chrome.height);
+    let lights = if top < 20.0 { lights_lead(chrome) } else { 0.0 };
+    if has_lead_button { (f::dot_x() - f::target() / 2.0).max(lights) } else { lights }
+}
+
 /// The traffic lights' room at the band's start, from the tray's edge (the band is laid out on
 /// the tray's edges, a gutter in from the window's), with air after them.
 pub(super) fn lights_lead(chrome: Chrome) -> f32 {
@@ -677,7 +689,7 @@ pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
 fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
-    let (inner, lead) = band_inner(chrome, a.side == 0.0);
+    let (inner, _) = band_inner(chrome, a.side == 0.0);
     let inner = inner - super::split::tail_wide(s);
     let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0) + sorting_wide(mail);
     // "3 new" after the tabs or the name, with the gap before it.
@@ -685,8 +697,12 @@ fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let chip = if n > 0 && list::scrolled() > 1.0 { 14.0 + 16.0 + 11.0 + 5.0 + wide(&format!("{n} new"), weight(ty::META, 520.0)) } else { 0.0 };
     // The tabs stand where cleanup and the screener don't put their names (parts/clean.rs title).
     if !mail.sender_overlay() && !mail.tabs().is_empty() {
-        let button = if crate::parts::sidebar::docked(mail) && mail.sidebar_pinned() { 0.0 } else { f::target() + 6.0 };
-        return inner - lead - button - tabs_wide(mail) - chip - 12.0 - away;
+        let (_, top) = head(chrome.height);
+        let trail = if top < 20.0 && a.side == 0.0 { caption_trail(chrome) } else { 0.0 };
+        let has_lead_button = !(crate::parts::sidebar::docked(mail) && mail.sidebar_pinned());
+        let tabs_inner = f::width() - tabs_band_pl(chrome, has_lead_button) - trail - super::split::tail_wide(s);
+        let button = if has_lead_button { f::target() + 6.0 } else { 0.0 };
+        return tabs_inner - button - tabs_wide(mail) - chip - 12.0 - away;
     }
     let (_, top) = head(chrome.height);
     let x = (f::dot_x() - f::target() / 2.0).max(if top < 20.0 { lights_lead(chrome) } else { 0.0 });
@@ -730,10 +746,35 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         // nothing in the band runs under the pills at any width (Ryan, 2026-12-02: an account's
         // error ran under them).
         Some(tabs) => {
-            // The tabs at the band's start, just after the sidebar's button (Ryan's reference:
-            // left-aligned, not centred), then what's newly arrived.
-            let start = row().key("band-start").min_w(0.0).shrink().center_y().clip_rounded(0.0).pl(lead).children(lead_button(k, mail).map(|b| turn::lead_slot(b.min_w(0.0)))).child(tabs.ml(6.0)).children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
-            b.child(start).child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden()).child(end)
+            // Align the first Home tab pill flush with the email card's left edge when the
+            // docked sidebar is open (no lead button in the band), and directly past the sidebar
+            // toggle / drawer button (clearing macOS traffic lights) when closed.
+            let (h, top) = head(chrome.height);
+            let trail = if top < 20.0 && a.side == 0.0 { caption_trail(chrome) } else { 0.0 };
+            let lead_btn = lead_button(k, mail);
+            let has_lead_button = lead_btn.is_some();
+            let tabs = if has_lead_button { tabs.ml(6.0) } else { tabs };
+            let tabs_bar = row()
+                .key("list-bar")
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .w_full()
+                .h(h)
+                .pt(top)
+                .pl(tabs_band_pl(chrome, has_lead_button))
+                .pr(trail)
+                .center_y()
+                .window_drag();
+            let start = row()
+                .key("band-start")
+                .min_w(0.0)
+                .shrink()
+                .center_y()
+                .clip_rounded(0.0)
+                .children(lead_btn.map(|b| turn::lead_slot(b.min_w(0.0))))
+                .child(tabs)
+                .children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
+            tabs_bar.child(start).child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden()).child(end)
         }
         // Elsewhere (Sent, a label, cleanup) the place's name opens the drawer, in the glyph's
         // place. Account problems are the drawer's account lines', never the band's.
@@ -1363,6 +1404,30 @@ mod tests {
         let w_pin = tabs_wide_of(&with_pin);
         let expected_extra = TAB_GAP + 2.0 * DIVIDER_PAD + DIVIDER_W + TAB_GAP + tab_wide("VIP", 1);
         assert!((w_pin - w_home - expected_extra).abs() < 0.01);
+    }
+
+    #[test]
+    fn tabs_band_pl_aligns_flush_when_docked_and_clears_traffic_lights_when_closed() {
+        f::set_width(1000.0);
+        f::set_safe([0.0; 4]);
+        f::set_touch(false);
+
+        // 1. Docked sidebar open (`chrome.lights == 0`, no lead button in band): flush with email
+        //    card left edge (`0.0`).
+        let docked_open = Chrome { lights: 0.0, trailing: 0.0, width: 1000.0, height: 820.0 };
+        assert_eq!(tabs_band_pl(docked_open, false), 0.0);
+
+        // 2. Sidebar closed / drawer mode on macOS windowed (`chrome.lights == 78.0`, lead button
+        //    present): clears traffic lights with `LIGHTS_AIR` margin.
+        let mac_closed = Chrome { lights: 78.0, trailing: 0.0, width: 1240.0, height: 820.0 };
+        let expected_lights = lights_lead(mac_closed);
+        assert!(expected_lights >= 78.0, "expected lights_lead to clear macOS traffic lights, got {expected_lights}");
+        assert_eq!(tabs_band_pl(mac_closed, true), expected_lights);
+
+        // 3. Sidebar closed / drawer mode in full screen (`chrome.lights == 0.0`, lead button
+        //    present): matches `shell/mod.rs`'s floating sidebar toggle position.
+        let fullscreen_closed = Chrome { lights: 0.0, trailing: 0.0, width: 1240.0, height: 820.0 };
+        assert_eq!(tabs_band_pl(fullscreen_closed, true), f::dot_x() - f::target() / 2.0);
     }
 
     #[test]
