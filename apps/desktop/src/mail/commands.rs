@@ -1635,6 +1635,10 @@ impl Mail {
                     _ => None,
                 };
             }
+            // Receipts & Records Export & Spend Summary modal: Escape closes it.
+            Overlay::ReceiptsExport => {
+                return (key.key == Key::Escape).then_some(Event::CloseOverlay);
+            }
         }
         // Cleanup, the screener, or suggestions on screen: their keys alone.
         if self.sender_overlay() {

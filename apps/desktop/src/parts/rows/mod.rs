@@ -74,7 +74,7 @@ pub(super) fn avatar_x() -> f32 {
 /// X coordinate (from the list's left edge) where day headings (`Today`, `Yesterday`, etc.) sit:
 /// flush with the circular avatar when avatars are shown, or flush with the row text edge
 /// (`theme::frame::text_x()`) on text-only ledger lists (Receipts & Records).
-pub(super) fn heading_x(avatars: bool) -> f32 {
+pub(crate) fn heading_x(avatars: bool) -> f32 {
     if avatars { avatar_x() } else { theme::frame::text_x() }
 }
 

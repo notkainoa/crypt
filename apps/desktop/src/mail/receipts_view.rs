@@ -2486,6 +2486,7 @@ pub struct ReceiptsState {
     pub collapsed_months: BTreeSet<YearMonth>,
     pub last_copied_key: Option<Key>,
     pub last_copied_until_ms: i64,
+    pub rev: u64,
 }
 
 impl Default for ReceiptsState {
@@ -2498,27 +2499,39 @@ impl Default for ReceiptsState {
             collapsed_months: BTreeSet::new(),
             last_copied_key: None,
             last_copied_until_ms: 0,
+            rev: 0,
         }
     }
 }
 
 impl ReceiptsState {
     pub fn set_filter(&mut self, filter: ReceiptFilter) {
-        self.filter = filter;
+        if self.filter != filter {
+            self.filter = filter;
+            self.rev = self.rev.wrapping_add(1);
+        }
     }
 
     pub fn set_period(&mut self, period: PeriodFilter) {
-        self.period = period;
+        if self.period != period {
+            self.period = period;
+            self.rev = self.rev.wrapping_add(1);
+        }
     }
 
     pub fn set_search_query(&mut self, query: impl Into<String>) {
-        self.search_query = query.into();
+        let next = query.into();
+        if self.search_query != next {
+            self.search_query = next;
+            self.rev = self.rev.wrapping_add(1);
+        }
     }
 
     pub fn toggle_month(&mut self, month: YearMonth) {
         if !self.collapsed_months.remove(&month) {
             self.collapsed_months.insert(month);
         }
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn is_month_collapsed(&self, month: YearMonth) -> bool {
@@ -2528,6 +2541,7 @@ impl ReceiptsState {
     pub fn mark_copied(&mut self, key: Key, now_ms: i64) {
         self.last_copied_key = Some(key);
         self.last_copied_until_ms = now_ms.saturating_add(COPY_FEEDBACK_MS);
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn is_recently_copied(&self, key: &Key, now_ms: i64) -> bool {
@@ -3237,11 +3251,34 @@ pub fn filter_chips_row<S: 'static>(
     strip
 }
 
+/// Extracts deduplicated thread `Summary` rows currently held by `mail.list()`.
+pub fn summaries_from_mail(mail: &crate::mail::Mail) -> Vec<Summary> {
+    mail.list()
+        .held()
+        .iter()
+        .filter_map(|r| match r {
+            inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Renders a quiet collapsible calendar-month group heading showing month name, record count, and
-/// right-aligned tabular currency rollup.
+/// right-aligned tabular currency rollup, aligned to the text-only ledger edge (`avatars = false`).
 pub fn month_group_header<S: 'static>(
     k: &Kit,
     group: &MonthGroup,
+    on_toggle: impl Fn(&mut S, YearMonth, &mut Tx) + 'static,
+) -> El {
+    month_group_header_row(k, group, false, on_toggle)
+}
+
+/// Renders a calendar-month group heading with list rhythm spacing (`first = true` trims the top
+/// margin so the first month sits cleanly at the top of the email tray card).
+pub fn month_group_header_row<S: 'static>(
+    k: &Kit,
+    group: &MonthGroup,
+    first: bool,
     on_toggle: impl Fn(&mut S, YearMonth, &mut Tx) + 'static,
 ) -> El {
     let i = theme::ink(k.dark);
@@ -3261,6 +3298,9 @@ pub fn month_group_header<S: 'static>(
             plural_records(group.record_count)
         )
     };
+    let lead_x = crate::parts::rows::heading_x(false);
+    let trail_x = (f::end() - f::inset()).max(16.0);
+    let top_air = if first { 4.0 } else { 18.0 };
 
     let mut header = row()
         .key(format!("receipts-month-head-{}", month.iso()))
@@ -3269,8 +3309,8 @@ pub fn month_group_header<S: 'static>(
         .expanded(!group.collapsed)
         .w_full()
         .h(28.0)
-        .pl((f::text_x() - f::inset()).max(10.0))
-        .pr(12.0)
+        .pl((lead_x - 16.0).max(12.0))
+        .pr(trail_x)
         .gap(6.0)
         .center_y()
         .radius(depth::row())
@@ -3280,14 +3320,14 @@ pub fn month_group_header<S: 'static>(
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(Cursor::Pointer)
         .child(
-            icon(chevron, 12.0)
+            icon(chevron, 10.0)
                 .color(i.faint)
                 .group_color(i.muted)
                 .a11y_hidden(),
         )
         .child(
             text(group.label.clone())
-                .font(ty::HEADING)
+                .font(TextStyle::new(12.5, 600.0).lh(16.0))
                 .color(i.muted)
                 .group_color(i.text)
                 .a11y_hidden(),
@@ -3303,15 +3343,394 @@ pub fn month_group_header<S: 'static>(
     if !group.totals.is_empty() {
         header = header.child(
             text(totals)
-                .font(weight(ty::META, 600.0))
-                .color(i.muted)
-                .group_color(i.text)
+                .font(TextStyle::new(12.0, 520.0).lh(16.0).features("'tnum' 1"))
+                .color(i.faint)
+                .group_color(i.muted)
                 .a11y_hidden(),
         );
     }
 
     header = header.on_press_tx(move |s: &mut S, tx: &mut Tx| on_toggle(s, month, tx));
-    k.interactive(header)
+    col()
+        .key(format!("receipts-month-wrap-{}", month.iso()))
+        .w_full()
+        .pt(top_air)
+        .pb(2.0)
+        .child(k.interactive(header))
+        .transition(Transition::none())
+}
+
+/// Builds the raised `Export & Spend Summary` modal panel for Receipts & Records:
+/// - Multi-currency spend rollup (overall + current-month callout when viewing all dates)
+/// - Date-range segmented control (`All dates`, current month, previous month, current year)
+/// - Category scope filter chips (`All`, `Invoices`, `Orders`, `Travel`, `Tax/Legal`)
+/// - Per-month spend breakdown rows
+/// - Cancel + `Export CSV (N)` primary action
+pub fn export_modal_panel<S: 'static>(
+    k: &Kit,
+    state: &ReceiptsState,
+    view: &ReceiptsView,
+    on_action: impl Fn(&mut S, ReceiptsUiAction, &mut Tx) + Clone + 'static,
+    on_close: impl Fn(&mut S, &mut Tx) + Clone + 'static,
+) -> El {
+    let i = theme::ink(k.dark);
+    let visible_count = view.records.len();
+    let active_totals = view.totals_display();
+    let period_label = state.period.label(view.current_month);
+
+    // Header
+    let close_head = on_close.clone();
+    let close_btn = k.interactive(
+        row()
+            .key("receipts-export-close")
+            .role("button")
+            .label("Close")
+            .size(26.0, 26.0)
+            .center()
+            .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(Cursor::Pointer)
+            .child(icon(&icons::CLOSE, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| close_head(s, tx)),
+    );
+    let head = row()
+        .key("receipts-export-head")
+        .w_full()
+        .h(52.0)
+        .px(20.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text("Export & Spend Summary")
+                .key("receipts-export-title")
+                .font(weight(ty::ROW, 620.0).lh(20.0))
+                .color(i.text),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .children((!theme::frame::finger()).then(|| crate::parts::keycap::chip(k, "Esc")))
+                .child(close_btn),
+        );
+
+    // Spend summary well
+    let mut spend_well = row()
+        .key("receipts-export-spend-well")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_end()
+        .justify_between()
+        .radius(8.0)
+        .fill(i.well)
+        .border(1.0, i.well_edge)
+        .child(
+            col()
+                .gap(3.0)
+                .child(
+                    text(format!("{period_label} · {}", plural_records(visible_count)))
+                        .font(ty::META)
+                        .color(i.muted),
+                )
+                .child(
+                    text(active_totals)
+                        .font(TextStyle::new(16.0, 620.0).lh(22.0).features("'tnum' 1"))
+                        .color(i.text),
+                ),
+        );
+    if state.period == PeriodFilter::AllTime && view.current_month_count > 0 && !view.current_month_totals.is_empty() {
+        spend_well = spend_well.child(
+            text(format!(
+                "{}: {} ({})",
+                view.current_month.short_month_name(),
+                view.current_month_totals_display(),
+                view.current_month_count
+            ))
+            .font(CHIP_COUNT_FONT)
+            .color(i.muted),
+        );
+    }
+
+    // Period segmented control
+    let periods = [
+        (PeriodFilter::AllTime, "All dates".to_owned()),
+        (PeriodFilter::ThisMonth, view.current_month.short_label()),
+        (PeriodFilter::LastMonth, view.current_month.prev().short_label()),
+        (PeriodFilter::Year(view.current_month.year), view.current_month.year.to_string()),
+    ];
+    let mut seg = row()
+        .key("receipts-export-period-seg")
+        .role("radiogroup")
+        .label("Date range")
+        .w_full()
+        .px(3.0)
+        .py(3.0)
+        .gap(3.0)
+        .radius(8.0)
+        .fill(i.well)
+        .border(1.0, i.well_edge);
+    for (p, label) in periods {
+        let on = state.period == p;
+        let cb = on_action.clone();
+        let mut cell = row()
+            .key(format!("receipts-period-{}", p.filename_slug(view.current_month)))
+            .role("radio")
+            .label(label.clone())
+            .focus_selected(on)
+            .grow(1.0)
+            .h(26.0)
+            .center()
+            .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(Cursor::Pointer)
+            .child(
+                text(label)
+                    .font(CHIP_COUNT_FONT)
+                    .color(if on { i.text } else { i.muted })
+                    .group_color(i.text)
+                    .a11y_hidden(),
+            )
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| cb(s, ReceiptsUiAction::SetPeriod(p), tx));
+        cell = if on {
+            k.interactive_with(cell.fill(i.chosen).border(1.0, i.chosen_edge), rune::Color::TRANSPARENT, i.pressed)
+        } else {
+            k.interactive(cell)
+        };
+        seg = seg.child(cell);
+    }
+
+    // Category chips
+    let filter_cb = on_action.clone();
+    let cats = filter_chips_row(k, state.filter, view.category_counts, move |s: &mut S, f, tx| {
+        filter_cb(s, ReceiptsUiAction::SetFilter(f), tx);
+    });
+
+    // Monthly breakdown (up to 4 months)
+    let mut breakdown = col().key("receipts-export-months").w_full();
+    for (idx, m) in view.months.iter().take(4).enumerate() {
+        if idx > 0 {
+            breakdown = breakdown.child(el().h(1.0).w_full().fill(i.rule).a11y_hidden());
+        }
+        let r = row()
+            .key(format!("receipts-export-m-{}", m.month.iso()))
+            .w_full()
+            .h(30.0)
+            .center_y()
+            .justify_between()
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(text(m.label.clone()).font(ty::META).color(i.muted))
+                    .child(text(format!("({})", m.record_count)).font(CHIP_COUNT_FONT).color(i.faint)),
+            )
+            .child(
+                text(m.totals_display())
+                    .font(TextStyle::new(12.0, 520.0).lh(16.0).features("'tnum' 1"))
+                    .color(i.text),
+            );
+        breakdown = breakdown.child(r);
+    }
+
+    let mut body = col()
+        .key("receipts-export-body")
+        .w_full()
+        .px(20.0)
+        .py(16.0)
+        .gap(14.0)
+        .child(spend_well)
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("Date range").font(ty::META).color(i.faint))
+                .child(seg),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("Category").font(ty::META).color(i.faint))
+                .child(cats),
+        );
+    if !view.months.is_empty() {
+        body = body.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(text("Monthly rollup").font(ty::META).color(i.faint))
+                .child(breakdown),
+        );
+    }
+
+    // Footer
+    let close_cancel = on_close.clone();
+    let cancel_btn = k.interactive(theme::craft::press(
+        row()
+            .key("receipts-export-cancel")
+            .role("button")
+            .label("Cancel")
+            .h(30.0)
+            .px(12.0)
+            .center()
+            .radius(7.0)
+            .border(1.0, i.rule)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(Cursor::Pointer)
+            .child(text("Cancel").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| close_cancel(s, tx)),
+    ));
+
+    let can_export = visible_count > 0;
+    let export_cb = on_action;
+    let cta_label = if can_export {
+        format!("Export CSV ({visible_count})")
+    } else {
+        "Export CSV".to_owned()
+    };
+    let mut export_btn = row()
+        .key("receipts-export-confirm")
+        .role("button")
+        .label(cta_label.clone())
+        .h(30.0)
+        .px(14.0)
+        .gap(6.0)
+        .center_y()
+        .radius(7.0)
+        .fill(i.primary)
+        .border(1.0, i.primary_edge)
+        .focusable(can_export)
+        .focus_ring(2.0, 1.0, i.accent)
+        .disabled(!can_export)
+        .child(icon(&EXPORT_CSV_ICON, 13.0).color(i.on_primary).a11y_hidden())
+        .child(text(cta_label).font(weight(ty::META, 560.0)).color(i.on_primary).a11y_hidden());
+    if can_export {
+        export_btn = k.interactive_with(
+            theme::craft::press(export_btn.cursor(Cursor::Pointer).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                export_cb(s, ReceiptsUiAction::ExportCsv, tx);
+            })),
+            rune::Color::TRANSPARENT,
+            i.pressed,
+        );
+    } else {
+        export_btn = export_btn.opacity(0.45);
+    }
+
+    let foot = row()
+        .key("receipts-export-foot")
+        .w_full()
+        .px(20.0)
+        .py(12.0)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(text("UTF-8 CSV · Date, vendor, amount, order ID").font(CHIP_COUNT_FONT).color(i.faint).truncate().shrink().min_w(0.0))
+        .child(row().gap(8.0).center_y().child(cancel_btn).child(export_btn));
+
+    col()
+        .key("receipts-export-dialog")
+        .role("dialog")
+        .label("Export & Spend Summary")
+        .w_full()
+        .max_w(460.0)
+        .radius(depth::SHEET)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .clip_rounded(depth::SHEET)
+        .transition(Transition::none())
+        .instant_changes()
+        .child(head)
+        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
+        .child(body)
+        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
+        .child(foot)
+}
+
+/// Mounts the Receipts & Records `Export & Spend Summary` modal in `layer` while
+/// `Overlay::ReceiptsExport` is active.
+pub fn export_dialog(s: &crate::app::App, k: &Kit, height: f32, layer: &mut Vec<El>) {
+    use crate::host::Host as _;
+    if *s.mail.overlay() != crate::mail::Overlay::ReceiptsExport {
+        return;
+    }
+    let summaries = summaries_from_mail(&s.mail);
+    let view = ReceiptsView::build(&summaries, &s.mail.receipts, s.mail.clock());
+    let panel = export_modal_panel::<crate::app::App>(
+        k,
+        &s.mail.receipts,
+        &view,
+        |s: &mut crate::app::App, action: ReceiptsUiAction, tx: &mut Tx| {
+            let now_ms = inbox_core::time::now_ms();
+            match action {
+                ReceiptsUiAction::ExportCsv => {
+                    let rows = summaries_from_mail(&s.mail);
+                    let rv = ReceiptsView::build(&rows, &s.mail.receipts, s.mail.clock());
+                    let export = rv.export_csv(&s.mail.receipts);
+                    let options = csv_save_dialog_options(&export);
+                    let csv_body = export.content;
+                    tx.save_file(options, move |_s: &mut crate::app::App, result: rune::FileDialogResult, tx: &mut Tx| {
+                        match result {
+                            Ok(Some(path)) => {
+                                let _ = std::fs::write(&path, csv_body.as_bytes());
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                tx.copy(csv_body);
+                            }
+                        }
+                    });
+                    s.send(crate::mail::Event::CloseOverlay, tx);
+                }
+                other => {
+                    s.mail.receipts.apply(&other, now_ms);
+                    tx.wake_at(tx.clock());
+                }
+            }
+        },
+        |s: &mut crate::app::App, tx: &mut Tx| {
+            s.send(crate::mail::Event::CloseOverlay, tx);
+        },
+    )
+    .modal(true, |s: &mut crate::app::App| {
+        s.send_quiet(crate::mail::Event::CloseOverlay);
+    })
+    .modal_click_outside(true);
+    let panel = k.elevate(panel, &k.elevation.overlay);
+    let safe = f::safe();
+    let top = safe[0] + if height < 720.0 { 32.0 } else { 88.0 };
+    layer.push(
+        el()
+            .key("receipts-export-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.scrim)
+            .token_motion(k.motion.overlay)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("receipts-export-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .px(16.0)
+            .pt(top)
+            .items_center()
+            .transition(Transition::none())
+            .child(panel),
+    );
 }
 
 /// Renders an understated quick copy-order-number pill (`#ORD-99281` / `Copied`) for list rows or
@@ -4062,6 +4481,8 @@ mod tests {
             let _header = summary_header_strip::<DummyState>(&k, &state, &view, |_, _, _| {});
             let _chips = filter_chips_row::<DummyState>(&k, state.filter, view.category_counts, |_, _, _| {});
             let _month = month_group_header::<DummyState>(&k, &view.months[0], |_, _, _| {});
+            let _month_first = month_group_header_row::<DummyState>(&k, &view.months[0], true, |_, _, _| {});
+            let _export_modal = export_modal_panel::<DummyState>(&k, &state, &view, |_, _, _| {}, |_, _| {});
             let _copy = copy_order_button::<DummyState>(&k, &view.records[0], false, |_, _, _| {});
             let _copy_done = copy_order_button::<DummyState>(&k, &view.records[0], true, |_, _, _| {});
             let _badge = record_meta_badge(&k, &view.records[0]);
@@ -4069,6 +4490,20 @@ mod tests {
             assert!(_copy_done.is_some());
             assert!(_badge.is_some());
         }
+    }
+
+    #[test]
+    fn receipts_state_rev_increments_on_mutations() {
+        let mut state = ReceiptsState::default();
+        assert_eq!(state.rev, 0);
+        state.set_filter(ReceiptFilter::Invoices);
+        assert_eq!(state.rev, 1);
+        state.set_filter(ReceiptFilter::Invoices);
+        assert_eq!(state.rev, 1);
+        state.set_period(PeriodFilter::ThisMonth);
+        assert_eq!(state.rev, 2);
+        state.toggle_month(YearMonth::new(2026, 12).unwrap());
+        assert_eq!(state.rev, 3);
     }
 
     #[test]

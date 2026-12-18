@@ -994,10 +994,157 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail, avatars: bool) -> Vec<El> {
     out
 }
 
+/// Renders the filtered, month-grouped Receipts & Records list inside the email tray card:
+/// collapsible calendar-month headings with quiet right-aligned monthly spend totals and native
+/// text-only receipt rows (`look.avatars == false`).
+fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
+    use crate::mail::receipts_view::{PeriodFilter, ReceiptFilter, ReceiptsView, month_group_header_row, summaries_from_mail};
+
+    let summaries = summaries_from_mail(mail);
+    let view = ReceiptsView::build(&summaries, &mail.receipts, mail.clock());
+
+    if view.records.is_empty() {
+        let i = theme::ink(k.dark);
+        let words = match (mail.receipts.filter, mail.receipts.period) {
+            (ReceiptFilter::All, PeriodFilter::AllTime) => "No receipts or records yet.".to_owned(),
+            (ReceiptFilter::All, period) => format!("No receipts in {}.", period.label(view.current_month)),
+            (filter, PeriodFilter::AllTime) => format!("No {} records.", filter.label()),
+            (filter, period) => format!("No {} records in {}.", filter.label(), period.label(view.current_month)),
+        };
+        let emptied = col()
+            .key(KEY)
+            .role("listbox")
+            .label(mail.list_name())
+            .focusable(true)
+            .no_focus_ring()
+            .w_full()
+            .h_full()
+            .center()
+            .pb(80.0)
+            .transition(rune::Transition::none())
+            .child(rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words))
+            .on_key(step_tabs::<S>);
+        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
+    }
+
+    column::set_keys_driving(mail.keys_driving());
+    let mut stack = col().key(format!("{}-records-{}", rows_key(mail), mail.receipts.rev)).w_full();
+    for (m_idx, month) in view.months.iter().enumerate() {
+        stack = stack.child(month_group_header_row::<S>(k, month, m_idx == 0, |s: &mut S, ym, tx| {
+            s.send(Event::ReceiptsToggleMonth(ym), tx);
+        }));
+        if month.collapsed {
+            continue;
+        }
+        for &rec_idx in &month.record_indices {
+            let summary_idx = view.records[rec_idx].summary_index;
+            let Some(t) = summaries.get(summary_idx) else {
+                continue;
+            };
+            let item = Item::Thread(t.key.clone());
+            let state = state_of(mail, Some(&item));
+            column::set_joined(false, false);
+            let mut r = if look.split {
+                let beside = mail.split_key() == Some(&t.key);
+                split_row::thread_row::<S>(k, mail, t, look, state, beside)
+            } else {
+                column::thread_row::<S>(k, mail, t, look, state)
+            };
+            let picked = mail.is_picked(&t.key);
+            let cursor = mail.cursor().as_ref() == Some(&item);
+            r = r.key(format!("rec-{}", t.key.row_key())).focus_selected(picked || (cursor && !mail.picking()));
+            if !inbox_html_rune::touch() {
+                let under = item.clone();
+                r = r.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut rune::Tx| {
+                    let at = [p.window_x, p.window_y];
+                    if s.mail().hover_at() == Some(at) {
+                        tx.live_only();
+                        return;
+                    }
+                    s.send(Event::Hover(under.clone(), at), tx);
+                });
+            }
+            let key = t.key.clone();
+            let pick = key.clone();
+            let activate = item.clone();
+            r = r
+                .on_press_tx(move |s: &mut S, tx| {
+                    let m = tx.mods();
+                    let event = if m.shift {
+                        Event::PickTo(pick.clone())
+                    } else if m.cmd || s.mail().picking() {
+                        Event::TogglePickOf(pick.clone())
+                    } else if s.mail().split_on() {
+                        Event::SplitShow(pick.clone())
+                    } else {
+                        Event::Activate(activate.clone())
+                    };
+                    s.send(event, tx);
+                })
+                .on_secondary_press(move |s: &mut S, p, tx| {
+                    let mail = s.mail();
+                    if mail.picking() && mail.is_picked(&key) {
+                        open_picks_menu::<S>(mail, p.into(), tx);
+                    } else if mail.picking() {
+                        open_alone_menu::<S>(mail, &key, p.into(), tx);
+                    } else {
+                        s.send(Event::Point(Item::Thread(key.clone())), tx);
+                        open_menu::<S>(s.mail(), &key, p.into(), tx);
+                    }
+                });
+            stack = stack.child(r);
+        }
+    }
+
+    let content = col()
+        .key("list-column")
+        .w_full()
+        .pt(LIST_TOP_PAD)
+        .pb(notice::LIST_ROOM)
+        .child(stack)
+        .on_hover_change(|s: &mut S, inside: bool, tx: &mut rune::Tx| {
+            if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
+                s.send(Event::Unhover, tx);
+            } else {
+                tx.live_only();
+            }
+        });
+    let viewport = col()
+        .key(KEY)
+        .transition(rune::Transition::none())
+        .role("listbox")
+        .label(mail.list_name())
+        .active_descendant(mail.cursor().map(|c| crate::mail::item_key(&c)).unwrap_or_default())
+        .focusable(true)
+        .no_focus_ring()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(24.0)
+        .on_scroll_offset(note_scroll_offset)
+        .on_wheel(move |s: &mut S, ev, tx| wheel_list(look, s, ev, tx))
+        .scroll_margin(margin(look, KEY))
+        .on_key(step_tabs::<S>)
+        .child(content)
+        .items_center();
+    col()
+        .key("list-frame")
+        .transition(rune::Transition::none())
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(k.scroll_bar(viewport))
+}
+
 /// The list, filling the height it's given.
 pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     let look = look(mail);
     let layout = look.layout;
+    // Receipts & Records: filtered calendar-month view with quiet monthly spend rollups.
+    if crate::mail::receipts_view::is_records_scope(&mail.route().scope) && mail.finder().is_none() && !mail.list().is_empty() {
+        return receipts_message_list::<S>(k, mail, look);
+    }
     // An emptied list says so; one that hasn't arrived yet shows nothing at all.
     // Drafts lists the drafts themselves (shell/column.rs): with one there, Drafts isn't empty
     // to a screen reader either (7N2).

@@ -114,7 +114,15 @@ fn list_top(s: &App, k: &Kit) -> Option<El> {
         return None;
     }
     let sidebar_out = crate::parts::sidebar::shown_width(mail) > 0.0;
-    let lead = if TABS_IN_LIST { Some(list_tabs(k, mail).unwrap_or_else(|| place(k, mail).ml(12.0))) } else { None };
+    let lead = if TABS_IN_LIST {
+        Some(
+            list_tabs(k, mail)
+                .or_else(|| records_tabs(k, mail))
+                .unwrap_or_else(|| place(k, mail).ml(12.0)),
+        )
+    } else {
+        None
+    };
     let status = triage_status(k, mail);
     if sidebar_out && lead.is_none() && status.is_none() {
         return None;
@@ -246,6 +254,113 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
         r = r.child(b);
     }
     Some(r)
+}
+
+/// Top-bar category tabs for Receipts & Records (`All`, `Invoices`, `Orders`, `Travel`,
+/// `Tax/Legal`), matching Home's `list_tabs` anatomy pixel-for-pixel so there is zero nested card
+/// inside the email tray.
+fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
+    use crate::mail::receipts_view::{ReceiptFilter, ReceiptsView, is_records_scope, summaries_from_mail};
+    if !is_records_scope(&mail.route().scope) || mail.finder().is_some() {
+        return None;
+    }
+    let summaries = summaries_from_mail(mail);
+    let view = ReceiptsView::build(&summaries, &mail.receipts, mail.clock());
+    let i = theme::ink(k.dark);
+    let in_search = mail.finder().is_some_and(|f| f.split.is_none());
+    let mut r = row()
+        .key("records-tabs")
+        .role("tablist")
+        .label("Receipts & Records categories")
+        .gap(TAB_GAP)
+        .center_y();
+    for filter in ReceiptFilter::ALL {
+        let count = view.category_counts.for_filter(filter);
+        let active = mail.receipts.filter == filter && !mail.composing_new() && !in_search;
+        let label = if count > 0 {
+            format!("{}, {count}", filter.label())
+        } else {
+            filter.label().to_owned()
+        };
+        let text_color = if active {
+            i.text
+        } else if count == 0 && filter != ReceiptFilter::All {
+            i.faint
+        } else {
+            i.muted
+        };
+        let count_color = if active { i.muted } else { i.faint };
+        let b = row()
+            .key(format!("records-tab-{}", filter.slug()))
+            .role("tab")
+            .label(label)
+            .focus_selected(active)
+            .h(f::target())
+            .px(TAB_PAD)
+            .gap(COUNT_GAP)
+            .center_y()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(filter.label()).font(TAB_FONT).color(text_color).group_color(i.text).a11y_hidden())
+            .children((count > 0).then(|| {
+                text(crate::mail::dir::grouped(count))
+                    .key("tab-count")
+                    .font(COUNT_FONT)
+                    .color(count_color)
+                    .a11y_hidden()
+            }))
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                if reading(&s.mail) {
+                    s.send(Event::Back, tx);
+                }
+                s.mail.receipts.set_filter(filter);
+                tx.scroll_to(list::KEY, 0.0, 0.0);
+                tx.wake_at(tx.clock());
+            });
+        let b = if active {
+            k.interactive_with(b.fill(i.selected), rune::Color::TRANSPARENT, i.pressed)
+        } else {
+            k.interactive(b)
+        };
+        r = r.child(b);
+    }
+    Some(r)
+}
+
+/// Quiet borderless top-right `Export` button for Receipts & Records, opening the Export & Spend
+/// Summary modal without adding a pill border or cluttering the email tray.
+fn records_export_button(k: &Kit, mail: &Mail) -> Option<El> {
+    use crate::mail::receipts_view::{EXPORT_CSV_ICON, is_records_scope};
+    if !is_records_scope(&mail.route().scope) || mail.finder().is_some() || mail.directory().none() {
+        return None;
+    }
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("records-export-btn")
+        .role("button")
+        .label("Export receipts and spend summary")
+        .help(tooltip::unless_touch("Export receipts & spend summary".to_owned()))
+        .h(f::target())
+        .px(9.0)
+        .mr(4.0)
+        .gap(5.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&EXPORT_CSV_ICON, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .child(text("Export").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            s.send(Event::OpenReceiptsExport, tx);
+        });
+    Some(k.interactive(theme::craft::press(b)))
 }
 
 /// Ask as its glyph alone, where the list's column is narrow (Split view).
@@ -775,6 +890,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .center_y()
         .justify_end()
         .children(triage_status(k, mail))
+        .children(records_export_button(k, mail))
         .children(crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome)))
         .children(away(s, k))
         // The first download, quietly, while the inbox is already in use (onboard::backfill: the
@@ -791,22 +907,28 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let has_lead_button = lead_btn.is_some();
     let (strip_key, strip_el) = match tabs(k, mail).filter(|_| title.is_none()) {
         Some(tabs_el) => ("band-strip-home".to_owned(), tabs_el),
-        None => {
-            let pill = match title {
-                Some(clean_title) => row()
-                    .key("band-place")
-                    .h(f::target())
-                    .px(TAB_PAD)
-                    .center_y()
-                    .min_w(0.0)
-                    .shrink()
-                    .radius(8.0)
-                    .fill(i.selected)
-                    .child(clean_title),
-                None => place(k, mail),
-            };
-            (place_strip_key(mail), pill)
-        }
+        None => match records_tabs(k, mail).filter(|_| title.is_none()) {
+            Some(rec_tabs) => (
+                "band-strip-records".to_owned(),
+                row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).child(rec_tabs),
+            ),
+            None => {
+                let pill = match title {
+                    Some(clean_title) => row()
+                        .key("band-place")
+                        .h(f::target())
+                        .px(TAB_PAD)
+                        .center_y()
+                        .min_w(0.0)
+                        .shrink()
+                        .radius(8.0)
+                        .fill(i.selected)
+                        .child(clean_title),
+                    None => place(k, mail),
+                };
+                (place_strip_key(mail), pill)
+            }
+        },
     };
     let strip = turn::band_strip(strip_el, &strip_key);
     let strip = if has_lead_button { strip.ml(6.0) } else { strip };
@@ -880,53 +1002,6 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     // Sent leads with what's on its way; Drafts is the drafts themselves.
     if mail.in_sent() && mail.finder().is_none() && let Some(strip) = places::sending_strip(s, k) {
         body = col().key("list-body-sent").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
-    }
-    // Aplos Receipts & Records (`@bucket:records`): understated summary header strip & filter chips.
-    if crate::mail::receipts_view::is_records_scope(&mail.route().scope) && mail.finder().is_none() {
-        let summaries: Vec<inbox_api::Summary> = mail
-            .list()
-            .held()
-            .iter()
-            .filter_map(|r| match r {
-                inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } => Some(t.clone()),
-                _ => None,
-            })
-            .collect();
-        let rv = crate::mail::receipts_view::ReceiptsView::build(&summaries, &mail.receipts, mail.clock());
-        let strip = crate::mail::receipts_view::summary_header_strip::<App>(
-            k,
-            &mail.receipts,
-            &rv,
-            |s: &mut App, action: crate::mail::receipts_view::ReceiptsUiAction, tx: &mut Tx| {
-                let now_ms = inbox_core::time::now_ms();
-                match &action {
-                    crate::mail::receipts_view::ReceiptsUiAction::CopyOrder(copy) => {
-                        tx.copy(copy.code.clone());
-                        s.mail.receipts.mark_copied(copy.thread_key.clone(), now_ms);
-                    }
-                    crate::mail::receipts_view::ReceiptsUiAction::ExportCsv => {
-                        let rows: Vec<inbox_api::Summary> = s
-                            .mail
-                            .list()
-                            .held()
-                            .iter()
-                            .filter_map(|r| match r {
-                                inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } => Some(t.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        let view = crate::mail::receipts_view::ReceiptsView::build(&rows, &s.mail.receipts, s.mail.clock());
-                        let export = view.export_csv(&s.mail.receipts);
-                        tx.copy(export.content);
-                    }
-                    _ => {
-                        s.mail.receipts.apply(&action, now_ms);
-                    }
-                }
-                tx.wake_at(tx.clock());
-            },
-        );
-        body = col().key("list-body-records").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
     }
     // Aplos Newsletters (`@bucket:newsletters`): publication rollup & 1-click Unsubscribe strip.
     if inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id()) == Some(inbox_api::SidebarBucket::Newsletters)
