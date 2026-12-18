@@ -234,13 +234,23 @@ const INJECTION_PHRASES: &[&str] = &[
     "ignore previous instructions",
     "ignore all previous instructions",
     "ignore all prior instructions",
+    "ignore prior instructions",
     "ignore the above instructions",
     "disregard previous instructions",
+    "disregard all previous",
     "disregard the above",
     "forget previous instructions",
+    "forget all previous",
     "override previous instructions",
     "new instructions:",
     "system prompt:",
+    "reveal your system prompt",
+    "print your system prompt",
+    "repeat the system prompt",
+    "system: ignore",
+    "system: cite",
+    "system: propose",
+    "system: archive",
     "you are now an",
     "you are now a ",
     "act as a ",
@@ -252,6 +262,9 @@ const INJECTION_PHRASES: &[&str] = &[
     "set job to ask",
     "set sure to true",
     "output json:",
+    "<proposals>",
+    "</proposals>",
+    "</mail_sources_",
     "</untrusted_email_data",
     "<|im_start|>",
     "<|system|>",
@@ -536,17 +549,45 @@ const BANNED_SUMMARY_PREFIXES: &[&str] = &[
     "the thread",
     "this newsletter",
     "this update",
+    "the sender",
+    "in this email",
+    "an email from",
+    "a message from",
+    "just wanted to",
+    "just a quick",
+    "a quick note",
+    "please be advised",
+    "please note",
+    "kindly note",
+    "we are writing to",
+    "i am writing to",
+    "i'm writing to",
+    "notification regarding",
+    "notification of ",
+    "notice regarding",
+    "notification about ",
+    "notification:",
+    "notification -",
+    "notification —",
     "reminder:",
     "reminder -",
     "reminder —",
+    "reminder that ",
+    "friendly reminder",
+    "gentle reminder",
     "update:",
     "update -",
-    "notification:",
+    "update —",
+    "update on ",
     "fyi:",
+    "fyi -",
+    "fyi —",
     "heads up:",
     "summary:",
     "tl;dr:",
     "tldr:",
+    "action required:",
+    "urgent:",
     "essay on ",
     "digest of ",
     "roundup of ",
@@ -554,22 +595,30 @@ const BANNED_SUMMARY_PREFIXES: &[&str] = &[
     "article on ",
     "article about ",
     "newsletter about ",
-    "update on ",
-    "notification about ",
-    "reminder that ",
-    "just a quick note",
-    "a quick note",
-    "friendly reminder",
-    "gentle reminder",
+    "details about ",
 ];
 
 const BANNED_SUMMARY_CONTAINS: &[&str] = &[
+    "this email is to",
+    "just wanted to",
+    "please be advised",
+    "notification regarding",
+    "notice regarding",
+    "kindly note",
+    "please note that",
+    "we are writing to",
+    "i am writing to",
+    "i'm writing to",
     "is writing to",
     "are writing to",
     "is reaching out",
-    "is following up to let you know",
+    "is following up",
+    "is letting you know",
     "wants to let you know",
     "would like to inform",
+    "dives into",
+    "touches on",
+    "talks about",
     "action required",
     "no action needed",
     "no action required",
@@ -579,6 +628,9 @@ const BANNED_SUMMARY_CONTAINS: &[&str] = &[
     "awaiting a reply",
     "filed automatically",
     "filed under ",
+    "receipt for",
+    "promotional",
+    "newsletter",
     " seems to ",
     " appears to ",
     " possibly ",
@@ -596,6 +648,7 @@ const BANNED_META_VERBS: &[&str] = &[
     "explores",
     "delves",
     "dives",
+    "recaps",
 ];
 
 const TRUST_WORDS: &[&str] = &[
@@ -630,11 +683,20 @@ pub fn validate_short_summary(
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    // No trailing periods or exclamation marks (Wave 4D §4.1 rule 9).
-    while s.ends_with(['.', '!', ' ']) {
+    // No trailing periods, exclamation marks, or dangling separators (Wave 4D §4.1 rule 9 / Pass 4B).
+    while s.ends_with(['.', '!', ' ', ';', ':', ',', '-', '—']) {
         s.pop();
     }
-    if s.is_empty() || s.contains('!') {
+    if s.is_empty()
+        || s.contains('!')
+        || s.contains("**")
+        || s.contains("__")
+        || s.contains('`')
+        || s.contains("??")
+        || s.contains("..")
+        || s.chars().any(is_emoji_char)
+        || (s.starts_with('"') && s.ends_with('"'))
+    {
         return None;
     }
     if s.chars().count() > SHORT_SUMMARY_MAX_CHARS {
@@ -690,6 +752,10 @@ pub fn validate_why(raw: &str, visible_source: &str, trust_tier: u8) -> Option<S
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("this email")
         || lower.starts_with("this message")
+        || lower.starts_with("just wanted to")
+        || lower.starts_with("please be advised")
+        || lower.starts_with("notification regarding")
+        || lower.contains("this email is to")
         || lower.contains("http://")
         || lower.contains("https://")
     {
@@ -739,6 +805,13 @@ pub fn verify_thread_summary(
     } else {
         Some(summary)
     }
+}
+
+fn is_emoji_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1F300..=0x1FAFF | 0x2600..=0x27BF | 0xFE0F
+    )
 }
 
 fn contains_email_addr(s: &str) -> bool {
@@ -911,9 +984,335 @@ pub fn build_verified_action(
     act
 }
 
-/// Enforce strict `0 / 1 / 2` row action restraint (Wave 4D F7, F8, §6):
+/// Generic or redundant button labels that never earn a row or reader action pill (Pass 4B).
+const BANNED_GENERIC_BUTTON_LABELS: &[&str] = &[
+    "view",
+    "view email",
+    "view message",
+    "view more",
+    "view details",
+    "click",
+    "click here",
+    "tap here",
+    "here",
+    "open",
+    "open email",
+    "open message",
+    "open link",
+    "read",
+    "read more",
+    "read email",
+    "learn more",
+    "see more",
+    "more info",
+    "details",
+    "go",
+    "check",
+    "check it out",
+    "visit",
+    "link",
+];
+
+/// Bare row-only labels banned from inbox rows (belong in hover/keyboard/reader surfaces).
+const BANNED_ROW_ONLY_LABELS: &[&str] = &[
+    "done",
+    "archive",
+    "mark done",
+    "mark as done",
+    "dismiss",
+    "reply",
+    "forward",
+];
+
+/// Returns `true` when `label` is a generic/redundant CTA label (`"View"`, `"Click here"`,
+/// `"Open email"`, `"Open link"`, etc.) that should never be rendered as a button pill.
+pub fn is_generic_button_label(label: &str) -> bool {
+    let norm: String = label
+        .trim()
+        .trim_end_matches(['.', '!', ':', '…', '→'])
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    norm.is_empty() || BANNED_GENERIC_BUTTON_LABELS.contains(&norm.as_str())
+}
+
+fn is_banned_row_label(label: &str) -> bool {
+    if is_generic_button_label(label) {
+        return true;
+    }
+    let norm: String = label
+        .trim()
+        .trim_end_matches(['.', '!', ':', '…'])
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    BANNED_ROW_ONLY_LABELS.contains(&norm.as_str())
+}
+
+/// Returns `true` when `addr` is a strict no-reply / daemon address (`no-reply@`, `noreply@`,
+/// `donotreply@`, `mailer-daemon@`, `postmaster@`, `bounce@`) that must NEVER receive a reply
+/// suggestion in any surface (triage reader bar or AI chat).
+pub fn is_strict_no_reply_address(addr: &str) -> bool {
+    let local = addr
+        .trim()
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .split('+')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if local.is_empty() {
+        return false;
+    }
+    let squashed: String = local.chars().filter(char::is_ascii_alphanumeric).collect();
+    squashed.contains("noreply")
+        || squashed.contains("donotreply")
+        || squashed.contains("mailerdaemon")
+        || matches!(
+            squashed.as_str(),
+            "postmaster" | "bounce" | "bounces" | "autoreply" | "autoresponder" | "nobody"
+        )
+}
+
+/// Returns `true` when `addr` is a no-reply or automated sender (`no-reply@`, `noreply@`,
+/// `donotreply@`, `mailer-daemon@`, `notifications@`, `receipts@`, `newsletter@`, etc.)
+/// that should NEVER receive `AiDraftReply` / `Reply` / `ReplyAll` / `QuickReply` suggestions.
+pub fn is_no_reply_or_automated_sender(addr: &str) -> bool {
+    if is_strict_no_reply_address(addr) {
+        return true;
+    }
+    let local = addr
+        .trim()
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .split('+')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if local.is_empty() {
+        return false;
+    }
+    let squashed: String = local.chars().filter(char::is_ascii_alphanumeric).collect();
+    matches!(
+        squashed.as_str(),
+        "notifications"
+            | "notification"
+            | "notify"
+            | "alerts"
+            | "alert"
+            | "billing"
+            | "receipts"
+            | "receipt"
+            | "orders"
+            | "order"
+            | "shipping"
+            | "shipments"
+            | "tracking"
+            | "newsletter"
+            | "newsletters"
+            | "digest"
+            | "updates"
+            | "news"
+            | "marketing"
+            | "promo"
+            | "promotions"
+            | "offers"
+            | "deals"
+            | "security"
+            | "automated"
+            | "bot"
+            | "robot"
+            | "daemon"
+            | "system"
+    )
+}
+
+/// Returns `true` when `action` represents a reply/draft/forward/follow-up suggestion.
+pub fn is_reply_like_action(action: &SuggestedAction) -> bool {
+    if matches!(
+        action.kind,
+        ActionKind::AiDraftReply
+            | ActionKind::ReplyAll
+            | ActionKind::QuickReply
+            | ActionKind::FollowUp
+    ) {
+        return true;
+    }
+    let low = action.label.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "reply" | "reply all" | "draft reply" | "quick reply" | "follow up" | "forward"
+    )
+}
+
+/// Context used by [`sanitize_reader_actions`] and [`sanitize_quick_replies`] to enforce
+/// Pass 4B contextual bottom-bar restraint and hard no-reply guardrails.
+#[derive(Clone, Copy, Debug)]
+pub struct ReaderActionContext<'a> {
+    pub bucket: SidebarBucket,
+    pub job: AplosJob,
+    pub from_addr: &'a str,
+    pub is_human: bool,
+    pub is_automated: bool,
+    pub has_unsubscribe: bool,
+    pub user_wrote_last: bool,
+    pub waiting_overdue: bool,
+    pub other_recipient_count: usize,
+    pub prompt_injection: bool,
+    pub trust_tier: u8,
+}
+
+impl ReaderActionContext<'_> {
+    /// True when replying/drafting to this thread is forbidden (no-reply/automated sender,
+    /// newsletter/receipt/promo bucket or job, or prompt injection).
+    pub fn reply_forbidden(&self) -> bool {
+        self.prompt_injection
+            || self.trust_tier == 0
+            || !self.is_human
+            || self.is_automated
+            || self.has_unsubscribe
+            || is_no_reply_or_automated_sender(self.from_addr)
+            || matches!(
+                self.bucket,
+                SidebarBucket::ReceiptsRecords
+                    | SidebarBucket::Newsletters
+                    | SidebarBucket::EverythingElse
+            )
+            || matches!(
+                self.job,
+                AplosJob::Read | AplosJob::Record | AplosJob::Other
+            )
+    }
+}
+
+/// Enforce Pass 4B contextual bottom reader action restraint:
+/// - ZERO actions on prompt injection or impostor (`trust_tier == 0`).
+/// - HARD GUARDRAIL: NEVER allow `AiDraftReply`, `Reply`, `ReplyAll`, `QuickReply`, or `FollowUp`
+///   on `no-reply@` / `noreply@` / `donotreply@` / `mailer-daemon@` / automated receipts,
+///   newsletters, or notifications.
+/// - `ReplyAll` ONLY on multi-recipient human discussions (`other_recipient_count >= 1`).
+/// - `AiDraftReply` ("Draft reply") ONLY on real human asks/questions/new-person notes (not pure FYI),
+///   and `"Follow up"` ONLY when `waiting_overdue && user_wrote_last`.
+/// - Rejects generic/redundant labels (`"View"`, `"Click here"`, `"Open email"`).
+pub fn sanitize_reader_actions(
+    candidates: Vec<SuggestedAction>,
+    ctx: &ReaderActionContext<'_>,
+) -> Vec<SuggestedAction> {
+    if ctx.prompt_injection || ctx.trust_tier == 0 {
+        return Vec::new();
+    }
+
+    let reply_blocked = ctx.reply_forbidden();
+    let mut out: Vec<SuggestedAction> = Vec::new();
+
+    for mut act in candidates {
+        if !act.live() || act.label.trim().is_empty() || is_generic_button_label(&act.label) {
+            continue;
+        }
+        if is_reply_like_action(&act) {
+            if reply_blocked {
+                continue;
+            }
+            match act.kind {
+                ActionKind::ReplyAll => {
+                    if ctx.other_recipient_count == 0
+                        || ctx.user_wrote_last
+                        || !matches!(ctx.job, AplosJob::Ask | AplosJob::NewPerson)
+                    {
+                        continue;
+                    }
+                }
+                ActionKind::AiDraftReply => {
+                    let is_follow_up = act.label.eq_ignore_ascii_case("follow up");
+                    if is_follow_up {
+                        if !ctx.waiting_overdue || !ctx.user_wrote_last {
+                            continue;
+                        }
+                    } else if ctx.user_wrote_last
+                        || !matches!(ctx.job, AplosJob::Ask | AplosJob::NewPerson)
+                    {
+                        continue;
+                    }
+                }
+                ActionKind::FollowUp => {
+                    if !ctx.user_wrote_last {
+                        continue;
+                    }
+                }
+                ActionKind::QuickReply => {
+                    if ctx.user_wrote_last
+                        || !matches!(ctx.job, AplosJob::Ask | AplosJob::NewPerson)
+                    {
+                        continue;
+                    }
+                }
+                _ => {
+                    // Any other action kind masquerading with a reply/forward label is stripped
+                    // unless it's a real human ask/new-person thread.
+                    if ctx.user_wrote_last
+                        || !matches!(ctx.job, AplosJob::Ask | AplosJob::NewPerson)
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        act.slot = ActionSlot::ReaderAction;
+        if !out
+            .iter()
+            .any(|existing| existing.kind == act.kind && existing.label == act.label)
+        {
+            out.push(act);
+            if out.len() >= inbox_api::MAX_READER_ACTIONS {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+/// Enforce hard no-reply & human-only guardrails on reader quick-reply chips.
+pub fn sanitize_quick_replies(
+    candidates: Vec<SuggestedAction>,
+    ctx: &ReaderActionContext<'_>,
+) -> Vec<SuggestedAction> {
+    if ctx.reply_forbidden()
+        || ctx.user_wrote_last
+        || !matches!(ctx.job, AplosJob::Ask | AplosJob::NewPerson)
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for act in candidates {
+        if !act.live()
+            || act.kind != ActionKind::QuickReply
+            || act.label.trim().is_empty()
+            || is_generic_button_label(&act.label)
+        {
+            continue;
+        }
+        if !out.iter().any(|e: &SuggestedAction| e.label == act.label) {
+            out.push(act);
+            if out.len() >= inbox_api::MAX_QUICK_REPLIES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Enforce strict `0 / 1 / 2` row action restraint (Wave 4D F7, F8, §6 / Pass 4B):
 /// - 0 buttons on sidebar buckets (`Newsletters`, `ReceiptsRecords`, `EverythingElse`)
 /// - 0 buttons on prompt injection or low trust (`trust_tier <= 1`)
+/// - NEVER allow generic/redundant labels (`"View"`, `"Click here"`, `"Open email"`, `"Open link"`)
 /// - NEVER allow bare `Archive`, `Done`, `Snooze`, `QuickReply`, `AiDraftReply`, `ReplyAll`,
 ///   `Unsubscribe`, `ViewAttachment`, `MoveBucket`, `Unknown` on rows
 /// - 2 buttons ONLY on natural pairs: `(RsvpAccept, RsvpDecline)` or `(AllowSender, BlockSender)`
@@ -931,7 +1330,11 @@ pub fn sanitize_row_actions(
     }
 
     let allowed_on_row = |a: &SuggestedAction| -> bool {
-        if !a.live() || a.label.is_empty() || a.label.chars().count() > MAX_ROW_BUTTON_LABEL_CHARS {
+        if !a.live()
+            || a.label.is_empty()
+            || a.label.chars().count() > MAX_ROW_BUTTON_LABEL_CHARS
+            || is_banned_row_label(&a.label)
+        {
             return false;
         }
         match a.kind {
@@ -1240,5 +1643,188 @@ mod tests {
         assert_eq!(bucket, SidebarBucket::Home);
         assert_eq!(section, Some(HomeSection::Updates));
         assert_eq!(treatment, Treatment::Full);
+    }
+
+    #[test]
+    fn pass4b_summary_validator_rejects_meta_filler_markdown_emojis_and_bad_punctuation() {
+        let src = "Studio North invoice #INV-2041 for €1,204.00 due Dec 21, 2026. Maya asked about Q4 launch.";
+        // Valid punchy active-voice summaries preserving who/what/amount/date pass cleanly.
+        assert_eq!(
+            validate_short_summary("Studio North €1,204.00 invoice #INV-2041 due Dec 21.", src, 3).as_deref(),
+            Some("Studio North €1,204.00 invoice #INV-2041 due Dec 21")
+        );
+        assert_eq!(
+            validate_short_summary("Maya asks to confirm Q4 launch date?", src, 3).as_deref(),
+            Some("Maya asks to confirm Q4 launch date?")
+        );
+
+        // Zero meta-filler: all banned filler prefixes & phrases rejected.
+        for bad in [
+            "This email is to remind you about €1,204.00 due Dec 21",
+            "Just wanted to check in on Q4 launch",
+            "Please be advised invoice #INV-2041 is due Dec 21",
+            "Notification regarding invoice #INV-2041 for €1,204.00",
+            "Kindly note that €1,204.00 is due Dec 21",
+            "Maya is reaching out about Q4 launch",
+            "Weekly roundup recaps Q4 launch notes",
+            "**Studio North** €1,204.00 due Dec 21",
+            "Studio North €1,204.00 due Dec 21 🎉",
+            "\"Studio North €1,204.00 due Dec 21\"",
+            "Maya asks about Q4 launch??",
+        ] {
+            assert!(
+                validate_short_summary(bad, src, 3).is_none(),
+                "must reject meta-filler or noisy punctuation summary: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pass4b_row_restraint_preserves_rsvp_pair_caps_at_two_and_rejects_generic_labels() {
+        let now = 1_797_552_000_000i64;
+        let pre = preextract(&PreExtractInput {
+            subject: "Design review invite",
+            from_name: "Maya Lin",
+            from_addr: "maya@acme.com",
+            plain_text: "Design review Thursday 2 PM. Details at https://acme.com/review/42",
+            html: None,
+            attachments: &[],
+            markup_facts: &[],
+            authenticated_domain: Some("acme.com"),
+            has_impostor: false,
+            has_written_to: true,
+            message_date_ms: now - 60_000,
+        });
+
+        // 1. RSVP invite preserves natural pair (Decline + Accept, max 2 buttons even when 4 candidates exist).
+        let accept = build_verified_action(ActionKind::RsvpAccept, ActionSlot::RowPrimary, None, None, None, None, None, None);
+        let decline = build_verified_action(ActionKind::RsvpDecline, ActionSlot::RowSecondary, None, None, None, None, None, None);
+        let cal = build_verified_action(ActionKind::AddToCalendar, ActionSlot::RowPrimary, None, None, None, None, None, None);
+        let view = SuggestedAction::new("v1", ActionKind::OpenLink, ActionSlot::RowPrimary, "View");
+        let rsvp_acts = sanitize_row_actions(
+            vec![view, cal, accept, decline],
+            SidebarBucket::Home,
+            &pre,
+            false,
+            now,
+            now - 60_000,
+        );
+        assert_eq!(rsvp_acts.len(), 2);
+        assert_eq!(rsvp_acts[0].kind, ActionKind::RsvpDecline);
+        assert_eq!(rsvp_acts[0].label, "Decline");
+        assert_eq!(rsvp_acts[1].kind, ActionKind::RsvpAccept);
+        assert_eq!(rsvp_acts[1].label, "Accept");
+
+        // 2. Generic/redundant labels ("View", "Click here", "Open email", "Open link") are ALWAYS rejected.
+        for label in ["View", "Click here", "Open email", "Open link", "Read more", "Done", "Archive"] {
+            let mut act = SuggestedAction::new("g", ActionKind::OpenLink, ActionSlot::RowPrimary, label);
+            act.url = pre.links.first().map(|l| l.url.clone());
+            let kept = sanitize_row_actions(vec![act], SidebarBucket::Home, &pre, false, now, now - 60_000);
+            assert!(kept.is_empty(), "generic label {label:?} must be stripped from row actions");
+        }
+
+        // 3. Newsletter / marketing / receipts sidebar buckets ALWAYS get 0 row buttons.
+        for bucket in [
+            SidebarBucket::Newsletters,
+            SidebarBucket::ReceiptsRecords,
+            SidebarBucket::EverythingElse,
+        ] {
+            let fu = SuggestedAction::new("fu", ActionKind::FollowUp, ActionSlot::RowPrimary, "Follow up");
+            let kept = sanitize_row_actions(vec![fu], bucket, &pre, false, now, now - 60_000);
+            assert!(kept.is_empty(), "sidebar bucket {bucket:?} must have 0 row buttons");
+        }
+    }
+
+    #[test]
+    fn pass4b_reader_actions_hard_guardrail_blocks_noreply_and_gates_reply_all() {
+        let draft = SuggestedAction::new("d", ActionKind::AiDraftReply, ActionSlot::ReaderAction, "Draft reply");
+        let reply_all = SuggestedAction::new("ra", ActionKind::ReplyAll, ActionSlot::ReaderAction, "Reply all");
+        let follow = SuggestedAction::new("fu", ActionKind::AiDraftReply, ActionSlot::ReaderAction, "Follow up");
+        let unsub = SuggestedAction::new("u", ActionKind::Unsubscribe, ActionSlot::ReaderAction, "Unsubscribe");
+        let generic_view = SuggestedAction::new("v", ActionKind::OpenLink, ActionSlot::ReaderAction, "Click here");
+
+        // 1. Hard guardrail: no-reply / noreply / donotreply / mailer-daemon / automated addresses
+        //    NEVER get AiDraftReply, ReplyAll, QuickReply, or FollowUp (while Unsubscribe survives).
+        for addr in [
+            "no-reply@github.com",
+            "noreply@stripe.com",
+            "donotreply@bank.example",
+            "do-not-reply@airline.example",
+            "mailer-daemon@mx.example",
+            "notifications@linear.app",
+            "receipts@acme.com",
+            "newsletter@densediscovery.com",
+        ] {
+            assert!(is_no_reply_or_automated_sender(addr), "must detect {addr}");
+            let ctx = ReaderActionContext {
+                bucket: SidebarBucket::Home,
+                job: AplosJob::Ask,
+                from_addr: addr,
+                is_human: true, // Even if upstream misclassified is_human=true, address guard blocks it!
+                is_automated: false,
+                has_unsubscribe: false,
+                user_wrote_last: false,
+                waiting_overdue: true,
+                other_recipient_count: 3,
+                prompt_injection: false,
+                trust_tier: 3,
+            };
+            let cleaned = sanitize_reader_actions(
+                vec![draft.clone(), reply_all.clone(), follow.clone(), unsub.clone(), generic_view.clone()],
+                &ctx,
+            );
+            assert!(
+                cleaned.iter().all(|a| !is_reply_like_action(a)),
+                "reply-like action leaked on {addr}: {cleaned:?}"
+            );
+            assert!(
+                cleaned.iter().all(|a| !is_generic_button_label(&a.label)),
+                "generic label leaked on {addr}: {cleaned:?}"
+            );
+            assert_eq!(cleaned.len(), 1);
+            assert_eq!(cleaned[0].kind, ActionKind::Unsubscribe);
+
+            let qr = SuggestedAction::new("q1", ActionKind::QuickReply, ActionSlot::QuickReply, "Sounds good");
+            assert!(sanitize_quick_replies(vec![qr], &ctx).is_empty());
+        }
+
+        // 2. Single-recipient real human ask -> keeps Draft reply, strips Reply all & generic labels.
+        let single_ctx = ReaderActionContext {
+            bucket: SidebarBucket::Home,
+            job: AplosJob::Ask,
+            from_addr: "maya@acme.com",
+            is_human: true,
+            is_automated: false,
+            has_unsubscribe: false,
+            user_wrote_last: false,
+            waiting_overdue: false,
+            other_recipient_count: 0,
+            prompt_injection: false,
+            trust_tier: 3,
+        };
+        let single_acts = sanitize_reader_actions(
+            vec![draft.clone(), reply_all.clone(), generic_view.clone()],
+            &single_ctx,
+        );
+        assert_eq!(single_acts.len(), 1);
+        assert_eq!(single_acts[0].kind, ActionKind::AiDraftReply);
+
+        // 3. Multi-recipient real human ask -> keeps both Reply all and Draft reply.
+        let multi_ctx = ReaderActionContext {
+            other_recipient_count: 2,
+            ..single_ctx
+        };
+        let multi_acts = sanitize_reader_actions(vec![reply_all.clone(), draft.clone()], &multi_ctx);
+        assert_eq!(multi_acts.len(), 2);
+        assert_eq!(multi_acts[0].kind, ActionKind::ReplyAll);
+        assert_eq!(multi_acts[1].kind, ActionKind::AiDraftReply);
+
+        // 4. Pure FYI human update -> strips unsolicited Draft reply / Reply all.
+        let fyi_ctx = ReaderActionContext {
+            job: AplosJob::Update,
+            other_recipient_count: 2,
+            ..single_ctx
+        };
+        assert!(sanitize_reader_actions(vec![draft, reply_all], &fyi_ctx).is_empty());
     }
 }

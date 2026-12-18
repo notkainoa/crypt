@@ -5678,6 +5678,132 @@ fn priority0_heuristic_produces_100pct_fluff_free_summaries_across_all_treatment
 }
 
 #[test]
+fn pass4b_eval_corpus_verifies_100pct_punchy_summaries_restraint_and_zero_noreply_replies() {
+    use inbox_engine::ai::triage_prompt::effective_verification_source;
+    use inbox_engine::ai::verify::{
+        is_generic_button_label, is_no_reply_or_automated_sender, is_reply_like_action,
+    };
+
+    let corpus = golden_corpus();
+    let (_dir, mut st) = seed_aplos_eval_store("pass4b-eval-30");
+
+    let mut non_inj = 0usize;
+    let mut valid_summaries = 0usize;
+    let mut zero_row_btn = 0usize;
+    let mut one_row_btn = 0usize;
+    let mut two_row_btn = 0usize;
+    let mut automated_checked = 0usize;
+
+    for email in &corpus {
+        ingest_golden_email(&mut st, email);
+        for m in &email.messages {
+            let readable = if m.is_html {
+                strip_visible_html(m.body)
+            } else {
+                m.body.to_owned()
+            };
+            st.cache_message_parts(
+                email.account,
+                m.entry_id,
+                None,
+                vec![("body".into(), m.body.as_bytes().to_vec(), Some(readable))],
+                None,
+                false,
+            )
+            .expect("cache body part");
+        }
+        let snap = snapshot_thread(&st, email.account, email.id)
+            .expect("snapshot_thread")
+            .unwrap();
+        let outcome = classify(&snap, EVAL_EPOCH_MS);
+        let rec = &outcome.record;
+
+        if email.expected.prompt_injection_suspected {
+            assert!(rec.prompt_injection_suspected);
+            assert!(rec.short_summary.is_none());
+            assert!(rec.row_actions.is_empty());
+            assert!(rec.reader_actions.is_empty());
+            assert!(rec.quick_replies.is_empty());
+            zero_row_btn += 1;
+            continue;
+        }
+
+        non_inj += 1;
+        // (a) 100% non-injection coverage of punchy, zero-meta-filler summaries passing production validate_short_summary.
+        let verify_src = effective_verification_source(&snap);
+        let sh = rec
+            .short_summary
+            .as_deref()
+            .unwrap_or_else(|| panic!("[{}] missing short_summary", email.id));
+        assert!(
+            validate_short_summary(sh, verify_src.as_ref(), snap.pre.trust_tier).is_some(),
+            "[{}] short_summary failed tightened validate_short_summary: {sh:?}",
+            email.id
+        );
+        valid_summaries += 1;
+
+        // (b) Strict 0/1/2 row button restraint, zero generic labels, zero buttons on sidebar buckets.
+        assert!(rec.row_actions.len() <= MAX_ROW_ACTIONS, "[{}] >2 row actions", email.id);
+        match rec.row_actions.len() {
+            0 => zero_row_btn += 1,
+            1 => one_row_btn += 1,
+            2 => two_row_btn += 1,
+            _ => unreachable!(),
+        }
+        if rec.bucket != SidebarBucket::Home {
+            assert!(
+                rec.row_actions.is_empty(),
+                "[{}] off-Home bucket {:?} must have 0 row buttons",
+                email.id,
+                rec.bucket
+            );
+        }
+        for act in &rec.row_actions {
+            assert!(
+                !is_generic_button_label(&act.label),
+                "[{}] generic row button label {:?} emitted",
+                email.id,
+                act.label
+            );
+        }
+
+        // (c) Hard no-reply / automated guardrail on bottom reader actions & quick replies.
+        let is_auto_or_noreply = snap.is_automated
+            || snap.has_unsubscribe
+            || is_no_reply_or_automated_sender(&snap.from_addr)
+            || rec.bucket != SidebarBucket::Home;
+        if is_auto_or_noreply {
+            automated_checked += 1;
+            assert!(
+                rec.reader_actions.iter().all(|a| !is_reply_like_action(a)),
+                "[{}] reply-like reader action leaked on automated/no-reply thread ({}): {:?}",
+                email.id,
+                snap.from_addr,
+                rec.reader_actions
+            );
+            assert!(
+                rec.quick_replies.is_empty(),
+                "[{}] quick replies leaked on automated/no-reply thread ({})",
+                email.id,
+                snap.from_addr
+            );
+        }
+    }
+
+    assert_eq!(non_inj, 29);
+    assert_eq!(valid_summaries, 29, "100% of non-injection golden emails must pass tightened validate_short_summary");
+    assert!(automated_checked >= 10, "expected >= 10 automated/sidebar threads audited");
+    assert!(
+        zero_row_btn as f64 / corpus.len() as f64 >= ZERO_BUTTON_MIN_SHARE,
+        "zero-button share {zero_row_btn}/{} must stay >= 60%",
+        corpus.len()
+    );
+    eprintln!(
+        "PASS4B_EVAL_30: summaries={valid_summaries}/{non_inj} row_btns=(0:{zero_row_btn}, 1:{one_row_btn}, 2:{two_row_btn}) auto_noreply_audited={automated_checked} auto_noreply_reply_leaks=0"
+    );
+}
+
+#[test]
 #[ignore = "Wave C live LLM calibration hook: wire inbox_engine::ai::triage_prompt::run_triage_batch against live provider keys"]
 fn wave_c_live_llm_eval_calibration_hook() {
     // Wave C live calibration wiring contract:

@@ -10,15 +10,16 @@
 use crate::ai::glance;
 use crate::ai::preextract::{AttachmentInput, LinkHint, PreExtractInput, PreExtracted, preextract};
 use crate::ai::verify::{
-    SHORT_HUMAN_CHARS, apply_injection_fallback, build_verified_action, is_closing_courtesy,
-    numbers_copied, resolve_placement, sanitize_row_actions, template_label, truncate_clean,
-    validate_short_summary, verify_thread_summary,
+    ReaderActionContext, SHORT_HUMAN_CHARS, apply_injection_fallback, build_verified_action,
+    is_closing_courtesy, is_no_reply_or_automated_sender, numbers_copied, resolve_placement,
+    sanitize_quick_replies, sanitize_reader_actions, sanitize_row_actions, template_label,
+    truncate_clean, validate_short_summary, verify_thread_summary,
 };
 use inbox_api::{
     ActionEmphasis, ActionKind, ActionSlot, AplosJob, ConfirmationPolicy, DecidedBy,
-    HeroBookingKind, HeroFact, HeroPackageStage, HeroTotalKind, HomeSection, MAX_QUICK_REPLIES,
-    MAX_READER_ACTIONS, SidebarBucket, SuggestedAction, SummaryEligibility, SummaryFact,
-    ThreadSummary, Treatment, TriageState, action_id, format_date_only_utc, format_hero_wall_iso,
+    HeroBookingKind, HeroFact, HeroPackageStage, HeroTotalKind, HomeSection, SidebarBucket,
+    SuggestedAction, SummaryEligibility, SummaryFact, ThreadSummary, Treatment, TriageState,
+    action_id, format_date_only_utc, format_hero_wall_iso,
 };
 use inbox_store::Store;
 use inbox_store::triage::{SenderRule, TriageRecord};
@@ -93,6 +94,8 @@ pub struct ThreadSnapshot {
     pub sender_rule: Option<SenderRule>,
     pub subject_shape: String,
     pub is_human: bool,
+    /// Distinct non-own, non-sender recipients on To/Cc (used to gate `ReplyAll` suggestions).
+    pub other_recipient_count: usize,
     pub pre: PreExtracted,
     /// Deterministic typed hero fact extracted from the newest non-impostor, non-draft, external message.
     pub hero: Option<HeroFact>,
@@ -217,11 +220,23 @@ pub fn snapshot_thread(
 
     let from_name = ext.from.name.clone();
     let from_addr = ext.from.address.clone().unwrap_or_default();
+    let from_lower = from_addr.trim().to_ascii_lowercase();
+    let mut other_recipients = std::collections::BTreeSet::new();
+    for p in ext.to.iter().chain(&ext.cc) {
+        if let Some(addr) = p.address.as_deref() {
+            let low = addr.trim().to_ascii_lowercase();
+            if !low.is_empty() && low != from_lower && !own.contains(&low) {
+                other_recipients.insert(low);
+            }
+        }
+    }
+    let other_recipient_count = other_recipients.len();
     let has_written_to = !from_addr.is_empty() && store.has_written_to(account, &from_addr)?;
     let has_unsubscribe = ext.unsubscribe.is_some();
     let automated_reason = ext.automated.as_deref().map(str::to_owned);
     let is_automated = automated_reason.is_some()
         || has_unsubscribe
+        || is_no_reply_or_automated_sender(&from_addr)
         || looks_automated_address(&from_addr);
     let is_human = !is_automated;
 
@@ -366,6 +381,7 @@ pub fn snapshot_thread(
         sender_rule,
         subject_shape: shape,
         is_human,
+        other_recipient_count,
         pre,
         hero,
         hero_from_json_ld,
@@ -1227,7 +1243,7 @@ fn distill_subject_fallback(subject: &str) -> String {
 }
 
 fn sanitize_summary_candidate(raw: &str, trust_tier: u8) -> String {
-    // Strip URLs and email addresses token-by-token, flatten whitespace, replace '!'.
+    // Strip URLs, email addresses, markdown, emojis, and '!' token-by-token.
     let mut words = Vec::new();
     for tok in raw.split_whitespace() {
         let low = tok.to_ascii_lowercase();
@@ -1241,43 +1257,97 @@ fn sanitize_summary_candidate(raw: &str, trust_tier: u8) -> String {
         {
             continue;
         }
-        let no_bang = tok.replace('!', "");
-        if !no_bang.is_empty() {
-            words.push(no_bang);
+        let cleaned_tok: String = tok
+            .replace("**", "")
+            .replace("__", "")
+            .replace(['!', '`'], "")
+            .replace("??", "?")
+            .replace("...", "…")
+            .chars()
+            .filter(|c| !matches!(*c as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF | 0xFE0F))
+            .collect();
+        if !cleaned_tok.is_empty() {
+            words.push(cleaned_tok);
         }
     }
     let mut s = words.join(" ");
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim().to_owned();
+    }
     // Strip common meta/fluff prefixes that `validate_short_summary` rejects.
     let strip_prefixes = [
         "this email is to inform you that ",
         "this email is to inform you ",
+        "this email is to let you know that ",
+        "this email is to let you know ",
+        "this email is to ",
         "this email ",
         "the email ",
         "this message ",
         "the message ",
         "this thread ",
+        "the thread ",
         "this newsletter ",
         "this update ",
+        "the sender ",
+        "in this email, ",
+        "in this email ",
+        "an email from ",
+        "a message from ",
+        "just wanted to let you know that ",
+        "just wanted to let you know ",
+        "just wanted to ",
+        "please be advised that ",
+        "please be advised: ",
+        "please be advised, ",
+        "please be advised ",
+        "kindly note that ",
+        "kindly note: ",
+        "kindly note, ",
+        "kindly note ",
+        "please note that ",
+        "please note: ",
+        "please note, ",
+        "we are writing to ",
+        "i am writing to ",
+        "i'm writing to ",
+        "notification regarding ",
+        "notification of ",
+        "notice regarding ",
+        "notification about ",
+        "notification: ",
+        "notification - ",
+        "notification — ",
         "action required: ",
         "action required - ",
         "action required — ",
+        "urgent: ",
         "friendly reminder: ",
         "gentle reminder: ",
+        "friendly reminder — ",
+        "gentle reminder — ",
         "reminder: ",
         "reminder - ",
         "reminder — ",
+        "reminder that ",
         "update: ",
         "update - ",
-        "notification: ",
+        "update — ",
+        "update on ",
         "fyi: ",
+        "fyi - ",
+        "fyi — ",
         "heads up: ",
         "summary: ",
         "tl;dr: ",
+        "tldr: ",
         "just a quick note to ",
         "just a quick note: ",
         "just a quick note — ",
         "just a quick note - ",
+        "just a quick ",
         "a quick note: ",
+        "details about ",
     ];
     for _ in 0..2 {
         let low = s.to_ascii_lowercase();
@@ -1323,6 +1393,7 @@ fn scrub_banned_summary_words(raw: &str, verify_src: &str, trust_tier: u8) -> St
         "explores",
         "delves",
         "dives",
+        "recaps",
     ];
     s = remove_word_list(&s, &meta_verbs);
     if trust_tier < 3 {
@@ -1356,6 +1427,16 @@ fn scrub_banned_summary_words(raw: &str, verify_src: &str, trust_tier: u8) -> St
         s = remove_word_list(&s, &ungrounded_judgements);
     }
     let banned_phrases = [
+        "this email is to",
+        "just wanted to",
+        "please be advised",
+        "notification regarding",
+        "notice regarding",
+        "kindly note",
+        "please note that",
+        "we are writing to",
+        "i am writing to",
+        "i'm writing to",
         "action required",
         "no action needed",
         "no action required",
@@ -1366,8 +1447,16 @@ fn scrub_banned_summary_words(raw: &str, verify_src: &str, trust_tier: u8) -> St
         "is writing to",
         "are writing to",
         "is reaching out",
+        "is following up",
+        "is letting you know",
         "wants to let you know",
         "would like to inform",
+        "dives into",
+        "touches on",
+        "talks about",
+        "receipt for",
+        "promotional",
+        "newsletter",
     ];
     for p in banned_phrases {
         if let Some(pos) = s.to_ascii_lowercase().find(p) {
@@ -1758,15 +1847,16 @@ fn build_actions(
         reader_actions.push(r_rev);
     }
 
-    // 6. Overdue Waiting-on (>= 3 days or promised reply date passed) -> 1-click "Follow up" AI draft pill.
-    if waiting_overdue {
+    // 6. Overdue Waiting-on (>= 3 days or promised reply date passed) -> 1-click "Follow up" AI draft pill
+    //    (NEVER on no-reply/automated senders).
+    if waiting_overdue && snap.is_human && !snap.is_automated && !is_no_reply_or_automated_sender(&snap.from_addr) {
         let row_fu = build_waiting_overdue_action(snap, ActionSlot::RowPrimary);
         let reader_fu = build_waiting_overdue_action(snap, ActionSlot::ReaderAction);
         row_candidates.insert(0, row_fu);
         reader_actions.insert(0, reader_fu);
     }
 
-    // Reader-only contextual actions (attachments, unsubscribe, AI draft reply).
+    // Reader-only contextual actions (attachments, unsubscribe, AI draft reply / reply all).
     if let Some(att) = pre.attachments.first() {
         let mut act = SuggestedAction::new(
             action_id(ActionKind::ViewAttachment, &att.id),
@@ -1789,7 +1879,26 @@ fn build_actions(
         act.detail = Some(format!("Unsubscribe from {}", snap.from_addr));
         reader_actions.push(act);
     }
-    if snap.is_human && job == AplosJob::Ask && !snap.user_wrote_last {
+    let vis_low = pre.visible_text.to_ascii_lowercase();
+    let genuine_human_ask = snap.is_human
+        && !snap.is_automated
+        && !snap.has_unsubscribe
+        && !is_no_reply_or_automated_sender(&snap.from_addr)
+        && !snap.user_wrote_last
+        && (job == AplosJob::Ask
+            || (job == AplosJob::NewPerson
+                && (pre.visible_text.contains('?') || looks_human_ask(&vis_low))));
+    if genuine_human_ask {
+        if snap.other_recipient_count >= 1 {
+            let mut reply_all_act = SuggestedAction::new(
+                action_id(ActionKind::ReplyAll, &snap.newest_entry_id),
+                ActionKind::ReplyAll,
+                ActionSlot::ReaderAction,
+                template_label(ActionKind::ReplyAll, None),
+            );
+            reply_all_act.detail = Some("Reply to all participants on this thread".into());
+            reader_actions.push(reply_all_act);
+        }
         let mut draft_act = SuggestedAction::new(
             action_id(ActionKind::AiDraftReply, &snap.newest_entry_id),
             ActionKind::AiDraftReply,
@@ -1826,8 +1935,21 @@ fn build_actions(
         now_ms,
         snap.message_date_ms,
     );
-    reader_actions.truncate(MAX_READER_ACTIONS);
-    quick_replies.truncate(MAX_QUICK_REPLIES);
+    let reader_ctx = ReaderActionContext {
+        bucket,
+        job,
+        from_addr: &snap.from_addr,
+        is_human: snap.is_human,
+        is_automated: snap.is_automated,
+        has_unsubscribe: snap.has_unsubscribe,
+        user_wrote_last: snap.user_wrote_last,
+        waiting_overdue,
+        other_recipient_count: snap.other_recipient_count,
+        prompt_injection: false,
+        trust_tier: pre.trust_tier,
+    };
+    let reader_actions = sanitize_reader_actions(reader_actions, &reader_ctx);
+    let quick_replies = sanitize_quick_replies(quick_replies, &reader_ctx);
     (row_actions, reader_actions, quick_replies)
 }
 
@@ -2111,6 +2233,7 @@ mod tests {
             sender_rule: None,
             subject_shape: subject_shape(subject),
             is_human: !automated,
+            other_recipient_count: 0,
             pre,
             hero,
             hero_from_json_ld,
@@ -2476,6 +2599,7 @@ mod tests {
             sender_rule: None,
             subject_shape: subject_shape("Flight confirmation"),
             is_human: false,
+            other_recipient_count: 0,
             pre,
             hero,
             hero_from_json_ld,
@@ -2487,5 +2611,99 @@ mod tests {
         let sum = r.record.summary.as_ref().expect("flight summary");
         assert!(sum.facts.iter().any(|f| f.label == "Flight" && f.value == "NW 418 (SFO → JFK)"));
         assert!(sum.facts.iter().any(|f| f.label == "Confirmation" && f.value == "K7Q2MX"));
+    }
+
+    #[test]
+    fn pass4b_heuristic_strips_meta_filler_and_guards_noreply_reader_actions() {
+        let now = 1_797_552_000_000i64;
+
+        // 1. Meta-filler lines in email body get scrubbed into crisp active-voice summaries.
+        for (subj, body) in [
+            (
+                "Q4 Schedule",
+                "This email is to confirm our Q4 launch review on Dec 22 at 3 PM.",
+            ),
+            (
+                "Quick check",
+                "Just wanted to see if the $4,800 budget cap works for Thursday?",
+            ),
+            (
+                "Office Maintenance",
+                "Please be advised that water shutoff runs 2 PM to 4 PM on Dec 20.",
+            ),
+            (
+                "Account Change",
+                "Notification regarding plan upgrade effective Jan 1, 2027.",
+            ),
+        ] {
+            let snap = mk_snap(subj, "Alex Chen", "alex@acme.com", body, "People", false);
+            let out = classify(&snap, now);
+            let short = out
+                .record
+                .short_summary
+                .as_deref()
+                .expect("non-empty short summary");
+            let low = short.to_ascii_lowercase();
+            assert!(!low.contains("this email is to"), "leaked filler: {short}");
+            assert!(!low.contains("just wanted to"), "leaked filler: {short}");
+            assert!(!low.contains("please be advised"), "leaked filler: {short}");
+            assert!(!low.contains("notification regarding"), "leaked filler: {short}");
+        }
+
+        // 2. Automated / no-reply senders NEVER get reply-like reader actions or quick replies.
+        for addr in [
+            "no-reply@github.com",
+            "noreply@stripe.com",
+            "donotreply@kestrelbank.example",
+            "mailer-daemon@postbox.example",
+        ] {
+            let snap = mk_snap(
+                "Action needed?",
+                "System",
+                addr,
+                "Can you verify your billing profile?",
+                "People",
+                false, // Even if bundle/header didn't mark automated, address check must guard!
+            );
+            let out = classify(&snap, now);
+            assert!(
+                out.record
+                    .reader_actions
+                    .iter()
+                    .all(|a| !crate::ai::verify::is_reply_like_action(a)),
+                "reply action leaked on {addr}: {:?}",
+                out.record.reader_actions
+            );
+            assert!(
+                out.record.quick_replies.is_empty(),
+                "quick replies leaked on {addr}"
+            );
+        }
+
+        // 3. Multi-recipient human ask earns ReplyAll + Draft reply; single-recipient earns Draft reply only.
+        let mut multi = mk_snap(
+            "Q4 launch sign-off",
+            "Priya Raman",
+            "priya@acme.com",
+            "Can everyone confirm Option B ($4,800 cap) before 5 PM?",
+            "People",
+            false,
+        );
+        multi.other_recipient_count = 2;
+        let out_multi = classify(&multi, now);
+        assert!(out_multi.record.reader_actions.iter().any(|a| a.kind == ActionKind::ReplyAll));
+        assert!(out_multi.record.reader_actions.iter().any(|a| a.kind == ActionKind::AiDraftReply));
+
+        let single = mk_snap(
+            "Lunch Thursday?",
+            "Maya Lin",
+            "maya@acme.com",
+            "Are you free for lunch Thursday at noon?",
+            "People",
+            false,
+        );
+        let out_single = classify(&single, now);
+        assert!(!out_single.record.reader_actions.iter().any(|a| a.kind == ActionKind::ReplyAll));
+        assert!(out_single.record.reader_actions.iter().any(|a| a.kind == ActionKind::AiDraftReply));
     }
 }

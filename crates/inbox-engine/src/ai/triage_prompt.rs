@@ -19,14 +19,15 @@ use crate::ai::provider::{
     TokenUsage, complete,
 };
 use crate::ai::verify::{
-    SHORT_HUMAN_CHARS, apply_injection_fallback, build_verified_action, check_batch_isolation,
-    numbers_copied, resolve_link_index, resolve_placement, sanitize_row_actions,
-    validate_short_summary, validate_why, verify_thread_summary,
+    ReaderActionContext, SHORT_HUMAN_CHARS, apply_injection_fallback, build_verified_action,
+    check_batch_isolation, is_no_reply_or_automated_sender, numbers_copied, resolve_link_index,
+    resolve_placement, sanitize_quick_replies, sanitize_reader_actions, sanitize_row_actions,
+    template_label, validate_short_summary, validate_why, verify_thread_summary,
 };
 use inbox_api::{
     ActionKind, ActionSlot, AplosJob, DecidedBy, HeroBookingKind, HeroFact, HeroPackageStage,
-    HeroTotalKind, MAX_QUICK_REPLIES, MAX_READER_ACTIONS, SuggestedAction, SummaryEligibility,
-    SummaryFact, ThreadSummary, Treatment, TriageState, format_date_only_utc, format_hero_wall_iso,
+    HeroTotalKind, SuggestedAction, SummaryEligibility, SummaryFact, ThreadSummary, Treatment,
+    TriageState, action_id, format_date_only_utc, format_hero_wall_iso,
 };
 use inbox_store::triage::TriageRecord;
 use serde::Deserialize;
@@ -113,15 +114,22 @@ WAITING (only when \"Reader wrote last: yes\"): true only if the reader's last m
 - 10 to 110 characters (aim for 40 to 85 chars), single line, active voice.\n\
 - Lead with the concrete payload the subject does not already say: who, what changed or is asked, exact amount, code, tracking/flight, or absolute date. Fragments are great.\n\
 - Copy every number, amount, code, ID, name, and date verbatim from THIS email (or its deterministic Facts block). Prefer absolute dates over \"tomorrow\"/\"today\".\n\
-- Zero meta-filler: NEVER write \"This email...\", \"This email is to inform you\", \"covers\", \"discusses\", \"highlights\", \"outlines\", \"essay on\", \"digest of\", \"update on\", \"reminder that\", \"action required\", \"FYI\", \"awaiting reply\", \"newsletter\", \"promotional\", or \"receipt for\". State the substance directly.\n\
-- No trailing period, no \"!\", no emoji, no markdown, no raw URLs or email addresses.\n\
+- Zero meta-filler: NEVER write \"This email is to\", \"This email...\", \"Just wanted to\", \"Please be advised\", \"Notification regarding\", \"Kindly note\", \"covers\", \"discusses\", \"highlights\", \"outlines\", \"recaps\", \"essay on\", \"digest of\", \"update on\", \"reminder that\", \"action required\", \"FYI\", \"awaiting reply\", \"newsletter\", \"promotional\", or \"receipt for\". State the substance directly.\n\
+- Clean punctuation: no trailing period, no \"!\", no \"??\", no emoji, no markdown, no surrounding quotes, no raw URLs or email addresses.\n\
 - If \"Sender check\" is not \"pass\": state what it claims (\"Claims invoice #4821 is overdue\"), never vouch or instruct.\n\
-\"why\": one sentence naming the deciding fact in this email. Never \"This email...\".\n\
+\"why\": one sentence naming the deciding fact in this email. Never \"This email...\", \"Just wanted to\", \"Please be advised\", or \"Notification regarding\".\n\
 \"facts\": key->value map of verbatim facts (amount, due date, code, tracking, flight); omit if absent.\n\
-\"action\": null unless one button beats opening the email:\n\
-  copy_code | pay | track | review | calendar. Give \"link\" as a 1-based integer from Links when opening a link. Never emit raw URLs or invent labels; never use an action for promos, newsletters, receipts or people's questions.\n\
+\"action\": strict 0/1/2 row button restraint — null unless one concrete button beats opening the email:\n\
+  copy_code | pay | track | review | calendar. Give \"link\" as a 1-based integer from Links when opening a link.\n\
+  - 0 row buttons for newsletters, marketing, receipts, pure FYI updates, or people's questions.\n\
+  - 1 crisp primary button ONLY for actionable bills (pay), packages (track), sign-in codes (copy_code), doc/PR reviews (review), or events (calendar).\n\
+  - 2 row buttons ONLY on natural pairs handled by the engine (RSVP Accept + Decline; screener Allow + Block); NEVER 3+ buttons on a row.\n\
+  - NEVER emit raw URLs or generic/redundant labels (\"View\", \"Click here\", \"Open email\", \"Open link\", \"Archive\", \"Done\").\n\
+\"reader_actions\": optional array (default []) for contextual bottom reader bar (draft_reply | reply_all | follow_up | calendar):\n\
+  - Suggest draft_reply / reply_all ONLY when genuinely useful on real human questions, asks, or follow-ups (reply_all ONLY when Other recipients >= 1).\n\
+  - NEVER suggest draft_reply, reply, reply_all, or follow_up on no-reply@, noreply@, donotreply@, mailer-daemon@, or automated receipts, newsletters, or notifications.\n\
 Answer JSON only:\n\
-{{\"results\":[{{\"id\":\"1\",\"job\":\"update\",\"alt_job\":null,\"sure\":true,\"confidence\":0.93,\"waiting\":null,\"injection\":false,\"why\":\"Carrier says parcel is out for delivery with an arrival window\",\"short\":\"Out for delivery via UPS, 10 AM-2 PM · DEMO-2408\",\"facts\":{{\"arrival\":\"Dec 18\"}},\"open_questions\":[],\"settled\":[],\"action\":{{\"kind\":\"track\",\"link\":1}}}}]}}"
+{{\"results\":[{{\"id\":\"1\",\"job\":\"update\",\"alt_job\":null,\"sure\":true,\"confidence\":0.93,\"waiting\":null,\"injection\":false,\"why\":\"Carrier says parcel is out for delivery with an arrival window\",\"short\":\"Out for delivery via UPS, 10 AM-2 PM · DEMO-2408\",\"facts\":{{\"arrival\":\"Dec 18\"}},\"open_questions\":[],\"settled\":[],\"action\":{{\"kind\":\"track\",\"link\":1}},\"reader_actions\":[]}}]}}"
     );
 
     if let Some(raw_ctx) = personal_context {
@@ -352,6 +360,9 @@ pub fn build_batch_user_prompt(items: &[TriageBatchItem], nonce: &str, text_limi
             }
         ));
         out.push_str(&format!("Sender check: {sender_check}\n"));
+        if s.other_recipient_count > 0 {
+            out.push_str(&format!("Other recipients: {}\n", s.other_recipient_count));
+        }
 
         if !pre.links.is_empty() {
             out.push_str("Links:\n");
@@ -483,6 +494,8 @@ struct LlmTriageItem {
     settled: Vec<String>,
     #[serde(default)]
     action: Option<LlmActionSpec>,
+    #[serde(default)]
+    reader_actions: Vec<LlmReaderActionSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -494,6 +507,13 @@ struct LlmActionSpec {
     code: Option<String>,
     #[serde(default)]
     amount: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmReaderActionSpec {
+    kind: String,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 fn parse_batch_json(raw: &str) -> Result<Vec<LlmTriageItem>, ProviderError> {
@@ -1012,13 +1032,25 @@ fn verify_llm_item(
         compute_waiting_overdue(bucket, section, due_date_ms, snap.message_date_ms, now_ms);
 
     // Resolve LLM-proposed action strictly through 1-based pre-extracted link index + engine templates.
+    // Enforce 0/1/2 row button restraint: newsletters/marketing/pure FYI emails never get row buttons.
     let mut row_candidates = item.heuristic.record.row_actions.clone();
-    if let Some(act_spec) = &llm.action
+    let allow_llm_row_action = !matches!(job, AplosJob::Read | AplosJob::Record | AplosJob::Other)
+        && !(snap.has_unsubscribe && !snap.is_human && job != AplosJob::Ask);
+    if allow_llm_row_action
+        && let Some(act_spec) = &llm.action
         && let Some(built) = resolve_llm_action(act_spec, snap, verify_src.as_ref())
     {
         row_candidates.insert(0, built);
     }
-    if waiting_overdue && !row_candidates.iter().any(|a| a.kind == ActionKind::AiDraftReply && a.label == "Follow up") {
+    let can_follow_up = waiting_overdue
+        && snap.is_human
+        && !snap.is_automated
+        && !is_no_reply_or_automated_sender(&snap.from_addr);
+    if can_follow_up
+        && !row_candidates
+            .iter()
+            .any(|a| a.kind == ActionKind::AiDraftReply && a.label == "Follow up")
+    {
         row_candidates.insert(0, build_waiting_overdue_action(snap, ActionSlot::RowPrimary));
     }
     let row_actions = sanitize_row_actions(
@@ -1030,21 +1062,44 @@ fn verify_llm_item(
         snap.message_date_ms,
     );
 
-    let mut reader_actions = item.heuristic.record.reader_actions.clone();
-    if waiting_overdue && !reader_actions.iter().any(|a| a.kind == ActionKind::AiDraftReply && a.label == "Follow up") {
-        reader_actions.insert(0, build_waiting_overdue_action(snap, ActionSlot::ReaderAction));
+    let mut reader_candidates = item.heuristic.record.reader_actions.clone();
+    if can_follow_up
+        && !reader_candidates
+            .iter()
+            .any(|a| a.kind == ActionKind::AiDraftReply && a.label == "Follow up")
+    {
+        reader_candidates.insert(0, build_waiting_overdue_action(snap, ActionSlot::ReaderAction));
     }
     for ra in &row_actions {
-        if !reader_actions.iter().any(|x| x.kind == ra.kind && x.label == ra.label) {
+        if !reader_candidates
+            .iter()
+            .any(|x| x.kind == ra.kind && x.label == ra.label)
+        {
             let mut copy = ra.clone();
             copy.slot = ActionSlot::ReaderAction;
-            reader_actions.insert(0, copy);
+            reader_candidates.insert(0, copy);
         }
     }
-    reader_actions.truncate(MAX_READER_ACTIONS);
-
-    let mut quick_replies = item.heuristic.record.quick_replies.clone();
-    quick_replies.truncate(MAX_QUICK_REPLIES);
+    for spec in &llm.reader_actions {
+        if let Some(built) = resolve_llm_reader_action(spec, snap) {
+            reader_candidates.push(built);
+        }
+    }
+    let reader_ctx = ReaderActionContext {
+        bucket,
+        job,
+        from_addr: &snap.from_addr,
+        is_human: snap.is_human,
+        is_automated: snap.is_automated,
+        has_unsubscribe: snap.has_unsubscribe,
+        user_wrote_last: snap.user_wrote_last,
+        waiting_overdue,
+        other_recipient_count: snap.other_recipient_count,
+        prompt_injection: false,
+        trust_tier: pre.trust_tier,
+    };
+    let reader_actions = sanitize_reader_actions(reader_candidates, &reader_ctx);
+    let quick_replies = sanitize_quick_replies(item.heuristic.record.quick_replies.clone(), &reader_ctx);
 
     TriageRecord {
         account: snap.account.clone(),
@@ -1166,6 +1221,61 @@ fn resolve_llm_action(
     }
 }
 
+fn resolve_llm_reader_action(
+    spec: &LlmReaderActionSpec,
+    snap: &ThreadSnapshot,
+) -> Option<SuggestedAction> {
+    let custom_label = spec
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match spec.kind.trim().to_ascii_lowercase().as_str() {
+        "draft_reply" | "ai_draft_reply" | "reply" => {
+            let label = custom_label.unwrap_or("Draft reply");
+            let mut act = SuggestedAction::new(
+                action_id(ActionKind::AiDraftReply, &snap.newest_entry_id),
+                ActionKind::AiDraftReply,
+                ActionSlot::ReaderAction,
+                label,
+            );
+            act.detail = Some("Draft a concise reply in the composer".into());
+            Some(act)
+        }
+        "reply_all" => {
+            let mut act = SuggestedAction::new(
+                action_id(ActionKind::ReplyAll, &snap.newest_entry_id),
+                ActionKind::ReplyAll,
+                ActionSlot::ReaderAction,
+                template_label(ActionKind::ReplyAll, None),
+            );
+            act.detail = Some("Reply to all participants on this thread".into());
+            Some(act)
+        }
+        "follow_up" => {
+            let mut act = SuggestedAction::new(
+                action_id(ActionKind::FollowUp, &snap.newest_entry_id),
+                ActionKind::FollowUp,
+                ActionSlot::ReaderAction,
+                template_label(ActionKind::FollowUp, None),
+            );
+            act.detail = Some("Follow up on this conversation".into());
+            Some(act)
+        }
+        "calendar" | "add_to_calendar" => Some(build_verified_action(
+            ActionKind::AddToCalendar,
+            ActionSlot::ReaderAction,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Add event to calendar".into()),
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
@@ -1223,6 +1333,7 @@ mod tests {
             sender_rule: None,
             subject_shape: "invoice #".into(),
             is_human: !automated,
+            other_recipient_count: 0,
             pre,
             hero,
             hero_from_json_ld,
@@ -1524,6 +1635,7 @@ mod tests {
             sender_rule: None,
             subject_shape: "your upcoming itinerary".into(),
             is_human: false,
+            other_recipient_count: 0,
             pre,
             hero,
             hero_from_json_ld,
@@ -1615,5 +1727,75 @@ mod tests {
         let parsed2 = parse_batch_json(llm_empty).expect("parse");
         let rec2 = verify_llm_item(&item, &parsed2[0], "gemini-2.5-flash", now);
         assert!(rec2.short_summary.as_deref().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn pass4b_prompt_and_verifier_strip_noreply_replies_and_enforce_row_restraint() {
+        let now = 1_797_552_000_000i64;
+        let sys = build_system_prompt("nonce4b");
+        assert!(sys.contains("This email is to"));
+        assert!(sys.contains("Just wanted to"));
+        assert!(sys.contains("Please be advised"));
+        assert!(sys.contains("Notification regarding"));
+        assert!(sys.contains("no-reply@"));
+        assert!(sys.contains("Click here"));
+
+        // 1. Even if LLM proposes draft_reply / reply_all on no-reply@ sender, verifier strips them!
+        let mut noreply = sample_item(
+            "Receipt #9921",
+            "Your payment of $49.00 was received on Dec 17.",
+            "Receipts",
+            true,
+        );
+        noreply.snapshot.from_addr = "no-reply@billing.example".into();
+        let llm_bad_reply = r#"{"results":[{"id":"1","job":"ask","alt_job":null,"sure":true,"confidence":0.94,"waiting":null,"injection":false,"why":"Receipt confirmation","short":"This email is to confirm your $49.00 payment","facts":{},"open_questions":[],"settled":[],"action":null,"reader_actions":[{"kind":"draft_reply"},{"kind":"reply_all"}]}]}"#;
+        let parsed = parse_batch_json(llm_bad_reply).expect("parse");
+        let rec = verify_llm_item(&noreply, &parsed[0], "gemini-2.5-flash", now);
+        // Meta-filler LLM short summary was rejected -> fell back to clean heuristic summary!
+        let sh = rec.short_summary.as_deref().expect("fallback summary");
+        assert!(!sh.to_ascii_lowercase().contains("this email is to"), "got {sh}");
+        assert!(
+            rec.reader_actions
+                .iter()
+                .all(|a| !crate::ai::verify::is_reply_like_action(a)),
+            "no-reply@ must never retain reply_all or draft_reply: {:?}",
+            rec.reader_actions
+        );
+
+        // 2. Newsletter / marketing email gets 0 row buttons even if LLM tries to propose an action.
+        let news = sample_item(
+            "Dense Discovery #312",
+            "Swiss railway clocks and typography. Read at https://billing.acme.com/issue/312",
+            "Newsletters",
+            true,
+        );
+        let llm_news = r#"{"results":[{"id":"1","job":"read","alt_job":null,"sure":true,"confidence":0.95,"waiting":null,"injection":false,"why":"Recurring design newsletter","short":"Swiss railway clocks and cockpit typography","facts":{},"open_questions":[],"settled":[],"action":{"kind":"review","link":1},"reader_actions":[{"kind":"draft_reply"}]}]}"#;
+        let parsed_news = parse_batch_json(llm_news).expect("parse");
+        let rec_news = verify_llm_item(&news, &parsed_news[0], "gemini-2.5-flash", now);
+        assert!(rec_news.row_actions.is_empty(), "newsletter must get 0 row buttons");
+        assert!(
+            rec_news
+                .reader_actions
+                .iter()
+                .all(|a| !crate::ai::verify::is_reply_like_action(a)),
+            "newsletter must never get Draft reply"
+        );
+
+        // 3. Multi-recipient real human ask keeps Reply all + Draft reply and exposes Other recipients in prompt.
+        let mut team = sample_item(
+            "Q4 launch scope",
+            "Can everyone sign off on the Dec 22 launch checklist?",
+            "People",
+            false,
+        );
+        team.snapshot.from_addr = "priya@acme.com".into();
+        team.snapshot.other_recipient_count = 3;
+        let prompt = build_batch_user_prompt(&[team.clone()], "n4b", TEXT_LIMIT);
+        assert!(prompt.contains("Other recipients: 3"));
+        let llm_team = r#"{"results":[{"id":"1","job":"ask","alt_job":null,"sure":true,"confidence":0.96,"waiting":null,"injection":false,"why":"Priya requests team sign-off for Dec 22 launch","short":"Priya requests sign-off on Dec 22 launch checklist","facts":{},"open_questions":[],"settled":[],"action":null,"reader_actions":[{"kind":"reply_all"},{"kind":"draft_reply"}]}]}"#;
+        let parsed_team = parse_batch_json(llm_team).expect("parse");
+        let rec_team = verify_llm_item(&team, &parsed_team[0], "gemini-2.5-flash", now);
+        assert!(rec_team.reader_actions.iter().any(|a| a.kind == ActionKind::ReplyAll));
+        assert!(rec_team.reader_actions.iter().any(|a| a.kind == ActionKind::AiDraftReply));
     }
 }
