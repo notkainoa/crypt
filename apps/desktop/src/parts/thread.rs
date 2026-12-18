@@ -3146,8 +3146,19 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
     let fold_original = facts.as_ref().is_some_and(|f| f.says_all(h.from.address.as_deref()));
     let original_folded = fold_original && !mail.is_invitation_original_open(&h.id);
     body = body.children(invite::<S>(k, mail, key, m, look, fold_original.then_some(!original_folded)));
-    // Legacy Crypt `glance::card` is suppressed inside Full email so AI Summary + bottom action
-    // pills remain the single source of truth without duplicate invoice/smart cards.
+    // Inline `glance::card` renders only when no eligible Aplos summary exists (short human mail,
+    // skipped jobs, no API key, untriaged threads), so Full mode never duplicates the HeroFact
+    // surfaced in Summary card & compact strip while keeping instant deterministic fallback.
+    if summary::eligible_triage(mail, key).is_none() {
+        body = body.children(crate::parts::glance::card::<S>(
+            k,
+            mail,
+            key,
+            m,
+            &sender_name(mail, &key.account, m),
+            look,
+        ));
+    }
     // What folds: the text's fold where the text is what's shown; formatted mail folds where its
     // HTML was cut at a quote (with its text, or by its mail program's marks alone).
     // The cut as the shown document was prepared (sync decided it), so a fold never hides history

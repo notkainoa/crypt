@@ -9,8 +9,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 use inbox_api::{
-    ActionEmphasis, ActionKind, ConfirmationPolicy, Key, MAX_QUICK_REPLIES, MAX_READER_ACTIONS,
-    SuggestedAction,
+    ActionEmphasis, ActionKind, ConfirmationPolicy, HeroFact, Key, MAX_QUICK_REPLIES,
+    MAX_READER_ACTIONS, SuggestedAction,
 };
 use rune::{El, Transition, Tx, icon, row, text};
 use rune_kit::Kit;
@@ -138,11 +138,55 @@ pub fn display_domain_of(url: &str) -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
+/// Extracts `(codes, links)` whose buttons are actively rendered by `hero` inside `summary_card`,
+/// so the bottom rail suppresses exact duplicate `CopyCode` / `TrackPackage` pills without
+/// hiding distinct primary actions like `PayInvoice`.
+pub fn hero_dedupe_targets(hero: &HeroFact, code_fresh: bool) -> (Vec<String>, Vec<String>) {
+    let mut codes = Vec::new();
+    let mut links = Vec::new();
+    match hero {
+        HeroFact::Code { code, .. } => {
+            if code_fresh && !code.trim().is_empty() {
+                codes.push(code.trim().to_owned());
+            }
+        }
+        HeroFact::Package { number, link, .. } => {
+            if let Some(u) = link.as_deref().map(str::trim).filter(|u| is_safe_https_url(u)) {
+                links.push(u.to_owned());
+            }
+            if let Some(n) = number.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                codes.push(n.to_owned());
+            }
+        }
+        HeroFact::Total { reference, .. } => {
+            // `HeroFact::Total` intentionally never renders a Pay button — the bottom rail owns
+            // `PayInvoice` (with confirmation popover). Only dedupe a matching reference copy.
+            if let Some(r) = reference.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                codes.push(r.to_owned());
+            }
+        }
+        HeroFact::Flight { confirmation, .. } | HeroFact::Booking { confirmation, .. } => {
+            if let Some(c) = confirmation.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                codes.push(c.to_owned());
+            }
+        }
+    }
+    (codes, links)
+}
+
+fn same_code_token(a: &str, b: &str) -> bool {
+    a.trim().trim_start_matches('#').eq_ignore_ascii_case(b.trim().trim_start_matches('#'))
+}
+
 /// Collects deduplicated bottom rail items (`0..=4` reader actions + `1..=3` quick replies).
 ///
 /// Deduplication & safety rules:
 /// - Suppresses all AI actions when `prompt_injection_suspected` or any message has `impostor`.
 /// - Deduplicates against permanent bottom bar controls (`Archive`, `ReplyAll`, plain `Snooze`).
+/// - In Summary mode with an eligible Aplos `HeroFact`, deduplicates `CopyCode` and `TrackPackage`
+///   against the live hero buttons while preserving distinct primary actions (e.g. `PayInvoice`).
+/// - When no eligible Aplos summary exists, deduplicates against the fallback inline `glance::card`
+///   rendered on open messages in Full mode.
 /// - Suppresses ALL sibling RSVP pills once an RSVP is answered, in-flight (`invite_pending`),
 ///   or clicked locally.
 /// - Suppresses `Unsubscribe` when any message's `unsub_state` is `Sending | Mailing(_) | Done`.
@@ -152,6 +196,46 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
     let has_impostor = page.is_some_and(|p| p.messages.iter().any(|m| m.impostor.is_some()));
 
     let mut out = Vec::new();
+    let eligible = crate::parts::thread::summary::eligible_triage(mail, key);
+    let mut glance_codes: Vec<String> = Vec::new();
+    let mut glance_links: Vec<String> = Vec::new();
+    let mut hero_codes: Vec<String> = Vec::new();
+    let mut hero_links: Vec<String> = Vec::new();
+
+    if let (Some(p), Some(triage)) = (page, eligible) {
+        if in_summary
+            && let Some(hero) = triage.summary.as_ref().and_then(|s| s.hero.as_ref())
+        {
+            let code_fresh = !matches!(hero, HeroFact::Code { .. })
+                || crate::parts::thread::summary::code_status_for_page(mail, key, p, triage).fresh;
+            let (hc, hl) = hero_dedupe_targets(hero, code_fresh);
+            hero_codes = hc;
+            hero_links = hl;
+        }
+    } else if !in_summary && let Some(p) = page {
+        // No eligible Aplos summary: inline `glance::card` renders as fallback on full messages,
+        // so dedupe matching rail CopyCode / TrackPackage pills against those visible cards.
+        for (idx, m) in p.messages.iter().enumerate() {
+            if mail.shows_in_full(p, idx)
+                && mail.invitation(m).is_none()
+                && m.impostor.is_none()
+                && let Some(g) = crate::mail::smart::of_message(mail, m)
+            {
+                match g {
+                    crate::mail::glance::Glance::Code(c) => glance_codes.push(c.code),
+                    crate::mail::glance::Glance::Package(pkg) => {
+                        if let Some(link) = pkg.link {
+                            glance_links.push(link);
+                        }
+                        if let Some(num) = pkg.number {
+                            glance_codes.push(num);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
     let mine = |addr: &str| mail.is_mine(addr) || mail.own_account(addr).is_some();
     let invite_answered_or_pending = page.is_some_and(|p| {
@@ -184,13 +268,13 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
                         || is_local_done(key, &a.id)
                         || mail.ai.in_flight_ai_actions.contains(&(key.clone(), a.id.clone())))
             });
-        // `glance::card` is no longer rendered inside Full email, so pass empty glance lists and
-        // show `CopyCode` / `TrackPackage` pills consistently in both Summary and Full modes.
-        let reader_actions = filter_reader_actions_with_flags(
+        let reader_actions = filter_reader_actions_with_hero(
             &triage.reader_actions,
             in_summary,
-            &[],
-            &[],
+            &glance_codes,
+            &glance_links,
+            &hero_codes,
+            &hero_links,
             rsvp_suppressed,
             unsub_suppressed,
         );
@@ -267,6 +351,31 @@ pub fn filter_reader_actions_with_flags(
     rsvp_suppressed: bool,
     unsub_suppressed: bool,
 ) -> Vec<SuggestedAction> {
+    filter_reader_actions_with_hero(
+        actions,
+        in_summary,
+        glance_codes,
+        glance_links,
+        &[],
+        &[],
+        rsvp_suppressed,
+        unsub_suppressed,
+    )
+}
+
+/// Pure filter/deduplication helper supporting both fallback inline `glance::card` dedupe (when
+/// `!in_summary`) and Summary-card `HeroFact` button dedupe (when `in_summary`).
+#[allow(clippy::too_many_arguments)]
+pub fn filter_reader_actions_with_hero(
+    actions: &[SuggestedAction],
+    in_summary: bool,
+    glance_codes: &[String],
+    glance_links: &[String],
+    hero_codes: &[String],
+    hero_links: &[String],
+    rsvp_suppressed: bool,
+    unsub_suppressed: bool,
+) -> Vec<SuggestedAction> {
     let suppress_rsvp =
         rsvp_suppressed || actions.iter().any(|a| is_rsvp_kind(a.kind) && a.executed);
     let mut out = Vec::new();
@@ -299,10 +408,10 @@ pub fn filter_reader_actions_with_flags(
                 if !has_safe_url && !has_code {
                     continue;
                 }
-                if !in_summary
-                    && a.url
-                        .as_deref()
-                        .is_some_and(|u| glance_links.iter().any(|g| g == u))
+                let active_links = if in_summary { hero_links } else { glance_links };
+                if a.url
+                    .as_deref()
+                    .is_some_and(|u| active_links.iter().any(|g| g == u))
                 {
                     continue;
                 }
@@ -311,7 +420,8 @@ pub fn filter_reader_actions_with_flags(
                 let Some(code) = a.code.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
                     continue;
                 };
-                if !in_summary && glance_codes.iter().any(|g| g == code) {
+                let active_codes = if in_summary { hero_codes } else { glance_codes };
+                if active_codes.iter().any(|g| same_code_token(g, code)) {
                     continue;
                 }
             }
@@ -628,5 +738,96 @@ mod tests {
         mark_local_rsvp_done(&k1);
         assert!(is_local_rsvp_done(&k1));
         assert!(!is_local_rsvp_done(&k2));
+    }
+
+    #[test]
+    fn rail_dedupes_against_hero_fact_in_summary_and_fallback_glance_in_full() {
+        let mut copy_code = SuggestedAction::new("c1", ActionKind::CopyCode, ActionSlot::ReaderAction, "Copy 482913");
+        copy_code.code = Some("482913".into());
+        let mut track = SuggestedAction::new("t1", ActionKind::TrackPackage, ActionSlot::ReaderAction, "Track UPS");
+        track.url = Some("https://www.ups.com/track?num=1Z999".into());
+        let mut copy_trk = SuggestedAction::new("c2", ActionKind::CopyCode, ActionSlot::ReaderAction, "Copy 1Z999");
+        copy_trk.code = Some("1Z999".into());
+        let mut pay = SuggestedAction::new("p1", ActionKind::PayInvoice, ActionSlot::ReaderAction, "Pay $3,420");
+        pay.url = Some("https://pay.stratuscloud.example/inv/2026-0941".into());
+        let mut copy_ref = SuggestedAction::new("c3", ActionKind::CopyCode, ActionSlot::ReaderAction, "Copy #INV-2026-0941");
+        copy_ref.code = Some("#INV-2026-0941".into());
+
+        // 1. Live HeroFact::Code in Summary mode suppresses duplicate CopyCode in rail.
+        let code_hero = HeroFact::Code { code: "482913".into(), for_what: None, link: None };
+        let (hc, hl) = hero_dedupe_targets(&code_hero, true);
+        let kept = filter_reader_actions_with_hero(
+            &[copy_code.clone(), pay.clone()],
+            true,
+            &[],
+            &[],
+            &hc,
+            &hl,
+            false,
+            false,
+        );
+        assert_eq!(kept.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["p1"]);
+
+        // Expired HeroFact::Code has no live hero button, so hero_dedupe_targets returns empty.
+        let (hc_exp, hl_exp) = hero_dedupe_targets(&code_hero, false);
+        assert!(hc_exp.is_empty() && hl_exp.is_empty());
+
+        // 2. HeroFact::Package in Summary mode suppresses exact-URL TrackPackage + matching tracking CopyCode.
+        let pkg_hero = HeroFact::Package {
+            stage: inbox_api::HeroPackageStage::OutForDelivery,
+            carrier: Some("UPS".into()),
+            item: None,
+            number: Some("1Z999".into()),
+            arrives: None,
+            link: Some("https://www.ups.com/track?num=1Z999".into()),
+        };
+        let (phc, phl) = hero_dedupe_targets(&pkg_hero, true);
+        let kept_pkg = filter_reader_actions_with_hero(
+            &[track.clone(), copy_trk.clone(), pay.clone()],
+            true,
+            &[],
+            &[],
+            &phc,
+            &phl,
+            false,
+            false,
+        );
+        assert_eq!(kept_pkg.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["p1"]);
+
+        // 3. HeroFact::Total keeps PayInvoice visible while suppressing duplicate reference CopyCode.
+        let inv_hero = HeroFact::Total {
+            kind: inbox_api::HeroTotalKind::Invoice,
+            amount: "$3,420.00".into(),
+            due: None,
+            reference: Some("INV-2026-0941".into()),
+            link: Some("https://pay.stratuscloud.example/inv/2026-0941".into()),
+        };
+        let (ihc, ihl) = hero_dedupe_targets(&inv_hero, true);
+        assert!(ihl.is_empty(), "Total hero never suppresses PayInvoice URL");
+        let kept_inv = filter_reader_actions_with_hero(
+            &[pay.clone(), copy_ref],
+            true,
+            &[],
+            &[],
+            &ihc,
+            &ihl,
+            false,
+            false,
+        );
+        assert_eq!(kept_inv.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["p1"]);
+
+        // 4. Fallback inline glance::card in Full mode (when no eligible summary exists) dedupes
+        // against glance_codes / glance_links, while keeping PayInvoice visible.
+        let fallback_full = filter_reader_actions_with_hero(
+            &[copy_code, track, pay],
+            false,
+            &["482913".into()],
+            &["https://www.ups.com/track?num=1Z999".into()],
+            &[],
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(fallback_full.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["p1"]);
     }
 }
