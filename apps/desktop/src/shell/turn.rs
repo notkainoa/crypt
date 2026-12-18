@@ -437,10 +437,48 @@ fn slot_at(e: El, order: usize) -> El {
         }
     })
 }
+/// Where a navigation change was triggered, so spatial slide axis always matches the control the
+/// person interacted with:
+/// - `TopTabs`: horizontal top tab bar (`Needs you`, `Updates`, `New people`, `Waiting on`,
+///   custom splits, pinned label tabs) -> slides horizontally (`Left`/`Right`).
+/// - `Sidebar`: vertical left sidebar / drawer (`Inbox`, `Later`, `Receipts & Records`,
+///   `Newsletters`, `Everything Else`, `All mail`, `Done`, `Starred`, `Trash`, labels) ->
+///   slides vertically (`Up`/`Down`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavSource {
+    TopTabs,
+    Sidebar,
+}
+
+/// Spatial slide direction of the incoming page:
+/// - `Left`: advancing rightward along horizontal top tabs (`0 -> 1 -> 2 -> 3`, enters from `+x`)
+/// - `Right`: moving leftward along horizontal top tabs (`3 -> 2 -> 1 -> 0`, enters from `-x`)
+/// - `Up`: moving downward along the vertical sidebar (enters from `+y`)
+/// - `Down`: moving upward along the vertical sidebar (enters from `-y`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlideDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl SlideDir {
+    fn enter_offset(self) -> (f32, f32) {
+        match self {
+            Self::Left => (TURN_BY, 0.0),
+            Self::Right => (-TURN_BY, 0.0),
+            Self::Up => (0.0, TURN_BY),
+            Self::Down => (0.0, -TURN_BY),
+        }
+    }
+}
+
 thread_local! {
-    /// The page last drawn, the way the last turn went along the tabs or sidebar, and whether it
-    /// moved vertically (sidebar order) or horizontally (top-bar tabs).
-    static PAGE: RefCell<(String, i32, bool)> = const { RefCell::new((String::new(), 1, false)) };
+    /// The page last drawn and the spatial slide direction of the last page turn.
+    static PAGE: RefCell<(String, SlideDir)> = const { RefCell::new((String::new(), SlideDir::Left)) };
+    /// The UI surface that triggered the pending navigation, if any.
+    static NAV_SOURCE: Cell<Option<NavSource>> = const { Cell::new(None) };
     /// The page the frame last tended.
     static SHOWN: RefCell<String> = const { RefCell::new(String::new()) };
     /// Until when a tab's list lands whole, its key held down.
@@ -451,11 +489,18 @@ thread_local! {
     static COUNTS: RefCell<HashMap<String, (usize, f32)>> = RefCell::new(HashMap::new());
 }
 
+/// Record which navigation control triggered the upcoming page change so its slide axis matches
+/// the control's layout (horizontal for top tabs, vertical for sidebar places).
+pub fn note_nav_source(source: NavSource) {
+    NAV_SOURCE.with(|s| s.set(Some(source)));
+}
+
 /// Tab or Shift-Tab: held down, the list waits for the key to stop, then lands once (Mail's
 /// HoldTabs). The raised pill keeps sliding through the repeats, each one retargeting it from
 /// where it is at the speed it has, as a click does: the repeats used to cut it from tab to tab
 /// (Ryan, 2026-12-02: tabbing "doesn't feel fluid, it feels jittery"). Whether it's held.
 pub fn stepping(tx: &mut Tx) -> bool {
+    note_nav_source(NavSource::TopTabs);
     let held = tx.key_repeat();
     if held {
         HELD_UNTIL.with(|h| h.set(tx.clock() + HELD_SECS));
@@ -466,36 +511,59 @@ pub fn stepping(tx: &mut Tx) -> bool {
 /// How long after a repeat its tab's list still lands whole.
 const HELD_SECS: f64 = 0.15;
 
-/// Canonical top-bar tab order for horizontal slide calculation. When a pinned label lands,
-/// `Mail::live_tabs` omits `split-feed` (Feed's non-emptiness isn't known from a label); keeping
-/// its slot right after `split-important` ensures switching from Feed to a pinned label tab still
-/// slides horizontally instead of falling back to the vertical sidebar order.
+/// Canonical top-bar tab order for horizontal slide calculation. When a pinned label lands under
+/// the classic splits preset, `Mail::live_tabs` omits `split-feed` (Feed's non-emptiness isn't
+/// known from a label); keeping its slot right after `split-important` ensures switching from
+/// Feed to a pinned label tab still slides horizontally instead of falling back to vertical order.
 fn horizontal_tab_order(tabs: &[crate::mail::strip::Tabbed]) -> Vec<String> {
     let mut order: Vec<String> = tabs.iter().map(|t| t.key.clone()).collect();
-    if !order.is_empty() && !order.iter().any(|k| k == "split-feed") {
+    if order.iter().any(|k| k == "split-important") && !order.iter().any(|k| k == "split-feed") {
         let pos = order.iter().position(|k| k == "split-important").map_or(0, |i| i + 1);
         order.insert(pos, "split-feed".to_owned());
     }
     order
 }
 
-/// Direction and axis (`(dir, vertical)`) for a page change from `last` to `page`.
-/// When the docked sidebar is open, navigation items are stacked top-to-bottom so every move
-/// between them slides vertically (`vertical = true`). When the sidebar is closed, switching
-/// between horizontal top-bar tabs slides horizontally (`vertical = false`), while switching
-/// to/from sidebar places (Starred, Archive, Trash, etc.) slides vertically in sidebar order.
-fn nav_step(mail: &crate::mail::Mail, last: &str, page: &str) -> Option<(i32, bool)> {
+/// Horizontal top-bar tab order for `mail`, falling back to the 4 canonical Home sections plus
+/// custom splits when `mail.tabs()` has not yet been populated.
+fn resolved_horizontal_order(mail: &crate::mail::Mail) -> Vec<String> {
+    let mut order = horizontal_tab_order(&mail.tabs());
+    if order.is_empty() {
+        for sec in inbox_core::views::PresetId::Splits.spec().sections {
+            order.push(format!("split-{}", sec.id));
+        }
+        for own in mail.own_splits() {
+            order.push(format!("own-{}", own.id));
+        }
+    }
+    order
+}
+
+fn is_home_tab(key: &str) -> bool {
+    key.starts_with("split-") || key.starts_with("own-")
+}
+
+/// Spatial slide direction for a page change from `last` to `page`, split by trigger source:
+/// - Switching between horizontal top Home tabs (`Needs you` · `Updates` · `New people` ·
+///   `Waiting on`, plus custom splits) ALWAYS slides horizontally (`Left`/`Right`), whether the
+///   left sidebar is docked open or collapsed.
+/// - Switching involving a pinned label tab slides horizontally when triggered from `TopTabs`
+///   (or tab stepping), and vertically when triggered from `Sidebar`.
+/// - Switching between left sidebar places (`Inbox`, `Later`, `Receipts & Records`,
+///   `Newsletters`, `Everything Else`, `All mail`, `Done`, `Starred`, `Drafts`, `Sent`, `Spam`,
+///   `Trash`, labels) ALWAYS slides vertically (`Up`/`Down`) matching their sidebar order.
+pub(crate) fn nav_step_for(mail: &crate::mail::Mail, last: &str, page: &str, source: Option<NavSource>) -> Option<SlideDir> {
     if last.is_empty() || same_page(last, page) || relaid(mail, last, page) {
         return None;
     }
-    let sidebar_open = crate::parts::sidebar::docked(mail) && mail.sidebar_pinned();
-    if !sidebar_open {
-        let order = horizontal_tab_order(&mail.tabs());
+    let prefer_vertical = source == Some(NavSource::Sidebar) && !(is_home_tab(last) && is_home_tab(page));
+    if !prefer_vertical {
+        let order = resolved_horizontal_order(mail);
         let at = |k: &str| order.iter().position(|t| t == k);
         if let (Some(a), Some(b)) = (at(last), at(page))
             && a != b
         {
-            return Some((if b > a { 1 } else { -1 }, false));
+            return Some(if b > a { SlideDir::Left } else { SlideDir::Right });
         }
     }
     let order = crate::parts::sidebar::page_order(mail);
@@ -503,9 +571,13 @@ fn nav_step(mail: &crate::mail::Mail, last: &str, page: &str) -> Option<(i32, bo
     if let (Some(a), Some(b)) = (at(last), at(page))
         && a != b
     {
-        return Some((if b > a { 1 } else { -1 }, true));
+        return Some(if b > a { SlideDir::Up } else { SlideDir::Down });
     }
     None
+}
+
+fn nav_step(mail: &crate::mail::Mail, last: &str, page: &str) -> Option<SlideDir> {
+    nav_step_for(mail, last, page, NAV_SOURCE.with(Cell::get))
 }
 
 /// The page's element: a label is one page whether it's pinned as a tab or not, so pinning the
@@ -567,25 +639,25 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
     }
 }
 
-/// A tab's or sidebar place's page: whole the frame it lands, nudged in horizontally from the
-/// side its top-bar tab is on when the sidebar is closed, or vertically matching the sidebar's
-/// top-to-bottom order when the sidebar is open or switching between sidebar places.
+/// A tab's or sidebar place's page: whole the frame it lands, nudged in horizontally for top-bar
+/// Home tab switches (`Left`/`Right`) and vertically for sidebar place switches (`Up`/`Down`).
 pub fn page(mail: &crate::mail::Mail, page: &str, content: El) -> El {
-    let (d, vertical) = PAGE.with_borrow_mut(|(last, dir, vert)| {
+    let dir = PAGE.with_borrow_mut(|(last, dir)| {
         if last != page {
-            if let Some((new_dir, new_vert)) = nav_step(mail, last, page) {
+            let source = NAV_SOURCE.with(Cell::take);
+            if let Some(new_dir) = nav_step_for(mail, last, page, source) {
                 *dir = new_dir;
-                *vert = new_vert;
             }
             page.clone_into(last);
         }
-        (*dir as f32, *vert)
+        *dir
     });
     let content = content.key(format!("list-page-{}", page_key(page)));
     if PAGE_CUT.with(Cell::get) {
         return content.transition(Transition::none());
     }
-    let enter = if vertical { Transition::offset(0.0, d * TURN_BY) } else { Transition::offset(d * TURN_BY, 0.0) };
+    let (dx, dy) = dir.enter_offset();
+    let enter = Transition::offset(dx, dy);
     content.transition(Transition::asymmetric(enter, Transition::none()).springs(SpringPair::new(TURN, Spring::NONE)))
 }
 
@@ -807,5 +879,78 @@ mod tests {
         let order = horizontal_tab_order(&tabs);
         assert_eq!(order, vec!["split-important", "split-feed", "split-other", "pin-work"]);
         assert!(horizontal_tab_order(&[]).is_empty());
+    }
+
+    #[test]
+    fn home_tabs_slide_horizontally_and_sidebar_places_slide_vertically_even_when_docked() {
+        let mut mail = crate::mail::Mail::new(
+            inbox_core::Settings::default(),
+            inbox_core::LocalClock::new(1_700_000_000_000, 0),
+            &std::collections::HashMap::new(),
+        );
+        // Docked sidebar open — previously forced vertical for everything!
+        mail.set_sidebar_docked(true);
+        mail.set_sidebar_pinned(true);
+        assert!(crate::parts::sidebar::docked(&mail) && mail.sidebar_pinned());
+
+        // 1. Top Home tabs: 0 -> 1 -> 2 -> 3 slides Left; 3 -> 2 -> 1 -> 0 slides Right.
+        let home = ["split-needs_you", "split-updates", "split-new_people", "split-waiting_on"];
+        for pair in home.windows(2) {
+            assert_eq!(
+                nav_step_for(&mail, pair[0], pair[1], Some(NavSource::TopTabs)),
+                Some(SlideDir::Left),
+                "{} -> {} should slide Left",
+                pair[0],
+                pair[1]
+            );
+            assert_eq!(
+                nav_step_for(&mail, pair[1], pair[0], Some(NavSource::TopTabs)),
+                Some(SlideDir::Right),
+                "{} -> {} should slide Right",
+                pair[1],
+                pair[0]
+            );
+            // Keyboard / untagged Home tab switches are also horizontal.
+            assert_eq!(nav_step_for(&mail, pair[0], pair[1], None), Some(SlideDir::Left));
+            assert_eq!(nav_step_for(&mail, pair[1], pair[0], None), Some(SlideDir::Right));
+        }
+        assert_eq!(nav_step_for(&mail, home[0], home[3], Some(NavSource::TopTabs)), Some(SlideDir::Left));
+        assert_eq!(nav_step_for(&mail, home[3], home[0], Some(NavSource::TopTabs)), Some(SlideDir::Right));
+
+        // 2. Left Sidebar places: top-to-bottom moves slide Up (entering from +y); bottom-to-top
+        //    moves slide Down (entering from -y).
+        let sidebar_chain = [
+            "split-needs_you",
+            "place-@bucket:records-",
+            "place-@bucket:newsletters-",
+            "place-@bucket:everything_else-",
+            "place-@live-",
+        ];
+        for pair in sidebar_chain.windows(2) {
+            assert_eq!(
+                nav_step_for(&mail, pair[0], pair[1], Some(NavSource::Sidebar)),
+                Some(SlideDir::Up),
+                "{} -> {} should slide Up",
+                pair[0],
+                pair[1]
+            );
+            assert_eq!(
+                nav_step_for(&mail, pair[1], pair[0], Some(NavSource::Sidebar)),
+                Some(SlideDir::Down),
+                "{} -> {} should slide Down",
+                pair[1],
+                pair[0]
+            );
+            // Keyboard Go-to shortcuts (no explicit click source) between sidebar places also slide vertically.
+            assert_eq!(nav_step_for(&mail, pair[0], pair[1], None), Some(SlideDir::Up));
+            assert_eq!(nav_step_for(&mail, pair[1], pair[0], None), Some(SlideDir::Down));
+        }
+
+        // 3. Collapsed sidebar / drawer mode keeps the exact same spatial rules.
+        mail.set_sidebar_pinned(false);
+        assert_eq!(nav_step_for(&mail, "split-needs_you", "split-updates", Some(NavSource::TopTabs)), Some(SlideDir::Left));
+        assert_eq!(nav_step_for(&mail, "split-updates", "split-needs_you", Some(NavSource::TopTabs)), Some(SlideDir::Right));
+        assert_eq!(nav_step_for(&mail, "split-needs_you", "place-@bucket:newsletters-", Some(NavSource::Sidebar)), Some(SlideDir::Up));
+        assert_eq!(nav_step_for(&mail, "place-@bucket:newsletters-", "split-needs_you", Some(NavSource::Sidebar)), Some(SlideDir::Down));
     }
 }

@@ -221,6 +221,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             .child(text(t.name).font(TAB_FONT).color(text_color).group_color(i.text).a11y_hidden())
             .children(badge.map(|n| text(crate::mail::dir::grouped(n)).key("tab-count").font(COUNT_FONT).color(count_color).a11y_hidden()))
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                turn::note_nav_source(turn::NavSource::TopTabs);
                 // Another tab or place takes what's open with it itself, once its list is on
                 // screen (Mail::go_to); the tab in view, or one of the person's own splits, goes
                 // back to the list first.

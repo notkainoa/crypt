@@ -196,6 +196,7 @@ fn place_row<S: Host>(
     let bucket_for_drop = scope.as_ref().and_then(dir::bucket_of);
     let mut r = nav_row(k, key.to_owned(), lead, label, current, trailing).label(a11y_label);
     r = r.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::Sidebar);
         let open = matches!(s.mail().overlay(), crate::mail::Overlay::Switcher { .. });
         if let Some(sc) = scope.clone() {
             s.send(Event::SetScope(sc), tx);
@@ -316,7 +317,10 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
         .label(label)
         .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST + under)
         // As ↩ does: the drawer goes with the chosen place's rows (N8).
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SwitcherPick(n), tx))
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::Sidebar);
+            s.send(Event::SwitcherPick(n), tx);
+        })
         .on_secondary_press(move |_s: &mut S, p, tx| {
             use rune::{PopupItem, PopupMenu};
             let mut menu = PopupMenu::new().item(PopupItem::new("read-all", crate::words::title(crate::words::MARK_ALL_READ, false)).enabled(can_read));
@@ -1548,6 +1552,9 @@ pub fn page_order(mail: &Mail) -> Vec<String> {
         top.push(format!("place-{}-", bucket.scope_str()));
     }
     top.push("place-@live-".to_owned());
+    for b in mail.directory().boxes.iter().filter(|b| Role::of(&b.role) == Role::All) {
+        top.push(format!("place-{}-", b.id));
+    }
     mail_places.sort_by_key(|(rank, _)| *rank);
     top.extend(mail_places.into_iter().map(|(_, k)| k));
     top.extend(labels);
