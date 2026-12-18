@@ -92,6 +92,19 @@ impl Mail {
         } else {
             return Vec::new();
         };
+        // Ephemeral `Sign-ins` Home tab: only appears when ≥ 1 active fresh sign-in code or magic
+        // login link is in Inbox, disappearing automatically once copied/archived or expired.
+        let active_signins = self.signins();
+        if !active_signins.is_empty() {
+            let active = self.splits_here() && self.marked_tab() == Some(super::signin::HOME_SIGNINS);
+            out.push(Tabbed {
+                key: format!("split-{}", super::signin::HOME_SIGNINS),
+                name: "Sign-ins".to_owned(),
+                active,
+                unread: active_signins.len(),
+                event: Event::SetTab(super::signin::HOME_SIGNINS),
+            });
+        }
         self.own_tabs(&mut out, self.splits_here());
         for b in pins {
             let scope = MailScope::Mailbox(m::MailboxId::new(b.id.clone()));
@@ -102,10 +115,17 @@ impl Mail {
     }
 
     /// Live `(total, unread)` count for a Home section slug (`needs_you`, `updates`, `new_people`,
-    /// `waiting_on`), adjusted for optimistically removed rows when it is the active tab.
+    /// `waiting_on`), adjusted for optimistically removed rows when it is the active tab and for
+    /// active fresh sign-ins routed out of `Updates` into the ephemeral `Sign-ins` tab.
     fn home_section_count(&self, id: &str) -> inbox_api::Count {
         if let Some(s) = self.list.sections.iter().find(|s| s.id == id) {
-            return if Some(s.id) == self.list.active_tab { self.list.less(&s.count) } else { s.count.clone() };
+            let mut count = if Some(s.id) == self.list.active_tab { self.list.less(&s.count) } else { s.count.clone() };
+            if id == inbox_core::views::HOME_UPDATES {
+                let (sign_total, sign_unread) = self.updates_signin_counts();
+                count.total = count.total.saturating_sub(sign_total);
+                count.unread = count.unread.saturating_sub(sign_unread);
+            }
+            return count;
         }
         inbox_api::Count::default()
     }

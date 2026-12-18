@@ -5724,6 +5724,10 @@ impl Host for App {
         if let Some(due) = self.mail.signin_tick(wall) {
             tx.wake_at(tx.clock() + (due - wall).max(250) as f64 / 1000.0);
         }
+        if self.mail.in_signins_tab() && self.mail.signins().is_empty() {
+            crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::TopTabs);
+            self.send(Event::SetTab(inbox_core::views::HOME_NEEDS_YOU), tx);
+        }
         // A conversation opened, closed or stepped: its motion goes in this change (shell/turn.rs).
         crate::shell::turn::tend_reader(self, tx);
         self.place_reader(tx);
@@ -7486,6 +7490,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "2" => Some(1),
             "3" => Some(2),
             "4" => Some(3),
+            "5" => Some(4),
             _ => None,
         }
     {
@@ -7495,7 +7500,9 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.mail.going() {
             s.send(Event::Go('\0'), tx);
         }
-        let target_tab = if s.mail.settings().ai_home_sorting {
+        let target_tab = if idx == 4 {
+            (!s.mail.signins().is_empty()).then_some(crate::mail::signin::HOME_SIGNINS)
+        } else if s.mail.settings().ai_home_sorting {
             inbox_core::views::HOME_SECTIONS.get(idx).copied()
         } else if idx == 0 {
             Some(inbox_core::views::HOME_NEEDS_YOU)
@@ -7503,6 +7510,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             None
         };
         if let Some(tab) = target_tab {
+            crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::TopTabs);
             let same_tab = s.mail.splits_here() && s.mail.page() == format!("split-{tab}");
             if same_tab && matches!(s.mail.selection(), crate::mail::Selection::Reading { .. }) {
                 s.send(Event::Back, tx);

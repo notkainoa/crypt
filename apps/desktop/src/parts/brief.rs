@@ -176,8 +176,6 @@ pub fn page(s: &App, k: &Kit, body: El) -> El {
         .grow(1.0)
         .min_h(0.0)
         .growth(GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK })
-        // Fresh sign-in mail over the list, on every tab (parts/signin.rs).
-        .children(crate::parts::signin::strip(s, k).map(El::arrives_whole))
         .children(block(s, k).map(El::arrives_whole))
         .child(body.arrives_whole().animated_changes());
     if s.mail.brief_leaving() {

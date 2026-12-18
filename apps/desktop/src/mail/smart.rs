@@ -40,6 +40,9 @@ pub enum Act {
     SignIn(Key, Option<String>),
     /// Put sign-ins away: their strip and row actions go, the mail stays (signin.rs).
     PutAway(Vec<Key>),
+    /// Dismiss the bottom floating sign-in toast for the current set of sign-ins (reappears if a
+    /// newer fresh code or link arrives; the `Sign-ins` tab stays visible while they remain fresh).
+    DismissToast(Vec<Key>),
 }
 
 /// Cards kept by what they're of, each with the stamp of what it was read from.
@@ -194,6 +197,7 @@ impl Mail {
                 } else {
                     self.show_notice(NoticeKind::Info, CODE_COPIED.to_owned(), None, UndoRef::None, now, &mut fx);
                 }
+                self.sync_signins_view(&mut fx);
             }
             Act::Copy(text, what) => {
                 fx.push(Effect::Copy(text));
@@ -204,11 +208,18 @@ impl Mail {
             Act::SignIn(key, link) => {
                 self.use_signins([key.clone()]);
                 match link {
-                    Some(url) => fx.push(Effect::OpenUrl(url)),
+                    Some(url) => {
+                        fx.push(Effect::OpenUrl(url));
+                        self.sync_signins_view(&mut fx);
+                    }
                     None => fx.extend(self.step_inner(Event::Activate(Item::Thread(key)), now)),
                 }
             }
-            Act::PutAway(keys) => self.use_signins(keys),
+            Act::PutAway(keys) => {
+                self.use_signins(keys);
+                self.sync_signins_view(&mut fx);
+            }
+            Act::DismissToast(keys) => self.dismiss_signin_toast(keys),
         }
         fx
     }

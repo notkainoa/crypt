@@ -559,6 +559,14 @@ fn resolved_horizontal_order(mail: &crate::mail::Mail) -> Vec<String> {
             order.push(format!("own-{}", own.id));
         }
     }
+    let signins_key = format!("split-{}", crate::mail::signin::HOME_SIGNINS);
+    if !order.iter().any(|k| k == &signins_key) {
+        let pos = order
+            .iter()
+            .position(|k| k == "split-waiting_on")
+            .map_or(order.len(), |i| i + 1);
+        order.insert(pos, signins_key);
+    }
     order
 }
 

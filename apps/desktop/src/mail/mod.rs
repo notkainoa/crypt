@@ -1811,6 +1811,49 @@ impl List {
         self.version = self.version.wrapping_add(1);
     }
 
+    /// Exclude rows whose keys are in `keys` (used to route active fresh sign-ins out of
+    /// `Updates` while they live in the ephemeral `Sign-ins` tab). Drops any day headings left
+    /// empty by the exclusion and reindexes.
+    pub(super) fn exclude_keys(&mut self, keys: &std::collections::HashSet<Key>) -> bool {
+        if keys.is_empty() {
+            return false;
+        }
+        let mut removed_threads = 0usize;
+        let mut removed_unread = 0usize;
+        let before = self.held.len();
+        self.held.retain(|r| match r {
+            Row::Thread(s) | Row::Member { row: s, .. } if keys.contains(&s.key) => {
+                removed_threads += 1;
+                if s.facts.unread {
+                    removed_unread += 1;
+                }
+                false
+            }
+            _ => true,
+        });
+        if removed_threads == 0 {
+            return false;
+        }
+        let mut cleaned: Vec<Row> = Vec::with_capacity(self.held.len());
+        for (idx, r) in self.held.iter().enumerate() {
+            if matches!(r, Row::Heading { .. }) {
+                let next_is_heading = matches!(self.held.get(idx + 1), Some(Row::Heading { .. }));
+                let is_trailing_empty = idx + 1 == self.held.len() && self.next.is_none();
+                if next_is_heading || is_trailing_empty {
+                    continue;
+                }
+            }
+            cleaned.push(r.clone());
+        }
+        let dropped_total = before - cleaned.len();
+        self.held = cleaned;
+        self.total = self.total.saturating_sub(dropped_total);
+        self.count.total = self.count.total.saturating_sub(removed_threads);
+        self.count.unread = self.count.unread.saturating_sub(removed_unread);
+        self.reindex();
+        true
+    }
+
     /// Row `i`'s place among the conversations (1-based), if it's one and that's known.
     pub fn ordinal(&self, i: usize) -> Option<usize> {
         self.base?;
@@ -5894,47 +5937,55 @@ impl Mail {
                 .map_or(p.before_ms - 86_400_000, |z| z.timestamp().as_millisecond());
             out.push(Req::Probe { round: self.round, at: 0, query: self.query(Some(format!("date:{last_day}")), Some(self.list.revision), 3) });
         }
-        // A change's reload, when it's due (at most every RELOAD_GAP during a sync).
-        // Not while a whole-mailbox action is on its way: the rows it took out here would come
-        // back for a moment (review 6). Its answer reads the list again.
-        if self.load.is_none() && self.list_busy.is_none() && self.all_acts.is_empty() && self.reload_due.is_some_and(|t| self.last_now >= t) && !self.first_gather() {
+        // The ephemeral `Sign-ins` Home tab is synthesized client-side from `self.signins` (no
+        // engine `Req::View` or `Req::Changes` round-trip).
+        if self.in_signins_tab() {
             self.reload_due = None;
-            self.last_reload = self.last_now;
-            // First what changed (ListChanges): changes all below the rows held (older mail
-            // downloading) leave the window as it is; anything else reloads it.
-            if self.finder.is_none() && !self.bundled_here() && !self.splits_here() && !self.is_aplos_bucket() && self.route.stack.is_none() && self.list.revision > 0 && self.list.held().iter().any(|r| matches!(r, Row::Thread(_))) {
-                self.list_busy = Some(self.round);
-                out.push(Req::Changes { round: self.round, scope: self.scope_string(), since: self.list.revision });
-            } else {
-                self.start_load(LoadKind::Buffer);
-            }
-        }
-        let replace_ready = matches!(self.load, Some(Load { kind: LoadKind::Replace, round }) if self.list_busy != Some(round));
-        if self.list_busy.is_none() || replace_ready {
-            if let Some(load) = self.load {
-                let (after, at, limit) = match &self.incoming {
-                    Some(inc) => (inc.next.clone().or_else(|| Some(inc.cursor_at(inc.end()))), Some(inc.revision), PAGE),
-                    // A refresh reads from the view's read-ahead down, at the revision the
-                    // engine said (a wrong one is Stale, and it reads from the top).
-                    // After a move: from the first row in view, found by its date in this server's list.
-                    None if load.kind == LoadKind::Buffer && self.move_anchor.is_some() => {
-                        let day = self.move_anchor.take().unwrap_or_default();
-                        (Some(format!("date:{day}")), None, self.refresh_target(None).saturating_sub(self.visible.start).clamp(FIRST_PAGE, PAGE))
-                    }
-                    None if load.kind == LoadKind::Buffer && self.refresh_start() > 0 => {
-                        let start_idx = self.list.engine_index(self.refresh_start());
-                        (Some(format!("offset:{start_idx}")), None, PAGE)
-                    }
-                    None => (None, None, if load.kind == LoadKind::Buffer { self.refresh_target(None).clamp(FIRST_PAGE, PAGE) } else { FIRST_PAGE }),
-                };
-                self.list_busy = Some(load.round);
-                out.push(Req::View { round: load.round, query: self.query(after, at, limit) });
-            } else if self.want_more {
-                self.want_more = false;
-                if let Some((start, limit)) = self.missing() {
+            self.load = None;
+            self.want_more = false;
+        } else {
+            // A change's reload, when it's due (at most every RELOAD_GAP during a sync).
+            // Not while a whole-mailbox action is on its way: the rows it took out here would come
+            // back for a moment (review 6). Its answer reads the list again.
+            if self.load.is_none() && self.list_busy.is_none() && self.all_acts.is_empty() && self.reload_due.is_some_and(|t| self.last_now >= t) && !self.first_gather() {
+                self.reload_due = None;
+                self.last_reload = self.last_now;
+                // First what changed (ListChanges): changes all below the rows held (older mail
+                // downloading) leave the window as it is; anything else reloads it.
+                if self.finder.is_none() && !self.bundled_here() && !self.splits_here() && !self.is_aplos_bucket() && self.route.stack.is_none() && self.list.revision > 0 && self.list.held().iter().any(|r| matches!(r, Row::Thread(_))) {
                     self.list_busy = Some(self.round);
-                    let after = self.list.cursor_at(start);
-                    out.push(Req::View { round: self.round, query: self.query(Some(after), Some(self.list.revision), limit) });
+                    out.push(Req::Changes { round: self.round, scope: self.scope_string(), since: self.list.revision });
+                } else {
+                    self.start_load(LoadKind::Buffer);
+                }
+            }
+            let replace_ready = matches!(self.load, Some(Load { kind: LoadKind::Replace, round }) if self.list_busy != Some(round));
+            if self.list_busy.is_none() || replace_ready {
+                if let Some(load) = self.load {
+                    let (after, at, limit) = match &self.incoming {
+                        Some(inc) => (inc.next.clone().or_else(|| Some(inc.cursor_at(inc.end()))), Some(inc.revision), PAGE),
+                        // A refresh reads from the view's read-ahead down, at the revision the
+                        // engine said (a wrong one is Stale, and it reads from the top).
+                        // After a move: from the first row in view, found by its date in this server's list.
+                        None if load.kind == LoadKind::Buffer && self.move_anchor.is_some() => {
+                            let day = self.move_anchor.take().unwrap_or_default();
+                            (Some(format!("date:{day}")), None, self.refresh_target(None).saturating_sub(self.visible.start).clamp(FIRST_PAGE, PAGE))
+                        }
+                        None if load.kind == LoadKind::Buffer && self.refresh_start() > 0 => {
+                            let start_idx = self.list.engine_index(self.refresh_start());
+                            (Some(format!("offset:{start_idx}")), None, PAGE)
+                        }
+                        None => (None, None, if load.kind == LoadKind::Buffer { self.refresh_target(None).clamp(FIRST_PAGE, PAGE) } else { FIRST_PAGE }),
+                    };
+                    self.list_busy = Some(load.round);
+                    out.push(Req::View { round: load.round, query: self.query(after, at, limit) });
+                } else if self.want_more {
+                    self.want_more = false;
+                    if let Some((start, limit)) = self.missing() {
+                        self.list_busy = Some(self.round);
+                        let after = self.list.cursor_at(start);
+                        out.push(Req::View { round: self.round, query: self.query(Some(after), Some(self.list.revision), limit) });
+                    }
                 }
             }
         }
@@ -6792,7 +6843,7 @@ impl Mail {
                     _ => {}
                 }
             }
-            Req::SignIns => self.signin_answer(result),
+            Req::SignIns => self.signin_answer(result, &mut fx),
             Req::Ai(r) => self.ai.answered(r, result),
             Req::Months { scope, revision } => {
                 self.months_busy = false;
@@ -8309,6 +8360,14 @@ impl Mail {
         if self.drawer_until.is_some() {
             self.drawer_closes(fx);
         }
+        // Route active fresh sign-ins out of `Updates` and into the ephemeral `Sign-ins` tab:
+        // cache any fresh sign-in rows seen on the incoming `Updates` page first, then exclude
+        // them from `Updates` so `Updates` stays focused on bills/deliveries/travel/status.
+        if self.splits_here() && list.active_tab == Some(inbox_core::views::HOME_UPDATES) {
+            self.remember_signin_summaries(&list.held);
+            let signin_keys: std::collections::HashSet<Key> = self.signins().iter().map(|f| f.key.clone()).collect();
+            list.exclude_keys(&signin_keys);
+        }
         let revision = list.revision;
         let now = self.last_now;
         // The settling hold is for this place's own list read again, never another place's (G H
@@ -9236,6 +9295,9 @@ impl Mail {
         let was_sheet = sheet(&self.overlay);
         let split = self.split_before(&event);
         let mut fx = self.step_inner(event, now);
+        if self.in_signins_tab() && self.signins().is_empty() {
+            self.sync_signins_view(&mut fx);
+        }
         self.split_after(split, now, &mut fx);
         if let Some(page) = self.reader.from_ahead.take() {
             self.land_reader(page, true, &mut fx);
@@ -11706,6 +11768,32 @@ impl Mail {
         // Drafts and Scheduled draw their own rows at once: their band comes with them.
         if self.in_drafts() || self.in_scheduled() {
             self.held = None;
+        }
+        // Ephemeral `Sign-ins` Home tab: synthesized synchronously from active fresh sign-ins
+        // (or falls back to `Needs you` if none remain active).
+        if self.splits_here() && self.route.tab == Some(signin::HOME_SIGNINS) && self.route.stack.is_none() && !self.route.more {
+            if self.signins().is_empty() {
+                self.route.tab = Some(inbox_core::views::HOME_NEEDS_YOU);
+            } else {
+                self.epoch += 1;
+                self.round += 1;
+                self.tab_due = false;
+                self.load = None;
+                self.incoming = None;
+                self.list_busy = None;
+                self.want_more = false;
+                self.visible = 0..20;
+                self.buffer_from_top = true;
+                let keep_open = matches!(self.selection, Selection::Reading { .. }) && (!self.plain() || self.leave_on_land.is_some());
+                if !keep_open {
+                    self.set_selection(Selection::Empty);
+                }
+                let page = self.signins_list_page();
+                self.land(List::from_page(page), false, fx);
+                self.tell_scope();
+                fx.push(Effect::Focus(FocusTarget::List));
+                return;
+            }
         }
         let warm = if self.splits_here()
             && self.route.stack.is_none()

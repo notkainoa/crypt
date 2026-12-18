@@ -328,7 +328,7 @@ fn sign_in_pill(mail: &Mail, t: &Summary) -> Option<Pill> {
             (label, Some(format!("Copy {}'s code", found.sign.service)), PillAction::SignInCopy { code: code.clone() })
         }
         (None, kind) => {
-            let words = if found.sign.link.is_some() || kind == Kind::Link { "Open link" } else { "Open email" };
+            let words = if found.sign.link.is_some() || kind == Kind::Link { "Sign in" } else { "Open email" };
             (words.to_owned(), Some(format!("{words}: {}", found.sign.service)), PillAction::SignInOpen { link: found.sign.link.clone() })
         }
     };

@@ -303,18 +303,19 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // A notice centres in the pane it's about, not across the rule between them (appearance
     // 62): a draft's or a sent message's over the conversation, the rest over the list.
     // The floating bar at the list's foot (⌘K rises out of it), under the notice.
-    layer.extend(dock::layer(s, notice_region(s, chrome.width)));
+    let region = notice_region(s, chrome.width);
+    layer.extend(dock::layer(s, region));
     // Rows being dragged: their badge follows the pointer, over everything.
     layer.extend(crate::parts::list::drag_badge(&k, mail));
-    layer.extend(notice::notice::<App>(&k, mail, s.notice_timer.as_ref().map(|(_, t)| t), notice_region(s, chrome.width), s.notice_entering()));
-    // The first minutes' coach, over the list as the notice is: above the floating bar, and above
-    // a notice while one is up, so the foot is one stack and nothing covers the bar (the
-    // fresh-install recording had the tip over "Search or run a command"). Only where its
-    // lesson means something, and never while writing (coach::Coach::shows_at).
+    layer.extend(notice::notice::<App>(&k, mail, s.notice_timer.as_ref().map(|(_, t)| t), region, s.notice_entering()));
+    // The first minutes' coach and the floating sign-in toast stack cleanly over any notice and
+    // over the floating bar, so the foot is one calm stack and nothing overlaps.
     let notice_room = if matches!(mail.notice(), crate::mail::Notice::Shown { .. }) && !mail.notice_covered() && !s.notice_entering() { notice::HEIGHT + 8.0 } else { 0.0 };
     let lift = notice_room + dock::reach(mail);
+    let signin_room = if crate::parts::signin::toast_visible(mail) { notice::HEIGHT + 8.0 } else { 0.0 };
+    layer.extend(crate::parts::signin::toast(s, &k, region, lift));
     let coach = s.coach.as_ref().filter(|c| *mail.overlay() == crate::mail::Overlay::None && c.shows_at(s.coach_place()));
-    layer.extend(crate::parts::coach::bar(&k, coach, notice_region(s, chrome.width), lift));
+    layer.extend(crate::parts::coach::bar(&k, coach, region, lift + signin_room));
     // The command menu over the notice: one up as it opens goes under it, not across its rows.
     commands::command_menu::<App>(&k, mail, &s.query, &mut layer);
     // The mail couldn't be opened at all: say why where the list would be.

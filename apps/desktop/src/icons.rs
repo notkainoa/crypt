@@ -290,3 +290,10 @@ pub static SPARKLE: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 1.5L9.45 6.55L14.5 8L9.45 9.45L8 14.5L6.55 9.45L1.5 8L6.55 6.55Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
 };
+
+/// Minimal key glyph: fresh sign-in codes and magic login links.
+pub static KEY: Icon = Icon {
+    name: "inbox-key",
+    view: 16.0,
+    body: r#"<circle cx="5.5" cy="9.5" r="3" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M7.75 7.25L13 2M11 4L12.75 5.75M9.5 5.5L11 7" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

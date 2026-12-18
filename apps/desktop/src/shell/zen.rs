@@ -142,13 +142,14 @@ fn list_top(s: &App, k: &Kit) -> Option<El> {
     )
 }
 
-/// Help description for each canonical Home tab.
+/// Help description for each canonical Home tab (and the ephemeral `Sign-ins` tab).
 fn home_tab_help(key: &str) -> Option<&'static str> {
     match key {
         "split-needs_you" => Some("Direct replies, questions, or decisions waiting on you"),
         "split-updates" => Some("Status updates, deliveries, and notifications"),
         "split-new_people" => Some("First-time senders and introductions"),
         "split-waiting_on" => Some("Threads waiting on a reply from someone else"),
+        "split-signins" => Some("Active verification codes and magic sign-in links"),
         _ => None,
     }
 }
@@ -185,8 +186,8 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
         let active = t.active && !mail.composing_new() && !in_search;
         let event = t.event.clone();
         let badge = tab_badge(&t);
-        let is_needs_you = t.key == "split-needs_you";
-        let section_empty = is_home && mail.splits_here() && badge.is_none() && t.key.strip_prefix("split-").is_some_and(|id| mail.home_section_total(id) == 0);
+        let is_attention = t.key == "split-needs_you" || t.key == "split-signins";
+        let section_empty = is_home && t.key != "split-signins" && mail.splits_here() && badge.is_none() && t.key.strip_prefix("split-").is_some_and(|id| mail.home_section_total(id) == 0);
         let label = if t.unread > 0 { format!("{}, {} unread", t.name, t.unread) } else { t.name.clone() };
         let text_color = if active {
             i.text
@@ -195,7 +196,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
         } else {
             i.muted
         };
-        let count_color = if is_needs_you && !active {
+        let count_color = if is_attention && !active {
             i.accent
         } else if active {
             i.muted

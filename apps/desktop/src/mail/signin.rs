@@ -12,11 +12,15 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use inbox_api::{Answer, Fault, Key, Row, Summary, ViewQuery};
+use inbox_api::{Answer, Count, Fault, HomeSection, Key, ListPage, Row, Summary, ViewQuery};
 use inbox_core::signin as words;
 use inbox_core::{MailScope, PresetId, Route};
 
-use super::{Mail, Req};
+use super::{Effects, Mail, Req};
+
+/// Ephemeral Home tab slug for active fresh sign-in codes and magic login links.
+/// Only rendered in the Inbox top tab bar while ≥ 1 fresh sign-in is active.
+pub const HOME_SIGNINS: &str = "signins";
 
 /// How many of the inboxes' newest conversations are looked at.
 const PAGE: usize = 30;
@@ -92,11 +96,17 @@ fn row_stamp(t: &Summary) -> u64 {
 pub(super) struct SignIns {
     /// The newest conversations of every inbox, as the engine last answered.
     page: Vec<Summary>,
+    /// Fresh sign-in summaries seen in loaded list pages (e.g. `Updates`) before `Req::SignIns`
+    /// answers, so filtering them out of `Updates` never drops them from `Sign-ins`.
+    cached_rows: HashMap<Key, Summary>,
     /// The directory revision the page was asked at, and whether that ask is out.
     asked: Option<u64>,
     busy: bool,
     /// Copied, opened or put away here: not offered again.
     used: HashSet<Key>,
+    /// Keys whose bottom floating toast was dismissed via `×`: hides the toast until a newer
+    /// fresh sign-in arrives, while keeping the ephemeral `Sign-ins` tab visible.
+    toast_dismissed: HashSet<Key>,
     /// Moves on whenever what's offered may have changed (a page, a use, an expiry).
     rev: u64,
     /// What was offered at the last count, kept for the frame's readers.
@@ -174,6 +184,22 @@ impl Mail {
         self.clock.now_ms
     }
 
+    /// Whether the list is currently showing the ephemeral `Sign-ins` Home tab.
+    pub fn in_signins_tab(&self) -> bool {
+        self.splits_here() && (self.route.tab == Some(HOME_SIGNINS) || self.list.active_tab == Some(HOME_SIGNINS))
+    }
+
+    /// Whether `key` is currently removed locally (optimistic archive/trash) before the engine's
+    /// next refresh answers.
+    fn signin_locally_removed(&self, key: &Key) -> bool {
+        self.list.removed.contains(key)
+            || self.local.iter().any(|e| {
+                !e.stays
+                    && matches!(e.edit, super::Edit::Archive | super::Edit::Trash)
+                    && matches!(&e.target, super::Target::Thread(k) if k == key)
+            })
+    }
+
     /// Every fresh sign-in in the inbox not used or put away here, newest first.
     pub fn signins(&self) -> Rc<Vec<Found>> {
         let now = self.signin_now();
@@ -189,13 +215,13 @@ impl Mail {
             Row::Thread(t) | Row::Member { row: t, .. } => Some(t),
             _ => None,
         });
-        for t in self.signins.page.iter().chain(held) {
+        for t in self.signins.page.iter().chain(self.signins.cached_rows.values()).chain(held) {
             // Sign-ins never count outside [-AHEAD_MS, LONGEST_MS): skip stale rows cheaply before
             // hashing keys or running text classification.
             if !(-words::AHEAD_MS..words::LONGEST_MS).contains(&now.saturating_sub(t.facts.date)) {
                 continue;
             }
-            if !seen.insert(&t.key) || self.signins.used.contains(&t.key) || self.list.removed.contains(&t.key) {
+            if !seen.insert(&t.key) || self.signins.used.contains(&t.key) || self.signin_locally_removed(&t.key) {
                 continue;
             }
             if let Some(sign) = self.signins.classify(t).filter(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
@@ -208,13 +234,164 @@ impl Mail {
         v
     }
 
-    /// A row's own sign-in action, shown while two or more are fresh (one is the strip's).
-    pub fn signin_of_row(&self, key: &Key) -> Option<Found> {
+    /// Active fresh sign-ins for the bottom floating toast: returns all active fresh sign-ins when
+    /// at least one is not in `toast_dismissed`, or an empty slice once the user dismisses the
+    /// current set (reappearing automatically if a newer fresh code/link arrives).
+    pub fn toast_signins(&self) -> Vec<Found> {
         let all = self.signins();
-        if all.len() < 2 {
-            return None;
+        if all.iter().any(|f| !self.signins.toast_dismissed.contains(&f.key)) {
+            (*all).clone()
+        } else {
+            Vec::new()
         }
-        all.iter().find(|f| f.key == *key).cloned()
+    }
+
+    /// Full `Summary` rows for all currently active fresh sign-ins, newest first, for rendering
+    /// the ephemeral `Sign-ins` Home tab.
+    pub fn signin_summaries(&self) -> Vec<Summary> {
+        let now = self.signin_now();
+        let mut seen: HashSet<Key> = HashSet::new();
+        let mut out: Vec<Summary> = Vec::new();
+        let held = self.list.held().iter().filter_map(|r| match r {
+            Row::Thread(t) | Row::Member { row: t, .. } => Some(t),
+            _ => None,
+        });
+        for t in self.signins.page.iter().chain(self.signins.cached_rows.values()).chain(held) {
+            if !(-words::AHEAD_MS..words::LONGEST_MS).contains(&now.saturating_sub(t.facts.date)) {
+                continue;
+            }
+            if self.signins.used.contains(&t.key) || self.signin_locally_removed(&t.key) {
+                continue;
+            }
+            if !seen.insert(t.key.clone()) {
+                continue;
+            }
+            if self.signins.classify(t).is_some_and(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
+                out.push(t.clone());
+            }
+        }
+        out.sort_by_key(|s| std::cmp::Reverse(s.facts.date));
+        out
+    }
+
+    /// Active fresh sign-in `(total, unread)` threads that came from `Updates` (so `Updates`
+    /// excludes them from its count badge while they live in the ephemeral `Sign-ins` tab).
+    pub(super) fn updates_signin_counts(&self) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut unread = 0usize;
+        for s in self.signin_summaries() {
+            let in_updates = match s.triage.as_ref().and_then(|tr| tr.section) {
+                None | Some(HomeSection::Updates) => true,
+                Some(HomeSection::NeedsYou | HomeSection::NewPeople | HomeSection::WaitingOn) => false,
+            };
+            if in_updates {
+                total += 1;
+                if s.facts.unread {
+                    unread += 1;
+                }
+            }
+        }
+        (total, unread)
+    }
+
+    /// Cache any fresh sign-in summaries seen in incoming rows (e.g., an `Updates` page) before
+    /// filtering them out of `Updates`, so switching to `Sign-ins` immediately has them.
+    pub(super) fn remember_signin_summaries(&mut self, rows: &[Row]) {
+        let now = self.signin_now();
+        let mut changed = false;
+        for r in rows {
+            let (Row::Thread(t) | Row::Member { row: t, .. }) = r else { continue };
+            if !(-words::AHEAD_MS..words::LONGEST_MS).contains(&now.saturating_sub(t.facts.date)) {
+                continue;
+            }
+            if self.signins.used.contains(&t.key) || self.signin_locally_removed(&t.key) {
+                continue;
+            }
+            if self.signins.classify(t).is_some_and(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
+                if !self.signins.cached_rows.contains_key(&t.key) {
+                    changed = true;
+                }
+                self.signins.cached_rows.insert(t.key.clone(), t.clone());
+            }
+        }
+        if changed {
+            self.signins.rev += 1;
+            *self.signins.found.borrow_mut() = None;
+        }
+    }
+
+    /// Build the synthetic `ListPage` for the ephemeral `Sign-ins` Home tab, preserving day
+    /// headings and the existing Home section counts.
+    pub(super) fn signins_list_page(&self) -> ListPage {
+        let summaries = self.signin_summaries();
+        let unread = summaries.iter().filter(|s| s.facts.unread).count();
+        let mut rows: Vec<Row> = Vec::with_capacity(summaries.len() + 2);
+        let mut current_heading: Option<String> = None;
+        let mut heading_idx: Option<usize> = None;
+        for s in &summaries {
+            let label = self.day_heading(s.facts.date);
+            if current_heading.as_deref() != Some(label.as_str()) {
+                heading_idx = Some(rows.len());
+                rows.push(Row::Heading { key: format!("signins-{label}"), label: label.clone(), count: 0 });
+                current_heading = Some(label);
+            }
+            if let Some(hi) = heading_idx
+                && let Row::Heading { count, .. } = &mut rows[hi]
+            {
+                *count += 1;
+            }
+            rows.push(Row::Thread(s.clone()));
+        }
+        ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: self.list.revision,
+            epoch: self.list.epoch,
+            clock: self.clock,
+            title: "Sign-ins".to_owned(),
+            rows_total: rows.len(),
+            count: Count { total: summaries.len(), unread },
+            rows,
+            next: None,
+            sections: self.list.sections.clone(),
+            tabs: self.list.tabs.clone(),
+            active_tab: Some(HOME_SIGNINS),
+        }
+    }
+
+    /// Keep the active list view synchronized when fresh sign-ins appear, are copied/archived, or
+    /// expire:
+    /// - If viewing `Sign-ins` and the last sign-in cleared, smoothly return to `Needs you`.
+    /// - If viewing `Sign-ins` and active sign-ins remain, refresh the synthetic list in-place.
+    /// - If viewing `Updates`, exclude any newly-active fresh sign-ins from `Updates`.
+    pub(super) fn sync_signins_view(&mut self, fx: &mut Effects) {
+        if self.in_signins_tab() {
+            if self.signins().is_empty() {
+                let target = Route {
+                    scope: self.route.scope.clone(),
+                    stack: None,
+                    tab: Some(inbox_core::views::HOME_NEEDS_YOU),
+                    all: self.plain(),
+                    more: false,
+                    ..self.route.clone()
+                };
+                self.go_to(target, fx);
+            } else {
+                let page = self.signins_list_page();
+                self.land(super::List::from_page(page), true, fx);
+            }
+        } else if self.splits_here() && self.list.active_tab == Some(inbox_core::views::HOME_UPDATES) {
+            let keys: HashSet<Key> = self.signins().iter().map(|f| f.key.clone()).collect();
+            if !keys.is_empty() && self.list.exclude_keys(&keys) {
+                self.revs.list += 1;
+            }
+        }
+    }
+
+    /// A row's own sign-in action (`Copy 705218` / `Sign in`), shown on every active fresh sign-in
+    /// row (including when only 1 fresh sign-in is active, now that the bulky top banner is gone).
+    pub fn signin_of_row(&self, key: &Key) -> Option<Found> {
+        self.signins().iter().find(|f| f.key == *key).cloned()
     }
 
     /// A row's sign-in while it's fresh, however many there are (its spoken label).
@@ -229,9 +406,8 @@ impl Mail {
 
     /// `(is_fresh, shows_row_action)` for `key` without cloning `Found` on virtual row builds.
     pub fn signin_row_state(&self, key: &Key) -> (bool, bool) {
-        let all = self.signins();
-        let fresh = all.iter().any(|f| f.key == *key);
-        (fresh, fresh && all.len() >= 2)
+        let fresh = self.signins().iter().any(|f| f.key == *key);
+        (fresh, fresh)
     }
 
     /// What the list's rows show of sign-ins moved on (for the list's version).
@@ -241,7 +417,19 @@ impl Mail {
 
     /// Used (copied, opened) or put away: offered no more.
     pub(super) fn use_signins(&mut self, keys: impl IntoIterator<Item = Key>) {
-        self.signins.used.extend(keys);
+        for key in keys {
+            self.signins.cached_rows.remove(&key);
+            self.signins.used.insert(key);
+        }
+        self.signins.rev += 1;
+        *self.signins.found.borrow_mut() = None;
+        self.revs.list += 1;
+    }
+
+    /// Dismiss the bottom floating sign-in toast for `keys`: hides the toast until a newer fresh
+    /// sign-in arrives, without clearing the ephemeral `Sign-ins` tab.
+    pub(super) fn dismiss_signin_toast(&mut self, keys: impl IntoIterator<Item = Key>) {
+        self.signins.toast_dismissed.extend(keys);
         self.signins.rev += 1;
         self.revs.list += 1;
     }
@@ -263,12 +451,13 @@ impl Mail {
         self.signins.asked = None;
     }
 
-    pub(super) fn signin_answer(&mut self, result: Result<Answer, Fault>) {
+    pub(super) fn signin_answer(&mut self, result: Result<Answer, Fault>, fx: &mut Effects) {
         self.signins.busy = false;
         // A failed read keeps the last page; the next revision asks again.
         if let Ok(Answer::View(v)) = result {
             let before = self.signins();
             self.signins.page = v.rows.into_iter().filter_map(|r| if let Row::Thread(t) = r { Some(t) } else { None }).collect();
+            self.signins.cached_rows.clear();
             *self.signins.found.borrow_mut() = None;
             let after = self.signins();
             let same = before.len() == after.len()
@@ -276,6 +465,7 @@ impl Mail {
             if !same {
                 self.signins.rev += 1;
                 self.revs.list += 1;
+                self.sync_signins_view(fx);
             }
         }
     }
