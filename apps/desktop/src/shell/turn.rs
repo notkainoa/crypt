@@ -586,7 +586,7 @@ const RECORDS_TAB_ORDER: [&str; 5] = [
     "records-invoices",
     "records-orders",
     "records-travel",
-    "records-tax_legal",
+    "records-tax-legal",
 ];
 
 fn is_records_tab(key: &str) -> bool {
@@ -610,7 +610,7 @@ fn sidebar_order_key(key: &str) -> &str {
 /// - Elsewhere, uses `mail.page()`.
 pub fn page_id(mail: &crate::mail::Mail) -> String {
     if crate::mail::receipts_view::is_records_scope(mail.band_scope()) && mail.finder().is_none() {
-        return format!("records-{}", mail.receipts.filter.slug());
+        return format!("records-{}", mail.effective_receipts_filter().slug());
     }
     mail.page()
 }
@@ -1252,11 +1252,11 @@ mod tests {
             );
         }
         assert_eq!(
-            nav_step_for(&mail, "records-all", "records-tax_legal", Some(NavSource::TopTabs)),
+            nav_step_for(&mail, "records-all", "records-tax-legal", Some(NavSource::TopTabs)),
             Some(SlideDir::Left)
         );
         assert_eq!(
-            nav_step_for(&mail, "records-tax_legal", "records-all", Some(NavSource::TopTabs)),
+            nav_step_for(&mail, "records-tax-legal", "records-all", Some(NavSource::TopTabs)),
             Some(SlideDir::Right)
         );
 

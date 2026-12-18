@@ -5746,6 +5746,9 @@ impl Mail {
 
     /// More than one tab is in sight.
     pub fn has_tabs(&self) -> bool {
+        if receipts_view::is_records_scope(self.band_scope()) && self.finder().is_none() {
+            return self.visible_receipts_filters().len() > 1;
+        }
         self.live_tabs().len() > 1
     }
 
@@ -7602,6 +7605,11 @@ impl Mail {
             }
             Req::SplitCount { id, scope, .. } => self.split_counted(id, scope, result),
         }
+        if self.receipts.filter != receipts_view::ReceiptFilter::All
+            && receipts_view::is_records_scope(self.band_scope())
+        {
+            self.reconcile_receipts_filter();
+        }
         fx
     }
 
@@ -9307,6 +9315,11 @@ impl Mail {
         let mut fx = self.step_inner(event, now);
         if self.in_signins_tab() && self.signins().is_empty() {
             self.sync_signins_view(&mut fx);
+        }
+        if self.receipts.filter != receipts_view::ReceiptFilter::All
+            && receipts_view::is_records_scope(self.band_scope())
+        {
+            self.reconcile_receipts_filter();
         }
         self.split_after(split, now, &mut fx);
         if let Some(page) = self.reader.from_ahead.take() {

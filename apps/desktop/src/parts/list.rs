@@ -1095,7 +1095,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
 
     if view.records.is_empty() {
         let i = theme::ink(k.dark);
-        let words = match (mail.receipts.filter, mail.receipts.period) {
+        let words = match (view.effective_filter, mail.receipts.period) {
             (ReceiptFilter::All, PeriodFilter::AllTime) => "No receipts or records yet.".to_owned(),
             (ReceiptFilter::All, period) => format!("No receipts in {}.", period.label(view.current_month)),
             (filter, PeriodFilter::AllTime) => format!("No {} records.", filter.label()),

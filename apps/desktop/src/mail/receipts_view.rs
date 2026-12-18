@@ -248,6 +248,26 @@ impl CategoryCounts {
             ReceiptFilter::TaxLegal => self.tax_legal,
         }
     }
+
+    /// Returns the category filters that should be shown in tabs and chips:
+    /// `All` is always included first, followed by each specific category in canonical order
+    /// (`Invoices`, `Orders`, `Travel`, `Tax/Legal`) whose count is greater than 0.
+    pub fn visible_filters(self) -> Vec<ReceiptFilter> {
+        ReceiptFilter::ALL
+            .into_iter()
+            .filter(|&f| f == ReceiptFilter::All || self.for_filter(f) > 0)
+            .collect()
+    }
+
+    /// Resolves `selected` against live counts: keeps `selected` when it is `All` or still has
+    /// at least one matching record, otherwise falls back to `ReceiptFilter::All`.
+    pub fn effective_filter(self, selected: ReceiptFilter) -> ReceiptFilter {
+        if selected == ReceiptFilter::All || self.for_filter(selected) > 0 {
+            selected
+        } else {
+            ReceiptFilter::All
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2512,6 +2532,13 @@ impl ReceiptsState {
         }
     }
 
+    /// Resets `self.filter` back to `ReceiptFilter::All` if the currently selected category has
+    /// zero matching records in `counts`.
+    pub fn reconcile_filter(&mut self, counts: CategoryCounts) {
+        let next = counts.effective_filter(self.filter);
+        self.set_filter(next);
+    }
+
     pub fn set_period(&mut self, period: PeriodFilter) {
         if self.period != period {
             self.period = period;
@@ -2565,6 +2592,9 @@ impl ReceiptsState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceiptsView {
     pub current_month: YearMonth,
+    /// Active category filter after falling back to `ReceiptFilter::All` when the requested
+    /// category has zero matching records.
+    pub effective_filter: ReceiptFilter,
     /// Total records matching `period` + `search_query` (across all categories).
     pub total_records: usize,
     /// Per-category counts across `period` + `search_query` for the filter chip strip.
@@ -2620,7 +2650,21 @@ impl ReceiptsView {
                 .then_with(|| a.key.id.cmp(&b.key.id))
         });
 
+        // Pass 1: count categories across records matching search + active period so we can
+        // resolve `effective_filter` (falling back to `All` when the chosen category is empty).
         let mut category_counts = CategoryCounts::default();
+        for record in &extracted {
+            if !matches_search(record, &query) {
+                continue;
+            }
+            if !state.period.matches(record.month, current_month) {
+                continue;
+            }
+            category_counts.bump(record.category);
+        }
+        let effective_filter = category_counts.effective_filter(state.filter);
+
+        // Pass 2: collect filtered records and current-month summary using `effective_filter`.
         let mut filtered: Vec<ReceiptRecord> = Vec::new();
         let mut current_month_amounts: Vec<&MoneyAmount> = Vec::new();
         let mut current_month_count = 0usize;
@@ -2629,7 +2673,7 @@ impl ReceiptsView {
             if !matches_search(record, &query) {
                 continue;
             }
-            if state.filter.matches(record.category) && record.month == current_month {
+            if effective_filter.matches(record.category) && record.month == current_month {
                 current_month_count += 1;
                 if let Some(amt) = record.amount.as_ref() {
                     current_month_amounts.push(amt);
@@ -2638,8 +2682,7 @@ impl ReceiptsView {
             if !state.period.matches(record.month, current_month) {
                 continue;
             }
-            category_counts.bump(record.category);
-            if state.filter.matches(record.category) {
+            if effective_filter.matches(record.category) {
                 filtered.push(record.clone());
             }
         }
@@ -2708,6 +2751,7 @@ impl ReceiptsView {
 
         Self {
             current_month,
+            effective_filter,
             total_records: category_counts.all,
             category_counts,
             current_month_count,
@@ -2780,7 +2824,7 @@ impl ReceiptsView {
 
     /// Exports the currently filtered records to an RFC 4180 CSV payload.
     pub fn export_csv(&self, state: &ReceiptsState) -> CsvExport {
-        build_csv(&self.records, state.filter, state.period, self.current_month)
+        build_csv(&self.records, self.effective_filter, state.period, self.current_month)
     }
 }
 
@@ -3076,7 +3120,7 @@ pub fn summary_header_strip<S: 'static>(
 
     // Row 2: filter chips + quiet period toggle pill.
     let filter_cb = on_action.clone();
-    let chips = filter_chips_row(k, state.filter, view.category_counts, move |s: &mut S, f, tx| {
+    let chips = filter_chips_row(k, view.effective_filter, view.category_counts, move |s: &mut S, f, tx| {
         filter_cb(s, ReceiptsUiAction::SetFilter(f), tx);
     });
 
@@ -3182,6 +3226,7 @@ pub fn filter_chips_row<S: 'static>(
     on_select: impl Fn(&mut S, ReceiptFilter, &mut Tx) + Clone + 'static,
 ) -> El {
     let i = theme::ink(k.dark);
+    let active = counts.effective_filter(active);
     let mut strip = row()
         .key("receipts-filter-chips")
         .role("tablist")
@@ -3190,7 +3235,7 @@ pub fn filter_chips_row<S: 'static>(
         .center_y()
         .flex_wrap();
 
-    for filter in ReceiptFilter::ALL {
+    for filter in counts.visible_filters() {
         let on = filter == active;
         let count = counts.for_filter(filter);
         let a11y_label = if count > 0 {
@@ -3559,7 +3604,7 @@ pub fn export_modal_panel<S: 'static>(
 
     // Category chips
     let filter_cb = on_action.clone();
-    let cats = filter_chips_row(k, state.filter, view.category_counts, move |s: &mut S, f, tx| {
+    let cats = filter_chips_row(k, view.effective_filter, view.category_counts, move |s: &mut S, f, tx| {
         filter_cb(s, ReceiptsUiAction::SetFilter(f), tx);
     });
 
@@ -3744,6 +3789,7 @@ pub fn export_dialog(s: &crate::app::App, k: &Kit, height: f32, layer: &mut Vec<
                 }
                 other => {
                     s.mail.receipts.apply(&other, now_ms);
+                    s.mail.reconcile_receipts_filter();
                     tx.wake_at(tx.clock());
                 }
             }
@@ -4645,5 +4691,129 @@ mod tests {
             Some("aplos-receipts-invoices-all.csv")
         );
         assert_eq!(dialog.filters.len(), 1);
+    }
+
+    #[test]
+    fn visible_filters_and_export_modal_omit_empty_categories_in_canonical_order() {
+        let clock = fixed_clock(2026, 12, 17);
+        // Only Invoices (2) and Travel (1) present; Orders == 0 and Tax/Legal == 0.
+        let rows = vec![
+            make_summary(
+                "inv-1",
+                "Vercel",
+                Some("billing@vercel.com"),
+                "Invoice #INV-2026-1201 for December",
+                "Amount due: $20.00",
+                utc_ms(2026, 12, 15),
+            ),
+            make_summary(
+                "inv-2",
+                "Linear",
+                Some("billing@linear.app"),
+                "Invoice #LIN-8812",
+                "Total charged: €48.00",
+                utc_ms(2026, 11, 20),
+            ),
+            make_summary(
+                "trv-1",
+                "United Airlines",
+                Some("receipts@united.com"),
+                "Flight receipt & eTicket confirmation XK94LM",
+                "Total paid: $412.00",
+                utc_ms(2026, 12, 8),
+            ),
+        ];
+        let state = ReceiptsState::default();
+        let view = ReceiptsView::build(&rows, &state, &clock);
+
+        assert_eq!(view.category_counts.all, 3);
+        assert_eq!(view.category_counts.invoices, 2);
+        assert_eq!(view.category_counts.orders, 0);
+        assert_eq!(view.category_counts.travel, 1);
+        assert_eq!(view.category_counts.tax_legal, 0);
+        assert_eq!(
+            view.category_counts.visible_filters(),
+            vec![ReceiptFilter::All, ReceiptFilter::Invoices, ReceiptFilter::Travel]
+        );
+
+        // Render the Export & Spend Summary modal and inspect the category chip keys and labels.
+        struct ModalHost {
+            state: ReceiptsState,
+            view: ReceiptsView,
+        }
+        fn modal_view(s: &ModalHost, _cx: &mut rune::Cx<ModalHost>) -> El {
+            let k = theme::kit(theme::look());
+            export_modal_panel::<ModalHost>(&k, &s.state, &s.view, |_, _, _| {}, |_, _| {})
+        }
+        let mut rt = rune::Runtime::new(
+            ModalHost { state, view },
+            modal_view,
+            (600.0, 700.0),
+            rune::Env { scale: 1.0, system_dark: false },
+        );
+        rt.frame(0.0);
+        let chips: Vec<(String, String)> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| {
+                let key = e.key?;
+                if key.starts_with("receipts-chip-") {
+                    Some((key, e.label.unwrap_or_default()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            chips,
+            vec![
+                ("receipts-chip-all".to_owned(), "All (3)".to_owned()),
+                ("receipts-chip-invoices".to_owned(), "Invoices (2)".to_owned()),
+                ("receipts-chip-travel".to_owned(), "Travel (1)".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_selected_category_falls_back_to_all_across_period_and_reconcile() {
+        let rows = sample_records_fixture();
+        let clock = fixed_clock(2026, 12, 17);
+        let mut state = ReceiptsState::default();
+
+        // Tax/Legal exists in November (AllTime has 1 Tax/Legal record), but December (ThisMonth)
+        // has 0 Tax/Legal records (only Invoices, Orders, Travel).
+        state.set_filter(ReceiptFilter::TaxLegal);
+        let all_time = ReceiptsView::build(&rows, &state, &clock);
+        assert_eq!(all_time.effective_filter, ReceiptFilter::TaxLegal);
+        assert_eq!(all_time.records.len(), 1);
+
+        // Switching period to ThisMonth leaves Tax/Legal at 0 -> effective_filter falls back to All.
+        state.set_period(PeriodFilter::ThisMonth);
+        let dec_view = ReceiptsView::build(&rows, &state, &clock);
+        assert_eq!(dec_view.category_counts.tax_legal, 0);
+        assert_eq!(dec_view.effective_filter, ReceiptFilter::All);
+        assert_eq!(dec_view.records.len(), 3);
+        assert_eq!(
+            dec_view.category_counts.visible_filters(),
+            vec![
+                ReceiptFilter::All,
+                ReceiptFilter::Invoices,
+                ReceiptFilter::Orders,
+                ReceiptFilter::Travel,
+            ]
+        );
+        assert_eq!(
+            dec_view.export_csv(&state).suggested_filename,
+            "aplos-receipts-2026-12.csv"
+        );
+
+        // Reconciling state resets the stored filter back to All cleanly.
+        state.reconcile_filter(dec_view.category_counts);
+        assert_eq!(state.filter, ReceiptFilter::All);
+
+        // With zero total records, only `All` remains visible.
+        let empty_view = ReceiptsView::build(&[], &state, &clock);
+        assert_eq!(empty_view.category_counts.visible_filters(), vec![ReceiptFilter::All]);
+        assert_eq!(empty_view.effective_filter, ReceiptFilter::All);
     }
 }

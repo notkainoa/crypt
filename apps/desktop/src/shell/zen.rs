@@ -260,7 +260,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
 /// `Tax/Legal`), matching Home's `list_tabs` anatomy pixel-for-pixel so there is zero nested card
 /// inside the email tray.
 fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
-    use crate::mail::receipts_view::{ReceiptFilter, ReceiptsView, is_records_scope, summaries_from_mail};
+    use crate::mail::receipts_view::{ReceiptsView, is_records_scope, summaries_from_mail};
     // Keyed to `band_scope()` (the list actually on screen) so switching into or out of
     // Receipts & Records never flashes a phantom single-pill title or fights `turn::band_strip`.
     if !is_records_scope(mail.band_scope()) || mail.finder().is_some() {
@@ -268,6 +268,7 @@ fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     }
     let summaries = summaries_from_mail(mail);
     let view = ReceiptsView::build(&summaries, &mail.receipts, mail.clock());
+    let active_filter = view.effective_filter;
     let i = theme::ink(k.dark);
     let in_search = mail.finder().is_some_and(|f| f.split.is_none());
     let mut r = row()
@@ -276,21 +277,15 @@ fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
         .label("Receipts & Records categories")
         .gap(TAB_GAP)
         .center_y();
-    for filter in ReceiptFilter::ALL {
+    for filter in view.category_counts.visible_filters() {
         let count = view.category_counts.for_filter(filter);
-        let active = mail.receipts.filter == filter && !mail.composing_new() && !in_search;
+        let active = active_filter == filter && !mail.composing_new() && !in_search;
         let label = if count > 0 {
             format!("{}, {count}", filter.label())
         } else {
             filter.label().to_owned()
         };
-        let text_color = if active {
-            i.text
-        } else if count == 0 && filter != ReceiptFilter::All {
-            i.faint
-        } else {
-            i.muted
-        };
+        let text_color = if active { i.text } else { i.muted };
         let count_color = if active { i.muted } else { i.faint };
         let b = row()
             .key(format!("records-tab-{}", filter.slug()))
@@ -1896,5 +1891,146 @@ mod tests {
         assert!(records_tabs(&k, &mail).is_some(), "must hold Receipts tabs cleanly instead of flashing phantom single pill");
         assert!(!list::look(&mail).avatars, "must not invent avatars on outgoing Receipt rows");
         assert_eq!(turn::page_id(&mail), "records-all");
+    }
+
+    #[test]
+    fn records_tabs_hide_empty_categories_step_visible_only_and_fallback_to_all() {
+        let clock = inbox_core::LocalClock::new(1_765_900_800_000, 0);
+        let mut mail = Mail::new(inbox_core::Settings::default(), clock, &std::collections::HashMap::new());
+        mail.engine_ready();
+        let records = inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new(
+            inbox_api::triage::BUCKET_RECORDS.to_owned(),
+        ));
+        let make_row = |id: &str, name: &str, email: &str, subject: &str, preview: &str| {
+            inbox_api::Row::Thread(inbox_api::Summary {
+                key: inbox_api::Key::new("acct", id),
+                facts: inbox_api::Card {
+                    account: "acct".into(),
+                    id: id.into(),
+                    subject: subject.into(),
+                    sender: name.into(),
+                    sender_address: Some(email.into()),
+                    preview: preview.into(),
+                    date: clock.now_ms - 60_000,
+                    unread: false,
+                    unread_count: 0,
+                    messages: 1,
+                    starred: false,
+                    attachment: false,
+                    draft: false,
+                    invite: false,
+                    team: false,
+                    category: "Receipts".into(),
+                    basis: String::new(),
+                    arrived_at: None,
+                },
+                participants: name.into(),
+                people: Vec::new(),
+                lead: name.into(),
+                mailboxes: vec![inbox_api::triage::BUCKET_RECORDS.into()],
+                fresh: false,
+                impostor: None,
+                signin: None,
+                pinned: false,
+                watched: false,
+                reply_all: false,
+                triage: None,
+            })
+        };
+
+        // Load Receipts & Records with 2 Invoices + 1 Travel (Orders == 0, Tax/Legal == 0).
+        let _ = mail.step(Event::SetScope(records.clone()), 0.0);
+        let req = mail
+            .pump()
+            .into_iter()
+            .find(|r| matches!(r, crate::mail::Req::View { .. }))
+            .expect("SetScope(records) should enqueue Req::View");
+        let page = inbox_api::ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: 1,
+            epoch: 1,
+            clock,
+            title: "Receipts & Records".into(),
+            rows_total: 3,
+            count: inbox_api::Count { total: 3, unread: 0 },
+            rows: vec![
+                make_row("inv-1", "Vercel", "billing@vercel.com", "Invoice #INV-101", "Amount paid: $20.00"),
+                make_row("inv-2", "Linear", "billing@linear.app", "Invoice #LIN-202", "Amount paid: $16.00"),
+                make_row("trv-1", "United Airlines", "receipts@united.com", "Flight receipt confirmation XK94LM", "Total paid: $412.00"),
+            ],
+            next: None,
+            sections: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+        };
+        let _ = mail.answer(req, Ok(inbox_api::Answer::View(page)), 0.1);
+
+        // Render top-bar `records_tabs` and verify empty categories (Orders, Tax/Legal) are omitted
+        // while non-empty categories appear in canonical order with counts.
+        fn tabs_view(m: &Mail, _cx: &mut rune::Cx<Mail>) -> El {
+            let k = theme::kit(theme::Look { dark: true, ..Default::default() });
+            records_tabs(&k, m).unwrap_or_else(rune::el)
+        }
+        let read_tabs = |rt: &mut rune::Runtime<Mail>, t: f64| -> Vec<(String, String)> {
+            rt.invalidate();
+            rt.frame(t);
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| {
+                    let key = e.key?;
+                    if key.starts_with("records-tab-") {
+                        Some((key, e.label.unwrap_or_default()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        let mut rt = rune::Runtime::new(
+            mail,
+            tabs_view,
+            (640.0, 64.0),
+            rune::Env { scale: 1.0, system_dark: true },
+        );
+        assert_eq!(
+            read_tabs(&mut rt, 0.0),
+            vec![
+                ("records-tab-all".to_owned(), "All, 3".to_owned()),
+                ("records-tab-invoices".to_owned(), "Invoices, 2".to_owned()),
+                ("records-tab-travel".to_owned(), "Travel, 1".to_owned()),
+            ]
+        );
+
+        // Horizontal tab stepping visits only visible non-empty tabs and wraps cleanly.
+        use crate::mail::receipts_view::ReceiptFilter;
+        assert!(rt.state.has_tabs());
+        assert_eq!(rt.state.receipts.filter, ReceiptFilter::All);
+        let _ = rt.state.step(Event::StepTab(1), 0.2);
+        assert_eq!(rt.state.receipts.filter, ReceiptFilter::Invoices);
+        let _ = rt.state.step(Event::StepTab(1), 0.3);
+        assert_eq!(rt.state.receipts.filter, ReceiptFilter::Travel);
+        let _ = rt.state.step(Event::StepTab(1), 0.4);
+        assert_eq!(rt.state.receipts.filter, ReceiptFilter::All);
+        let _ = rt.state.step(Event::StepTab(-1), 0.5);
+        assert_eq!(rt.state.receipts.filter, ReceiptFilter::Travel);
+        assert_eq!(turn::page_id(&rt.state), "records-travel");
+
+        // When the selected category (Travel) drops to 0 records after archiving its last receipt,
+        // active filter resets cleanly back to `All` and `Travel` disappears from `records_tabs`.
+        let trv_key = inbox_api::Key::new("acct", "trv-1");
+        let _ = rt.state.step(Event::Point(crate::mail::Item::Thread(trv_key)), 0.6);
+        let _ = rt.state.step(Event::Archive, 0.7);
+        assert_eq!(rt.state.receipts.filter, ReceiptFilter::All);
+        assert_eq!(turn::page_id(&rt.state), "records-all");
+
+        assert_eq!(
+            read_tabs(&mut rt, 0.8),
+            vec![
+                ("records-tab-all".to_owned(), "All, 2".to_owned()),
+                ("records-tab-invoices".to_owned(), "Invoices, 2".to_owned()),
+            ]
+        );
     }
 }

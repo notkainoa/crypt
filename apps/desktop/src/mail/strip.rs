@@ -241,8 +241,47 @@ impl Mail {
         self.splits_here() && self.list.active_tab == Some("feed") && self.open_key().is_some() && self.split_shown().is_none()
     }
 
+    /// Visible category tabs for Receipts & Records (`All` plus non-empty categories in canonical
+    /// order), derived from the records currently held by `self.list`.
+    pub fn visible_receipts_filters(&self) -> Vec<receipts_view::ReceiptFilter> {
+        let summaries = receipts_view::summaries_from_mail(self);
+        let view = receipts_view::ReceiptsView::build(&summaries, &self.receipts, self.clock());
+        view.category_counts.visible_filters()
+    }
+
+    /// Effective active category filter for Receipts & Records, falling back to `All` whenever
+    /// the stored filter currently has zero matching records.
+    pub fn effective_receipts_filter(&self) -> receipts_view::ReceiptFilter {
+        let summaries = receipts_view::summaries_from_mail(self);
+        let view = receipts_view::ReceiptsView::build(&summaries, &self.receipts, self.clock());
+        view.effective_filter
+    }
+
+    /// Resets `self.receipts.filter` back to `All` when the currently selected category has zero
+    /// matching records in the active Receipts & Records list/period.
+    pub fn reconcile_receipts_filter(&mut self) {
+        if self.receipts.filter == receipts_view::ReceiptFilter::All {
+            return;
+        }
+        let summaries = receipts_view::summaries_from_mail(self);
+        let view = receipts_view::ReceiptsView::build(&summaries, &self.receipts, self.clock());
+        self.receipts.reconcile_filter(view.category_counts);
+    }
+
     /// Tab and Shift-Tab: the tab before or after, round the ends.
     pub(super) fn step_tab(&mut self, delta: i32, now: f64, fx: &mut Effects) {
+        if receipts_view::is_records_scope(self.band_scope()) && self.finder().is_none() {
+            let filters = self.visible_receipts_filters();
+            if filters.len() < 2 {
+                self.receipts.set_filter(receipts_view::ReceiptFilter::All);
+                return;
+            }
+            let current = self.effective_receipts_filter();
+            let at = filters.iter().position(|&f| f == current).unwrap_or(0) as i32;
+            let next = filters[(at + delta).rem_euclid(filters.len() as i32) as usize];
+            self.receipts.set_filter(next);
+            return;
+        }
         let tabs = self.live_tabs();
         if tabs.len() < 2 {
             return;
