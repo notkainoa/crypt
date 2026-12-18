@@ -189,6 +189,9 @@ pub fn code(subject: &str, text: &str) -> Option<String> {
 
 /// The part of a domain someone registers: "mail.paypal.co.uk" -> "paypal.co.uk", lower case.
 pub fn registrable(domain: &str) -> String {
+    if let Some(reg) = inbox_domain::registrable(domain) {
+        return reg;
+    }
     let labels: Vec<&str> = domain.trim_end_matches('.').split('.').filter(|l| !l.is_empty()).collect();
     let n = labels.len();
     let two_level = n >= 3 && matches!(labels[n - 2], "co" | "com" | "org" | "net" | "ac" | "gov" | "ne" | "or") && labels[n - 1].len() == 2;

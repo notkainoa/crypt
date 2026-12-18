@@ -29,7 +29,7 @@ mod snippets;
 pub mod rules;
 pub mod splits;
 pub mod splitview;
-pub mod glance;
+pub use inbox_engine::ai::glance;
 pub mod smart;
 pub mod signin;
 pub mod trackers;
