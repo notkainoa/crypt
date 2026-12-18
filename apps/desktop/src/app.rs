@@ -1244,6 +1244,19 @@ impl App {
                         changed = true;
                     }
                 }
+                // Aplos: triage changed rows (the list and reader also hear Changed for them).
+                EngineEvent::Notice(EngineNotice::Triage { rev, updated }) => {
+                    changed = true;
+                    self.mail.ai.triage(rev, updated);
+                }
+                EngineEvent::TriageProgress(progress) => {
+                    changed = true;
+                    self.mail.ai.progress(progress);
+                }
+                EngineEvent::AiChat { run_id, event } => {
+                    changed = true;
+                    self.mail.ai.chat_event(run_id, event);
+                }
                 EngineEvent::Notice(EngineNotice::Account { account, state, delta }) => {
                     changed = true;
                     let before = self.mail.directory().progress(&account).synced_ms;

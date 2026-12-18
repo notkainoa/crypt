@@ -44,6 +44,10 @@ const NOTICE_CAPACITY: usize = 32;
 /// this answer is only stored (the view arrives through the same door as each change), so it is
 /// no one's pending request and the app never hears it.
 pub(crate) const MESH_ASK: u64 = 0;
+/// The id the transport asks Command::AiSubscribe with, once on each connection, so the app hears
+/// Aplos pushes (Notice::Triage, triage progress) wherever it reconnects. Its answer is swallowed
+/// (an older service answers Invalid: it has none to send).
+pub(crate) const AI_ASK: u64 = u64::MAX;
 
 /// One intent's id, made here: 48 bits of the millisecond and 80 of randomness, as a ULID's 26
 /// characters. The same key asked again is the same request.
@@ -464,7 +468,7 @@ impl Shared {
                     Ok(Answer::Mesh(mesh)) => self.told(mesh.clone()),
                     _ => {}
                 }
-                if id == MESH_ASK {
+                if id == MESH_ASK || id == AI_ASK {
                     return Step::Next;
                 }
                 self.post(Event::Reply { id, result });
@@ -514,6 +518,17 @@ impl Shared {
                 // Only a stop we asked for is ours; otherwise the service went away.
                 if self.closing() { Step::End } else { Step::Lost }
             }
+            // Aplos: events like the engine's own (posting wakes the app).
+            ServerMessage::TriageProgress { progress } => {
+                self.post(Event::TriageProgress(progress));
+                Step::Next
+            }
+            ServerMessage::AiChat { run_id, event } => {
+                self.post(Event::AiChat { run_id, event });
+                Step::Next
+            }
+            // A newer service's frame: skipped, the link stays.
+            ServerMessage::Unknown => Step::Next,
         }
     }
 

@@ -181,6 +181,10 @@ pub struct Summary {
     /// that doesn't say, so Reply all stays offered.
     #[serde(default = "offered")]
     pub reply_all: bool,
+    /// Aplos: the row's triage (placement, one-line summary, up to two actions); None before
+    /// triage has anything for it, and from an engine without Aplos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<crate::triage::ThreadTriageRow>,
 }
 fn offered() -> bool {
     true

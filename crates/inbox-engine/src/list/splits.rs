@@ -50,7 +50,8 @@ fn membership(
         .collect::<Vec<_>>();
     let mut members = BTreeMap::new();
     for (key, facet, _) in st.inbox_facets(scope, &keys)? {
-        let split = builtin(&facet)?;
+        // Mail an inbox files into a sidebar bucket is in no tab.
+        let Some(split) = builtin(&facet) else { continue };
         members.insert(
             (key.account.clone(), key.id.clone()),
             SplitMember {
@@ -70,10 +71,9 @@ fn membership(
     Ok(members.into_values().collect())
 }
 
-fn builtin(facet: &Facet) -> Result<&'static str, Fault> {
-    section(PresetId::Splits, facet)
-        .map(|i| PresetId::Splits.spec().sections[i].id)
-        .ok_or(Fault::Invalid)
+/// The Home tab a row is in; None for one filed into a sidebar bucket.
+fn builtin(facet: &Facet) -> Option<&'static str> {
+    section(PresetId::Splits, facet).map(|i| PresetId::Splits.spec().sections[i].id)
 }
 
 #[allow(clippy::too_many_arguments, reason = "internal engine read helper with snapshot/freshness state")]
@@ -87,7 +87,7 @@ pub(crate) fn inspect(
     fresh_epoch: u64,
     ignore_fresh: bool,
 ) -> Result<Answer, Fault> {
-    let mut sc = st.list_scope(mailbox, clock.now_ms)?;
+    let mut sc = st.list_scope(slot_scope_of(PresetId::Splits, mailbox, false), clock.now_ms)?;
     sc.ignore_fresh = ignore_fresh;
     if !sc.is_inbox() || tabs.len() > 256 {
         return Err(Fault::Invalid);
@@ -175,12 +175,7 @@ pub(crate) fn inspect(
                 None => 0,
             };
             q.after = after;
-            q.route.tab = PresetId::Splits
-                .spec()
-                .sections
-                .iter()
-                .find(|s| s.id == split)
-                .map(|s| s.id);
+            q.route.tab = split_tab(&split);
             let (rows, total, more, next) = if q.route.tab.is_some() && text.is_empty() {
                 let page = view_page(st, &q, clock, revision, true, ignore_fresh)?;
                 let rows = page
@@ -225,7 +220,7 @@ pub(crate) fn inspect(
                         .collect();
                     let mut hits = vec![];
                     for (key, facet, unread) in st.inbox_facets(sc, &pairs)? {
-                        if builtin(&facet)? == split && (!unread_only || unread) {
+                        if builtin(&facet) == Some(q.route.tab.unwrap_or_default()) && (!unread_only || unread) {
                             hits.push(Hit {
                                 account: key.account,
                                 conversation: key.id,
@@ -270,7 +265,7 @@ pub(crate) fn message_scope(
     clock: LocalClock,
     ignore_fresh: bool,
 ) -> Result<Vec<Key>, Fault> {
-    let mut sc = st.list_scope(mailbox, clock.now_ms)?;
+    let mut sc = st.list_scope(slot_scope_of(PresetId::Splits, mailbox, false), clock.now_ms)?;
     sc.ignore_fresh = ignore_fresh;
     if !sc.is_inbox() {
         return Err(Fault::Invalid);
@@ -288,14 +283,9 @@ pub(crate) fn message_scope(
             .map(|h| Key::new(h.account, h.conversation))
             .collect());
     }
-    if !PresetId::Splits
-        .spec()
-        .sections
-        .iter()
-        .any(|s| s.id == split)
-    {
+    let Some(tab) = split_tab(split) else {
         return Err(Fault::Invalid);
-    }
+    };
     let hits = st.inbox_search_keys(&search::Parsed::default(), &scope, clock.now_ms)?;
     let pairs = hits
         .into_iter()
@@ -303,7 +293,7 @@ pub(crate) fn message_scope(
         .collect::<Vec<_>>();
     let mut keys = Vec::new();
     for (key, facet, _) in st.inbox_facets(sc, &pairs)? {
-        if builtin(&facet)? == split {
+        if builtin(&facet) == Some(tab) {
             keys.push(key);
         }
     }

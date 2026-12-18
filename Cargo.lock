@@ -2556,6 +2556,7 @@ dependencies = [
  "inbox-domain",
  "jiff",
  "serde",
+ "serde_json",
  "web-time",
 ]
 

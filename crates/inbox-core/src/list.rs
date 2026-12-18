@@ -190,7 +190,7 @@ pub fn build_fresh(dir: &Directory, threads: &[Thread], view: &View, route: &Rou
                 .zip(&groups)
                 .map(|(s, g)| Tab { id: s.id, name: s.name, unread: g.iter().filter(|&&i| threads[i].unread).count() })
                 .collect();
-            let active = route.tab.and_then(|t| spec.sections.iter().position(|s| s.id == t)).unwrap_or(0);
+            let active = route.tab.and_then(|t| spec.sections.iter().position(|s| s.id == t || crate::views::split_section_id(&t) == Some(s.id))).unwrap_or(0);
             BuiltList {
                 items: groups.get(active).map(|g| thread_rows(g)).unwrap_or_default(),
                 tabs,

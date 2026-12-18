@@ -1530,10 +1530,11 @@ mod tests {
     fn shape_fingerprint_matches_schema_26_and_allows_schema_25_reader() {
         let (_dir, st) = test_store("shape");
         st.check_shape().expect("shape valid");
-        assert_eq!(crate::SCHEMA, 27);
+        assert_eq!(crate::SCHEMA, 28);
         assert_eq!(crate::MIN_READER, 24);
         assert!(crate::readable(26, Some(24)));
         assert!(crate::readable(27, Some(24)));
+        assert!(crate::readable(28, Some(24)));
         // A schema-25 binary runs `(1..=25).contains(&v) || v > 25 && min.is_some_and(|m| m <= 25)`.
         const { assert!(crate::SCHEMA >= 26 && crate::MIN_READER <= 25) };
     }

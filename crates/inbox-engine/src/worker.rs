@@ -40,6 +40,8 @@ mod chips;
 mod autopilot;
 mod unsub_agent;
 mod screener;
+mod ai_triage;
+mod ai_chat;
 use super::*;
 use inbox_source::{self as s, Source};
 use inbox_store::{ImapAccount, Store};
@@ -1541,6 +1543,26 @@ impl Worker {
                 return self.write_draft(id, write::Ask { account, conversation, message, to, draft, instruction, signature });
             }
             Command::SuggestReplies { account, conversation } => return self.suggest_replies(id, account, conversation),
+            // ----- Aplos (worker/ai_triage.rs, worker/ai_chat.rs) -----
+            // The service keeps who asked for Aplos pushes; an engine's own client hears them all.
+            Command::AiSubscribe => Answer::Configured,
+            Command::AiConfigGet => Answer::AiConfig(self.aplos_config_view()?),
+            Command::AiConfigSet(patch) => self.aplos_config_set(patch)?,
+            Command::AiKeySet { provider, key } => self.aplos_key_set(provider, key)?,
+            Command::AiKeyClear { provider } => self.aplos_key_clear(provider)?,
+            Command::AiTestProvider { provider } => self.aplos_test_provider(provider)?,
+            Command::TriageStatus => self.aplos_status()?,
+            Command::TriageRetriage { thread_keys, force } => self.aplos_retriage(thread_keys, force)?,
+            Command::TriageFeedback(fb) => self.aplos_feedback(fb)?,
+            Command::TriageRecordSignal { thread_key, signal } => self.aplos_signal(thread_key, signal)?,
+            Command::TriageDismissAction { thread_key, action_id } => self.aplos_action(thread_key, action_id, false)?,
+            Command::TriageMarkActionExecuted { thread_key, action_id } => self.aplos_action(thread_key, action_id, true)?,
+            Command::AiChatSend(req) => return self.aplos_chat_send(id, req),
+            Command::AiChatCancel { run_id } => self.aplos_chat_cancel(run_id)?,
+            Command::AiChatSessions => self.aplos_chat_sessions()?,
+            Command::AiChatLoad { session_id } => self.aplos_chat_load(&session_id)?,
+            Command::AiChatDelete { session_id } => self.aplos_chat_delete(&session_id)?,
+            Command::AiDraftReply { thread_key, instruction, tone } => self.aplos_draft_reply(thread_key, instruction, tone)?,
             Command::AttachBytes { draft, name, mime, bytes, id: Some(file) } => {
                 self.attach_bytes_as(id, &file, &draft, name, mime, bytes)?;
                 return Ok(());
@@ -2051,7 +2073,8 @@ impl Worker {
             | Command::SearchMail { .. }
             | Command::Locate(_)
             | Command::DraftRows { .. }
-            | Command::Files { .. } => {
+            | Command::Files { .. }
+            | Command::AiUnifiedSearch { .. } => {
                 return Err(Fault::Invalid);
             }
             Command::Open {

@@ -273,6 +273,60 @@ pub struct Settings {
     /// Split view's list column, in points (`SPLIT_WIDTH_MIN..=SPLIT_WIDTH_MAX`).
     #[serde(default = "split_width", deserialize_with = "clamped_split_width")]
     pub split_width: u16,
+    /// Aplos: how a conversation opens in the reader (Summary, Full, or Smart picks per thread).
+    #[serde(default)]
+    pub thread_read_mode: ThreadReadMode,
+    /// Aplos: a one-line AI summary on inbox rows where triage wrote one; on by default.
+    #[serde(default = "on")]
+    pub ai_row_summaries: bool,
+    /// Aplos: up to two suggested action pills on inbox rows; on by default.
+    #[serde(default = "on")]
+    pub ai_row_actions: bool,
+    /// Aplos: AI triage sorts Home into Needs you / Updates / New people / Waiting on and files
+    /// the rest into the sidebar buckets; on by default (off: deterministic filing only).
+    #[serde(default = "on")]
+    pub ai_home_sorting: bool,
+}
+
+/// How the reader opens a conversation (Settings › AI › Reading). `Smart`, the default, opens
+/// dense or structured threads (receipts, shipping, long back-and-forths) in Summary and short
+/// human mail (under `SHORT_HUMAN_CHARS`), New people and Newsletters in Full.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadReadMode {
+    #[default]
+    Smart,
+    Summary,
+    Full,
+}
+
+/// Short human mail (fewer visible characters than this) is never summarized: it reads in Full.
+pub const SHORT_HUMAN_CHARS: usize = 300;
+
+impl ThreadReadMode {
+    pub const ALL: [ThreadReadMode; 3] = [ThreadReadMode::Smart, ThreadReadMode::Summary, ThreadReadMode::Full];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ThreadReadMode::Smart => "Smart",
+            ThreadReadMode::Summary => "Summary",
+            ThreadReadMode::Full => "Full",
+        }
+    }
+
+    /// Whether a thread opens in Summary. `has_summary`: triage wrote a reader summary;
+    /// `human_chars`: the newest human message's visible length (None: machine mail);
+    /// `full_first`: a New people thread or a Newsletter, which always open in Full under Smart.
+    pub fn opens_in_summary(self, has_summary: bool, human_chars: Option<usize>, full_first: bool) -> bool {
+        if !has_summary {
+            return false;
+        }
+        match self {
+            ThreadReadMode::Summary => true,
+            ThreadReadMode::Full => false,
+            ThreadReadMode::Smart => !full_first && human_chars.is_none_or(|n| n >= SHORT_HUMAN_CHARS),
+        }
+    }
 }
 
 /// How the window lays out the list and a conversation (Settings › Appearance › View).
@@ -430,6 +484,10 @@ impl Default for Settings {
             auto_archive_signin_codes: false,
             view_layout: ViewLayout::Zen,
             split_width: SPLIT_WIDTH,
+            thread_read_mode: ThreadReadMode::Smart,
+            ai_row_summaries: true,
+            ai_row_actions: true,
+            ai_home_sorting: true,
         }
     }
 }
@@ -533,5 +591,34 @@ impl Settings {
 
     pub fn reset_preset(&mut self) {
         self.changes.remove(&self.preset);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod aplos_tests {
+    use super::*;
+
+    #[test]
+    fn older_settings_read_with_aplos_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"version":1,"preset":"column"}"#).expect("old settings parse");
+        assert_eq!(s.thread_read_mode, ThreadReadMode::Smart);
+        assert!(s.ai_row_summaries && s.ai_row_actions && s.ai_home_sorting);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).expect("ser")).expect("de");
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn read_mode_smart_rules() {
+        let smart = ThreadReadMode::Smart;
+        assert!(!smart.opens_in_summary(false, None, false), "no summary, no Summary");
+        assert!(smart.opens_in_summary(true, None, false), "machine mail with a summary");
+        assert!(!smart.opens_in_summary(true, Some(120), false), "short human mail reads in full");
+        assert!(smart.opens_in_summary(true, Some(SHORT_HUMAN_CHARS), false));
+        assert!(!smart.opens_in_summary(true, None, true), "new people and newsletters read in full");
+        assert!(ThreadReadMode::Summary.opens_in_summary(true, Some(10), true));
+        assert!(!ThreadReadMode::Full.opens_in_summary(true, None, false));
+        let m: ThreadReadMode = serde_json::from_str("\"summary\"").expect("slug");
+        assert_eq!(m, ThreadReadMode::Summary);
     }
 }

@@ -40,6 +40,8 @@ pub mod clean;
 pub mod screen;
 pub mod suggest;
 pub mod faces;
+/// Aplos: the engine's AI pushes as the app holds them (triage progress and revision, chat events).
+pub mod ai_state;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -1147,6 +1149,8 @@ pub enum Req {
     /// The inboxes' newest conversations, every split: where fresh sign-ins are looked for
     /// (signin.rs).
     SignIns,
+    /// Aplos: one AI request (`ai_state::AiReq`); its answer lands in `Mail::ai`.
+    Ai(ai_state::AiReq),
 }
 
 /// What the engine told the app about its mail.
@@ -2555,6 +2559,8 @@ impl Default for OpenCodeState {
 }
 
 pub struct Mail {
+    /// Aplos: the engine's AI pushes (triage progress and revision, chat events).
+    pub ai: ai_state::AiState,
     /// The engine's image senders once it has answered (`set_image_senders`).
     image_senders: Option<Vec<String>>,
     /// Conversations currently watched by the user (always notify on new replies).
@@ -3038,6 +3044,7 @@ impl Mail {
     pub fn new(settings: Settings, clock: LocalClock, synced: &HashMap<String, i64>) -> Mail {
         let view = settings.view();
         Mail {
+            ai: ai_state::AiState::default(),
             image_senders: None,
             watched_threads: std::collections::HashSet::new(),
             opencode: OpenCodeState::default(),
@@ -6097,6 +6104,7 @@ impl Mail {
         out.extend(cancels.into_iter().map(Req::CancelAttachment));
         out.append(&mut self.unsub_asks);
         out.extend(self.split_asks());
+        out.extend(self.ai.take_asks().into_iter().map(Req::Ai));
         out
     }
 
@@ -6162,6 +6170,7 @@ impl Mail {
             }
             Req::Months { .. } => self.months_busy = false,
             Req::SignIns => self.signin_unsent(),
+            Req::Ai(r) => self.ai.unsent(r),
             Req::Reader { key, after } => {
                 self.reader_busy = false;
                 self.want_reader.get_or_insert((key, false, after));
@@ -6683,6 +6692,7 @@ impl Mail {
                 }
             }
             Req::SignIns => self.signin_answer(result),
+            Req::Ai(r) => self.ai.answered(r, result),
             Req::Months { scope, revision } => {
                 self.months_busy = false;
                 // Kept even when it failed (empty): asked again at the next revision, not every

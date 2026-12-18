@@ -250,6 +250,8 @@ pub struct Addresses {
     /// To and Cc of the newest message filed in Sent (at most 16).
     pub sent_to: Vec<Person>,
     pub boxes: Vec<String>,
+    /// Aplos: the row's triage (Summary.triage), read for the page in one batch.
+    pub triage: Option<inbox_api::ThreadTriageRow>,
 }
 /// Whether a program sent a message, from its headers' evidence, its sender and the provider's
 /// category (Header::automated).
@@ -308,7 +310,7 @@ impl Store {
         Ok(())
     }
     pub fn list_scope<'a>(&self, id: &'a str, now_ms: i64) -> Result<ListScope<'a>> {
-        let inbox = id == INBOXES || self.db.prepare_cached(
+        let inbox = id == INBOXES || inbox_api::triage::windowed_scope(id) || self.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM collections WHERE id=?1 AND role='inbox')"
         )?.query_row([id], |r| r.get::<_, bool>(0))?;
         Ok(ListScope { id, since: if inbox { inbox_cutoff(now_ms) } else { i64::MIN }, ignore_fresh: false, exclude_pinned: false })
@@ -878,6 +880,13 @@ impl Store {
             tx.execute("UPDATE projection_schema SET v=?1", [ARCHIVE_SCOPE])?;
             tx.commit()?;
         }
+        // Aplos: conversations an older build republished without their Home or bucket rows
+        // (and, once, every conversation of a profile from before them).
+        {
+            let tx = self.db.transaction()?;
+            crate::triage::reconcile_aplos(&tx)?;
+            tx.commit()?;
+        }
         self.indexed = true;
         self.reset_fresh(None)?;
         self.refresh_projection()
@@ -950,6 +959,8 @@ impl Store {
       INSERT INTO scope_slot SELECT x.scope,x.a,x.id,coalesce((SELECT bundle FROM filing_override fo WHERE (fo.a,fo.conversation)=(c.a,c.id)),(SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category),c.team,
        EXISTS(SELECT 1 FROM entries e CROSS JOIN invites i ON (i.a,i.entry)=(e.a,e.id) WHERE e.a=x.a AND e.conversation=x.id),max(x.u),max(x.f),CASE WHEN max(x.at)>0 THEN max(x.at) ELSE max(c.last_ms,coalesce((SELECT returned_ms FROM snoozes z WHERE (z.a,z.conversation)=(c.a,c.id) AND z.state='returned'),0)) END
        FROM slots x CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) GROUP BY x.scope,x.a,x.id"),[])?;
+        // Aplos: Home (`@home`, kind = its section) and the sidebar buckets, from the rows above.
+        crate::triage::publish_aplos(tx)?;
         // What each mailbox's rows did at this revision: appeared, left, moved (date, so place,
         // changed) or changed (facts only). Kept for the last 2,000 revisions.
         tx.execute_batch("INSERT OR REPLACE INTO slot_change SELECT (SELECT value+1 FROM projection_rev),o.scope,o.a,o.id,'left',NULL,o.date FROM temp.old_slot o WHERE NOT EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(o.scope,o.a,o.id));
@@ -1669,6 +1680,7 @@ impl Store {
                     to: vec![],
                     sent_to: vec![],
                     boxes: vec![],
+                    triage: None,
                 },
             );
         }
@@ -1770,6 +1782,12 @@ impl Store {
                 && x.boxes.len() < 256
             {
                 x.boxes.push(b);
+            }
+        }
+        let keys: Vec<(String, String)> = cards.iter().map(|(c, _)| (c.account.clone(), c.id.clone())).collect();
+        for (k, row) in self.triage_rows(&keys)? {
+            if let Some(x) = out.get_mut(&k) {
+                x.triage = Some(row);
             }
         }
         Ok(out)

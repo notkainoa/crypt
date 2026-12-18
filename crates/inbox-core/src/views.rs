@@ -23,8 +23,9 @@ pub enum PresetId {
     Editorial,
     /// A slim sidebar beside a list of people by day, each day's bundles after them.
     Shelf,
-    /// The default layout's inbox: Important and Other, each newest first by day. Not a layout
-    /// of its own (nothing offers it); the app asks for it where the inbox shows its splits.
+    /// The default layout's inbox: Aplos Home's four tabs (Needs you, Updates, New people,
+    /// Waiting on), each newest first by day. Not a layout of its own (nothing offers it); the app
+    /// asks for it where the inbox shows its splits.
     Splits,
 }
 
@@ -111,10 +112,63 @@ impl ReaderPosition {
     }
 }
 
+/// Aplos Home: the four inbox tabs, as slugs (stable: stored in `scope_slot.kind` for `HOME_SCOPE`
+/// rows, in saved routes and on the wire; never renamed).
+pub const HOME_NEEDS_YOU: &str = "needs_you";
+pub const HOME_UPDATES: &str = "updates";
+pub const HOME_NEW_PEOPLE: &str = "new_people";
+pub const HOME_WAITING_ON: &str = "waiting_on";
+/// The Home sections in tab order.
+pub const HOME_SECTIONS: [&str; 4] = [HOME_NEEDS_YOU, HOME_UPDATES, HOME_NEW_PEOPLE, HOME_WAITING_ON];
+/// The projection scope that lists every inbox's Home conversations, each row's kind its Home
+/// section (the store materializes it beside `@inboxes`; the Splits preset reads it).
+pub const HOME_SCOPE: &str = "@home";
+/// Sidebar bucket scopes. Receipts & Records gathers from `@live` (a filing cabinet: archived
+/// receipts stay); Newsletters and Everything Else gather from the inboxes. Their rows keep the
+/// conversation's filing bundle as kind.
+pub const BUCKET_RECORDS: &str = "@bucket:records";
+pub const BUCKET_NEWSLETTERS: &str = "@bucket:newsletters";
+pub const BUCKET_EVERYTHING_ELSE: &str = "@bucket:everything_else";
+/// Every sidebar bucket scope, in sidebar order.
+pub const BUCKET_SCOPES: [&str; 3] = [BUCKET_RECORDS, BUCKET_NEWSLETTERS, BUCKET_EVERYTHING_ELSE];
+
+/// Whether a projection kind is a Home section slug (a `HOME_SCOPE` row's).
+pub fn is_home_kind(kind: &str) -> bool {
+    HOME_SECTIONS.contains(&kind)
+}
+
+/// Whether a scope id is one of the sidebar bucket scopes.
+pub fn is_bucket_scope(scope: &str) -> bool {
+    BUCKET_SCOPES.contains(&scope)
+}
+
+/// Whether a projection scope is listed with the inbox's 30-day window: the Home scope and the
+/// buckets gathered from the inboxes (Records gathers from `@live`, so it keeps every date).
+pub fn windowed_scope(scope: &str) -> bool {
+    scope == HOME_SCOPE || scope == BUCKET_NEWSLETTERS || scope == BUCKET_EVERYTHING_ELSE
+}
+
+/// The inbox split a tab id names: a Home section slug as it is, or a legacy id kept by earlier
+/// builds and saved preferences (`important`, `do_now`, `follow_up`, `feed`, `other`, and the
+/// camelCase forms Aplos used). None for an id that is no split (a saved split's own id).
+pub fn split_section_id(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "needs_you" | "needsYou" | "important" | "do_now" | "doNow" => HOME_NEEDS_YOU,
+        "updates" | "feed" | "other" => HOME_UPDATES,
+        "new_people" | "newPeople" => HOME_NEW_PEOPLE,
+        "waiting_on" | "waitingOn" | "follow_up" | "followUp" => HOME_WAITING_ON,
+        _ => return None,
+    })
+}
+
 /// Every field is ANDed; an empty query matches everything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Query {
     pub categories: Option<&'static [Category]>,
+    /// Aplos Home sections it takes. A facet whose kind is a Home section slug (a `HOME_SCOPE`
+    /// row) is matched by this alone, and never by a query without it; any other kind by
+    /// `categories` as before.
+    pub kinds: Option<&'static [&'static str]>,
     pub team: Option<bool>,
     pub invite: Option<bool>,
     /// Unread when the list was last refreshed (see [`crate::Inbox::is_fresh`]): mail that came
@@ -123,14 +177,27 @@ pub struct Query {
 }
 
 impl Query {
-    pub const ALL: Query = Query { categories: None, team: None, invite: None, fresh: None };
+    pub const ALL: Query = Query { categories: None, kinds: None, team: None, invite: None, fresh: None };
 
     const fn of(categories: &'static [Category]) -> Query {
-        Query { categories: Some(categories), team: None, invite: None, fresh: None }
+        Query { categories: Some(categories), kinds: None, team: None, invite: None, fresh: None }
     }
 
     const fn people(fresh: bool) -> Query {
-        Query { categories: Some(&[Category::People]), team: None, invite: None, fresh: Some(fresh) }
+        Query { categories: Some(&[Category::People]), kinds: None, team: None, invite: None, fresh: Some(fresh) }
+    }
+
+    /// A Home section: its slug on `HOME_SCOPE` rows, and the filing bundles that stand for it
+    /// where no triage applies (a single account's inbox, the in-memory model).
+    const fn home(kinds: &'static [&'static str], fallback: &'static [Category]) -> Query {
+        Query { categories: Some(fallback), kinds: Some(kinds), team: None, invite: None, fresh: None }
+    }
+
+    /// [`Query::matches_facets`] for a projection facet whose kind is a raw string: a Home section
+    /// slug is matched by `kinds`, any other by its bundle (`category`).
+    pub fn matches_kind(&self, kind: &str, category: Category, team: bool, invite: bool, fresh: bool) -> bool {
+        let placed = if is_home_kind(kind) { self.kinds.is_some_and(|k| k.contains(&kind)) } else { self.categories.is_none_or(|c| c.contains(&category)) };
+        placed && self.team.is_none_or(|v| v == team) && self.invite.is_none_or(|v| v == invite) && self.fresh.is_none_or(|f| fresh == f)
     }
 
     pub fn matches(&self, t: &Thread) -> bool {
@@ -302,9 +369,9 @@ const COLUMN_SECTIONS: [SectionSpec; 7] = [
 ];
 
 const TRIAGE_SECTIONS: [SectionSpec; 7] = [
-    rows("important", "Important", Query { categories: Some(&[Category::People]), team: Some(false), invite: Some(false), fresh: None }),
-    rows("team", "Team", Query { categories: Some(&[Category::People]), team: Some(true), invite: Some(false), fresh: None }),
-    rows("calendar", "Calendar", Query { categories: None, team: None, invite: Some(true), fresh: None }),
+    rows("important", "Important", Query { categories: Some(&[Category::People]), kinds: None, team: Some(false), invite: Some(false), fresh: None }),
+    rows("team", "Team", Query { categories: Some(&[Category::People]), kinds: None, team: Some(true), invite: Some(false), fresh: None }),
+    rows("calendar", "Calendar", Query { categories: None, kinds: None, team: None, invite: Some(true), fresh: None }),
     rows("updates", "Updates", Query::of(&[Category::Notifications])),
     rows("receipts", "Receipts", Query::of(&[Category::Receipts, Category::Deliveries])),
     rows("news", "News", Query::of(&[Category::Newsletters])),
@@ -313,8 +380,8 @@ const TRIAGE_SECTIONS: [SectionSpec; 7] = [
 
 /// Runway's splits: people first, then what machines send, each in a tab of its own.
 const RUNWAY_SECTIONS: [SectionSpec; 6] = [
-    rows("important", "Important", Query { categories: Some(&[Category::People]), team: None, invite: Some(false), fresh: None }),
-    rows("calendar", "Calendar", Query { categories: None, team: None, invite: Some(true), fresh: None }),
+    rows("important", "Important", Query { categories: Some(&[Category::People]), kinds: None, team: None, invite: Some(false), fresh: None }),
+    rows("calendar", "Calendar", Query { categories: None, kinds: None, team: None, invite: Some(true), fresh: None }),
     rows("updates", "Updates", Query::of(&[Category::Notifications])),
     rows("receipts", "Receipts", Query::of(&[Category::Receipts, Category::Deliveries])),
     rows("news", "News", Query::of(&[Category::Newsletters])),
@@ -350,14 +417,18 @@ const EDITORIAL_SECTIONS: [SectionSpec; 8] = [
     SectionSpec { id: "seen", name: "Previously seen", query: Query::people(false), kind: SectionKind::Rows, heading: Some("Previously seen") },
 ];
 
-/// The inbox's splits: mail from people; the Feed, newsletters not read yet, one calm list to read
-/// apart from the rest (an issue read stays while the person is on the Feed, and is in Other the
-/// next time they come to it); and the rest (what the bundles' evidence says a program or a list
-/// sent). Every conversation is in exactly one.
-const SPLIT_SECTIONS: [SectionSpec; 3] = [
-    rows("important", "Important", Query::of(&[Category::People])),
-    rows("feed", "Feed", Query { categories: Some(&[Category::Newsletters]), team: None, invite: None, fresh: Some(true) }),
-    rows("other", "Other", Query::ALL),
+/// Aplos Home: the inbox's four tabs. On `HOME_SCOPE` rows each conversation's kind is its Home
+/// section (triage, the person's moves, or the deterministic filing fallback, resolved by the
+/// store); everything else an inbox holds lives in a sidebar bucket (Receipts & Records,
+/// Newsletters, Everything Else) and in no tab. Where no Home kind is known (one account's own
+/// inbox, the in-memory model) the filing bundles stand in: People are Needs you, Deliveries and
+/// Notifications are Updates. Legacy ids (`important`, `feed`, `other`, `do_now`, `follow_up`)
+/// resolve through `split_section_id`.
+const SPLIT_SECTIONS: [SectionSpec; 4] = [
+    rows(HOME_NEEDS_YOU, "Needs you", Query::home(&[HOME_NEEDS_YOU], &[Category::People])),
+    rows(HOME_UPDATES, "Updates", Query::home(&[HOME_UPDATES], &[Category::Deliveries, Category::Notifications])),
+    rows(HOME_NEW_PEOPLE, "New people", Query::home(&[HOME_NEW_PEOPLE], &[])),
+    rows(HOME_WAITING_ON, "Waiting on", Query::home(&[HOME_WAITING_ON], &[])),
 ];
 
 pub static SPLITS: ViewSpec = ViewSpec {
@@ -487,3 +558,51 @@ pub static CLASSIC: ViewSpec = ViewSpec {
     action_labels: ActionLabels::Words,
     centred: false,
 };
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod aplos_tests {
+    use super::*;
+
+    #[test]
+    fn splits_are_the_four_home_tabs() {
+        let ids: Vec<&str> = PresetId::Splits.spec().sections.iter().map(|s| s.id).collect();
+        assert_eq!(ids, HOME_SECTIONS);
+        let names: Vec<&str> = PresetId::Splits.spec().sections.iter().map(|s| s.name).collect();
+        assert_eq!(names, ["Needs you", "Updates", "New people", "Waiting on"]);
+    }
+
+    #[test]
+    fn legacy_split_ids_resolve() {
+        assert_eq!(split_section_id("important"), Some(HOME_NEEDS_YOU));
+        assert_eq!(split_section_id("do_now"), Some(HOME_NEEDS_YOU));
+        assert_eq!(split_section_id("follow_up"), Some(HOME_WAITING_ON));
+        assert_eq!(split_section_id("feed"), Some(HOME_UPDATES));
+        assert_eq!(split_section_id("other"), Some(HOME_UPDATES));
+        assert_eq!(split_section_id("new_people"), Some(HOME_NEW_PEOPLE));
+        assert_eq!(split_section_id("s7"), None);
+    }
+
+    #[test]
+    fn home_kinds_match_only_their_section() {
+        let s = PresetId::Splits.spec().sections;
+        let at = |kind: &str, c: Category| s.iter().position(|x| x.query.matches_kind(kind, c, false, false, false));
+        assert_eq!(at("waiting_on", Category::People), Some(3));
+        assert_eq!(at("new_people", Category::People), Some(2));
+        assert_eq!(at("updates", Category::People), Some(1));
+        // No triage (one account's inbox): the bundles stand in, and bucketed mail is in no tab.
+        assert_eq!(at("People", Category::People), Some(0));
+        assert_eq!(at("Deliveries", Category::Deliveries), Some(1));
+        assert_eq!(at("Newsletters", Category::Newsletters), None);
+        assert_eq!(at("Receipts", Category::Receipts), None);
+        // Other presets never take a Home kind.
+        assert!(!Query::ALL.matches_kind("needs_you", Category::People, false, false, false));
+        assert!(Query::ALL.matches_kind("Promotions", Category::Promotions, false, false, false));
+    }
+
+    #[test]
+    fn bucket_scopes() {
+        assert!(is_bucket_scope(BUCKET_RECORDS) && is_bucket_scope(BUCKET_NEWSLETTERS) && is_bucket_scope(BUCKET_EVERYTHING_ELSE));
+        assert!(windowed_scope(HOME_SCOPE) && windowed_scope(BUCKET_NEWSLETTERS) && !windowed_scope(BUCKET_RECORDS));
+    }
+}

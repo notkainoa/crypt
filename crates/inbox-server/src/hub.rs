@@ -584,6 +584,9 @@ struct HubThread {
     /// What each command in flight will have done to mail, by the engine's id, for hooks.
     signals: BTreeMap<u64, inbox_engine::hooks::Signal>,
     tap: Arc<Tap>,
+    /// Aplos: each running chat turn's run id, and the connection that sent it: its events go
+    /// there alone (ServerMessage::AiChat), until the last.
+    chat_runs: BTreeMap<String, u64>,
 }
 
 struct Client {
@@ -597,6 +600,10 @@ struct Client {
     foreground: bool,
     /// It asked for the servers (Command::Mesh): it hears when they change.
     mesh: bool,
+    /// Aplos: it asked for AI pushes (Command::AiSubscribe): it hears Notice::Triage and
+    /// ServerMessage::TriageProgress. Never sent to a connection that didn't ask, so an older
+    /// client never meets a frame it can't read.
+    ai_events: bool,
 }
 
 struct Waiting {
@@ -647,6 +654,7 @@ fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, acc
         foreground_after: None,
         signals: BTreeMap::new(),
         tap,
+        chat_runs: BTreeMap::new(),
     };
     while let Ok(control) = controls.recv() {
         match control {
@@ -744,6 +752,10 @@ impl HubThread {
                         });
                     }
                 },
+                // Aplos: only to the connections that asked.
+                Event::Notice(notice @ inbox_api::Notice::Triage { .. }) => self.broadcast_ai(ServerMessage::Notice { notice }),
+                Event::TriageProgress(progress) => self.broadcast_ai(ServerMessage::TriageProgress { progress }),
+                Event::AiChat { run_id, event } => self.chat_event(run_id, event),
                 Event::Notice(notice) => self.broadcast(ServerMessage::Notice { notice }),
                 Event::RefreshRequired { missed } => self.broadcast(ServerMessage::RefreshRequired { missed }),
                 Event::Authorization(mut authorization) => {
@@ -778,7 +790,7 @@ impl HubThread {
     fn attach(&mut self, id: u64, asking: Asking, out: Arc<Outbox>) {
         self.clients.insert(
             id,
-            Client { asking, out: out.clone(), waiting: VecDeque::new(), requests: BTreeMap::new(), inflight: 0, foreground: false, mesh: false },
+            Client { asking, out: out.clone(), waiting: VecDeque::new(), requests: BTreeMap::new(), inflight: 0, foreground: false, mesh: false, ai_events: false },
         );
         self.order.push_back(Source::Conn(id));
         let failed = *self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -801,6 +813,8 @@ impl HubThread {
     fn detach(&mut self, id: u64) {
         let Some(state) = self.clients.remove(&id) else { return };
         self.order.retain(|source| *source != Source::Conn(id));
+        // Its chat turns run on (the engine keeps them); their events go nowhere now.
+        self.chat_runs.retain(|_, conn| *conn != id);
         // The engine's foreground counts windows, and a connection that went away is no window.
         if state.foreground && !self.clients.values().any(|other| other.foreground) && self.engine_foreground {
             self.engine_foreground = false;
@@ -833,6 +847,12 @@ impl HubThread {
                     state.mesh = true;
                 }
                 send_reply(&out, client, self.mesh(local));
+            }
+            Command::AiSubscribe => {
+                if let Some(state) = self.clients.get_mut(&id) {
+                    state.ai_events = true;
+                }
+                send_reply(&out, client, Ok(Answer::Configured));
             }
             command => {
                 let Some(state) = self.clients.get_mut(&id) else { return };
@@ -1142,6 +1162,10 @@ impl HubThread {
         match owner {
             Owner::Internal => {}
             Owner::Conn { conn, client, .. } => {
+                // A chat turn began: its events are this connection's, from now on.
+                if let Ok(Answer::AiChatStarted(started)) = &result {
+                    self.chat_runs.insert(started.run_id.clone(), conn);
+                }
                 let local = match self.clients.get_mut(&conn) {
                     Some(state) => {
                         state.inflight = state.inflight.saturating_sub(1);
@@ -1203,6 +1227,28 @@ impl HubThread {
         let Some(text) = json(&message) else { return };
         for state in self.clients.values() {
             state.out.broadcast(&text);
+        }
+    }
+
+    /// Aplos: to the connections that asked (Command::AiSubscribe) alone.
+    fn broadcast_ai(&self, message: ServerMessage) {
+        if !self.clients.values().any(|state| state.ai_events) {
+            return;
+        }
+        let Some(text) = json(&message) else { return };
+        for state in self.clients.values().filter(|state| state.ai_events) {
+            state.out.broadcast(&text);
+        }
+    }
+
+    /// Aplos: one event of a chat turn, to the connection that sent it alone (never dropped:
+    /// a reply-class frame); the run is forgotten at its last event.
+    fn chat_event(&mut self, run_id: String, event: inbox_api::AiChatEvent) {
+        let last = event.is_terminal();
+        let conn = if last { self.chat_runs.remove(&run_id) } else { self.chat_runs.get(&run_id).copied() };
+        let Some(conn) = conn else { return };
+        if let Some(state) = self.clients.get(&conn) {
+            send_frame(&state.out, ServerMessage::AiChat { run_id, event });
         }
     }
 

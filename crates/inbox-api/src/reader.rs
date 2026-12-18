@@ -141,6 +141,10 @@ pub struct ReaderPage {
     pub total: usize,
     pub messages: Vec<ReaderMessage>,
     pub next: Option<String>,
+    /// Aplos: the conversation's full triage (summary, reader actions, quick replies); None
+    /// before triage has anything for it, and from an engine without Aplos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<crate::triage::ThreadTriage>,
 }
 /// An attachment's bytes, fetched once into the profile's cache (opened offline after that).
 #[derive(Clone, Debug, Serialize, Deserialize)]

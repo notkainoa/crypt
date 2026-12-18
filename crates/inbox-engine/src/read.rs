@@ -404,6 +404,10 @@ pub(super) fn run(
                         Answer::SearchPage(list::search_page(st, &mut snaps, &mut people, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
                     }
                     Command::Know(k) => Answer::Know(crate::knowing::read(st, k)?),
+                    // Aplos: the unified sidebar's live search (mail search plus the triage index).
+                    Command::AiUnifiedSearch { query, limit } => {
+                        Answer::SearchPage(list::unified_search(st, &mut snaps, &mut people, &query, limit, LocalClock::now(), rev)?)
+                    }
                     Command::Files { text, scope, conversation, after, limit } => {
                         if text.len() > 1024 {
                             return Err(Fault::Invalid);
@@ -910,6 +914,8 @@ fn reader_page(
     });
     let failure = failures.next();
     let failed = usize::from(failure.is_some()) + failures.count();
+    // Aplos: the conversation's triage (summary, reader actions, quick replies).
+    let triage = store.thread_triage(&key.account, &key.id)?;
     Ok(ReaderPage {
         failed,
         failure,
@@ -923,6 +929,7 @@ fn reader_page(
         total,
         messages,
         next,
+        triage,
     })
 }
 

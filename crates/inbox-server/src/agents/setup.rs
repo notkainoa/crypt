@@ -114,6 +114,10 @@ pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Calle
     if matches!(name, "BeginSendCheck" | "RunSendCheck" | "ConfirmSendCheck") {
         return Ok(refusal("Send checks are a local developer diagnostic."));
     }
+    // Aplos: a provider's key and this Mac's AI settings are the person's alone, before any tier.
+    if super::tiers::agent_forbidden(name) {
+        return Ok(refusal("AI keys and AI settings are changed in the person's own app."));
+    }
     let tier = command_tier(name);
     if matches!(tier, Tier::Send | Tier::Manage) && !agents.clients.allows(&caller.client, tier) {
         return Ok(denied(caller, tier));
@@ -135,6 +139,9 @@ pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Calle
         Ok(command) => command,
         Err(_) => return Err(CallError::Invalid("Invalid arguments for the engine command.".to_owned())),
     };
+    if command.agent_forbidden() {
+        return Ok(refusal("AI keys and AI settings are changed in the person's own app."));
+    }
     if matches!(command, Command::ConnectOpenCode { address: Some(_), .. } | Command::ConnectOpenCode { password: Some(_), .. }) {
         return Ok(refusal("Connect the local OpenCode registration, or set another server in Crypt."));
     }

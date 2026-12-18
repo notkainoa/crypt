@@ -855,6 +855,54 @@ pub enum Command {
     DismissRecommendation {
         id: String,
     },
+    // ----- Aplos: AI triage, chat and settings (crate::triage). -----
+    /// This connection hears Aplos pushes from now on: `Notice::Triage`,
+    /// `ServerMessage::TriageProgress` (a server sends them to no connection that didn't ask, so
+    /// an older client never meets a frame it can't read). Answers `Configured`.
+    AiSubscribe,
+    /// The AI settings, with no key. Answers `AiConfig`.
+    AiConfigGet,
+    /// Change the AI settings. This Mac's own (local only). Answers `AiConfig`.
+    AiConfigSet(crate::triage::AiConfigPatch),
+    /// Keep a provider's API key in this Mac's keychain. Local only, never offered to agents
+    /// (MCP), never logged; nothing of the key travels back. Answers `AiConfig`.
+    AiKeySet { provider: crate::triage::AiProviderId, key: Zeroizing<String> },
+    /// Forget a provider's kept key. Local only. Answers `AiConfig`.
+    AiKeyClear { provider: crate::triage::AiProviderId },
+    /// Try a provider with its key now (one small request). Local only. Answers `AiTestResult`.
+    AiTestProvider { provider: crate::triage::AiProviderId },
+    /// How triage stands. Answers `TriageStatus`.
+    TriageStatus,
+    /// Triage these conversations again (at most `MAX_RETRIAGE_KEYS`); `force` even when nothing
+    /// changed since the last decision. Answers `Configured` at once; rows follow.
+    TriageRetriage { thread_keys: Vec<Key>, force: bool },
+    /// The person moved a conversation (or confirmed where it is): kept above any triage.
+    /// Answers `Configured`.
+    TriageFeedback(crate::triage::TriageFeedback),
+    /// A learning signal from the app ("see_full": Summary switched to Full; three for a
+    /// sender offer "Always show in full"). Answers `Configured`.
+    TriageRecordSignal { thread_key: Key, signal: String },
+    /// Stop offering one suggested action. Answers `Configured`.
+    TriageDismissAction { thread_key: Key, action_id: String },
+    /// A suggested action was done (by the app): it shows as done. Answers `Configured`.
+    TriageMarkActionExecuted { thread_key: Key, action_id: String },
+    /// Ask the assistant. Answers `AiChatStarted` at once; the turn's events follow to this
+    /// connection alone (`ServerMessage::AiChat`, embedded `Event::AiChat`).
+    AiChatSend(crate::triage::AiChatRequest),
+    /// Stop a running turn (its last event is `Cancelled`). Answers `Configured`.
+    AiChatCancel { run_id: String },
+    /// Kept chats, newest first. Answers `AiChatSessions`.
+    AiChatSessions,
+    /// One chat's turns, oldest first. Answers `AiChatMessages`.
+    AiChatLoad { session_id: String },
+    /// Forget a chat. Answers `Configured`.
+    AiChatDelete { session_id: String },
+    /// Write a reply to a conversation's newest message in the person's voice; never sends or
+    /// saves. Answers `AiDraft`.
+    AiDraftReply { thread_key: Key, instruction: Option<String>, tone: Option<String> },
+    /// The unified sidebar's live search: mail search plus the AI summaries' index, best first,
+    /// a local read (under 10 ms). Answers `SearchPage`.
+    AiUnifiedSearch { query: String, limit: usize },
 }
 
 fn default_rec_limit() -> usize {
@@ -1035,6 +1083,23 @@ impl Command {
             // The server the app is on writes it, with the OpenCode its person connected there.
             Self::WriteDraft { .. } => false,
             Self::SuggestReplies { .. } => false,
+            // This Mac's AI settings and keychain: only a client here changes or tries them.
+            Self::AiConfigSet(_) | Self::AiKeySet { .. } | Self::AiKeyClear { .. } | Self::AiTestProvider { .. } => true,
+            Self::AiSubscribe
+            | Self::AiConfigGet
+            | Self::TriageStatus
+            | Self::TriageRetriage { .. }
+            | Self::TriageFeedback(_)
+            | Self::TriageRecordSignal { .. }
+            | Self::TriageDismissAction { .. }
+            | Self::TriageMarkActionExecuted { .. }
+            | Self::AiChatSend(_)
+            | Self::AiChatCancel { .. }
+            | Self::AiChatSessions
+            | Self::AiChatLoad { .. }
+            | Self::AiChatDelete { .. }
+            | Self::AiDraftReply { .. }
+            | Self::AiUnifiedSearch { .. } => false,
         }
     }
     /// Whether it may be asked of any server, any number of times: what it names is the same on
@@ -1216,6 +1281,27 @@ impl Command {
             // A model's answer differs each time: asked of the server the app is on, once.
             Self::WriteDraft { .. } => false,
             Self::SuggestReplies { .. } => false,
+            // Reads, and changes that say how it is to be.
+            Self::AiSubscribe
+            | Self::AiConfigGet
+            | Self::TriageStatus
+            | Self::TriageDismissAction { .. }
+            | Self::TriageMarkActionExecuted { .. }
+            | Self::AiChatSessions
+            | Self::AiChatLoad { .. }
+            | Self::AiChatDelete { .. }
+            | Self::AiUnifiedSearch { .. } => true,
+            // This Mac's settings, a spend, a learning signal counted once, a model's answer.
+            Self::AiConfigSet(_)
+            | Self::AiKeySet { .. }
+            | Self::AiKeyClear { .. }
+            | Self::AiTestProvider { .. }
+            | Self::TriageRetriage { .. }
+            | Self::TriageFeedback(_)
+            | Self::TriageRecordSignal { .. }
+            | Self::AiChatSend(_)
+            | Self::AiChatCancel { .. }
+            | Self::AiDraftReply { .. } => false,
         }
     }
     /// Whether it carries a number only one server knows: a revision, a list's cursor, an op, a send,
@@ -1390,6 +1476,26 @@ impl Command {
             Self::Know(_) => false,
             Self::WriteDraft { .. } => false,
             Self::SuggestReplies { .. } => false,
+            // A run's id is the server's own.
+            Self::AiChatCancel { .. } => true,
+            Self::AiSubscribe
+            | Self::AiConfigGet
+            | Self::AiConfigSet(_)
+            | Self::AiKeySet { .. }
+            | Self::AiKeyClear { .. }
+            | Self::AiTestProvider { .. }
+            | Self::TriageStatus
+            | Self::TriageRetriage { .. }
+            | Self::TriageFeedback(_)
+            | Self::TriageRecordSignal { .. }
+            | Self::TriageDismissAction { .. }
+            | Self::TriageMarkActionExecuted { .. }
+            | Self::AiChatSend(_)
+            | Self::AiChatSessions
+            | Self::AiChatLoad { .. }
+            | Self::AiChatDelete { .. }
+            | Self::AiDraftReply { .. }
+            | Self::AiUnifiedSearch { .. } => false,
         }
     }
     /// Interactive foreground UI read (non-passive list view or user-initiated reader/body):
@@ -1403,6 +1509,7 @@ impl Command {
                 | Self::ReaderEarlier { .. }
                 | Self::RichBody { passive: false, .. }
                 | Self::Body { .. }
+                | Self::AiUnifiedSearch { .. }
         ) || matches!(self, Self::View(q) | Self::StackPreview { view: q, .. } if !q.passive)
     }
     /// Only reads what is here: the engine's read pool answers it, apart from its worker.
@@ -1440,6 +1547,15 @@ impl Command {
             | Self::WatchedThreads
             | Self::Snoozes(_)
             | Self::NewMail { for_notification: false, .. }
+            | Self::AiUnifiedSearch { .. }
         ) || matches!(self, Self::Know(k) if k.is_read())
+    }
+}
+
+impl Command {
+    /// An Aplos command an agent (MCP) is never offered: it holds or changes a provider's key or
+    /// this Mac's AI settings.
+    pub fn agent_forbidden(&self) -> bool {
+        matches!(self, Self::AiKeySet { .. } | Self::AiKeyClear { .. } | Self::AiConfigSet(_))
     }
 }

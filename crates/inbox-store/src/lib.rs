@@ -46,6 +46,7 @@ pub mod writing;
 pub mod autopilot;
 pub mod pins;
 pub mod files;
+pub mod triage;
 pub use imap::ImapAccount;
 mod query;
 mod impostor;
@@ -228,6 +229,13 @@ pub const TABLES: &[(&str, TableKind)] = {
         ("sender_signal", Precious), ("conversation_viewed", State), ("adaptive_dismissal", Precious),
         ("pinned_conversation", Precious), ("pin_undo", State), ("watched_conversation", Precious),
         ("signin_auto_archived", State), ("filing_override", Precious),
+        // Aplos (28): paid model output, the person's moves and rules, the spend ledger and the
+        // AI settings are precious (an engine may never drop them); the queue and the hover holds
+        // are state; the summaries' index is derived (its FTS5 shadows count with it).
+        ("thread_triage", Precious), ("thread_triage_history", Precious), ("triage_overrides", Precious),
+        ("triage_sender_rules", Precious), ("triage_learning", Precious), ("triage_usage", Precious),
+        ("ai_provider_config", Precious), ("ai_chat_sessions", Precious), ("ai_chat_messages", Precious),
+        ("triage_queue", State), ("ai_thread_held", State), ("triage_fts", Derived),
     ]
 };
 /// Tables older versions made that this build drops when it opens their profile (all derived):
@@ -238,7 +246,7 @@ pub const RETIRED: &[&str] = &["entry_fts", "entry_fts_data", "entry_fts_idx", "
 /// A table's kind: listed, or an FTS shadow of a listed one, else None (unknown).
 pub fn table_kind(name: &str) -> Option<TableKind> {
     // entry_fts: round 2's search index, dropped by round 3 (derived; its removal is no loss).
-    TABLES.iter().find(|(n, _)| *n == name).map(|(_, k)| *k).or_else(|| (name.starts_with("mail_fts_") || name == "entry_fts" || name.starts_with("entry_fts_")).then_some(TableKind::Derived))
+    TABLES.iter().find(|(n, _)| *n == name).map(|(_, k)| *k).or_else(|| (name.starts_with("mail_fts_") || name.starts_with("triage_fts_") || name == "entry_fts" || name.starts_with("entry_fts_")).then_some(TableKind::Derived))
 }
 /// A profile's shape, read-only (no owner lock, nothing written): its version, oldest reader,
 /// and every table with its kind (None: unknown to this build) and row count.
@@ -251,17 +259,17 @@ pub fn schema_report(dir: &Path) -> Result<Option<(i32, Option<i32>, Vec<(String
     for n in names {
         let kind = table_kind(&n);
         // FTS shadow tables are counted with their table; the virtual table itself isn't counted.
-        let rows = if n == "mail_fts" { -1 } else { db.query_row(&format!("SELECT count(*) FROM \"{}\"", n.replace('"', "\"\"")), [], |r| r.get(0)).unwrap_or(-1) };
+        let rows = if n == "mail_fts" || n == "triage_fts" { -1 } else { db.query_row(&format!("SELECT count(*) FROM \"{}\"", n.replace('"', "\"\"")), [], |r| r.get(0)).unwrap_or(-1) };
         out.push((n, kind, rows));
     }
     Ok(Some((v, min, out)))
 }
 /// The oldest shape that can read each version (schema_compat.min_reader): 1: 1, 2: 2, 3: 3, 4: 3.
-pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3), (24, 24), (25, 24), (26, 24), (27, 24)];
+pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3), (24, 24), (25, 24), (26, 24), (27, 24), (28, 24)];
 /// Each schema version's table set, as a fingerprint of TABLES' names (shape_fingerprint).
 /// A build whose TABLES differ from its SCHEMA's entry refuses to start in debug builds: a
 /// table added or removed must raise SCHEMA and record the new shape here.
-pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da), (24, 0x77da_7980_d0df_ae29), (25, 0x7254_e4ca_c302_e70c), (26, 0x909d_374c_b89d_e120), (27, 0x08aa_182a_974c_41ed)];
+pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da), (24, 0x77da_7980_d0df_ae29), (25, 0x7254_e4ca_c302_e70c), (26, 0x909d_374c_b89d_e120), (27, 0x08aa_182a_974c_41ed), (28, 0xe1b6_51a5_b498_493e)];
 /// FNV-1a over TABLES' names, sorted, one per line.
 pub fn shape_fingerprint() -> u64 {
     let mut names: Vec<&str> = TABLES.iter().map(|(n, _)| *n).collect();
@@ -329,7 +337,13 @@ pub fn space_probe(dir: &Path) -> bool {
 /// 25: durable watcher transitions and exact Delivered-To evidence (additive).
 /// 26: on-device adaptive sender triage tables (sender_signal, conversation_viewed, adaptive_dismissal; additive).
 /// 27: pinned conversations + undo, watched threads, expired sign-in auto-archive, and filing overrides (additive).
-pub const SCHEMA: i32 = 27;
+/// 28 (Aplos): AI triage (thread_triage, thread_triage_history, triage_overrides,
+/// triage_sender_rules, triage_learning, triage_usage, triage_queue, ai_thread_held, triage_fts),
+/// AI settings (ai_provider_config) and the chat sidebar (ai_chat_sessions, ai_chat_messages):
+/// tables older builds ignore, with no foreign key to conversations and no generated columns,
+/// mail_fts untouched; MIN_READER stays 24. The `@home` and `@bucket:*` list scopes are rows of
+/// scope_slot (derived), refilled on open when an older build republished without them.
+pub const SCHEMA: i32 = 28;
 pub const MIN_READER: i32 = 24;
 /// A profile's schema version and the oldest version that can read it (None: no record, so
 /// only its own version can), read without taking ownership or changing it. None when the
@@ -541,6 +555,7 @@ impl Store {
         store.init_autopilot()?;
         store.init_files()?;
         store.init_repairs()?;
+        store.init_triage()?;
         stamp(&store.db)?;
         Ok(store)
     }
@@ -667,6 +682,7 @@ impl Store {
             store.init_wishlist()?;
             store.init_files()?;
             store.init_repairs()?;
+            store.init_triage()?;
             if let Some(r) = repaired {
                 store.db.execute("INSERT OR REPLACE INTO profile_repair(at_ms,report) VALUES(?1,?2)", rusqlite::params![r.at_ms, serde_json::to_string(&r).map_err(|_| Error::Invalid("repair report"))?])?;
             }

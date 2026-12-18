@@ -214,6 +214,20 @@ pub enum Answer {
     Recommendations(Vec<crate::adaptive::Recommendation>),
     /// Learned per-sender behavioral engagement insights.
     SenderInsights(Vec<crate::adaptive::SenderInsight>),
+    /// Aplos: the AI settings, with no key (AiConfigGet, AiConfigSet, AiKeySet, AiKeyClear).
+    AiConfig(crate::triage::AiConfigView),
+    /// Aplos: a provider's connection test.
+    AiTestResult(crate::triage::AiProviderTestResult),
+    /// Aplos: how triage stands.
+    TriageStatus(crate::triage::TriageStatus),
+    /// Aplos: a chat turn began; its events follow.
+    AiChatStarted(crate::triage::AiChatStarted),
+    /// Aplos: kept chats, newest first.
+    AiChatSessions(Vec<crate::triage::AiChatSession>),
+    /// Aplos: one chat's turns, oldest first.
+    AiChatMessages(Vec<crate::triage::AiChatMessage>),
+    /// Aplos: an AI-written reply for the composer.
+    AiDraft(crate::triage::AiDraft),
 }
 /// How this Mac's OpenCode connection stands, for Settings › OpenCode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -266,6 +280,12 @@ pub enum Notice {
         state: SyncState,
         delta: Delta,
     },
+    /// Aplos: triage changed these conversations' rows (placement, summary, actions) at triage
+    /// revision `rev`. A server sends it only to connections that sent `Command::AiSubscribe`.
+    Triage {
+        rev: u64,
+        updated: Vec<Key>,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant, reason = "public: boxing a variant would change the app's API; values are moved, not stored")]
@@ -287,6 +307,14 @@ pub enum Event {
     Moved {
         from: Option<String>,
         to: String,
+    },
+    /// Aplos: triage's progress (`ServerMessage::TriageProgress` over a socket).
+    TriageProgress(crate::triage::TriageProgress),
+    /// Aplos: one event of a running chat turn (`ServerMessage::AiChat`), for the client that
+    /// sent it.
+    AiChat {
+        run_id: String,
+        event: crate::triage::AiChatEvent,
     },
 }
 

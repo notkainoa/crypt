@@ -86,6 +86,14 @@ pub enum ServerMessage {
     /// The servers changed: only to a connection that asked (Command::Mesh), at most once a second.
     Mesh { mesh: crate::mesh::MeshView },
     Stopped,
+    /// Aplos: triage's progress, only to a connection that asked (Command::AiSubscribe).
+    TriageProgress { progress: crate::triage::TriageProgress },
+    /// Aplos: one event of a chat turn, only to the connection that sent it (Command::AiChatSend).
+    AiChat { run_id: String, event: crate::triage::AiChatEvent },
+    /// A frame of a kind this build doesn't know (a newer server's): skipped, never a reason to
+    /// drop the connection.
+    #[serde(other)]
+    Unknown,
 }
 impl From<Event> for ServerMessage {
     fn from(e: Event) -> Self {
@@ -99,6 +107,8 @@ impl From<Event> for ServerMessage {
             Event::RefreshRequired { missed } => Self::RefreshRequired { missed },
             // A client's own event: no server says it.
             Event::Moved { .. } => Self::RefreshRequired { missed: 0 },
+            Event::TriageProgress(progress) => Self::TriageProgress { progress },
+            Event::AiChat { run_id, event } => Self::AiChat { run_id, event },
         }
     }
 }
@@ -131,5 +141,41 @@ pub mod outcome {
             Read::Ok(a) => Ok(a),
             Read::Err(f) => Err(f),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_frames_are_skipped_not_fatal() {
+        let m: ServerMessage = serde_json::from_str(r#"{"type":"search_index","status":{"x":1}}"#).expect("a newer frame reads");
+        assert!(matches!(m, ServerMessage::Unknown));
+        let m: ServerMessage = serde_json::from_str(r#"{"type":"ready"}"#).expect("ready");
+        assert!(matches!(m, ServerMessage::Ready));
+    }
+
+    #[test]
+    fn aplos_frames_round_trip() {
+        let p = ServerMessage::TriageProgress { progress: crate::triage::TriageProgress { active: true, pending: 3, ..Default::default() } };
+        let back: ServerMessage = serde_json::from_str(&serde_json::to_string(&p).expect("ser")).expect("de");
+        assert!(matches!(back, ServerMessage::TriageProgress { progress } if progress.pending == 3));
+        let c = ServerMessage::AiChat { run_id: "r1".into(), event: crate::triage::AiChatEvent::Cancelled { seq: 1 } };
+        let back: ServerMessage = serde_json::from_str(&serde_json::to_string(&c).expect("ser")).expect("de");
+        assert!(matches!(back, ServerMessage::AiChat { run_id, .. } if run_id == "r1"));
+        let n = ServerMessage::Notice { notice: Notice::Triage { rev: 7, updated: vec![crate::Key::new("a", "c")] } };
+        let back: ServerMessage = serde_json::from_str(&serde_json::to_string(&n).expect("ser")).expect("de");
+        assert!(matches!(back, ServerMessage::Notice { notice: Notice::Triage { rev: 7, .. } }));
+    }
+
+    #[test]
+    fn key_commands_are_local_and_kept_from_agents() {
+        let set = Command::AiKeySet { provider: crate::triage::AiProviderId::Anthropic, key: zeroize::Zeroizing::new("sk-x".into()) };
+        assert!(set.local_only() && set.agent_forbidden() && !set.portable());
+        assert!(Command::AiConfigSet(Default::default()).local_only());
+        assert!(!Command::AiConfigGet.local_only() && Command::AiConfigGet.portable());
+        assert!(Command::AiUnifiedSearch { query: "x".into(), limit: 8 }.is_read());
     }
 }

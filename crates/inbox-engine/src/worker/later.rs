@@ -834,12 +834,13 @@ mod wishlist_tests {
         assert!(imp_ids.contains(&"c_human".to_owned()));
         assert!(!imp_ids.contains(&"c_sales".to_owned()), "cold sales must leave Important");
 
+        // Quiet files it as Promotions: Aplos's Everything Else bucket, out of every Home tab.
         let other_page = match ask(&mut engine, Command::View(ViewQuery {
             route: Route {
-                tab: Some(inbox_domain::statics::Text::from("other")),
+                scope: inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new(inbox_api::BUCKET_EVERYTHING_ELSE)),
                 ..Route::default()
             },
-            ..ViewQuery::new(PresetId::Splits)
+            ..ViewQuery::new(PresetId::Column)
         })) {
             Ok(Answer::View(v)) => v,
             other => panic!("expected View, got {other:?}"),
@@ -852,7 +853,7 @@ mod wishlist_tests {
                 _ => None,
             })
             .collect();
-        assert!(other_ids.contains(&"c_sales".to_owned()), "cold sales must appear in Other");
+        assert!(other_ids.contains(&"c_sales".to_owned()), "cold sales must appear in Everything Else");
 
         engine.stop_within(std::time::Duration::from_secs(2));
     }

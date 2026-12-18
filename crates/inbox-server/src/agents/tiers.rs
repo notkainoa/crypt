@@ -11,6 +11,8 @@ const READ: &[&str] = &[
     "Files", "FollowUps", "Quiet", "Rules", "DryRunRule", "ScreenedSenders", "SenderGroups", "Recommendations", "SenderInsights", "ProviderFacts", "People", "Mesh", "OpenCodeStatus", "LabelImpact", "Discover", "DiscoverAccount", "ListGoogleClients", "SignInClients", "CheckGoogleClient", "Invitation", "CheckStep", "Unreadable", "Snoozes", "ImageSenders", "GetDraft",
     "ListDrafts", "Attachment", "DraftRows", "Outgoing", "ListOutgoing", "MailReceipt", "MailSummary", "BulkParts", "SentCounts", "Directory", "View", "InboxSplits", "StackPreview", "Search", "SearchMail", "SearchMessages", "WatchEvents", "SearchServer", "Locate", "Reader", "ListChanges",
     "FindInConversation", "Summaries", "ConversationTriage", "MonthCounts", "ReaderTail", "ReaderEarlier", "ReaderWithBodies", "Hydrate", "RichBody", "Body", "NewMail", "Probe", "Open",
+    // Aplos reads (the settings' view never holds a key).
+    "AiConfigGet", "TriageStatus", "AiChatSessions", "AiChatLoad", "AiUnifiedSearch",
 ];
 
 /// Changes undo takes back, drafts, and what only steers this Mac's own work.
@@ -18,7 +20,17 @@ const ORGANIZE: &[&str] = &[
     "FollowUp", "Unfollow", "Mute", "ApplyRecommendation", "DismissRecommendation", "BeginDraft", "PutDraft", "ContinueDraft", "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments", "DismissRepair", "RefreshIdentities",
     "RetryUnreadable", "Snooze", "Unsnooze", "CancelSend", "SaveDraftParts", "UndoDiscardDraft", "SaveDraft", "CancelAttachment", "DiscardDraft", "UndoSend", "DiscardHeldSend", "SubmitMail",
     "UndoMail", "SubmitMailAll", "SubmitMailKeys", "SubmitMailBatch", "Sync", "CheckNow", "CheckNew", "FlushDraft", "ResolveDraft", "Act", "Undo", "CloseReader", "CloseReaderFor", "VisibleScope", "RowsInView", "SetForeground", "SyncPages",
+    // Aplos: moving a conversation, the suggested actions' state, re-triage (capped per call).
+    "TriageFeedback", "TriageDismissAction", "TriageMarkActionExecuted", "TriageRetriage",
 ];
+
+/// Aplos commands no agent may use at any tier: a provider's key, and this Mac's AI settings.
+const FORBIDDEN: &[&str] = &["AiKeySet", "AiKeyClear", "AiConfigSet"];
+
+/// Whether no agent may use this command at all, whatever its tier.
+pub(crate) fn agent_forbidden(name: &str) -> bool {
+    FORBIDDEN.contains(&name)
+}
 
 /// What leaves this Mac as mail: a send, a test send, an unsubscribe, an answer to an invitation.
 const SEND: &[&str] = &["DriveOutgoing", "RetrySend", "Unsubscribe", "RespondInvitation", "SendAnyway", "SendLater", "Reschedule", "SendDraft", "LaterNow"];
@@ -75,7 +87,7 @@ pub(crate) fn route_tier(method: &str, path: &str) -> Option<Tier> {
 /// Keys whose values are secrets: never in a tool's answer, whatever the engine or a route said.
 fn secret(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    k.contains("password") || k.contains("secret") || k.contains("token") || k == "credential" || k == "refresh" || k == "cookie"
+    k.contains("password") || k.contains("secret") || (k.contains("token") && !k.contains("tokens_") && !k.contains("token_cap")) || k == "credential" || k == "refresh" || k == "cookie" || k.contains("api_key") || k.contains("apikey")
 }
 
 /// Hides every secret in an answer, at any depth.

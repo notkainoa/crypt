@@ -223,7 +223,7 @@ impl Store {
     }
     /// Whether a table a profile may predate exists (an old profile has neither the attachment
     /// cache nor entry_problem until a writer opens it).
-    fn has_table(&self, name: &str) -> Result<bool> {
+    pub(crate) fn has_table(&self, name: &str) -> Result<bool> {
         Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)")?.query_row([name], |r| r.get(0))?)
     }
 }

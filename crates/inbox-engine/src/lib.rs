@@ -573,6 +573,11 @@ mod adaptive_tests {
     }
 
     fn split_of(e: &mut Engine, conv: &str) -> String {
+        split_member(e, conv).expect("member present")
+    }
+
+    /// The Home tab a conversation is in; None for one filed into a sidebar bucket.
+    fn split_member(e: &mut Engine, conv: &str) -> Option<String> {
         match ask(
             e,
             Command::InboxSplits {
@@ -581,11 +586,7 @@ mod adaptive_tests {
                 read: SplitRead::Members(vec![Key::new("acct1", conv)]),
             },
         ) {
-            Answer::SplitMembers(ms) => ms
-                .into_iter()
-                .find(|m| m.key.id == conv)
-                .expect("member present")
-                .split,
+            Answer::SplitMembers(ms) => ms.into_iter().find(|m| m.key.id == conv).map(|m| m.split),
             other => panic!("expected SplitMembers, got {other:?}"),
         }
     }
@@ -627,8 +628,8 @@ mod adaptive_tests {
         }
 
         let mut e = start_engine(&prof.0);
-        // Confirm all 4 start in Important split before archiving.
-        assert_eq!(split_of(&mut e, "imp-1"), "important");
+        // Confirm all 4 start in Home's Needs you before archiving.
+        assert_eq!(split_of(&mut e, "imp-1"), "needs_you");
 
         // Interactively archive all 4 WITHOUT opening them.
         for i in 1..=4 {
@@ -719,7 +720,8 @@ mod adaptive_tests {
             st.checkpoint().expect("checkpoint");
         }
         let mut e2 = start_engine(&prof.0);
-        assert_eq!(split_of(&mut e2, "imp-5"), "feed");
+        // Feed is the Newsletters bucket now: filed out of Home, in no tab.
+        assert_eq!(split_member(&mut e2, "imp-5"), None);
         assert!(e2.stop_within(Duration::from_secs(10)));
     }
 
@@ -761,7 +763,7 @@ mod adaptive_tests {
         }
 
         let mut e = start_engine(&prof.0);
-        assert_eq!(split_of(&mut e, "oth-1"), "other");
+        assert_eq!(split_of(&mut e, "oth-1"), "updates");
 
         // Open all 4 interactively.
         for i in 1..=4 {
@@ -870,7 +872,7 @@ mod adaptive_tests {
             st.checkpoint().expect("checkpoint");
         }
         let mut e2 = start_engine(&prof.0);
-        assert_eq!(split_of(&mut e2, "oth-5"), "important");
+        assert_eq!(split_of(&mut e2, "oth-5"), "needs_you");
         assert!(e2.stop_within(Duration::from_secs(10)));
     }
 

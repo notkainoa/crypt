@@ -1,0 +1,1465 @@
+//! Aplos: AI triage's persistence (schema 28). Machine decisions (`thread_triage`) and the
+//! person's own word (`triage_overrides`, `triage_sender_rules`) live in separate tables and are
+//! resolved only when projecting, so a late model answer can never undo a move the person made.
+//!
+//! Rules this module keeps (the Wave 4A locks):
+//! - No foreign key to `conversations`: a thread merge, a UIDVALIDITY re-key or a mesh apply
+//!   deletes conversation rows, and paid output and overrides must survive that. Every table
+//!   references `accounts(id)` only (as `pinned_conversation` and `filing_override` do).
+//! - No generated columns (salvage copies with `SELECT *`), no enum CHECKs on precious tables
+//!   (validated in Rust; unknown slugs read as absent and are never rewritten).
+//! - `mail_fts` is untouched: the summaries' own index is `triage_fts`.
+//! - A decision commits only over the input it was made from (`decided_from_entry`) and the
+//!   revision it read (`expect_rev`); reading mail (`seen_upto`) never changes its content hash.
+//!
+//! Projection (`publish_aplos`, inside `Store::publish`): every inbox conversation gets one more
+//! row, in `@home` (kind: its Home section) or in a bucket scope (kind: its filing bundle), and
+//! Receipts & Records gathers from `@live`. Precedence: `triage_overrides` > `filing_override` and
+//! the sender choices (the person's older moves) > `ai_thread_held` > `thread_triage` (placing
+//! states only, never when prompt injection was suspected) > the deterministic filing fallback.
+use crate::{Error, Result, Store};
+use inbox_api::triage::*;
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// History rows kept per conversation (undo, evals).
+const HISTORY_KEEP: i64 = 5;
+/// A learning signal repeated this many times for one sender offers a permanent rule.
+pub const LEARNING_OFFER_AT: u32 = 3;
+
+/// What a triage writer commits for one conversation (the engine's triage pipeline, or the
+/// demo seed). Lists longer than their limits are cut when written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TriageRecord {
+    pub account: String,
+    pub conversation: String,
+    pub job: AplosJob,
+    pub bucket: SidebarBucket,
+    pub section: Option<HomeSection>,
+    pub treatment: Treatment,
+    pub state: TriageState,
+    pub decided_by: DecidedBy,
+    pub confidence: f32,
+    pub sure: bool,
+    pub short_summary: Option<String>,
+    pub due_date_ms: Option<i64>,
+    pub awaiting_reply: bool,
+    pub why: Option<String>,
+    pub prompt_injection_suspected: bool,
+    pub model: Option<String>,
+    pub prompt_version: u32,
+    pub row_actions: Vec<SuggestedAction>,
+    pub summary: Option<ThreadSummary>,
+    pub reader_actions: Vec<SuggestedAction>,
+    pub quick_replies: Vec<SuggestedAction>,
+    /// The newest message the decision read (an entry id). When given, the commit is refused
+    /// (`TriageCommit::Stale`) if the conversation's newest message is another one by then.
+    pub decided_from_entry: Option<String>,
+    /// How far the person has read; kept, never part of the content hash.
+    pub seen_upto: Option<String>,
+}
+
+/// How a `put_thread_triage` went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriageCommit {
+    /// Kept, at this (global, monotonic) triage revision.
+    Written { rev: u64 },
+    /// Same content as kept: nothing changed but the input fence and `seen_upto`.
+    Unchanged { rev: u64 },
+    /// Refused: newer mail came, or the row moved on since `expect_rev`. Re-enqueue.
+    Stale,
+}
+
+/// The person's move of one conversation (`triage_overrides`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TriageOverride {
+    pub bucket: Option<SidebarBucket>,
+    pub section: Option<HomeSection>,
+    pub treatment: Option<Treatment>,
+    pub revision: i64,
+    pub at_ms: i64,
+}
+
+/// A rule about one sender's mail (`triage_sender_rules`: kind memory and \"always\" choices).
+/// `shape` narrows it to one kind of their mail (a normalized subject shape); \"\" is all of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SenderRule {
+    pub account: String,
+    pub sender: String,
+    pub shape: String,
+    pub job: Option<AplosJob>,
+    pub bucket: Option<SidebarBucket>,
+    pub section: Option<HomeSection>,
+    pub treatment: Option<Treatment>,
+    /// \"user\", \"accepted_offer\", \"kind_memory\".
+    pub source: String,
+    pub hits: u64,
+    pub at_ms: i64,
+}
+
+/// The AI settings as kept (`ai_provider_config`): never a key, only each provider's keychain
+/// handle and where its key comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAiConfig {
+    pub provider: AiProviderId,
+    pub triage_model: String,
+    pub chat_model: String,
+    pub custom_base_url: Option<String>,
+    pub auto_triage: bool,
+    pub daily_token_cap: u64,
+    /// Per provider slug: the keychain item's handle (a UUID) and the key's source.
+    pub keys: std::collections::BTreeMap<String, StoredKey>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredKey {
+    pub handle: Option<String>,
+    pub source: KeySource,
+}
+
+impl Default for StoredAiConfig {
+    fn default() -> Self {
+        let v = AiConfigView::default();
+        Self { provider: v.provider, triage_model: v.triage_model, chat_model: v.chat_model, custom_base_url: None, auto_triage: v.auto_triage, daily_token_cap: v.daily_token_cap, keys: Default::default() }
+    }
+}
+
+impl StoredAiConfig {
+    /// The view any client may read, with today's spend.
+    pub fn view(&self, daily_tokens_used: u64) -> AiConfigView {
+        AiConfigView {
+            provider: self.provider,
+            triage_model: self.triage_model.clone(),
+            chat_model: self.chat_model.clone(),
+            custom_base_url: self.custom_base_url.clone(),
+            auto_triage: self.auto_triage,
+            daily_token_cap: self.daily_token_cap,
+            daily_tokens_used,
+            key_source: self.keys.get(self.provider.slug()).map_or(KeySource::None, |k| k.source),
+        }
+    }
+
+    /// The patch applied. A new provider without models named takes its defaults.
+    pub fn apply(&mut self, p: &AiConfigPatch) {
+        if let Some(provider) = p.provider
+            && provider != self.provider
+        {
+            self.provider = provider;
+            if p.triage_model.is_none() {
+                provider.default_triage_model().clone_into(&mut self.triage_model);
+            }
+            if p.chat_model.is_none() {
+                provider.default_chat_model().clone_into(&mut self.chat_model);
+            }
+        }
+        if let Some(m) = &p.triage_model {
+            self.triage_model = m.trim().to_owned();
+        }
+        if let Some(m) = &p.chat_model {
+            self.chat_model = m.trim().to_owned();
+        }
+        if p.clear_custom_base_url {
+            self.custom_base_url = None;
+        } else if let Some(u) = &p.custom_base_url {
+            self.custom_base_url = Some(u.trim().to_owned()).filter(|u| !u.is_empty());
+        }
+        if let Some(on) = p.auto_triage {
+            self.auto_triage = on;
+        }
+        if let Some(cap) = p.daily_token_cap {
+            self.daily_token_cap = cap;
+        }
+    }
+}
+
+/// A queued conversation (`triage_queue`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedTriage {
+    pub account: String,
+    pub conversation: String,
+    /// 0 first: 0 visible, 1 new arrivals, 2 recent backfill, 3 the rest.
+    pub priority: i64,
+    pub reason: String,
+    pub attempts: i64,
+    pub enqueued_ms: i64,
+}
+
+/// The day a spend counts in (UTC days since the epoch).
+pub fn usage_day(now_ms: i64) -> i64 {
+    now_ms.div_euclid(86_400_000)
+}
+
+/// The SQL for a bucket slug's projection scope (NULL for Home and unknown slugs).
+fn bucket_scope_sql(col: &str) -> String {
+    format!("CASE {col} WHEN 'receipts_records' THEN '{BUCKET_RECORDS}' WHEN 'newsletters' THEN '{BUCKET_NEWSLETTERS}' WHEN 'everything_else' THEN '{BUCKET_EVERYTHING_ELSE}' END")
+}
+/// The SQL for a Home section slug kept as it is (NULL for anything else).
+fn section_sql(col: &str) -> String {
+    format!("CASE WHEN {col} IN ('needs_you','updates','new_people','waiting_on') THEN {col} END")
+}
+/// The deterministic fallback: a filing bundle's destination.
+fn fallback_sql(kind: &str) -> String {
+    format!(
+        "CASE {kind} WHEN 'People' THEN 'needs_you' WHEN 'Deliveries' THEN 'updates' WHEN 'Notifications' THEN 'updates' WHEN 'Newsletters' THEN '{BUCKET_NEWSLETTERS}' WHEN 'Receipts' THEN '{BUCKET_RECORDS}' WHEN 'Promotions' THEN '{BUCKET_EVERYTHING_ELSE}' WHEN 'Social' THEN '{BUCKET_EVERYTHING_ELSE}' ELSE 'needs_you' END"
+    )
+}
+
+fn fnv(bytes: impl IntoIterator<Item = u8>) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// The kept JSON of a reader's detail (`thread_triage.detail_json`), versioned: a blob that
+/// doesn't parse reads as absent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Detail {
+    v: u32,
+    #[serde(default)]
+    summary: Option<ThreadSummary>,
+    #[serde(default)]
+    reader_actions: Vec<SuggestedAction>,
+    #[serde(default)]
+    quick_replies: Vec<SuggestedAction>,
+}
+
+impl TriageRecord {
+    /// The content hash: every field that is the decision, never `seen_upto` or the input fence.
+    pub fn content_hash(&self) -> String {
+        let row = serde_json::to_string(&self.row_actions).unwrap_or_default();
+        let detail = self.detail_json();
+        let parts = [
+            self.job.slug().to_owned(),
+            self.bucket.slug().to_owned(),
+            self.section.map(HomeSection::slug).unwrap_or_default().to_owned(),
+            self.treatment.slug().to_owned(),
+            self.state.slug().to_owned(),
+            self.decided_by.slug().to_owned(),
+            format!("{:.3}", self.confidence),
+            u8::from(self.sure).to_string(),
+            self.short_summary.clone().unwrap_or_default(),
+            self.due_date_ms.map(|d| d.to_string()).unwrap_or_default(),
+            u8::from(self.awaiting_reply).to_string(),
+            self.why.clone().unwrap_or_default(),
+            u8::from(self.prompt_injection_suspected).to_string(),
+            self.model.clone().unwrap_or_default(),
+            self.prompt_version.to_string(),
+            row,
+            detail,
+        ];
+        fnv(parts.join("\u{1f}").into_bytes())
+    }
+
+    fn detail_json(&self) -> String {
+        let mut reader_actions = self.reader_actions.clone();
+        reader_actions.truncate(MAX_READER_ACTIONS);
+        let mut quick_replies = self.quick_replies.clone();
+        quick_replies.truncate(MAX_QUICK_REPLIES);
+        serde_json::to_string(&Detail { v: 1, summary: self.summary.clone(), reader_actions, quick_replies }).unwrap_or_default()
+    }
+
+    fn row_actions_json(&self) -> String {
+        let mut a = self.row_actions.clone();
+        a.truncate(MAX_ROW_ACTIONS);
+        serde_json::to_string(&a).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// The words the summaries' index keeps for it.
+    fn fts_text(&self) -> (String, String) {
+        let mut text = vec![];
+        text.extend(self.short_summary.clone());
+        text.extend(self.why.clone());
+        if let Some(s) = &self.summary {
+            text.push(s.lead.clone());
+            text.extend(s.open_questions.iter().cloned());
+            text.extend(s.settled.iter().cloned());
+        }
+        let facts = self.summary.iter().flat_map(|s| s.facts.iter()).map(|f| format!("{} {}", f.label, f.value)).collect::<Vec<_>>().join(" ");
+        (text.join(" "), facts)
+    }
+}
+
+impl Store {
+    pub(crate) fn init_triage(&self) -> Result<()> {
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS thread_triage(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,conversation TEXT NOT NULL,
+               rev INTEGER NOT NULL,content_hash TEXT NOT NULL,decided_from_entry TEXT,seen_upto TEXT,
+               job TEXT NOT NULL,bucket TEXT NOT NULL,section TEXT,treatment TEXT NOT NULL,state TEXT NOT NULL,decided_by TEXT NOT NULL,
+               confidence REAL NOT NULL DEFAULT 0,sure INTEGER NOT NULL DEFAULT 0,short_summary TEXT,due_date_ms INTEGER,
+               awaiting_reply INTEGER NOT NULL DEFAULT 0,why TEXT,prompt_injection INTEGER NOT NULL DEFAULT 0,model TEXT,
+               prompt_version INTEGER NOT NULL DEFAULT 0,row_actions_json TEXT NOT NULL DEFAULT '[]',detail_json TEXT,
+               updated_ms INTEGER NOT NULL,PRIMARY KEY(a,conversation));
+             CREATE INDEX IF NOT EXISTS thread_triage_rev ON thread_triage(rev);
+             CREATE INDEX IF NOT EXISTS thread_triage_state ON thread_triage(state,updated_ms);
+             CREATE TABLE IF NOT EXISTS thread_triage_history(id INTEGER PRIMARY KEY AUTOINCREMENT,a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+               conversation TEXT NOT NULL,rev INTEGER NOT NULL,at_ms INTEGER NOT NULL,record_json TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS thread_triage_history_conv ON thread_triage_history(a,conversation,id);
+             CREATE TABLE IF NOT EXISTS triage_overrides(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,conversation TEXT NOT NULL,
+               bucket TEXT,section TEXT,treatment TEXT,upto_ms INTEGER,revision INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0,
+               at_ms INTEGER NOT NULL,PRIMARY KEY(a,conversation)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS triage_sender_rules(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,sender TEXT NOT NULL,shape TEXT NOT NULL DEFAULT '',
+               job TEXT,bucket TEXT,section TEXT,treatment TEXT,source TEXT NOT NULL DEFAULT 'user',hits INTEGER NOT NULL DEFAULT 0,
+               revision INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0,at_ms INTEGER NOT NULL,PRIMARY KEY(a,sender,shape)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS triage_learning(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,sender TEXT NOT NULL,signal TEXT NOT NULL,
+               n INTEGER NOT NULL DEFAULT 0,offered_ms INTEGER,last_ms INTEGER NOT NULL,PRIMARY KEY(a,sender,signal)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS triage_usage(day INTEGER NOT NULL,lane TEXT NOT NULL,provider TEXT NOT NULL DEFAULT '',model TEXT NOT NULL DEFAULT '',
+               requests INTEGER NOT NULL DEFAULT 0,tokens_in INTEGER NOT NULL DEFAULT 0,tokens_out INTEGER NOT NULL DEFAULT 0,reserved INTEGER NOT NULL DEFAULT 0,
+               cost_microusd INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(day,lane,provider,model)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS ai_provider_config(id INTEGER PRIMARY KEY,config_json TEXT NOT NULL,updated_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS ai_chat_sessions(id TEXT PRIMARY KEY,title TEXT NOT NULL,scope_json TEXT NOT NULL,created_ms INTEGER NOT NULL,updated_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS ai_chat_messages(id TEXT PRIMARY KEY,session_id TEXT NOT NULL REFERENCES ai_chat_sessions(id) ON DELETE CASCADE,
+               seq INTEGER NOT NULL,role TEXT NOT NULL,text TEXT NOT NULL,scope_json TEXT NOT NULL,citations_json TEXT NOT NULL DEFAULT '[]',
+               proposals_json TEXT NOT NULL DEFAULT '[]',status TEXT NOT NULL,model TEXT,created_ms INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS ai_chat_messages_session ON ai_chat_messages(session_id,seq);
+             CREATE TABLE IF NOT EXISTS triage_queue(a TEXT NOT NULL,conversation TEXT NOT NULL,priority INTEGER NOT NULL,reason TEXT NOT NULL,
+               enqueued_ms INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,not_before_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(a,conversation)) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS triage_queue_next ON triage_queue(priority,enqueued_ms);
+             CREATE TABLE IF NOT EXISTS ai_thread_held(a TEXT NOT NULL,conversation TEXT NOT NULL,dest TEXT NOT NULL,until_ms INTEGER NOT NULL,PRIMARY KEY(a,conversation)) WITHOUT ROWID;
+             CREATE VIRTUAL TABLE IF NOT EXISTS triage_fts USING fts5(summary,facts,content='',contentless_delete=1,tokenize='unicode61 remove_diacritics 2',prefix='2 3');",
+        )?;
+        // The summaries' index is derived: rebuilt whole when a repair left it empty.
+        let indexed: i64 = self.db.query_row("SELECT count(*) FROM triage_fts", [], |r| r.get(0))?;
+        if indexed == 0 && self.db.query_row("SELECT EXISTS(SELECT 1 FROM thread_triage)", [], |r| r.get::<_, bool>(0))? {
+            self.rebuild_triage_fts()?;
+        }
+        Ok(())
+    }
+
+    /// Index every kept decision's words again (`triage_fts`).
+    pub fn rebuild_triage_fts(&self) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM triage_fts", [])?;
+        let rows: Vec<(i64, String, String)> = {
+            let mut st = tx.prepare("SELECT rowid,a,conversation FROM thread_triage")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (rowid, a, c) in rows {
+            if let Some(rec) = read_record(&tx, &a, &c)? {
+                let (text, facts) = rec.fts_text();
+                tx.execute("INSERT INTO triage_fts(rowid,summary,facts) VALUES(?1,?2,?3)", params![rowid, text, facts])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ----- thread_triage -----
+
+    /// Keep a decision for one conversation. `expect_rev`: the row's revision the writer read
+    /// (0 for none); another one by now refuses it. Marks the conversation for the projection.
+    pub fn put_thread_triage(&mut self, rec: &TriageRecord, expect_rev: Option<u64>, now_ms: i64) -> Result<TriageCommit> {
+        let tx = self.db.transaction()?;
+        let commit = put_record(&tx, rec, expect_rev, now_ms)?;
+        if matches!(commit, TriageCommit::Written { .. }) && self.indexed {
+            tx.execute("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)", params![rec.account, rec.conversation])?;
+            Self::publish(&tx, false)?;
+        }
+        tx.commit()?;
+        Ok(commit)
+    }
+
+    /// Mark decisions stale (new mail came): they keep placing the conversation until decided
+    /// again. Answers how many changed.
+    pub fn mark_triage_stale(&mut self, keys: &[(String, String)], now_ms: i64) -> Result<usize> {
+        let tx = self.db.transaction()?;
+        let mut n = 0;
+        for (a, c) in keys {
+            n += tx.execute("UPDATE thread_triage SET state='stale',updated_ms=?3 WHERE a=?1 AND conversation=?2 AND state IN ('ready','seeded')", params![a, c, now_ms])?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// The newest triage revision committed (0 for none).
+    pub fn triage_rev(&self) -> Result<u64> {
+        if !self.has_table("thread_triage")? {
+            return Ok(0);
+        }
+        Ok(self.db.prepare_cached("SELECT coalesce(max(rev),0) FROM thread_triage")?.query_row([], |r| r.get::<_, i64>(0))?.max(0) as u64)
+    }
+
+    /// A conversation's kept decision as written (no overrides applied), with its revision.
+    pub fn triage_record(&self, a: &str, c: &str) -> Result<Option<(TriageRecord, u64)>> {
+        if !self.has_table("thread_triage")? {
+            return Ok(None);
+        }
+        let rev: Option<i64> = self.db.prepare_cached("SELECT rev FROM thread_triage WHERE a=?1 AND conversation=?2")?.query_row(params![a, c], |r| r.get(0)).optional()?;
+        let Some(rev) = rev else { return Ok(None) };
+        Ok(read_record(&self.db, a, c)?.map(|r| (r, rev.max(0) as u64)))
+    }
+
+    /// A conversation's newest message that isn't a draft (the input a decision is fenced on).
+    pub fn triage_input_entry(&self, a: &str, c: &str) -> Result<Option<String>> {
+        newest_entry(&self.db, a, c)
+    }
+
+    /// The reader's triage: the decision with the person's moves applied and the placement the
+    /// list shows. None when there is neither a decision nor a move.
+    pub fn thread_triage(&self, a: &str, c: &str) -> Result<Option<ThreadTriage>> {
+        if !self.has_table("thread_triage")? {
+            return Ok(None);
+        }
+        let rec = self.triage_record(a, c)?;
+        let over = self.triage_override(a, c)?;
+        if rec.is_none() && over.is_none() {
+            return Ok(None);
+        }
+        let place = self.placement(a, c)?;
+        let (rec, rev) = rec.unwrap_or_else(|| (TriageRecord { state: TriageState::Pending, ..TriageRecord::default() }, 0));
+        let row = effective_row(&rec, rev, over.as_ref(), place);
+        Ok(Some(
+            ThreadTriage {
+                row,
+                summary: rec.summary.clone(),
+                reader_actions: rec.reader_actions.clone(),
+                quick_replies: rec.quick_replies.clone(),
+                confidence: rec.confidence,
+                sure: rec.sure,
+                prompt_injection_suspected: rec.prompt_injection_suspected,
+                model: rec.model.clone(),
+            }
+            .normalized(),
+        ))
+    }
+
+    /// Rows' triage for a page of conversations, in one read per table (the list's batch).
+    pub fn triage_rows(&self, keys: &[(String, String)]) -> Result<HashMap<(String, String), ThreadTriageRow>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() || !self.has_table("thread_triage")? {
+            return Ok(out);
+        }
+        let json = serde_json::to_string(keys).map_err(|_| Error::Invalid("conversation keys"))?;
+        let mut recs: HashMap<(String, String), (TriageRecord, u64)> = HashMap::new();
+        {
+            let mut st = self.db.prepare_cached(&format!("SELECT {RECORD_COLUMNS} FROM json_each(?1) k CROSS JOIN thread_triage t ON (t.a,t.conversation)=(k.value->>0,k.value->>1)"))?;
+            let rows = st.query_map([&json], |r| Ok((record_from_row(r)?, r.get::<_, i64>(23)?)))?;
+            for row in rows {
+                let (rec, rev) = row?;
+                recs.insert((rec.account.clone(), rec.conversation.clone()), (rec, rev.max(0) as u64));
+            }
+        }
+        let mut overs: HashMap<(String, String), TriageOverride> = HashMap::new();
+        {
+            let mut st = self.db.prepare_cached("SELECT o.a,o.conversation,o.bucket,o.section,o.treatment,o.revision,o.at_ms FROM json_each(?1) k CROSS JOIN triage_overrides o ON (o.a,o.conversation)=(k.value->>0,k.value->>1) WHERE o.deleted=0")?;
+            for row in st.query_map([&json], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), override_from_row(r, 2)?)))? {
+                let (k, o) = row?;
+                overs.insert(k, o);
+            }
+        }
+        let mut places: HashMap<(String, String), Placement> = HashMap::new();
+        {
+            let mut st = self.db.prepare_cached(&format!(
+                "SELECT s.a,s.id,s.scope,s.kind FROM json_each(?1) k CROSS JOIN scope_slot s ON s.a=k.value->>0 AND s.id=k.value->>1 WHERE s.scope IN ('{HOME_SCOPE}','{BUCKET_RECORDS}','{BUCKET_NEWSLETTERS}','{BUCKET_EVERYTHING_ELSE}')"
+            ))?;
+            for row in st.query_map([&json], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get::<_, String>(2)?, r.get::<_, String>(3)?)))? {
+                let (k, scope, kind) = row?;
+                let p = Placement::of(&scope, &kind);
+                // Home wins over Records when a conversation is both (an inbox receipt moved home).
+                if p.is_some() && (places.get(&k).is_none() || scope == HOME_SCOPE) {
+                    places.insert(k, p.unwrap_or_default());
+                }
+            }
+        }
+        for k in keys {
+            let rec = recs.remove(k);
+            let over = overs.remove(k);
+            if rec.is_none() && over.is_none() {
+                continue;
+            }
+            let (rec, rev) = rec.unwrap_or_else(|| (TriageRecord { state: TriageState::Pending, ..TriageRecord::default() }, 0));
+            out.insert(k.clone(), effective_row(&rec, rev, over.as_ref(), places.get(k).copied()));
+        }
+        Ok(out)
+    }
+
+    /// Where the projection lists a conversation now (Home section or bucket), if anywhere.
+    fn placement(&self, a: &str, c: &str) -> Result<Option<Placement>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT scope,kind FROM scope_slot WHERE a=?1 AND id=?2 AND scope IN ('{HOME_SCOPE}','{BUCKET_RECORDS}','{BUCKET_NEWSLETTERS}','{BUCKET_EVERYTHING_ELSE}') ORDER BY scope='{HOME_SCOPE}' DESC LIMIT 1"
+        ))?;
+        Ok(st.query_row(params![a, c], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?.and_then(|(s, k)| Placement::of(&s, &k)))
+    }
+
+    // ----- triage_overrides -----
+
+    /// Keep the person's move (Precious). All of bucket, section and treatment None takes the
+    /// move back (a tombstone, so an older replica can't bring it back). With `remember_sender`
+    /// it is also kept as the sender's rule. Republishes the conversation.
+    pub fn set_triage_override(&mut self, fb: &TriageFeedback, now_ms: i64) -> Result<()> {
+        let (a, c) = (&fb.thread_key.account, &fb.thread_key.id);
+        let tx = self.db.transaction()?;
+        let clear = fb.bucket.is_none() && fb.section.is_none() && fb.treatment.is_none();
+        // A Home section implies Home; a bucket other than Home has no section.
+        let bucket = fb.bucket.or(fb.section.map(|_| SidebarBucket::Home));
+        let section = if bucket.is_some_and(|b| b != SidebarBucket::Home) { None } else { fb.section };
+        tx.execute(
+            "INSERT INTO triage_overrides(a,conversation,bucket,section,treatment,upto_ms,revision,deleted,at_ms) VALUES(?1,?2,?3,?4,?5,?6,1,?7,?6)
+             ON CONFLICT(a,conversation) DO UPDATE SET bucket=excluded.bucket,section=excluded.section,treatment=excluded.treatment,upto_ms=excluded.upto_ms,revision=revision+1,deleted=excluded.deleted,at_ms=excluded.at_ms",
+            params![a, c, bucket.map(SidebarBucket::slug), section.map(HomeSection::slug), fb.treatment.map(Treatment::slug), now_ms, clear],
+        )?;
+        if fb.remember_sender
+            && !clear
+            && let Some(sender) = conversation_sender(&tx, a, c)?
+        {
+            put_rule(&tx, &SenderRule { account: a.clone(), sender, shape: String::new(), job: None, bucket, section, treatment: fb.treatment, source: "user".into(), hits: 0, at_ms: now_ms })?;
+        }
+        if self.indexed {
+            tx.execute("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)", params![a, c])?;
+            Self::publish(&tx, false)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The person's live move of a conversation, if any.
+    pub fn triage_override(&self, a: &str, c: &str) -> Result<Option<TriageOverride>> {
+        if !self.has_table("triage_overrides")? {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .prepare_cached("SELECT bucket,section,treatment,revision,at_ms FROM triage_overrides WHERE a=?1 AND conversation=?2 AND deleted=0")?
+            .query_row(params![a, c], |r| override_from_row(r, 0))
+            .optional()?)
+    }
+
+    /// Point a conversation's override, decision and hold at another id (a thread merge or a
+    /// re-key, in the caller's transaction): the newer override wins when both have one.
+    pub fn repoint_triage(tx: &Transaction<'_>, a: &str, from: &str, to: &str) -> Result<()> {
+        tx.execute(
+            "INSERT INTO triage_overrides(a,conversation,bucket,section,treatment,upto_ms,revision,deleted,at_ms)
+             SELECT a,?3,bucket,section,treatment,upto_ms,revision,deleted,at_ms FROM triage_overrides WHERE a=?1 AND conversation=?2
+             ON CONFLICT(a,conversation) DO UPDATE SET bucket=excluded.bucket,section=excluded.section,treatment=excluded.treatment,upto_ms=excluded.upto_ms,
+               revision=max(revision,excluded.revision)+1,deleted=excluded.deleted,at_ms=excluded.at_ms WHERE excluded.at_ms>at_ms",
+            params![a, from, to],
+        )?;
+        tx.execute("DELETE FROM triage_overrides WHERE a=?1 AND conversation=?2", params![a, from])?;
+        tx.execute("UPDATE OR IGNORE thread_triage SET conversation=?3,state='stale' WHERE a=?1 AND conversation=?2", params![a, from, to])?;
+        tx.execute("DELETE FROM thread_triage WHERE a=?1 AND conversation=?2", params![a, from])?;
+        tx.execute("DELETE FROM ai_thread_held WHERE a=?1 AND conversation=?2", params![a, from])?;
+        Ok(())
+    }
+
+    // ----- triage_sender_rules -----
+
+    /// Keep a sender rule (Precious): replaced in place, its revision raised.
+    pub fn put_sender_rule(&mut self, rule: &SenderRule) -> Result<()> {
+        let tx = self.db.transaction()?;
+        put_rule(&tx, rule)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The rule for a sender's mail of one shape, else for all of it.
+    pub fn sender_rule(&self, a: &str, sender: &str, shape: &str) -> Result<Option<SenderRule>> {
+        if !self.has_table("triage_sender_rules")? {
+            return Ok(None);
+        }
+        let sender = sender.trim().to_lowercase();
+        Ok(self
+            .db
+            .prepare_cached("SELECT a,sender,shape,job,bucket,section,treatment,source,hits,at_ms FROM triage_sender_rules WHERE a=?1 AND sender=?2 AND shape IN (?3,'') AND deleted=0 ORDER BY shape='' LIMIT 1")?
+            .query_row(params![a, sender, shape], |r| {
+                Ok(SenderRule {
+                    account: r.get(0)?,
+                    sender: r.get(1)?,
+                    shape: r.get(2)?,
+                    job: r.get::<_, Option<String>>(3)?.as_deref().and_then(AplosJob::from_slug),
+                    bucket: r.get::<_, Option<String>>(4)?.as_deref().and_then(SidebarBucket::from_slug),
+                    section: r.get::<_, Option<String>>(5)?.as_deref().and_then(HomeSection::from_slug),
+                    treatment: r.get::<_, Option<String>>(6)?.as_deref().and_then(Treatment::from_slug),
+                    source: r.get(7)?,
+                    hits: r.get::<_, i64>(8)?.max(0) as u64,
+                    at_ms: r.get(9)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Take a sender rule back (a tombstone). Answers whether there was one.
+    pub fn delete_sender_rule(&mut self, a: &str, sender: &str, shape: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE triage_sender_rules SET deleted=1,revision=revision+1,at_ms=?4 WHERE a=?1 AND sender=?2 AND shape=?3 AND deleted=0",
+            params![a, sender.trim().to_lowercase(), shape, now_ms],
+        )? > 0)
+    }
+
+    // ----- triage_learning -----
+
+    /// Count one learning signal (\"see_full\", \"cleared_unread\") for a conversation's sender.
+    /// Answers the count now and whether it just reached `LEARNING_OFFER_AT` (offer the rule
+    /// once: the offer is remembered).
+    pub fn record_triage_signal(&mut self, a: &str, c: &str, signal: &str, now_ms: i64) -> Result<(u32, bool)> {
+        let tx = self.db.transaction()?;
+        let Some(sender) = conversation_sender(&tx, a, c)? else {
+            return Ok((0, false));
+        };
+        tx.execute(
+            "INSERT INTO triage_learning(a,sender,signal,n,last_ms) VALUES(?1,?2,?3,1,?4) ON CONFLICT(a,sender,signal) DO UPDATE SET n=n+1,last_ms=excluded.last_ms",
+            params![a, sender, signal, now_ms],
+        )?;
+        let (n, offered): (i64, Option<i64>) = tx.query_row("SELECT n,offered_ms FROM triage_learning WHERE a=?1 AND sender=?2 AND signal=?3", params![a, sender, signal], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let offer = offered.is_none() && n >= i64::from(LEARNING_OFFER_AT);
+        if offer {
+            tx.execute("UPDATE triage_learning SET offered_ms=?4 WHERE a=?1 AND sender=?2 AND signal=?3", params![a, sender, signal, now_ms])?;
+        }
+        tx.commit()?;
+        Ok((u32::try_from(n.max(0)).unwrap_or(u32::MAX), offer))
+    }
+
+    // ----- triage_usage -----
+
+    /// Reserve tokens for a request before it is sent: refused (false) when the day's spend and
+    /// reservations would pass `cap`. Settle with `settle_ai_tokens`.
+    pub fn reserve_ai_tokens(&mut self, now_ms: i64, lane: &str, tokens: u64, cap: u64) -> Result<bool> {
+        let day = usage_day(now_ms);
+        let tx = self.db.transaction()?;
+        let spent: i64 = tx.query_row("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1", [day], |r| r.get(0))?;
+        let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
+        if spent.saturating_add(tokens) > i64::try_from(cap).unwrap_or(i64::MAX) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO triage_usage(day,lane,provider,model,reserved) VALUES(?1,?2,'','',?3) ON CONFLICT(day,lane,provider,model) DO UPDATE SET reserved=reserved+excluded.reserved",
+            params![day, lane, tokens],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Settle a reservation with what the provider reported (kept in its own transaction the
+    /// moment the answer arrives, before it is checked: a crash can't undercount).
+    #[allow(clippy::too_many_arguments, reason = "one ledger row's fields")]
+    pub fn settle_ai_tokens(&mut self, now_ms: i64, lane: &str, provider: &str, model: &str, reserved: u64, tokens_in: u64, tokens_out: u64, cost_microusd: u64) -> Result<()> {
+        let day = usage_day(now_ms);
+        let as_i = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE triage_usage SET reserved=max(0,reserved-?3) WHERE day=?1 AND lane=?2 AND provider='' AND model=''", params![day, lane, as_i(reserved)])?;
+        tx.execute(
+            "INSERT INTO triage_usage(day,lane,provider,model,requests,tokens_in,tokens_out,cost_microusd) VALUES(?1,?2,?3,?4,1,?5,?6,?7)
+             ON CONFLICT(day,lane,provider,model) DO UPDATE SET requests=requests+1,tokens_in=tokens_in+excluded.tokens_in,tokens_out=tokens_out+excluded.tokens_out,cost_microusd=cost_microusd+excluded.cost_microusd",
+            params![day, lane, provider, model, as_i(tokens_in), as_i(tokens_out), as_i(cost_microusd)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Tokens spent today (reservations included), every lane.
+    pub fn ai_tokens_today(&self, now_ms: i64) -> Result<u64> {
+        if !self.has_table("triage_usage")? {
+            return Ok(0);
+        }
+        let n: i64 = self.db.prepare_cached("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1")?.query_row([usage_day(now_ms)], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    // ----- ai_provider_config -----
+
+    /// The AI settings kept here (defaults when none were kept).
+    pub fn ai_config(&self) -> Result<StoredAiConfig> {
+        if !self.has_table("ai_provider_config")? {
+            return Ok(StoredAiConfig::default());
+        }
+        let json: Option<String> = self.db.prepare_cached("SELECT config_json FROM ai_provider_config WHERE id=1")?.query_row([], |r| r.get(0)).optional()?;
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+    }
+
+    /// Keep the AI settings.
+    pub fn put_ai_config(&mut self, config: &StoredAiConfig, now_ms: i64) -> Result<()> {
+        let json = serde_json::to_string(config).map_err(|_| Error::Invalid("ai config"))?;
+        self.db.execute("INSERT INTO ai_provider_config(id,config_json,updated_ms) VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json,updated_ms=excluded.updated_ms", params![json, now_ms])?;
+        Ok(())
+    }
+
+    /// The AI settings with a patch applied, kept. Answers the new settings.
+    pub fn patch_ai_config(&mut self, patch: &AiConfigPatch, now_ms: i64) -> Result<StoredAiConfig> {
+        let mut c = self.ai_config()?;
+        c.apply(patch);
+        self.put_ai_config(&c, now_ms)?;
+        Ok(c)
+    }
+
+    /// Record where a provider's key is (its keychain handle, or none) and its source.
+    pub fn set_ai_key_source(&mut self, provider: AiProviderId, handle: Option<String>, source: KeySource, now_ms: i64) -> Result<StoredAiConfig> {
+        let mut c = self.ai_config()?;
+        if source == KeySource::None && handle.is_none() {
+            c.keys.remove(provider.slug());
+        } else {
+            c.keys.insert(provider.slug().to_owned(), StoredKey { handle, source });
+        }
+        self.put_ai_config(&c, now_ms)?;
+        Ok(c)
+    }
+
+    // ----- ai_thread_held -----
+
+    /// Hold a conversation where the list shows it now (it is hovered or focused) until
+    /// `until_ms`: decisions committed meanwhile don't move it. Answers whether it was held.
+    pub fn hold_triage_placement(&mut self, a: &str, c: &str, until_ms: i64) -> Result<bool> {
+        let Some(p) = self.placement(a, c)? else { return Ok(false) };
+        self.db.execute(
+            "INSERT INTO ai_thread_held(a,conversation,dest,until_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(a,conversation) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)",
+            params![a, c, p.dest(), until_ms],
+        )?;
+        Ok(true)
+    }
+
+    /// Release holds that ended by `now_ms` (or every hold with `i64::MAX`), republishing those
+    /// conversations. Answers the released keys.
+    pub fn release_triage_holds(&mut self, now_ms: i64) -> Result<Vec<(String, String)>> {
+        if !self.has_table("ai_thread_held")? {
+            return Ok(vec![]);
+        }
+        let tx = self.db.transaction()?;
+        let keys: Vec<(String, String)> = {
+            let mut st = tx.prepare("SELECT a,conversation FROM ai_thread_held WHERE until_ms<=?1")?;
+            st.query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        tx.execute("DELETE FROM ai_thread_held WHERE until_ms<=?1", [now_ms])?;
+        if self.indexed && !keys.is_empty() {
+            for (a, c) in &keys {
+                tx.execute("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)", params![a, c])?;
+            }
+            Self::publish(&tx, false)?;
+        }
+        tx.commit()?;
+        Ok(keys)
+    }
+
+    // ----- triage_queue -----
+
+    /// Queue conversations (coalesced: a queued one keeps its place, at the better priority).
+    pub fn enqueue_triage(&mut self, keys: &[(String, String)], priority: i64, reason: &str, now_ms: i64) -> Result<usize> {
+        let tx = self.db.transaction()?;
+        let mut n = 0;
+        for (a, c) in keys {
+            n += tx.execute(
+                "INSERT INTO triage_queue(a,conversation,priority,reason,enqueued_ms) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(a,conversation) DO UPDATE SET priority=min(priority,excluded.priority),reason=CASE WHEN excluded.priority<priority THEN excluded.reason ELSE reason END",
+                params![a, c, priority, reason, now_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// The next conversations to triage, best first, due by `now_ms`.
+    pub fn next_triage_batch(&self, limit: usize, now_ms: i64) -> Result<Vec<QueuedTriage>> {
+        if !self.has_table("triage_queue")? {
+            return Ok(vec![]);
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        Ok(self
+            .db
+            .prepare_cached("SELECT a,conversation,priority,reason,attempts,enqueued_ms FROM triage_queue WHERE not_before_ms<=?1 ORDER BY priority,enqueued_ms,a,conversation LIMIT ?2")?
+            .query_map(params![now_ms, limit], |r| Ok(QueuedTriage { account: r.get(0)?, conversation: r.get(1)?, priority: r.get(2)?, reason: r.get(3)?, attempts: r.get(4)?, enqueued_ms: r.get(5)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Done with queued conversations (decided, or given up).
+    pub fn dequeue_triage(&mut self, keys: &[(String, String)]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for (a, c) in keys {
+            tx.execute("DELETE FROM triage_queue WHERE a=?1 AND conversation=?2", params![a, c])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Try a queued conversation again later (`not_before_ms`), counting the attempt.
+    pub fn defer_triage(&mut self, a: &str, c: &str, not_before_ms: i64) -> Result<()> {
+        self.db.execute("UPDATE triage_queue SET attempts=attempts+1,not_before_ms=?3 WHERE a=?1 AND conversation=?2", params![a, c, not_before_ms])?;
+        Ok(())
+    }
+
+    /// Triage's counts for `TriageStatus`: (queued, decided).
+    pub fn triage_counts(&self) -> Result<(u64, u64)> {
+        if !self.has_table("thread_triage")? {
+            return Ok((0, 0));
+        }
+        let (q, d): (i64, i64) = self.db.prepare_cached("SELECT (SELECT count(*) FROM triage_queue),(SELECT count(*) FROM thread_triage WHERE state IN ('ready','seeded'))")?.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok((q.max(0) as u64, d.max(0) as u64))
+    }
+
+    // ----- suggested actions -----
+
+    /// Mark one of a conversation's suggested actions dismissed or executed (wherever it is
+    /// offered: row, reader or quick reply). Answers whether one was found.
+    pub fn mark_triage_action(&mut self, a: &str, c: &str, action_id: &str, executed: bool, now_ms: i64) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        let Some(mut rec) = read_record(&tx, a, c)? else { return Ok(false) };
+        let mut found = false;
+        for list in [&mut rec.row_actions, &mut rec.reader_actions, &mut rec.quick_replies] {
+            for act in list.iter_mut().filter(|x| x.id == action_id) {
+                if executed {
+                    act.executed = true;
+                } else {
+                    act.dismissed = true;
+                }
+                found = true;
+            }
+        }
+        if found {
+            put_record(&tx, &TriageRecord { decided_from_entry: None, ..rec }, None, now_ms)?;
+        }
+        tx.commit()?;
+        Ok(found)
+    }
+
+    // ----- AI chat -----
+
+    /// Start a kept chat. Answers it.
+    pub fn create_chat_session(&mut self, id: &str, title: &str, scope: &AiChatScope, now_ms: i64) -> Result<AiChatSession> {
+        let scope_json = serde_json::to_string(scope).map_err(|_| Error::Invalid("chat scope"))?;
+        self.db.execute("INSERT INTO ai_chat_sessions(id,title,scope_json,created_ms,updated_ms) VALUES(?1,?2,?3,?4,?4)", params![id, title, scope_json, now_ms])?;
+        Ok(AiChatSession { id: id.to_owned(), title: title.to_owned(), created_ms: now_ms, updated_ms: now_ms, message_count: 0, scope: scope.clone(), preview: String::new() })
+    }
+
+    /// Keep a chat turn (new, or replaced by id as it streams and settles).
+    pub fn put_chat_message(&mut self, m: &AiChatMessage) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let scope = serde_json::to_string(&m.scope).map_err(|_| Error::Invalid("chat scope"))?;
+        let cites = serde_json::to_string(&m.citations).map_err(|_| Error::Invalid("citations"))?;
+        let props = serde_json::to_string(&m.proposals).map_err(|_| Error::Invalid("proposals"))?;
+        let role = match m.role {
+            AiChatRole::User => "user",
+            AiChatRole::Assistant => "assistant",
+        };
+        tx.execute(
+            "INSERT INTO ai_chat_messages(id,session_id,seq,role,text,scope_json,citations_json,proposals_json,status,model,created_ms)
+             VALUES(?1,?2,(SELECT coalesce(max(seq),0)+1 FROM ai_chat_messages WHERE session_id=?2),?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET text=excluded.text,citations_json=excluded.citations_json,proposals_json=excluded.proposals_json,status=excluded.status,model=excluded.model",
+            params![m.id, m.session_id, role, m.text, scope, cites, props, m.status.slug(), m.model, m.created_ms],
+        )?;
+        tx.execute("UPDATE ai_chat_sessions SET updated_ms=max(updated_ms,?2) WHERE id=?1", params![m.session_id, m.created_ms])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Kept chats, the most recent first.
+    pub fn chat_sessions(&self, limit: usize) -> Result<Vec<AiChatSession>> {
+        if !self.has_table("ai_chat_sessions")? {
+            return Ok(vec![]);
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut st = self.db.prepare_cached(
+            "SELECT s.id,s.title,s.scope_json,s.created_ms,s.updated_ms,(SELECT count(*) FROM ai_chat_messages m WHERE m.session_id=s.id),
+                    coalesce((SELECT substr(m.text,1,120) FROM ai_chat_messages m WHERE m.session_id=s.id ORDER BY m.seq DESC LIMIT 1),'')
+             FROM ai_chat_sessions s ORDER BY s.updated_ms DESC,s.id LIMIT ?1",
+        )?;
+        Ok(st
+            .query_map([limit], |r| {
+                Ok(AiChatSession {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    scope: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                    created_ms: r.get(3)?,
+                    updated_ms: r.get(4)?,
+                    message_count: u32::try_from(r.get::<_, i64>(5)?.max(0)).unwrap_or(u32::MAX),
+                    preview: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One chat's turns, oldest first. A turn left streaming by a stop reads as cancelled.
+    pub fn chat_messages(&self, session_id: &str) -> Result<Vec<AiChatMessage>> {
+        if !self.has_table("ai_chat_messages")? {
+            return Ok(vec![]);
+        }
+        let mut st = self.db.prepare_cached("SELECT id,session_id,role,text,scope_json,citations_json,proposals_json,status,model,created_ms FROM ai_chat_messages WHERE session_id=?1 ORDER BY seq")?;
+        Ok(st
+            .query_map([session_id], |r| {
+                Ok(AiChatMessage {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    role: if r.get::<_, String>(2)? == "assistant" { AiChatRole::Assistant } else { AiChatRole::User },
+                    text: r.get(3)?,
+                    scope: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                    citations: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    proposals: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                    status: AiChatMessageStatus::from_slug(&r.get::<_, String>(7)?),
+                    model: r.get(8)?,
+                    created_ms: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Turns left streaming when the engine last stopped: settled as cancelled. Answers how many.
+    pub fn settle_stale_chat_messages(&mut self) -> Result<usize> {
+        Ok(self.db.execute("UPDATE ai_chat_messages SET status='cancelled' WHERE status='streaming'", [])?)
+    }
+
+    /// Forget a chat and its turns. Answers whether there was one.
+    pub fn delete_chat_session(&mut self, session_id: &str) -> Result<bool> {
+        Ok(self.db.execute("DELETE FROM ai_chat_sessions WHERE id=?1", [session_id])? > 0)
+    }
+
+    // ----- triage_fts -----
+
+    /// Conversations whose triage words match (summaries, facts, why), best first: (account,
+    /// conversation, bm25 rank; lower is better). `query` is plain words; each is matched as a
+    /// prefix. Empty for words with nothing to match.
+    pub fn triage_search(&self, query: &str, limit: usize) -> Result<Vec<(String, String, f64)>> {
+        if !self.has_table("thread_triage")? {
+            return Ok(vec![]);
+        }
+        let words: Vec<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(12).map(|w| format!("\"{w}\"*")).collect();
+        if words.is_empty() {
+            return Ok(vec![]);
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut st = self.db.prepare_cached("SELECT t.a,t.conversation,bm25(triage_fts) r FROM triage_fts f CROSS JOIN thread_triage t ON t.rowid=f.rowid WHERE triage_fts MATCH ?1 AND t.prompt_injection=0 ORDER BY r LIMIT ?2")?;
+        Ok(st.query_map(params![words.join(" "), limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ----- projection -----
+
+    /// One list scope's conversations and unread, as its tallies count them (the sidebar's
+    /// badges for `@home` and the bucket scopes; any scope works).
+    pub fn aplos_scope_count(&self, scope: &str, now_ms: i64) -> Result<inbox_api::Count> {
+        let sc = self.list_scope(scope, now_ms)?;
+        let mut out = inbox_api::Count::default();
+        for b in self.bins(sc)? {
+            out.total += b.count.total;
+            out.unread += b.count.unread;
+        }
+        Ok(out)
+    }
+}
+
+/// Where the projection lists a conversation: a Home section or a bucket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Placement {
+    bucket: SidebarBucket,
+    section: Option<HomeSection>,
+}
+
+impl Placement {
+    fn of(scope: &str, kind: &str) -> Option<Self> {
+        if scope == HOME_SCOPE {
+            return HomeSection::from_slug(kind).map(|s| Self { bucket: SidebarBucket::Home, section: Some(s) });
+        }
+        SidebarBucket::from_scope(scope).map(|bucket| Self { bucket, section: None })
+    }
+    /// Its destination as the projection writes it (`ai_thread_held.dest`).
+    fn dest(self) -> &'static str {
+        match (self.bucket, self.section) {
+            (SidebarBucket::Home, Some(s)) => s.slug(),
+            (SidebarBucket::Home, None) => HomeSection::NeedsYou.slug(),
+            (b, _) => b.scope_str(),
+        }
+    }
+}
+
+/// A row as shown: the decision, the person's move over it, the list's actual placement last.
+fn effective_row(rec: &TriageRecord, rev: u64, over: Option<&TriageOverride>, place: Option<Placement>) -> ThreadTriageRow {
+    let mut row = ThreadTriageRow {
+        job: rec.job,
+        bucket: rec.bucket,
+        section: rec.section,
+        treatment: rec.treatment,
+        state: rec.state,
+        decided_by: rec.decided_by,
+        short_summary: rec.short_summary.clone(),
+        due_date_ms: rec.due_date_ms,
+        awaiting_reply: rec.awaiting_reply,
+        row_actions: rec.row_actions.clone(),
+        why: rec.why.clone(),
+        triage_rev: rev,
+    };
+    if let Some(o) = over {
+        if let Some(b) = o.bucket {
+            row.bucket = b;
+        }
+        if o.section.is_some() {
+            row.section = o.section;
+        }
+        if let Some(t) = o.treatment {
+            row.treatment = t;
+        }
+        if o.bucket.is_some() || o.section.is_some() {
+            row.decided_by = DecidedBy::User;
+        }
+    }
+    if let Some(p) = place {
+        row.bucket = p.bucket;
+        row.section = p.section;
+    }
+    if rec.prompt_injection_suspected {
+        row.short_summary = None;
+        row.row_actions.clear();
+        row.why = None;
+    }
+    row.normalized()
+}
+
+const RECORD_COLUMNS: &str = "t.a,t.conversation,t.job,t.bucket,t.section,t.treatment,t.state,t.decided_by,t.confidence,t.sure,t.short_summary,t.due_date_ms,t.awaiting_reply,t.why,t.prompt_injection,t.model,t.prompt_version,t.row_actions_json,t.detail_json,t.decided_from_entry,t.seen_upto,t.content_hash,t.updated_ms,t.rev";
+
+fn record_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriageRecord> {
+    let detail: Detail = r.get::<_, Option<String>>(18)?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    Ok(TriageRecord {
+        account: r.get(0)?,
+        conversation: r.get(1)?,
+        job: AplosJob::from_slug(&r.get::<_, String>(2)?).unwrap_or_default(),
+        bucket: SidebarBucket::from_slug(&r.get::<_, String>(3)?).unwrap_or_default(),
+        section: r.get::<_, Option<String>>(4)?.as_deref().and_then(HomeSection::from_slug),
+        treatment: Treatment::from_slug(&r.get::<_, String>(5)?).unwrap_or_default(),
+        state: TriageState::from_slug(&r.get::<_, String>(6)?).unwrap_or_default(),
+        decided_by: DecidedBy::from_slug(&r.get::<_, String>(7)?),
+        confidence: r.get::<_, f64>(8)? as f32,
+        sure: r.get(9)?,
+        short_summary: r.get(10)?,
+        due_date_ms: r.get(11)?,
+        awaiting_reply: r.get(12)?,
+        why: r.get(13)?,
+        prompt_injection_suspected: r.get(14)?,
+        model: r.get(15)?,
+        prompt_version: u32::try_from(r.get::<_, i64>(16)?.max(0)).unwrap_or(0),
+        row_actions: serde_json::from_str(&r.get::<_, String>(17)?).unwrap_or_default(),
+        summary: detail.summary,
+        reader_actions: detail.reader_actions,
+        quick_replies: detail.quick_replies,
+        decided_from_entry: r.get(19)?,
+        seen_upto: r.get(20)?,
+    })
+}
+
+fn read_record(db: &rusqlite::Connection, a: &str, c: &str) -> Result<Option<TriageRecord>> {
+    Ok(db.prepare_cached(&format!("SELECT {RECORD_COLUMNS} FROM thread_triage t WHERE t.a=?1 AND t.conversation=?2"))?.query_row(params![a, c], record_from_row).optional()?)
+}
+
+fn override_from_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<TriageOverride> {
+    Ok(TriageOverride {
+        bucket: r.get::<_, Option<String>>(at)?.as_deref().and_then(SidebarBucket::from_slug),
+        section: r.get::<_, Option<String>>(at + 1)?.as_deref().and_then(HomeSection::from_slug),
+        treatment: r.get::<_, Option<String>>(at + 2)?.as_deref().and_then(Treatment::from_slug),
+        revision: r.get(at + 3)?,
+        at_ms: r.get(at + 4)?,
+    })
+}
+
+fn newest_entry(db: &rusqlite::Connection, a: &str, c: &str) -> Result<Option<String>> {
+    Ok(db.prepare_cached(&format!("SELECT {}", crate::projection::newest("?1,?2", "e.id")))?.query_row(params![a, c], |r| r.get(0)).optional()?.flatten())
+}
+
+/// The conversation's sender: the earliest message's address that isn't the account's own.
+fn conversation_sender(db: &rusqlite::Connection, a: &str, c: &str) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached("SELECT lower(trim(e.endpoint)) FROM entries e LEFT JOIN accounts ac ON ac.id=e.a WHERE e.a=?1 AND e.conversation=?2 AND e.endpoint IS NOT NULL AND lower(trim(e.endpoint))!=lower(trim(coalesce(ac.endpoint,''))) ORDER BY e.date_ms,e.id LIMIT 1")?
+        .query_row(params![a, c], |r| r.get(0))
+        .optional()?)
+}
+
+fn put_rule(tx: &Transaction<'_>, rule: &SenderRule) -> Result<()> {
+    tx.execute(
+        "INSERT INTO triage_sender_rules(a,sender,shape,job,bucket,section,treatment,source,hits,revision,deleted,at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,0,?10)
+         ON CONFLICT(a,sender,shape) DO UPDATE SET job=excluded.job,bucket=excluded.bucket,section=excluded.section,treatment=excluded.treatment,source=excluded.source,hits=excluded.hits,revision=revision+1,deleted=0,at_ms=excluded.at_ms",
+        params![
+            rule.account,
+            rule.sender.trim().to_lowercase(),
+            rule.shape,
+            rule.job.map(AplosJob::slug),
+            rule.bucket.map(SidebarBucket::slug),
+            rule.section.map(HomeSection::slug),
+            rule.treatment.map(Treatment::slug),
+            rule.source,
+            i64::try_from(rule.hits).unwrap_or(i64::MAX),
+            rule.at_ms
+        ],
+    )?;
+    Ok(())
+}
+
+/// Keep a decision in the caller's transaction (fences, history, index); see `put_thread_triage`.
+fn put_record(tx: &Transaction<'_>, rec: &TriageRecord, expect_rev: Option<u64>, now_ms: i64) -> Result<TriageCommit> {
+    let (a, c) = (&rec.account, &rec.conversation);
+    let current: Option<(i64, String)> = tx.prepare_cached("SELECT rev,content_hash FROM thread_triage WHERE a=?1 AND conversation=?2")?.query_row(params![a, c], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    if let Some(expect) = expect_rev
+        && current.as_ref().map_or(0, |(r, _)| r.max(&0).unsigned_abs()) != expect
+    {
+        return Ok(TriageCommit::Stale);
+    }
+    if let Some(from) = &rec.decided_from_entry
+        && newest_entry(tx, a, c)?.is_some_and(|n| &n != from)
+    {
+        return Ok(TriageCommit::Stale);
+    }
+    let hash = rec.content_hash();
+    if let Some((rev, kept)) = &current
+        && *kept == hash
+    {
+        tx.execute("UPDATE thread_triage SET seen_upto=coalesce(?3,seen_upto),decided_from_entry=coalesce(?4,decided_from_entry) WHERE a=?1 AND conversation=?2", params![a, c, rec.seen_upto, rec.decided_from_entry])?;
+        return Ok(TriageCommit::Unchanged { rev: rev.max(&0).unsigned_abs() });
+    }
+    let rev: i64 = tx.query_row("SELECT coalesce(max(rev),0)+1 FROM thread_triage", [], |r| r.get(0))?;
+    tx.execute(
+        "INSERT INTO thread_triage(a,conversation,rev,content_hash,decided_from_entry,seen_upto,job,bucket,section,treatment,state,decided_by,confidence,sure,short_summary,due_date_ms,awaiting_reply,why,prompt_injection,model,prompt_version,row_actions_json,detail_json,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+         ON CONFLICT(a,conversation) DO UPDATE SET rev=excluded.rev,content_hash=excluded.content_hash,decided_from_entry=coalesce(excluded.decided_from_entry,decided_from_entry),seen_upto=coalesce(excluded.seen_upto,seen_upto),
+           job=excluded.job,bucket=excluded.bucket,section=excluded.section,treatment=excluded.treatment,state=excluded.state,decided_by=excluded.decided_by,confidence=excluded.confidence,sure=excluded.sure,
+           short_summary=excluded.short_summary,due_date_ms=excluded.due_date_ms,awaiting_reply=excluded.awaiting_reply,why=excluded.why,prompt_injection=excluded.prompt_injection,model=excluded.model,
+           prompt_version=excluded.prompt_version,row_actions_json=excluded.row_actions_json,detail_json=excluded.detail_json,updated_ms=excluded.updated_ms",
+        params![
+            a,
+            c,
+            rev,
+            hash,
+            rec.decided_from_entry,
+            rec.seen_upto,
+            rec.job.slug(),
+            rec.bucket.slug(),
+            rec.section.map(HomeSection::slug),
+            rec.treatment.slug(),
+            rec.state.slug(),
+            rec.decided_by.slug(),
+            f64::from(rec.confidence),
+            rec.sure,
+            rec.short_summary,
+            rec.due_date_ms,
+            rec.awaiting_reply,
+            rec.why,
+            rec.prompt_injection_suspected,
+            rec.model,
+            i64::from(rec.prompt_version),
+            rec.row_actions_json(),
+            rec.detail_json(),
+            now_ms
+        ],
+    )?;
+    // History (undo and evals), the last few per conversation.
+    let snapshot = serde_json::json!({
+        "job": rec.job.slug(), "bucket": rec.bucket.slug(), "section": rec.section.map(HomeSection::slug), "treatment": rec.treatment.slug(),
+        "state": rec.state.slug(), "decided_by": rec.decided_by.slug(), "confidence": rec.confidence, "sure": rec.sure,
+        "short_summary": rec.short_summary, "model": rec.model, "prompt_version": rec.prompt_version, "decided_from_entry": rec.decided_from_entry,
+    });
+    tx.execute("INSERT INTO thread_triage_history(a,conversation,rev,at_ms,record_json) VALUES(?1,?2,?3,?4,?5)", params![a, c, rev, now_ms, snapshot.to_string()])?;
+    tx.execute(
+        "DELETE FROM thread_triage_history WHERE a=?1 AND conversation=?2 AND id NOT IN (SELECT id FROM thread_triage_history WHERE a=?1 AND conversation=?2 ORDER BY id DESC LIMIT ?3)",
+        params![a, c, HISTORY_KEEP],
+    )?;
+    // The summaries' index, by the row's own rowid.
+    let rowid: i64 = tx.query_row("SELECT rowid FROM thread_triage WHERE a=?1 AND conversation=?2", params![a, c], |r| r.get(0))?;
+    tx.execute("DELETE FROM triage_fts WHERE rowid=?1", [rowid])?;
+    let (text, facts) = rec.fts_text();
+    if !rec.prompt_injection_suspected && !(text.is_empty() && facts.is_empty()) {
+        tx.execute("INSERT INTO triage_fts(rowid,summary,facts) VALUES(?1,?2,?3)", params![rowid, text, facts])?;
+    }
+    Ok(TriageCommit::Written { rev: rev.max(0).unsigned_abs() })
+}
+
+/// The Aplos scopes for the dirty conversations, in `Store::publish`'s transaction, right after
+/// their base rows (`@inboxes`, `@live`) are written and before the change feed is read.
+pub(crate) fn publish_aplos(tx: &Transaction<'_>) -> Result<()> {
+    let ready: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_thread_held')", [], |r| r.get(0))?;
+    if !ready {
+        return Ok(());
+    }
+    let has_override = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='filing_override')", [], |r| r.get::<_, bool>(0))?;
+    let legacy = if has_override {
+        format!(
+            "(SELECT {} WHERE EXISTS(SELECT 1 FROM filing_override fo WHERE (fo.a,fo.conversation)=(s.a,s.id)) OR EXISTS(SELECT 1 FROM filing f WHERE (f.a,f.id)=(s.a,s.id) AND f.basis LIKE 'you moved this sender%'))",
+            fallback_sql("s.kind")
+        )
+    } else {
+        format!("(SELECT {} WHERE EXISTS(SELECT 1 FROM filing f WHERE (f.a,f.id)=(s.a,s.id) AND f.basis LIKE 'you moved this sender%'))", fallback_sql("s.kind"))
+    };
+    let sql = format!(
+        "CREATE TEMP TABLE IF NOT EXISTS aplos_dest(a TEXT,id TEXT,dest TEXT NOT NULL,PRIMARY KEY(a,id)) WITHOUT ROWID;
+         DELETE FROM temp.aplos_dest;
+         INSERT OR IGNORE INTO temp.aplos_dest SELECT s.a,s.id,coalesce(
+           (SELECT coalesce({over_bucket},{over_section}) FROM triage_overrides o WHERE (o.a,o.conversation)=(s.a,s.id) AND o.deleted=0),
+           {legacy},
+           (SELECT h.dest FROM ai_thread_held h WHERE (h.a,h.conversation)=(s.a,s.id)),
+           (SELECT coalesce({ai_bucket},CASE WHEN t.bucket='home' THEN {ai_section} END) FROM thread_triage t WHERE (t.a,t.conversation)=(s.a,s.id) AND t.state IN ('seeded','ready','stale') AND t.prompt_injection=0),
+           {fallback})
+         FROM scope_slot s WHERE s.scope IN ('@inboxes','@live') AND (s.a,s.id) IN (SELECT a,id FROM projection_dirty);
+         INSERT OR IGNORE INTO scope_slot SELECT CASE WHEN d.dest LIKE '@bucket:%' THEN d.dest ELSE '{HOME_SCOPE}' END,s.a,s.id,CASE WHEN d.dest LIKE '@bucket:%' THEN s.kind ELSE d.dest END,s.team,s.invite,s.u,s.f,s.date
+           FROM temp.aplos_dest d CROSS JOIN scope_slot s ON (s.scope,s.a,s.id)=('@inboxes',d.a,d.id) WHERE d.dest!='{BUCKET_RECORDS}';
+         INSERT OR IGNORE INTO scope_slot SELECT '{BUCKET_RECORDS}',s.a,s.id,s.kind,s.team,s.invite,s.u,s.f,s.date
+           FROM temp.aplos_dest d CROSS JOIN scope_slot s ON (s.scope,s.a,s.id)=('@live',d.a,d.id) WHERE d.dest='{BUCKET_RECORDS}';
+         DELETE FROM temp.aplos_dest;",
+        over_bucket = bucket_scope_sql("o.bucket"),
+        over_section = section_sql("o.section"),
+        ai_bucket = bucket_scope_sql("t.bucket"),
+        ai_section = section_sql("t.section"),
+        fallback = fallback_sql("s.kind"),
+    );
+    tx.execute_batch(&sql)?;
+    Ok(())
+}
+
+/// Conversations an older build republished without their Aplos rows (it knows nothing of
+/// them), marked for the projection again; also the first fill of a profile from before 28.
+pub(crate) fn reconcile_aplos(tx: &Transaction<'_>) -> Result<()> {
+    let ready: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_triage')", [], |r| r.get(0))?;
+    if !ready {
+        return Ok(());
+    }
+    tx.execute_batch(&format!(
+        "INSERT INTO projection_dirty SELECT s.a,s.id FROM scope_slot s WHERE s.scope='@inboxes' AND NOT EXISTS(SELECT 1 FROM scope_slot h WHERE h.a=s.a AND h.id=s.id AND h.scope IN ('{HOME_SCOPE}','{BUCKET_RECORDS}','{BUCKET_NEWSLETTERS}','{BUCKET_EVERYTHING_ELSE}')) ON CONFLICT DO NOTHING;
+         INSERT INTO projection_dirty SELECT s.a,s.id FROM scope_slot s WHERE s.scope='@live' AND s.kind='Receipts' AND NOT EXISTS(SELECT 1 FROM scope_slot h WHERE (h.scope,h.a,h.id)=('{BUCKET_RECORDS}',s.a,s.id)) ON CONFLICT DO NOTHING;
+         INSERT INTO projection_dirty SELECT t.a,t.conversation FROM thread_triage t WHERE t.bucket='receipts_records' AND EXISTS(SELECT 1 FROM scope_slot s WHERE (s.scope,s.a,s.id)=('@live',t.a,t.conversation)) AND NOT EXISTS(SELECT 1 FROM scope_slot h WHERE (h.scope,h.a,h.id)=('{BUCKET_RECORDS}',t.a,t.conversation)) ON CONFLICT DO NOTHING;"
+    ))?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use inbox_source as s;
+    use std::path::PathBuf;
+
+    struct Profile(PathBuf);
+    impl Profile {
+        fn new(name: &str) -> Self {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            Self(std::env::temp_dir().join(format!("inbox-triage-{name}-{}-{stamp}", std::process::id())))
+        }
+    }
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn now() -> i64 {
+        inbox_api::LocalClock::now().now_ms
+    }
+
+    /// A store with one account whose conversations keep the category they come with (no
+    /// provider filing), in its inbox.
+    fn store(name: &str) -> (Profile, Store) {
+        let dir = Profile::new(name);
+        let mut st = Store::create(&dir.0, None, true).expect("create");
+        st.init_credentials().expect("creds");
+        st.init_google().expect("google");
+        st.init_outbox().expect("outbox");
+        st.init_submissions().expect("submissions");
+        st.init_attachments().expect("attachments");
+        st.init_search().expect("search");
+        st.init_wishlist().expect("wishlist");
+        st.enable_projection(0).expect("projection");
+        let d = s::Discovery {
+            account: "acct1".into(),
+            name: "Personal".into(),
+            source_kind: "synthetic".into(),
+            identity: s::Actor { name: "Test Owner".into(), endpoint: Some("owner@example.test".into()) },
+            mark_hue: 0.5,
+            filing: s::Filing::Labels,
+            capabilities: vec![(s::Feature::Archive, s::Support::Native)],
+            stream: "main".into(),
+            collections: vec![
+                s::Collection { key: "acct1:inbox".into(), name: "Inbox".into(), role: s::Role::Inbox },
+                s::Collection { key: "acct1:all".into(), name: "All Mail".into(), role: s::Role::All },
+            ],
+            label_colors: vec![],
+        };
+        st.register(&d).expect("register");
+        (dir, st)
+    }
+
+    fn mail(st: &mut Store, conv: &str, entry: &str, from: &str, category: &str, inbox: bool) {
+        let at = now() - 60_000;
+        let page = s::ChangePage {
+            changes: vec![
+                s::Change::Conversation(s::Conversation { key: conv.into(), title: format!("Subject {conv}"), last_ms: at, category: category.into(), team: false }),
+                s::Change::Entry(s::Entry {
+                    size_estimate: None,
+                    key: entry.into(),
+                    conversation: conv.into(),
+                    author: s::Actor { name: from.into(), endpoint: Some(format!("{from}@example.com")) },
+                    to: vec![],
+                    cc: vec![],
+                    date_ms: at,
+                    preview: "Hello".into(),
+                    unread: true,
+                    starred: false,
+                    collections: if inbox { vec!["acct1:inbox".into(), "acct1:all".into()] } else { vec!["acct1:all".into()] },
+                    parts: vec![],
+                    quoted: None,
+                    invite: None,
+                }),
+            ],
+            end: s::PageEnd::Complete("1".into()),
+        };
+        st.ingest("acct1", "main", page).expect("ingest");
+    }
+
+    /// Where the projection lists a conversation: (scope, kind) of its Aplos row(s).
+    fn rows(st: &Store, conv: &str) -> Vec<(String, String)> {
+        st.db
+            .prepare("SELECT scope,kind FROM scope_slot WHERE a='acct1' AND id=?1 AND (scope='@home' OR scope LIKE '@bucket:%') ORDER BY scope")
+            .unwrap()
+            .query_map([conv], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn rec(conv: &str, job: AplosJob) -> TriageRecord {
+        TriageRecord {
+            account: "acct1".into(),
+            conversation: conv.into(),
+            job,
+            bucket: job.default_bucket(),
+            section: job.default_section(),
+            treatment: job.default_treatment(),
+            state: TriageState::Ready,
+            decided_by: DecidedBy::Decisions,
+            confidence: 0.9,
+            sure: true,
+            short_summary: Some(format!("Summary of {conv}")),
+            ..TriageRecord::default()
+        }
+    }
+
+    #[test]
+    fn the_table_set_is_recorded() {
+        let (_d, st) = store("shape");
+        st.check_shape().expect("TABLES, SCHEMA and SHAPES agree, and every table is classified");
+        assert_eq!(crate::table_kind("triage_fts_data"), Some(crate::TableKind::Derived));
+        assert_eq!(crate::table_kind("thread_triage"), Some(crate::TableKind::Precious));
+        assert_eq!(crate::table_kind("triage_queue"), Some(crate::TableKind::State));
+    }
+
+    #[test]
+    fn filing_places_home_and_buckets_without_triage() {
+        let (_d, mut st) = store("fallback");
+        mail(&mut st, "c-person", "e1", "ann", "People", true);
+        mail(&mut st, "c-ship", "e2", "ship", "Deliveries", true);
+        mail(&mut st, "c-news", "e3", "news", "Newsletters", true);
+        mail(&mut st, "c-receipt", "e4", "shop", "Receipts", true);
+        mail(&mut st, "c-promo", "e5", "promo", "Promotions", true);
+        mail(&mut st, "c-old-receipt", "e6", "shop", "Receipts", false);
+        mail(&mut st, "c-old-person", "e7", "bob", "People", false);
+        assert_eq!(rows(&st, "c-person"), [("@home".into(), "needs_you".into())]);
+        assert_eq!(rows(&st, "c-ship"), [("@home".into(), "updates".into())]);
+        assert_eq!(rows(&st, "c-news"), [("@bucket:newsletters".into(), "Newsletters".into())]);
+        assert_eq!(rows(&st, "c-receipt"), [("@bucket:records".into(), "Receipts".into())]);
+        assert_eq!(rows(&st, "c-promo"), [("@bucket:everything_else".into(), "Promotions".into())]);
+        // Records is a filing cabinet (from All mail); Home is the inbox's alone.
+        assert_eq!(rows(&st, "c-old-receipt"), [("@bucket:records".into(), "Receipts".into())]);
+        assert!(rows(&st, "c-old-person").is_empty());
+        let t = now();
+        assert_eq!(st.aplos_scope_count(HOME_SCOPE, t).unwrap().total, 2);
+        assert_eq!(st.aplos_scope_count(BUCKET_RECORDS, t).unwrap().total, 2);
+        assert_eq!(st.aplos_scope_count(BUCKET_NEWSLETTERS, t).unwrap().unread, 1);
+    }
+
+    #[test]
+    fn triage_then_the_person_decide_and_injection_never_places() {
+        let (_d, mut st) = store("precedence");
+        mail(&mut st, "c1", "e1", "ann", "People", true);
+        let t = now();
+        assert!(matches!(st.put_thread_triage(&rec("c1", AplosJob::Other), None, t).unwrap(), TriageCommit::Written { .. }));
+        assert_eq!(rows(&st, "c1"), [("@bucket:everything_else".into(), "People".into())]);
+        // The person moves it: above any triage.
+        st.set_triage_override(&TriageFeedback { thread_key: inbox_api::Key::new("acct1", "c1"), bucket: None, section: Some(HomeSection::WaitingOn), treatment: None, remember_sender: true }, t).unwrap();
+        assert_eq!(rows(&st, "c1"), [("@home".into(), "waiting_on".into())]);
+        assert_eq!(st.sender_rule("acct1", "ann@example.com", "").unwrap().and_then(|r| r.section), Some(HomeSection::WaitingOn));
+        let row = st.triage_rows(&[("acct1".into(), "c1".into())]).unwrap().remove(&("acct1".into(), "c1".into())).expect("a row");
+        assert_eq!((row.bucket, row.section, row.decided_by), (SidebarBucket::Home, Some(HomeSection::WaitingOn), DecidedBy::User));
+        // Taken back: triage places it again.
+        st.set_triage_override(&TriageFeedback { thread_key: inbox_api::Key::new("acct1", "c1"), bucket: None, section: None, treatment: None, remember_sender: false }, t).unwrap();
+        assert_eq!(rows(&st, "c1"), [("@bucket:everything_else".into(), "People".into())]);
+        // Suspected prompt injection: the decision is ignored, filing places it, nothing AI shows.
+        let mut bad = rec("c1", AplosJob::Record);
+        bad.prompt_injection_suspected = true;
+        st.put_thread_triage(&bad, None, t).unwrap();
+        assert_eq!(rows(&st, "c1"), [("@home".into(), "needs_you".into())]);
+        let tt = st.thread_triage("acct1", "c1").unwrap().expect("triage");
+        assert!(tt.row.short_summary.is_none() && tt.summary.is_none());
+    }
+
+    #[test]
+    fn commits_are_fenced_and_reading_is_free() {
+        let (_d, mut st) = store("fence");
+        mail(&mut st, "c1", "e1", "ann", "People", true);
+        let t = now();
+        let mut r = rec("c1", AplosJob::Ask);
+        r.decided_from_entry = Some("e1".into());
+        let TriageCommit::Written { rev } = st.put_thread_triage(&r, Some(0), t).unwrap() else { panic!("written") };
+        // Reading advances seen_upto only: same content, no new revision.
+        r.seen_upto = Some("e1".into());
+        assert_eq!(st.put_thread_triage(&r, None, t).unwrap(), TriageCommit::Unchanged { rev });
+        // A writer that read an older revision is refused.
+        r.short_summary = Some("Changed".into());
+        assert_eq!(st.put_thread_triage(&r, Some(rev + 7), t).unwrap(), TriageCommit::Stale);
+        // New mail came after the decision's input: refused.
+        mail(&mut st, "c1", "e2", "ann", "People", true);
+        assert_eq!(st.put_thread_triage(&r, Some(rev), t).unwrap(), TriageCommit::Stale);
+        r.decided_from_entry = Some("e2".into());
+        let TriageCommit::Written { rev: next } = st.put_thread_triage(&r, Some(rev), t).unwrap() else { panic!("written") };
+        assert!(next > rev && st.triage_rev().unwrap() == next);
+        assert_eq!(st.mark_triage_stale(&[("acct1".into(), "c1".into())], t).unwrap(), 1);
+    }
+
+    #[test]
+    fn actions_search_holds_and_learning() {
+        let (_d, mut st) = store("actions");
+        mail(&mut st, "c1", "e1", "ann", "People", true);
+        let t = now();
+        let mut r = rec("c1", AplosJob::Ask);
+        let pay = SuggestedAction::new(action_id(ActionKind::PayInvoice, "https://pay.example.com/i/1"), ActionKind::PayInvoice, ActionSlot::RowPrimary, "Pay");
+        r.row_actions = vec![pay.clone()];
+        r.summary = Some(ThreadSummary { lead: "Invoice from Acme due Friday".into(), facts: vec![SummaryFact { label: "Amount".into(), value: "$42.10".into(), copyable: true }], ..ThreadSummary::default() });
+        st.put_thread_triage(&r, None, t).unwrap();
+        assert_eq!(st.triage_search("acme invo", 5).unwrap().first().map(|h| h.1.clone()), Some("c1".into()));
+        assert!(st.mark_triage_action("acct1", "c1", &pay.id, false, t).unwrap());
+        let row = st.thread_triage("acct1", "c1").unwrap().expect("triage").row;
+        assert!(row.row_actions.is_empty(), "a dismissed action is no longer offered");
+        // Held where it shows: a new decision doesn't move it until released.
+        assert!(st.hold_triage_placement("acct1", "c1", t + 400).unwrap());
+        st.put_thread_triage(&rec("c1", AplosJob::Other), None, t).unwrap();
+        assert_eq!(rows(&st, "c1"), [("@home".into(), "needs_you".into())]);
+        assert_eq!(st.release_triage_holds(t + 400).unwrap().len(), 1);
+        assert_eq!(rows(&st, "c1"), [("@bucket:everything_else".into(), "People".into())]);
+        // Three \"see full\" offer a rule, once.
+        assert_eq!(st.record_triage_signal("acct1", "c1", "see_full", t).unwrap(), (1, false));
+        assert_eq!(st.record_triage_signal("acct1", "c1", "see_full", t).unwrap(), (2, false));
+        assert_eq!(st.record_triage_signal("acct1", "c1", "see_full", t).unwrap(), (3, true));
+        assert_eq!(st.record_triage_signal("acct1", "c1", "see_full", t).unwrap(), (4, false));
+    }
+
+    #[test]
+    fn spend_config_queue_and_chat() {
+        let (_d, mut st) = store("ledger");
+        let t = now();
+        assert!(st.reserve_ai_tokens(t, "background", 100, 150).unwrap());
+        assert!(!st.reserve_ai_tokens(t, "background", 100, 150).unwrap(), "past the cap");
+        st.settle_ai_tokens(t, "background", "gemini", "flash", 100, 30, 10, 5).unwrap();
+        assert_eq!(st.ai_tokens_today(t).unwrap(), 40);
+        let c = st.patch_ai_config(&AiConfigPatch { provider: Some(AiProviderId::Anthropic), daily_token_cap: Some(9), ..AiConfigPatch::default() }, t).unwrap();
+        assert_eq!((c.triage_model.as_str(), c.daily_token_cap), (AiProviderId::Anthropic.default_triage_model(), 9));
+        let c = st.set_ai_key_source(AiProviderId::Anthropic, Some("0b6c3f8e-3c4f-4c41-9d0a-6a4e0f1b2c3d".into()), KeySource::Keychain, t).unwrap();
+        assert_eq!(c.view(40).key_source, KeySource::Keychain);
+        assert_eq!(st.ai_config().unwrap(), c);
+        st.enqueue_triage(&[("acct1".into(), "c2".into()), ("acct1".into(), "c1".into())], 2, "backfill", t).unwrap();
+        st.enqueue_triage(&[("acct1".into(), "c1".into())], 0, "visible", t).unwrap();
+        let next = st.next_triage_batch(5, t).unwrap();
+        assert_eq!(next.iter().map(|q| (q.conversation.as_str(), q.priority)).collect::<Vec<_>>(), [("c1", 0), ("c2", 2)]);
+        st.dequeue_triage(&[("acct1".into(), "c1".into())]).unwrap();
+        assert_eq!(st.triage_counts().unwrap().0, 1);
+        let session = st.create_chat_session("s1", "Tokyo trip", &AiChatScope::AllMail, t).unwrap();
+        let mut m = AiChatMessage { id: "m1".into(), session_id: session.id.clone(), role: AiChatRole::User, text: "When do I fly?".into(), created_ms: t, ..AiChatMessage::default() };
+        st.put_chat_message(&m).unwrap();
+        m.id = "m2".into();
+        m.role = AiChatRole::Assistant;
+        m.status = AiChatMessageStatus::Streaming;
+        m.text = "Friday [1]".into();
+        st.put_chat_message(&m).unwrap();
+        assert_eq!(st.settle_stale_chat_messages().unwrap(), 1);
+        let msgs = st.chat_messages("s1").unwrap();
+        assert_eq!(msgs.iter().map(|m| (m.id.as_str(), m.status)).collect::<Vec<_>>(), [("m1", AiChatMessageStatus::Done), ("m2", AiChatMessageStatus::Cancelled)]);
+        assert_eq!(st.chat_sessions(10).unwrap()[0].message_count, 2);
+        assert!(st.delete_chat_session("s1").unwrap());
+        assert!(st.chat_messages("s1").unwrap().is_empty());
+    }
+}

@@ -19,6 +19,19 @@ use std::{
 pub(crate) fn scope(q: &ViewQuery) -> &str {
     q.route.scope.mailbox_id()
 }
+/// The projection scope a list reads its rows from: every inbox's splits (Aplos Home's four
+/// tabs) read `@home`, where each row's kind is its Home section; everything else reads its own
+/// scope. Actions still name `scope(q)` (which messages of a conversation they take).
+pub(crate) fn slot_scope(q: &ViewQuery) -> &str {
+    slot_scope_of(q.preset, scope(q), q.route.all)
+}
+pub(crate) fn slot_scope_of(preset: PresetId, mailbox: &str, all: bool) -> &str {
+    if preset == PresetId::Splits && mailbox == p::INBOXES && !all { crate::api::HOME_SCOPE } else { mailbox }
+}
+/// A tab id as the Splits preset names it (legacy ids resolved), when it is one.
+pub(crate) fn split_tab(id: &str) -> Option<&'static str> {
+    PresetId::Splits.spec().sections.iter().map(|s| s.id).find(|s| *s == id || crate::api::split_section_id(id) == Some(*s))
+}
 fn category(c: &str) -> m::Category {
     use m::Category::*;
     match c {
@@ -85,7 +98,7 @@ fn groups(st: &Store, q: &ViewQuery, sc: p::ListScope<'_>) -> Result<Groups, Fau
 }
 fn section(preset: PresetId, facet: &Facet) -> Option<usize> {
     let kind = category(&facet.kind);
-    preset.spec().sections.iter().position(|s| s.query.matches_facets(kind, facet.team, facet.invite, facet.fresh))
+    preset.spec().sections.iter().position(|s| s.query.matches_kind(&facet.kind, kind, facet.team, facet.invite, facet.fresh))
 }
 fn filter(group: &BTreeSet<Facet>, all: &BTreeSet<Facet>) -> Option<Vec<Facet>> {
     (group != all).then(|| group.iter().cloned().collect())
@@ -246,6 +259,7 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
         pinned,
         watched,
         reply_all,
+        triage: a.triage,
     })
 }
 #[allow(clippy::large_enum_variant, reason = "short-lived values of a list page, built and consumed once")]
@@ -445,7 +459,7 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     } else {
         0
     };
-    let mut sc = st.list_scope(scope(q), clock.now_ms)?;
+    let mut sc = st.list_scope(slot_scope(q), clock.now_ms)?;
     sc.ignore_fresh = ignore_fresh;
     let g = groups(st, q, sc)?;
     // Avoid full catalog() tally + 30-day inbox count aggregation on every View page:
@@ -453,7 +467,12 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     let accounts = st.shown_accounts()?;
     let demo = accounts.iter().all(|a| a.kind == "synthetic");
     let owners = owners(st, &accounts)?;
-    let unified = p::UNIFIED.iter().find(|(id, _, _)| *id == sc.id).map(|(_, name, _)| *name);
+    // Unified role scopes, and Aplos's sidebar buckets (one list each, across every account).
+    let unified = p::UNIFIED
+        .iter()
+        .find(|(id, _, _)| *id == sc.id)
+        .map(|(_, name, _)| *name)
+        .or_else(|| crate::api::SidebarBucket::from_scope(sc.id).filter(|b| *b != crate::api::SidebarBucket::Home).map(crate::api::SidebarBucket::label));
     let mailbox = if unified.is_some() {
         None
     } else {
@@ -497,7 +516,7 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     let mut seg = vec![];
     // Sections, splits and bundles sort an inbox. Every other mailbox, and an inbox whose
     // bundles are switched off (`route.all`), is one plain list, newest first, by day.
-    let inbox = sc.id == p::INBOXES || mailbox.as_ref().is_some_and(|(_, _, role)| role == "inbox");
+    let inbox = sc.id == p::INBOXES || sc.id == crate::api::HOME_SCOPE || mailbox.as_ref().is_some_and(|(_, _, role)| role == "inbox");
     let plain = !inbox || q.route.all;
     let by_day = q.preset.spec().group_by == GroupBy::Date;
     let prepend_pinned = |sc: &mut p::ListScope<'_>, seg: &mut Vec<Segment>, f: Option<&[Facet]>| -> Result<bool, Fault> {
@@ -548,7 +567,7 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
                 let tab_idx = g
                     .groups
                     .iter()
-                    .position(|x| Some(x.spec.id) == q.route.tab)
+                    .position(|x| q.route.tab.is_some_and(|t| x.spec.id == t || crate::api::split_section_id(t) == Some(x.spec.id)))
                     .or_else(|| g.groups.iter().position(|x| by_day && x.count.total > 0))
                     .unwrap_or(0);
                 let x = &g.groups[tab_idx];
@@ -1096,6 +1115,37 @@ pub(crate) struct Snapshot {
 pub(crate) struct Snapshots {
     next: u64,
     kept: std::collections::VecDeque<Snapshot>,
+}
+/// Aplos's unified sidebar search: the mail search over everything but spam and trash
+/// (`@live`), then conversations only the triage index finds (AI summaries and facts), as rows
+/// with no highlights. One page; no cursor (the sidebar asks again as the words change).
+#[allow(clippy::too_many_arguments, reason = "the read pool's search state, as search_page")]
+pub(crate) fn unified_search(
+    st: &Store,
+    snaps: &mut Snapshots,
+    cache: &mut inbox_store::intent::Cache,
+    query: &str,
+    limit: usize,
+    clock: LocalClock,
+    revision: u64,
+) -> Result<SearchPage, Fault> {
+    let limit = limit.clamp(1, 50);
+    let mut page = search_page(st, snaps, cache, query, "@live", limit, None, clock, revision)?;
+    page.next = None;
+    if page.hits.len() < limit {
+        let have: BTreeSet<(String, String)> = page.hits.iter().map(|h| (h.row.key.account.clone(), h.row.key.id.clone())).collect();
+        let extra: Vec<inbox_store::search::Hit> = st
+            .triage_search(query, limit)?
+            .into_iter()
+            .filter(|(a, c, _)| !have.contains(&(a.clone(), c.clone())))
+            .take(limit - page.hits.len())
+            .map(|(account, conversation, _)| inbox_store::search::Hit { account, conversation })
+            .collect();
+        for row in hit_rows(st, &extra)? {
+            page.hits.push(SearchHit { row, matches: Matches::default(), server: false });
+        }
+    }
+    Ok(page)
 }
 #[allow(clippy::too_many_arguments, reason = "one call site, each argument a distinct part of the page")]
 pub(crate) fn search_page(

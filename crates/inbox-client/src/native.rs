@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::{Link, MESH_ASK, Out, Outcome, Service, Shared, Step, Target, Targets, new_key, pin};
+use crate::{AI_ASK, Link, MESH_ASK, Out, Outcome, Service, Shared, Step, Target, Targets, new_key, pin};
 
 /// The socket a connection gives: plain ws over TCP on this computer, TLS to another server.
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -573,6 +573,7 @@ async fn session(
     let mut known = None;
     let mut told = shared.mesh_serial();
     let mut asked_mesh = false;
+    let mut asked_ai = false;
     // The next-best target a look chose, when it came back while this loop was reading.
     let mut chosen = None;
     let ending = loop {
@@ -622,6 +623,14 @@ async fn session(
             }
         }
         if shared.is_open() {
+            // Aplos pushes, once on each connection (an older service answers Invalid, unheard).
+            if !asked_ai {
+                asked_ai = true;
+                let message = ClientMessage { id: AI_ASK, at: None, key: None, command: Command::AiSubscribe };
+                if let Ok(text) = serde_json::to_string(&message) {
+                    let _asked = frames.send(Frame::Text(text));
+                }
+            }
             // A service with an id is asked which servers there are, once on each connection: it
             // answers with the view, and from then on this connection hears each change to it.
             if !asked_mesh && shared.server().is_some() {
