@@ -3635,7 +3635,7 @@ pub fn export_modal_panel<S: 'static>(
         .center_y()
         .justify_between()
         .gap(10.0)
-        .child(text("UTF-8 CSV · Date, vendor, amount, order ID").font(CHIP_COUNT_FONT).color(i.faint).truncate().shrink().min_w(0.0))
+        .child(text("UTF-8 CSV").font(CHIP_COUNT_FONT).color(i.faint))
         .child(row().gap(8.0).center_y().child(cancel_btn).child(export_btn));
 
     col()
