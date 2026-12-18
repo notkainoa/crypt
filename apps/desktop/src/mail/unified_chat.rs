@@ -446,9 +446,56 @@ impl UnifiedSidebarState {
         self.messages = messages;
         self.clear_stream_buffers();
         self.history_open = false;
+        self.confirming_proposal_id = None;
+        self.queued_followup = None;
+        self.scope_suggestion = None;
         self.mode = SidebarMode::AiChat;
         self.open = true;
         self.rev += 1;
+    }
+
+    /// Reopens a persisted chat session from the empty-state `Recent chats` list or history drawer.
+    ///
+    /// Cancels any active streaming run first (returning its `run_id` for `AiReq::ChatCancel`),
+    /// switches into `SidebarMode::AiChat`, and clears stale turns when switching to a different
+    /// session so the caller can immediately dispatch `AiReq::ChatLoad { session_id }`.
+    pub fn reopen_session(&mut self, session_id: String) -> Option<String> {
+        let cancelled = self.cancel_active_run();
+        if self.active_session_id.as_deref() == Some(session_id.as_str()) && !self.messages.is_empty() {
+            self.clear_stream_buffers();
+            self.history_open = false;
+            self.confirming_proposal_id = None;
+            self.queued_followup = None;
+            self.scope_suggestion = None;
+            self.mode = SidebarMode::AiChat;
+            self.open = true;
+            self.rev += 1;
+        } else {
+            self.load_session(session_id, Vec::new());
+        }
+        cancelled
+    }
+
+    /// Removes a chat session from `sessions`; if it was the active session, cancels any running
+    /// stream (returning its `run_id` for `AiReq::ChatCancel`) and clears active transcript state
+    /// without changing `self.mode`.
+    pub fn delete_session(&mut self, session_id: &str) -> Option<String> {
+        self.sessions.retain(|s| s.id != session_id);
+        let cancelled = if self.active_session_id.as_deref() == Some(session_id) {
+            let run_id = self.cancel_active_run();
+            self.active_session_id = None;
+            self.messages.clear();
+            self.clear_stream_buffers();
+            self.chat_draft.clear();
+            self.confirming_proposal_id = None;
+            self.queued_followup = None;
+            self.scope_suggestion = None;
+            run_id
+        } else {
+            None
+        };
+        self.rev += 1;
+        cancelled
     }
 
     /// Updates the query text, resets explicit cursor lock, and applies deterministic default highlight.
@@ -1018,5 +1065,120 @@ mod tests {
         assert!(st.streaming_run_id.is_none());
         assert!(st.active_session_id.is_none());
         assert!(!st.apply_chat_event("run-late", &AiChatEvent::Token { seq: 0, text: "nope".into() }));
+    }
+
+    #[test]
+    fn reopen_session_cancels_active_stream_and_loads_target_session() {
+        let mut st = UnifiedSidebarState::default();
+        st.sessions = vec![
+            AiChatSession {
+                id: "sess-a".into(),
+                title: "unpaid invoices".into(),
+                preview: "You have two unpaid invoices.".into(),
+                created_ms: 1000,
+                updated_ms: 2000,
+                message_count: 2,
+                scope: AiChatScope::AllMail,
+            },
+            AiChatSession {
+                id: "sess-b".into(),
+                title: "flight confirmation".into(),
+                preview: "ANA NH 107 departs Jan 11.".into(),
+                created_ms: 3000,
+                updated_ms: 4000,
+                message_count: 2,
+                scope: AiChatScope::PinnedThread(Key::new("acct", "flight-1")),
+            },
+        ];
+
+        // Start a streaming turn on sess-a, queue a follow-up, then switch to Search empty state.
+        st.open_chat(None);
+        let _req = st.begin_user_turn("Check invoices".into(), 1000);
+        st.mark_run_started("run-a".into(), "sess-a".into());
+        st.apply_chat_event("run-a", &AiChatEvent::Token { seq: 0, text: "Checking…".into() });
+        st.queued_followup = Some("And receipts?".into());
+        st.confirming_proposal_id = Some("prop-1".into());
+        st.switch_to_search();
+
+        // Clicking sess-b in Recent chats cancels run-a, switches to AiChat, sets scope & clears stale state.
+        let cancelled = st.reopen_session("sess-b".into());
+        assert_eq!(cancelled.as_deref(), Some("run-a"));
+        assert_eq!(st.mode, SidebarMode::AiChat);
+        assert!(st.open);
+        assert_eq!(st.active_session_id.as_deref(), Some("sess-b"));
+        assert_eq!(st.scope, AiChatScope::PinnedThread(Key::new("acct", "flight-1")));
+        assert!(st.messages.is_empty());
+        assert!(st.queued_followup.is_none());
+        assert!(st.confirming_proposal_id.is_none());
+        assert!(!st.is_streaming());
+        // Late tokens from cancelled run-a are rejected.
+        assert!(!st.apply_chat_event("run-a", &AiChatEvent::Token { seq: 1, text: "stale".into() }));
+
+        // Once messages load, reopening the same session from Search preserves them without flashing empty.
+        st.load_session(
+            "sess-b".into(),
+            vec![AiChatMessage {
+                id: "m1".into(),
+                session_id: "sess-b".into(),
+                role: AiChatRole::User,
+                text: "Find flight".into(),
+                scope: AiChatScope::AllMail,
+                citations: vec![],
+                proposals: vec![],
+                status: AiChatMessageStatus::Done,
+                created_ms: 3000,
+                model: None,
+            }],
+        );
+        st.switch_to_search();
+        assert_eq!(st.reopen_session("sess-b".into()), None);
+        assert_eq!(st.mode, SidebarMode::AiChat);
+        assert_eq!(st.messages.len(), 1);
+    }
+
+    #[test]
+    fn delete_session_from_empty_state_keeps_search_mode_and_cancels_active_run() {
+        let mut st = UnifiedSidebarState::default();
+        st.sessions = vec![
+            AiChatSession {
+                id: "sess-1".into(),
+                title: "first".into(),
+                preview: "answer 1".into(),
+                created_ms: 1000,
+                updated_ms: 2000,
+                message_count: 2,
+                scope: AiChatScope::AllMail,
+            },
+            AiChatSession {
+                id: "sess-2".into(),
+                title: "second".into(),
+                preview: "answer 2".into(),
+                created_ms: 3000,
+                updated_ms: 4000,
+                message_count: 2,
+                scope: AiChatScope::AllMail,
+            },
+        ];
+
+        st.open_chat(None);
+        let _req = st.begin_user_turn("Hello".into(), 1000);
+        st.mark_run_started("run-1".into(), "sess-1".into());
+        st.switch_to_search();
+        assert_eq!(st.mode, SidebarMode::SearchAndCommands);
+
+        // Deleting non-active session keeps active session & stream intact.
+        assert_eq!(st.delete_session("sess-2"), None);
+        assert_eq!(st.sessions.len(), 1);
+        assert_eq!(st.active_session_id.as_deref(), Some("sess-1"));
+        assert!(st.is_streaming());
+        assert_eq!(st.mode, SidebarMode::SearchAndCommands);
+
+        // Deleting active session cancels its stream and clears transcript while STAYING in SearchAndCommands.
+        assert_eq!(st.delete_session("sess-1").as_deref(), Some("run-1"));
+        assert!(st.sessions.is_empty());
+        assert!(st.active_session_id.is_none());
+        assert!(st.messages.is_empty());
+        assert!(!st.is_streaming());
+        assert_eq!(st.mode, SidebarMode::SearchAndCommands);
     }
 }

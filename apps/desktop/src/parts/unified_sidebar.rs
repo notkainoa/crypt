@@ -15,9 +15,9 @@
 use std::ops::Range;
 
 use inbox_api::{
-    AiChatMessage, AiChatMessageStatus, AiChatRole, AiChatScope, AiCitation, AiProposedAction, ConfirmationPolicy, Key, SearchHit, SidebarBucket,
+    AiChatMessage, AiChatMessageStatus, AiChatRole, AiChatScope, AiCitation, AiProposedAction, ConfirmationPolicy, Key, RecentSearchItem,
+    SearchHit, SidebarBucket,
 };
-use inbox_core::MailScope;
 use rune::{El, Key as RuneKey, Link, LinkPaint, PopupItem, PopupMenu, ScrollSpec, Span, TextEdit, Tx, col, el, icon, rich, row, text};
 use rune_kit::{Kit, glyphs};
 
@@ -52,6 +52,9 @@ const HYBRID_CMD_LIMIT: usize = 5;
 const COMMANDS_ONLY_LIMIT: usize = 12;
 const HYBRID_MAIL_LIMIT: usize = 6;
 const UNIFIED_SEARCH_LIMIT: usize = 8;
+const EMPTY_RECENT_CHATS_LIMIT: usize = 6;
+const EMPTY_LAST_SEARCHED_LIMIT: usize = 6;
+const LAST_SEARCHED_AVATAR_PT: f32 = 28.0;
 
 /// Host hooks required by the unified sidebar view (Wave C implements this on `App`).
 pub trait UnifiedHost: Host {
@@ -352,6 +355,29 @@ fn submit_chat_prompt<S: UnifiedHost>(s: &mut S, prompt: String, tx: &mut Tx) {
     tx.focus_when_shown(CHAT_INPUT_KEY, false);
 }
 
+fn recent_search_item_from_hit(hit: &SearchHit, now_ms: i64) -> RecentSearchItem {
+    let sender_name = if !hit.row.lead.trim().is_empty() {
+        hit.row.lead.trim().to_owned()
+    } else {
+        hit.row.facts.sender.trim().to_owned()
+    };
+    let sender_address = hit
+        .row
+        .people
+        .iter()
+        .find(|p| !p.me && p.address.is_some())
+        .or_else(|| hit.row.people.iter().find(|p| p.address.is_some()))
+        .and_then(|p| p.address.clone());
+    RecentSearchItem {
+        thread_key: hit.row.key.clone(),
+        sender_name,
+        sender_address,
+        subject: hit.row.facts.subject.clone(),
+        preview: hit.row.facts.preview.clone(),
+        touched_ms: now_ms,
+    }
+}
+
 fn execute_search_submit<S: UnifiedHost>(
     s: &mut S,
     mode: SubmitMode,
@@ -404,8 +430,14 @@ fn execute_search_submit<S: UnifiedHost>(
     } else if let Some(cmd) = matched_cmds.iter().find(|m| m.row_key == key) {
         s.send(cmd.command.event.clone(), tx);
     } else if let Some(hit) = mail_hits.iter().find(|h| email_row_key(&h.row.key) == key) {
+        let now_ms = s.mail().clock().now_ms;
         s.unified_mut().record_search(&query);
-        s.send(Event::Activate(Item::Thread(hit.row.key.clone())), tx);
+        s.unified_ask(AiReq::RecordRecentSearch(recent_search_item_from_hit(hit, now_ms)), tx);
+        if s.mail().split_on() {
+            s.send(Event::SplitShow(hit.row.key.clone()), tx);
+        } else {
+            s.send(Event::Activate(Item::Thread(hit.row.key.clone())), tx);
+        }
     } else {
         // Fallback: re-apply deterministic default, never execute an arbitrary index.
         let intent = classify_query(&query, has_strong, zero_hits);
@@ -428,6 +460,30 @@ fn cancel_running_chat<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
     if let Some(run_id) = s.unified_mut().cancel_active_run() {
         s.unified_ask(AiReq::ChatCancel { run_id }, tx);
     }
+}
+
+fn open_recent_chat<S: UnifiedHost>(s: &mut S, session_id: String, tx: &mut Tx) {
+    if let Some(run_id) = s.unified_mut().reopen_session(session_id.clone()) {
+        s.unified_ask(AiReq::ChatCancel { run_id }, tx);
+    }
+    s.unified_ask(AiReq::ChatLoad { session_id }, tx);
+    tx.focus_when_shown(CHAT_INPUT_KEY, false);
+}
+
+fn delete_recent_chat<S: UnifiedHost>(s: &mut S, session_id: String, tx: &mut Tx) {
+    let deleting_active = s.unified().active_session_id.as_deref() == Some(session_id.as_str());
+    let was_in_chat = s.unified().mode == SidebarMode::AiChat;
+    if let Some(run_id) = s.unified_mut().delete_session(&session_id) {
+        s.unified_ask(AiReq::ChatCancel { run_id }, tx);
+    }
+    if deleting_active {
+        *s.unified_chat_edit() = TextEdit::new("");
+        if was_in_chat {
+            let open = s.mail().shown_key().cloned();
+            s.unified_mut().new_chat(open);
+        }
+    }
+    s.unified_ask(AiReq::ChatDelete { session_id }, tx);
 }
 
 fn dispatch_escape<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
@@ -495,6 +551,102 @@ fn section_heading(k: &Kit, key: &str, title: &str, trailing: Option<El>) -> El 
         .children(trailing)
 }
 
+fn empty_section_heading(k: &Kit, key: &str, title: &str, top_pad: f32, trailing: Option<El>) -> El {
+    let i = theme::ink(k.dark);
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .pt(top_pad)
+        .pb(6.0)
+        .px(10.0)
+        .center_y()
+        .justify_between()
+        .child(text(title.to_owned()).font(ty::META).color(i.faint))
+        .children(trailing)
+}
+
+fn single_line_snippet(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn short_timestamp(mail: &Mail, ms: i64) -> String {
+    if ms > 0 { mail.clock().list_date(ms) } else { String::new() }
+}
+
+fn sender_hue(seed: &str) -> f32 {
+    let h = seed
+        .bytes()
+        .fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    (h % 360) as f32
+}
+
+fn sender_initials(name: &str, address: Option<&str>) -> String {
+    let from_name = inbox_core::format::initials(name);
+    if !from_name.is_empty() {
+        return from_name;
+    }
+    if let Some(addr) = address {
+        let from_addr = inbox_core::format::initials(addr);
+        if !from_addr.is_empty() {
+            return from_addr;
+        }
+    }
+    "?".to_owned()
+}
+
+/// Circular 28pt sender avatar / brand logo for `Last searched` rows: uses Contacts/BIMI/Gravatar
+/// pictures and brand logos (`crate::mail::faces`), falling back to a crisp deterministic tinted
+/// initials circle (`theme::face`).
+fn sender_avatar(k: &Kit, mail: &Mail, item: &RecentSearchItem) -> El {
+    use crate::mail::faces::Face;
+    let i = theme::ink(k.dark);
+    let addr = item
+        .sender_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| if item.sender_name.contains('@') { item.sender_name.trim() } else { "" });
+    let round = |e: El| {
+        e.size(LAST_SEARCHED_AVATAR_PT, LAST_SEARCHED_AVATAR_PT)
+            .min_w(LAST_SEARCHED_AVATAR_PT)
+            .min_h(LAST_SEARCHED_AVATAR_PT)
+            .radius(LAST_SEARCHED_AVATAR_PT / 2.0)
+            .clip_rounded(LAST_SEARCHED_AVATAR_PT / 2.0)
+            .center()
+            .a11y_hidden()
+    };
+
+    match crate::mail::faces::face(mail, &item.thread_key.account, addr) {
+        Face::Picture(px, [w, h]) if w > 0.0 && h > 0.0 => {
+            let scale = (LAST_SEARCHED_AVATAR_PT / w).max(LAST_SEARCHED_AVATAR_PT / h);
+            round(el()).child(el().size((w * scale).round(), (h * scale).round()).pixels(&px))
+        }
+        Face::Brand(provider) => {
+            if provider == crate::parts::mark::Provider::Google && !cfg!(target_arch = "wasm32") {
+                round(row())
+                    .fill(rune::Color::WHITE)
+                    .border(1.0, i.rule)
+                    .child(icon(&crate::logos::GOOGLE, 17.0).color(rune::Color::BLACK).a11y_hidden())
+            } else {
+                round(el()).child(crate::parts::mark::provider_mark(k, provider, LAST_SEARCHED_AVATAR_PT))
+            }
+        }
+        _ => {
+            let seed = if !addr.is_empty() {
+                addr.to_ascii_lowercase()
+            } else {
+                item.sender_name.trim().to_ascii_lowercase()
+            };
+            let (bg, fg) = theme::face(k.dark, sender_hue(&seed));
+            let letters = sender_initials(&item.sender_name, item.sender_address.as_deref());
+            let font_size = if letters.chars().count() > 1 { 11.0 } else { 12.5 };
+            round(row())
+                .fill(bg)
+                .child(text(letters).font(rune::TextStyle::new(font_size, 620.0).lh(LAST_SEARCHED_AVATAR_PT)).color(fg))
+        }
+    }
+}
+
 fn small_badge(k: &Kit, label: &str, accent: bool) -> El {
     let i = theme::ink(k.dark);
     row()
@@ -530,15 +682,15 @@ fn search_header<S: UnifiedHost>(
     let hits_for_key = mail_hits;
     let keys_for_nav = visible_keys;
 
-    let input = rune::text_input(search_edit, ty::UI)
+    let input = rune::text_input(search_edit, ty::CONTROL)
         .key(SEARCH_INPUT_KEY)
         .single_line()
         .grow(1.0)
         .min_w(0.0)
         .color(i.text)
-        .placeholder("Search mail, commands, or ask AI…", i.faint)
+        .placeholder("Ask", i.faint)
         .caret(i.text, k.selection())
-        .label("Search mail, commands, or ask AI")
+        .label("Ask or search mail")
         .on_edit(|s: &mut S| s.unified_search_edit())
         .on_input_change(|s: &mut S, tx: &mut Tx| {
             let text = s.unified_search_edit().text.clone();
@@ -615,226 +767,244 @@ fn search_header<S: UnifiedHost>(
             }
         });
 
-    let clear_btn = has_query.then(|| {
-        icon_btn::<S>(k, "unified-search-clear", &icons::CLOSE, "Clear search", |s, tx| {
-            *s.unified_search_edit() = TextEdit::new("");
-            s.unified_mut().set_query(String::new(), false, false, None);
-            tx.focus(SEARCH_INPUT_KEY, true);
-        })
-    });
+    let trailing_action = if has_query {
+        let btn = row()
+            .key("unified-search-clear")
+            .role("button")
+            .label("Clear search")
+            .help("Clear search")
+            .size(26.0, 26.0)
+            .center()
+            .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::CLOSE, 13.0).color(i.faint).group_color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                *s.unified_search_edit() = TextEdit::new("");
+                s.unified_mut().set_query(String::new(), false, false, None);
+                tx.focus(SEARCH_INPUT_KEY, true);
+            });
+        k.interactive(btn)
+    } else {
+        let btn = row()
+            .key("unified-close")
+            .role("button")
+            .label("Close sidebar")
+            .help("Close sidebar")
+            .size(26.0, 26.0)
+            .center()
+            .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::CLOSE, 13.0).color(i.faint).group_color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                s.unified_mut().open = false;
+                s.unified_mut().rev += 1;
+                tx.focus(crate::parts::list::KEY, false);
+            });
+        k.interactive(btn)
+    };
 
     let well = theme::craft::well(
         row()
             .key("unified-search-well")
             .grow(1.0)
             .min_w(0.0)
-            .h(32.0)
-            .pl(9.0)
-            .pr(4.0)
+            .h(38.0)
+            .pl(12.0)
+            .pr(6.0)
             .gap(6.0)
             .center_y()
             .radius(theme::craft::WELL)
-            .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
             .child(input)
-            .children(clear_btn),
+            .child(trailing_action),
         k.dark,
     );
-
-    let close = icon_btn::<S>(k, "unified-close", &icons::CLOSE, "Close sidebar", |s, tx| {
-        s.unified_mut().open = false;
-        s.unified_mut().rev += 1;
-        tx.focus(crate::parts::list::KEY, false);
-    });
 
     row()
         .key("unified-header-search")
         .w_full()
-        .h(HEADER_H)
-        .px(10.0)
-        .gap(6.0)
+        .px(12.0)
+        .pt(10.0)
+        .pb(6.0)
         .center_y()
         .child(well)
-        .child(close)
 }
 
-/// State 1: Starter / Empty view with scope chip, 3 context-aware prompts, quick commands,
-/// recent searches, and recent AI chat sessions.
+/// State 1: Clean two-section empty state (`Recent chats` + `Last searched`).
 fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState) -> El {
     let i = theme::ink(k.dark);
-    let mut out = col().key("unified-starter").w_full().px(8.0).pb(16.0).gap(4.0);
+    let touch = theme::frame::touch();
+    let mut out = col().key("unified-starter").w_full().px(12.0).pt(4.0).pb(20.0).gap(2.0);
 
-    // Explicit scope row
-    out = out.child(
-        row()
-            .key("unified-starter-scope")
-            .w_full()
-            .px(6.0)
-            .pt(8.0)
-            .pb(4.0)
-            .center_y()
-            .justify_between()
-            .child(scope_chip::<S>(k, mail, state, "unified-scope-starter"))
-            .children(state.has_chat_history().then(|| {
-                let resume = row()
-                    .key("unified-resume-chat")
-                    .role("button")
-                    .label("Resume chat")
-                    .h(26.0)
-                    .px(9.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(7.0)
-                    .craft_key(k.dark)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(text("Resume chat").font(ty::META).color(i.text).a11y_hidden())
-                    .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(i.muted).a11y_hidden())
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                        s.unified_mut().resume_chat();
-                        tx.focus(CHAT_INPUT_KEY, false);
-                    });
-                k.interactive(resume)
-            })),
-    );
-
-    // 3 context-aware starter prompts
-    let prompts: [&str; 3] = if mail.shown_key().is_some() {
-        [
-            "Summarize key decisions in this thread",
-            "Draft a concise reply",
-            "List open questions and deadlines",
-        ]
-    } else {
-        [
-            "What needs my reply today?",
-            "Find receipts and invoices from this month",
-            "Summarize my unread newsletters",
-        ]
-    };
-
-    out = out.child(section_heading(k, "unified-sec-prompts", "Ask about your mail", None));
-    for (idx, prompt) in prompts.iter().enumerate() {
-        let p = (*prompt).to_owned();
-        let row_el = row()
-            .key(format!("unified-starter-prompt-{idx}"))
-            .role("button")
-            .label(p.clone())
-            .w_full()
-            .min_h(36.0)
-            .px(10.0)
-            .py(7.0)
-            .gap(8.0)
-            .center_y()
-            .radius(8.0)
-            .fill(i.page)
-            .border(1.0, i.rule)
-            .focusable(true)
-            .focus_ring(2.0, 0.0, i.accent)
-            .hover(i.hover)
-            .press(i.pressed)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(p.clone()).font(ty::UI).color(i.text).wrap().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-            .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(i.faint).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| submit_chat_prompt(s, p.clone(), tx));
-        out = out.child(k.interactive(row_el));
-    }
-
-    // Quick commands (context-free only per Wave 4C §11.1)
-    out = out.child(section_heading(k, "unified-sec-quick", "Quick commands", None));
-    let quick: [(&str, &str, &rune::Icon, Event); 4] = [
-        ("quick-compose", "New message", &icons::COMPOSE, Event::Compose(crate::compose::Mode::New)),
-        (
-            "quick-records",
-            "Receipts & Records",
-            &icons::TRAY,
-            Event::SetScope(MailScope::Mailbox(inbox_core::model::MailboxId::new(SidebarBucket::ReceiptsRecords.scope_str()))),
-        ),
-        (
-            "quick-newsletters",
-            "Newsletters",
-            &icons::ENVELOPE_OPEN,
-            Event::SetScope(MailScope::Mailbox(inbox_core::model::MailboxId::new(SidebarBucket::Newsletters.scope_str()))),
-        ),
-        ("quick-ai-settings", "Settings › AI", &icons::SLIDERS, Event::OpenSettingsAt("ai-heading")),
-    ];
-    for (qkey, label, glyph, event) in quick {
-        let ev = event;
-        let r = row()
-            .key(format!("unified-{qkey}"))
-            .role("button")
-            .label(label)
-            .w_full()
-            .h(36.0)
-            .px(10.0)
-            .gap(9.0)
-            .center_y()
-            .radius(8.0)
-            .focusable(true)
-            .focus_ring(2.0, 0.0, i.accent)
-            .hover(i.hover)
-            .press(i.pressed)
-            .cursor(rune::Cursor::Pointer)
-            .child(icon(glyph, 14.0).color(i.muted).a11y_hidden())
-            .child(text(label).font(ty::UI).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(ev.clone(), tx));
-        out = out.child(k.interactive(r));
-    }
-
-    // Recent searches (at most 3, separate from sessions per Wave 4C §11.2)
-    if !state.recent_searches.is_empty() {
-        out = out.child(section_heading(k, "unified-sec-recents", "Recent searches", None));
-        for (idx, q) in state.recent_searches.iter().take(3).enumerate() {
-            let query = q.clone();
-            let r = row()
-                .key(format!("unified-recent-search-{idx}"))
-                .role("button")
-                .label(format!("Search {query}"))
-                .w_full()
-                .h(34.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .focusable(true)
-                .focus_ring(2.0, 0.0, i.accent)
-                .hover(i.hover)
-                .press(i.pressed)
-                .cursor(rune::Cursor::Pointer)
-                .child(icon(&glyphs::SEARCH, 13.0).color(i.faint).a11y_hidden())
-                .child(text(query.clone()).font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    *s.unified_search_edit() = TextEdit::new(&query);
-                    let cmds = commands::match_commands(s.mail(), &query, HYBRID_CMD_LIMIT);
-                    let has_strong = cmds.first().is_some_and(MatchedCommand::is_strong);
-                    let top_key = cmds.first().map(|m| m.row_key.clone());
-                    s.unified_mut().set_query(query.clone(), has_strong, false, top_key.as_deref());
-                    s.unified_ask(AiReq::UnifiedSearch { query: query.clone(), limit: UNIFIED_SEARCH_LIMIT }, tx);
-                    tx.focus(SEARCH_INPUT_KEY, true);
-                });
-            out = out.child(k.interactive(r));
-        }
-    }
-
-    // Recent AI chat sessions
+    // 1. Recent chats
     let sessions = if !state.sessions.is_empty() {
         state.sessions.as_slice()
     } else {
         mail.ai.sessions.as_deref().unwrap_or(&[])
     };
+
+    let resume_trailing = state.has_chat_history().then(|| {
+        let resume = row()
+            .key("unified-resume-chat")
+            .role("button")
+            .label("Resume current chat")
+            .h(22.0)
+            .px(6.0)
+            .gap(3.0)
+            .center_y()
+            .radius(5.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("Resume").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
+            .child(icon(&icons::CHEVRON_RIGHT, 9.5).color(i.faint).group_color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                s.unified_mut().resume_chat();
+                tx.focus_when_shown(CHAT_INPUT_KEY, false);
+            });
+        k.interactive(resume)
+    });
+
+    out = out.child(empty_section_heading(k, "unified-sec-sessions", "Recent chats", 6.0, resume_trailing));
+
     if !sessions.is_empty() {
-        out = out.child(section_heading(k, "unified-sec-sessions", "Recent chats", None));
-        for sess in sessions.iter().take(4) {
+        for sess in sessions.iter().take(EMPTY_RECENT_CHATS_LIMIT) {
             let sid = sess.id.clone();
-            let title = if sess.title.trim().is_empty() { "Untitled chat".to_owned() } else { sess.title.clone() };
-            let r = row()
-                .key(format!("unified-session-{}", sid.replace('/', "_")))
-                .role("button")
-                .label(title.clone())
+            let safe_id = sid.replace('/', "_");
+            let title = if sess.title.trim().is_empty() {
+                "Untitled chat".to_owned()
+            } else {
+                single_line_snippet(&sess.title)
+            };
+            let preview = single_line_snippet(&sess.preview);
+            let when = short_timestamp(mail, sess.updated_ms);
+            let a11y_label = if when.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}, {when}")
+            };
+
+            let time_el = (!when.is_empty()).then(|| {
+                let mut t = text(when).font(ty::META).color(i.faint).a11y_hidden();
+                if !touch {
+                    t = t.group_opacity(1.0, 0.0);
+                }
+                t
+            });
+
+            let line1 = row()
                 .w_full()
-                .min_h(40.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(title)
+                        .font(weight(ty::UI, 560.0))
+                        .color(i.text)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+                .children(time_el);
+
+            let line2 = (!preview.is_empty()).then(|| {
+                text(preview)
+                    .font(ty::UI)
+                    .color(i.muted)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0)
+                    .a11y_hidden()
+            });
+
+            let sid_open = sid.clone();
+            let mut chat_row = col()
+                .key(format!("unified-session-{safe_id}"))
+                .role("button")
+                .label(a11y_label)
+                .hover_group()
+                .w_full()
                 .px(10.0)
-                .py(6.0)
+                .py(7.0)
+                .gap(2.0)
+                .radius(8.0)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, i.accent)
+                .hover(i.hover)
+                .press(i.pressed)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(line1)
+                .children(line2)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| open_recent_chat(s, sid_open.clone(), tx));
+
+            if !touch {
+                let sid_del = sid;
+                let del_btn = k.interactive(
+                    row()
+                        .key(format!("unified-session-del-{safe_id}"))
+                        .role("button")
+                        .label("Delete chat")
+                        .help("Delete chat")
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(5.0)
+                        .hover(i.pressed)
+                        .cursor(rune::Cursor::Pointer)
+                        .child(icon(&icons::CLOSE, 11.0).color(i.faint).group_color(i.text).a11y_hidden())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| delete_recent_chat(s, sid_del.clone(), tx)),
+                );
+                chat_row = chat_row.child(del_btn.pin(None, Some(5.0), Some(6.0), None).group_opacity(0.0, 1.0));
+            }
+
+            out = out.child(k.interactive(chat_row));
+        }
+    } else {
+        // Quiet minimal fallback when there are no saved chats yet
+        out = out.child(
+            text("Ask a question above to search or summarize your mail.")
+                .key("unified-sessions-empty")
+                .font(ty::META)
+                .color(i.muted)
+                .wrap()
+                .w_full()
+                .px(10.0)
+                .pb(4.0),
+        );
+        let prompts: [&str; 3] = if mail.shown_key().is_some() {
+            [
+                "Summarize key decisions in this thread",
+                "Draft a concise reply",
+                "List open questions and deadlines",
+            ]
+        } else {
+            [
+                "What needs my reply today?",
+                "Find receipts and invoices from this month",
+                "Summarize my unread newsletters",
+            ]
+        };
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let p = (*prompt).to_owned();
+            let row_el = row()
+                .key(format!("unified-starter-prompt-{idx}"))
+                .role("button")
+                .label(p.clone())
+                .w_full()
+                .px(10.0)
+                .py(7.0)
                 .gap(8.0)
                 .center_y()
                 .radius(8.0)
@@ -842,27 +1012,109 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
                 .focus_ring(2.0, 0.0, i.accent)
                 .hover(i.hover)
                 .press(i.pressed)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
+                .child(text("→").font(ty::META).color(i.faint).a11y_hidden())
+                .child(text(p.clone()).font(ty::UI).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| submit_chat_prompt(s, p.clone(), tx));
+            out = out.child(k.interactive(row_el));
+        }
+    }
+
+    // 2. Last searched (persisted & demo-seeded thread items with circular 28pt sender avatars)
+    if !mail.ai.recent_searches.is_empty() {
+        out = out.child(empty_section_heading(k, "unified-sec-last-searched", "Last searched", 18.0, None));
+        for (idx, item) in mail.ai.recent_searches.iter().take(EMPTY_LAST_SEARCHED_LIMIT).enumerate() {
+            let sender = {
+                let s = item.sender_name.trim();
+                if !s.is_empty() {
+                    s.to_owned()
+                } else {
+                    item.sender_address
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
+                        .unwrap_or("Unknown sender")
+                        .to_owned()
+                }
+            };
+            let subtitle = if !item.subject.trim().is_empty() {
+                single_line_snippet(&crate::words::subject(&item.subject))
+            } else {
+                single_line_snippet(&item.preview)
+            };
+            let when = short_timestamp(mail, item.touched_ms);
+            let a11y_label = match (subtitle.is_empty(), when.is_empty()) {
+                (true, true) => sender.clone(),
+                (false, true) => format!("{sender}, {subtitle}"),
+                (true, false) => format!("{sender}, {when}"),
+                (false, false) => format!("{sender}, {subtitle}, {when}"),
+            };
+
+            let key_for_open = item.thread_key.clone();
+            let safe_key = item.thread_key.row_key().replace('/', "_");
+
+            let line1 = row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(sender)
+                        .font(weight(ty::UI, 560.0))
+                        .color(i.text)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+                .children((!when.is_empty()).then(|| text(when).font(ty::META).color(i.faint).a11y_hidden()));
+
+            let line2 = (!subtitle.is_empty()).then(|| {
+                text(subtitle)
+                    .font(ty::UI)
+                    .color(i.muted)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0)
+                    .a11y_hidden()
+            });
+
+            let item_row = row()
+                .key(format!("unified-last-searched-{idx}-{safe_key}"))
+                .role("button")
+                .label(a11y_label)
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(10.0)
+                .center_y()
+                .radius(8.0)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, i.accent)
+                .hover(i.hover)
+                .press(i.pressed)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(sender_avatar(k, mail, item))
                 .child(
                     col()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .gap(1.0)
-                        .child(text(title).font(ty::UI_MEDIUM).color(i.text).truncate().a11y_hidden())
-                        .children((!sess.preview.is_empty()).then(|| {
-                            text(sess.preview.clone()).font(ty::META).color(i.muted).truncate().a11y_hidden()
-                        })),
+                        .gap(1.5)
+                        .child(line1)
+                        .children(line2),
                 )
-                .child(text(format!("{}", sess.message_count)).font(ty::META).color(i.faint).a11y_hidden())
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    cancel_running_chat(s, tx);
-                    s.unified_mut().active_session_id = Some(sid.clone());
-                    s.unified_mut().mode = SidebarMode::AiChat;
-                    s.unified_mut().rev += 1;
-                    s.unified_ask(AiReq::ChatLoad { session_id: sid.clone() }, tx);
+                    if s.mail().split_on() {
+                        s.send(Event::SplitShow(key_for_open.clone()), tx);
+                    } else {
+                        s.send(Event::Activate(Item::Thread(key_for_open.clone())), tx);
+                    }
                 });
-            out = out.child(k.interactive(r));
+
+            out = out.child(k.interactive(item_row));
         }
     }
 
@@ -1087,6 +1339,7 @@ fn hybrid_body<S: UnifiedHost>(
                     None => t.bucket.label(),
                 });
                 let key_for_open = hit.row.key.clone();
+                let hit_for_recent = hit.clone();
                 let q_rec = q.to_owned();
 
                 let mut mail_row = col()
@@ -1137,8 +1390,17 @@ fn hybrid_body<S: UnifiedHost>(
                             .a11y_hidden()
                     }))
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let now_ms = s.mail().clock().now_ms;
                         s.unified_mut().record_search(&q_rec);
-                        s.send(Event::Activate(Item::Thread(key_for_open.clone())), tx);
+                        s.unified_ask(
+                            AiReq::RecordRecentSearch(recent_search_item_from_hit(&hit_for_recent, now_ms)),
+                            tx,
+                        );
+                        if s.mail().split_on() {
+                            s.send(Event::SplitShow(key_for_open.clone()), tx);
+                        } else {
+                            s.send(Event::Activate(Item::Thread(key_for_open.clone())), tx);
+                        }
                     });
                 if active {
                     mail_row = theme::craft::lift(mail_row, k.dark, i.cursor);
@@ -1296,22 +1558,10 @@ fn history_drawer<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarSt
                         .a11y_hidden(),
                 )
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    cancel_running_chat(s, tx);
-                    s.unified_mut().history_open = false;
-                    s.unified_mut().active_session_id = Some(sid.clone());
-                    s.unified_ask(AiReq::ChatLoad { session_id: sid.clone() }, tx);
+                    open_recent_chat(s, sid.clone(), tx);
                 });
             let del = icon_btn::<S>(k, &format!("unified-hist-del-{}", sid_del.replace('/', "_")), &icons::TRASH, "Delete chat", move |s, tx| {
-                let deleting_active = s.unified().active_session_id.as_deref() == Some(sid_del.as_str());
-                if deleting_active {
-                    cancel_running_chat(s, tx);
-                    let open = s.mail().shown_key().cloned();
-                    s.unified_mut().new_chat(open);
-                    *s.unified_chat_edit() = TextEdit::new("");
-                }
-                s.unified_mut().sessions.retain(|x| x.id != sid_del);
-                s.unified_mut().rev += 1;
-                s.unified_ask(AiReq::ChatDelete { session_id: sid_del.clone() }, tx);
+                delete_recent_chat(s, sid_del.clone(), tx);
             });
             box_el = box_el.child(row().w_full().gap(4.0).center_y().child(k.interactive(pick)).child(del));
         }
@@ -1984,7 +2234,6 @@ pub fn view<S: UnifiedHost>(
                 .h_full()
                 .min_h(0.0)
                 .child(header)
-                .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden())
                 .child(k.scroll_bar(scroll))
         }
         SidebarMode::AiChat => {
@@ -2110,5 +2359,21 @@ mod tests {
         assert_eq!(&p.text[p.citations[0].0.clone()], "[1]");
         assert_eq!(p.citations[1].1, 2);
         assert_eq!(&p.text[p.citations[1].0.clone()], "[2]");
+    }
+
+    #[test]
+    fn empty_state_helpers_normalize_snippets_initials_and_hues() {
+        assert_eq!(single_line_snippet("Line 1\n  Line 2\t\tLine 3  "), "Line 1 Line 2 Line 3");
+        assert_eq!(single_line_snippet("   \n  "), "");
+
+        assert_eq!(sender_initials("Stratus Cloud Billing", Some("billing@stratus.example")), "SC");
+        assert_eq!(sender_initials("student_accounts@pitzer.edu", None), "S");
+        assert_eq!(sender_initials("", Some("hello@example.com")), "H");
+        assert_eq!(sender_initials("---", None), "?");
+
+        let h1 = sender_hue("billing@stratus.example");
+        let h2 = sender_hue("billing@stratus.example");
+        assert_eq!(h1, h2);
+        assert!((0.0..360.0).contains(&h1));
     }
 }
