@@ -1,27 +1,30 @@
-//! Aplos reader summary mode: the `Summary | Full` segmented switcher, structured summary card
-//! (lead, due-date badge, key facts with 1-click copy, open questions, settled items, thread-wide
-//! files strip, "Why it's here" disclosure, and "Read full email"), and compact lead strip in Full
-//! mode.
+//! Aplos reader summary mode: animated two-card swap between structured Summary and Full email
+//! cards, triage provenance badge, untriaged `"Triage now"` strip, key facts with 1-click copy,
+//! open questions, settled items, thread-wide files strip, and `"Why it's here"` disclosure.
 //!
-//! Layout & Rune invariants (Wave 4B):
-//! - Instant cut between Summary and Full inside `conversation-{key}` (no opacity crossfade).
-//! - Zero `backdrop_blur`, zero `.clip_rounded` on the card, zero `depth::float` shadows.
-//! - "Never Reply Blind": opening the inline composer always switches to Full.
+//! Layout & Rune invariants:
+//! - Both cards are always present when a thread has an eligible summary (one expanded, one slim
+//!   34pt strip), swapping smoothly over `SWAP_DURATION` (240ms ease-out) driven by `Instant::now()`
+//!   and `tx.wake_at(...)`.
+//! - Zero `backdrop_blur`, zero `.clip_rounded` on settled cards, zero `depth::float` shadows.
+//! - "Never Reply Blind": opening the inline composer (`ensure_full`) snaps immediately to Full.
 //! - Late-arriving summaries never auto-flip an already-opened Full thread.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use inbox_api::{
-    AplosJob, DecidedBy, Key, ReaderPage, SidebarBucket, SummaryEligibility, ThreadTriage, TriageState,
+    AplosJob, DecidedBy, Key, ReaderPage, SidebarBucket, SummaryEligibility, ThreadTriage,
+    TriageState,
 };
 use inbox_core::settings::ThreadReadMode;
 use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::{
-    CARD_PAD, CARD_R, MESSAGE_PAD, bleed, card_hover, card_ink, card_pad, file_name, file_size,
-    kind, reach_width,
+    CARD_PAD, CARD_R, MESSAGE_PAD, SHELL, SPACE, bleed, card_hover, card_ink, card_pad, file_name,
+    file_size, kind, reach_width, sender_name,
 };
 use crate::host::Host;
 use crate::layout::ReaderLook;
@@ -47,6 +50,25 @@ pub enum ViewMode {
 
 const MAX_OVERRIDES: usize = 256;
 const MAX_WHY_OPEN: usize = 64;
+const MAX_SWAPS: usize = 64;
+const MAX_HEIGHTS: usize = 128;
+
+/// Height of the slim collapsed Summary / "See full email" / untriaged strips.
+pub const STRIP_H: f32 = 34.0;
+/// Duration of the smooth two-card swap animation between Summary and Full.
+pub const SWAP_DURATION: Duration = Duration::from_millis(240);
+/// Default expanded height fallback when a card hasn't been laid out yet.
+const DEFAULT_SUMMARY_H: f32 = 220.0;
+const DEFAULT_FULL_H: f32 = 340.0;
+const MAX_ANIMATED_FULL_H: f32 = 560.0;
+
+/// Active animated transition between `ViewMode::Summary` and `ViewMode::Full`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapTransition {
+    pub from: ViewMode,
+    pub to: ViewMode,
+    pub started: Instant,
+}
 
 thread_local! {
     /// Explicit user `Summary | Full` overrides for this session, keyed by `key_str(key)`.
@@ -56,12 +78,24 @@ thread_local! {
     /// Latched initial open mode `(key_str, setting, in_summary)` once `ReaderPage` arrives,
     /// so a summary landing a second later never jumps an already-open Full thread.
     static OPENED_AS: RefCell<Option<(String, ThreadReadMode, bool)>> = const { RefCell::new(None) };
+    /// Active per-thread animated two-card swaps.
+    static SWAPS: RefCell<HashMap<String, SwapTransition>> = RefCell::new(HashMap::new());
+    /// Monotonic counter for unique swap-waker layout keys while a swap animates.
+    static SWAP_FRAME: Cell<u64> = const { Cell::new(0) };
+    /// Last measured expanded heights `(summary_h, full_h)` per thread for smooth height interpolation.
+    static CARD_HEIGHTS: RefCell<HashMap<String, (Option<f32>, Option<f32>)>> = RefCell::new(HashMap::new());
     /// Threads with `"Why it's here"` disclosure expanded.
     static WHY_OPEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// Monotonic revision bumped on mode/disclosure changes (hashed into `messages_v`).
+    /// Monotonic revision bumped on mode/disclosure/animation changes (hashed into `messages_v`).
     static MODE_REV: Cell<u64> = const { Cell::new(1) };
     /// Pending `"see_full"` signal keys for Wave C to flush via `AiReq::Signal`.
     static SEE_FULL_SIGNALS: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Smooth cubic ease-out curve in `0.0..=1.0`.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
 }
 
 /// Revision counter for `rune::memo("messages", ...)` invalidation.
@@ -73,9 +107,94 @@ fn bump_rev() {
     MODE_REV.set(MODE_REV.get().wrapping_add(1));
 }
 
+/// Monotonic frame id for swap waker keys so `on_layout_tx` reliably re-arms `tx.wake_at`.
+pub fn next_swap_frame() -> u64 {
+    let n = SWAP_FRAME.get().wrapping_add(1);
+    SWAP_FRAME.set(n);
+    n
+}
+
+/// Records measured expanded heights for `key` when settled so subsequent swaps glide smoothly.
+pub fn note_card_heights(key: &Key, summary_h: Option<f32>, full_h: Option<f32>) {
+    let s = summary_h.filter(|h| h.is_finite() && *h > STRIP_H + 8.0);
+    let f = full_h.filter(|h| h.is_finite() && *h > STRIP_H + 8.0);
+    if s.is_none() && f.is_none() {
+        return;
+    }
+    let ks = key_str(key);
+    CARD_HEIGHTS.with_borrow_mut(|map| {
+        if map.len() >= MAX_HEIGHTS && !map.contains_key(&ks) {
+            map.clear();
+        }
+        let entry = map.entry(ks).or_insert((None, None));
+        if let Some(h) = s {
+            entry.0 = Some(h);
+        }
+        if let Some(h) = f {
+            entry.1 = Some(h);
+        }
+    });
+}
+
+fn cached_card_heights(key: &Key) -> (f32, f32) {
+    let ks = key_str(key);
+    CARD_HEIGHTS.with_borrow(|map| {
+        let (s, f) = map.get(&ks).copied().unwrap_or((None, None));
+        (
+            s.unwrap_or(DEFAULT_SUMMARY_H).max(STRIP_H + 40.0),
+            f.unwrap_or(DEFAULT_FULL_H).clamp(STRIP_H + 60.0, MAX_ANIMATED_FULL_H),
+        )
+    })
+}
+
+/// Returns `(from, to, eased_progress)` while `key` is mid-swap, or `None` once settled.
+pub fn swap_progress(key: &Key, now: Instant) -> Option<(ViewMode, ViewMode, f32)> {
+    let ks = key_str(key);
+    SWAPS.with_borrow_mut(|swaps| {
+        let tr = *swaps.get(&ks)?;
+        let elapsed = now.saturating_duration_since(tr.started).as_secs_f32();
+        let dur = SWAP_DURATION.as_secs_f32();
+        if elapsed >= dur {
+            swaps.remove(&ks);
+            return None;
+        }
+        Some((tr.from, tr.to, ease_out_cubic(elapsed / dur)))
+    })
+}
+
+/// Returns `true` if `key` currently has an in-flight two-card swap animation.
+pub fn is_swapping(key: &Key) -> bool {
+    let ks = key_str(key);
+    let now = Instant::now();
+    SWAPS.with_borrow_mut(|swaps| {
+        let Some(&tr) = swaps.get(&ks) else {
+            return false;
+        };
+        if now.saturating_duration_since(tr.started) >= SWAP_DURATION {
+            swaps.remove(&ks);
+            return false;
+        }
+        true
+    })
+}
+
 /// Drains thread keys where the user explicitly flipped from Summary to Full, for Wave C to
 /// report `AiReq::Signal { key, signal: "see_full".into() }`.
+///
+/// Also advances any active two-card swap animation by bumping `MODE_REV` during `app.rs` poll
+/// ticks so `tx.wake_at(...)` frames redraw smoothly until settled.
 pub fn take_see_full_signals() -> Vec<Key> {
+    let had_swaps = SWAPS.with_borrow_mut(|swaps| {
+        if swaps.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        swaps.retain(|_, tr| now.saturating_duration_since(tr.started) < SWAP_DURATION);
+        true
+    });
+    if had_swaps {
+        bump_rev();
+    }
     SEE_FULL_SIGNALS.with_borrow_mut(std::mem::take)
 }
 
@@ -90,9 +209,21 @@ fn push_see_full_signal(key: &Key) {
     });
 }
 
-/// Sets the explicit view mode for `key`.
-pub fn set_mode(key: &Key, mode: ViewMode) {
-    let ks = key_str(key);
+fn insert_override(ks: String, mode: ViewMode) -> (bool, ViewMode) {
+    let prev = OVERRIDES
+        .with_borrow(|map| map.get(&ks).copied())
+        .or_else(|| {
+            OPENED_AS.with_borrow(|o| {
+                o.as_ref().and_then(|(k, _, s)| {
+                    (*k == ks).then_some(if *s { ViewMode::Summary } else { ViewMode::Full })
+                })
+            })
+        })
+        .unwrap_or(if mode == ViewMode::Summary {
+            ViewMode::Full
+        } else {
+            ViewMode::Summary
+        });
     let changed = OVERRIDES.with_borrow_mut(|map| {
         if map.get(&ks).copied() == Some(mode) {
             return false;
@@ -109,7 +240,29 @@ pub fn set_mode(key: &Key, mode: ViewMode) {
         map.insert(ks, mode);
         true
     });
+    (changed, prev)
+}
+
+/// Sets the explicit view mode for `key` and starts a smooth two-card swap animation.
+pub fn set_mode(key: &Key, mode: ViewMode) {
+    let ks = key_str(key);
+    let (changed, prev) = insert_override(ks.clone(), mode);
     if changed {
+        if prev != mode {
+            SWAPS.with_borrow_mut(|swaps| {
+                if swaps.len() >= MAX_SWAPS && !swaps.contains_key(&ks) {
+                    swaps.clear();
+                }
+                swaps.insert(
+                    ks,
+                    SwapTransition {
+                        from: prev,
+                        to: mode,
+                        started: Instant::now(),
+                    },
+                );
+            });
+        }
         if mode == ViewMode::Full {
             push_see_full_signal(key);
         }
@@ -117,13 +270,21 @@ pub fn set_mode(key: &Key, mode: ViewMode) {
     }
 }
 
-/// Ensures `key` is in `Full` view ("Never Reply Blind" / Find / Message step / Print).
+/// Ensures `key` is in `Full` view immediately ("Never Reply Blind" / Find / Message step / Print),
+/// cancelling any in-flight swap animation so composition/find is never blocked.
 /// Returns `true` if the thread was previously in `Summary` mode.
 pub fn ensure_full(key: &Key) -> bool {
     let ks = key_str(key);
     let was_summary = OVERRIDES.with_borrow(|m| m.get(&ks).copied()) == Some(ViewMode::Summary)
         || OPENED_AS.with_borrow(|o| o.as_ref().is_some_and(|(k, _, s)| *k == ks && *s));
-    set_mode(key, ViewMode::Full);
+    let cleared_swap = SWAPS.with_borrow_mut(|swaps| swaps.remove(&ks).is_some());
+    let (changed, _) = insert_override(ks, ViewMode::Full);
+    if was_summary {
+        push_see_full_signal(key);
+    }
+    if changed || cleared_swap {
+        bump_rev();
+    }
     was_summary
 }
 
@@ -235,7 +396,7 @@ pub fn is_summary(mail: &Mail, key: &Key, show_composer: bool) -> bool {
         return false;
     }
     if show_composer {
-        set_mode(key, ViewMode::Full);
+        ensure_full(key);
         return false;
     }
     let ks = key_str(key);
@@ -277,28 +438,89 @@ fn toggle_why(key: &Key) {
     bump_rev();
 }
 
-/// Compact `Summary | Full` segmented control mounted inside `thread::page()` beside the
-/// header/byline (never in `zen::reader_top`, which unmounts in Split view).
-pub fn switcher<S: Host>(k: &Kit, key: &Key, in_summary: bool) -> El {
-    let key = key.clone();
-    theme::Segmented::new(&["Summary", "Full"], Some(if in_summary { 0 } else { 1 }))
-        .width(Some(150.0))
-        .label("Thread view")
-        .on_pick(move |_s: &mut S, idx: usize, tx: &mut Tx| {
-            let next = if idx == 0 { ViewMode::Summary } else { ViewMode::Full };
-            set_mode(&key, next);
-            if next == ViewMode::Summary {
-                tx.scroll_to(super::KEY, 0.0, 0.0);
-            }
-        })
-        .build(k)
+/// Formats a calm, understated triage provenance badge from `state`, `model`, and `decided_by`.
+pub fn format_provenance(triage: &ThreadTriage) -> Option<String> {
+    if triage.row.state == TriageState::Stale {
+        return Some("Updating…".to_owned());
+    }
+    let model = triage.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    if model == Some("aplos-demo-seed-v1") || triage.row.state == TriageState::Seeded {
+        return Some("Triaged · Demo".to_owned());
+    }
+    match triage.row.decided_by {
+        DecidedBy::Decisions | DecidedBy::Thinking => {
+            let provider = match model {
+                Some(m) => {
+                    let lower = m.to_ascii_lowercase();
+                    let base = lower.rsplit('/').next().unwrap_or(&lower);
+                    if base.starts_with("gemini") || lower.starts_with("google/") {
+                        "Gemini"
+                    } else if base.starts_with("claude") || lower.starts_with("anthropic/") {
+                        "Claude"
+                    } else if base.starts_with("gpt")
+                        || base.starts_with("o1")
+                        || base.starts_with("o3")
+                        || base.starts_with("o4")
+                        || base.starts_with("chatgpt")
+                        || lower.starts_with("openai/")
+                    {
+                        "OpenAI"
+                    } else {
+                        "AI"
+                    }
+                }
+                None => "AI",
+            };
+            Some(format!("Triaged · {provider}"))
+        }
+        DecidedBy::Heuristic | DecidedBy::Facts => Some("Heuristic".to_owned()),
+        DecidedBy::KindMemory => Some("Learned rule".to_owned()),
+        DecidedBy::User => Some("Sorted by you".to_owned()),
+        DecidedBy::Unknown => None,
+    }
+}
+
+/// Inner content of the slim 1-line Summary strip (shared between steady `compact_strip` and the
+/// animated two-card swap).
+fn compact_strip_content(k: &Kit, triage: &ThreadTriage, lead: &str) -> El {
+    let i = theme::ink(k.dark);
+    let tail = if triage.row.state == TriageState::Stale {
+        "Updating…".to_owned()
+    } else {
+        format_provenance(triage).unwrap_or_else(|| "Summary".to_owned())
+    };
+    row()
+        .w_full()
+        .h(STRIP_H)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&SUMMARY_LINES, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .child(
+            text(lead.to_owned())
+                .font(ty::UI)
+                .color(i.muted)
+                .group_color(i.text)
+                .truncate_fade()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .a11y_hidden(),
+        )
+        .child(text(tail).font(ty::META).color(i.faint).group_color(i.muted).a11y_hidden())
+        .child(
+            icon(&crate::icons::CHEVRON_DOWN, 11.0)
+                .color(i.faint)
+                .group_color(i.muted)
+                .a11y_hidden(),
+        )
 }
 
 /// Quiet 1-line summary lead strip rendered above messages when reading in `Full` mode and a
-/// summary exists. Clicking switches cleanly to `Summary` mode.
+/// summary exists. Clicking smoothly animates into `Summary` mode.
 pub fn compact_strip<S: Host>(k: &Kit, key: &Key, triage: &ThreadTriage, look: ReaderLook) -> Option<El> {
     let summary = triage.summary.as_ref()?;
-    if summary.lead.trim().is_empty() {
+    let lead = summary.lead.trim();
+    if lead.is_empty() {
         return None;
     }
     let i = theme::ink(k.dark);
@@ -307,13 +529,14 @@ pub fn compact_strip<S: Host>(k: &Kit, key: &Key, triage: &ThreadTriage, look: R
     let strip = row()
         .key("summary-compact-strip")
         .role("button")
-        .label(format!("Summary: {}. Open summary view", summary.lead))
+        .label(format!("Summary: {lead}. Open summary view"))
+        .help(tooltip::unless_touch(tooltip::with_keys("Expand summary", ["V"])))
+        .shortcut_hint("V")
         .w(reach_width(look, reach))
         .ml(-reach)
         .px(card_pad(look, reach))
-        .h(34.0)
-        .mb(super::SPACE)
-        .gap(8.0)
+        .h(STRIP_H)
+        .mb(SPACE)
         .center_y()
         .radius(CARD_R)
         .fill(card_ink(k.dark))
@@ -324,24 +547,225 @@ pub fn compact_strip<S: Host>(k: &Kit, key: &Key, triage: &ThreadTriage, look: R
         .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(icon(&SUMMARY_LINES, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .child(compact_strip_content(k, triage, lead))
+        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            set_mode(&key_clone, ViewMode::Summary);
+            tx.scroll_to(super::KEY, 0.0, 0.0);
+            tx.wake_at(tx.clock() + 1.0 / 120.0);
+        });
+    Some(k.interactive(theme::craft::press(strip)))
+}
+
+/// Subtle metadata string for the slim `"See full email"` card (sender name + message count).
+fn full_strip_meta(mail: &Mail, key: &Key, page: &ReaderPage) -> String {
+    let latest = page
+        .messages
+        .iter()
+        .rev()
+        .find(|m| !m.from_me)
+        .or_else(|| page.messages.last());
+    let who = latest
+        .map(|m| sender_name(mail, &key.account, m))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let count = page.messages.len();
+    match (who, count) {
+        (Some(w), n) if n > 1 => format!("{w} · {n} messages"),
+        (Some(w), _) => w,
+        (None, n) if n > 1 => format!("{n} messages"),
+        (None, _) => String::new(),
+    }
+}
+
+/// Inner content of the slim `"See full email"` strip (shared between steady `compact_full_strip`
+/// and the animated two-card swap).
+fn compact_full_strip_content(k: &Kit, meta: &str) -> El {
+    let i = theme::ink(k.dark);
+    let mut inner = row()
+        .w_full()
+        .h(STRIP_H)
+        .gap(8.0)
+        .center_y()
         .child(
-            text(summary.lead.clone())
+            icon(&crate::icons::ENVELOPE, 13.0)
+                .color(i.muted)
+                .group_color(i.text)
+                .a11y_hidden(),
+        )
+        .child(
+            text("See full email")
                 .font(ty::UI)
                 .color(i.muted)
                 .group_color(i.text)
+                .a11y_hidden(),
+        );
+    if !meta.is_empty() {
+        inner = inner.child(
+            text(meta.to_owned())
+                .font(ty::META)
+                .color(i.faint)
+                .group_color(i.muted)
                 .truncate_fade()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .a11y_hidden(),
-        )
-        .child(text("Summary").font(ty::META).color(i.faint).group_color(i.muted).a11y_hidden())
+        );
+    } else {
+        inner = inner.child(el().grow(1.0).a11y_hidden());
+    }
+    inner.child(
+        icon(&crate::icons::CHEVRON_DOWN, 11.0)
+            .color(i.faint)
+            .group_color(i.muted)
+            .a11y_hidden(),
+    )
+}
+
+/// Slim clickable `"See full email"` card rendered directly beneath `summary_card` in Summary mode,
+/// matching `compact_strip`'s exact geometry and quiet style. Clicking smoothly animates to Full.
+pub fn compact_full_strip<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    look: ReaderLook,
+) -> El {
+    let i = theme::ink(k.dark);
+    let reach = bleed(look, 0.0);
+    let meta = full_strip_meta(mail, key, page);
+    let spoken = if meta.is_empty() {
+        "See full email".to_owned()
+    } else {
+        format!("See full email, {meta}")
+    };
+    let key_clone = key.clone();
+    let strip = row()
+        .key("summary-full-strip")
+        .role("button")
+        .label(spoken)
+        .help(tooltip::unless_touch(tooltip::with_keys("See full email", ["V"])))
+        .shortcut_hint("V")
+        .w(reach_width(look, reach))
+        .ml(-reach)
+        .px(card_pad(look, reach))
+        .h(STRIP_H)
+        .center_y()
+        .radius(CARD_R)
+        .fill(card_ink(k.dark))
+        .hover(card_hover(k.dark))
+        .press(i.pressed)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(compact_full_strip_content(k, &meta))
         .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
-            set_mode(&key_clone, ViewMode::Summary);
-            tx.scroll_to(super::KEY, 0.0, 0.0);
+            set_mode(&key_clone, ViewMode::Full);
+            tx.wake_at(tx.clock() + 1.0 / 120.0);
         });
-    Some(k.interactive(theme::craft::press(strip)))
+    k.interactive(theme::craft::press(strip))
+}
+
+/// Quiet slim bar shown above untriaged (`page.triage.is_none()` or `Pending` / `Failed`) emails
+/// with a 1-click `"Triage now"` action guarded against concurrent triage runs.
+pub fn untriaged_strip<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    look: ReaderLook,
+) -> Option<El> {
+    let state = page.triage.as_ref().map(|t| t.row.state);
+    if matches!(state, Some(TriageState::Ready | TriageState::Seeded | TriageState::Stale)) {
+        return None;
+    }
+    let i = theme::ink(k.dark);
+    let reach = bleed(look, 0.0);
+    let is_pending = state == Some(TriageState::Pending);
+    let is_failed = state == Some(TriageState::Failed);
+    let busy = is_pending || mail.ai.retriage_in_flight.is_some();
+
+    let status_text = if is_pending {
+        "Triaging…"
+    } else if is_failed && !busy {
+        "Triage failed"
+    } else {
+        "Not triaged yet"
+    };
+
+    let key_clone = key.clone();
+    let action_btn = if busy {
+        row()
+            .key("triage-now-btn")
+            .role("button")
+            .label("Triaging conversation")
+            .disabled(true)
+            .h(22.0)
+            .px(8.0)
+            .center_y()
+            .radius(theme::craft::KEYCAP)
+            .fill(i.well)
+            .border(1.0, i.rule)
+            .opacity(0.55)
+            .child(text("Triaging…").font(ty::META).color(i.faint).a11y_hidden())
+    } else {
+        let btn = row()
+            .key("triage-now-btn")
+            .role("button")
+            .label("Triage now")
+            .h(22.0)
+            .px(8.0)
+            .center_y()
+            .radius(theme::craft::KEYCAP)
+            .fill(i.well)
+            .border(1.0, i.rule)
+            .hover(card_hover(k.dark))
+            .press(i.pressed)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(
+                text("Triage now")
+                    .font(ty::META)
+                    .color(i.muted)
+                    .group_color(i.text)
+                    .a11y_hidden(),
+            )
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.send(Event::RetriageThread(key_clone.clone()), tx);
+            });
+        k.interactive(theme::craft::press(btn))
+    };
+
+    Some(
+        row()
+            .key("untriaged-strip")
+            .role("region")
+            .label(status_text)
+            .w(reach_width(look, reach))
+            .ml(-reach)
+            .px(card_pad(look, reach))
+            .h(STRIP_H)
+            .mb(SPACE)
+            .gap(8.0)
+            .center_y()
+            .radius(CARD_R)
+            .fill(card_ink(k.dark))
+            .child(icon(&SUMMARY_LINES, 13.0).color(i.faint).a11y_hidden())
+            .child(
+                text(status_text)
+                    .font(ty::META)
+                    .color(i.faint)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(action_btn),
+    )
 }
 
 /// Non-inline, non-signature attachments collected across all messages of `page` (newest first,
@@ -464,9 +888,9 @@ pub fn format_why_explanation(triage: &ThreadTriage) -> String {
     parts.join("  ·  ")
 }
 
-/// Structured Summary Card rendered inside Crypt's reading measure when `Summary` mode is active.
-/// Uses `card_ink`, no `.clip_rounded`, no `backdrop_blur`, and no `depth::float` shadows.
-pub fn summary_card<S: Host>(
+/// Builds the inner body of `summary_card` (shared by steady-state `summary_card` and
+/// `animated_summary_slot`).
+fn summary_card_body<S: Host>(
     k: &Kit,
     mail: &Mail,
     key: &Key,
@@ -476,10 +900,9 @@ pub fn summary_card<S: Host>(
 ) -> El {
     let i = theme::ink(k.dark);
     let summary = triage.summary.as_ref();
-    let reach = bleed(look, 0.0);
     let narrow = look.measure < reading::NARROW;
 
-    // 1. Header row: quiet lines glyph + "Summary" + optional due-date badge + stale indicator.
+    // 1. Header row: quiet lines glyph + "Summary" + optional due-date badge + provenance badge.
     let mut head = row()
         .key("summary-head")
         .w_full()
@@ -502,8 +925,20 @@ pub fn summary_card<S: Host>(
         );
     }
     head = head.child(el().grow(1.0).a11y_hidden());
-    if triage.row.state == TriageState::Stale {
-        head = head.child(text("Updating…").font(ty::META).color(i.faint));
+    if let Some(prov) = format_provenance(triage) {
+        let mut badge = row()
+            .key("summary-provenance")
+            .h(20.0)
+            .px(7.0)
+            .center_y()
+            .radius(theme::craft::KEYCAP)
+            .fill(i.well)
+            .border(1.0, i.rule)
+            .child(text(prov).font(ty::META).color(i.faint));
+        if let Some(model) = triage.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            badge = badge.help(tooltip::unless_touch(format!("Model: {model}")));
+        }
+        head = head.child(badge);
     }
 
     let mut body = col().key("summary-card-body").w_full().gap(14.0).child(head);
@@ -657,7 +1092,7 @@ pub fn summary_card<S: Host>(
     // 6. Files in thread strip (attachments are never hidden in Summary mode).
     body = body.children(files_in_thread_strip::<S>(k, page));
 
-    // 7. Footer: "Why it's here" disclosure + "Read full email" button.
+    // 7. Footer: "Why it's here" disclosure (the slim "See full email" card sits directly below).
     let why_open = is_why_open(key);
     let key_for_why = key.clone();
     let why_btn = k.interactive(
@@ -698,44 +1133,13 @@ pub fn summary_card<S: Host>(
             }),
     );
 
-    let key_for_full = key.clone();
-    let read_full = k.interactive(theme::craft::press(
-        row()
-            .key("summary-read-full")
-            .role("button")
-            .label("Read full email")
-            .help(tooltip::unless_touch(tooltip::with_keys("Read full email", ["⇧O"])))
-            .shortcut_hint("⇧O")
-            .h(26.0)
-            .px(8.0)
-            .gap(5.0)
-            .center_y()
-            .radius(theme::craft::CELL)
-            .hover(card_hover(k.dark))
-            .press(i.pressed)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_group()
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text("Read full email").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
-            .child(icon(&crate::icons::CHEVRON_RIGHT, 11.0).color(i.faint).group_color(i.text).a11y_hidden())
-            .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
-                set_mode(&key_for_full, ViewMode::Full);
-                tx.scroll_to(super::KEY, 0.0, 0.0);
-            }),
-    ));
-
     let foot_row = row()
         .key("summary-foot")
         .w_full()
         .pt(4.0)
         .gap(8.0)
         .center_y()
-        .flex_wrap()
-        .child(why_btn)
-        .child(el().grow(1.0).min_w(8.0).a11y_hidden())
-        .child(read_full);
+        .child(why_btn);
     body = body.child(foot_row);
 
     if why_open {
@@ -750,6 +1154,22 @@ pub fn summary_card<S: Host>(
         );
     }
 
+    body
+}
+
+/// Structured Summary Card rendered inside Crypt's reading measure when `Summary` mode is active.
+/// Uses `card_ink`, no `.clip_rounded`, no `backdrop_blur`, and no `depth::float` shadows.
+pub fn summary_card<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    triage: &ThreadTriage,
+    look: ReaderLook,
+) -> El {
+    let reach = bleed(look, 0.0);
+    let body = summary_card_body::<S>(k, mail, key, page, triage, look);
+
     // No `.clip_rounded`, no `backdrop_blur`, no `depth::float` shadow.
     col()
         .key("summary-card")
@@ -760,9 +1180,127 @@ pub fn summary_card<S: Host>(
         .px(card_pad(look, reach))
         .pt(MESSAGE_PAD)
         .pb(CARD_PAD)
+        .mb(SPACE)
         .radius(CARD_R)
         .fill(card_ink(k.dark))
         .child(body)
+}
+
+/// Animated top Summary slot interpolating smoothly between slim `compact_strip` (`expand = 0.0`)
+/// and expanded `summary_card` (`expand = 1.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn animated_summary_slot<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    triage: &ThreadTriage,
+    look: ReaderLook,
+    expand: f32,
+) -> El {
+    let reach = bleed(look, 0.0);
+    let pad = card_pad(look, reach);
+    let (summary_h, _) = cached_card_heights(key);
+    let s = expand.clamp(0.0, 1.0);
+    let h = (STRIP_H + (summary_h - STRIP_H) * s).round();
+    let strip_alpha = (1.0 - s * 2.5).clamp(0.0, 1.0);
+    let full_alpha = ((s - 0.15) / 0.85).clamp(0.0, 1.0);
+    let lead = triage.summary.as_ref().map(|su| su.lead.trim()).unwrap_or("");
+
+    let mut slot = col()
+        .key("summary-swap-top")
+        .w(reach_width(look, reach))
+        .ml(-reach)
+        .h(h)
+        .mb(SPACE)
+        .radius(CARD_R)
+        .fill(card_ink(k.dark))
+        .clip_rounded(CARD_R);
+
+    if strip_alpha > 0.01 {
+        slot = slot.child(
+            row()
+                .key("summary-swap-strip")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .px(pad)
+                .h(STRIP_H)
+                .center_y()
+                .opacity(strip_alpha)
+                .a11y_hidden()
+                .child(compact_strip_content(k, triage, lead)),
+        );
+    }
+    if full_alpha > 0.01 {
+        slot = slot.child(
+            col()
+                .key("summary-swap-body")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .px(pad)
+                .pt(MESSAGE_PAD)
+                .pb(CARD_PAD)
+                .opacity(full_alpha)
+                .child(summary_card_body::<S>(k, mail, key, page, triage, look)),
+        );
+    }
+    slot
+}
+
+/// Animated bottom Full-email slot interpolating smoothly between slim `"See full email"` strip
+/// (`expand = 0.0`) and expanded `full_email` (`expand = 1.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn animated_full_slot<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    look: ReaderLook,
+    expand: f32,
+    full_email: El,
+) -> El {
+    let reach = bleed(look, 0.0);
+    let pad = card_pad(look, reach);
+    let (_, full_h) = cached_card_heights(key);
+    let f = expand.clamp(0.0, 1.0);
+    let h = (STRIP_H + (full_h - STRIP_H) * f).round();
+    let strip_alpha = (1.0 - f * 2.5).clamp(0.0, 1.0);
+    let body_alpha = ((f - 0.12) / 0.88).clamp(0.0, 1.0);
+    let meta = full_strip_meta(mail, key, page);
+
+    // Preserve full horizontal bleed (including stacked unread card `SHELL`) while clipping vertically.
+    let bleed_pad = reach + SHELL;
+    let mut slot = col()
+        .key("summary-swap-bottom")
+        .w(reach_width(look, reach) + 2.0 * SHELL)
+        .ml(-bleed_pad)
+        .px(bleed_pad)
+        .h(h)
+        .clip_rounded(0.0);
+
+    if body_alpha > 0.01 {
+        slot = slot.child(
+            col()
+                .key("summary-swap-full-body")
+                .w_full()
+                .opacity(body_alpha)
+                .child(full_email),
+        );
+    }
+    if strip_alpha > 0.01 {
+        slot = slot.child(
+            row()
+                .key("summary-swap-full-strip")
+                .pin(Some(SHELL), Some(0.0), Some(SHELL), None)
+                .px(pad)
+                .h(STRIP_H)
+                .center_y()
+                .radius(CARD_R)
+                .fill(card_ink(k.dark))
+                .opacity(strip_alpha)
+                .a11y_hidden()
+                .child(compact_full_strip_content(k, &meta)),
+        );
+    }
+    slot
 }
 
 #[cfg(test)]
@@ -867,5 +1405,106 @@ mod tests {
         assert!(text.contains("Inbox · Needs you"));
         assert!(text.contains("by AI triage"));
         assert!(text.contains("Direct question about Friday's launch"));
+    }
+
+    #[test]
+    fn provenance_formats_demo_providers_rules_user_and_stale() {
+        let mut t = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Lead",
+        );
+
+        // Stale always reads "Updating…"
+        t.row.state = TriageState::Stale;
+        t.model = Some("gemini-2.5-flash".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Updating…"));
+
+        // Demo seed model or Seeded state -> "Triaged · Demo"
+        t.row.state = TriageState::Ready;
+        t.model = Some("aplos-demo-seed-v1".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Demo"));
+
+        t.row.state = TriageState::Seeded;
+        t.model = None;
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Demo"));
+
+        // AI model providers under Ready + Decisions / Thinking
+        t.row.state = TriageState::Ready;
+        t.row.decided_by = DecidedBy::Decisions;
+        t.model = Some("gemini-2.5-flash".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Gemini"));
+
+        t.model = Some("google/gemini-2.5-pro".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Gemini"));
+
+        t.row.decided_by = DecidedBy::Thinking;
+        t.model = Some("claude-sonnet-4-5".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Claude"));
+
+        t.model = Some("gpt-4o-mini".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · OpenAI"));
+
+        t.model = Some("o3-mini".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · OpenAI"));
+
+        t.model = Some("o4-mini".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · OpenAI"));
+
+        t.model = Some("o1".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · OpenAI"));
+
+        t.model = Some("llama-3.3-70b".into());
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · AI"));
+
+        t.model = None;
+        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · AI"));
+
+        // Deterministic / learned / user sources
+        t.row.decided_by = DecidedBy::Heuristic;
+        assert_eq!(format_provenance(&t).as_deref(), Some("Heuristic"));
+
+        t.row.decided_by = DecidedBy::Facts;
+        assert_eq!(format_provenance(&t).as_deref(), Some("Heuristic"));
+
+        t.row.decided_by = DecidedBy::KindMemory;
+        assert_eq!(format_provenance(&t).as_deref(), Some("Learned rule"));
+
+        t.row.decided_by = DecidedBy::User;
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by you"));
+
+        t.row.decided_by = DecidedBy::Unknown;
+        assert_eq!(format_provenance(&t), None);
+    }
+
+    #[test]
+    fn set_mode_starts_swap_and_ensure_full_snaps() {
+        let k = Key::new("acct-1", "conv-swap-test");
+        set_mode(&k, ViewMode::Summary);
+        assert!(is_swapping(&k));
+        let now = Instant::now();
+        let active = swap_progress(&k, now).expect("swap should be active immediately");
+        assert_eq!(active.0, ViewMode::Full);
+        assert_eq!(active.1, ViewMode::Summary);
+        assert!((0.0..=1.0).contains(&active.2));
+
+        // After SWAP_DURATION elapses, swap_progress settles and clears.
+        assert_eq!(swap_progress(&k, now + SWAP_DURATION + Duration::from_millis(5)), None);
+        assert!(!is_swapping(&k));
+
+        // Switching back to Full starts a Summary -> Full swap.
+        set_mode(&k, ViewMode::Full);
+        assert!(is_swapping(&k));
+        let rev_swap = swap_progress(&k, Instant::now()).expect("reverse swap should be active");
+        assert_eq!(rev_swap.0, ViewMode::Summary);
+        assert_eq!(rev_swap.1, ViewMode::Full);
+
+        // Switching to Summary and calling ensure_full snaps immediately to Full with no swap.
+        set_mode(&k, ViewMode::Summary);
+        assert!(is_swapping(&k));
+        assert!(ensure_full(&k));
+        assert!(!is_swapping(&k));
+        assert_eq!(swap_progress(&k, Instant::now()), None);
     }
 }

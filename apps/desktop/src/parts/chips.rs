@@ -1,7 +1,9 @@
-//! Contextual bottom AI actions & reply chips under a conversation's reply dock:
-//! renders `0..=4` deduplicated `triage.reader_actions` followed by `1..=3` `triage.quick_replies`
-//! (falling back to `mail.chips()` when no triage quick replies exist), wrapping cleanly via
-//! `.flex_wrap()` outside `rune::memo("messages")` with zero `backdrop_blur`.
+//! Contextual bottom AI actions & reply chips mounted in the reader's unified bottom action row
+//! (and exported via `line` for `parts/suggested_actions.rs`): renders `0..=4` deduplicated
+//! `triage.reader_actions` followed by `1..=3` `triage.quick_replies` (falling back to
+//! `mail.chips()` when no triage quick replies exist), routing all non-legacy AI actions through
+//! `Event::RunAiAction` so URL verification, domain mismatch checks, and execution bookkeeping
+//! stay unified.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -10,17 +12,12 @@ use inbox_api::{
     ActionEmphasis, ActionKind, ConfirmationPolicy, Key, MAX_QUICK_REPLIES, MAX_READER_ACTIONS,
     SuggestedAction,
 };
-use rune::{El, PopupItem, PopupMenu, Transition, Tx, icon, row, text};
+use rune::{El, Transition, Tx, icon, row, text};
 use rune_kit::Kit;
 
-use crate::compose::{Field as ComposeField, Mode};
 use crate::host::Host;
 use crate::icons;
-use crate::mail::glance::Glance;
-use crate::mail::invite::Partstat;
-use crate::mail::links::Act as LinkAct;
-use crate::mail::smart::{self, Act as SmartAct};
-use crate::mail::{Event, Mail, Reply};
+use crate::mail::{Event, Mail, Reply, UnsubState, key_str};
 use crate::parts::glance;
 use crate::parts::{keycap, tooltip};
 use crate::theme::{self, ty, weight};
@@ -29,31 +26,83 @@ use crate::theme::{self, ty, weight};
 pub const KEYS: [&str; 3] = ["1", "2", "3"];
 
 thread_local! {
-    /// Action ids executed or dismissed locally in this session (keeps rail snappy before the
-    /// next engine `ReaderPage` arrives).
-    static LOCAL_DONE: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// Queued `(key, action, anchor)` items for Wave C to dispatch through `app/triage_actions.rs`
-    /// when a dedicated `Event::SuggestedAction` is wired.
+    /// Action ids executed locally in this session, keyed by `(key_str, action_id)` so actions on
+    /// different conversations never collide.
+    static LOCAL_DONE: RefCell<HashSet<(String, String)>> = RefCell::new(HashSet::new());
+    /// Conversations where an RSVP action was clicked locally, suppressing all sibling RSVP pills
+    /// immediately until the engine updates `ReaderPage`.
+    static LOCAL_RSVP_DONE: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Kept for compatibility with `app/triage_actions.rs` (all non-legacy actions now dispatch
+    /// directly via `Event::RunAiAction`).
     static PENDING_TRIAGE_ACTIONS: RefCell<Vec<(Key, SuggestedAction, String)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Drains queued suggested actions that require Wave C engine commands (e.g. `MoveBucket`,
-/// `MarkExecuted`).
+/// Drains queued suggested actions that require Wave C engine commands.
 pub fn take_pending_actions() -> Vec<(Key, SuggestedAction, String)> {
     PENDING_TRIAGE_ACTIONS.with_borrow_mut(std::mem::take)
 }
 
-fn mark_local_done(action_id: &str) {
+fn mark_local_done(key: &Key, action_id: &str) {
+    let ks = key_str(key);
     LOCAL_DONE.with_borrow_mut(|set| {
         if set.len() > 256 {
             set.clear();
         }
-        set.insert(action_id.to_owned());
+        set.insert((ks, action_id.to_owned()));
     });
 }
 
-fn is_local_done(action_id: &str) -> bool {
-    LOCAL_DONE.with_borrow(|set| set.contains(action_id))
+fn is_local_done(key: &Key, action_id: &str) -> bool {
+    let ks = key_str(key);
+    LOCAL_DONE.with_borrow(|set| set.contains(&(ks, action_id.to_owned())))
+}
+
+fn mark_local_rsvp_done(key: &Key) {
+    let ks = key_str(key);
+    LOCAL_RSVP_DONE.with_borrow_mut(|set| {
+        if set.len() > 128 {
+            set.clear();
+        }
+        set.insert(ks);
+    });
+}
+
+fn is_local_rsvp_done(key: &Key) -> bool {
+    let ks = key_str(key);
+    LOCAL_RSVP_DONE.with_borrow(|set| set.contains(&ks))
+}
+
+fn is_rsvp_kind(kind: ActionKind) -> bool {
+    matches!(
+        kind,
+        ActionKind::RsvpAccept | ActionKind::RsvpDecline | ActionKind::RsvpMaybe
+    )
+}
+
+/// Whether clicking `a` should immediately hide it locally to guard against double-clicks before
+/// `Notice::Triage` lands. Actions that open a confirmation popover (`PayInvoice` or
+/// `ConfirmPopover`) or a dismissible UI sheet (`Snooze`, `ViewAttachment`) stay visible if
+/// cancelled; their execution is marked once confirmed in `app/triage_actions.rs`.
+fn should_mark_local_done(a: &SuggestedAction) -> bool {
+    if a.confirm == ConfirmationPolicy::ConfirmPopover || a.kind == ActionKind::PayInvoice {
+        return false;
+    }
+    matches!(
+        a.kind,
+        ActionKind::CopyCode
+            | ActionKind::Unsubscribe
+            | ActionKind::Archive
+            | ActionKind::RsvpAccept
+            | ActionKind::RsvpDecline
+            | ActionKind::RsvpMaybe
+            | ActionKind::AllowSender
+            | ActionKind::BlockSender
+            | ActionKind::MoveBucket
+            | ActionKind::OpenLink
+            | ActionKind::TrackPackage
+            | ActionKind::ReviewDoc
+            | ActionKind::AddToCalendar
+    )
 }
 
 /// One item in the contextual thread-bottom rail.
@@ -91,51 +140,64 @@ pub fn display_domain_of(url: &str) -> Option<String> {
 
 /// Collects deduplicated bottom rail items (`0..=4` reader actions + `1..=3` quick replies).
 ///
-/// Deduplication rules:
+/// Deduplication & safety rules:
 /// - Suppresses all AI actions when `prompt_injection_suspected` or any message has `impostor`.
-/// - Deduplicates against permanent `reply-bar-dock` buttons (`Archive`, `ReplyAll`, plain
-///   `Snooze` without a specific date/detail).
-/// - In Full mode (`!in_summary`), deduplicates `CopyCode` and `TrackPackage` against visible
-///   `glance` cards on open messages so the same button never appears twice.
+/// - Deduplicates against permanent bottom bar controls (`Archive`, `ReplyAll`, plain `Snooze`).
+/// - Suppresses ALL sibling RSVP pills once an RSVP is answered, in-flight (`invite_pending`),
+///   or clicked locally.
+/// - Suppresses `Unsubscribe` when any message's `unsub_state` is `Sending | Mailing(_) | Done`.
+/// - Filters actions already executed locally `(key_str, action_id)` or in `mail.ai.in_flight_ai_actions`.
 pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: bool) -> Vec<RailItem> {
     let page = mail.reader().page.as_ref().filter(|p| p.key == *key);
     let has_impostor = page.is_some_and(|p| p.messages.iter().any(|m| m.impostor.is_some()));
 
     let mut out = Vec::new();
-    let mut glance_codes: Vec<String> = Vec::new();
-    let mut glance_links: Vec<String> = Vec::new();
 
-    if !in_summary && let Some(p) = page {
-        for (idx, m) in p.messages.iter().enumerate() {
-            if mail.shows_in_full(p, idx) && let Some(g) = smart::of_message(mail, m) {
-                match g {
-                    Glance::Code(c) => glance_codes.push(c.code),
-                    Glance::Package(pkg) => {
-                        if let Some(link) = pkg.link {
-                            glance_links.push(link);
-                        }
-                        if let Some(num) = pkg.number {
-                            glance_codes.push(num);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    let mine = |addr: &str| mail.is_mine(addr) || mail.own_account(addr).is_some();
+    let invite_answered_or_pending = page.is_some_and(|p| {
+        p.messages.iter().any(|m| {
+            mail.invitation_held(&m.header.id)
+                || mail.invitation_answer(&m.header.id).is_some()
+                || mail
+                    .invitation(m)
+                    .is_some_and(|f| mail.my_invitation_answer(m, &f, &mine).is_some())
+        })
+    });
+    let unsub_suppressed = page.is_some_and(|p| {
+        p.messages.iter().any(|m| {
+            matches!(
+                mail.unsub_state(&m.header.id),
+                Some(UnsubState::Sending | UnsubState::Mailing(_) | UnsubState::Done)
+            )
+        })
+    });
 
     if !has_impostor
         && let Some(triage) = page.and_then(|p| p.triage.as_ref())
         && !triage.prompt_injection_suspected
     {
-        let reader_actions = filter_reader_actions(
+        let rsvp_suppressed = is_local_rsvp_done(key)
+            || invite_answered_or_pending
+            || triage.reader_actions.iter().any(|a| {
+                is_rsvp_kind(a.kind)
+                    && (a.executed
+                        || is_local_done(key, &a.id)
+                        || mail.ai.in_flight_ai_actions.contains(&(key.clone(), a.id.clone())))
+            });
+        // `glance::card` is no longer rendered inside Full email, so pass empty glance lists and
+        // show `CopyCode` / `TrackPackage` pills consistently in both Summary and Full modes.
+        let reader_actions = filter_reader_actions_with_flags(
             &triage.reader_actions,
             in_summary,
-            &glance_codes,
-            &glance_links,
+            &[],
+            &[],
+            rsvp_suppressed,
+            unsub_suppressed,
         );
         for a in reader_actions {
-            if !is_local_done(&a.id) {
+            if !is_local_done(key, &a.id)
+                && !mail.ai.in_flight_ai_actions.contains(&(key.clone(), a.id.clone()))
+            {
                 out.push(RailItem {
                     action: a,
                     legacy_chip_idx: None,
@@ -149,7 +211,9 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
                 if q_count >= MAX_QUICK_REPLIES {
                     break;
                 }
-                if is_local_done(&a.id) {
+                if is_local_done(key, &a.id)
+                    || mail.ai.in_flight_ai_actions.contains(&(key.clone(), a.id.clone()))
+                {
                     continue;
                 }
                 out.push(RailItem {
@@ -191,6 +255,20 @@ pub fn filter_reader_actions(
     glance_codes: &[String],
     glance_links: &[String],
 ) -> Vec<SuggestedAction> {
+    filter_reader_actions_with_flags(actions, in_summary, glance_codes, glance_links, false, false)
+}
+
+/// Pure filter/deduplication helper with explicit RSVP and Unsubscribe suppression flags.
+pub fn filter_reader_actions_with_flags(
+    actions: &[SuggestedAction],
+    in_summary: bool,
+    glance_codes: &[String],
+    glance_links: &[String],
+    rsvp_suppressed: bool,
+    unsub_suppressed: bool,
+) -> Vec<SuggestedAction> {
+    let suppress_rsvp =
+        rsvp_suppressed || actions.iter().any(|a| is_rsvp_kind(a.kind) && a.executed);
     let mut out = Vec::new();
     for a in actions {
         if out.len() >= MAX_READER_ACTIONS {
@@ -199,7 +277,13 @@ pub fn filter_reader_actions(
         if !a.live() || a.confirm == ConfirmationPolicy::Blocked {
             continue;
         }
-        // Deduplicate against permanent `reply-bar-dock` controls.
+        if suppress_rsvp && is_rsvp_kind(a.kind) {
+            continue;
+        }
+        if unsub_suppressed && a.kind == ActionKind::Unsubscribe {
+            continue;
+        }
+        // Deduplicate against permanent bottom bar controls (`Done` and `•••` menu).
         match a.kind {
             ActionKind::Archive | ActionKind::ReplyAll => continue,
             ActionKind::Snooze if a.detail.is_none() => continue,
@@ -255,221 +339,56 @@ fn action_icon(kind: ActionKind) -> Option<&'static rune::Icon> {
     })
 }
 
-fn dispatch_rail_item<S: Host>(
-    s: &mut S,
-    key: &Key,
-    item: &RailItem,
-    anchor: String,
-    tx: &mut Tx,
-) {
+fn dispatch_rail_item<S: Host>(s: &mut S, key: &Key, item: &RailItem, tx: &mut Tx) {
     if let Some(idx) = item.legacy_chip_idx {
         s.send(Event::Chip(idx), tx);
         return;
     }
     let a = &item.action;
-    match a.kind {
-        ActionKind::QuickReply => {
-            let body = a
-                .draft_body
-                .as_deref()
-                .filter(|b| !b.trim().is_empty())
-                .unwrap_or(&a.label);
-            s.send(Event::OpenReply, tx);
-            let end = s
-                .composer()
-                .draft
-                .as_ref()
-                .map(|_| s.composer().words_end())
-                .unwrap_or(0);
-            let edit = s.compose_edit(ComposeField::Body);
-            if edit.text[..end.min(edit.text.len())].trim().is_empty() {
-                edit.undo_group(|e| {
-                    e.set_selection(0, end);
-                    e.insert(body);
-                });
-                edit.set_caret(body.len());
-                s.compose_edited(ComposeField::Body, tx);
-            }
-        }
-        ActionKind::AiDraftReply => {
-            s.send(Event::OpenReply, tx);
-            crate::parts::compose::queue_draft_req(key.clone(), a.detail.clone(), None);
-        }
-        ActionKind::ReplyAll => {
-            s.send(Event::Compose(Mode::ReplyAll), tx);
-        }
-        ActionKind::Archive => {
-            s.send(Event::Archive, tx);
-        }
-        ActionKind::Snooze => {
-            s.send(
-                Event::CommandsWith(crate::mail::commands::REMIND_VERB.into()),
-                tx,
-            );
-        }
-        ActionKind::FollowUp => {
-            let own_last = s
-                .mail()
-                .reader()
-                .page
-                .as_ref()
-                .filter(|p| p.key == *key)
-                .and_then(|p| p.messages.last())
-                .is_some_and(|m| m.from_me);
-            if own_last {
-                s.send(Event::OpenReply, tx);
-                if let Some(body) = a.draft_body.as_deref().filter(|b| !b.trim().is_empty()) {
-                    let end = s
-                        .composer()
-                        .draft
-                        .as_ref()
-                        .map(|_| s.composer().words_end())
-                        .unwrap_or(0);
-                    let edit = s.compose_edit(ComposeField::Body);
-                    if edit.text[..end.min(edit.text.len())].trim().is_empty() {
-                        edit.undo_group(|e| {
-                            e.set_selection(0, end);
-                            e.insert(body);
-                        });
-                        edit.set_caret(body.len());
-                        s.compose_edited(ComposeField::Body, tx);
-                    }
-                }
-            } else {
-                s.send(
-                    Event::CommandsWith(crate::mail::commands::FOLLOW_VERB.into()),
-                    tx,
-                );
-            }
-        }
-        ActionKind::CopyCode => {
-            if let Some(code) = &a.code {
-                mark_local_done(&a.id);
-                s.send(Event::Glance(SmartAct::CopyCode(key.clone(), code.clone())), tx);
-            }
-        }
-        ActionKind::PayInvoice => {
-            if let Some(url) = &a.url
-                && is_safe_https_url(url)
-            {
-                let domain = display_domain_of(url).unwrap_or_else(|| "link".to_owned());
-                let title = a
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| format!("Open {domain} to pay?"));
-                let menu = PopupMenu::new()
-                    .item(PopupItem::new("about", title).enabled(false))
-                    .separator()
-                    .item(PopupItem::new("yes", format!("Open {domain}")))
-                    .item(PopupItem::new("no", "Cancel"));
-                let url = url.clone();
-                let action_id = a.id.clone();
-                tx.popup_menu(menu, anchor, move |s: &mut S, picked, tx| {
-                    if picked == Some("yes") {
-                        mark_local_done(&action_id);
-                        s.send(Event::Link(LinkAct::Open(url.clone())), tx);
-                    }
-                });
-            }
-        }
-        ActionKind::OpenLink | ActionKind::TrackPackage | ActionKind::ReviewDoc => {
-            if let Some(url) = &a.url
-                && is_safe_https_url(url)
-            {
-                if a.confirm == ConfirmationPolicy::ConfirmPopover {
-                    let domain = display_domain_of(url).unwrap_or_else(|| "link".to_owned());
-                    let menu = PopupMenu::new()
-                        .item(PopupItem::new("about", format!("Open {domain} in browser?")).enabled(false))
-                        .separator()
-                        .item(PopupItem::new("yes", format!("Open {domain}")))
-                        .item(PopupItem::new("no", "Cancel"));
-                    let url = url.clone();
-                    let action_id = a.id.clone();
-                    tx.popup_menu(menu, anchor, move |s: &mut S, picked, tx| {
-                        if picked == Some("yes") {
-                            mark_local_done(&action_id);
-                            s.send(Event::Link(LinkAct::Open(url.clone())), tx);
-                        }
-                    });
-                } else {
-                    mark_local_done(&a.id);
-                    s.send(Event::Link(LinkAct::Open(url.clone())), tx);
-                }
-            } else if let Some(code) = &a.code {
-                mark_local_done(&a.id);
-                s.send(
-                    Event::Glance(SmartAct::Copy(code.clone(), "Tracking number")),
-                    tx,
-                );
-            }
-        }
-        ActionKind::RsvpAccept | ActionKind::RsvpDecline | ActionKind::RsvpMaybe => {
-            let answer = match a.kind {
-                ActionKind::RsvpAccept => Partstat::Accepted,
-                ActionKind::RsvpDecline => Partstat::Declined,
-                _ => Partstat::Tentative,
-            };
-            mark_local_done(&a.id);
-            s.send(Event::AnswerInvitationAt(answer), tx);
-        }
-        ActionKind::Unsubscribe => {
-            if let Some(msg_id) = s
-                .mail()
-                .reader()
-                .page
-                .as_ref()
-                .filter(|p| p.key == *key)
-                .and_then(|p| p.messages.iter().rev().find(|m| m.header.unsubscribe.is_some()))
-                .map(|m| m.header.id.clone())
-            {
-                s.send(Event::Unsubscribe(msg_id), tx);
-            }
-        }
-        ActionKind::AllowSender => {
-            mark_local_done(&a.id);
-            s.send(Event::Block(false), tx);
-        }
-        ActionKind::BlockSender => {
-            mark_local_done(&a.id);
-            s.send(Event::Block(true), tx);
-        }
-        ActionKind::ViewAttachment => {
-            s.send(Event::OpenFiles, tx);
-        }
-        ActionKind::MoveBucket | ActionKind::AddToCalendar | ActionKind::Unknown => {
-            PENDING_TRIAGE_ACTIONS.with_borrow_mut(|q| {
-                if q.len() < 64 {
-                    q.push((key.clone(), a.clone(), anchor));
-                }
-            });
-            mark_local_done(&a.id);
-        }
+    // Optimistic double-click guard keyed by `(key_str, action_id)` + engine in-flight set.
+    if is_local_done(key, &a.id)
+        || s.mail().ai.in_flight_ai_actions.contains(&(key.clone(), a.id.clone()))
+    {
+        return;
     }
+    if is_rsvp_kind(a.kind) {
+        if is_local_rsvp_done(key) {
+            return;
+        }
+        mark_local_rsvp_done(key);
+        mark_local_done(key, &a.id);
+    } else if should_mark_local_done(a) {
+        mark_local_done(key, &a.id);
+    }
+    // Route ALL non-legacy AI actions through `Event::RunAiAction` for unified `verify_action_url`
+    // safety checks (shortener blocking on `PayInvoice`, tracker unwrapping, sender-domain
+    // mismatch warnings, punycode guards) and `TriageMarkActionExecuted` persistence.
+    s.send(
+        Event::RunAiAction {
+            key: key.clone(),
+            action: a.clone(),
+        },
+        tx,
+    );
 }
 
-/// The contextual AI actions + reply chips line under `reply-bar-dock`, OUTSIDE
-/// `rune::memo("messages")`. Returns `None` when nothing is offered or reply is open.
-pub fn line<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
+/// Builds the contextual AI action & quick-reply pill buttons for the unified bottom action bar.
+/// Returns an empty `Vec` when nothing is offered or the inline composer is open.
+pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
     if *mail.reply() != Reply::Closed {
-        return None;
+        return Vec::new();
     }
-    let key = mail.open_key()?.clone();
+    let Some(key) = mail.open_key().cloned() else {
+        return Vec::new();
+    };
     let in_summary = crate::parts::thread::summary::is_summary(mail, &key, false);
     let can_reply = mail.directory().rights(&key.account).reply;
     let items = collect_rail_items(mail, &key, in_summary, can_reply);
     if items.is_empty() {
-        return None;
+        return Vec::new();
     }
     let i = theme::ink(k.dark);
-    let mut out = row()
-        .key("reply-chips")
-        .role("group")
-        .label(crate::words::CHIPS)
-        .w_full()
-        .pt(8.0)
-        .gap(8.0)
-        .flex_wrap()
-        .transition(Transition::none());
+    let mut out = Vec::with_capacity(items.len());
 
     for (n, item) in items.into_iter().enumerate() {
         let a = &item.action;
@@ -490,13 +409,13 @@ pub fn line<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
         };
 
         let mut b = row()
-            .key(btn_key.clone())
+            .key(btn_key)
             .role("button")
             .label(spoken)
-            .h(32.0)
-            .pl(12.0)
-            .pr(if hint.is_some() { 8.0 } else { 12.0 })
-            .gap(8.0)
+            .h(30.0)
+            .pl(11.0)
+            .pr(if hint.is_some() { 8.0 } else { 11.0 })
+            .gap(7.0)
             .center_y()
             .radius(theme::craft::KEY)
             .fill(fill)
@@ -507,7 +426,7 @@ pub fn line<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .max_w(320.0);
+            .max_w(280.0);
 
         if let Some(h) = hint {
             b = b
@@ -542,13 +461,32 @@ pub fn line<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
 
         let key_c = key.clone();
         let item_c = item.clone();
-        let anchor_c = btn_key.clone();
         b = b.on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch_rail_item(s, &key_c, &item_c, anchor_c.clone(), tx);
+            dispatch_rail_item(s, &key_c, &item_c, tx);
         });
-        out = out.child(k.interactive(b));
+        out.push(k.interactive(theme::craft::press(b)));
     }
-    Some(out)
+    out
+}
+
+/// Standalone contextual AI actions + reply chips row (re-exported by `parts/suggested_actions.rs`).
+pub fn line<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
+    let btns = buttons::<S>(k, mail);
+    if btns.is_empty() {
+        return None;
+    }
+    Some(
+        row()
+            .key("reply-chips")
+            .role("group")
+            .label(crate::words::CHIPS)
+            .w_full()
+            .pt(8.0)
+            .gap(6.0)
+            .flex_wrap()
+            .transition(Transition::none())
+            .children(btns),
+    )
 }
 
 #[cfg(test)]
@@ -623,5 +561,72 @@ mod tests {
         }
         let filtered = filter_reader_actions(&items, true, &[], &[]);
         assert_eq!(filtered.len(), MAX_READER_ACTIONS);
+    }
+
+    #[test]
+    fn sibling_rsvp_pills_suppressed_when_answered_or_flagged() {
+        let mut accept = SuggestedAction::new("r1", ActionKind::RsvpAccept, ActionSlot::ReaderAction, "Accept");
+        let decline = SuggestedAction::new("r2", ActionKind::RsvpDecline, ActionSlot::ReaderAction, "Decline");
+        let maybe = SuggestedAction::new("r3", ActionKind::RsvpMaybe, ActionSlot::ReaderAction, "Maybe");
+        let mut open = SuggestedAction::new("o1", ActionKind::OpenLink, ActionSlot::ReaderAction, "Join link");
+        open.url = Some("https://meet.example.com/room".into());
+
+        // When none answered and flag is false, all RSVP pills stay.
+        let active = filter_reader_actions_with_flags(
+            &[accept.clone(), decline.clone(), maybe.clone(), open.clone()],
+            true,
+            &[],
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(active.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["r1", "r2", "r3", "o1"]);
+
+        // Flagged (e.g. invite_pending or local RSVP click) suppresses ALL sibling RSVP pills.
+        let flagged = filter_reader_actions_with_flags(
+            &[accept.clone(), decline.clone(), maybe.clone(), open.clone()],
+            true,
+            &[],
+            &[],
+            true,
+            false,
+        );
+        assert_eq!(flagged.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["o1"]);
+
+        // Once one RSVP is marked executed, all sibling RSVP pills are suppressed too.
+        accept.executed = true;
+        let answered = filter_reader_actions(
+            &[accept, decline, maybe, open],
+            true,
+            &[],
+            &[],
+        );
+        assert_eq!(answered.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["o1"]);
+    }
+
+    #[test]
+    fn unsubscribe_suppressed_when_in_flight_or_done() {
+        let unsub = SuggestedAction::new("u1", ActionKind::Unsubscribe, ActionSlot::ReaderAction, "Unsubscribe");
+        let mut code = SuggestedAction::new("c1", ActionKind::CopyCode, ActionSlot::ReaderAction, "Copy 123456");
+        code.code = Some("123456".into());
+
+        let shown = filter_reader_actions_with_flags(&[unsub.clone(), code.clone()], true, &[], &[], false, false);
+        assert_eq!(shown.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["u1", "c1"]);
+
+        let hidden = filter_reader_actions_with_flags(&[unsub, code], true, &[], &[], false, true);
+        assert_eq!(hidden.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["c1"]);
+    }
+
+    #[test]
+    fn local_done_is_scoped_per_thread_key() {
+        let k1 = Key::new("acct-1", "thread-a");
+        let k2 = Key::new("acct-1", "thread-b");
+        mark_local_done(&k1, "act-shared-id");
+        assert!(is_local_done(&k1, "act-shared-id"));
+        assert!(!is_local_done(&k2, "act-shared-id"));
+
+        mark_local_rsvp_done(&k1);
+        assert!(is_local_rsvp_done(&k1));
+        assert!(!is_local_rsvp_done(&k2));
     }
 }
