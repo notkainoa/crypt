@@ -173,6 +173,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let settings = mail.settings();
     let dark = settings.appearance.dark(cx.system_dark());
     let look = theme::begin(cx, dark, &settings.theme, settings.accent, mail.clock());
+    theme::apply_reduce_motion(cx, settings.reduce_motion);
     let k = theme::kit(look);
     // Our own tooltips, drawn by Rune in place of the system's (parts/tooltip.rs).
     cx.help_look(crate::parts::tooltip::look(look.dark, look.contrast));
@@ -236,9 +237,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
     s.window_height.set((height - head - theme::depth::gutter()).max(1.0));
-    // How a conversation opens and closes this frame: the person's choice, a cut under Reduce
-    // Motion (turn.rs).
-    turn::begin(cx, settings.open_motion);
+    // App-wide Reduce Motion (user setting OR OS accessibility preference) + conversation open mode.
+    turn::begin(cx, settings.open_motion, settings.reduce_motion);
     let body = zen::view(s, &k, chrome);
     // The pinned sidebar beside it, in a slot that opens and shuts on the layout's spring, the
     // tray moving over with it (sidebar::docked).

@@ -200,20 +200,22 @@ fn reset_rows() {
     }
 }
 
-/// Whether a conversation opens and closes with a cross-fade, for `motion` (the person's choice).
-fn crossfades(motion: inbox_core::settings::OpenMotion) -> bool {
-    motion == inbox_core::settings::OpenMotion::Crossfade && !REDUCED.with(Cell::get)
+/// Whether a conversation opens and closes with a cross-fade, for `motion` (legacy choice) and
+/// `reduced` (combined OS + app Reduce Motion).
+fn crossfades(motion: inbox_core::settings::OpenMotion, reduced: bool) -> bool {
+    motion == inbox_core::settings::OpenMotion::Crossfade && !reduced
 }
 
 fn crossfading() -> bool {
     CROSSFADING.with(Cell::get)
 }
 
-/// Before the view is built: the system's Reduce Motion, and whether this frame's conversation
-/// opens and closes with a cross-fade (`motion`, the person's choice).
-pub fn begin(cx: &rune::Cx<crate::app::App>, motion: inbox_core::settings::OpenMotion) {
-    REDUCED.with(|r| r.set(cx.is_reduced_motion()));
-    CROSSFADING.with(|c| c.set(crossfades(motion)));
+/// Before the view is built: combined Reduce Motion (OS accessibility OR app `reduce_motion`
+/// setting), and whether this frame's conversation opens and closes with a cross-fade.
+pub fn begin(cx: &rune::Cx<crate::app::App>, motion: inbox_core::settings::OpenMotion, reduce_motion: bool) {
+    let is_reduced = cx.is_reduced_motion() || reduce_motion;
+    REDUCED.with(|r| r.set(is_reduced));
+    CROSSFADING.with(|c| c.set(crossfades(motion, is_reduced)));
 }
 
 /// After every event and poll: the reader came on screen, or went. Instant lands the whole
@@ -228,7 +230,11 @@ pub fn tend_reader(s: &crate::app::App, tx: &mut Tx) -> bool {
     let shown = !split && super::zen::reader_visible(s);
     let key = mail.open_key().filter(|_| !split && !mail.composing_new()).cloned();
     let now = tx.clock();
-    let fade = crossfades(mail.settings().open_motion);
+    let is_reduced = REDUCED.with(Cell::get) || mail.settings().reduce_motion;
+    if mail.settings().reduce_motion {
+        REDUCED.with(|r| r.set(true));
+    }
+    let fade = crossfades(mail.settings().open_motion, is_reduced);
     CROSSFADING.with(|c| c.set(fade));
     let mut redraw = false;
     // The rows have slotted back in: they drop the curves they came on.
@@ -311,9 +317,7 @@ pub fn tend_reader(s: &crate::app::App, tx: &mut Tx) -> bool {
 /// a conversation opens, in place, and going back the count rolls down into place as Back rolls
 /// on out. Instant: they swap in one frame.
 pub fn lead_slot(content: El) -> El {
-    let d = if LEAD_DIR.with(Cell::get) > 0.0 { 0.0 } else { -1.0 };
-    let roll = |by: f32, pair: SpringPair| Transition::offset(0.0, by).combined(Transition::opacity()).springs(pair);
-    rune::row()
+    let mut r = rune::row()
         .key("band-lead")
         .center_y()
         .min_w(0.0)
@@ -321,14 +325,24 @@ pub fn lead_slot(content: El) -> El {
         // As wide as the band's side region where that's fixed (beside the pills), so the count
         // becoming Back changes what's in it, never its size: in one frame (Instant) a size
         // change would be a layout shift. Content-wide elsewhere (nothing to grow into).
-        .grow(1.0)
+        .grow(1.0);
+    if reduced() {
+        return r.instant_changes().child_exit(Transition::none()).child(content.transition(Transition::none()));
+    }
+    let d = if LEAD_DIR.with(Cell::get) > 0.0 { 0.0 } else { -1.0 };
+    let roll = |by: f32, pair: SpringPair| Transition::offset(0.0, by).combined(Transition::opacity()).springs(pair);
+    r = r
         .animated_changes()
         .child_exit(roll(-d * LEAD_BY, SpringPair::new(OPEN_OUT, OPEN_OUT)))
-        .child(content.transition(roll(d * LEAD_BY, SpringPair::new(CROSSFADE, OPEN_OUT))))
+        .child(content.transition(roll(d * LEAD_BY, SpringPair::new(CROSSFADE, OPEN_OUT))));
+    r
 }
 
 /// The conversation's actions at the band's end: they fade in with the page, and out going back.
 pub fn reader_actions() -> Transition {
+    if reduced() {
+        return Transition::none();
+    }
     Transition::opacity().springs(SpringPair::new(CROSSFADE, OPEN_OUT))
 }
 
@@ -635,10 +649,15 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
     }
     // Tab held down: each repeat's page lands whole, the raised pill alone sliding through them.
     let held = now < HELD_UNTIL.with(Cell::get);
-    // The inbox's layout changed (Bundles): the same place, so it cuts too.
-    PAGE_CUT.with(|c| c.set(held || relaid(mail, &last, page)));
+    let is_reduced = REDUCED.with(Cell::get) || mail.settings().reduce_motion;
+    if mail.settings().reduce_motion {
+        REDUCED.with(|r| r.set(true));
+    }
+    // The inbox's layout changed (Bundles), or Reduce Motion is active: cut immediately.
+    PAGE_CUT.with(|c| c.set(held || is_reduced || relaid(mail, &last, page)));
     if let Some(dir) = nav_step(mail, &last, page)
         && !held
+        && !is_reduced
     {
         PAGE_TURNING.with(|p| p.set(true));
         if matches!(dir, SlideDir::Up | SlideDir::Down) {
@@ -647,6 +666,9 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
             tx.wake_at(until);
         }
         tx.animated();
+    } else if is_reduced {
+        BAND_TURN.with(|b| b.set(None));
+        tx.instant();
     }
     // The keys stay with the list, or a split's results: the new page's, in the change that
     // brings it (the one leaving is inert as it goes, and the keys never pass through anything
@@ -677,7 +699,7 @@ pub fn page(mail: &crate::mail::Mail, page: &str, content: El) -> El {
         *dir
     });
     let content = content.key(format!("list-page-{}", page_key(page)));
-    if PAGE_CUT.with(Cell::get) {
+    if PAGE_CUT.with(Cell::get) || reduced() {
         return content.transition(Transition::none());
     }
     let (dx, dy) = dir.enter_offset();
@@ -788,6 +810,9 @@ pub fn digits(key: &str, n: usize, font: rune::TextStyle, color: Color) -> El {
 /// out), then its room closes (the growth stack holds it while it goes). A row that comes (Undo,
 /// a tab's list) is there whole, its room with it.
 pub fn row() -> Transition {
+    if reduced() {
+        return Transition::none();
+    }
     Transition::asymmetric(Transition::identity(), Transition::move_edge(rune::Edge::Leading).combined(Transition::opacity())).springs(SpringPair::new(ROW_OUT, ROW_OUT))
 }
 
@@ -799,6 +824,9 @@ pub fn reduced() -> bool {
 }
 
 pub fn drawer() -> Transition {
+    if reduced() {
+        return Transition::none();
+    }
     // A floating sheet (theme::depth): it slides out of the leading edge and fades in on the same
     // curve, so its shadow never pops in ahead of it.
     Transition::asymmetric(Transition::move_edge(rune::Edge::Leading).combined(Transition::opacity()), Transition::none()).springs(SpringPair::new(DRAWER_IN, Spring::NONE))
@@ -806,6 +834,9 @@ pub fn drawer() -> Transition {
 
 /// The scrim under the drawer, coming with it and gone with it (acceptance O9).
 pub fn drawer_scrim() -> Transition {
+    if reduced() {
+        return Transition::none();
+    }
     Transition::asymmetric(Transition::opacity(), Transition::none()).springs(SpringPair::new(DRAWER_IN, Spring::NONE))
 }
 
@@ -1093,6 +1124,43 @@ mod tests {
         assert!((reduced_el.rect[1] - rest_y).abs() < 0.5, "Reduce Motion must drop vertical travel, got {} vs {rest_y}", reduced_el.rect[1]);
 
         BAND_TURN.with(|b| b.set(None));
+        REDUCED.with(|r| r.set(false));
+    }
+
+    #[test]
+    fn reduce_motion_snaps_crossfades_page_slides_and_ask_sidebar_glide() {
+        // Crossfade is disabled whenever Reduce Motion is active.
+        assert!(crossfades(inbox_core::settings::OpenMotion::Crossfade, false));
+        assert!(!crossfades(inbox_core::settings::OpenMotion::Crossfade, true));
+        assert!(!crossfades(inbox_core::settings::OpenMotion::Instant, false));
+
+        // When Reduce Motion is active, page transitions snap and Ask sidebar slide finishes immediately.
+        REDUCED.with(|r| r.set(true));
+        crate::parts::unified_sidebar::begin_slide(true, 1.0);
+        assert_eq!(crate::parts::unified_sidebar::slide_progress(true), 1.0);
+        crate::parts::unified_sidebar::begin_slide(false, 2.0);
+        assert_eq!(crate::parts::unified_sidebar::slide_progress(false), 0.0);
+
+        // Page slide under Reduce Motion emits zero horizontal travel.
+        PAGE.with_borrow_mut(|p| *p = ("split-needs_you".to_owned(), SlideDir::Left));
+        PAGE_CUT.with(|c| c.set(false));
+        struct PageState;
+        fn page_view(_: &PageState, cx: &mut Cx<PageState>) -> El {
+            crate::theme::apply_reduce_motion(cx, true);
+            assert!(cx.is_reduced_motion());
+            let m = crate::mail::Mail::new(
+                inbox_core::Settings { reduce_motion: true, ..Default::default() },
+                inbox_core::LocalClock::new(0, 0),
+                &HashMap::new(),
+            );
+            col().w(400.0).h(200.0).child(page(&m, "split-updates", el().w(400.0).h(200.0)))
+        }
+        let mut rt = Runtime::new(PageState, page_view, (400.0, 200.0), Env { scale: 1.0, system_dark: false });
+        rt.frame(0.0);
+        rt.frame(0.02);
+        let el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("list-page-split-updates")).unwrap();
+        assert!(el.rect[0].abs() < 0.5, "Reduce Motion must snap page slide horizontally, got x={}", el.rect[0]);
+
         REDUCED.with(|r| r.set(false));
     }
 }

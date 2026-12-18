@@ -93,7 +93,7 @@ groups_in_ui = settings_choices()
 labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Theme": "theme", "Accent": "accent",
           "Density": "density", "Text size": "text_size", "Bundles": "bundles", "Sign-in codes": "done_after_copy",
           "Expired sign-in codes & links": "auto_archive_signin_codes", "Shortcut preset": "keybindings_preset",
-          "Morning brief": "morning_brief", "Conversations": "reader", "Opening a conversation": "open_motion", "View": "view_layout",
+          "Morning brief": "morning_brief", "Conversations": "reader", "Reduce motion": "reduce_motion", "View": "view_layout",
           "From Contacts": "contact_pictures", "From Gravatar": "gravatar"}
 translations = {"notify": {"All mail": "All", "People": "People", "Watched only": "Watched", "Off": "Off"},
                 "text_size": {"90%": "smaller", "100%": "default", "110%": "larger", "125%": "largest"},
@@ -101,6 +101,7 @@ translations = {"notify": {"All mail": "All", "People": "People", "Watched only"
                 "auto_archive_signin_codes": {"Keep": False, "Auto-archive": True},
                 "keybindings_preset": {"Crypt": "crypt", "Gmail": "gmail", "Superhuman": "superhuman"},
                 "morning_brief": {"Off": False, "On": True},
+                "reduce_motion": {"Off": False, "On": True},
                 "contact_pictures": {"Off": False, "On": True}, "gravatar": {"Off": False, "On": True},
                 "bundles": {"Off": False, "On": True}, "open_at_login": {"Off": False, "On": True}}
 if "Open at login" in groups_in_ui:  # hidden when the OS doesn't offer a login item

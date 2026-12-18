@@ -20,6 +20,20 @@ pub const PILL_SWAP: Spring = Spring::new(0.14, 0.0);
 /// Rolling count and triage status badge spring (`160 ms`, zero bounce).
 pub const BADGE_ROLL: Spring = Spring::new(0.16, 0.0);
 
+/// Returns `0.0` when `reduced` (Reduce Motion) is active, otherwise `secs`.
+pub fn effective_duration(secs: f64, reduced: bool) -> f64 {
+    if reduced || !secs.is_finite() || secs <= 0.0 {
+        0.0
+    } else {
+        secs
+    }
+}
+
+/// Returns [`Spring::NONE`] when `reduced` (Reduce Motion) is active, otherwise `spring`.
+pub fn effective_spring(spring: Spring, reduced: bool) -> Spring {
+    if reduced { Spring::NONE } else { spring }
+}
+
 /// Small margin past a gate's deadline when scheduling `tx.wake_at(...)` so the frame that
 /// wakes is guaranteed to observe `tx.clock() >= until`.
 pub const WAKE_EPSILON_SECS: f64 = 0.01;
@@ -204,6 +218,10 @@ mod tests {
         assert_eq!(SIDEBAR_SLIDE, Spring::new(0.20, 0.0));
         assert_eq!(PILL_SWAP, Spring::new(0.14, 0.0));
         assert_eq!(BADGE_ROLL, Spring::new(0.16, 0.0));
+        assert_eq!(effective_duration(GLIDE_SECS, false), GLIDE_SECS);
+        assert_eq!(effective_duration(GLIDE_SECS, true), 0.0);
+        assert_eq!(effective_spring(SIDEBAR_SLIDE, false), SIDEBAR_SLIDE);
+        assert_eq!(effective_spring(SIDEBAR_SLIDE, true), Spring::NONE);
     }
 
     #[test]

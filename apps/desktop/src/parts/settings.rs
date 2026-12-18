@@ -12,7 +12,7 @@ use inbox_api::{
 };
 use inbox_core::settings::ThreadReadMode;
 use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
-use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use crate::accounts::Accounts;
@@ -133,7 +133,7 @@ pub fn section_for_key(key: &str) -> Section {
     if key == "snippets-heading" || key == "snippets" || key.starts_with("snippet-") {
         return Section::Snippets;
     }
-    if matches!(key, "appearance-heading" | "mode" | "theme" | "accent" | "text-size" | "sidebar-setting" | "opening" | "reset-appearance")
+    if matches!(key, "appearance-heading" | "mode" | "theme" | "accent" | "text-size" | "sidebar-setting" | "reduce-motion" | "opening" | "reset-appearance")
         || key.starts_with("theme-")
     {
         return Section::Appearance;
@@ -830,60 +830,6 @@ fn theme_notes<S: Host>(k: &Kit) -> Option<El> {
     Some(out)
 }
 
-/// Live appearance preview: an unread row, a read row, a focused button, and selected text.
-fn preview(k: &Kit) -> El {
-    let i = theme::ink(k.dark);
-    let line = |dot: bool, who: &str, w: f32, subject: &str, snippet: &str, fill: Option<Color>| {
-        let mut r = row()
-            .w_full()
-            .h(34.0)
-            .px(10.0)
-            .gap(10.0)
-            .center_y()
-            .radius(8.0)
-            .child(
-                row()
-                    .w(6.0)
-                    .h(16.0)
-                    .center()
-                    .children(dot.then(|| el().size(6.0, 6.0).radius(3.0).fill(i.accent))),
-            )
-            .child(text(who.to_owned()).font(weight(ty::UI, w)).color(i.text).w(96.0).truncate())
-            .child(text(subject.to_owned()).font(ty::UI).color(i.text))
-            .child(text(snippet.to_owned()).font(ty::UI).color(i.muted).truncate_fade().grow(1.0).shrink());
-        if let Some(f) = fill {
-            r = r.fill(f);
-        }
-        r
-    };
-    let words = "Can we move it to Friday?";
-    let picked = text(words.to_owned())
-        .font(ty::UI)
-        .color(i.text)
-        .spans(vec![Span::new(15, 24).bg(k.selection(), 1.0)]);
-    let button = row()
-        .h(26.0)
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .radius(7.0)
-        .craft_key(k.dark)
-        .outline(2.0, 2.0, i.accent)
-        .child(text("Reply").font(weight(ty::UI, 520.0)).color(i.text));
-    col()
-        .key("preview")
-        .w_full()
-        .padding(10.0)
-        .gap(2.0)
-        .radius(12.0)
-        .fill(card_fill(k.dark))
-        .border(1.0, i.rule)
-        .a11y_hidden()
-        .child(line(true, "Sasha Ellis", 600.0, "Sunday afternoon", "Mum says she can take Pip", Some(i.cursor)))
-        .child(line(false, "Marcus Bell", 460.0, "Lunch?", "Thai place or the ramen counter", None))
-        .child(row().w_full().h(38.0).px(10.0).gap(14.0).center_y().child(el().w(6.0)).child(button).child(picked))
-}
-
 // ---------------------------------------------------------------------------------------------
 // Section views
 
@@ -1042,9 +988,6 @@ fn appearance_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     let i = theme::ink(k.dark);
     let mut out = col().key("settings-appearance").w_full().gap(20.0);
 
-    // Miniature live preview
-    out = out.child(preview(k));
-
     // Theme & colors card
     let mut theme_rows = Vec::new();
     theme_rows.push(card_row(
@@ -1095,7 +1038,6 @@ fn appearance_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     out = out.child(group_card(k, "appearance-theme", Some("appearance-heading"), Some("Theme"), theme_rows));
 
     // Layout & motion card
-    use inbox_core::settings::OpenMotion;
     let layout_rows = vec![
         card_row(
             k,
@@ -1108,16 +1050,16 @@ fn appearance_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         sidebar_setting::<S>(k, mail.sidebar_docked(), content_w),
         card_row(
             k,
-            "opening",
-            crate::words::OPENING,
-            Some("Transition when opening and closing conversations."),
-            segments_w::<S, OpenMotion>(
+            "reduce-motion",
+            crate::words::REDUCE_MOTION,
+            Some("Minimize slide, fold, and fade transitions across the app."),
+            segments_w::<S, bool>(
                 k,
-                crate::words::OPENING,
-                &OpenMotion::ALL,
-                settings.open_motion,
-                OpenMotion::name,
-                Event::SetOpenMotion,
+                crate::words::REDUCE_MOTION,
+                &[false, true],
+                settings.reduce_motion,
+                |on| if on { "On" } else { "Off" },
+                Event::SetReduceMotion,
                 content_w,
             ),
             true,
@@ -3540,7 +3482,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Accent", subtitle: "Highlight color for unread and focus", keywords: "color colour blue indigo teal green amber rose violet", section: Section::Appearance, target_key: "accent" },
     SearchEntry { title: "Text size", subtitle: "Scale text and controls across the app", keywords: "font size zoom scale smaller larger", section: Section::Appearance, target_key: "text-size" },
     SearchEntry { title: "Sidebar", subtitle: "Drawer overlay or docked sidebar layout", keywords: "drawer docked navigation layout panel", section: Section::Appearance, target_key: "sidebar-setting" },
-    SearchEntry { title: "Opening", subtitle: "Instant cut or cross-fade when opening threads", keywords: "animation motion crossfade transition", section: Section::Appearance, target_key: "opening" },
+    SearchEntry { title: "Reduce motion", subtitle: "Minimize slide, fold, and fade transitions across the app", keywords: "animation motion reduce accessibility slide fold fade transition", section: Section::Appearance, target_key: "reduce-motion" },
     // Accounts
     SearchEntry { title: "Connected accounts", subtitle: "Manage Gmail, Outlook, iCloud, and IMAP accounts", keywords: "email account add remove sign in sync", section: Section::Accounts, target_key: "accounts-heading" },
     SearchEntry { title: "Addresses & signatures", subtitle: "Send-as aliases and email signatures", keywords: "signature alias identity from default", section: Section::Accounts, target_key: "signatures" },
@@ -4902,6 +4844,10 @@ mod tests {
 
         let reasoning_hits = search_matches("reasoning thinking", &all);
         assert!(reasoning_hits.iter().any(|e| e.target_key == "ai-triage-reasoning"));
+
+        let motion_hits = search_matches("reduce motion", &all);
+        assert!(motion_hits.iter().any(|e| e.target_key == "reduce-motion" && e.section == Section::Appearance));
+        assert_eq!(section_for_key("reduce-motion"), Section::Appearance);
     }
 
     #[test]

@@ -86,6 +86,14 @@ pub fn begin<S>(cx: &mut Cx<S>, dark: bool, theme: &ThemeId, accent: Accent, clo
     look
 }
 
+/// Applies the combined Reduce Motion preference (`setting` OR OS accessibility Reduce Motion
+/// OR headless `INBOX_REDUCE_MOTION=1`) to Rune's commit context and returns the resolved state.
+pub fn apply_reduce_motion<S>(cx: &mut Cx<S>, setting: bool) -> bool {
+    let reduced = setting || cx.system_reduced_motion() || reduce_motion_switch();
+    cx.reduced_motion(reduced);
+    reduced
+}
+
 fn reduce_motion_switch() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();

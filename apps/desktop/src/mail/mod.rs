@@ -672,8 +672,10 @@ pub enum Event {
     SetMorningBrief(bool),
     /// Settings › Inbox › Conversations: turns or classic.
     SetReaderStyle(inbox_core::settings::ReaderStyle),
-    /// Settings › Appearance › Opening a conversation: instant or crossfade.
+    /// Settings › Appearance › Opening a conversation: instant or crossfade (legacy).
     SetOpenMotion(inbox_core::settings::OpenMotion),
+    /// Settings › Appearance › Layout & motion: minimize slide, fold, and fade transitions.
+    SetReduceMotion(bool),
     /// Settings › Appearance › View: Zen or Split; the key and the band's button switch between
     /// them (mail/splitview.rs).
     SetViewLayout(inbox_core::settings::ViewLayout),
@@ -9745,6 +9747,10 @@ impl Mail {
             }
             Event::SetOpenMotion(motion) => {
                 self.settings.open_motion = motion;
+                self.look_changed(&mut fx);
+            }
+            Event::SetReduceMotion(on) => {
+                self.settings.reduce_motion = on;
                 self.look_changed(&mut fx);
             }
             Event::SetViewLayout(layout) => {

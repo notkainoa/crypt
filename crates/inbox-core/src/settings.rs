@@ -313,9 +313,12 @@ pub struct Settings {
     /// People's pictures from Gravatar (it's told whose mail is read); off by default.
     #[serde(default)]
     pub gravatar: bool,
-    /// How a conversation opens and closes: a cut (the default) or a cross-fade.
+    /// How a conversation opens and closes (kept for backward-compatible config deserialization).
     #[serde(default)]
     pub open_motion: OpenMotion,
+    /// Minimize slide, fold, and fade transitions across the app (combined with OS Reduce Motion).
+    #[serde(default)]
+    pub reduce_motion: bool,
     /// Automatically archive sign-in / 2FA code and magic-link emails once they expire; on by default.
     #[serde(default = "on", alias = "auto_archive_expired_signin")]
     pub auto_archive_signin_codes: bool,
@@ -533,6 +536,7 @@ impl Default for Settings {
             contact_pictures: false,
             gravatar: false,
             open_motion: OpenMotion::Instant,
+            reduce_motion: false,
             auto_archive_signin_codes: true,
             view_layout: ViewLayout::Zen,
             split_width: SPLIT_WIDTH,
@@ -586,6 +590,7 @@ impl Settings {
             && self.theme == ThemeId::default()
             && self.accent == theme_accent()
             && self.text_size == TextSize::default()
+            && !self.reduce_motion
             && self.changes.get(&self.preset).is_none_or(|c| c.density.is_none())
     }
 
@@ -610,6 +615,7 @@ impl Settings {
         self.theme = ThemeId::default();
         self.accent = theme_accent();
         self.text_size = TextSize::default();
+        self.reduce_motion = false;
         self.change(|c| c.density = None);
     }
 
@@ -683,6 +689,23 @@ mod aplos_tests {
             let decoded: Theme = serde_json::from_str(&encoded).expect("deserialize theme");
             assert_eq!(decoded, theme);
         }
+    }
+
+    #[test]
+    fn reduce_motion_defaults_off_and_preserves_legacy_open_motion_json() {
+        let legacy: Settings = serde_json::from_str(r#"{"version":1,"preset":"column","open_motion":"crossfade"}"#)
+            .expect("legacy open_motion parses cleanly");
+        assert!(!legacy.reduce_motion);
+        assert_eq!(legacy.open_motion, OpenMotion::Crossfade);
+        assert!(legacy.is_appearance_default());
+
+        let mut reduced: Settings = serde_json::from_str(r#"{"version":1,"preset":"column","reduce_motion":true}"#)
+            .expect("reduce_motion parses");
+        assert!(reduced.reduce_motion);
+        assert!(!reduced.is_appearance_default());
+        reduced.reset_appearance();
+        assert!(!reduced.reduce_motion);
+        assert!(reduced.is_appearance_default());
     }
 
     #[test]

@@ -11,8 +11,8 @@ use super::*;
 use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
-const KEYS: [&str; 26] = [
-    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "view_layout", "split_width",
+const KEYS: [&str; 27] = [
+    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "reduce_motion", "view_layout", "split_width",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -69,6 +69,7 @@ impl Known {
         values.insert("contact_pictures".to_owned(), json(settings.contact_pictures));
         values.insert("gravatar".to_owned(), json(settings.gravatar));
         values.insert("open_motion".to_owned(), json(settings.open_motion));
+        values.insert("reduce_motion".to_owned(), json(settings.reduce_motion));
         values.insert("view_layout".to_owned(), json(settings.view_layout));
         values.insert("split_width".to_owned(), json(settings.split_width));
         Known {
@@ -197,6 +198,13 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         && s.mail.settings().open_motion != v
     {
         s.send(Event::SetOpenMotion(v), tx);
+        changed = true;
+    }
+    if !holds("reduce_motion")
+        && let Some(v) = values.get("reduce_motion").and_then(Value::as_bool)
+        && s.mail.settings().reduce_motion != v
+    {
+        s.send(Event::SetReduceMotion(v), tx);
         changed = true;
     }
     if !holds("view_layout")

@@ -1529,8 +1529,8 @@ pub const ONLY_CONVERSATION: &str = "Only this conversation";
 // Updates and the beta: the app menu (title case there), the window's line and Settings.
 /// Settings › Inbox: the morning brief's line over the inbox ("Since last night: …").
 pub const MORNING_BRIEF: &str = "Morning brief";
-/// Settings › Appearance: how a conversation opens and closes (Instant, Crossfade).
-pub const OPENING: &str = "Opening a conversation";
+/// Settings › Appearance › Layout & motion: the app-wide Reduce motion toggle.
+pub const REDUCE_MOTION: &str = "Reduce motion";
 /// Settings › Appearance › View, and what its key, its button and ⌘K say.
 pub const VIEW: &str = "View";
 pub const TO_SPLIT: &str = "Switch to Split view";
