@@ -202,6 +202,27 @@ fn tones(theme: Theme, dark: bool) -> Tones {
         // grey (#808080) is raised to 4.5:1 on every fill words sit on.
         (Theme::OpenCode, false) => t([(0.951, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.992, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.495], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015),
         (Theme::OpenCode, true) => t([(0.138, 0.0, 0.0), (0.245, 0.0, 0.0)], (0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.265, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02),
+        // Paper: warm linen/cream paper light and warm espresso/charcoal dark with amber ink.
+        (Theme::Paper, false) => t([(0.935, 0.014, 82.0), (0.992, 0.006, 84.0)], (0.978, 0.011, 84.0), (0.962, 0.013, 82.0), (0.992, 0.006, 84.0), (0.014, 65.0), [0.22, 0.24, 0.44, 0.47], (0.22, 0.020, 62.0), (0.48, 0.125, 58.0), -0.02),
+        (Theme::Paper, true) => t([(0.155, 0.010, 58.0), (0.255, 0.013, 62.0)], (0.205, 0.012, 60.0), (0.165, 0.010, 58.0), (0.275, 0.014, 62.0), (0.012, 72.0), [0.955, 0.92, 0.80, 0.75], (0.98, 0.012, 80.0), (0.80, 0.125, 72.0), 0.02),
+        // Midnight: pure crisp monochrome light and true OLED pitch-black dark.
+        (Theme::Midnight, false) => t([(0.945, 0.0, 0.0), (1.0, 0.0, 0.0)], (1.0, 0.0, 0.0), (0.972, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.16, 0.19, 0.45, 0.49], (0.12, 0.0, 0.0), (0.22, 0.0, 0.0), -0.01),
+        (Theme::Midnight, true) => t([(0.0, 0.0, 0.0), (0.18, 0.0, 0.0)], (0.0, 0.0, 0.0), (0.11, 0.0, 0.0), (0.21, 0.0, 0.0), (0.0, 0.0), [0.97, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.94, 0.0, 0.0), 0.0),
+        // Catppuccin: Latte light and Mocha dark with Mauve accent.
+        (Theme::Catppuccin, false) => t([(0.933, 0.008, 264.0), (0.985, 0.004, 265.0)], (0.965, 0.007, 265.0), (0.942, 0.008, 265.0), (0.988, 0.004, 265.0), (0.022, 278.0), [0.24, 0.27, 0.44, 0.465], (0.26, 0.032, 276.0), (0.48, 0.20, 296.0), -0.025),
+        (Theme::Catppuccin, true) => t([(0.182, 0.018, 282.0), (0.318, 0.028, 282.0)], (0.242, 0.025, 282.0), (0.212, 0.022, 282.0), (0.340, 0.028, 282.0), (0.026, 272.0), [0.935, 0.90, 0.83, 0.79], (0.95, 0.025, 272.0), (0.79, 0.135, 298.0), 0.05),
+        // Nord: arctic Snow Storm light and frosty Polar Night dark with Frost teal accent.
+        (Theme::Nord, false) => t([(0.934, 0.010, 255.0), (0.988, 0.005, 255.0)], (0.968, 0.008, 255.0), (0.948, 0.010, 255.0), (0.990, 0.004, 255.0), (0.018, 258.0), [0.24, 0.27, 0.44, 0.468], (0.26, 0.024, 258.0), (0.465, 0.095, 215.0), -0.02),
+        (Theme::Nord, true) => t([(0.225, 0.018, 260.0), (0.340, 0.022, 260.0)], (0.285, 0.020, 260.0), (0.245, 0.018, 260.0), (0.358, 0.022, 260.0), (0.012, 252.0), [0.955, 0.925, 0.855, 0.815], (0.96, 0.014, 252.0), (0.80, 0.085, 214.0), 0.07),
+        // Rosé Pine: Dawn light and muted editorial dark with Rose accent.
+        (Theme::RosePine, false) => t([(0.935, 0.014, 58.0), (0.990, 0.007, 65.0)], (0.972, 0.010, 62.0), (0.952, 0.012, 58.0), (0.992, 0.006, 65.0), (0.026, 295.0), [0.24, 0.27, 0.44, 0.468], (0.28, 0.032, 295.0), (0.495, 0.145, 10.0), -0.02),
+        (Theme::RosePine, true) => t([(0.175, 0.024, 295.0), (0.275, 0.032, 295.0)], (0.215, 0.028, 295.0), (0.190, 0.025, 295.0), (0.300, 0.032, 295.0), (0.022, 290.0), [0.94, 0.905, 0.82, 0.77], (0.94, 0.024, 290.0), (0.82, 0.080, 18.0), 0.03),
+        // Tokyo Night: cool daylight light and deep navy dark with Indigo accent.
+        (Theme::TokyoNight, false) => t([(0.935, 0.012, 265.0), (0.990, 0.005, 265.0)], (0.970, 0.008, 265.0), (0.950, 0.011, 265.0), (0.992, 0.004, 265.0), (0.024, 268.0), [0.23, 0.26, 0.44, 0.468], (0.24, 0.035, 268.0), (0.48, 0.16, 264.0), -0.02),
+        (Theme::TokyoNight, true) => t([(0.195, 0.020, 274.0), (0.295, 0.028, 272.0)], (0.232, 0.024, 274.0), (0.205, 0.021, 274.0), (0.318, 0.030, 272.0), (0.028, 268.0), [0.935, 0.90, 0.825, 0.78], (0.94, 0.030, 268.0), (0.76, 0.135, 262.0), 0.04),
+        // Gruvbox: warm cream light and retro warm dark with Vermilion orange accent.
+        (Theme::Gruvbox, false) => t([(0.928, 0.026, 88.0), (0.986, 0.015, 92.0)], (0.970, 0.022, 92.0), (0.948, 0.024, 90.0), (0.988, 0.014, 92.0), (0.016, 60.0), [0.23, 0.26, 0.43, 0.458], (0.24, 0.022, 58.0), (0.48, 0.155, 42.0), -0.025),
+        (Theme::Gruvbox, true) => t([(0.210, 0.008, 70.0), (0.318, 0.011, 70.0)], (0.258, 0.009, 72.0), (0.225, 0.008, 70.0), (0.340, 0.012, 70.0), (0.024, 86.0), [0.94, 0.905, 0.84, 0.80], (0.95, 0.024, 86.0), (0.76, 0.165, 52.0), 0.05),
     }
 }
 
@@ -1148,4 +1169,89 @@ pub mod reading {
     pub const PARAGRAPH: f32 = 0.5;
     /// The page's margins either side of the text column, at least and at most.
     pub const MARGIN_MIN: f32 = 20.0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blend(top: Color, bottom: Color) -> Color {
+        use rune::color::{srgb_decode as dec, srgb_encode as enc};
+        let a = top.a.clamp(0.0, 1.0);
+        let mix = |t: f32, b: f32| dec(enc(t) * a + enc(b) * (1.0 - a));
+        Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a: 1.0 }
+    }
+
+    fn ratio(a: Color, b: Color) -> f32 {
+        let (x, y) = (a.luminance(), b.luminance());
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn all_nine_built_in_themes_meet_wcag_aa_contrast() {
+        assert_eq!(Theme::ALL.len(), 9);
+        let mut failures = Vec::new();
+        for theme in Theme::ALL {
+            for dark in [false, true] {
+                for contrast in [false, true] {
+                    let i = palette(Look {
+                        dark,
+                        theme: ThemeRef::built_in(theme),
+                        accent: theme.accent(),
+                        contrast,
+                        dates: (0, 0),
+                    });
+                    let mode = if dark { "dark" } else { "light" };
+                    let hc = if contrast { "+hc" } else { "" };
+                    let cursor = blend(i.list_cursor, i.page);
+                    let grounds = [
+                        ("canvas", i.canvas),
+                        ("page", i.page),
+                        ("sidebar", i.sidebar),
+                        ("float", i.float),
+                        ("raised", i.raised),
+                        ("key", blend(i.chosen, i.page)),
+                        ("well", blend(i.well, i.page)),
+                        ("list_cursor", cursor),
+                    ];
+                    let mut check = |what: &str, fg: Color, on: &str, bg: Color, need: f32| {
+                        let r = ratio(blend(fg, bg), bg);
+                        if r < need {
+                            failures.push(format!("{} ({mode}{hc}): {what} on {on} = {r:.2}:1 < {need:.1}:1", theme.name()));
+                        }
+                    };
+                    for (name, c) in [("text", i.text), ("body", i.body), ("muted", i.muted), ("faint", i.faint)] {
+                        for (on, g) in grounds {
+                            check(name, c, on, g, 4.5);
+                        }
+                    }
+                    check("text", i.text, "page", i.page, 7.0);
+                    check("body", i.body, "page", i.page, 7.0);
+                    check("accent", i.accent, "page", i.page, 4.5);
+                    check("accent", i.accent, "list_cursor", cursor, 3.0);
+                    check("on_primary", i.on_primary, "primary", blend(i.primary, i.page), 4.5);
+
+                    // Every selectable accent also holds AA on page and 3:1 as unread dot on list_cursor.
+                    for acc in Accent::ALL {
+                        let ia = palette(Look {
+                            dark,
+                            theme: ThemeRef::built_in(theme),
+                            accent: acc,
+                            contrast,
+                            dates: (0, 0),
+                        });
+                        let ra_page = ratio(blend(ia.accent, ia.page), ia.page);
+                        if ra_page < 4.5 {
+                            failures.push(format!("{} ({mode}{hc}): accent {} on page = {ra_page:.2}:1 < 4.5:1", theme.name(), acc.name()));
+                        }
+                        let ra_cur = ratio(blend(ia.accent, cursor), cursor);
+                        if ra_cur < 3.0 {
+                            failures.push(format!("{} ({mode}{hc}): accent {} on list_cursor = {ra_cur:.2}:1 < 3.0:1", theme.name(), acc.name()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "WCAG AA contrast failures:\n{}", failures.join("\n"));
+    }
 }

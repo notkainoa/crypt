@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::tools::{ok, refusal};
 
-const BAD_NAME: &str = "its name must be lowercase letters, digits and dashes, and not slate or opencode";
+const BAD_NAME: &str = "its name must be lowercase letters, digits and dashes, and not a built-in theme name";
 
 /// A user theme by its id: its file read and checked. The error is one line for the person.
 pub(super) fn load(folder: &Path, id: &str) -> Result<ThemeFile, String> {

@@ -118,16 +118,54 @@ pub enum Theme {
     #[default]
     #[serde(rename = "opencode")]
     OpenCode,
+    /// Warm linen/cream paper light and warm espresso/charcoal dark.
+    #[serde(rename = "paper")]
+    Paper,
+    /// Pure crisp monochrome light and true OLED pitch-black dark.
+    #[serde(rename = "midnight")]
+    Midnight,
+    /// Catppuccin Latte light and Catppuccin Mocha dark.
+    #[serde(rename = "catppuccin")]
+    Catppuccin,
+    /// Crisp arctic snow light and frosty Nord Polar Night dark.
+    #[serde(rename = "nord")]
+    Nord,
+    /// Rosé Pine Dawn light and muted Rosé Pine editorial dark.
+    #[serde(rename = "rose-pine")]
+    RosePine,
+    /// Cool daylight light and deep Tokyo Night navy dark.
+    #[serde(rename = "tokyo-night")]
+    TokyoNight,
+    /// Warm cream light and warm retro Gruvbox dark.
+    #[serde(rename = "gruvbox")]
+    Gruvbox,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 2] = [Theme::OpenCode, Theme::Slate];
+    pub const ALL: [Theme; 9] = [
+        Theme::OpenCode,
+        Theme::Slate,
+        Theme::Paper,
+        Theme::Midnight,
+        Theme::Catppuccin,
+        Theme::Nord,
+        Theme::RosePine,
+        Theme::TokyoNight,
+        Theme::Gruvbox,
+    ];
 
     /// Its id in settings, files and controls.
     pub fn id(self) -> &'static str {
         match self {
             Theme::Slate => "slate",
             Theme::OpenCode => "opencode",
+            Theme::Paper => "paper",
+            Theme::Midnight => "midnight",
+            Theme::Catppuccin => "catppuccin",
+            Theme::Nord => "nord",
+            Theme::RosePine => "rose-pine",
+            Theme::TokyoNight => "tokyo-night",
+            Theme::Gruvbox => "gruvbox",
         }
     }
 
@@ -139,6 +177,13 @@ impl Theme {
         match self {
             Theme::Slate => "Slate",
             Theme::OpenCode => "OpenCode",
+            Theme::Paper => "Paper",
+            Theme::Midnight => "Midnight",
+            Theme::Catppuccin => "Catppuccin",
+            Theme::Nord => "Nord",
+            Theme::RosePine => "Rosé Pine",
+            Theme::TokyoNight => "Tokyo Night",
+            Theme::Gruvbox => "Gruvbox",
         }
     }
 
@@ -146,6 +191,13 @@ impl Theme {
     pub fn accent(self) -> Accent {
         match self {
             Theme::Slate | Theme::OpenCode => Accent::Blue,
+            Theme::Paper => Accent::Amber,
+            Theme::Midnight => Accent::Ink,
+            Theme::Catppuccin => Accent::Violet,
+            Theme::Nord => Accent::Teal,
+            Theme::RosePine => Accent::Rose,
+            Theme::TokyoNight => Accent::Indigo,
+            Theme::Gruvbox => Accent::Vermilion,
         }
     }
 }
@@ -618,6 +670,19 @@ mod aplos_tests {
 
         let alias: Settings = serde_json::from_str(r#"{"version":1,"preset":"column","auto_archive_expired_signin":false}"#).expect("alias false");
         assert!(!alias.auto_archive_signin_codes && !alias.auto_archive_expired_signin());
+    }
+
+    #[test]
+    fn built_in_themes_round_trip_with_opencode_default() {
+        assert_eq!(Theme::default(), Theme::OpenCode);
+        assert_eq!(Theme::ALL.len(), 9);
+        for theme in Theme::ALL {
+            assert_eq!(Theme::from_id(theme.id()), Some(theme));
+            let encoded = serde_json::to_string(&theme).expect("serialize theme");
+            assert_eq!(encoded, format!("\"{}\"", theme.id()));
+            let decoded: Theme = serde_json::from_str(&encoded).expect("deserialize theme");
+            assert_eq!(decoded, theme);
+        }
     }
 
     #[test]
