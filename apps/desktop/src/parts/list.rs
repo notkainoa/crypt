@@ -62,7 +62,7 @@ pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
     // that the keys are on it.
     // A picked row has the calm fill (and a check where its dot was); the cursor's keeps its own.
     let picked = matches!(item, Some(Item::Thread(k)) if mail.is_picked(k));
-    match (under, mail.list_focused() && *mail.overlay() == Overlay::None && !mail.typing_search()) {
+    match (under, mail.list_focused() && *mail.overlay() == Overlay::None && (!mail.typing_search() || mail.pointed())) {
         (false, _) if picked => RowState::Selected,
         (false, _) => RowState::Rest,
         (true, true) => RowState::Focused,

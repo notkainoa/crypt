@@ -176,11 +176,11 @@ pub fn says(t: &Summary) -> bool {
         .is_some_and(|r| matches!(r.state, TriageState::Ready | TriageState::Seeded | TriageState::Stale))
 }
 
-/// Whether the list may say anything of the AI on this row: not a result of search (its words
-/// are marked), not a message that looks like someone it isn't, not while multi-picking, and not
-/// on touch (where rows are scrolled with a finger and acted on in the reader).
-fn eligible(mail: &Mail, t: &Summary, searching: bool) -> bool {
-    !searching && t.impostor.is_none() && !mail.picking() && !f::touch()
+/// Whether the list may say anything of the AI on this row: not a message that looks like
+/// someone it isn't, not while multi-picking, and not on touch (where rows are scrolled with a
+/// finger and acted on in the reader). Enabled in both main Inbox and Search results.
+fn eligible(mail: &Mail, t: &Summary, _searching: bool) -> bool {
+    t.impostor.is_none() && !mail.picking() && !f::touch()
 }
 
 /// Whether a row's ephemeral 2FA code or magic sign-in link is still fresh at `now_ms`.
@@ -1004,5 +1004,39 @@ mod tests {
         // On hover/selection: reveals secondary pill too (subject to tier width).
         let focused = full.for_state(RowState::Focused);
         assert!(focused.pills.iter().any(|p| p.id == "otp"));
+    }
+
+    #[test]
+    fn search_results_match_inbox_calm_by_default_pills() {
+        let now = 1_700_000_000_000_i64;
+        let mail = mail_at(now);
+        let look = default_look();
+
+        // Fresh 2FA code stays pinned at rest inside Search results (`searching = true`).
+        let mut copy = action("otp", ActionKind::CopyCode, ActionSlot::RowPrimary, "Copy 705218");
+        copy.code = Some("705218".into());
+        let code_row = summary_with_actions(
+            "search-otp",
+            "Your Kestrel Bank verification code",
+            "Code 705218 expires in 10 minutes.",
+            now - 3 * 60_000,
+            vec![copy],
+        );
+        let rest_code = plan(&mail, &code_row, look, true).for_state(RowState::Rest);
+        assert_eq!(rest_code.pills.len(), 1);
+        assert_eq!(rest_code.pills[0].id, "otp");
+
+        // Regular suggested action stays calm at rest and reveals on hover/selection in Search results.
+        let rsvp = action("rsvp", ActionKind::RsvpAccept, ActionSlot::RowPrimary, "Accept");
+        let rsvp_row = summary_with_actions(
+            "search-rsvp",
+            "Design review",
+            "Invite for Tuesday",
+            now - 60_000,
+            vec![rsvp],
+        );
+        let search_plan = plan(&mail, &rsvp_row, look, true);
+        assert!(search_plan.clone().for_state(RowState::Rest).is_empty());
+        assert_eq!(search_plan.for_state(RowState::Focused).pills.len(), 1);
     }
 }

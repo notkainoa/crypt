@@ -180,8 +180,9 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             divider_done = true;
             r = r.child(row().key("tabs-divider").px(DIVIDER_PAD).center().a11y_hidden().child(el().w(DIVIDER_W).h(DIVIDER_H).fill(i.rule)));
         }
-        // Writing a new message is on none of them.
-        let active = t.active && !mail.composing_new();
+        // Writing a new message or viewing in-card Search is on none of the tabs.
+        let in_search = mail.finder().is_some_and(|f| f.split.is_none());
+        let active = t.active && !mail.composing_new() && !in_search;
         let event = t.event.clone();
         let badge = tab_badge(&t);
         let is_needs_you = t.key == "split-needs_you";
@@ -1395,5 +1396,39 @@ mod tests {
 
         ai.progress = Some(inbox_api::TriageProgress { active: false, pending: 0, paused: false, total_count: 271, triaged_count: 257, untriaged_count: 14, ..Default::default() });
         assert!(matches!(sorting_words(&ai), Some((ref w, false, _)) if w == "14 untriaged"));
+    }
+
+    #[test]
+    fn search_screen_names_back_button_search_hovers_rows_and_exits_on_home_tab_click() {
+        let mut mail = Mail::new(
+            inbox_core::Settings::default(),
+            inbox_core::LocalClock::new(1_700_000_000_000, 0),
+            &std::collections::HashMap::new(),
+        );
+        let _ = mail.step(Event::SetTab(inbox_core::views::HOME_NEEDS_YOU), 0.0);
+        let _ = mail.step(Event::FindWith("invoice".to_owned()), 1.0);
+        assert!(mail.finder().is_some());
+
+        // 1. Reader back button label uses `mail.list_name()`, which must be "Search".
+        assert_eq!(mail.list_name(), "Search");
+
+        // 2. Hovering a Search result row highlights it with `RowState::Focused` even while the
+        //    search field has focus (`typing_search()`).
+        let item = crate::mail::Item::Thread(inbox_api::Key::new("acct", "t-1"));
+        let _ = mail.step(Event::Hover(item.clone(), [120.0, 220.0]), 2.0);
+        assert_eq!(crate::parts::list::state_of(&mail, Some(&item)), crate::parts::rows::RowState::Focused);
+
+        // 3. Opening a thread from Search keeps `list_name() == "Search"`, and `Event::Back`
+        //    returns cleanly to Search results.
+        let _ = mail.step(Event::Activate(item), 3.0);
+        assert!(mail.open_key().is_some());
+        assert_eq!(mail.list_name(), "Search");
+        let _ = mail.step(Event::Back, 4.0);
+        assert!(mail.open_key().is_none());
+        assert!(mail.finder().is_some());
+
+        // 4. Clicking even the previously active Home tab exits Search cleanly.
+        let _ = mail.step(Event::SetTab(inbox_core::views::HOME_NEEDS_YOU), 5.0);
+        assert!(mail.finder().is_none());
     }
 }

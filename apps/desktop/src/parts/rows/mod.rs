@@ -144,12 +144,13 @@ pub enum Lead<'a> {
 }
 
 /// The summary a row may say: the engine decided it (or kept it as it was while it decides
-/// again), the person has row summaries on, and nothing doubts it: not a result of search (the
-/// words matched are the row's own), not a message that looks like someone it isn't, not Sent.
+/// again), the person has row summaries on, and nothing doubts it: not a message that looks like
+/// someone it isn't, not Sent. Search results also show 1-line AI summaries when available,
+/// falling back to subject/snippet only when no summary exists.
 /// Pending, failed, absent or off: nothing, and the row is exactly what it was. Never a
 /// placeholder, a shimmer or an error.
-pub fn summary_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, searching: bool) -> Option<&'a str> {
-    if searching || s.impostor.is_some() || mail.in_sent() || !mail.settings().ai_row_summaries || !action_pill::says(s) {
+pub fn summary_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, _searching: bool) -> Option<&'a str> {
+    if s.impostor.is_some() || mail.in_sent() || !mail.settings().ai_row_summaries || !action_pill::says(s) {
         return None;
     }
     s.triage.as_ref()?.short_summary.as_deref().map(str::trim).filter(|w| !w.is_empty())
@@ -157,8 +158,8 @@ pub fn summary_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, searching: bool)
 
 /// A row's lead (`summary_of`): whenever `ai_row_summaries` is enabled and a triaged row has a
 /// verified non-empty one-line summary, ALWAYS lead with `Lead::Summary(words)` regardless of
-/// `Treatment` (`Full`, `Hidden`, `Brief`, `Line`). Falls back to `Lead::Subject` only for
-/// untriaged, search, sent, or impostor rows, or when `ai_row_summaries` is off.
+/// `Treatment` (`Full`, `Hidden`, `Brief`, `Line`), including in Search results. Falls back to
+/// `Lead::Subject` only for untriaged, sent, or impostor rows, or when `ai_row_summaries` is off.
 pub fn lead_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, searching: bool) -> Lead<'a> {
     match summary_of(mail, s, searching) {
         Some(words) => Lead::Summary(words),
@@ -436,9 +437,9 @@ mod tests {
             );
         }
 
-        // Search results and impostors fall back to Subject.
+        // Search results also show the 1-line AI summary when available; impostors fall back to Subject.
         let s = summary_with_treatment(inbox_api::Treatment::Full, Some("Invoice $42.10 due Friday"));
-        assert_eq!(lead_of(&mail, &s, true), Lead::Subject { summary: None });
+        assert_eq!(lead_of(&mail, &s, true), Lead::Summary("Invoice $42.10 due Friday"));
 
         let mut impostor = s.clone();
         impostor.impostor = Some(inbox_api::Impostor::Lookalike {

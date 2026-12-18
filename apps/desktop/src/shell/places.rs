@@ -152,9 +152,9 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
         .role("button")
         .label(tip.clone())
         .help(tooltip::unless_touch(tip))
-        .size(30.0, 30.0)
+        .size(f::target(), f::target())
         .center()
-        .radius(7.0)
+        .radius(8.0)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)
@@ -163,7 +163,7 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .on_key(crate::app::search_cycle)
-        .child(icon(&icons::SLIDERS, 15.0).color(if on > 0 { i.accent } else { i.muted }).group_color(i.text).a11y_hidden())
+        .child(icon(&icons::SLIDERS, 16.0).color(if on > 0 { i.accent } else { i.muted }).group_color(i.text).a11y_hidden())
         .children((on > 0).then(|| {
             el()
                 .size(5.0, 5.0)
@@ -231,10 +231,14 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     }
     let look = list::look(mail);
     let q = f.query.trim();
-    let left_pad = (f::dot_x() - 10.0).max(16.0);
-    let right_pad = f::end().max(16.0);
+    // Completely symmetric top / left / right inset for the in-card search header row so the
+    // right-aligned Filter icon mirrors the search pill's left edge and aligns crisply with row
+    // timestamps below.
+    let card_pad = 16.0;
+    let left_pad = card_pad;
+    let right_pad = card_pad;
     let line = |key: &str, words: String, color: rune::Color| row().key(key.to_owned()).w_full().min_h(28.0).pl(left_pad).pr(right_pad).center_y().child(text(words).font(ty::UI).color(color).wrap()).role("status");
-    let mut head = col().key("find-head").w_full().pb(4.0).gap(2.0);
+    let mut head = col().key("find-head").w_full().pb(2.0).gap(2.0);
     let mut empty: Option<El> = None;
 
     // Compact in-card search input matching the sleek `Ask` bar look, with the Filter button
@@ -246,7 +250,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             .label("Close search")
             .help(tooltip::unless_touch(tooltip::with_keys("Close search", ["Esc"])))
             .shortcut_hint("Esc".to_owned())
-            .size(26.0, 26.0)
+            .size(24.0, 24.0)
             .center()
             .radius(6.0)
             .focusable(true)
@@ -266,7 +270,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             .max_w(340.0)
             .min_w(140.0)
             .shrink()
-            .h(f::target().max(34.0))
+            .h(f::target())
             .pl(10.0)
             .pr(4.0)
             .gap(6.0)
@@ -281,10 +285,9 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         row()
             .key("find-card-bar")
             .w_full()
-            .pt(12.0)
-            .pb(4.0)
-            .pl(left_pad)
-            .pr(right_pad)
+            .pt(card_pad)
+            .pb(6.0)
+            .px(card_pad)
             .gap(10.0)
             .center_y()
             .justify_between()
@@ -484,7 +487,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     Some(crate::mail::FoundRow::Heading(words)) if split => return crate::parts::rows::column::header_row(&kit, words, n == 0, look.density),
                     Some(crate::mail::FoundRow::Heading(words)) => {
                         let ink = theme::ink(kit.dark);
-                        return row().h(44.0).pl(f::text_x()).items_end().pb(6.0).child(text(words.clone()).font(weight(ty::HEADING, 450.0)).color(ink.muted).a11y_hidden()).role("heading").label(words.clone());
+                        return row().h(34.0).pl(f::text_x()).items_end().pb(6.0).child(text(words.clone()).font(weight(ty::HEADING, 450.0)).color(ink.muted).a11y_hidden()).role("heading").label(words.clone());
                     }
                     None => return el(),
                 };
@@ -518,10 +521,41 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                         ^ (hit.matches.preview.first().map_or(0, |r| r.0 ^ (r.1 << 8)) << 24)
                 };
                 let answered = mail.finder().map_or("", |f| f.answered.as_str());
-                rune::memo(row_key, (facts, state, look, style, mail.picking(), mail.directory().row_meta_rev, room, match_sig, answered), || {
-                    crate::parts::rows::column::thread_row_marked::<App>(&kit, mail, t, look, state, marks)
-                })
-                    .focus_selected(selected)
+                let signin = mail.signin_row_state(&t.key);
+                let triage = (
+                    crate::parts::rows::action_pill::stamp(t),
+                    crate::parts::rows::action_pill::gate(mail, t),
+                    crate::parts::rows::action_pill::tier(look),
+                );
+                let mut row_el = rune::memo(
+                    row_key,
+                    (facts, state, look, style, mail.picking(), mail.directory().row_meta_rev, room, match_sig, answered, signin, triage),
+                    || crate::parts::rows::column::thread_row_marked::<App>(&kit, mail, t, look, state, marks),
+                )
+                    .focus_selected(selected);
+                if !inbox_html_rune::touch() {
+                    let under = item.clone();
+                    row_el = row_el.on_pointer_move_local(move |s: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
+                        let at = [p.window_x, p.window_y];
+                        if s.mail().hover_at() == Some(at) {
+                            tx.live_only();
+                            return;
+                        }
+                        let before = {
+                            let m = s.mail();
+                            (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
+                        };
+                        s.send(Event::Hover(under.clone(), at), tx);
+                        let after = {
+                            let m = s.mail();
+                            (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
+                        };
+                        if before == after {
+                            tx.live_only();
+                        }
+                    });
+                }
+                row_el
                     .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                         let m = tx.mods();
                         let event = match &open {
@@ -537,7 +571,19 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     })
             },
         )
-        .virtual_rows_version((f.answered.clone(), n, mail.revisions().list, theme::look(), look, format!("{:?}{}", mail.cursor(), mail.typing_search()), mail.list_focused(), mail.pick_rev()))
+        .virtual_rows_version((
+            f.answered.clone(),
+            n,
+            mail.revisions().list,
+            theme::look(),
+            look,
+            format!("{:?}{}", mail.cursor(), mail.typing_search()),
+            mail.list_focused(),
+            mail.cursor_shown(),
+            mail.keys_driving(),
+            mail.pointed(),
+            mail.pick_rev(),
+        ))
         .on_visible_rows(move |s: &mut App, r: std::ops::Range<usize>| {
             if r.end + 20 >= seen_of.len() {
                 s.send_quiet(Event::FindMore);
@@ -547,7 +593,23 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     // The results take the keys (Down from the field) here: the inbox under them is inert and
     // can't. Not a "find-" key, which holder() reads as the search field's own controls.
     let body = col().key("find-list").w_full().pt(if split { 4.0 } else { 0.0 }).pb(64.0).child(col().key(RESULTS_KEY).role("listbox").label("Search results").active_descendant(mail.cursor().map(|c| crate::mail::item_key(&c)).unwrap_or_default()).focusable(true).no_focus_ring().on_key(super::splits::tab_keys).w_full().child(col().key("find-rows").w_full().child(rows)));
-    let scroll = col().key("find-scroll").label("Results").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_margin(list::margin(look, "find-scroll")).items_center().child(body);
+    let scroll = col()
+        .key("find-scroll")
+        .label("Results")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .on_hover_change(|s: &mut App, inside: bool, tx: &mut Tx| {
+            if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
+                s.send(Event::Unhover, tx);
+            } else {
+                tx.live_only();
+            }
+        })
+        .scroll_margin(list::margin(look, "find-scroll"))
+        .items_center()
+        .child(body);
     // Whole the frame it opens, its results landing at once as they're typed for, and gone the
     // frame it closes, onto the list as it was (nothing of it fading over the list).
     let layer = col().key("find-layer").absolute(0.0, 0.0).w_full().h_full().fill(i.page).transition(rune::Transition::none()).instant_changes().children((!split).then(|| col().w_full().items_center().child(head)));

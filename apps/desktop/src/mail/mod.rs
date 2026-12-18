@@ -4078,8 +4078,11 @@ impl Mail {
         if active.is_none() || self.list.sections.iter().all(|s| s.count.total == 0) { Vec::new() } else { self.list.sections.iter().filter(shown).map(of).collect() }
     }
 
-    /// The name of the list on screen: the split's, or the place's.
+    /// The name of the list on screen: Search while searching, the split's, or the place's.
     pub fn list_name(&self) -> String {
+        if self.finder.as_ref().is_some_and(|f| f.split.is_none()) {
+            return "Search".to_owned();
+        }
         if let Some(s) = self.split_shown() {
             return s.name.clone();
         }
@@ -9971,6 +9974,11 @@ impl Mail {
                 if target != self.route {
                     self.landing = Some(Landing::First);
                     self.go_to(target, &mut fx);
+                } else if self.finder.as_ref().is_some_and(|f| f.split.is_none()) {
+                    if (self.open_key().is_some() || self.composing_new() || self.sched_open()) && !self.place_pending() {
+                        self.dismiss_reading();
+                    }
+                    self.close_finder(&mut fx);
                 } else if (self.composing_new() || self.sched_open()) && !self.place_pending() {
                     self.dismiss_reading();
                 }
@@ -10162,6 +10170,9 @@ impl Mail {
                 } else {
                     // The place on screen chosen again: back to its list, as its tab does.
                     self.browse_leave();
+                    if self.finder.as_ref().is_some_and(|f| f.split.is_none()) {
+                        self.close_finder(&mut fx);
+                    }
                     if (self.reply == Reply::Closed || self.composing_new()) && !self.place_pending() {
                         self.dismiss_reading();
                         self.split_put_away();
@@ -13541,6 +13552,10 @@ impl Mail {
     /// whatever I'm hovering over"). Either way the keys act on that row.
     pub fn cursor_shown(&self) -> bool {
         self.keys_driving || self.pointed
+    }
+
+    pub fn pointed(&self) -> bool {
+        self.pointed
     }
 
     /// The cursor was put where it is by the app (the first row of a list that came up with
