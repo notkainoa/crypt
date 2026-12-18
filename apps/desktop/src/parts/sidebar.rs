@@ -1430,7 +1430,11 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 .justify_end()
                 .window_drag()
                 .child(bare_button::<S>(k, "nav-search", &glyphs::SEARCH, "Search", tooltip::with_keys("Search", keys::primary('k')), &keys::primary('k'), Event::OpenUnifiedSearch))
-                .children(can_compose(mail).then(|| bare_button::<S>(k, "nav-compose", &icons::COMPOSE, "New message", tooltip::keys(["C"]), &["C"], Event::Compose(crate::compose::Mode::New)))),
+                .children(can_compose(mail).then(|| {
+                    let hk = crate::keybindings::primary_key("compose", inbox_core::Hotkey::plain(inbox_core::Key::Char('c')));
+                    let caps = keys::keycaps(&hk);
+                    bare_button::<S>(k, "nav-compose", &icons::COMPOSE, "Compose", tooltip::with_hotkey("Compose", &hk), &caps, Event::Compose(crate::compose::Mode::New))
+                })),
         )
         .child(
             col()

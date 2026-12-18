@@ -1129,7 +1129,7 @@ pub(crate) fn unified_search(
     clock: LocalClock,
     revision: u64,
 ) -> Result<SearchPage, Fault> {
-    let limit = limit.clamp(1, 50);
+    let limit = limit.clamp(1, 200);
     let mut page = search_page(st, snaps, cache, query, "@live", limit, None, clock, revision)?;
     page.next = None;
     if page.hits.len() < limit {

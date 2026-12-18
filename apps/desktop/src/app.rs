@@ -6474,6 +6474,7 @@ impl App {
         {
             crate::parts::unified_sidebar::begin_slide(false, tx.clock());
             self.mail.unified_chat.open = false;
+            self.mail.unified_chat.history_open = false;
             self.mail.unified_chat.rev += 1;
             self.unified_chat.focused = false;
             self.unified_search.focused = false;
@@ -6721,6 +6722,11 @@ impl crate::parts::unified_sidebar::UnifiedHost for App {
         self.mail.ai.ask(req);
         self.pump();
         tx.wake_at(tx.clock());
+    }
+
+    fn unified_ask_quiet(&mut self, req: crate::mail::ai_state::AiReq) {
+        self.mail.ai.ask(req);
+        self.pump();
     }
     fn unified_open_search(&mut self, query: String, focus_search: bool, tx: &mut Tx) {
         let trimmed = query.trim().to_owned();
@@ -7006,9 +7012,10 @@ impl App {
                 let top_key = matched.first().map(|m| m.row_key.as_str());
                 self.mail.unified_chat.set_query(q.clone(), has_strong, false, top_key);
                 if !trimmed.is_empty() && !trimmed.starts_with('>') {
+                    let limit = self.mail.unified_chat.search_limit.max(crate::parts::unified_sidebar::UNIFIED_SEARCH_INITIAL_LIMIT);
                     self.mail.ai.ask(crate::mail::ai_state::AiReq::UnifiedSearch {
                         query: trimmed.to_owned(),
-                        limit: 8,
+                        limit,
                     });
                     self.pump();
                 }

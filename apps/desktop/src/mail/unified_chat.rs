@@ -268,6 +268,8 @@ pub struct UnifiedSidebarState {
     pub queued_followup: Option<String>,
     pub recent_searches: Vec<String>,
     pub sessions: Vec<AiChatSession>,
+    /// Current pagination limit for live `Matching mail` search results in the Ask sidebar.
+    pub search_limit: usize,
     /// Monotonic revision bumped on every mutation for memo invalidation.
     pub rev: u64,
 }
@@ -302,6 +304,7 @@ impl Default for UnifiedSidebarState {
             queued_followup: None,
             recent_searches: Vec::new(),
             sessions: Vec::new(),
+            search_limit: 24,
             rev: 0,
         }
     }
@@ -437,6 +440,52 @@ impl UnifiedSidebarState {
         self.rev += 1;
     }
 
+    /// Cancels any active streaming run, clears the active chat session & draft, and returns to
+    /// the default `Ask` screen (`SidebarMode::SearchAndCommands`, Mode A) so the next Ask
+    /// submission cleanly starts a brand-new chat session.
+    pub fn reset_to_ask(&mut self, open_thread: Option<Key>) -> Option<String> {
+        let cancelled = self.cancel_active_run();
+        self.open = true;
+        self.mode = SidebarMode::SearchAndCommands;
+        self.active_session_id = None;
+        self.messages.clear();
+        self.clear_stream_buffers();
+        self.chat_draft.clear();
+        self.query.clear();
+        self.search_limit = 24;
+        self.active_row_key = None;
+        self.user_moved = false;
+        self.history_open = false;
+        self.confirming_proposal_id = None;
+        self.queued_followup = None;
+        self.scope = match open_thread {
+            Some(k) => AiChatScope::PinnedThread(k),
+            None => AiChatScope::AllMail,
+        };
+        self.scope_suggestion = None;
+        self.rev += 1;
+        cancelled
+    }
+
+    /// Toggles the floating Chat History popover in `SidebarMode::AiChat`; returns the new open state.
+    pub fn toggle_history(&mut self) -> bool {
+        if self.mode != SidebarMode::AiChat {
+            self.history_open = false;
+        } else {
+            self.history_open = !self.history_open;
+        }
+        self.rev += 1;
+        self.history_open
+    }
+
+    /// Closes the floating Chat History popover if open.
+    pub fn close_history(&mut self) {
+        if self.history_open {
+            self.history_open = false;
+            self.rev += 1;
+        }
+    }
+
     /// Loads a persisted chat session's messages into the active view.
     pub fn load_session(&mut self, session_id: String, messages: Vec<AiChatMessage>) {
         self.active_session_id = Some(session_id.clone());
@@ -506,6 +555,9 @@ impl UnifiedSidebarState {
         zero_local_hits: bool,
         top_command_key: Option<&str>,
     ) {
+        if self.query.trim() != query.trim() {
+            self.search_limit = 24;
+        }
         self.query = query;
         self.user_moved = false;
         let intent = classify_query(&self.query, has_strong_command_match, zero_local_hits);
@@ -1185,5 +1237,77 @@ mod tests {
         assert!(st.messages.is_empty());
         assert!(!st.is_streaming());
         assert_eq!(st.mode, SidebarMode::SearchAndCommands);
+    }
+
+    #[test]
+    fn reset_to_ask_cancels_stream_returns_to_mode_a_and_starts_fresh_session() {
+        let mut st = UnifiedSidebarState::default();
+        st.open_chat(None);
+        let _req1 = st.begin_user_turn("First question".into(), 1000);
+        st.mark_run_started("run-1".into(), "sess-1".into());
+        st.apply_chat_event("run-1", &AiChatEvent::Token { seq: 0, text: "Partial".into() });
+        st.chat_draft = "Draft".into();
+        st.queued_followup = Some("Queued".into());
+        st.history_open = true;
+
+        // Clicking `+` cancels active run, clears session, and transitions to default Ask (Mode A).
+        let cancelled = st.reset_to_ask(None);
+        assert_eq!(cancelled.as_deref(), Some("run-1"));
+        assert!(st.open);
+        assert_eq!(st.mode, SidebarMode::SearchAndCommands);
+        assert!(st.active_session_id.is_none());
+        assert!(st.messages.is_empty());
+        assert!(st.chat_draft.is_empty());
+        assert!(st.query.is_empty());
+        assert!(st.queued_followup.is_none());
+        assert!(!st.history_open);
+        assert!(!st.is_streaming());
+        assert!(!st.has_chat_history());
+        // Late tokens from cancelled run are still rejected.
+        assert!(!st.apply_chat_event("run-1", &AiChatEvent::Token { seq: 1, text: "stale".into() }));
+
+        // Submitting a new query from Mode A cleanly creates a fresh chat (`session_id: None`).
+        let req2 = st.begin_user_turn("Fresh question".into(), 2000);
+        assert_eq!(req2.session_id, None);
+        assert_eq!(req2.text, "Fresh question");
+        assert_eq!(st.mode, SidebarMode::AiChat);
+        assert_eq!(st.messages.len(), 1);
+    }
+
+    #[test]
+    fn history_popover_toggles_and_dismisses_on_escape_or_session_pick() {
+        let mut st = UnifiedSidebarState::default();
+        st.sessions = vec![AiChatSession {
+            id: "sess-1".into(),
+            title: "when is my united flight".into(),
+            preview: "Your next United flight is UA 5...".into(),
+            created_ms: 1000,
+            updated_ms: 2000,
+            message_count: 2,
+            scope: AiChatScope::AllMail,
+        }];
+        st.open_chat(None);
+        assert!(!st.history_open);
+
+        // Toggle open & closed in AiChat mode.
+        assert!(st.toggle_history());
+        assert!(st.history_open);
+        assert!(!st.toggle_history());
+        assert!(!st.history_open);
+
+        // Esc dismisses open history popover without cancelling or leaving chat.
+        assert!(st.toggle_history());
+        assert_eq!(st.handle_escape(), EscOutcome::DismissedPopover);
+        assert!(!st.history_open);
+        assert_eq!(st.mode, SidebarMode::AiChat);
+        assert!(st.open);
+
+        // Selecting a session from history switches to it and closes the popover.
+        assert!(st.toggle_history());
+        assert!(st.history_open);
+        let _ = st.reopen_session("sess-1".into());
+        assert!(!st.history_open);
+        assert_eq!(st.active_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(st.mode, SidebarMode::AiChat);
     }
 }

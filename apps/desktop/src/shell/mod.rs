@@ -121,6 +121,7 @@ pub fn mount_trailing_sidebar(
                 .on_press_tx(|s: &mut App, tx: &mut Tx| {
                     crate::parts::unified_sidebar::begin_slide(false, tx.clock());
                     s.mail.unified_chat.open = false;
+                    s.mail.unified_chat.history_open = false;
                     s.mail.unified_chat.rev += 1;
                     tx.focus(crate::parts::list::KEY, false);
                 })
@@ -281,6 +282,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         )
     });
     let body = mount_trailing_sidebar(body, trailing_panel, trailing_layout, unified_slide_t, dark, &mut layer);
+    if unified_visible {
+        layer.extend(crate::parts::unified_sidebar::history_popover::<App>(
+            &k,
+            mail,
+            &mail.unified_chat,
+            trailing_layout.sidebar_w,
+        ));
+    }
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
     crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.

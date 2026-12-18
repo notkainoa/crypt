@@ -46,11 +46,17 @@ pub const SEARCH_SCROLL_KEY: &str = "unified-search-scroll";
 pub const CHAT_SCROLL_KEY: &str = "unified-chat-scroll";
 /// Left-edge resize handle key.
 pub const RESIZE_KEY: &str = "unified-resize";
+/// Chat header History (`≡`) button key — anchor for the floating Chat History popover.
+pub const HISTORY_BTN_KEY: &str = "unified-chat-recent";
+/// Floating Chat History popover container key.
+pub const HISTORY_POPOVER_KEY: &str = "unified-chat-history-popover";
 
 const HYBRID_CMD_LIMIT: usize = 5;
 const COMMANDS_ONLY_LIMIT: usize = 12;
-const HYBRID_MAIL_LIMIT: usize = 6;
-const UNIFIED_SEARCH_LIMIT: usize = 8;
+/// Initial number of matching emails requested for live Ask sidebar typing results.
+pub const UNIFIED_SEARCH_INITIAL_LIMIT: usize = 24;
+const UNIFIED_SEARCH_STEP: usize = 24;
+const UNIFIED_SEARCH_MAX_LIMIT: usize = 200;
 const EMPTY_RECENT_CHATS_LIMIT: usize = 6;
 const EMPTY_LAST_SEARCHED_LIMIT: usize = 6;
 const LAST_SEARCHED_AVATAR_PT: f32 = 28.0;
@@ -140,6 +146,8 @@ pub trait UnifiedHost: Host {
     fn unified_chat_edit(&mut self) -> &mut TextEdit;
     /// Enqueues an `AiReq` on `Mail::ai` and triggers `pump()`.
     fn unified_ask(&mut self, req: AiReq, tx: &mut Tx);
+    /// Enqueues an `AiReq` from callbacks without a `Tx` (e.g. `on_visible_rows` pagination).
+    fn unified_ask_quiet(&mut self, req: AiReq);
     /// Opens the in-card Search view pre-filled with `query`; when `focus_search == false`,
     /// keeps keyboard focus in the Ask sidebar chat input.
     fn unified_open_search(&mut self, query: String, focus_search: bool, tx: &mut Tx);
@@ -513,6 +521,66 @@ fn dispatch_escape<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
 // Small UI primitives
 // ---------------------------------------------------------------------------------------------
 
+fn start_new_ask<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
+    let open = s.mail().shown_key().cloned();
+    if let Some(run_id) = s.unified_mut().reset_to_ask(open) {
+        s.unified_ask(AiReq::ChatCancel { run_id }, tx);
+    }
+    *s.unified_chat_edit() = TextEdit::new("");
+    *s.unified_search_edit() = TextEdit::new("");
+    s.unified_search_edit().focused = true;
+    s.unified_ask(AiReq::ChatSessions, tx);
+    tx.focus_when_shown(SEARCH_INPUT_KEY, false);
+}
+
+fn close_sidebar<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
+    begin_slide(false, tx.clock());
+    let st = s.unified_mut();
+    st.open = false;
+    st.history_open = false;
+    st.rev += 1;
+    tx.focus(crate::parts::list::KEY, false);
+}
+
+fn header_icon_btn<S: UnifiedHost>(
+    k: &Kit,
+    key: &str,
+    glyph: &'static rune::Icon,
+    label: &str,
+    active: bool,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let i = theme::ink(k.dark);
+    let side = theme::frame::target();
+    let mut b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .help(crate::parts::tooltip::unless_touch(label.to_owned()))
+        .size(side, side)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(
+            icon(glyph, 16.0)
+                .color(if active { i.text } else { i.muted })
+                .group_color(i.text)
+                .a11y_hidden(),
+        )
+        .on_press_tx(on_press);
+    if active {
+        b = b.fill(i.hover).expanded(true);
+        k.interactive_with(theme::craft::press(b), rune::Color::TRANSPARENT, i.pressed)
+    } else {
+        b = b.hover(i.hover).press(i.pressed);
+        k.interactive(theme::craft::press(b))
+    }
+}
+
 fn icon_btn<S: UnifiedHost>(
     k: &Kit,
     key: &str,
@@ -525,7 +593,7 @@ fn icon_btn<S: UnifiedHost>(
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .help(label.to_owned())
+        .help(crate::parts::tooltip::unless_touch(label.to_owned()))
         .size(28.0, 28.0)
         .center()
         .radius(7.0)
@@ -716,7 +784,7 @@ fn search_header<S: UnifiedHost>(
                 s.unified_ask(
                     AiReq::UnifiedSearch {
                         query: trimmed,
-                        limit: UNIFIED_SEARCH_LIMIT,
+                        limit: UNIFIED_SEARCH_INITIAL_LIMIT,
                     },
                     tx,
                 );
@@ -780,13 +848,13 @@ fn search_header<S: UnifiedHost>(
             }
         });
 
-    let trailing_action = if has_query {
+    let clear_action = has_query.then(|| {
         let btn = row()
             .key("unified-search-clear")
             .role("button")
             .label("Clear search")
-            .help("Clear search")
-            .size(26.0, 26.0)
+            .help(crate::parts::tooltip::unless_touch("Clear search".to_owned()))
+            .size(24.0, 24.0)
             .center()
             .radius(6.0)
             .focusable(true)
@@ -803,45 +871,23 @@ fn search_header<S: UnifiedHost>(
                 tx.focus(SEARCH_INPUT_KEY, true);
             });
         k.interactive(btn)
-    } else {
-        let btn = row()
-            .key("unified-close")
-            .role("button")
-            .label("Close sidebar")
-            .help("Close sidebar")
-            .size(26.0, 26.0)
-            .center()
-            .radius(6.0)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover(i.hover)
-            .press(i.pressed)
-            .hover_group()
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(icon(&icons::CLOSE, 13.0).color(i.faint).group_color(i.text).a11y_hidden())
-            .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                begin_slide(false, tx.clock());
-                s.unified_mut().open = false;
-                s.unified_mut().rev += 1;
-                tx.focus(crate::parts::list::KEY, false);
-            });
-        k.interactive(btn)
-    };
+    });
+
+    let close_btn = header_icon_btn::<S>(k, "unified-close", &icons::CLOSE, "Close", false, close_sidebar::<S>);
 
     let well = theme::craft::well(
         row()
             .key("unified-search-well")
             .grow(1.0)
             .min_w(0.0)
-            .h(34.0)
+            .h(theme::frame::target())
             .pl(12.0)
-            .pr(6.0)
+            .pr(if has_query { 4.0 } else { 10.0 })
             .gap(6.0)
             .center_y()
             .radius(theme::craft::WELL)
             .child(input)
-            .child(trailing_action),
+            .children(clear_action),
         k.dark,
     );
 
@@ -849,9 +895,12 @@ fn search_header<S: UnifiedHost>(
         .key("unified-header-search")
         .w_full()
         .h(head_h.max(46.0))
-        .px(12.0)
+        .pl(12.0)
+        .pr(10.0)
+        .gap(6.0)
         .center_y()
         .child(well)
+        .child(close_btn)
 }
 
 /// State 1: Clean two-section empty state (`Recent chats` + `Last searched`).
@@ -1305,125 +1354,146 @@ fn hybrid_body<S: UnifiedHost>(
         }
     }
 
-    // Live Matching Emails section (from `mail.ai.search`)
+    // Live Matching Emails section (from `mail.ai.search`), scrolling continuously via virtual_rows.
     if !commands_only {
         if !mail_hits.is_empty() {
-            let show_all_hdr = (total_hits > mail_hits.len()).then(|| {
-                let q_all = q.to_owned();
-                let link_btn = row()
-                    .key("unified-mail-show-all-hdr")
-                    .role("button")
-                    .label("Show all matching emails")
-                    .px(6.0)
-                    .h(22.0)
-                    .center_y()
-                    .radius(5.0)
-                    .hover(i.hover)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(text(format!("Show all {total_hits}")).font(ty::META).color(i.accent).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        s.unified_mut().record_search(&q_all);
-                        s.send(Event::FindWith(q_all.clone()), tx);
-                    });
-                k.interactive(link_btn)
-            });
-            out = out.child(section_heading(
-                k,
-                "unified-sec-mail",
-                &format!("Matching mail · {total_hits}"),
-                show_all_hdr,
-            ));
+            out = out.child(section_heading(k, "unified-sec-mail", "Matching mail", None));
 
-            for hit in mail_hits {
-                let rk = email_row_key(&hit.row.key);
-                let active = active_key == Some(rk.as_str());
-                let sender = if !hit.row.lead.is_empty() {
-                    hit.row.lead.clone()
-                } else {
-                    hit.row.facts.sender.clone()
-                };
-                let subject = crate::words::subject(&hit.row.facts.subject);
-                let date = mail.clock().list_date(hit.row.facts.date);
-                let snippet = hit
-                    .row
-                    .triage
-                    .as_ref()
-                    .and_then(|t| t.short_summary.clone())
-                    .or_else(|| hit.matches.body.as_ref().map(|e| e.text.clone()))
-                    .unwrap_or_else(|| hit.row.facts.preview.clone());
-                let bucket_label = hit.row.triage.as_ref().map(|t| match t.section {
-                    Some(sec) => sec.label(),
-                    None => t.bucket.label(),
-                });
-                let key_for_open = hit.row.key.clone();
-                let hit_for_recent = hit.clone();
-                let q_rec = q.to_owned();
+            let hits_rc = std::rc::Rc::new(mail_hits.to_vec());
+            let hit_count = hits_rc.len();
+            let hits_keys = hits_rc.clone();
+            let hits_rows = hits_rc.clone();
+            let kit = k.clone();
+            let active_owned = active_key.map(str::to_owned);
+            let q_owned = q.to_owned();
+            let q_page = q.to_owned();
 
-                let mut mail_row = col()
-                    .key(rk)
-                    .role("option")
-                    .label(format!("{sender}, {subject}, {date}"))
-                    .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(2.0)
-                    .radius(8.0)
-                    .hover(i.hover)
-                    .press(i.pressed)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(
-                        row()
+            let mail_list = col()
+                .key(format!("unified-mail-hits-{q}"))
+                .w_full()
+                .gap(2.0)
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows(
+                    hit_count,
+                    70.0,
+                    move |_s: &S, idx| {
+                        std::borrow::Cow::Owned(
+                            hits_keys
+                                .get(idx)
+                                .map_or_else(|| format!("unified-mail-gone-{idx}"), |h| email_row_key(&h.row.key)),
+                        )
+                    },
+                    move |s: &S, idx| {
+                        let Some(hit) = hits_rows.get(idx) else {
+                            return el();
+                        };
+                        let ink = theme::ink(kit.dark);
+                        let rk = email_row_key(&hit.row.key);
+                        let active = active_owned.as_deref() == Some(rk.as_str());
+                        let sender = if !hit.row.lead.is_empty() {
+                            hit.row.lead.clone()
+                        } else {
+                            hit.row.facts.sender.clone()
+                        };
+                        let subject = crate::words::subject(&hit.row.facts.subject);
+                        let date = s.mail().clock().list_date(hit.row.facts.date);
+                        let snippet = hit
+                            .row
+                            .triage
+                            .as_ref()
+                            .and_then(|t| t.short_summary.clone())
+                            .or_else(|| hit.matches.body.as_ref().map(|e| e.text.clone()))
+                            .unwrap_or_else(|| hit.row.facts.preview.clone());
+                        let bucket_label = hit.row.triage.as_ref().map(|t| match t.section {
+                            Some(sec) => sec.label(),
+                            None => t.bucket.label(),
+                        });
+                        let key_for_open = hit.row.key.clone();
+                        let hit_for_recent = hit.clone();
+                        let q_rec = q_owned.clone();
+
+                        let mut mail_row = col()
+                            .key(rk)
+                            .role("option")
+                            .label(format!("{sender}, {subject}, {date}"))
                             .w_full()
-                            .gap(6.0)
-                            .center_y()
-                            .children(hit.row.facts.unread.then(|| el().size(6.0, 6.0).radius(3.0).fill(i.accent).a11y_hidden()))
+                            .px(10.0)
+                            .py(8.0)
+                            .gap(2.0)
+                            .radius(8.0)
+                            .hover(ink.hover)
+                            .press(ink.pressed)
+                            .cursor(rune::Cursor::Pointer)
                             .child(
-                                text(sender)
-                                    .font(weight(ty::UI, if hit.row.facts.unread { 620.0 } else { 520.0 }))
-                                    .color(i.text)
+                                row()
+                                    .w_full()
+                                    .gap(6.0)
+                                    .center_y()
+                                    .children(hit.row.facts.unread.then(|| el().size(6.0, 6.0).radius(3.0).fill(ink.accent).a11y_hidden()))
+                                    .child(
+                                        text(sender)
+                                            .font(weight(ty::UI, if hit.row.facts.unread { 620.0 } else { 520.0 }))
+                                            .color(ink.text)
+                                            .truncate()
+                                            .grow(1.0)
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .a11y_hidden(),
+                                    )
+                                    .children(bucket_label.map(|b| small_badge(&kit, b, false)))
+                                    .child(text(date).font(ty::META).color(ink.faint).a11y_hidden()),
+                            )
+                            .child(
+                                text(subject)
+                                    .font(ty::UI)
+                                    .color(if active { ink.text } else { ink.body })
                                     .truncate()
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
+                                    .w_full()
                                     .a11y_hidden(),
                             )
-                            .children(bucket_label.map(|b| small_badge(k, b, false)))
-                            .child(text(date).font(ty::META).color(i.faint).a11y_hidden()),
-                    )
-                    .child(
-                        text(subject)
-                            .font(ty::UI)
-                            .color(if active { i.text } else { i.body })
-                            .truncate()
-                            .w_full()
-                            .a11y_hidden(),
-                    )
-                    .children((!snippet.trim().is_empty()).then(|| {
-                        text(snippet)
-                            .font(ty::META)
-                            .color(i.muted)
-                            .truncate()
-                            .w_full()
-                            .a11y_hidden()
-                    }))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        let now_ms = s.mail().clock().now_ms;
-                        s.unified_mut().record_search(&q_rec);
-                        s.unified_ask(
-                            AiReq::RecordRecentSearch(recent_search_item_from_hit(&hit_for_recent, now_ms)),
-                            tx,
-                        );
-                        if s.mail().split_on() {
-                            s.send(Event::SplitShow(key_for_open.clone()), tx);
-                        } else {
-                            s.send(Event::Activate(Item::Thread(key_for_open.clone())), tx);
+                            .children((!snippet.trim().is_empty()).then(|| {
+                                text(snippet)
+                                    .font(ty::META)
+                                    .color(ink.muted)
+                                    .truncate()
+                                    .w_full()
+                                    .a11y_hidden()
+                            }))
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                let now_ms = s.mail().clock().now_ms;
+                                s.unified_mut().record_search(&q_rec);
+                                s.unified_ask(
+                                    AiReq::RecordRecentSearch(recent_search_item_from_hit(&hit_for_recent, now_ms)),
+                                    tx,
+                                );
+                                if s.mail().split_on() {
+                                    s.send(Event::SplitShow(key_for_open.clone()), tx);
+                                } else {
+                                    s.send(Event::Activate(Item::Thread(key_for_open.clone())), tx);
+                                }
+                            });
+                        if active {
+                            mail_row = theme::craft::lift(mail_row, kit.dark, ink.cursor);
                         }
-                    });
-                if active {
-                    mail_row = theme::craft::lift(mail_row, k.dark, i.cursor);
-                }
-                out = out.child(k.interactive(mail_row));
-            }
+                        kit.interactive(mail_row)
+                    },
+                )
+                .virtual_rows_version((q.to_owned(), hit_count, active_key.map(str::to_owned), theme::look()))
+                .on_visible_rows(move |s: &mut S, r: Range<usize>| {
+                    let cur_limit = s.unified().search_limit;
+                    if r.end + 8 >= hit_count && hit_count < total_hits && cur_limit < UNIFIED_SEARCH_MAX_LIMIT {
+                        let next_limit = (cur_limit + UNIFIED_SEARCH_STEP).min(UNIFIED_SEARCH_MAX_LIMIT);
+                        if next_limit > cur_limit {
+                            s.unified_mut().search_limit = next_limit;
+                            s.unified_ask_quiet(AiReq::UnifiedSearch {
+                                query: q_page.clone(),
+                                limit: next_limit,
+                            });
+                        }
+                    }
+                    false
+                });
+            out = out.child(mail_list);
         } else if mail.ai.search.as_ref().is_some_and(|(sq, _)| sq == q) {
             out = out.child(
                 row()
@@ -1449,31 +1519,19 @@ fn hybrid_body<S: UnifiedHost>(
 // State 3: Sticky Borderless Header + Multi-Turn AI Chat
 // ---------------------------------------------------------------------------------------------
 
-fn chat_header<S: UnifiedHost>(k: &Kit, head_h: f32, bg: rune::Color) -> El {
-    // Top-left: `≡` Recent chats (returns to pre-chat Recent chats view) + `+` New chat.
-    let recent_btn = icon_btn::<S>(k, "unified-chat-recent", &RECENT_CHATS_ICON, "Recent chats", |s, tx| {
-        *s.unified_search_edit() = TextEdit::new("");
-        s.unified_mut().set_query(String::new(), false, false, None);
-        s.unified_mut().switch_to_search();
-        s.unified_ask(AiReq::ChatSessions, tx);
-        tx.focus_when_shown(SEARCH_INPUT_KEY, false);
+fn chat_header<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, head_h: f32, bg: rune::Color) -> El {
+    // Top-left: `≡` Chat history popover toggle + `+` New (returns to default Ask screen).
+    // All three buttons match the top-bar Compose button size (`f::target()` × `f::target()`, 16pt icon).
+    let history_btn = header_icon_btn::<S>(k, HISTORY_BTN_KEY, &RECENT_CHATS_ICON, "Chat history", state.history_open, |s, tx| {
+        if s.unified_mut().toggle_history() {
+            s.unified_ask(AiReq::ChatSessions, tx);
+        }
     });
 
-    let new_btn = icon_btn::<S>(k, "unified-chat-new", &icons::PLUS, "New chat", |s, tx| {
-        cancel_running_chat(s, tx);
-        let open = s.mail().shown_key().cloned();
-        s.unified_mut().new_chat(open);
-        *s.unified_chat_edit() = TextEdit::new("");
-        tx.focus(CHAT_INPUT_KEY, false);
-    });
+    let new_btn = header_icon_btn::<S>(k, "unified-chat-new", &icons::PLUS, "New chat", false, start_new_ask::<S>);
 
     // Top-right: `×` Close.
-    let close_btn = icon_btn::<S>(k, "unified-close", &icons::CLOSE, "Close", |s, tx| {
-        begin_slide(false, tx.clock());
-        s.unified_mut().open = false;
-        s.unified_mut().rev += 1;
-        tx.focus(crate::parts::list::KEY, false);
-    });
+    let close_btn = header_icon_btn::<S>(k, "unified-close", &icons::CLOSE, "Close", false, close_sidebar::<S>);
 
     row()
         .key("unified-header-chat")
@@ -1483,10 +1541,156 @@ fn chat_header<S: UnifiedHost>(k: &Kit, head_h: f32, bg: rune::Color) -> El {
         .gap(4.0)
         .center_y()
         .fill(bg)
-        .child(recent_btn)
+        .child(history_btn)
         .child(new_btn)
         .child(el().key("unified-chat-drag").grow(1.0).h_full().window_drag().a11y_hidden())
         .child(close_btn)
+}
+
+/// Floating Chat History popover dropdown anchored directly beneath the top-left `≡` History
+/// button in Chat view (`SidebarMode::AiChat`). Mounted in the window's top `layer` so it
+/// escapes any sidebar clip and draws with crisp elevation, click-outside dismissal, and `Esc`
+/// dismissal.
+pub fn history_popover<S: UnifiedHost>(
+    k: &Kit,
+    mail: &Mail,
+    state: &UnifiedSidebarState,
+    sidebar_w: f32,
+) -> Option<El> {
+    if !state.open || state.mode != SidebarMode::AiChat || !state.history_open {
+        return None;
+    }
+    let i = theme::ink(k.dark);
+    let popover_w = (sidebar_w - 20.0).clamp(260.0, 304.0);
+    let sessions = if !state.sessions.is_empty() {
+        state.sessions.as_slice()
+    } else {
+        mail.ai.sessions.as_deref().unwrap_or(&[])
+    };
+
+    let mut list = col()
+        .key("unified-history-list")
+        .w_full()
+        .padding(6.0)
+        .gap(2.0)
+        .transition(rune::Transition::none());
+    if sessions.is_empty() {
+        list = list.child(
+            row()
+                .key("unified-history-empty")
+                .w_full()
+                .px(10.0)
+                .py(10.0)
+                .child(text("No recent chats yet").font(ty::META).color(i.muted)),
+        );
+    } else {
+        for sess in sessions {
+            let sid = sess.id.clone();
+            let safe_id = sid.replace('/', "_");
+            let is_active = state.active_session_id.as_deref() == Some(sid.as_str());
+            let title = if sess.title.trim().is_empty() {
+                "Untitled chat".to_owned()
+            } else {
+                single_line_snippet(&sess.title)
+            };
+            let preview = single_line_snippet(&sess.preview);
+            let when = short_timestamp(mail, sess.updated_ms);
+            let a11y_label = if when.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}, {when}")
+            };
+
+            let line1 = row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(title)
+                        .font(weight(ty::UI, 560.0))
+                        .color(i.text)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+                .children((!when.is_empty()).then(|| text(when).font(ty::META).color(i.faint).a11y_hidden()));
+
+            let line2 = (!preview.is_empty()).then(|| {
+                text(preview)
+                    .font(ty::UI)
+                    .color(i.muted)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0)
+                    .a11y_hidden()
+            });
+
+            let sid_open = sid;
+            let row_el = col()
+                .key(format!("unified-history-item-{safe_id}"))
+                .role("button")
+                .label(a11y_label)
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(2.0)
+                .radius(8.0)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, i.accent)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(line1)
+                .children(line2)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| open_recent_chat(s, sid_open.clone(), tx));
+
+            let row_el = if is_active {
+                k.interactive_with(row_el.fill(i.selected), rune::Color::TRANSPARENT, i.pressed)
+            } else {
+                k.interactive(row_el.hover(i.hover).press(i.pressed))
+            };
+            list = list.child(row_el);
+        }
+    }
+
+    let scroll = col()
+        .key("unified-history-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list);
+
+    let clipped = col()
+        .key("unified-history-held")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(i.raised)
+        .clip_rounded(12.0)
+        .transition(rune::Transition::none())
+        .child(k.scroll_bar(scroll));
+
+    let popover = col()
+        .key(HISTORY_POPOVER_KEY)
+        .role("dialog")
+        .label("Chat history")
+        .w(popover_w)
+        .max_h(440.0)
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .transition(rune::Transition::none())
+        .anchored_fit(HISTORY_BTN_KEY, rune::Side::Bottom, rune::Align::Start, 6.0)
+        .anchored_round()
+        .modal(true, |s: &mut S| s.unified_mut().close_history())
+        .modal_click_outside(true)
+        .child(clipped);
+
+    Some(k.elevate(popover, &k.elevation.overlay))
 }
 
 fn citations_strip<S: UnifiedHost>(k: &Kit, mail: &Mail, key_prefix: &str, citations: &[AiCitation]) -> Option<El> {
@@ -2077,7 +2281,7 @@ pub fn view<S: UnifiedHost>(
     };
     let (mail_hits, total_hits): (Vec<SearchHit>, usize) = if state.mode == SidebarMode::SearchAndCommands && !q.is_empty() && !commands_only {
         match mail.ai.search.as_ref() {
-            Some((sq, page)) if sq == q => (page.hits.iter().take(HYBRID_MAIL_LIMIT).cloned().collect(), page.total),
+            Some((sq, page)) if sq == q => (page.hits.clone(), page.total),
             _ => (Vec::new(), 0),
         }
     } else {
@@ -2133,7 +2337,7 @@ pub fn view<S: UnifiedHost>(
                 .child(k.scroll_bar(scroll))
         }
         SidebarMode::AiChat => {
-            let header = chat_header::<S>(k, head_h, tray_bg);
+            let header = chat_header::<S>(k, state, head_h, tray_bg);
             let mut timeline = col().key("unified-chat-timeline").w_full().px(12.0).py(6.0).gap(6.0);
             if state.messages.is_empty() && !state.is_streaming() && state.streaming_error.is_none() {
                 timeline = timeline.child(
@@ -2284,7 +2488,9 @@ mod tests {
         search_edit: TextEdit,
         chat_edit: TextEdit,
         pending_prompt: String,
-        chat_sends: Vec<String>,
+        chat_sends: Vec<(Option<String>, String)>,
+        chat_cancels: Vec<String>,
+        chat_loads: Vec<String>,
         opened_searches: Vec<(String, bool)>,
     }
 
@@ -2306,6 +2512,8 @@ mod tests {
                 chat_edit: TextEdit::new(""),
                 pending_prompt: String::new(),
                 chat_sends: Vec::new(),
+                chat_cancels: Vec::new(),
+                chat_loads: Vec::new(),
                 opened_searches: Vec::new(),
             }
         }
@@ -2386,8 +2594,14 @@ mod tests {
         fn unified_search_edit(&mut self) -> &mut TextEdit { &mut self.search_edit }
         fn unified_chat_edit(&mut self) -> &mut TextEdit { &mut self.chat_edit }
         fn unified_ask(&mut self, req: AiReq, _tx: &mut Tx) {
-            if let AiReq::ChatSend(chat_req) = req {
-                self.chat_sends.push(chat_req.text);
+            self.unified_ask_quiet(req);
+        }
+        fn unified_ask_quiet(&mut self, req: AiReq) {
+            match req {
+                AiReq::ChatSend(chat_req) => self.chat_sends.push((chat_req.session_id, chat_req.text)),
+                AiReq::ChatCancel { run_id } => self.chat_cancels.push(run_id),
+                AiReq::ChatLoad { session_id } => self.chat_loads.push(session_id),
+                _ => {}
             }
         }
         fn unified_open_search(&mut self, query: String, focus_search: bool, _tx: &mut Tx) {
@@ -2427,7 +2641,7 @@ mod tests {
         // 1. Initial Ask submitted from SearchAndCommands opens & populates the left Search bar.
         assert!(should_open_linked_search(&rt.state.unified));
         trigger_submit(&mut rt, "invoices from Acme");
-        assert_eq!(rt.state.chat_sends, vec!["invoices from Acme"]);
+        assert_eq!(rt.state.chat_sends, vec![(None, "invoices from Acme".to_owned())]);
         assert_eq!(rt.state.opened_searches, vec![("invoices from Acme".to_owned(), false)]);
         assert_eq!(rt.state.unified.mode, SidebarMode::AiChat);
 
@@ -2437,7 +2651,13 @@ mod tests {
         // 2. Follow-up turn typed into `Ask a follow up` ONLY sends to AI chat and does NOT touch search.
         assert!(!should_open_linked_search(&rt.state.unified));
         trigger_submit(&mut rt, "which one is due first?");
-        assert_eq!(rt.state.chat_sends, vec!["invoices from Acme", "which one is due first?"]);
+        assert_eq!(
+            rt.state.chat_sends,
+            vec![
+                (None, "invoices from Acme".to_owned()),
+                (None, "which one is due first?".to_owned()),
+            ]
+        );
         assert_eq!(
             rt.state.opened_searches,
             vec![("invoices from Acme".to_owned(), false)],
@@ -2469,5 +2689,210 @@ mod tests {
                 ("flight confirmations".to_owned(), false),
             ]
         );
+    }
+
+    fn sidebar_with_popover_view(s: &TestUnifiedHost, cx: &mut rune::Cx<TestUnifiedHost>) -> El {
+        let look = theme::begin(cx, true, &inbox_core::ThemeId::default(), inbox_core::Accent::Blue, s.mail.clock());
+        let k = theme::kit(look);
+        let sidebar = view::<TestUnifiedHost>(&k, &s.mail, &s.unified, &s.search_edit, &s.chat_edit, 380.0, 48.0, false);
+        let layer: Vec<El> = history_popover::<TestUnifiedHost>(&k, &s.mail, &s.unified, 380.0).into_iter().collect();
+        rune_kit::root(
+            row()
+                .key("test-root")
+                .w_full()
+                .h_full()
+                .child(el().key("test-left").grow(1.0).h_full())
+                .child(sidebar),
+            layer,
+        )
+    }
+
+    fn click_key(rt: &mut rune::Runtime<TestUnifiedHost>, key_suffix: &str) -> [f32; 4] {
+        rt.frame(0.1);
+        let tree = rt.elements();
+        let node = tree
+            .iter()
+            .find(|n| n.path.ends_with(key_suffix))
+            .unwrap_or_else(|| panic!("expected element ending with `{key_suffix}`"));
+        let r = node.rect;
+        let cx = r[0] + r[2] * 0.5;
+        let cy = r[1] + r[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.1);
+        r
+    }
+
+    #[test]
+    fn plus_button_returns_to_default_ask_and_next_submit_starts_fresh_chat() {
+        let mut host = TestUnifiedHost::new();
+        host.unified.open_chat(None);
+        let _ = host.unified.begin_user_turn("when is my flight?".into(), 1000);
+        host.unified.mark_run_started("run-active".into(), "sess-old".into());
+        host.chat_edit = TextEdit::new("unsent draft");
+
+        let mut rt = rune::Runtime::new(host, sidebar_with_popover_view, (800.0, 600.0), rune::Env::new(true, 1.0));
+
+        // Verify `+` button matches top-bar Compose target dimensions (32x32).
+        let plus_rect = click_key(&mut rt, "unified-chat-new");
+        assert!((plus_rect[2] - theme::frame::target()).abs() < 0.5);
+        assert!((plus_rect[3] - theme::frame::target()).abs() < 0.5);
+
+        // Clicking `+` cancels active stream, clears session, and routes to Mode A (default Ask).
+        assert_eq!(rt.state.chat_cancels, vec!["run-active"]);
+        assert_eq!(rt.state.unified.mode, SidebarMode::SearchAndCommands);
+        assert!(rt.state.unified.active_session_id.is_none());
+        assert!(rt.state.unified.messages.is_empty());
+        assert!(rt.state.chat_edit.text.is_empty());
+        assert!(rt.state.search_edit.text.is_empty());
+
+        // Submitting a new query from Mode A creates a brand-new chat (`session_id: None`).
+        let req = rt.state.unified.begin_user_turn("summarize receipts".into(), 2000);
+        assert_eq!(req.session_id, None);
+        assert_eq!(rt.state.unified.mode, SidebarMode::AiChat);
+    }
+
+    #[test]
+    fn history_popover_toggles_selects_session_and_dismisses_on_esc_and_outside_click() {
+        let mut host = TestUnifiedHost::new();
+        host.unified.sessions = vec![
+            inbox_api::AiChatSession {
+                id: "sess-flight".into(),
+                title: "when is my united flight".into(),
+                preview: "Your next United flight I found is UA 5...".into(),
+                created_ms: 1_700_000_000_000,
+                updated_ms: 1_700_000_000_000,
+                message_count: 2,
+                scope: AiChatScope::AllMail,
+            },
+            inbox_api::AiChatSession {
+                id: "sess-voice".into(),
+                title: "Voice question".into(),
+                preview: String::new(),
+                created_ms: 1_699_000_000_000,
+                updated_ms: 1_699_000_000_000,
+                message_count: 1,
+                scope: AiChatScope::AllMail,
+            },
+        ];
+        host.unified.open_chat(None);
+        host.unified.active_session_id = Some("sess-flight".into());
+
+        let mut rt = rune::Runtime::new(host, sidebar_with_popover_view, (800.0, 600.0), rune::Env::new(true, 1.0));
+
+        // 1. Clicking `≡` opens the floating history popover anchored below it.
+        let btn_rect = click_key(&mut rt, HISTORY_BTN_KEY);
+        assert!((btn_rect[2] - theme::frame::target()).abs() < 0.5);
+        assert!((btn_rect[3] - theme::frame::target()).abs() < 0.5);
+        assert!(rt.state.unified.history_open);
+        assert!(rt.elements().iter().any(|n| n.path.ends_with(HISTORY_POPOVER_KEY)));
+
+        // 2. Pressing `Esc` dismisses the popover cleanly while staying in Chat view.
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.frame(0.0);
+        assert!(!rt.state.unified.history_open);
+        assert_eq!(rt.state.unified.mode, SidebarMode::AiChat);
+        assert!(!rt.elements().iter().any(|n| n.path.ends_with(HISTORY_POPOVER_KEY)));
+
+        // 3. Re-open and dismiss by clicking outside the popover.
+        click_key(&mut rt, HISTORY_BTN_KEY);
+        assert!(rt.state.unified.history_open);
+        rt.pointer_down(100.0, 300.0);
+        rt.pointer_up(100.0, 300.0);
+        rt.frame(0.0);
+        assert!(!rt.state.unified.history_open);
+
+        // 4. Re-open and click a chat row -> selects that session and closes popover.
+        click_key(&mut rt, HISTORY_BTN_KEY);
+        assert!(rt.state.unified.history_open);
+        click_key(&mut rt, "unified-history-item-sess-voice");
+        assert!(!rt.state.unified.history_open);
+        assert_eq!(rt.state.unified.active_session_id.as_deref(), Some("sess-voice"));
+        assert_eq!(rt.state.chat_loads, vec!["sess-voice"]);
+    }
+
+    #[test]
+    fn matching_mail_uses_plain_heading_without_show_all_and_scrolls_beyond_six_hits() {
+        let mut host = TestUnifiedHost::new();
+        host.unified.set_query("invoice".into(), false, false, None);
+        let hits: Vec<SearchHit> = (0..12)
+            .map(|idx| {
+                let row = inbox_api::Summary {
+                    key: Key::new("acct", format!("t-{idx}")),
+                    facts: inbox_api::Card {
+                        account: "acct".into(),
+                        id: format!("t-{idx}"),
+                        subject: format!("Invoice #{idx}"),
+                        sender: format!("Sender {idx}"),
+                        sender_address: Some(format!("sender{idx}@acme.example")),
+                        preview: format!("Preview line {idx}"),
+                        date: 1_700_000_000_000,
+                        unread: false,
+                        unread_count: 0,
+                        messages: 1,
+                        starred: false,
+                        attachment: false,
+                        draft: false,
+                        invite: false,
+                        team: false,
+                        category: String::new(),
+                        basis: String::new(),
+                        arrived_at: None,
+                    },
+                    participants: format!("Sender {idx}"),
+                    people: Vec::new(),
+                    lead: format!("Sender {idx}"),
+                    mailboxes: vec!["inbox".into()],
+                    fresh: false,
+                    impostor: None,
+                    signin: None,
+                    pinned: false,
+                    watched: false,
+                    reply_all: false,
+                    triage: None,
+                };
+                SearchHit { row, matches: Default::default(), server: false }
+            })
+            .collect();
+        host.mail.ai.search = Some((
+            "invoice".into(),
+            inbox_api::SearchPage {
+                revision: 1,
+                top: 0,
+                hits,
+                total: 40,
+                more: false,
+                next: None,
+                indexing: 0,
+                changed: false,
+                rejected: Vec::new(),
+                entities: Vec::new(),
+                ranked: true,
+            },
+        ));
+
+        let mut rt = rune::Runtime::new(host, sidebar_with_popover_view, (800.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.1);
+        rt.frame(0.1);
+        let tree = rt.elements();
+
+        // Heading is plain "Matching mail" with no count suffix and no "Show all" button.
+        assert!(!tree.iter().any(|n| n.path.ends_with("unified-mail-show-all-hdr")));
+        let sec_texts: Vec<&str> = tree
+            .iter()
+            .filter(|n| n.path.contains("unified-sec-mail"))
+            .filter_map(|n| n.text.as_deref())
+            .collect();
+        assert_eq!(sec_texts, vec!["Matching mail"]);
+
+        // Virtualized list renders hits well past the old 6-row cap.
+        let rendered_mail_rows = (0..12)
+            .filter(|idx| {
+                let expected = email_row_key(&Key::new("acct", format!("t-{idx}")));
+                tree.iter().any(|n| n.path.ends_with(&expected))
+            })
+            .count();
+        assert!(rendered_mail_rows > 6, "expected > 6 rendered rows, got {rendered_mail_rows}");
     }
 }

@@ -265,16 +265,16 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
 
 /// New message in the band, before search: the pencil bare, as the sidebar's button and the
 /// folders' glyph are at the band's start, so search's field is the band's only box; a quiet
-/// fill under the pointer (C, as the menus have it).
+/// fill under the pointer.
 pub(super) fn compose_button(k: &Kit) -> El {
     let i = crate::theme::ink(k.dark);
+    let hotkey = crate::keybindings::primary_key("compose", inbox_core::Hotkey::plain(inbox_core::Key::Char('c')));
     let b = rune::row()
         .key("band-compose")
         .role("button")
         .label("Compose")
-        // The pencil says what it is; the tooltip adds only its key.
-        .help(crate::parts::tooltip::unless_touch(crate::parts::tooltip::keys(["C"])))
-        .shortcut_hint("C".to_owned())
+        .help(crate::parts::tooltip::unless_touch(crate::parts::tooltip::with_hotkey("Compose", &hotkey)))
+        .shortcut_hint(crate::keys::label(&hotkey))
         .size(f::target(), f::target())
         .center()
         .radius(8.0)
