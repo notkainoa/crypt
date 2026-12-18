@@ -3281,6 +3281,18 @@ pub fn month_group_header_row<S: 'static>(
     first: bool,
     on_toggle: impl Fn(&mut S, YearMonth, &mut Tx) + 'static,
 ) -> El {
+    month_group_header_row_with_export(k, group, first, on_toggle, None::<fn(&mut S, &mut Tx)>)
+}
+
+/// Renders a calendar-month group heading with an optional inline `Export` button on the right
+/// (used on the first month heading so the top bar stays 100% pure category tabs + Compose/Ask).
+pub fn month_group_header_row_with_export<S: 'static>(
+    k: &Kit,
+    group: &MonthGroup,
+    first: bool,
+    on_toggle: impl Fn(&mut S, YearMonth, &mut Tx) + 'static,
+    on_export: Option<impl Fn(&mut S, &mut Tx) + 'static>,
+) -> El {
     let i = theme::ink(k.dark);
     let month = group.month;
     let chevron = if group.collapsed {
@@ -3301,16 +3313,18 @@ pub fn month_group_header_row<S: 'static>(
     let lead_x = crate::parts::rows::heading_x(false);
     let trail_x = (f::end() - f::inset()).max(16.0);
     let top_air = if first { 4.0 } else { 18.0 };
+    let has_export = on_export.is_some();
 
     let mut header = row()
         .key(format!("receipts-month-head-{}", month.iso()))
         .role("button")
         .label(label)
         .expanded(!group.collapsed)
-        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
         .h(28.0)
         .pl((lead_x - 16.0).max(12.0))
-        .pr(trail_x)
+        .pr(if has_export { 6.0 } else { trail_x })
         .gap(6.0)
         .center_y()
         .radius(depth::row())
@@ -3351,12 +3365,48 @@ pub fn month_group_header_row<S: 'static>(
     }
 
     header = header.on_press_tx(move |s: &mut S, tx: &mut Tx| on_toggle(s, month, tx));
+
+    let strip = if let Some(export_cb) = on_export {
+        let export_btn = k.interactive(theme::craft::press(
+            row()
+                .key("receipts-inline-export-btn")
+                .role("button")
+                .label("Export receipts and spend summary")
+                .help(tooltip::unless_touch("Export receipts & spend summary".to_owned()))
+                .h(22.0)
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .fill(i.chip)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_group()
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(Cursor::Pointer)
+                .child(icon(&EXPORT_CSV_ICON, 11.0).color(i.muted).group_color(i.text).a11y_hidden())
+                .child(text("Export").font(CHIP_COUNT_FONT).color(i.muted).group_color(i.text).a11y_hidden())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| export_cb(s, tx)),
+        ));
+        row()
+            .key(format!("receipts-month-strip-{}", month.iso()))
+            .w_full()
+            .pr(trail_x)
+            .center_y()
+            .gap(4.0)
+            .child(k.interactive(header))
+            .child(el().w(1.0).h(12.0).mx(2.0).fill(i.rule).a11y_hidden())
+            .child(export_btn)
+    } else {
+        k.interactive(header)
+    };
+
     col()
         .key(format!("receipts-month-wrap-{}", month.iso()))
         .w_full()
         .pt(top_air)
         .pb(2.0)
-        .child(k.interactive(header))
+        .child(strip)
         .transition(Transition::none())
 }
 

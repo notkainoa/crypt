@@ -73,6 +73,73 @@ pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
     }
 }
 
+/// Quiet inline `Subscriptions` / `Clean up N` button mounted on the first day heading inside
+/// `@bucket:newsletters` (keeps the top bar 100% uniform while aligning flush with timestamps).
+fn newsletters_heading_action<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
+    if inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
+        != Some(inbox_api::SidebarBucket::Newsletters)
+        || mail.finder().is_some()
+        || mail.directory().none()
+    {
+        return None;
+    }
+    let summaries = crate::mail::receipts_view::summaries_from_mail(mail);
+    let groups = mail.newsletters.groups(&summaries, mail.clock().now_ms);
+    let suggested = crate::mail::newsletters::suggested_unsubscribe_count(&groups);
+    let i = theme::ink(k.dark);
+    let (a11y, tip, words) = if suggested > 0 {
+        (
+            format!("Clean up, {suggested} suggested to unsubscribe"),
+            format!("Review {suggested} neglected newsletters and subscriptions"),
+            "Clean up",
+        )
+    } else {
+        (
+            "Subscriptions".to_owned(),
+            "Review newsletter subscriptions and unsubscribe".to_owned(),
+            "Subscriptions",
+        )
+    };
+    let b = rune::row()
+        .key("newsletters-inline-cleanup-btn")
+        .role("button")
+        .label(a11y)
+        .help(crate::parts::tooltip::unless_touch(tip))
+        .h(22.0)
+        .px(7.0)
+        .mr(-7.0)
+        .mb(-3.0)
+        .gap(5.0)
+        .center_y()
+        .radius(5.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(rune::text(words).font(theme::ty::META).color(i.muted).group_color(i.text).a11y_hidden())
+        .children((suggested > 0).then(|| {
+            rune::row()
+                .key("newsletters-inline-cleanup-count")
+                .h(16.0)
+                .px(5.0)
+                .center()
+                .radius(8.0)
+                .fill(i.chip)
+                .child(
+                    rune::text(crate::mail::dir::grouped(suggested))
+                        .font(theme::ty::META)
+                        .color(i.muted)
+                        .group_color(i.text)
+                        .a11y_hidden(),
+                )
+        }))
+        .on_press_tx(|s: &mut S, tx: &mut rune::Tx| {
+            s.send(Event::OpenNewslettersCleanup, tx);
+        });
+    Some(k.interactive(theme::craft::press(b)))
+}
+
 fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     let mail = s.mail();
     let list = mail.list();
@@ -95,8 +162,15 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         Row::Heading { label, count, .. } => {
             let first = i == 0 && !list.keeps_air(&key);
             let _ = count;
+            let trailing = if first { newsletters_heading_action::<S>(k, mail) } else { None };
             // It slots back in with the rows after a conversation closes (shell/turn.rs slot).
-            let heading = memo(key, (label, first, look.density, look.avatars, style), || column::header_row_aligned(k, label, first, look.density, look.avatars).transition(heading_out()));
+            let heading = if trailing.is_some() {
+                column::header_row_with_action(k, label, first, look.density, look.avatars, trailing)
+                    .key(key)
+                    .transition(heading_out())
+            } else {
+                memo(key, (label, first, look.density, look.avatars, style), || column::header_row_aligned(k, label, first, look.density, look.avatars).transition(heading_out()))
+            };
             let heading = crate::shell::turn::slot(heading, None, i, first_in_sight(mail));
             if inbox_html_rune::touch() {
                 return heading;
@@ -909,13 +983,14 @@ fn held_strip_top(row_rect: [f32; 4], column_y: f32) -> f32 {
 /// `HELD_HEIGHT` (`34pt`) so `Today` starts at `y = 0.0` with zero jump on initial scroll,
 /// pixel-exact alignment with `column::header_row`'s label (`pt(HELD_CROWN)` + `column::held_heading`),
 /// and an inert `HELD_FADE_HEIGHT` bottom fade skirt revealed only while stuck (`stuck_reveal`).
-fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool) -> El {
+fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool, trailing: Option<El>) -> El {
     let i = theme::ink(k.dark);
+    let has_action = trailing.is_some();
     // Only the inner heading opts back into animated changes so `turn::slot_lead` crossfade still
     // animates on conversation close, while the outer sticky band stays inside `instant_changes`
     // and never springs its layout rect when virtual rows above mount or measure.
     let heading = crate::shell::turn::slot_lead(
-        column::held_heading_aligned(k, label, avatars)
+        column::held_heading_with_action(k, label, avatars, trailing)
             .transition(rune::Transition::none())
             .animated_changes(),
     );
@@ -928,13 +1003,12 @@ fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool) -> El {
         .a11y_hidden()
         .transition(rune::Transition::none())
         .stuck_reveal(HELD_FADE_REVEAL);
-    col()
+    let mut band = col()
         .key("band")
         .w_full()
         .h(HELD_HEIGHT)
         .pt(HELD_CROWN)
         .fill(i.page)
-        .a11y_hidden()
         .transition(rune::Transition::none())
         .sticky_top(0.0)
         .child(heading)
@@ -948,7 +1022,11 @@ fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool) -> El {
             } else {
                 tx.live_only();
             }
-        })
+        });
+    if !has_action {
+        band = band.a11y_hidden();
+    }
+    band
 }
 
 /// Day headings held at the list's top, iOS and macOS style: the day of the first row in sight
@@ -980,16 +1058,19 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail, avatars: bool) -> Vec<El> {
         if bottom - top < HELD_HEIGHT {
             continue;
         }
-        out.push(
-            col()
-                .key(format!("held-{}", list.vkey(i)))
-                .pin(Some(0.0), Some(top), Some(0.0), None)
-                .h(bottom - top)
-                .a11y_hidden()
-                .transition(rune::Transition::none())
-                .instant_changes()
-                .child(held_band::<S>(k, label, avatars)),
-        );
+        let trailing = if n == 0 { newsletters_heading_action::<S>(k, mail) } else { None };
+        let has_action = trailing.is_some();
+        let mut wrap = col()
+            .key(format!("held-{}", list.vkey(i)))
+            .pin(Some(0.0), Some(top), Some(0.0), None)
+            .h(bottom - top)
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .child(held_band::<S>(k, label, avatars, trailing));
+        if !has_action {
+            wrap = wrap.a11y_hidden();
+        }
+        out.push(wrap);
     }
     out
 }
@@ -998,7 +1079,7 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail, avatars: bool) -> Vec<El> {
 /// collapsible calendar-month headings with quiet right-aligned monthly spend totals and native
 /// text-only receipt rows (`look.avatars == false`).
 fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
-    use crate::mail::receipts_view::{PeriodFilter, ReceiptFilter, ReceiptsView, month_group_header_row, summaries_from_mail};
+    use crate::mail::receipts_view::{PeriodFilter, ReceiptFilter, ReceiptsView, month_group_header_row_with_export, summaries_from_mail};
 
     let summaries = summaries_from_mail(mail);
     let view = ReceiptsView::build(&summaries, &mail.receipts, mail.clock());
@@ -1030,9 +1111,18 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
     column::set_keys_driving(mail.keys_driving());
     let mut stack = col().key(format!("{}-records-{}", rows_key(mail), mail.receipts.rev)).w_full();
     for (m_idx, month) in view.months.iter().enumerate() {
-        stack = stack.child(month_group_header_row::<S>(k, month, m_idx == 0, |s: &mut S, ym, tx| {
-            s.send(Event::ReceiptsToggleMonth(ym), tx);
-        }));
+        let on_export = (m_idx == 0).then_some(|s: &mut S, tx: &mut rune::Tx| {
+            s.send(Event::OpenReceiptsExport, tx);
+        });
+        stack = stack.child(month_group_header_row_with_export::<S>(
+            k,
+            month,
+            m_idx == 0,
+            |s: &mut S, ym, tx| {
+                s.send(Event::ReceiptsToggleMonth(ym), tx);
+            },
+            on_export,
+        ));
         if month.collapsed {
             continue;
         }

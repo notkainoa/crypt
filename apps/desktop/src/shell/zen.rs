@@ -331,38 +331,6 @@ fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     Some(r)
 }
 
-/// Quiet borderless top-right `Export` button for Receipts & Records, opening the Export & Spend
-/// Summary modal without adding a pill border or cluttering the email tray.
-fn records_export_button(k: &Kit, mail: &Mail) -> Option<El> {
-    use crate::mail::receipts_view::{EXPORT_CSV_ICON, is_records_scope};
-    if !is_records_scope(&mail.route().scope) || mail.finder().is_some() || mail.directory().none() {
-        return None;
-    }
-    let i = theme::ink(k.dark);
-    let b = row()
-        .key("records-export-btn")
-        .role("button")
-        .label("Export receipts and spend summary")
-        .help(tooltip::unless_touch("Export receipts & spend summary".to_owned()))
-        .h(f::target())
-        .px(9.0)
-        .mr(4.0)
-        .gap(5.0)
-        .center_y()
-        .radius(8.0)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_group()
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(icon(&EXPORT_CSV_ICON, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
-        .child(text("Export").font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
-            s.send(Event::OpenReceiptsExport, tx);
-        });
-    Some(k.interactive(theme::craft::press(b)))
-}
-
 /// Ask as its glyph alone, where the list's column is narrow (Split view).
 fn search_glyph(k: &Kit) -> El {
     glyph_button(k, "list-search", &rune_kit::glyphs::SEARCH, "Ask", &keys::primary('k'), false, Event::OpenUnifiedSearch)
@@ -890,8 +858,6 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .center_y()
         .justify_end()
         .children(triage_status(k, mail))
-        .children(records_export_button(k, mail))
-        .children(newsletters_cleanup_button(k, mail))
         .children(crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome)))
         .children(away(s, k))
         // The first download, quietly, while the inbox is already in use (onboard::backfill: the
@@ -1315,72 +1281,6 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
         return split.transition(rune::Transition::offset(0.0, 22.0).combined(rune::Transition::opacity()).springs(rune::SpringPair::new(rune::Spring::new(0.6, 0.0), rune::Spring::NONE))).enter_delay(0.2);
     }
     split
-}
-
-/// Quiet borderless top-right trigger for `@bucket:newsletters` (`Clean up N` when neglected
-/// publications with 3+ consecutive unread issues exist, else quiet `Subscriptions`). Opens the
-/// Subscriptions / Clean up modal so the email list itself stays a pure chronological feed.
-fn newsletters_cleanup_button(k: &Kit, mail: &Mail) -> Option<El> {
-    if inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
-        != Some(inbox_api::SidebarBucket::Newsletters)
-        || mail.finder().is_some()
-        || mail.directory().none()
-    {
-        return None;
-    }
-    let summaries = crate::mail::receipts_view::summaries_from_mail(mail);
-    let groups = mail.newsletters.groups(&summaries, mail.clock().now_ms);
-    let suggested = crate::mail::newsletters::suggested_unsubscribe_count(&groups);
-    let i = theme::ink(k.dark);
-    let (label, tip) = if suggested > 0 {
-        (
-            format!("Clean up, {suggested} suggested to unsubscribe"),
-            format!("Review {suggested} neglected newsletters and subscriptions"),
-        )
-    } else {
-        (
-            "Subscriptions".to_owned(),
-            "Review newsletter subscriptions and unsubscribe".to_owned(),
-        )
-    };
-    let text_label = if suggested > 0 { "Clean up" } else { "Subscriptions" };
-    let b = row()
-        .key("newsletters-cleanup-btn")
-        .role("button")
-        .label(label)
-        .help(tooltip::unless_touch(tip))
-        .h(f::target())
-        .px(9.0)
-        .mr(4.0)
-        .gap(6.0)
-        .center_y()
-        .radius(8.0)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_group()
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(text(text_label).font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
-        .children((suggested > 0).then(|| {
-            row()
-                .key("newsletters-cleanup-count")
-                .h(18.0)
-                .px(6.0)
-                .center()
-                .radius(9.0)
-                .fill(i.chip)
-                .child(
-                    text(crate::mail::dir::grouped(suggested))
-                        .font(COUNT_FONT)
-                        .color(i.muted)
-                        .group_color(i.text)
-                        .a11y_hidden(),
-                )
-        }))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
-            s.send(Event::OpenNewslettersCleanup, tx);
-        });
-    Some(k.interactive(theme::craft::press(b)))
 }
 
 #[cfg(test)]
