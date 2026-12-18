@@ -3782,14 +3782,9 @@ impl Mail {
         find::suggestions(&f.query, &self.people, &self.label_names()).or_else(|| self.natural_suggestion(&f.query))
     }
 
-    /// Who the words name (people and organisations), shown above the results: none while a
-    /// suggestion for the token being typed is open (it takes that room).
+    /// People/entity rows are omitted from Search so results stay a clean flat list of emails.
     pub fn find_entities(&self) -> &[inbox_api::EntityHit] {
-        let Some(f) = &self.finder else { return &[] };
-        if f.split.is_some() || f.query.trim().is_empty() || f.answered.is_empty() || self.find_suggestions().is_some() {
-            return &[];
-        }
-        &f.entities
+        &[]
     }
 
     /// The entity highlighted from the field, while the entities show.
@@ -3830,25 +3825,18 @@ impl Mail {
         self.found_hits().iter().map(|h| &h.row).collect()
     }
     /// The matches with where they matched.
-    /// Search's rows as drawn: "Top results" over the first few, then the rest under their
-    /// day headings (Today, Yesterday, then by month); `Hit(i)` is `found_hits()[i]`. Ranked
-    /// results (best first, the engine's order) are under one heading, "Best matches".
+    /// Search's rows as drawn: normal Search renders a clean, flat list of matching emails with
+    /// no "Best matches", "Top results", or day section headings; custom splits keep day headings
+    /// to match the Inbox list. `Hit(i)` is `found_hits()[i]`.
     pub fn found_rows(&self) -> Vec<FoundRow> {
         let hits = self.found_hits();
-        // Best first: the engine's order, under one heading where newest-first results have their
-        // first day's, so the first row holds its place as typing turns one into the other.
-        if self.finder.as_ref().is_some_and(|f| f.ranked) {
-            return std::iter::once(FoundRow::Heading("Best matches".to_owned())).chain((0..hits.len()).map(FoundRow::Hit)).collect();
+        let is_split = self.finder.as_ref().is_some_and(|f| f.split.is_some());
+        if !is_split {
+            return (0..hits.len()).map(FoundRow::Hit).collect();
         }
-        // The top results are the leading hits that were the first page's top ones.
-        let top = self.finder.as_ref().map_or(0, |f| hits.iter().take_while(|h| f.top.contains(&h.row.key)).count());
         let mut out = Vec::with_capacity(hits.len() + 16);
-        if top > 0 {
-            out.push(FoundRow::Heading("Top results".to_owned()));
-            out.extend((0..top).map(FoundRow::Hit));
-        }
         let mut last: Option<String> = None;
-        for (i, h) in hits.iter().enumerate().skip(top) {
+        for (i, h) in hits.iter().enumerate() {
             let words = self.day_heading(h.row.facts.date);
             if last.as_deref() != Some(words.as_str()) {
                 out.push(FoundRow::Heading(words.clone()));
@@ -10244,6 +10232,9 @@ impl Mail {
                 if let Some(f) = &mut self.finder {
                     f.in_field = true;
                 }
+                self.pointed = false;
+                self.hover_at = None;
+                self.keys_driving = false;
                 // From a conversation opened from the results: back over them, where the field is.
                 if let Selection::Reading { thread, .. } = self.selection.clone() {
                     self.set_selection(Selection::Cursor(Item::Thread(thread)));
@@ -10293,6 +10284,9 @@ impl Mail {
                     && !found.is_empty()
                 {
                     f.in_field = false;
+                    self.keys_driving = true;
+                    self.pointed = false;
+                    self.hover_at = None;
                     if !self.cursor().is_some_and(|c| found.contains(&c)) {
                         // A reply being written on a conversation that isn't among the results is
                         // put away as opening another row puts it away: saved, and said.
@@ -10308,6 +10302,7 @@ impl Mail {
             Event::FindToField => {
                 if let Some(f) = &mut self.finder {
                     f.in_field = true;
+                    self.keys_driving = false;
                     self.revs.list += 1;
                     fx.push(Effect::Focus(FocusTarget::Find));
                 }
@@ -10414,6 +10409,9 @@ impl Mail {
                     f.everywhere = true;
                     f.in_field = true;
                 }
+                self.pointed = false;
+                self.hover_at = None;
+                self.keys_driving = false;
                 // The results show, not the conversation read till now (the cursor goes to them).
                 if matches!(self.selection, Selection::Reading { .. }) {
                     self.set_selection(Selection::Empty);
@@ -11391,8 +11389,10 @@ impl Mail {
         }
         f.query = text.clone();
         f.pick = 0;
-        // The highlight belonged to the last words.
         f.entity_pick = None;
+        self.pointed = false;
+        self.hover_at = None;
+        self.keys_driving = false;
         // "from:" with nothing after it asks for nothing, as an empty field.
         if find::engine_text(&text).is_empty() {
             self.want_find = None;
@@ -11442,19 +11442,10 @@ impl Mail {
             }
             dry = f.hits.len() == before;
         } else {
-            // The highlight stays while the same entities come back (a page read again); a new
-            // list lets it go.
-            let same = f.entities.len() == page.entities.len()
-                && f.entities.iter().zip(&page.entities).all(|(had, fresh)| had.address == fresh.address);
-            // Typing on (the words answered before are where these begin) keeps the room the
-            // entities had; any other change of words, or none named, lets it go.
-            let narrowing = !f.answered.is_empty() && q.trim_start().starts_with(f.answered.trim()) && !page.entities.is_empty();
-            f.entity_room = if narrowing { f.entity_room.max(page.entities.len()) } else { page.entities.len() };
-            f.entities = page.entities;
+            f.entities.clear();
+            f.entity_room = 0;
+            f.entity_pick = None;
             f.ranked = page.ranked;
-            if !same {
-                f.entity_pick = None;
-            }
             // The first `top` are top results (round 6), listed again among the rest in their
             // place: shown once, first.
             let top = page.top.min(page.hits.len());

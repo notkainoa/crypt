@@ -94,7 +94,17 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             let _ = count;
             // It slots back in with the rows after a conversation closes (shell/turn.rs slot).
             let heading = memo(key, (label, first, look.density, style), || column::header_row(k, label, first, look.density).transition(heading_out()));
-            return crate::shell::turn::slot(heading, None, i, first_in_sight(mail));
+            let heading = crate::shell::turn::slot(heading, None, i, first_in_sight(mail));
+            if inbox_html_rune::touch() {
+                return heading;
+            }
+            return heading.on_pointer_move_local(|s: &mut S, _p: rune::PointerEvent, tx: &mut rune::Tx| {
+                if s.mail().pointed() && !s.mail().keys_driving() {
+                    s.send(Event::Unhover, tx);
+                } else {
+                    tx.live_only();
+                }
+            });
         }
         Row::Thread(t) | Row::Member { row: t, .. } => {
             let facts = (t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh, t.facts.preview.len(), mail.has_draft(&t.key), (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)), (mail.sending_in(&t.key), mail.back_at(&t.key), column::hold_words(mail, &t.key)));
@@ -897,7 +907,17 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
                 // A held heading takes the pointer as its row's does: a click on it never opens
                 // the conversation scrolling under it. It slots back in first after a
                 // conversation closes, ahead of the rows it covers (shell/turn.rs slot_lead).
-                .child(crate::shell::turn::slot_lead(column::held_heading(k, label).sticky_top(0.0).animated_changes()).on_press(|_: &mut S| {})),
+                .child(
+                    crate::shell::turn::slot_lead(column::held_heading(k, label).sticky_top(0.0).animated_changes())
+                        .on_press(|_: &mut S| {})
+                        .on_pointer_move_local(|s: &mut S, _p: rune::PointerEvent, tx: &mut rune::Tx| {
+                            if s.mail().pointed() && !s.mail().keys_driving() {
+                                s.send(Event::Unhover, tx);
+                            } else {
+                                tx.live_only();
+                            }
+                        }),
+                ),
         );
     }
     out
@@ -995,6 +1015,16 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             let days = held_days(s.mail());
             let mark = (days.first().copied(), days.last().copied(), days.len());
             s.mail().list().version != before || HELD_MARK.replace(mark) != mark
+        })
+        // The pointer leaving the rows block (including moving into empty whitespace below the
+        // last row, above the first row, or outside the list): the hovered row returns to rest
+        // immediately while keyboard-driven selection stays intact.
+        .on_hover_change(|s: &mut S, inside: bool, tx: &mut rune::Tx| {
+            if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
+                s.send(Event::Unhover, tx);
+            } else {
+                tx.live_only();
+            }
         });
     let held = held_copies::<S>(k, mail);
     // Room for a notice under the last row, always, not on the list's frame and not only while one
@@ -1017,14 +1047,6 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         // Where the list is scrolled to, for the person's place.
         .on_scroll_offset(note_scroll_offset)
         .on_wheel(move |s: &mut S, ev, tx| wheel_list(look, s, ev, tx))
-        // The pointer leaving the list: the row it showed goes back to rest (the keys' cursor stays).
-        .on_hover_change(|s: &mut S, inside: bool, tx: &mut rune::Tx| {
-            if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
-                s.send(Event::Unhover, tx);
-            } else {
-                tx.live_only();
-            }
-        })
         // Moving down, a row of what comes next stays in view (W15).
         .scroll_margin(margin(look, KEY))
         // Tab and Shift-Tab step the inbox's splits while the list has the keys.

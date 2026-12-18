@@ -41,8 +41,7 @@ pub fn find_field(s: &App, k: &Kit) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
     // With suggestions under the field, the arrows move through them and Tab or Enter takes
-    // one; else who the words name come first: Down moves into them, Tab or Enter scopes the
-    // search to one, and with none highlighted Down, Tab and Enter take the keys to the results.
+    // one; otherwise Down, Tab, and Enter move straight to the matching email results.
     let keys = |s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| -> bool {
         use rune::Key as K;
         if crate::app::search_cycle(s, ev, tx) {
@@ -50,29 +49,21 @@ pub fn find_field(s: &App, k: &Kit) -> El {
         }
         let suggesting = s.mail.find_suggestions().is_some();
         let pick = s.mail.finder().map_or(0, |f| f.pick);
-        let picked = s.mail.find_entity_pick();
-        let named = !s.mail.find_entities().is_empty();
         let e = match ev.key {
             // One level at a time: the suggestions, then search itself.
             K::Escape if suggesting => Event::FindHush,
-            // A highlighted entity goes before the search itself, the words and results staying.
-            K::Escape if let Some(n) = picked => Event::FindEntityStep(-(n as i32) - 1),
             K::Escape => Event::FindClose,
             K::Down if suggesting => Event::FindSuggest(1),
             K::Up if suggesting => Event::FindSuggest(-1),
             K::Tab | K::Enter if suggesting => Event::FindPick(pick),
-            // Down moves through who the words name; Up takes the highlight back, and Tab or
-            // Enter scopes the search to that one.
-            K::Down if named => Event::FindEntityStep(1),
-            K::Up if picked.is_some() => Event::FindEntityStep(-1),
-            K::Tab | K::Enter if let Some(n) = picked => Event::FindEntity(n),
-            // Down or Tab: the keys go into the results, where E, S, # and the rest act (with
-            // no results they stay in the field; nothing reaches the mailbox behind the search).
+            // Down or Tab: the keys go directly into the email results, where J/K, Up/Down,
+            // Enter, E, S, # and the rest act (with no results they stay in the field; nothing
+            // reaches the mailbox behind the search).
             K::Down | K::Tab => Event::FindToResults,
             // Nothing found: the model may read the words as filters (know.rs).
             K::Enter if s.mail.finder().is_some_and(|f| f.hits.is_empty()) => Event::Know(crate::mail::know::KnowEvent::Interpret),
-            // Enter runs the search as Superhuman's does: the keys go to the results, the first
-            // one under the cursor, and Enter there opens it (J J Enter never replies to all).
+            // Enter moves the keys straight to the first email result, and Enter there opens it
+            // (J J Enter never replies to all).
             K::Enter => Event::FindToResults,
             _ => return false,
         };
@@ -137,7 +128,7 @@ pub fn sending_strip(s: &App, k: &Kit) -> Option<El> {
 
 /// Clean icon-only Filter button on the in-card search bar row: opens the search filters menu
 /// with a subtle accent dot when any filter is active.
-fn filter_icon_button(k: &Kit, q: &str) -> El {
+fn filter_icon_button<S: Host>(k: &Kit, q: &str, on_key: Option<fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool>) -> El {
     let i = theme::ink(k.dark);
     let has = |t: &str| crate::mail::find::has(q, t);
     let toks = crate::mail::find::tokens(q);
@@ -147,7 +138,7 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
     let on = [unread, starred, attachment, from, date].iter().filter(|x| **x).count();
     let tip = if on > 0 { format!("Filter ({on} active)") } else { "Filter".to_owned() };
 
-    let btn = row()
+    let mut btn = row()
         .key("chip-filters")
         .role("button")
         .label(tip.clone())
@@ -162,7 +153,6 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
         .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .on_key(crate::app::search_cycle)
         .child(icon(&icons::SLIDERS, 16.0).color(if on > 0 { i.accent } else { i.muted }).group_color(i.text).a11y_hidden())
         .children((on > 0).then(|| {
             el()
@@ -172,7 +162,7 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
                 .pin(None, Some(4.0), Some(4.0), None)
                 .a11y_hidden()
         }))
-        .on_press_tx(move |_s: &mut App, tx: &mut Tx| {
+        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
             use rune::{PopupItem, PopupMenu};
             let menu = PopupMenu::new()
                 .item(PopupItem::new("is:unread", "Unread").checked(unread))
@@ -186,7 +176,7 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
                 .item(PopupItem::new("older_than:1y", "Older Than a Year"))
                 .separator()
                 .item(PopupItem::new("browse:files", "Browse Files"));
-            tx.popup_menu(menu, "chip-filters", |s: &mut App, picked, tx| {
+            tx.popup_menu(menu, "chip-filters", |s: &mut S, picked, tx| {
                 let Some(f) = picked else { return };
                 if f == "browse:files" {
                     s.send(Event::Files(crate::mail::browse::Act::InSearch), tx);
@@ -195,6 +185,9 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
                 }
             });
         });
+    if let Some(handler) = on_key {
+        btn = btn.on_key(handler);
+    }
     k.interactive(btn)
 }
 
@@ -202,11 +195,21 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
 pub const RESULTS_KEY: &str = "search-results";
 
 /// Search's results, laid over the list (which keeps its place and scroll underneath). Under
-/// the field: filter chips, suggestions for the operator being typed, what the engine would
-/// ignore, and how many conversations match; then the matches in the list's own rows, page by
-/// page as the person scrolls, with where they matched marked. Recent searches while empty.
+/// the compact in-card search bar: suggestions for the operator being typed, any engine warnings,
+/// and then matching emails directly as one clean, flat list using the exact same row hover and
+/// visual behavior as the main Inbox. Recent searches show while the query is empty.
 pub fn find_results(s: &App, k: &Kit) -> El {
-    let mail = &s.mail;
+    find_results_with(s, k, find_field(s, k), Some(crate::app::search_cycle), Some(super::splits::tab_keys))
+}
+
+fn find_results_with<S: Host>(
+    s: &S,
+    k: &Kit,
+    field: El,
+    on_filter_key: Option<fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool>,
+    on_list_key: Option<fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool>,
+) -> El {
+    let mail = s.mail();
     let i = theme::ink(k.dark);
     let Some(f) = mail.finder() else { return el() };
     // One of the person's own splits: its rows alone, as the inbox's are, the list showing until
@@ -261,7 +264,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(icon(&icons::CLOSE, 13.0).color(i.faint).group_color(i.text).a11y_hidden())
-            .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::FindClose, tx)),
+            .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::FindClose, tx)),
     );
     let search_well = theme::craft::well(
         row()
@@ -277,7 +280,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             .center_y()
             .radius(theme::craft::WELL)
             .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
-            .child(find_field(s, k))
+            .child(field)
             .child(close_btn),
         k.dark,
     );
@@ -292,7 +295,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             .center_y()
             .justify_between()
             .child(search_well)
-            .child(filter_icon_button(k, &f.query)),
+            .child(filter_icon_button(k, &f.query, on_filter_key)),
     );
     // The model reading a search that found nothing (know.rs).
     head = head.children(crate::parts::answer::reading_search(k, mail));
@@ -313,7 +316,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
                 .child(text(shown.clone()).font(ty::ROW).color(i.text).truncate().a11y_hidden())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindPick(n), tx));
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::FindPick(n), tx));
             r = k.interactive(r);
             if here {
                 r = r.fill(i.selection);
@@ -321,47 +324,6 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             list = list.child(r);
         }
         head = head.child(list);
-    }
-    // Who the words name, above the conversations: Down from the field highlights one, Enter
-    // or Tab scopes the search to it.
-    if !split && !q.is_empty() && !mail.find_entities().is_empty() {
-        let picked = mail.find_entity_pick();
-        head = head.child(row().key("people-heading").h(36.0).pl(f::text_x()).items_end().pb(6.0).child(text("People").font(ty::HEADING).color(i.muted)).role("heading").label("People"));
-        let mut people = col().key("find-people").role("listbox").label("People").w_full();
-        for (n, e) in mail.find_entities().iter().enumerate() {
-            let count = match e.conversations {
-                1 => "1 conversation".to_owned(),
-                c => format!("{} conversations", crate::mail::dir::grouped(c)),
-            };
-            let mut r = row()
-                .key(format!("entity-{n}"))
-                .role("option")
-                .label(format!("{}, {}", e.name, e.address))
-                .w_full()
-                .h(36.0)
-                // On the results' grid: the mark over their unread dots, the name on their senders.
-                .pl(f::dot_x() - f::inset() - 8.0)
-                .gap(f::dot() / 2.0 - 8.0)
-                .center_y()
-                .radius(theme::depth::row())
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                .cursor(rune::Cursor::Pointer)
-                .child(crate::parts::mark::avatar(k, &e.name, 16.0))
-                .child(text(e.name.clone()).spans(crate::parts::rows::column::ranged(k, &e.name, &e.ranges, 0)).font(ty::ROW).color(i.text).truncate().a11y_hidden())
-                .child(text(e.address.clone()).font(ty::UI).color(i.muted).truncate().shrink().a11y_hidden())
-                .child(el().grow(1.0).a11y_hidden())
-                .child(text(count).font(ty::UI).color(i.muted).pr(f::end() - f::inset()).a11y_hidden())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindEntity(n), tx));
-            r = k.interactive(r);
-            if picked == Some(n) {
-                r = r.fill(i.selection);
-            }
-            people = people.child(col().w_full().px(f::inset()).child(r));
-        }
-        // The room the entities had while the words only grew, so the results under it hold still
-        // as typing narrows three people to one.
-        let room = f.entity_room.saturating_sub(mail.find_entities().len());
-        head = head.child(people.child(el().h(36.0 * room as f32).a11y_hidden()));
     }
     for (n, (_, why)) in mail.find_problems().into_iter().enumerate() {
         head = head.child(line(&format!("find-problem-{n}"), why, k.c.danger.fg));
@@ -395,7 +357,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     .cursor(rune::Cursor::Pointer)
                     .child(icon(&glyphs::SEARCH, 14.0).color(i.faint).a11y_hidden())
                     .child(text(r.clone()).font(ty::ROW).color(i.text).truncate().a11y_hidden())
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindRecent(words.clone()), tx));
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::FindRecent(words.clone()), tx));
                 head = head.child(col().w_full().px(f::inset()).child(k.interactive(b)));
             }
         }
@@ -429,7 +391,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 if suffix.is_some() {
                     note_row = note_row.child(text("·").font(ty::META).color(i.faint).a11y_hidden());
                 }
-                note_row = note_row.child(small_button(k, "find-refresh".into(), "Refresh", Event::FindRefresh));
+                note_row = note_row.child(small_button_for::<S>(k, "find-refresh".into(), "Refresh", Event::FindRefresh));
             }
             head = head.child(note_row);
         }
@@ -459,7 +421,8 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     // The matches, as a virtual list: rows build as they scroll in, and the next page is asked
     // for before the person reaches the end.
     let kit = k.clone();
-    // Headings among the hits: "Top results" over the first few, then by day (round 6).
+    // Normal Search is a flat list of matching emails (no section headings); custom splits keep
+    // day headings to match the Inbox list.
     let found = std::rc::Rc::new(mail.found_rows());
     let n = found.len();
     let (keys_of, rows_of, seen_of) = (found.clone(), found.clone(), found.clone());
@@ -472,24 +435,32 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         .virtual_rows(
             n,
             list::estimate(look),
-            move |s: &App, i| {
+            move |s: &S, i| {
                 std::borrow::Cow::Owned(match keys_of.get(i) {
-                    Some(crate::mail::FoundRow::Hit(h)) => s.mail.found_hits().get(*h).map_or_else(|| format!("find-gone-{i}"), |hit| crate::mail::key_str(&hit.row.key)),
+                    Some(crate::mail::FoundRow::Hit(h)) => s.mail().found_hits().get(*h).map_or_else(|| format!("find-gone-{i}"), |hit| crate::mail::key_str(&hit.row.key)),
                     Some(crate::mail::FoundRow::Heading(w)) => format!("find-heading-{w}"),
                     None => format!("find-gone-{i}"),
                 })
             },
-            move |s: &App, n| {
-                let mail = &s.mail;
+            move |s: &S, n| {
+                let mail = s.mail();
                 let hit_at = match rows_of.get(n) {
                     Some(crate::mail::FoundRow::Hit(h)) => *h,
                     // A split's days as the inbox's list has them.
-                    Some(crate::mail::FoundRow::Heading(words)) if split => return crate::parts::rows::column::header_row(&kit, words, n == 0, look.density),
-                    Some(crate::mail::FoundRow::Heading(words)) => {
-                        let ink = theme::ink(kit.dark);
-                        return row().h(34.0).pl(f::text_x()).items_end().pb(6.0).child(text(words.clone()).font(weight(ty::HEADING, 450.0)).color(ink.muted).a11y_hidden()).role("heading").label(words.clone());
+                    Some(crate::mail::FoundRow::Heading(words)) if split => {
+                        let heading = crate::parts::rows::column::header_row(&kit, words, n == 0, look.density);
+                        if inbox_html_rune::touch() {
+                            return heading;
+                        }
+                        return heading.on_pointer_move_local(|s: &mut S, _p: rune::PointerEvent, tx: &mut Tx| {
+                            if s.mail().pointed() && !s.mail().keys_driving() {
+                                s.send(Event::Unhover, tx);
+                            } else {
+                                tx.live_only();
+                            }
+                        });
                     }
-                    None => return el(),
+                    Some(crate::mail::FoundRow::Heading(_)) | None => return el(),
                 };
                 let Some(hit) = mail.found_hits().get(hit_at) else { return el() };
                 let t = &hit.row;
@@ -530,12 +501,12 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 let mut row_el = rune::memo(
                     row_key,
                     (facts, state, look, style, mail.picking(), mail.directory().row_meta_rev, room, match_sig, answered, signin, triage),
-                    || crate::parts::rows::column::thread_row_marked::<App>(&kit, mail, t, look, state, marks),
+                    || crate::parts::rows::column::thread_row_marked::<S>(&kit, mail, t, look, state, marks),
                 )
                     .focus_selected(selected);
                 if !inbox_html_rune::touch() {
                     let under = item.clone();
-                    row_el = row_el.on_pointer_move_local(move |s: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
+                    row_el = row_el.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut Tx| {
                         let at = [p.window_x, p.window_y];
                         if s.mail().hover_at() == Some(at) {
                             tx.live_only();
@@ -543,12 +514,12 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                         }
                         let before = {
                             let m = s.mail();
-                            (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
+                            (m.cursor(), m.cursor_shown(), m.keys_driving(), m.pointed(), m.revisions().list)
                         };
                         s.send(Event::Hover(under.clone(), at), tx);
                         let after = {
                             let m = s.mail();
-                            (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
+                            (m.cursor(), m.cursor_shown(), m.keys_driving(), m.pointed(), m.revisions().list)
                         };
                         if before == after {
                             tx.live_only();
@@ -556,7 +527,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     });
                 }
                 row_el
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         let m = tx.mods();
                         let event = match &open {
                             Item::Thread(k) if m.shift => Event::PickTo(k.clone()),
@@ -565,9 +536,9 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                         };
                         s.send(event, tx);
                     })
-                    .on_secondary_press(move |s: &mut App, p, tx: &mut Tx| {
+                    .on_secondary_press(move |s: &mut S, p, tx: &mut Tx| {
                         s.send(Event::Point(Item::Thread(key.clone())), tx);
-                        list::open_menu::<App>(&s.mail, &key, p.into(), tx);
+                        list::open_menu::<S>(s.mail(), &key, p.into(), tx);
                     })
             },
         )
@@ -578,21 +549,45 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             theme::look(),
             look,
             format!("{:?}{}", mail.cursor(), mail.typing_search()),
-            mail.list_focused(),
-            mail.cursor_shown(),
-            mail.keys_driving(),
-            mail.pointed(),
-            mail.pick_rev(),
+            (mail.list_focused(), mail.cursor_shown(), mail.keys_driving(), mail.pointed()),
+            (mail.pick_rev(), mail.directory().row_meta_rev, mail.signins_rev()),
+            (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions),
         ))
-        .on_visible_rows(move |s: &mut App, r: std::ops::Range<usize>| {
+        .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
             if r.end + 20 >= seen_of.len() {
                 s.send_quiet(Event::FindMore);
             }
             false
         });
+    // Track hover on the tight `find-rows` box (height = exact sum of rows), NOT on the
+    // full-viewport `find-scroll` container: moving below the last row into empty space, above
+    // the first row, or outside the list immediately fires `Event::Unhover`.
+    let rows_box = col()
+        .key("find-rows")
+        .w_full()
+        .on_hover_change(|s: &mut S, inside: bool, tx: &mut Tx| {
+            if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
+                s.send(Event::Unhover, tx);
+            } else {
+                tx.live_only();
+            }
+        })
+        .child(rows);
     // The results take the keys (Down from the field) here: the inbox under them is inert and
     // can't. Not a "find-" key, which holder() reads as the search field's own controls.
-    let body = col().key("find-list").w_full().pt(if split { 4.0 } else { 0.0 }).pb(64.0).child(col().key(RESULTS_KEY).role("listbox").label("Search results").active_descendant(mail.cursor().map(|c| crate::mail::item_key(&c)).unwrap_or_default()).focusable(true).no_focus_ring().on_key(super::splits::tab_keys).w_full().child(col().key("find-rows").w_full().child(rows)));
+    let mut results_box = col()
+        .key(RESULTS_KEY)
+        .role("listbox")
+        .label("Search results")
+        .active_descendant(mail.cursor().map(|c| crate::mail::item_key(&c)).unwrap_or_default())
+        .focusable(true)
+        .no_focus_ring()
+        .w_full()
+        .child(rows_box);
+    if let Some(handler) = on_list_key {
+        results_box = results_box.on_key(handler);
+    }
+    let body = col().key("find-list").w_full().pt(4.0).pb(64.0).child(results_box);
     let scroll = col()
         .key("find-scroll")
         .label("Results")
@@ -600,13 +595,6 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec { stick_bottom: false })
-        .on_hover_change(|s: &mut App, inside: bool, tx: &mut Tx| {
-            if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
-                s.send(Event::Unhover, tx);
-            } else {
-                tx.live_only();
-            }
-        })
         .scroll_margin(list::margin(look, "find-scroll"))
         .items_center()
         .child(body);
@@ -625,6 +613,10 @@ pub fn find_results(s: &App, k: &Kit) -> El {
 
 /// A quiet text button in a list (Check again, Undo).
 fn small_button(k: &Kit, key: String, words: &str, event: Event) -> El {
+    small_button_for::<App>(k, key, words, event)
+}
+
+fn small_button_for<S: Host>(k: &Kit, key: String, words: &str, event: Event) -> El {
     let i = theme::ink(k.dark);
     let b = row()
         .key(key)
@@ -639,7 +631,7 @@ fn small_button(k: &Kit, key: String, words: &str, event: Event) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(text(words.to_owned()).font(weight(ty::UI, 520.0)).color(i.text).a11y_hidden())
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx));
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
     k.interactive(theme::craft::press(theme::craft::key(b, k.dark)))
 }
 
@@ -947,5 +939,289 @@ pub fn selection_bar(s: &App, k: &Kit) -> Option<El> {
         line = line.child(small_button(k, "pick-everything".into(), &words, Event::PickEverything).transition(super::dock::fade()));
     }
     Some(line.child(small_button(k, "pick-clear".into(), "Clear", Event::ClearPicks)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail::{FoundRow, Req};
+    use crate::parts::rows::RowState;
+
+    struct TestHost {
+        mail: Mail,
+    }
+
+    impl TestHost {
+        fn with_search(hits: Vec<inbox_api::SearchHit>, entities: Vec<inbox_api::EntityHit>, ranked: bool, top: usize) -> Self {
+            let mut mail = Mail::new(
+                inbox_core::Settings::default(),
+                inbox_core::LocalClock::new(1_700_000_000_000, 0),
+                &std::collections::HashMap::new(),
+            );
+            let _ = mail.step(Event::FindWith("invoice".to_owned()), 1.0);
+            let total = hits.len();
+            let page = inbox_api::SearchPage {
+                revision: 1,
+                top,
+                hits,
+                total,
+                more: false,
+                next: None,
+                indexing: 0,
+                changed: false,
+                rejected: Vec::new(),
+                entities,
+                ranked,
+            };
+            let _ = mail.answer(
+                Req::SearchMail {
+                    text: "invoice".to_owned(),
+                    scope: "@live".to_owned(),
+                    after: None,
+                },
+                Ok(inbox_api::Answer::SearchPage(page)),
+                2.0,
+            );
+            Self { mail }
+        }
+    }
+
+    impl Host for TestHost {
+        fn mail(&self) -> &Mail { &self.mail }
+        fn send(&mut self, event: Event, _tx: &mut Tx) { let _ = self.mail.step(event, 3.0); }
+        fn send_quiet(&mut self, event: Event) { let _ = self.mail.step(event, 3.0); }
+        fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+        fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+        fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+        fn mac(&self) -> crate::native::MacState { unreachable!() }
+        fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
+        fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+        fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+        fn remote_back(&mut self) -> bool { false }
+        fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+        fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+        fn html(&self) -> &crate::html::Html { unreachable!() }
+        fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
+        fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+        fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+        fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+        fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+        fn compose_enter(&mut self, _: crate::compose::Field) {}
+        fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+        fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+        fn compose_hide_people(&mut self) {}
+        fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+        fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+        fn compose_toggle(&mut self, _: bool) {}
+        fn compose_show_bcc(&mut self) {}
+        fn compose_keep_this(&mut self) {}
+        fn compose_open_other(&mut self, _: &mut Tx) {}
+        fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+        fn compose_line(&mut self, _: &str) {}
+        fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+        fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+        fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+        fn compose_all_files(&mut self) {}
+        fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+        fn cancel_remove(&mut self) -> bool { false }
+        fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+        fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+        fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+        fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+        fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+        fn compose_moving(&mut self, _: f64) {}
+        fn compose_from_open(&mut self) {}
+        fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+        fn compose_later_open(&mut self, _: bool) {}
+        fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_later_unread(&mut self) {}
+        fn compose_from(&mut self, _: String, _: String) {}
+        fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+        fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+        fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+        fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+        fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+        fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+    }
+
+    fn make_hit(id: &str, subject: &str, sender: &str, date: i64) -> inbox_api::SearchHit {
+        inbox_api::SearchHit {
+            row: inbox_api::Summary {
+                key: inbox_api::Key::new("acct", id),
+                facts: inbox_api::Card {
+                    account: "acct".into(),
+                    id: id.to_owned(),
+                    subject: subject.to_owned(),
+                    sender: sender.to_owned(),
+                    sender_address: Some(format!("{}@example.com", sender.to_ascii_lowercase())),
+                    preview: format!("Preview for {subject}"),
+                    date,
+                    messages: 1,
+                    unread: false,
+                    unread_count: 0,
+                    starred: false,
+                    attachment: false,
+                    draft: false,
+                    invite: false,
+                    team: false,
+                    category: String::new(),
+                    basis: String::new(),
+                    arrived_at: None,
+                },
+                participants: sender.to_owned(),
+                people: Vec::new(),
+                lead: sender.to_owned(),
+                mailboxes: vec!["inbox".into()],
+                fresh: false,
+                impostor: None,
+                signin: None,
+                pinned: false,
+                watched: false,
+                reply_all: false,
+                triage: None,
+            },
+            matches: Default::default(),
+            server: false,
+        }
+    }
+
+    fn search_test_view(s: &TestHost, cx: &mut rune::Cx<TestHost>) -> El {
+        let settings = s.mail.settings();
+        let look = theme::begin(cx, false, &settings.theme, settings.accent, s.mail.clock());
+        let k = theme::kit(look);
+        let field = el().key(FIND_KEY).grow(1.0).h(22.0);
+        col().key("root").w_full().h_full().child(find_results_with(s, &k, field, None, None))
+    }
+
+    #[test]
+    fn search_renders_emails_only_with_zero_people_and_zero_best_matches_heading() {
+        let hits = vec![
+            make_hit("t-0", "Invoice #1042", "Alice", 1_700_000_000_000),
+            make_hit("t-1", "Invoice #1043", "Bob", 1_699_900_000_000),
+        ];
+        let entities = vec![inbox_api::EntityHit {
+            kind: inbox_api::EntityKind::Person,
+            name: "Alice".to_owned(),
+            address: "alice@example.com".to_owned(),
+            conversations: 3,
+            ranges: vec![(0, 5)],
+            written: true,
+            last_ms: 1_700_000_000_000,
+        }];
+        let host = TestHost::with_search(hits, entities, true, 1);
+
+        // Zero People entities and flat Hit-only rows (no "Best matches" or "Top results").
+        assert!(host.mail.find_entities().is_empty());
+        assert_eq!(host.mail.found_rows(), vec![FoundRow::Hit(0), FoundRow::Hit(1)]);
+
+        let mut rt = rune::Runtime::new(host, search_test_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+        rt.frame(0.1);
+        rt.frame(0.1);
+        let tree = rt.elements();
+
+        assert!(!tree.iter().any(|n| n.path.contains("people-heading") || n.path.contains("find-people") || n.path.contains("entity-")));
+        assert!(!tree.iter().any(|n| n.path.contains("find-heading-")));
+        assert!(!tree.iter().any(|n| matches!(n.text.as_deref(), Some("People" | "Best matches" | "Top results"))));
+        assert!(tree.iter().any(|n| n.path.ends_with("/acct:t-0")));
+        assert!(tree.iter().any(|n| n.path.ends_with("/acct:t-1")));
+
+        // Keyboard navigation moves directly over email rows with zero phantom People offset.
+        let item0 = Item::Thread(inbox_api::Key::new("acct", "t-0"));
+        let item1 = Item::Thread(inbox_api::Key::new("acct", "t-1"));
+        let _ = rt.state.mail.step(Event::FindToResults, 4.0);
+        assert_eq!(rt.state.mail.cursor(), Some(item0.clone()));
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Focused);
+
+        let _ = rt.state.mail.step(Event::Move(1), 5.0);
+        assert_eq!(rt.state.mail.cursor(), Some(item1.clone()));
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item1)), RowState::Focused);
+
+        let _ = rt.state.mail.step(Event::Move(-1), 6.0);
+        assert_eq!(rt.state.mail.cursor(), Some(item0.clone()));
+
+        // Moving up from the first email returns cleanly to the search field with no stuck row.
+        let _ = rt.state.mail.step(Event::Move(-1), 7.0);
+        assert!(rt.state.mail.typing_search());
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Rest);
+    }
+
+    #[test]
+    fn search_hover_clears_when_pointer_moves_below_last_row_above_first_or_outside() {
+        let hits = vec![make_hit("t-only", "Solo invoice", "Alice", 1_700_000_000_000)];
+        let item0 = Item::Thread(inbox_api::Key::new("acct", "t-only"));
+        let host = TestHost::with_search(hits, Vec::new(), true, 0);
+
+        let mut rt = rune::Runtime::new(host, search_test_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+        rt.frame(0.1);
+        rt.frame(0.1);
+
+        let row_rect = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.path.ends_with("/acct:t-only"))
+            .expect("single search result row should be rendered")
+            .rect;
+        let cx = row_rect[0] + row_rect[2] * 0.5;
+        let row_mid_y = row_rect[1] + row_rect[3] * 0.5;
+        let row_bottom = row_rect[1] + row_rect[3];
+
+        // Initially nothing is hovered.
+        assert!(!rt.state.mail.pointed());
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Rest);
+
+        // Hovering the single email row highlights ONLY that row.
+        rt.pointer_move(cx, row_mid_y);
+        rt.frame(0.0);
+        assert!(rt.state.mail.pointed());
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Focused);
+
+        // Hovering way below the single email row (empty whitespace inside the scroll pane)
+        // immediately clears hover so the last row never stays stuck highlighted.
+        rt.pointer_move(cx, row_bottom + 180.0);
+        rt.frame(0.0);
+        assert!(!rt.state.mail.pointed());
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Rest);
+
+        // Hover back on the row, then move just 2pt below its bottom edge -> clears immediately.
+        rt.pointer_move(cx, row_mid_y);
+        rt.frame(0.0);
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Focused);
+
+        rt.pointer_move(cx, row_bottom + 2.0);
+        rt.frame(0.0);
+        assert!(!rt.state.mail.pointed());
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Rest);
+
+        // Hover back on the row, then move above the first row (into the search bar) -> clears.
+        rt.pointer_move(cx, row_mid_y);
+        rt.frame(0.0);
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Focused);
+
+        rt.pointer_move(cx, (row_rect[1] - 12.0).max(4.0));
+        rt.frame(0.0);
+        assert!(!rt.state.mail.pointed());
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Rest);
+
+        // Hover back on the row, then leave the window -> clears.
+        rt.pointer_move(cx, row_mid_y);
+        rt.frame(0.0);
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Focused);
+
+        rt.pointer_leave();
+        rt.frame(0.0);
+        assert!(!rt.state.mail.pointed());
+        assert_eq!(list::state_of(&rt.state.mail, Some(&item0)), RowState::Rest);
+    }
 }
 
