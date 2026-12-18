@@ -1090,9 +1090,8 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
     }
     let address = m.header.from.address.clone().unwrap_or_default();
     let face_key = if address.is_empty() { who.to_lowercase() } else { address.to_lowercase() };
-    // The face is part of the name: hovering either lights the name's pill, and a press on
-    // either opens the message with its details.
-    let who_key = format!("who-{}", m.header.id);
+    // The face shows the sender's address tooltip and opens the message with its details on press,
+    // without lighting the name's hover pill.
     let who_tip = match m.header.from.address.as_deref().filter(|_| !me) {
         // Only the address behind the name: the name is what the pointer is on.
         Some(a) => a.to_owned(),
@@ -1111,7 +1110,6 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
     r = r.child(
         el().key("folded-face")
             .child(turns::face(k, mail, account, &address, &inbox_core::format::initials(&face_name(mail, account, me, &who)), turns::hue_of(&face_key)))
-            .hover_group_shared(who_key.clone())
             .help(who_tip.clone())
             .cursor(rune::Cursor::Pointer)
             .on_press_tx(open_details.clone())
@@ -1142,7 +1140,7 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
                 .pr(4.0)
                 .radius(theme::craft::CELL)
                 .hover(i.hover)
-                .hover_group_shared(who_key)
+                .hover_group()
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .help(who_tip)
                 .child(text(shown_who).font(name_font).color(if me { i.muted } else { i.text }).truncate().shrink().min_w(0.0).a11y_hidden())
@@ -2489,7 +2487,7 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)
         .press(i.pressed)
-        .hover_group_shared(format!("who-{}", h.id))
+        .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .fill(if open { i.hover } else { rune::Color::TRANSPARENT })
@@ -2504,14 +2502,13 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     let face_key = h.from.address.clone().map(|a| a.to_lowercase()).unwrap_or_else(|| who_said.to_lowercase());
     let face = turns::face(k, mail, &key.account, h.from.address.as_deref().unwrap_or(""), &inbox_core::format::initials(&face_name(mail, &key.account, me, &who_said)), turns::hue_of(&face_key));
     // 12 from the face to the name, as on the folded line.
-    // The face is part of the name: hovering it lights the name's pill, and a press on it shows
-    // or hides the details as the name does.
+    // The face shows the sender's address tooltip and toggles details on press, without lighting
+    // the name's hover pill.
     let face_id = id.clone();
     let face = el()
         .key("face-toggle")
         .child(face)
         .mr(4.0)
-        .hover_group_shared(format!("who-{}", h.id))
         .help(name_tip)
         .cursor(rune::Cursor::Pointer)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -4817,3 +4814,269 @@ pub static MORE: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="3.5" cy="8" r="1.15" fill="currentColor"/><circle cx="8" cy="8" r="1.15" fill="currentColor"/><circle cx="12.5" cy="8" r="1.15" fill="currentColor"/>"#,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_api::{ContentState, Header, MessageHeaders, ReaderMessage, ReaderPage, TextState};
+    use inbox_api::mail::Person;
+
+    struct HeaderTestHost {
+        mail: Mail,
+        html: Html,
+        key: Key,
+        open_msg: ReaderMessage,
+        folded_msg: ReaderMessage,
+    }
+
+    impl Host for HeaderTestHost {
+        fn mail(&self) -> &Mail { &self.mail }
+        fn send(&mut self, event: Event, _tx: &mut Tx) { let _ = self.mail.step(event, 0.0); }
+        fn send_quiet(&mut self, event: Event) { let _ = self.mail.step(event, 0.0); }
+        fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+        fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+        fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+        fn mac(&self) -> crate::native::MacState { unreachable!() }
+        fn send_when_read(&mut self, _: Key, _: Event, _: &mut Tx) {}
+        fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+        fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+        fn remote_back(&mut self) -> bool { false }
+        fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+        fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+        fn html(&self) -> &crate::html::Html { &self.html }
+        fn html_mut(&mut self) -> &mut crate::html::Html { &mut self.html }
+        fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+        fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+        fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+        fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+        fn compose_enter(&mut self, _: crate::compose::Field) {}
+        fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+        fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+        fn compose_hide_people(&mut self) {}
+        fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+        fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+        fn compose_toggle(&mut self, _: bool) {}
+        fn compose_show_bcc(&mut self) {}
+        fn compose_keep_this(&mut self) {}
+        fn compose_open_other(&mut self, _: &mut Tx) {}
+        fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+        fn compose_line(&mut self, _: &str) {}
+        fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+        fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+        fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+        fn compose_all_files(&mut self) {}
+        fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+        fn cancel_remove(&mut self) -> bool { false }
+        fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+        fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+        fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+        fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+        fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+        fn compose_moving(&mut self, _: f64) {}
+        fn compose_from_open(&mut self) {}
+        fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+        fn compose_later_open(&mut self, _: bool) {}
+        fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_later_unread(&mut self) {}
+        fn compose_from(&mut self, _: String, _: String) {}
+        fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+        fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+        fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+        fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+        fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+        fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+    }
+
+    fn sample_message(id: &str, name: &str, address: &str) -> ReaderMessage {
+        let header = Header {
+            automated: None,
+            images_allowed: false,
+            unsubscribe: None,
+            problem: None,
+            arrived_at: None,
+            starred: false,
+            size_estimate: None,
+            unread: false,
+            parts: Vec::new(),
+            mailboxes: Vec::new(),
+            id: id.to_owned(),
+            date: 1_700_000_000_000,
+            from: Person { name: name.to_owned(), address: Some(address.to_owned()) },
+            to: Vec::new(),
+            cc: Vec::new(),
+            preview: "Hello from sender".to_owned(),
+            quoted: None,
+            invite: None,
+            attachments: Vec::new(),
+            mime: None,
+            fetchable: true,
+            text: Some("Hello from sender".to_owned()),
+            clipped: false,
+        };
+        ReaderMessage {
+            text_cut: None,
+            from_raw: format!("{name} <{address}>"),
+            headers: MessageHeaders::default(),
+            text: TextState::Here,
+            from_me: false,
+            header,
+            content: ContentState::Loaded,
+            markup: Vec::new(),
+            authenticated_domain: None,
+            impostor: None,
+        }
+    }
+
+    #[test]
+    fn avatar_hover_shows_email_tooltip_without_highlighting_sender_name() {
+        let mut mail = Mail::new(
+            inbox_core::Settings::default(),
+            LocalClock::new(1_700_000_000_000, 0),
+            &std::collections::HashMap::new(),
+        );
+        let key = Key::new("acct-1", "conv-avatar-hover");
+        let folded_msg = sample_message("msg-folded", "Bob Stone", "bob@example.com");
+        let open_msg = sample_message("msg-open", "Alice Chen", "alice@example.com");
+        let page = ReaderPage {
+            earlier: None,
+            failure: None,
+            failed: 0,
+            ready: 2,
+            start: None,
+            focus: None,
+            key: key.clone(),
+            title: "Hover test".to_owned(),
+            revision: 1,
+            total: 2,
+            messages: vec![folded_msg.clone(), open_msg.clone()],
+            next: None,
+            triage: None,
+        };
+        let _ = mail.step(Event::Activate(crate::mail::Item::Thread(key.clone())), 0.0);
+        let _ = mail.answer(
+            crate::mail::Req::Reader { key: key.clone(), after: None },
+            Ok(inbox_api::Answer::Reader(page)),
+            1.0,
+        );
+
+        fn test_view(s: &HeaderTestHost, cx: &mut rune::Cx<HeaderTestHost>) -> El {
+            let settings = s.mail.settings();
+            let theme_look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(theme_look);
+            let look = ReaderLook {
+                title: theme::reading::TITLE_NARROW,
+                body: theme::reading::BODY,
+                sender: theme::reading::SENDER,
+                measure: theme::reading::MEASURE,
+                top: 24.0,
+                title_in_band: false,
+            };
+            set_pane_now(Some(800.0));
+            col()
+                .key(KEY)
+                .w(800.0)
+                .h(600.0)
+                .pl(80.0)
+                .pr(80.0)
+                .pt(24.0)
+                .gap(24.0)
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .child(folded::<HeaderTestHost>(&k, &s.mail, &s.key.account, &s.folded_msg, look))
+                .child(header::<HeaderTestHost>(&k, &s.mail, &s.html, &s.key, &s.open_msg, look, false))
+        }
+
+        let host = HeaderTestHost {
+            mail,
+            html: Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            key: key.clone(),
+            open_msg,
+            folded_msg,
+        };
+        let mut rt = rune::Runtime::new(host, test_view, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let find_el = |rt: &rune::Runtime<HeaderTestHost>, k: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(k))
+                .unwrap_or_else(|| panic!("expected element with key `{k}`"))
+        };
+
+        // --- Open message header ---
+        let face_el = find_el(&rt, "face-toggle");
+        assert_eq!(face_el.help.as_deref(), Some("alice@example.com"));
+        let fx = face_el.rect[0] + face_el.rect[2] * 0.5;
+        let fy = face_el.rect[1] + face_el.rect[3] * 0.5;
+        rt.pointer_move(fx, fy);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let name_while_face_hovered = find_el(&rt, "name-toggle");
+        assert_eq!(
+            name_while_face_hovered.hover, 0.0,
+            "hovering open message avatar must not highlight sender name"
+        );
+        assert_eq!(name_while_face_hovered.help.as_deref(), Some("alice@example.com"));
+
+        // Clicking avatar still toggles details.
+        assert!(!rt.state.mail.shows_details("msg-open"));
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+        assert!(rt.state.mail.shows_details("msg-open"));
+
+        // Hovering the sender name directly still highlights it on its own.
+        let name_el = find_el(&rt, "name-toggle");
+        let nx = name_el.rect[0] + name_el.rect[2] * 0.5;
+        let ny = name_el.rect[1] + name_el.rect[3] * 0.5;
+        rt.pointer_move(nx, ny);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            find_el(&rt, "name-toggle").hover > 0.5,
+            "hovering sender name directly should still highlight it"
+        );
+
+        // --- Folded message header ---
+        let folded_face = find_el(&rt, "folded-face");
+        assert_eq!(folded_face.help.as_deref(), Some("bob@example.com"));
+        let ffx = folded_face.rect[0] + folded_face.rect[2] * 0.5;
+        let ffy = folded_face.rect[1] + folded_face.rect[3] * 0.5;
+        rt.pointer_move(ffx, ffy);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let folded_name_while_face_hovered = find_el(&rt, "folded-name");
+        assert_eq!(
+            folded_name_while_face_hovered.hover, 0.0,
+            "hovering folded message avatar must not highlight sender name"
+        );
+        assert_eq!(folded_name_while_face_hovered.help.as_deref(), Some("bob@example.com"));
+
+        // Hovering folded sender name directly still highlights it.
+        let folded_name = find_el(&rt, "folded-name");
+        let fnx = folded_name.rect[0] + folded_name.rect[2] * 0.5;
+        let fny = folded_name.rect[1] + folded_name.rect[3] * 0.5;
+        rt.pointer_move(fnx, fny);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            find_el(&rt, "folded-name").hover > 0.5,
+            "hovering folded sender name directly should still highlight it"
+        );
+    }
+}
