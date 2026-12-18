@@ -5738,6 +5738,7 @@ impl Host for App {
         if let Some(due) = self.mail.signin_tick(wall) {
             tx.wake_at(tx.clock() + (due - wall).max(250) as f64 / 1000.0);
         }
+        crate::parts::signin::tend_arrival(&mut self.mail, Instant::now(), tx);
         if self.mail.in_signins_tab() && self.mail.signins().is_empty() {
             crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::TopTabs);
             self.send(Event::SetTab(inbox_core::views::HOME_NEEDS_YOU), tx);
@@ -8436,6 +8437,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if let Some(due) = s.mail.drawer_wake() {
         tx.wake_at(due.max(now));
     }
+    // Fresh sign-in arrival toast reverts to the resting summary pill once its 8 s window elapses.
+    crate::parts::signin::tend_arrival(&mut s.mail, Instant::now(), tx);
     // Another conversation in the reader: Quick Look over the last one's files closes.
     if s.quick_look_over.is_some() && s.quick_look_over.as_ref() != s.mail.reader().key.as_ref() {
         s.close_quick_look();

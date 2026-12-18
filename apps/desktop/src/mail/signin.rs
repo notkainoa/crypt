@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use inbox_api::{Answer, Count, Fault, HomeSection, Key, ListPage, Row, Summary, ViewQuery};
 use inbox_core::signin as words;
@@ -21,6 +22,14 @@ use super::{Effects, Mail, Req};
 /// Ephemeral Home tab slug for active fresh sign-in codes and magic login links.
 /// Only rendered in the Inbox top tab bar while ≥ 1 fresh sign-in is active.
 pub const HOME_SIGNINS: &str = "signins";
+
+/// How long a newly arrived sign-in stays pinned in its specific arrival toast (Phase 1) before
+/// reverting to the resting summary pill (Phase 2).
+pub const ARRIVAL_WINDOW: Duration = Duration::from_secs(8);
+
+/// Small cushion added when scheduling `tx.wake_at(...)` so the wake always fires after
+/// `ARRIVAL_WINDOW` has elapsed on `Instant::now()`.
+const ARRIVAL_WAKE_EPSILON_SECS: f64 = 0.02;
 
 /// How many of the inboxes' newest conversations are looked at.
 const PAGE: usize = 30;
@@ -107,6 +116,14 @@ pub(super) struct SignIns {
     /// Keys whose bottom floating toast was dismissed via `×`: hides the toast until a newer
     /// fresh sign-in arrives, while keeping the ephemeral `Sign-ins` tab visible.
     toast_dismissed: HashSet<Key>,
+    /// Active sign-in keys already observed in this session; keys present on initial load are
+    /// recorded here so startup never fires a fresh-arrival toast.
+    known_keys: HashSet<Key>,
+    /// Becomes `true` once the first `Req::SignIns` snapshot has been observed.
+    baseline_loaded: bool,
+    /// A sign-in that arrived while the app was running, paired with its arrival instant.
+    /// Drives Phase 1 (specific arrival toast) for `ARRIVAL_WINDOW` (8 s).
+    fresh_arrival: Option<(Key, Instant)>,
     /// Moves on whenever what's offered may have changed (a page, a use, an expiry).
     rev: u64,
     /// What was offered at the last count, kept for the frame's readers.
@@ -317,6 +334,7 @@ impl Mail {
         if changed {
             self.signins.rev += 1;
             *self.signins.found.borrow_mut() = None;
+            self.note_signin_arrivals(false, Instant::now());
         }
     }
 
@@ -419,6 +437,9 @@ impl Mail {
     pub(super) fn use_signins(&mut self, keys: impl IntoIterator<Item = Key>) {
         for key in keys {
             self.signins.cached_rows.remove(&key);
+            if self.signins.fresh_arrival.as_ref().is_some_and(|(k, _)| *k == key) {
+                self.signins.fresh_arrival = None;
+            }
             self.signins.used.insert(key);
         }
         self.signins.rev += 1;
@@ -430,8 +451,117 @@ impl Mail {
     /// sign-in arrives, without clearing the ephemeral `Sign-ins` tab.
     pub(super) fn dismiss_signin_toast(&mut self, keys: impl IntoIterator<Item = Key>) {
         self.signins.toast_dismissed.extend(keys);
+        self.signins.fresh_arrival = None;
         self.signins.rev += 1;
         self.revs.list += 1;
+    }
+
+    /// Manually trigger Phase 1 (fresh arrival toast) for `key` starting now.
+    #[allow(dead_code)]
+    pub fn trigger_signin_arrival(&mut self, key: Key) {
+        self.trigger_signin_arrival_at(key, Instant::now());
+    }
+
+    /// Manually trigger Phase 1 (fresh arrival toast) for `key` at an explicit `Instant`.
+    pub fn trigger_signin_arrival_at(&mut self, key: Key, arrived_at: Instant) {
+        self.signins.known_keys.insert(key.clone());
+        self.signins.toast_dismissed.remove(&key);
+        self.signins.fresh_arrival = Some((key, arrived_at));
+        self.signins.rev += 1;
+        self.revs.list += 1;
+    }
+
+    /// The active fresh-arrival sign-in if one arrived within `ARRIVAL_WINDOW` (8 s) and hasn't
+    /// been used or dismissed.
+    pub fn fresh_signin_arrival(&self) -> Option<Found> {
+        self.fresh_signin_arrival_at(Instant::now())
+    }
+
+    /// Deterministic variant of `fresh_signin_arrival` evaluated at `now`.
+    pub fn fresh_signin_arrival_at(&self, now: Instant) -> Option<Found> {
+        let (key, arrived_at) = self.signins.fresh_arrival.as_ref()?;
+        if now.saturating_duration_since(*arrived_at) >= ARRIVAL_WINDOW {
+            return None;
+        }
+        if self.signins.toast_dismissed.contains(key) {
+            return None;
+        }
+        self.signins().iter().find(|f| f.key == *key).cloned()
+    }
+
+    /// Remaining duration in the active Phase 1 arrival window, if any.
+    pub fn fresh_signin_remaining(&self, now: Instant) -> Option<Duration> {
+        let (key, arrived_at) = self.signins.fresh_arrival.as_ref()?;
+        if self.signins.toast_dismissed.contains(key) || !self.signins().iter().any(|f| f.key == *key) {
+            return None;
+        }
+        ARRIVAL_WINDOW.checked_sub(now.saturating_duration_since(*arrived_at)).filter(|d| !d.is_zero())
+    }
+
+    /// The `tx.clock()` timestamp at which the active Phase 1 arrival toast will expire, for
+    /// scheduling `tx.wake_at(...)`.
+    pub fn fresh_signin_wake_clock(&self, now: Instant, tx_clock_secs: f64) -> Option<f64> {
+        if !tx_clock_secs.is_finite() {
+            return None;
+        }
+        let rem = self.fresh_signin_remaining(now)?;
+        Some(tx_clock_secs + rem.as_secs_f64() + ARRIVAL_WAKE_EPSILON_SECS)
+    }
+
+    /// Clears `fresh_arrival` once its 8-second window has elapsed (or its sign-in disappeared).
+    /// Returns `true` when state transitioned so the caller can re-render/animate.
+    pub fn clear_expired_signin_arrival(&mut self, now: Instant) -> bool {
+        let Some((key, arrived_at)) = self.signins.fresh_arrival.as_ref() else {
+            return false;
+        };
+        let expired = now.saturating_duration_since(*arrived_at) >= ARRIVAL_WINDOW;
+        let gone = self.signins.toast_dismissed.contains(key) || !self.signins().iter().any(|f| f.key == *key);
+        if expired || gone {
+            self.signins.fresh_arrival = None;
+            self.signins.rev += 1;
+            self.revs.list += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Record active sign-in keys from the latest snapshot.
+    /// - Before `baseline_loaded` (initial startup load), seeds `known_keys` quietly so startup
+    ///   rests in Phase 2 (unless the debug-only `INBOX_TEST_SIGNIN_ARRIVAL` hook is set).
+    /// - After `baseline_loaded`, any brand-new active sign-in key triggers Phase 1 for 8 s.
+    fn note_signin_arrivals(&mut self, mark_baseline: bool, now: Instant) {
+        let active = self.signins();
+        if !self.signins.baseline_loaded {
+            for f in active.iter() {
+                self.signins.known_keys.insert(f.key.clone());
+            }
+            if mark_baseline {
+                self.signins.baseline_loaded = true;
+                if let Some(key) = debug_arrival_key(&active) {
+                    self.signins.toast_dismissed.remove(&key);
+                    self.signins.fresh_arrival = Some((key, now));
+                    self.signins.rev += 1;
+                    self.revs.list += 1;
+                }
+            }
+            return;
+        }
+        let mut newest_new: Option<Key> = None;
+        for f in active.iter() {
+            if self.signins.known_keys.insert(f.key.clone()) && newest_new.is_none() {
+                newest_new = Some(f.key.clone());
+            }
+        }
+        if let Some(key) = newest_new {
+            self.signins.toast_dismissed.remove(&key);
+            self.signins.fresh_arrival = Some((key, now));
+            self.signins.rev += 1;
+            self.revs.list += 1;
+        } else if let Some((key, _)) = &self.signins.fresh_arrival
+            && !active.iter().any(|f| f.key == *key)
+        {
+            self.signins.fresh_arrival = None;
+        }
     }
 
     /// The page's ask, when the directory has moved on since the last one.
@@ -467,6 +597,7 @@ impl Mail {
                 self.revs.list += 1;
                 self.sync_signins_view(fx);
             }
+            self.note_signin_arrivals(true, Instant::now());
         }
     }
 
@@ -489,5 +620,21 @@ impl Mail {
         let soonest = after.iter().map(|f| f.sign.ends).min()?;
         let minute = (now_ms / 60_000 + 1) * 60_000;
         Some(soonest.min(minute))
+    }
+}
+
+/// Debug-only headless capture hook (`INBOX_TEST_SIGNIN_ARRIVAL=code|link|1`) so `--snap` can
+/// photograph Phase 1 (fresh arrival toast) directly on the demo profile without waiting on mail.
+fn debug_arrival_key(active: &[Found]) -> Option<Key> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let mode = inbox_api::lab_var_os!("INBOX_TEST_SIGNIN_ARRIVAL")?;
+    let mode = mode.to_string_lossy();
+    match mode.as_ref() {
+        "" | "0" => None,
+        "code" => active.iter().find(|f| f.sign.code.is_some()).or_else(|| active.first()).map(|f| f.key.clone()),
+        "link" => active.iter().find(|f| f.sign.code.is_none()).or_else(|| active.first()).map(|f| f.key.clone()),
+        _ => active.first().map(|f| f.key.clone()),
     }
 }
