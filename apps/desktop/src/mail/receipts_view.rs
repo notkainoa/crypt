@@ -3329,12 +3329,12 @@ pub fn month_group_header_row<S: 'static>(
     month_group_header_row_with_export(k, group, first, on_toggle, None::<fn(&mut S, &mut Tx)>)
 }
 
-/// Renders a calendar-month group heading with an optional inline `Export` button on the right
-/// (used on the first month heading so the top bar stays 100% pure category tabs + Compose/Ask).
-pub fn month_group_header_row_with_export<S: 'static>(
+/// Renders the `28pt` collapsible calendar-month group header strip (chevron, month name, record
+/// count, right-aligned tabular currency rollup, and optional inline `Export` button) without outer
+/// list-rhythm padding, so it can sit inside either a flow wrapper or a sticky section band.
+pub fn month_group_header_strip_with_export<S: 'static>(
     k: &Kit,
     group: &MonthGroup,
-    first: bool,
     on_toggle: impl Fn(&mut S, YearMonth, &mut Tx) + 'static,
     on_export: Option<impl Fn(&mut S, &mut Tx) + 'static>,
 ) -> El {
@@ -3357,16 +3357,19 @@ pub fn month_group_header_row_with_export<S: 'static>(
     };
     let lead_x = crate::parts::rows::heading_x(false);
     let trail_x = (f::end() - f::inset()).max(16.0);
-    let top_air = if first { 4.0 } else { 18.0 };
     let has_export = on_export.is_some();
 
     let mut header = row()
         .key(format!("receipts-month-head-{}", month.iso()))
         .role("button")
         .label(label)
-        .expanded(!group.collapsed)
-        .grow(1.0)
-        .min_w(0.0)
+        .expanded(!group.collapsed);
+    header = if has_export {
+        header.grow(1.0).min_w(0.0)
+    } else {
+        header.w_full()
+    };
+    header = header
         .h(28.0)
         .pl((lead_x - 16.0).max(12.0))
         .pr(if has_export { 6.0 } else { trail_x })
@@ -3411,7 +3414,7 @@ pub fn month_group_header_row_with_export<S: 'static>(
 
     header = header.on_press_tx(move |s: &mut S, tx: &mut Tx| on_toggle(s, month, tx));
 
-    let strip = if let Some(export_cb) = on_export {
+    if let Some(export_cb) = on_export {
         let export_btn = k.interactive(theme::craft::press(
             row()
                 .key("receipts-inline-export-btn")
@@ -3436,6 +3439,7 @@ pub fn month_group_header_row_with_export<S: 'static>(
         row()
             .key(format!("receipts-month-strip-{}", month.iso()))
             .w_full()
+            .h(28.0)
             .pr(trail_x)
             .center_y()
             .gap(4.0)
@@ -3444,10 +3448,23 @@ pub fn month_group_header_row_with_export<S: 'static>(
             .child(export_btn)
     } else {
         k.interactive(header)
-    };
+    }
+}
+
+/// Renders a calendar-month group heading with an optional inline `Export` button on the right
+/// (used on the first month heading so the top bar stays 100% pure category tabs + Compose/Ask).
+pub fn month_group_header_row_with_export<S: 'static>(
+    k: &Kit,
+    group: &MonthGroup,
+    first: bool,
+    on_toggle: impl Fn(&mut S, YearMonth, &mut Tx) + 'static,
+    on_export: Option<impl Fn(&mut S, &mut Tx) + 'static>,
+) -> El {
+    let top_air = if first { 4.0 } else { 18.0 };
+    let strip = month_group_header_strip_with_export(k, group, on_toggle, on_export);
 
     col()
-        .key(format!("receipts-month-wrap-{}", month.iso()))
+        .key(format!("receipts-month-wrap-{}", group.month.iso()))
         .w_full()
         .pt(top_air)
         .pb(2.0)
