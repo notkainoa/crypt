@@ -261,7 +261,9 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
 /// inside the email tray.
 fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     use crate::mail::receipts_view::{ReceiptFilter, ReceiptsView, is_records_scope, summaries_from_mail};
-    if !is_records_scope(&mail.route().scope) || mail.finder().is_some() {
+    // Keyed to `band_scope()` (the list actually on screen) so switching into or out of
+    // Receipts & Records never flashes a phantom single-pill title or fights `turn::band_strip`.
+    if !is_records_scope(mail.band_scope()) || mail.finder().is_some() {
         return None;
     }
     let summaries = summaries_from_mail(mail);
@@ -314,12 +316,14 @@ fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
                     .a11y_hidden()
             }))
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                turn::note_nav_source(turn::NavSource::TopTabs);
+                tx.color_motion(rune::Spring::NONE);
                 if reading(&s.mail) {
                     s.send(Event::Back, tx);
                 }
                 s.mail.receipts.set_filter(filter);
-                tx.scroll_to(list::KEY, 0.0, 0.0);
-                tx.wake_at(tx.clock());
+                turn::tend(&s.mail, tx);
+                tx.scroll_to_instant(list::KEY, 0.0, 0.0);
             });
         let b = if active {
             k.interactive_with(b.fill(i.selected), rune::Color::TRANSPARENT, i.pressed)
@@ -505,7 +509,7 @@ fn place_label(mail: &Mail) -> String {
     if !title.is_empty() && (title != "Inbox" || mail.at_inbox()) {
         return title;
     }
-    mail.directory().scope_title(&mail.route().scope)
+    mail.directory().scope_title(mail.band_scope())
 }
 
 /// Unique key for the top bar strip when viewing a non-Inbox place (or cleanup overlay), locked to
@@ -910,17 +914,22 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .pr(trail)
         .center_y()
         .window_drag();
+    // Span the full available space up to `band-end` (`grow(1.0)` + `mr(12.0)`) so exiting wide
+    // tab strips (`All · Invoices · Orders · Travel · Tax/Legal` or Home tabs) are never sliced
+    // horizontally when a narrower single-pill place enters, while `band-end` stays rock-solid.
     let start = row()
         .key("band-start")
+        .grow(1.0)
         .h_full()
         .min_w(0.0)
+        .mr(12.0)
         .shrink()
         .center_y()
         .clip_rounded(0.0)
         .children(lead_btn.map(|b| turn::lead_slot(b.min_w(0.0))))
         .child(strip)
         .children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
-    tabs_bar.child(start).child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden()).child(end)
+    tabs_bar.child(start).child(end)
 }
 
 /// The band over the attachment browser: back to where it was opened, its name and how many.
@@ -993,7 +1002,8 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     // An account whose mail isn't coming in is a notice once, then its own line's (Mail::present,
     // app::tend_troubles): nothing between the band and the list moves it.
     // The tab's or place's page: what's under the band that belongs to the list on screen, the brief with it.
-    let page = turn::page(mail, &page, crate::parts::brief::page(s, k, body));
+    let turn_page = turn::page_id(mail);
+    let page = turn::page(mail, &turn_page, crate::parts::brief::page(s, k, body));
     // The main landmark: F6 goes from the list to the morning brief and the panes beside it, and
     // comes back to the list it left. The band stands over its top (view), in its own layer.
     let _ = chrome;
@@ -1766,5 +1776,125 @@ mod tests {
                 && rt.elements().into_iter().any(|e| e.key.as_deref() == Some("next")),
             "Zen mode reader must keep prev/next steppers"
         );
+    }
+
+    #[test]
+    fn switching_between_newsletters_and_records_holds_band_and_list_scope_until_page_lands() {
+        let clock = inbox_core::LocalClock::new(1_700_000_000_000, 0);
+        let mut mail = Mail::new(inbox_core::Settings::default(), clock, &std::collections::HashMap::new());
+        mail.engine_ready();
+        let make_summary = |id: &str, sender: &str, subject: &str| inbox_api::Summary {
+            key: inbox_api::Key::new("acct", id),
+            facts: inbox_api::Card {
+                account: "acct".into(),
+                id: id.into(),
+                subject: subject.into(),
+                sender: sender.into(),
+                sender_address: Some("sender@example.com".into()),
+                preview: format!("Preview for {subject}"),
+                date: 1_700_000_000_000,
+                unread: true,
+                unread_count: 1,
+                messages: 1,
+                starred: false,
+                attachment: false,
+                draft: false,
+                invite: false,
+                team: false,
+                category: String::new(),
+                basis: String::new(),
+                arrived_at: None,
+            },
+            participants: sender.into(),
+            people: Vec::new(),
+            lead: sender.into(),
+            mailboxes: vec!["inbox".into()],
+            fresh: false,
+            impostor: None,
+            signin: None,
+            pinned: false,
+            watched: false,
+            reply_all: false,
+            triage: None,
+        };
+        let newsletters = inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:newsletters".to_owned()));
+        let records = inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:records".to_owned()));
+
+        // Load Newsletters first.
+        let _ = mail.step(Event::SetScope(newsletters.clone()), 0.0);
+        let nl_req = mail
+            .pump()
+            .into_iter()
+            .find(|r| matches!(r, crate::mail::Req::View { .. }))
+            .expect("SetScope(newsletters) should enqueue Req::View");
+        let nl_page = inbox_api::ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: 1,
+            epoch: 1,
+            clock,
+            title: "Newsletters".into(),
+            rows_total: 1,
+            count: inbox_api::Count { total: 1, unread: 1 },
+            rows: vec![inbox_api::Row::Thread(make_summary("nl-1", "Fieldnotes Weekly", "Issue 48"))],
+            next: None,
+            sections: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+        };
+        let _ = mail.answer(nl_req, Ok(inbox_api::Answer::View(nl_page)), 0.1);
+        assert_eq!(mail.band_scope(), &newsletters);
+        assert!(list::look(&mail).avatars);
+        assert_eq!(turn::page_id(&mail), "place-@bucket:newsletters-");
+
+        let k = theme::kit(theme::Look { dark: true, ..Default::default() });
+
+        // 1. Click Receipts & Records (before engine delivers its ListPage):
+        //    route().scope flips immediately, while band_scope(), records_tabs, avatars, and
+        //    turn::page_id MUST hold Newsletters so stale rows never double-expose or morph.
+        let _ = mail.step(Event::SetScope(records.clone()), 1.0);
+        assert_eq!(mail.route().scope, records);
+        assert_eq!(mail.band_scope(), &newsletters);
+        assert!(records_tabs(&k, &mail).is_none(), "must not mount Receipts tabs over outgoing Newsletters rows");
+        assert_eq!(place_label(&mail), "Newsletters");
+        assert!(list::look(&mail).avatars, "avatars must stay enabled on outgoing Newsletters rows");
+        assert_eq!(turn::page_id(&mail), "place-@bucket:newsletters-");
+
+        // Engine delivers Receipts & Records page: everything flips atomically in one frame.
+        let rec_req = mail
+            .pump()
+            .into_iter()
+            .find(|r| matches!(r, crate::mail::Req::View { .. }))
+            .expect("SetScope(records) should enqueue Req::View");
+        let rec_page = inbox_api::ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: 2,
+            epoch: 2,
+            clock,
+            title: "Receipts & Records".into(),
+            rows_total: 1,
+            count: inbox_api::Count { total: 1, unread: 1 },
+            rows: vec![inbox_api::Row::Thread(make_summary("rec-1", "Harbor Coffee Co.", "Receipt £9.50"))],
+            next: None,
+            sections: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+        };
+        let _ = mail.answer(rec_req, Ok(inbox_api::Answer::View(rec_page)), 1.1);
+        assert_eq!(mail.band_scope(), &records);
+        assert!(records_tabs(&k, &mail).is_some(), "Receipts tabs must appear once Receipts page lands");
+        assert!(!list::look(&mail).avatars, "Receipts rows must hide avatars");
+        assert_eq!(turn::page_id(&mail), "records-all");
+
+        // 2. Click Newsletters (before engine delivers its ListPage):
+        //    band_scope(), records_tabs, avatars, and turn::page_id MUST hold Receipts & Records
+        //    so no phantom single-pill "Receipts & Records" strip or avatars on Receipt rows appear.
+        let _ = mail.step(Event::SetScope(newsletters.clone()), 2.0);
+        assert_eq!(mail.route().scope, newsletters);
+        assert_eq!(mail.band_scope(), &records);
+        assert!(records_tabs(&k, &mail).is_some(), "must hold Receipts tabs cleanly instead of flashing phantom single pill");
+        assert!(!list::look(&mail).avatars, "must not invent avatars on outgoing Receipt rows");
+        assert_eq!(turn::page_id(&mail), "records-all");
     }
 }

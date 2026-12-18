@@ -37,16 +37,22 @@ use rune::{AnimExt, Color, El, Spring, SpringPair, Transition, Tx, col};
 
 use crate::parts::list;
 
-/// A tab's list nudged in from the side its tab is on.
-pub const TURN: Spring = Spring::new(0.18, 0.0);
-/// How far it comes from (points).
-const TURN_BY: f32 = 24.0;
-/// Top band strip vertical crossfade/slide when switching between sidebar places (~190 ms ease-out,
-/// zero bounce), moving in sync with the email list below.
-pub const BAND_IN: Spring = Spring::new(0.19, 0.0);
-pub const BAND_OUT: Spring = Spring::new(0.14, 0.0);
-const BAND_SLIDE_BY: f32 = 10.0;
-const BAND_SECS: f64 = 0.20;
+/// A tab's or sidebar place's list nudged in from the direction its control sits (~150 ms,
+/// critically damped, zero bounce).
+pub const TURN: Spring = Spring::new(0.15, 0.0);
+/// Horizontal travel for top-bar tab switches (Home tabs & Receipts category tabs), in points.
+const TURN_X: f32 = 14.0;
+/// Vertical travel for sidebar place switches, in points — tight enough that top headers and
+/// right-side actions (`December 2026`, `Today`, `Export`, `Manage subscriptions`) never shear
+/// awkwardly against the tray's top edge on entry.
+const TURN_Y: f32 = 10.0;
+/// Top band strip vertical crossfade/micro-drift when switching between sidebar places:
+/// enters in 150 ms lockstep with `TURN`, exits briskly in 80 ms so the outgoing strip clears
+/// before overlapping or muddying the incoming strip (zero bounce).
+pub const BAND_IN: Spring = Spring::new(0.15, 0.0);
+pub const BAND_OUT: Spring = Spring::new(0.08, 0.0);
+const BAND_SLIDE_BY: f32 = 5.0;
+const BAND_SECS: f64 = 0.16;
 /// How the command palette comes in at the window's top (Ryan, 2026-12-02: "a generic ⌘K
 /// palette at the top, maybe with a nice animation where it swoops down or morphs from another
 /// component"): a short fall into place (`Swoop`), or growing out of the split pills' track
@@ -484,12 +490,12 @@ pub enum SlideDir {
 }
 
 impl SlideDir {
-    fn enter_offset(self) -> (f32, f32) {
+    pub(crate) fn enter_offset(self) -> (f32, f32) {
         match self {
-            Self::Left => (TURN_BY, 0.0),
-            Self::Right => (-TURN_BY, 0.0),
-            Self::Up => (0.0, TURN_BY),
-            Self::Down => (0.0, -TURN_BY),
+            Self::Left => (TURN_X, 0.0),
+            Self::Right => (-TURN_X, 0.0),
+            Self::Up => (0.0, TURN_Y),
+            Self::Down => (0.0, -TURN_Y),
         }
     }
 }
@@ -574,10 +580,46 @@ fn is_home_tab(key: &str) -> bool {
     key.starts_with("split-") || key.starts_with("own-")
 }
 
+/// Canonical horizontal tab order for Receipts & Records category tabs.
+const RECORDS_TAB_ORDER: [&str; 5] = [
+    "records-all",
+    "records-invoices",
+    "records-orders",
+    "records-travel",
+    "records-tax_legal",
+];
+
+fn is_records_tab(key: &str) -> bool {
+    key.starts_with("records-")
+}
+
+/// Normalizes a Receipts category page key (`records-*`) back to its sidebar place key
+/// (`place-@bucket:records-`) when computing vertical sidebar order.
+fn sidebar_order_key(key: &str) -> &str {
+    if is_records_tab(key) {
+        "place-@bucket:records-"
+    } else {
+        key
+    }
+}
+
+/// Effective list page identifier for directional transitions:
+/// - In Receipts & Records (outside Search), includes the active category filter tab
+///   (`records-all`, `records-invoices`, ...) so switching category tabs slides horizontally in
+///   lockstep with Home tabs while switching to/from other sidebar places slides vertically.
+/// - Elsewhere, uses `mail.page()`.
+pub fn page_id(mail: &crate::mail::Mail) -> String {
+    if crate::mail::receipts_view::is_records_scope(mail.band_scope()) && mail.finder().is_none() {
+        return format!("records-{}", mail.receipts.filter.slug());
+    }
+    mail.page()
+}
+
 /// Spatial slide direction for a page change from `last` to `page`, split by trigger source:
 /// - Switching between horizontal top Home tabs (`Needs you` · `Updates` · `New people` ·
-///   `Waiting on`, plus custom splits) ALWAYS slides horizontally (`Left`/`Right`), whether the
-///   left sidebar is docked open or collapsed.
+///   `Waiting on`, plus custom splits) or Receipts category tabs (`All` · `Invoices` · `Orders` ·
+///   `Travel` · `Tax/Legal`) ALWAYS slides horizontally (`Left`/`Right`), whether the left
+///   sidebar is docked open or collapsed.
 /// - Switching involving a pinned label tab slides horizontally when triggered from `TopTabs`
 ///   (or tab stepping), and vertically when triggered from `Sidebar`.
 /// - Switching between left sidebar places (`Inbox`, `Later`, `Receipts & Records`,
@@ -586,6 +628,14 @@ fn is_home_tab(key: &str) -> bool {
 pub(crate) fn nav_step_for(mail: &crate::mail::Mail, last: &str, page: &str, source: Option<NavSource>) -> Option<SlideDir> {
     if last.is_empty() || same_page(last, page) || relaid(mail, last, page) {
         return None;
+    }
+    if is_records_tab(last) && is_records_tab(page) {
+        let at = |k: &str| RECORDS_TAB_ORDER.iter().position(|t| *t == k);
+        if let (Some(a), Some(b)) = (at(last), at(page))
+            && a != b
+        {
+            return Some(if b > a { SlideDir::Left } else { SlideDir::Right });
+        }
     }
     let prefer_vertical = source == Some(NavSource::Sidebar) && !(is_home_tab(last) && is_home_tab(page));
     if !prefer_vertical {
@@ -598,7 +648,7 @@ pub(crate) fn nav_step_for(mail: &crate::mail::Mail, last: &str, page: &str, sou
         }
     }
     let order = crate::parts::sidebar::page_order(mail);
-    let at = |k: &str| order.iter().position(|p| p == k);
+    let at = |k: &str| order.iter().position(|p| p == sidebar_order_key(k));
     if let (Some(a), Some(b)) = (at(last), at(page))
         && a != b
     {
@@ -648,7 +698,7 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
             tx.wake_at(until);
         }
     }
-    let page = mail.page();
+    let page = page_id(mail);
     let page = page.as_str();
     let Some(last) = SHOWN.with_borrow_mut(|s| (s != page).then(|| std::mem::replace(s, page.to_owned()))) else { return };
     // The label on screen pinned or unpinned: the same list, nothing to turn.
@@ -672,6 +722,8 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
             let until = now + BAND_SECS;
             BAND_TURN.with(|b| b.set(Some((dir, until))));
             tx.wake_at(until);
+        } else {
+            BAND_TURN.with(|b| b.set(None));
         }
         tx.animated();
     } else if is_reduced {
@@ -684,11 +736,11 @@ pub fn tend(mail: &crate::mail::Mail, tx: &mut Tx) {
     if *mail.overlay() == crate::mail::Overlay::None && mail.open_key().is_none() && !mail.composing_new() {
         tx.focus(if mail.finder().is_some() { super::places::RESULTS_KEY } else { list::KEY }, false);
     }
-    // A split opens at its top, in the change that brings its list, so no frame shows the
-    // offset the last one was left at (Ryan, 2026-12-03: "when I go to a new tab, it should scroll
-    // all the way up and show me the top"). Splits used to keep their own scroll here. Another
-    // mailbox (a pinned label, a place) opens at its top as it always has (App::send).
-    if page.starts_with("split-") {
+    // A split or Receipts category tab opens at its top, in the change that brings its list, so
+    // no frame shows the offset the last one was left at (Ryan, 2026-12-03: "when I go to a new
+    // tab, it should scroll all the way up and show me the top"). Another mailbox (a pinned
+    // label, a place) opens at its top as it always has (App::send).
+    if page.starts_with("split-") || is_records_tab(page) {
         tx.scroll_to_instant(list::KEY, 0.0, 0.0);
     }
 }
@@ -882,7 +934,7 @@ mod tests {
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let enter = Transition::offset(s.dir * TURN_BY, 0.0);
+        let enter = Transition::offset(s.dir * TURN_X, 0.0);
         let page = col()
             .key(format!("list-page-{}", s.page))
             .w_full()
@@ -945,7 +997,7 @@ mod tests {
         fn cover_view(s: &CoverState, _: &mut Cx<CoverState>) -> El {
             CROSSFADING.with(|c| c.set(true));
             READER_CUT.with(|c| c.set(s.cut));
-            let enter = Transition::offset(TURN_BY, 0.0);
+            let enter = Transition::offset(TURN_X, 0.0);
             let page = col()
                 .key(format!("list-page-{}", s.page))
                 .w_full()
@@ -1170,5 +1222,130 @@ mod tests {
         assert!(el.rect[0].abs() < 0.5, "Reduce Motion must snap page slide horizontally, got x={}", el.rect[0]);
 
         REDUCED.with(|r| r.set(false));
+    }
+
+    #[test]
+    fn receipts_category_tabs_slide_horizontally_and_sidebar_switches_slide_vertically() {
+        let mut mail = crate::mail::Mail::new(
+            inbox_core::Settings::default(),
+            inbox_core::LocalClock::new(1_700_000_000_000, 0),
+            &std::collections::HashMap::new(),
+        );
+        mail.set_sidebar_docked(true);
+        mail.set_sidebar_pinned(true);
+
+        // 1. Receipts category tabs slide horizontally along their canonical left-to-right order.
+        for pair in RECORDS_TAB_ORDER.windows(2) {
+            assert_eq!(
+                nav_step_for(&mail, pair[0], pair[1], Some(NavSource::TopTabs)),
+                Some(SlideDir::Left),
+                "{} -> {} should slide Left",
+                pair[0],
+                pair[1]
+            );
+            assert_eq!(
+                nav_step_for(&mail, pair[1], pair[0], Some(NavSource::TopTabs)),
+                Some(SlideDir::Right),
+                "{} -> {} should slide Right",
+                pair[1],
+                pair[0]
+            );
+        }
+        assert_eq!(
+            nav_step_for(&mail, "records-all", "records-tax_legal", Some(NavSource::TopTabs)),
+            Some(SlideDir::Left)
+        );
+        assert_eq!(
+            nav_step_for(&mail, "records-tax_legal", "records-all", Some(NavSource::TopTabs)),
+            Some(SlideDir::Right)
+        );
+
+        // 2. Switching between any Receipts category tab and another sidebar place slides vertically.
+        assert_eq!(
+            nav_step_for(&mail, "records-invoices", "place-@bucket:newsletters-", Some(NavSource::Sidebar)),
+            Some(SlideDir::Up)
+        );
+        assert_eq!(
+            nav_step_for(&mail, "place-@bucket:newsletters-", "records-invoices", Some(NavSource::Sidebar)),
+            Some(SlideDir::Down)
+        );
+        assert_eq!(
+            nav_step_for(&mail, "split-needs_you", "records-all", Some(NavSource::Sidebar)),
+            Some(SlideDir::Up)
+        );
+        assert_eq!(
+            nav_step_for(&mail, "records-all", "split-needs_you", Some(NavSource::Sidebar)),
+            Some(SlideDir::Down)
+        );
+
+        // 3. Motion budgets: synchronized 150 ms enter, crisp faster exit, tight micro-travel.
+        assert_eq!(TURN.duration, BAND_IN.duration, "top bar and list enter springs must stay synchronized");
+        assert!(BAND_OUT.duration < BAND_IN.duration, "top bar exit must clear faster than enter");
+        assert!(TURN_Y <= 12.0 && TURN_X <= 16.0, "page travel must stay tight to avoid edge shearing");
+        assert!(BAND_SLIDE_BY <= 6.0, "band micro-drift must stay comfortably inside the top bar");
+    }
+
+    #[test]
+    fn band_strip_wide_to_narrow_never_clips_exiting_strip_horizontally() {
+        struct BarState {
+            key: &'static str,
+            width: f32,
+        }
+        fn bar_view(s: &BarState, _: &mut Cx<BarState>) -> El {
+            REDUCED.with(|r| r.set(false));
+            BAND_TURN.with(|b| b.set(Some((SlideDir::Up, 10.0))));
+            let start = rune::row()
+                .key("band-start")
+                .grow(1.0)
+                .h_full()
+                .min_w(0.0)
+                .mr(12.0)
+                .shrink()
+                .center_y()
+                .clip_rounded(0.0)
+                .child(band_strip(el().key("strip-body").w(s.width).h(32.0).fill(Color::WHITE), s.key));
+            let end = rune::row().key("band-end").w(140.0).h(32.0).fill(Color::BLACK);
+            rune::row().key("list-bar").w(1000.0).h(44.0).center_y().instant_changes().child(start).child(end)
+        }
+
+        let mut rt = Runtime::new(
+            BarState { key: "band-strip-records", width: 380.0 },
+            bar_view,
+            (1000.0, 44.0),
+            Env { scale: 1.0, system_dark: true },
+        );
+        rt.frame(0.0);
+        rt.frame(0.5);
+        let end_x_before = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("band-end")).unwrap().rect[0];
+
+        rt.state.key = "band-strip-newsletters";
+        rt.state.width = 120.0;
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.02);
+
+        let els = rt.elements();
+        let start = els.iter().find(|e| e.key.as_deref() == Some("band-start")).unwrap();
+        let end = els.iter().find(|e| e.key.as_deref() == Some("band-end")).unwrap();
+        assert!(
+            start.rect[2] > 700.0,
+            "band-start must span full available width so wide exiting tabs never clip, got {}",
+            start.rect[2]
+        );
+        assert!(
+            (end.rect[0] - end_x_before).abs() < 0.5,
+            "band-end must never shift horizontally ({} vs {end_x_before})",
+            end.rect[0]
+        );
+        if let Some(exiting) = els.iter().find(|e| e.key.as_deref() == Some("band-strip-records")) {
+            assert!(
+                (exiting.rect[2] - 380.0).abs() < 1.0,
+                "exiting wide tab strip must retain full width instead of collapsing, got {}",
+                exiting.rect[2]
+            );
+            assert!(exiting.opacity < 0.9, "exiting strip should fade out briskly, got {}", exiting.opacity);
+        }
+
+        BAND_TURN.with(|b| b.set(None));
     }
 }

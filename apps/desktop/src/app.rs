@@ -5591,11 +5591,27 @@ impl Host for App {
             tx.instant();
         }
         let finding = self.mail.finder().is_some();
-        // The cursor's fill moves in the frame the cursor does: with J held, one row is the
-        // cursor in every frame, never a smear of fills fading in and out.
+        // The cursor's fill (and active sidebar/tab selection fill) moves in the frame the input
+        // lands: with J held or when switching places/tabs, one row or tab is active in every
+        // frame, never a smear of fills fading in and out.
         // So too when a row leaves under it (archive, delete, move): the next row is the
         // cursor the frame it takes the place (appearance 45).
-        if matches!(event, Event::Move(_) | Event::Point(_) | Event::Activate(_) | Event::SplitShow(_) | Event::Hover(..) | Event::Archive | Event::Delete | Event::MoveTo(_) | Event::Bound(..)) {
+        if matches!(
+            event,
+            Event::Move(_)
+                | Event::Point(_)
+                | Event::Activate(_)
+                | Event::SplitShow(_)
+                | Event::Hover(..)
+                | Event::Archive
+                | Event::Delete
+                | Event::MoveTo(_)
+                | Event::Bound(..)
+                | Event::SetScope(_)
+                | Event::SetTab(_)
+                | Event::StepTab(_)
+                | Event::SwitcherPick(_)
+        ) {
             tx.color_motion(rune::Spring::NONE);
         }
         // Zen, Split and Drawer/Docked sidebar layout changes swap in one frame, and Split view's

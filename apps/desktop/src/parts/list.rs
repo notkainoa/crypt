@@ -42,7 +42,7 @@ pub fn look(mail: &Mail) -> RowLook {
     let layout = Layout::of(mail);
     let scope = match view.spec.scope {
         Scope::Inbox => MailScope::Inboxes,
-        Scope::Navigator => mail.route().scope.clone(),
+        Scope::Navigator => mail.band_scope().clone(),
     };
     // A single account's mailbox needs no marks.
     let one = mail.directory().account_of(&scope).is_some();
@@ -51,7 +51,9 @@ pub fn look(mail: &Mail) -> RowLook {
     let narrow = frame::phone();
     // Hide circular sender avatars inside Receipts & Records (`@bucket:records`) for clean
     // text-only ledger rows; keep them enabled in Inbox, Newsletters, Everything Else, Search, etc.
-    let avatars = !(crate::mail::receipts_view::is_records_scope(&mail.route().scope) && mail.finder().is_none());
+    // Read `band_scope()` (the list currently on screen) so switching places never flips avatars
+    // onto stale outgoing rows before the incoming place's page lands.
+    let avatars = !(crate::mail::receipts_view::is_records_scope(mail.band_scope()) && mail.finder().is_none());
     RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow, split: mail.split_on(), avatars }
 }
 
@@ -77,7 +79,7 @@ pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
 /// `HELD_HEIGHT` (`34pt`) sticky header band inside `list-frame` so it stays flush with
 /// timestamps even when scrolled far back through older issues.
 fn newsletters_sticky_action<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
-    if inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
+    if inbox_api::SidebarBucket::from_scope(mail.band_scope().mailbox_id())
         != Some(inbox_api::SidebarBucket::Newsletters)
         || mail.finder().is_some()
         || mail.directory().none()
@@ -900,7 +902,7 @@ fn inbox_zero(mail: &Mail) -> bool {
 
 /// The list shows Inbox zero now (the frame gives it the right column's room too: shell/zen.rs).
 pub fn at_zero(mail: &Mail) -> bool {
-    mail.ready() && mail.list().is_empty() && !(mail.in_drafts() && !mail.draft_rows().is_empty()) && mail.directory().empty_note(&mail.route().scope).is_none() && inbox_zero(mail)
+    mail.ready() && mail.list().is_empty() && !(mail.in_drafts() && !mail.draft_rows().is_empty()) && mail.directory().empty_note(mail.band_scope()).is_none() && inbox_zero(mail)
 }
 
 /// "Inbox zero" and the day under it, on the pane's optical centre: the empty inbox as a moment,
@@ -1112,7 +1114,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
             .transition(rune::Transition::none())
             .child(rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words))
             .on_key(step_tabs::<S>);
-        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
+        return col().key("list-frame").transition(rune::Transition::none()).child_exit(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
     }
 
     column::set_keys_driving(mail.keys_driving());
@@ -1198,6 +1200,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
         .w_full()
         .pt(LIST_TOP_PAD)
         .pb(notice::LIST_ROOM)
+        .child_exit(rune::Transition::none())
         .child(stack)
         .on_hover_change(|s: &mut S, inside: bool, tx: &mut rune::Tx| {
             if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
@@ -1228,6 +1231,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
     col()
         .key("list-frame")
         .transition(rune::Transition::none())
+        .child_exit(rune::Transition::none())
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -1239,7 +1243,9 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     let look = look(mail);
     let layout = look.layout;
     // Receipts & Records: filtered calendar-month view with quiet monthly spend rollups.
-    if crate::mail::receipts_view::is_records_scope(&mail.route().scope) && mail.finder().is_none() && !mail.list().is_empty() {
+    // Keyed to `band_scope()` (the list actually on screen) so switching into or out of
+    // Receipts & Records never morphs stale outgoing rows before the incoming page lands.
+    if crate::mail::receipts_view::is_records_scope(mail.band_scope()) && mail.finder().is_none() && !mail.list().is_empty() {
         return receipts_message_list::<S>(k, mail, look);
     }
     // An emptied list says so; one that hasn't arrived yet shows nothing at all.
@@ -1252,7 +1258,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // A first inbox on its way says so first (its count never steps back between rounds).
     let coming = if empty { mail.first_coming_note() } else { None };
     let first_line = coming.is_some();
-    let note = if empty { coming.or_else(|| mail.directory().empty_note(&mail.route().scope)) } else { None };
+    let note = if empty { coming.or_else(|| mail.directory().empty_note(mail.band_scope())) } else { None };
     // An emptied place: one calm line on the pane's optical centre, not a row at its top left
     // (appearance 59).
     if empty {
@@ -1286,7 +1292,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .transition(rune::Transition::none())
             .child(said)
             .on_key(step_tabs::<S>);
-        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
+        return col().key("list-frame").transition(rune::Transition::none()).child_exit(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
     }
     let rows = col()
         .key(rows_key(mail))
@@ -1347,7 +1353,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // Room for a notice under the last row, always, not on the list's frame and not only while one
     // is up: a notice floats over the list and nothing it does moves or resizes it, and the last
     // row still scrolls clear of it.
-    let content = col().key("list-column").w_full().pt(LIST_TOP_PAD).pb(notice::LIST_ROOM).child(rows).children(held);
+    let content = col().key("list-column").w_full().pt(LIST_TOP_PAD).pb(notice::LIST_ROOM).child_exit(rune::Transition::none()).child(rows).children(held);
     let viewport = col()
         .key(KEY)
         .transition(rune::Transition::none())
@@ -1407,6 +1413,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     col()
         .key("list-frame")
         .transition(rune::Transition::none())
+        .child_exit(rune::Transition::none())
         .w_full()
         .h_full()
         .min_h(0.0)

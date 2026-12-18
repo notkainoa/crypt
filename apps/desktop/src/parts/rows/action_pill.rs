@@ -385,7 +385,7 @@ pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
     // In Newsletters (`@bucket:newsletters`), ensure every active publication row offers a calm
     // hover/selection-only `Unsubscribe` action pill (`Visibility::HoverOrSelected`).
     if !searching
-        && inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
+        && inbox_api::SidebarBucket::from_scope(mail.band_scope().mailbox_id())
             == Some(inbox_api::SidebarBucket::Newsletters)
     {
         let sender_key = crate::mail::newsletters::normalize_sender_key(t);
@@ -555,7 +555,7 @@ pub fn stamp_row(r: &inbox_api::ThreadTriageRow) -> u64 {
 /// took it away, in a number a row's cache key holds.
 pub fn gate(mail: &Mail, t: &Summary) -> u64 {
     let s = mail.settings();
-    let in_newsletters = inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
+    let in_newsletters = inbox_api::SidebarBucket::from_scope(mail.band_scope().mailbox_id())
         == Some(inbox_api::SidebarBucket::Newsletters);
     let nl_unsubbed = in_newsletters
         && mail
