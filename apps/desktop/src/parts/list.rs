@@ -865,21 +865,101 @@ fn held_days(mail: &Mail) -> Vec<usize> {
     days
 }
 
-/// Day headings held at the list's top, iOS and macOS style (Ryan, 2026-12-02): the day of the
-/// first row in sight keeps its heading under the band, and the next day's heading pushes it up
-/// and out as it comes. Each held day is an empty box over its rows in the list's column, from
-/// its heading's strip to the next one's, with a copy of the strip in it held by
-/// `El::sticky_top`: Rune works out the hold and the push from each frame's scroll offset as it
-/// paints, so the copy never trails the scroll and the view runs again only when the days about
-/// change (`HELD_MARK`) or a heading moves. Nothing moves in the list: each heading keeps its
-/// row, and its copy covers it exactly until it holds. Positions are the headings' laid-out
-/// rows, read where Rune mounts them; a held day whose heading isn't mounted (far above)
-/// starts at the column's top, and one whose next heading isn't (far below) ends with the rows.
+/// Top padding on `list-column`, in points.
+const LIST_TOP_PAD: f32 = 4.0;
+/// Top inset inside `column::header_row(..., first = true, ...)`, in points.
+const FIRST_HEADING_TOP: f32 = 2.0;
+/// Opaque crown above `column::HEADING_STRIP` (`28pt`) matching `Today`'s resting offset at
+/// `scroll_y = 0` (`LIST_TOP_PAD + FIRST_HEADING_TOP = 6pt`), so the first sticky band rests at
+/// `y = 0.0` — identical to `sticky_top(0.0)` with zero vertical micro-jump when scrolling begins,
+/// while preserving the 12pt breathing room above the label and never exposing a gap above it.
+const HELD_CROWN: f32 = LIST_TOP_PAD + FIRST_HEADING_TOP;
+/// Total height of a held sticky day-heading band (`28pt` strip + `6pt` crown = `34pt`).
+const HELD_HEIGHT: f32 = column::HEADING_STRIP + HELD_CROWN;
+/// Soft gradient skirt hung below a stuck day heading (`i.page` -> transparent) so rows gliding
+/// underneath dissolve cleanly instead of slicing harshly at the heading's bottom edge.
+/// `stuck_reveal` keeps it completely invisible at rest (`shift == 0`) and while an incoming
+/// heading approaches from below.
+const HELD_FADE_HEIGHT: f32 = 12.0;
+/// Sticky shift (points) over which the bottom gradient skirt reaches full opacity.
+const HELD_FADE_REVEAL: f32 = 14.0;
+/// Soft top exit veil (points) inside `list-frame`, wholly within the `12pt` empty margin above
+/// the label's resting top (`HELD_CROWN + 6pt` inside `HEADING_STRIP`), so a pushed-off heading
+/// dissolves cleanly into the tray edge instead of shearing harshly against it.
+const HELD_TOP_VEIL: f32 = 10.0;
+
+/// Window-space top of a day heading's held band (`HELD_HEIGHT` tall, bottom-aligned with the
+/// heading row). Kept as a plain `fn` item so `rune::memo::layout_with` stays zero-sized.
+#[inline]
+fn held_row_top(row_rect: [f32; 4]) -> f32 {
+    row_rect[1] + row_rect[3] - HELD_HEIGHT
+}
+
+/// Computes a day heading's held-band top offset relative to `list-column`.
+#[cfg(test)]
+#[inline]
+fn held_strip_top(row_rect: [f32; 4], column_y: f32) -> f32 {
+    (held_row_top(row_rect) - column_y).max(0.0)
+}
+
+/// The sticky band rendered inside a `held-*` section wrapper: opaque `i.page` backing spanning
+/// `HELD_HEIGHT` (`34pt`) so `Today` starts at `y = 0.0` with zero jump on initial scroll,
+/// pixel-exact alignment with `column::header_row`'s label (`pt(HELD_CROWN)` + `column::held_heading`),
+/// and an inert `HELD_FADE_HEIGHT` bottom fade skirt revealed only while stuck (`stuck_reveal`).
+fn held_band<S: Host>(k: &Kit, label: &str) -> El {
+    let i = theme::ink(k.dark);
+    // Only the inner heading opts back into animated changes so `turn::slot_lead` crossfade still
+    // animates on conversation close, while the outer sticky band stays inside `instant_changes`
+    // and never springs its layout rect when virtual rows above mount or measure.
+    let heading = crate::shell::turn::slot_lead(
+        column::held_heading(k, label)
+            .transition(rune::Transition::none())
+            .animated_changes(),
+    );
+    let fade_skirt = rune::el()
+        .key("fade")
+        .pin(Some(0.0), Some(HELD_HEIGHT), Some(0.0), None)
+        .h(HELD_FADE_HEIGHT)
+        .gradient(i.page, i.page.alpha(0.0))
+        .inert()
+        .a11y_hidden()
+        .transition(rune::Transition::none())
+        .stuck_reveal(HELD_FADE_REVEAL);
+    col()
+        .key("band")
+        .w_full()
+        .h(HELD_HEIGHT)
+        .pt(HELD_CROWN)
+        .fill(i.page)
+        .a11y_hidden()
+        .transition(rune::Transition::none())
+        .sticky_top(0.0)
+        .child(heading)
+        .child(fade_skirt)
+        // A held heading takes the pointer as its row's does: a click on it never opens the
+        // conversation scrolling under it.
+        .on_press(|_: &mut S| {})
+        .on_pointer_move_local(|s: &mut S, _p: rune::PointerEvent, tx: &mut rune::Tx| {
+            if s.mail().pointed() && !s.mail().keys_driving() {
+                s.send(Event::Unhover, tx);
+            } else {
+                tx.live_only();
+            }
+        })
+}
+
+/// Day headings held at the list's top, iOS and macOS style: the day of the first row in sight
+/// keeps its heading pinned at `y = 0.0` (matching `Today`'s resting position pixel-for-pixel
+/// with zero initial upward jump), and the next day's heading pushes it up and out 1:1 as it
+/// arrives. Each held day is a box over its rows in `list-column`, from its band's top to the
+/// next day's band top, with `held_band` held by `El::sticky_top(0.0)`: Rune works out the hold
+/// and push-off from each frame's scroll offset as it paints, so it never trails the scroll and
+/// works identically in reverse when scrolling back up.
 fn held_copies<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
     let list = mail.list();
     let days = held_days(mail);
     let (Some(column), Some(rows)) = (rune::memo::layout_with("list-column", |r| r[1]), rune::memo::layout_with(&rows_key(mail), |r| r[1] + r[3])) else { return Vec::new() };
-    let strip = |i: usize| rune::memo::layout_with(list.vkey(i), |r| r[1] + r[3] - column::HEADING_STRIP).map(|y| y - column);
+    let strip = |i: usize| rune::memo::layout_with(list.vkey(i), held_row_top).map(|y| (y - column).max(0.0));
     let tops: Vec<Option<f32>> = days.iter().map(|&i| strip(i)).collect();
     let current = days.iter().rposition(|&i| i <= mail.visible().start);
     let mut out = Vec::new();
@@ -894,7 +974,7 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
         };
         let bottom = next.flatten().unwrap_or(rows - column);
         let Some(Row::Heading { label, .. }) = list.row(i) else { continue };
-        if bottom - top < column::HEADING_STRIP {
+        if bottom - top < HELD_HEIGHT {
             continue;
         }
         out.push(
@@ -905,20 +985,7 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
                 .a11y_hidden()
                 .transition(rune::Transition::none())
                 .instant_changes()
-                // A held heading takes the pointer as its row's does: a click on it never opens
-                // the conversation scrolling under it. It slots back in first after a
-                // conversation closes, ahead of the rows it covers (shell/turn.rs slot_lead).
-                .child(
-                    crate::shell::turn::slot_lead(column::held_heading(k, label).sticky_top(0.0).animated_changes())
-                        .on_press(|_: &mut S| {})
-                        .on_pointer_move_local(|s: &mut S, _p: rune::PointerEvent, tx: &mut rune::Tx| {
-                            if s.mail().pointed() && !s.mail().keys_driving() {
-                                s.send(Event::Unhover, tx);
-                            } else {
-                                tx.live_only();
-                            }
-                        }),
-                ),
+                .child(held_band::<S>(k, label)),
         );
     }
     out
@@ -1029,10 +1096,11 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             }
         });
     let held = held_copies::<S>(k, mail);
+    let has_held = !held.is_empty();
     // Room for a notice under the last row, always, not on the list's frame and not only while one
     // is up: a notice floats over the list and nothing it does moves or resizes it, and the last
     // row still scrolls clear of it.
-    let content = col().key("list-column").w_full().pt(4.0).pb(notice::LIST_ROOM).child(rows).children(held);
+    let content = col().key("list-column").w_full().pt(LIST_TOP_PAD).pb(notice::LIST_ROOM).child(rows).children(held);
     let viewport = col()
         .key(KEY)
         .transition(rune::Transition::none())
@@ -1074,5 +1142,246 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .label(words);
         k.elevate(b, &k.elevation.overlay).pin(None, Some(y), Some(18.0), None)
     });
-    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(viewport)).children(bubble)
+    let has_top_heading = matches!(mail.list().row(0), Some(Row::Heading { .. })) && !mail.list().bare_heading(0);
+    // Soft top exit veil above the label's 12pt resting top margin: invisible at rest/while stuck,
+    // and gently dissolves pushed-off day headings into the tray top edge instead of shearing them.
+    let top_veil = (has_held && (has_top_heading || scrolled() > 0.5)).then(|| {
+        let i = crate::theme::ink(k.dark);
+        rune::el()
+            .key("held-top-veil")
+            .pin(Some(0.0), Some(0.0), Some(10.0), None)
+            .h(HELD_TOP_VEIL)
+            .gradient(i.page, i.page.alpha(0.0))
+            .inert()
+            .a11y_hidden()
+            .transition(rune::Transition::none())
+    });
+    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(viewport)).children(top_veil).children(bubble)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_core::Density;
+    use rune::{Cx, Env, Runtime};
+
+    fn find(rt: &Runtime<()>, key: &str) -> rune::runtime::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    }
+
+    fn sticky_band_y(section_top: f32, section_bottom: f32, scroll_y: f32) -> f32 {
+        let natural_top = section_top - scroll_y;
+        let natural_bottom = natural_top + HELD_HEIGHT;
+        let box_bottom = section_bottom - scroll_y;
+        let shift = (0.0 - natural_top).min(box_bottom - natural_bottom).max(0.0);
+        natural_top + shift
+    }
+
+    #[test]
+    fn first_day_header_resting_y_matches_sticky_y_with_zero_jump() {
+        let column_y = 52.0;
+        // First header_row sits at `column_y + LIST_TOP_PAD` with height `FIRST_HEADING_TOP + HEADING_STRIP`.
+        let today_row = [0.0, column_y + LIST_TOP_PAD, 800.0, FIRST_HEADING_TOP + column::HEADING_STRIP];
+        let today_top = held_strip_top(today_row, column_y);
+        assert_eq!(today_top, 0.0, "Today's held band must rest at y = 0.0 (sticky_top(0.0))");
+
+        let yesterday_top = 420.0;
+        let y_at_rest = sticky_band_y(today_top, yesterday_top, 0.0);
+        assert_eq!(y_at_rest, 0.0);
+        // Scrolling from 0 through the old 6pt jump zone keeps Today rock-solid at y = 0.0.
+        for scroll_y in [0.0, 0.5, 1.0, 2.0, 4.0, 6.0, 12.0, 48.0, 200.0] {
+            let y = sticky_band_y(today_top, yesterday_top, scroll_y);
+            assert!((y - y_at_rest).abs() < 1e-4, "scroll_y={scroll_y}: Today moved by {}pt", y - y_at_rest);
+        }
+    }
+
+    #[test]
+    fn next_day_header_pushes_pinned_header_smoothly_both_directions() {
+        let today_top = 0.0;
+        let yesterday_top = 420.0;
+        let earlier_top = 840.0;
+
+        // Before Yesterday reaches [0, HELD_HEIGHT]: Today holds at 0.0, Yesterday tracks scroll.
+        let scroll_before = yesterday_top - HELD_HEIGHT - 10.0;
+        assert!((sticky_band_y(today_top, yesterday_top, scroll_before) - 0.0).abs() < 1e-4);
+        assert!((sticky_band_y(yesterday_top, earlier_top, scroll_before) - (HELD_HEIGHT + 10.0)).abs() < 1e-4);
+
+        // Scroll down across the entire push-off window [0, HELD_HEIGHT] and past the handoff.
+        for step in 0..=68 {
+            let next_y = HELD_HEIGHT - (step as f32) * 0.5;
+            let scroll_y = yesterday_top - next_y;
+            let today_y = sticky_band_y(today_top, yesterday_top, scroll_y);
+            let yest_y = sticky_band_y(yesterday_top, earlier_top, scroll_y);
+            assert!((today_y - (next_y - HELD_HEIGHT)).abs() < 1e-4, "down next_y={next_y}: today_y={today_y}");
+            assert!((yest_y - next_y).abs() < 1e-4, "down next_y={next_y}: yest_y={yest_y}");
+            assert!(((today_y + HELD_HEIGHT) - yest_y).abs() < 1e-4, "down next_y={next_y}: gap/overlap between headers");
+        }
+
+        // Exact handoff boundary (next_y == 0.0): Today exits completely at -HELD_HEIGHT, Yesterday locks at 0.0.
+        assert!((sticky_band_y(today_top, yesterday_top, yesterday_top) - (-HELD_HEIGHT)).abs() < 1e-4);
+        assert!((sticky_band_y(yesterday_top, earlier_top, yesterday_top) - 0.0).abs() < 1e-4);
+
+        // Past handoff (scroll_y > yesterday_top): Yesterday stays pinned at 0.0.
+        for extra in [0.5, 4.0, 20.0, 120.0] {
+            let scroll_y = yesterday_top + extra;
+            assert!((sticky_band_y(yesterday_top, earlier_top, scroll_y) - 0.0).abs() < 1e-4);
+        }
+
+        // Scroll back up across the exact same boundary in reverse: mirror-identical positions.
+        for step in 0..=68 {
+            let next_y = (step as f32) * 0.5;
+            let scroll_y = yesterday_top - next_y;
+            let today_y = sticky_band_y(today_top, yesterday_top, scroll_y);
+            let yest_y = sticky_band_y(yesterday_top, earlier_top, scroll_y);
+            assert!((today_y - (next_y - HELD_HEIGHT)).abs() < 1e-4, "up next_y={next_y}: today_y={today_y}");
+            assert!((yest_y - next_y).abs() < 1e-4, "up next_y={next_y}: yest_y={yest_y}");
+        }
+    }
+
+    #[test]
+    fn later_header_held_band_stays_inside_header_row_across_all_densities() {
+        for (density, extra_top) in [(Density::Compact, 18.0f32), (Density::Default, 22.0), (Density::Roomy, 26.0)] {
+            let row_y = 500.0;
+            let row_h = extra_top + column::HEADING_STRIP;
+            let band_top = held_strip_top([0.0, row_y, 800.0, row_h], 0.0);
+            assert!(
+                band_top >= row_y,
+                "{density:?}: held band top ({band_top}) must not overlap rows above header_row ({row_y})"
+            );
+            assert!(
+                (band_top + HELD_HEIGHT - (row_y + row_h)).abs() < 1e-4,
+                "{density:?}: held band bottom must match header_row bottom pixel-for-pixel"
+            );
+        }
+    }
+
+    #[test]
+    fn rune_runtime_sticky_headers_zero_jump_and_smooth_push_off() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            let k = Kit::neutral(true);
+            let i = theme::ink(true);
+            let col_y = rune::memo::layout_with("list-column", |r| r[1]);
+            let today_top = col_y.and_then(|cy| rune::memo::layout_with("h-today", held_row_top).map(|y| (y - cy).max(0.0)));
+            let yest_top = col_y.and_then(|cy| rune::memo::layout_with("h-yesterday", held_row_top).map(|y| (y - cy).max(0.0)));
+            let rows_end = col_y.and_then(|cy| rune::memo::layout_with("rows", |r| r[1] + r[3]).map(|y| y - cy));
+
+            let mut held = Vec::new();
+            if let (Some(t0), Some(t1), Some(end)) = (today_top, yest_top, rows_end) {
+                let make_band = |key: &'static str, label: &str| {
+                    let fade = rune::el()
+                        .pin(Some(0.0), Some(HELD_HEIGHT), Some(0.0), None)
+                        .h(HELD_FADE_HEIGHT)
+                        .gradient(i.page, i.page.alpha(0.0))
+                        .inert()
+                        .stuck_reveal(HELD_FADE_REVEAL);
+                    col()
+                        .key(key)
+                        .w_full()
+                        .h(HELD_HEIGHT)
+                        .pt(HELD_CROWN)
+                        .fill(i.page)
+                        .transition(rune::Transition::none())
+                        .sticky_top(0.0)
+                        .child(column::held_heading(&k, label))
+                        .child(fade)
+                };
+                held.push(
+                    col()
+                        .key("held-today")
+                        .pin(Some(0.0), Some(t0), Some(0.0), None)
+                        .h(t1 - t0)
+                        .transition(rune::Transition::none())
+                        .instant_changes()
+                        .child(make_band("band-today", "Today")),
+                );
+                held.push(
+                    col()
+                        .key("held-yesterday")
+                        .pin(Some(0.0), Some(t1), Some(0.0), None)
+                        .h(end - t1)
+                        .transition(rune::Transition::none())
+                        .instant_changes()
+                        .child(make_band("band-yesterday", "Yesterday")),
+                );
+            }
+
+            let mut rows = col().key("rows").w_full();
+            rows = rows.child(column::header_row(&k, "Today", true, Density::Default).key("h-today"));
+            for idx in 0..8 {
+                rows = rows.child(rune::el().key(format!("t-{idx}")).w_full().h(56.0));
+            }
+            rows = rows.child(column::header_row(&k, "Yesterday", false, Density::Default).key("h-yesterday"));
+            for idx in 0..10 {
+                rows = rows.child(rune::el().key(format!("y-{idx}")).w_full().h(56.0));
+            }
+
+            let content = col().key("list-column").w_full().pt(LIST_TOP_PAD).child(rows).children(held);
+            col()
+                .key("scroll")
+                .size(400.0, 320.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(content)
+        }
+
+        let mut rt = Runtime::new((), view, (400.0, 320.0), Env::new(true, 1.0));
+        // Frame 0 measures `list-column` and header rows; frame 1 mounts the held bands.
+        rt.frame(0.0);
+        rt.frame(1.0 / 120.0);
+
+        let today0 = find(&rt, "band-today");
+        let yest0 = find(&rt, "band-yesterday");
+        assert!((today0.rect[1] - 0.0).abs() < 1e-3, "Today must rest at y=0.0 at scroll_y=0: {:?}", today0.rect);
+        assert!((today0.rect[3] - HELD_HEIGHT).abs() < 1e-3, "fade skirt must not grow band height: {:?}", today0.rect);
+        assert_eq!(today0.stuck, 0.0);
+
+        let yest_initial_y = yest0.rect[1];
+        // Scroll through the old 6pt micro-jump range: Today must NOT move by even a fraction of a point.
+        for delta in [1.0f32, 3.0, 2.0, 14.0] {
+            rt.wheel(200.0, 160.0, -delta);
+            rt.frame(1.0 / 120.0);
+            let today = find(&rt, "band-today");
+            assert!((today.rect[1] - 0.0).abs() < 1e-3, "Today jumped during initial scroll: {:?}", today.rect);
+        }
+
+        // Scroll right into the middle of the Today -> Yesterday push-off window (next_y = 14.0).
+        let target_mid = yest_initial_y - 14.0;
+        rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, target_mid));
+        rt.frame(1.0 / 120.0);
+        let today_mid = find(&rt, "band-today");
+        let yest_mid = find(&rt, "band-yesterday");
+        assert!((yest_mid.rect[1] - 14.0).abs() < 1e-2, "Yesterday at 14.0: {:?}", yest_mid.rect);
+        assert!((today_mid.rect[1] - (14.0 - HELD_HEIGHT)).abs() < 1e-2, "Today pushed smoothly to 14 - 34 = -20: {:?}", today_mid.rect);
+
+        // Scroll to the exact handoff boundary (next_y = 0.0).
+        rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, yest_initial_y));
+        rt.frame(1.0 / 120.0);
+        let today_end = find(&rt, "band-today");
+        let yest_end = find(&rt, "band-yesterday");
+        assert!((today_end.rect[1] - (-HELD_HEIGHT)).abs() < 1e-2, "Today exits at -HELD_HEIGHT: {:?}", today_end.rect);
+        assert!((yest_end.rect[1] - 0.0).abs() < 1e-2, "Yesterday locks seamlessly at 0.0: {:?}", yest_end.rect);
+
+        // Scroll further into Yesterday: Yesterday stays stuck at 0.0.
+        rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, yest_initial_y + 80.0));
+        rt.frame(1.0 / 120.0);
+        assert!((find(&rt, "band-yesterday").rect[1] - 0.0).abs() < 1e-2);
+
+        // Scroll back up into the push-off window (next_y = 18.0): Today returns smoothly in lockstep.
+        let target_back = yest_initial_y - 18.0;
+        rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, target_back));
+        rt.frame(1.0 / 120.0);
+        let today_back = find(&rt, "band-today");
+        let yest_back = find(&rt, "band-yesterday");
+        assert!((yest_back.rect[1] - 18.0).abs() < 1e-2, "reverse Yesterday at 18.0: {:?}", yest_back.rect);
+        assert!((today_back.rect[1] - (18.0 - HELD_HEIGHT)).abs() < 1e-2, "reverse Today at 18 - 34 = -16: {:?}", today_back.rect);
+
+        // Scroll all the way back to 0.0: Today stays rock-solid at 0.0 with zero drop.
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 0.0));
+        rt.frame(1.0 / 120.0);
+        let today_top_again = find(&rt, "band-today");
+        assert!((today_top_again.rect[1] - 0.0).abs() < 1e-3, "Today stays at 0.0 at scroll_y=0: {:?}", today_top_again.rect);
+        assert_eq!(today_top_again.stuck, 0.0);
+    }
 }
