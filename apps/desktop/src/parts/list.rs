@@ -1223,7 +1223,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             mail.pick_rev(),
             mail.snooze_rev(),
             mail.signins_rev(),
-            (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions),
+            (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions, mail.newsletters.unsubscribed_senders.len(), mail.newsletters.pending_unsub.len()),
             crate::mail::faces::revision(),
             crate::shell::turn::rows_version(),
         ))

@@ -756,7 +756,7 @@ pub(crate) fn feedback(s: &mut App, tx: &mut Tx) {
     let message = feedback_message(s);
     if s.mail.ready() && crate::parts::sidebar::can_compose(&s.mail) {
         // Over Settings or the shortcuts sheet: the message comes up in the window, not behind it.
-        if matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport) {
+        if matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport | crate::mail::Overlay::NewslettersCleanup) {
             crate::host::Host::send(s, crate::mail::Event::CloseOverlay, tx);
         }
         let end = message.body.len();

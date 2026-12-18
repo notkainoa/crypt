@@ -91,6 +91,10 @@ impl GroupSort {
     }
 }
 
+/// Minimum consecutive newest unread issues before a newsletter publication is flagged as a
+/// smart unsubscribe suggestion.
+pub const SUGGEST_UNSUB_STREAK: usize = 3;
+
 /// Aggregated metadata for one newsletter publication / sender in `@bucket:newsletters`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewsletterGroup {
@@ -106,6 +110,8 @@ pub struct NewsletterGroup {
     pub total_count: usize,
     /// Unread issues (threads) in this group (`<= total_count`).
     pub unread_count: usize,
+    /// Consecutive newest issues that are currently unread (`<= unread_count`).
+    pub consecutive_unread: usize,
     /// Timestamp (UTC ms) of the newest issue in this group.
     pub latest_ms: i64,
     /// Structured cadence bucket for styling or sorting.
@@ -123,6 +129,24 @@ pub struct NewsletterGroup {
     pub pending_unsubscribe: bool,
     /// True when this publication's issues are currently collapsed in grouped mode.
     pub collapsed: bool,
+}
+
+impl NewsletterGroup {
+    /// True when this active publication has at least [`SUGGEST_UNSUB_STREAK`] consecutive
+    /// newest unread issues and hasn't been unsubscribed yet.
+    pub fn is_suggested_unsubscribe(&self) -> bool {
+        !self.unsubscribed && self.consecutive_unread >= SUGGEST_UNSUB_STREAK
+    }
+
+    /// Number of read issues in this publication group.
+    pub fn read_count(&self) -> usize {
+        self.total_count.saturating_sub(self.unread_count)
+    }
+
+    /// Concise read-rate summary for the Clean up modal (e.g. `"0 of 5 read"`).
+    pub fn read_ratio_label(&self) -> String {
+        format!("{} of {} read", self.read_count(), self.total_count)
+    }
 }
 
 /// One visual item in the Newsletters list, ready for Rune's virtual list renderer.
@@ -206,6 +230,8 @@ pub struct NewsletterState {
     pub pending_unsub: BTreeSet<String>,
     /// Senders whose unsubscribe has been confirmed.
     pub unsubscribed_senders: BTreeSet<String>,
+    /// Whether the explicit `Sort ▾` dropdown menu inside the Subscriptions modal is expanded.
+    pub sort_menu_open: bool,
 }
 
 impl Default for NewsletterState {
@@ -216,6 +242,7 @@ impl Default for NewsletterState {
             collapsed_senders: BTreeSet::new(),
             pending_unsub: BTreeSet::new(),
             unsubscribed_senders: BTreeSet::new(),
+            sort_menu_open: false,
         }
     }
 }
@@ -237,6 +264,12 @@ impl NewsletterState {
 
     pub fn set_sort(&mut self, sort: GroupSort) {
         self.sort = sort;
+        self.sort_menu_open = false;
+    }
+
+    pub fn toggle_sort_menu(&mut self) -> bool {
+        self.sort_menu_open = !self.sort_menu_open;
+        self.sort_menu_open
     }
 
     /// Advances to the next sort mode and returns it.
@@ -466,6 +499,26 @@ impl NewsletterState {
         group.unsubscribed =
             group.pending_unsubscribe || self.unsubscribed_senders.contains(&group.sender_key);
     }
+}
+
+/// Counts active newsletter groups flagged as smart unsubscribe suggestions.
+pub fn suggested_unsubscribe_count(groups: &[NewsletterGroup]) -> usize {
+    groups.iter().filter(|g| g.is_suggested_unsubscribe()).count()
+}
+
+/// Splits `groups` into `(suggested_to_unsubscribe, other_publications)`, preserving the active
+/// sort order within each section.
+pub fn partition_suggested(groups: &[NewsletterGroup]) -> (Vec<&NewsletterGroup>, Vec<&NewsletterGroup>) {
+    let mut suggested = Vec::new();
+    let mut others = Vec::new();
+    for g in groups {
+        if g.is_suggested_unsubscribe() {
+            suggested.push(g);
+        } else {
+            others.push(g);
+        }
+    }
+    (suggested, others)
 }
 
 /// Computes rollup counts across a slice of newsletter groups.
@@ -812,6 +865,7 @@ fn build_groups_with_indices(
         let indices: Vec<usize> = items.iter().map(|(idx, _)| *idx).collect();
         let total_count = thread_keys.len();
         let unread_count = items.iter().filter(|(_, row)| is_unread_issue(row)).count();
+        let consecutive_unread = items.iter().take_while(|(_, row)| is_unread_issue(row)).count();
         let latest_ms = items[0].1.facts.date;
         let timestamps: Vec<i64> = items.iter().map(|(_, row)| row.facts.date).collect();
         let cadence = estimate_cadence(&timestamps, now_ms);
@@ -830,6 +884,7 @@ fn build_groups_with_indices(
                 thread_keys,
                 total_count,
                 unread_count,
+                consecutive_unread,
                 latest_ms,
                 cadence,
                 cadence_label,
@@ -870,6 +925,481 @@ fn compare_groups(a: &NewsletterGroup, b: &NewsletterGroup, sort: GroupSort) -> 
             .cmp(&b.display_name.to_lowercase())
             .then_with(|| a.sender_key.cmp(&b.sender_key)),
     }
+}
+
+// -----------------------------------------------------------------------------
+// Rune UI: Newsletter Subscriptions & Clean Up Modal
+// -----------------------------------------------------------------------------
+
+fn publication_row<S: 'static>(
+    k: &rune_kit::Kit,
+    group: &NewsletterGroup,
+    first: bool,
+    on_unsub: impl Fn(&mut S, NewsletterGroup, &mut rune::Tx) + Clone + 'static,
+) -> rune::El {
+    use crate::theme::{self, ty, weight};
+    use rune::{Cursor, El, TextStyle, col, el, row, text};
+
+    let i = theme::ink(k.dark);
+    let meta = format!("{} · {}", group.read_ratio_label(), group.cadence_label);
+    let action_el: El = if group.unsubscribed {
+        text("Unsubscribed")
+            .font(ty::META)
+            .color(i.faint)
+            .role("status")
+    } else if group.unsubscribe_target.is_some() {
+        let g_clone = group.clone();
+        let cb = on_unsub;
+        k.interactive(theme::craft::press(
+            row()
+                .key(format!("nl-modal-unsub-{}", group.sender_key.replace('/', "_")))
+                .role("button")
+                .label(format!("Unsubscribe from {}", group.display_name))
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(6.0)
+                .fill(i.well)
+                .border(1.0, i.rule)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_group()
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(Cursor::Pointer)
+                .child(
+                    text("Unsubscribe")
+                        .font(ty::META)
+                        .color(i.muted)
+                        .group_color(i.text)
+                        .a11y_hidden(),
+                )
+                .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+                    cb(s, g_clone.clone(), tx);
+                }),
+        ))
+    } else {
+        el().a11y_hidden()
+    };
+
+    let line = row()
+        .key(format!("nl-modal-row-{}", group.sender_key.replace('/', "_")))
+        .w_full()
+        .px(20.0)
+        .py(9.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(group.display_name.clone())
+                        .font(weight(ty::UI, 540.0))
+                        .color(if group.unsubscribed { i.muted } else { i.text })
+                        .truncate(),
+                )
+                .child(
+                    text(meta)
+                        .font(TextStyle::new(11.5, 440.0).lh(15.0).features("'tnum' 1"))
+                        .color(i.faint)
+                        .truncate(),
+                ),
+        )
+        .child(action_el);
+
+    if first {
+        line
+    } else {
+        col()
+            .w_full()
+            .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
+            .child(line)
+    }
+}
+
+/// Builds the raised `Newsletter Subscriptions / Clean up` modal panel:
+/// - Explicit `Sort ▾` dropdown menu (replaces the old cycling button)
+/// - `Suggested to unsubscribe` section at top for senders with 3+ consecutive unread issues
+/// - Remaining publications below with read ratio, cadence, and 1-click `Unsubscribe`
+#[allow(clippy::too_many_arguments)]
+pub fn cleanup_modal_panel<S: 'static>(
+    k: &rune_kit::Kit,
+    state: &NewsletterState,
+    groups: &[NewsletterGroup],
+    max_body_h: f32,
+    on_unsub: impl Fn(&mut S, NewsletterGroup, &mut rune::Tx) + Clone + 'static,
+    on_toggle_sort: impl Fn(&mut S, &mut rune::Tx) + Clone + 'static,
+    on_pick_sort: impl Fn(&mut S, GroupSort, &mut rune::Tx) + Clone + 'static,
+    on_close: impl Fn(&mut S, &mut rune::Tx) + Clone + 'static,
+) -> rune::El {
+    use crate::icons;
+    use crate::theme::{self, depth, ty, weight};
+    use rune::{Cursor, ScrollSpec, TextStyle, Transition, col, el, icon, row, text};
+    use rune_kit::glyphs;
+
+    let i = theme::ink(k.dark);
+    let stats = summary_stats(groups);
+    let (suggested, others) = partition_suggested(groups);
+    let pub_label = if stats.publication_count == 1 {
+        "1 publication".to_owned()
+    } else {
+        format!("{} publications", stats.publication_count)
+    };
+    let subtitle = if stats.unread_issue_count > 0 {
+        format!("{pub_label} · {} unread", stats.unread_issue_count)
+    } else {
+        pub_label
+    };
+
+    // Header
+    let close_head = on_close.clone();
+    let close_btn = k.interactive(
+        row()
+            .key("nl-modal-close")
+            .role("button")
+            .label("Close")
+            .size(26.0, 26.0)
+            .center()
+            .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(Cursor::Pointer)
+            .child(icon(&icons::CLOSE, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| close_head(s, tx)),
+    );
+    let head = row()
+        .key("nl-modal-head")
+        .w_full()
+        .px(20.0)
+        .py(14.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(2.0)
+                .min_w(0.0)
+                .shrink()
+                .child(
+                    text("Newsletter subscriptions")
+                        .key("nl-modal-title")
+                        .font(weight(ty::ROW, 620.0).lh(20.0))
+                        .color(i.text),
+                )
+                .child(text(subtitle).font(ty::META).color(i.muted)),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .children((!theme::frame::finger()).then(|| crate::parts::keycap::chip(k, "Esc")))
+                .child(close_btn),
+        );
+
+    // Explicit Sort ▾ dropdown toolbar (never a mystery cycling button)
+    let toggle_cb = on_toggle_sort;
+    let sort_trigger = k.interactive(theme::craft::press(
+        row()
+            .key("nl-sort-dropdown-trigger")
+            .role("button")
+            .label(format!("Sort publications: {}", state.sort.label()))
+            .expanded(state.sort_menu_open)
+            .h(26.0)
+            .px(9.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if state.sort_menu_open { i.selected } else { i.well })
+            .border(1.0, if state.sort_menu_open { i.chosen_edge } else { i.rule })
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(Cursor::Pointer)
+            .child(
+                text(format!("Sort: {}", state.sort.label()))
+                    .font(ty::META)
+                    .color(if state.sort_menu_open { i.text } else { i.muted })
+                    .group_color(i.text)
+                    .a11y_hidden(),
+            )
+            .child(
+                icon(&icons::CHEVRON_DOWN, 11.0)
+                    .color(i.faint)
+                    .group_color(i.muted)
+                    .a11y_hidden(),
+            )
+            .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| toggle_cb(s, tx)),
+    ));
+
+    let toolbar_meta = if !suggested.is_empty() {
+        format!("{} suggested to unsubscribe", suggested.len())
+    } else {
+        "All caught up".to_owned()
+    };
+    let toolbar = row()
+        .key("nl-modal-toolbar")
+        .w_full()
+        .h(38.0)
+        .px(20.0)
+        .center_y()
+        .justify_between()
+        .child(text(toolbar_meta).font(ty::META).color(i.faint))
+        .child(sort_trigger);
+
+    // Explicit dropdown menu rendered inline when open so every option is readable & clickable
+    let sort_menu = state.sort_menu_open.then(|| {
+        let mut menu = col()
+            .key("nl-sort-dropdown-menu")
+            .role("menu")
+            .label("Sort publications")
+            .w(176.0)
+            .px(4.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(i.raised)
+            .border(1.0, i.edge);
+        for option in GroupSort::ALL {
+            let active = option == state.sort;
+            let pick_cb = on_pick_sort.clone();
+            let item = k.interactive(
+                row()
+                    .key(format!("nl-sort-opt-{:?}", option))
+                    .role("menuitemradio")
+                    .label(option.label())
+                    .focus_selected(active)
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(6.0)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover_group()
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(Cursor::Pointer)
+                    .child(
+                        text(option.label())
+                            .font(ty::META)
+                            .color(if active { i.text } else { i.muted })
+                            .group_color(i.text)
+                            .a11y_hidden(),
+                    )
+                    .children(active.then(|| {
+                        icon(&glyphs::CHECK_SMALL, 12.0)
+                            .color(i.text)
+                            .a11y_hidden()
+                    }))
+                    .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| pick_cb(s, option, tx)),
+            );
+            menu = menu.child(item);
+        }
+        k.elevate(menu, &k.elevation.overlay)
+            .pin(None, Some(92.0), Some(20.0), None)
+    });
+
+    // Publications list body
+    let mut list_col = col().key("nl-modal-list").w_full().pb(8.0);
+    if groups.is_empty() {
+        list_col = list_col.child(
+            row()
+                .w_full()
+                .py(32.0)
+                .center()
+                .child(text("No newsletter publications found.").font(ty::UI).color(i.faint)),
+        );
+    } else {
+        if !suggested.is_empty() {
+            list_col = list_col.child(
+                row()
+                    .key("nl-modal-sec-suggested")
+                    .w_full()
+                    .px(20.0)
+                    .pt(12.0)
+                    .pb(6.0)
+                    .child(
+                        text(format!("Suggested to unsubscribe · {}", suggested.len()))
+                            .font(TextStyle::new(11.5, 600.0).lh(15.0))
+                            .color(i.muted),
+                    ),
+            );
+            for (idx, g) in suggested.iter().enumerate() {
+                list_col = list_col.child(publication_row(k, g, idx == 0, on_unsub.clone()));
+            }
+        }
+        if !others.is_empty() {
+            let heading = if suggested.is_empty() {
+                format!("All publications · {}", others.len())
+            } else {
+                format!("Active publications · {}", others.len())
+            };
+            list_col = list_col.child(
+                row()
+                    .key("nl-modal-sec-active")
+                    .w_full()
+                    .px(20.0)
+                    .pt(if suggested.is_empty() { 12.0 } else { 16.0 })
+                    .pb(6.0)
+                    .child(
+                        text(heading)
+                            .font(TextStyle::new(11.5, 600.0).lh(15.0))
+                            .color(i.faint),
+                    ),
+            );
+            for (idx, g) in others.iter().enumerate() {
+                list_col = list_col.child(publication_row(k, g, idx == 0, on_unsub.clone()));
+            }
+        }
+    }
+
+    let scroll = col()
+        .key("nl-modal-scroll")
+        .w_full()
+        .max_h(max_body_h.max(180.0))
+        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(8.0)
+        .child(list_col);
+
+    // Footer
+    let close_done = on_close;
+    let done_btn = k.interactive(theme::craft::press(
+        row()
+            .key("nl-modal-done")
+            .role("button")
+            .label("Done")
+            .h(28.0)
+            .px(12.0)
+            .center()
+            .radius(7.0)
+            .fill(i.well)
+            .border(1.0, i.rule)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(Cursor::Pointer)
+            .child(text("Done").font(ty::META).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| close_done(s, tx)),
+    ));
+    let foot = row()
+        .key("nl-modal-foot")
+        .w_full()
+        .px(20.0)
+        .py(11.0)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text(format!("Flagged after {SUGGEST_UNSUB_STREAK}+ unread issues in a row"))
+                .font(TextStyle::new(11.5, 440.0).lh(15.0))
+                .color(i.faint),
+        )
+        .child(done_btn);
+
+    col()
+        .key("newsletters-cleanup-dialog")
+        .role("dialog")
+        .label("Newsletter subscriptions")
+        .w_full()
+        .max_w(480.0)
+        .radius(depth::SHEET)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .clip_rounded(depth::SHEET)
+        .transition(Transition::none())
+        .instant_changes()
+        .child(head)
+        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
+        .child(toolbar)
+        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
+        .child(k.scroll_bar(scroll))
+        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
+        .child(foot)
+        .children(sort_menu)
+}
+
+/// Mounts the Newsletters Subscriptions / Clean up modal in `layer` while
+/// `Overlay::NewslettersCleanup` is active.
+pub fn cleanup_dialog(s: &crate::app::App, k: &rune_kit::Kit, height: f32, layer: &mut Vec<rune::El>) {
+    use crate::host::Host as _;
+    use crate::theme::frame as f;
+    use rune::{Transition, col, el};
+
+    if *s.mail.overlay() != crate::mail::Overlay::NewslettersCleanup {
+        return;
+    }
+    let summaries = crate::mail::receipts_view::summaries_from_mail(&s.mail);
+    let now_ms = s.mail.clock().now_ms;
+    let groups = s.mail.newsletters.groups(&summaries, now_ms);
+    let safe = f::safe();
+    let top = safe[0] + if height < 720.0 { 28.0 } else { 76.0 };
+    let max_body_h = (height - top - safe[2] - 210.0).clamp(200.0, 440.0);
+
+    let panel = cleanup_modal_panel::<crate::app::App>(
+        k,
+        &s.mail.newsletters,
+        &groups,
+        max_body_h,
+        |s: &mut crate::app::App, group: NewsletterGroup, tx: &mut rune::Tx| {
+            if let Some(plan) = s.mail.newsletters.begin_unsubscribe_group(&group) {
+                let mut act = SuggestedAction::new(
+                    format!("nl-unsub-{}", plan.sender_key),
+                    ActionKind::Unsubscribe,
+                    inbox_api::ActionSlot::ReaderAction,
+                    "Unsubscribe",
+                );
+                act.detail = Some(format!("Unsubscribe from {}", plan.display_name));
+                s.send(crate::mail::Event::RunAiAction { key: plan.target_key, action: act }, tx);
+            }
+            tx.wake_at(tx.clock());
+        },
+        |s: &mut crate::app::App, tx: &mut rune::Tx| {
+            s.mail.newsletters.toggle_sort_menu();
+            tx.wake_at(tx.clock());
+        },
+        |s: &mut crate::app::App, sort: GroupSort, tx: &mut rune::Tx| {
+            s.mail.newsletters.set_sort(sort);
+            tx.wake_at(tx.clock());
+        },
+        |s: &mut crate::app::App, tx: &mut rune::Tx| {
+            s.mail.newsletters.sort_menu_open = false;
+            s.send(crate::mail::Event::CloseOverlay, tx);
+        },
+    )
+    .modal(true, |s: &mut crate::app::App| {
+        s.mail.newsletters.sort_menu_open = false;
+        s.send_quiet(crate::mail::Event::CloseOverlay);
+    })
+    .modal_click_outside(true);
+
+    let panel = k.elevate(panel, &k.elevation.overlay);
+    layer.push(
+        el()
+            .key("newsletters-cleanup-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.scrim)
+            .token_motion(k.motion.overlay)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("newsletters-cleanup-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .px(16.0)
+            .pt(top)
+            .items_center()
+            .transition(Transition::none())
+            .child(panel),
+    );
 }
 
 #[cfg(test)]
@@ -1661,5 +2191,80 @@ mod tests {
             .expect("single-issue plan");
         assert_eq!(single_plan.archive_all_label(), "Archive 1 issue");
         assert!(single_plan.remaining_keys.is_empty());
+    }
+
+    #[test]
+    fn smart_unsubscribe_suggestion_flags_three_plus_consecutive_unread() {
+        let rows = vec![
+            // Neglected sender: 3 consecutive unread newest issues
+            make_summary("n1", "Fieldnotes Weekly", Some("fn@pub.io"), NOW_MS - DAY_MS, true),
+            make_summary("n2", "Fieldnotes Weekly", Some("fn@pub.io"), NOW_MS - 8 * DAY_MS, true),
+            make_summary("n3", "Fieldnotes Weekly", Some("fn@pub.io"), NOW_MS - 15 * DAY_MS, true),
+            // Engaged sender: newest read, older unread -> streak 0
+            make_summary("e1", "Stratechery", Some("ben@stratechery.com"), NOW_MS - DAY_MS, false),
+            make_summary("e2", "Stratechery", Some("ben@stratechery.com"), NOW_MS - 8 * DAY_MS, true),
+            make_summary("e3", "Stratechery", Some("ben@stratechery.com"), NOW_MS - 15 * DAY_MS, true),
+            // Only 2 consecutive unread -> below threshold
+            make_summary("t1", "Morning Tide", Some("tide@pub.io"), NOW_MS - DAY_MS, true),
+            make_summary("t2", "Morning Tide", Some("tide@pub.io"), NOW_MS - 2 * DAY_MS, true),
+            make_summary("t3", "Morning Tide", Some("tide@pub.io"), NOW_MS - 3 * DAY_MS, false),
+        ];
+        let mut state = NewsletterState::new();
+        let groups = state.groups(&rows, NOW_MS);
+        assert_eq!(suggested_unsubscribe_count(&groups), 1);
+
+        let (suggested, others) = partition_suggested(&groups);
+        assert_eq!(suggested.len(), 1);
+        assert_eq!(suggested[0].display_name, "Fieldnotes Weekly");
+        assert_eq!(suggested[0].consecutive_unread, 3);
+        assert_eq!(suggested[0].read_ratio_label(), "0 of 3 read");
+        assert_eq!(others.len(), 2);
+
+        // Once unsubscribed, no longer suggested.
+        assert!(state.begin_unsubscribe_group(suggested[0]).is_some());
+        let after = state.groups(&rows, NOW_MS);
+        assert_eq!(suggested_unsubscribe_count(&after), 0);
+    }
+
+    #[test]
+    fn cleanup_modal_builds_cleanly_in_light_and_dark_themes() {
+        let rows = vec![
+            make_summary("n1", "Fieldnotes Weekly", Some("fn@pub.io"), NOW_MS - DAY_MS, true),
+            make_summary("n2", "Fieldnotes Weekly", Some("fn@pub.io"), NOW_MS - 8 * DAY_MS, true),
+            make_summary("n3", "Fieldnotes Weekly", Some("fn@pub.io"), NOW_MS - 15 * DAY_MS, true),
+            make_summary("e1", "Stratechery", Some("ben@stratechery.com"), NOW_MS - 2 * DAY_MS, false),
+        ];
+        let mut state = NewsletterState::new();
+        let groups = state.groups(&rows, NOW_MS);
+        #[derive(Default)]
+        struct Dummy;
+        for dark in [false, true] {
+            let mut look = crate::theme::look();
+            look.dark = dark;
+            let k = crate::theme::kit(look);
+            let _closed = cleanup_modal_panel::<Dummy>(
+                &k,
+                &state,
+                &groups,
+                560.0,
+                |_, _, _| {},
+                |_, _| {},
+                |_, _, _| {},
+                |_, _| {},
+            );
+            state.toggle_sort_menu();
+            let _open = cleanup_modal_panel::<Dummy>(
+                &k,
+                &state,
+                &groups,
+                560.0,
+                |_, _, _| {},
+                |_, _| {},
+                |_, _, _| {},
+                |_, _| {},
+            );
+            state.set_sort(GroupSort::MostUnread);
+            assert!(!state.sort_menu_open);
+        }
     }
 }

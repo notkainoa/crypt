@@ -1635,8 +1635,8 @@ impl Mail {
                     _ => None,
                 };
             }
-            // Receipts & Records Export & Spend Summary modal: Escape closes it.
-            Overlay::ReceiptsExport => {
+            // Receipts & Records Export & Spend Summary / Newsletters Clean up modals: Escape closes.
+            Overlay::ReceiptsExport | Overlay::NewslettersCleanup => {
                 return (key.key == Key::Escape).then_some(Event::CloseOverlay);
             }
         }

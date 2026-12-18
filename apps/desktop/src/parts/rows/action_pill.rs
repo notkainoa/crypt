@@ -382,6 +382,30 @@ pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
             offered.insert(0, bump);
         }
     }
+    // In Newsletters (`@bucket:newsletters`), ensure every active publication row offers a calm
+    // hover/selection-only `Unsubscribe` action pill (`Visibility::HoverOrSelected`).
+    if !searching
+        && inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
+            == Some(inbox_api::SidebarBucket::Newsletters)
+    {
+        let sender_key = crate::mail::newsletters::normalize_sender_key(t);
+        let unsub_id = format!("nl-row-unsub-{sender_key}");
+        let has_unsub = offered.iter().any(|a| a.kind == ActionKind::Unsubscribe);
+        if !has_unsub
+            && !mail.newsletters.is_unsubscribed(&sender_key)
+            && !mail.ai.is_action_in_flight(&t.key, &unsub_id)
+        {
+            let mut unsub = SuggestedAction::new(
+                unsub_id,
+                ActionKind::Unsubscribe,
+                ActionSlot::RowPrimary,
+                "Unsubscribe",
+            );
+            unsub.emphasis = ActionEmphasis::Secondary;
+            unsub.detail = Some(format!("Unsubscribe from {}", t.facts.sender));
+            offered.insert(0, unsub);
+        }
+    }
     let vis_of_suggested = |a: &SuggestedAction| visibility_of(t, &PillAction::Suggested(a.clone()), now_ms);
     let sign_in = sign_in_pill(mail, t);
     let mut pills: Vec<Pill> = Vec::new();
@@ -531,6 +555,12 @@ pub fn stamp_row(r: &inbox_api::ThreadTriageRow) -> u64 {
 /// took it away, in a number a row's cache key holds.
 pub fn gate(mail: &Mail, t: &Summary) -> u64 {
     let s = mail.settings();
+    let in_newsletters = inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
+        == Some(inbox_api::SidebarBucket::Newsletters);
+    let nl_unsubbed = in_newsletters
+        && mail
+            .newsletters
+            .is_unsubscribed(&crate::mail::newsletters::normalize_sender_key(t));
     let bits = [
         s.ai_row_actions,
         s.ai_row_summaries,
@@ -539,6 +569,8 @@ pub fn gate(mail: &Mail, t: &Summary) -> u64 {
         mail.in_trash(&t.key),
         mail.signin_of_row(&t.key).is_some(),
         is_fresh_ephemeral(t, mail.clock().now_ms),
+        in_newsletters,
+        nl_unsubbed,
     ];
     let mut flags = bits.iter().enumerate().fold(0u64, |acc, (n, b)| acc | (u64::from(*b) << n));
     if let Some(r) = &t.triage {
@@ -1039,5 +1071,39 @@ mod tests {
         let search_plan = plan(&mail, &rsvp_row, look, true);
         assert!(search_plan.clone().for_state(RowState::Rest).is_empty());
         assert_eq!(search_plan.for_state(RowState::Focused).pills.len(), 1);
+    }
+
+    #[test]
+    fn newsletters_rows_reveal_unsubscribe_on_hover_and_hide_when_unsubscribed() {
+        let now = 1_700_000_000_000_i64;
+        let mut mail = mail_at(now);
+        mail.step(
+            Event::SetScope(crate::mail::dir::bucket_scope(inbox_api::SidebarBucket::Newsletters)),
+            0.0,
+        );
+        let look = default_look();
+
+        let nl_row = summary_with_actions(
+            "nl-1",
+            "Issue #142: Quiet interfaces",
+            "This week in software craft",
+            now - 60_000,
+            vec![],
+        );
+
+        let before_gate = gate(&mail, &nl_row);
+        let full = plan(&mail, &nl_row, look, false);
+        // Calm at rest: zero always-visible pills on newsletter rows.
+        assert!(full.clone().for_state(RowState::Rest).is_empty());
+        // On hover / keyboard selection: clean Unsubscribe action reveals.
+        let focused = full.for_state(RowState::Focused);
+        assert_eq!(focused.pills.len(), 1);
+        assert_eq!(focused.pills[0].label, "Unsubscribe");
+
+        // Once unsubscribed, row gate flips and Unsubscribe pill disappears.
+        let sender_key = crate::mail::newsletters::normalize_sender_key(&nl_row);
+        mail.newsletters.confirm_unsubscribe(&sender_key);
+        assert_ne!(before_gate, gate(&mail, &nl_row));
+        assert!(plan(&mail, &nl_row, look, false).for_state(RowState::Focused).is_empty());
     }
 }

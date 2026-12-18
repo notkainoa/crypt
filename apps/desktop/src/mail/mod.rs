@@ -164,6 +164,8 @@ pub enum Overlay {
     Shortcuts,
     /// Receipts & Records: Export & Spend Summary modal.
     ReceiptsExport,
+    /// Newsletters: Subscriptions & smart Clean up modal.
+    NewslettersCleanup,
 }
 
 /// A Gmail label change for the engine (round 5), run by the app.
@@ -1103,6 +1105,8 @@ pub enum Event {
     OpenReceiptsExport,
     /// Toggle collapse state for a calendar-month group in Receipts & Records.
     ReceiptsToggleMonth(receipts_view::YearMonth),
+    /// Open the Newsletters Subscriptions / Clean up modal.
+    OpenNewslettersCleanup,
 }
 
 /// What the reader's attachment events need of a file.
@@ -9297,7 +9301,7 @@ impl Mail {
         self.last_now = now;
         let previewed = self.reader.key.clone();
         let was_open = self.open_key().is_some();
-        let sheet = |o: &Overlay| matches!(o, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts | Overlay::ReceiptsExport);
+        let sheet = |o: &Overlay| matches!(o, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts | Overlay::ReceiptsExport | Overlay::NewslettersCleanup);
         let was_sheet = sheet(&self.overlay);
         let split = self.split_before(&event);
         let mut fx = self.step_inner(event, now);
@@ -11449,6 +11453,10 @@ impl Mail {
             Event::ToggleShortcuts => self.set_overlay(if self.overlay == Overlay::Shortcuts { Overlay::None } else { Overlay::Shortcuts }),
             Event::OpenReceiptsExport => self.set_overlay(Overlay::ReceiptsExport),
             Event::ReceiptsToggleMonth(month) => self.receipts.toggle_month(month),
+            Event::OpenNewslettersCleanup => {
+                self.newsletters.sort_menu_open = false;
+                self.set_overlay(Overlay::NewslettersCleanup);
+            }
             Event::SendFeedback => fx.push(Effect::SendFeedback),
             Event::ReportIssue => fx.push(Effect::ReportIssue),
             Event::ForwardAttachment => fx.extend(crate::native::forward_attachment::step(self, now)),
@@ -13161,7 +13169,7 @@ impl Mail {
     /// command menu is over the window: notices wait for it to close, and none is drawn over it
     /// (one drew over the menu's last rows in a short window).
     pub fn notice_covered(&self) -> bool {
-        matches!(self.overlay, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts | Overlay::ReceiptsExport | Overlay::Switcher { .. } | Overlay::Commands { .. })
+        matches!(self.overlay, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts | Overlay::ReceiptsExport | Overlay::NewslettersCleanup | Overlay::Switcher { .. } | Overlay::Commands { .. })
     }
 
     /// The notice up runs to a deadline of its own (a message in its hold, a draft discarded, an

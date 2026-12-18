@@ -301,6 +301,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layer.extend(crate::parts::preview::layer(s, &k));
     crate::parts::shortcuts::sheet::<App>(&k, mail, chrome.height, &mut layer);
     crate::mail::receipts_view::export_dialog(s, &k, chrome.height, &mut layer);
+    crate::mail::newsletters::cleanup_dialog(s, &k, chrome.height, &mut layer);
     // A notice centres in the pane it's about, not across the rule between them (appearance
     // 62): a draft's or a sent message's over the conversation, the rest over the list.
     // The floating bar at the list's foot (⌘K rises out of it), under the notice.

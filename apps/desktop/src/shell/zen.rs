@@ -891,6 +891,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .justify_end()
         .children(triage_status(k, mail))
         .children(records_export_button(k, mail))
+        .children(newsletters_cleanup_button(k, mail))
         .children(crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome)))
         .children(away(s, k))
         // The first download, quietly, while the inbox is already in use (onboard::backfill: the
@@ -1002,13 +1003,6 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     // Sent leads with what's on its way; Drafts is the drafts themselves.
     if mail.in_sent() && mail.finder().is_none() && let Some(strip) = places::sending_strip(s, k) {
         body = col().key("list-body-sent").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
-    }
-    // Aplos Newsletters (`@bucket:newsletters`): publication rollup & 1-click Unsubscribe strip.
-    if inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id()) == Some(inbox_api::SidebarBucket::Newsletters)
-        && mail.finder().is_none()
-        && let Some(strip) = newsletters_header_strip(k, mail)
-    {
-        body = col().key("list-body-newsletters").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
     }
     // Left for a place still on its way, their rows stay until its page lands, out of reach.
     if mail.drafts_shown() && mail.finder().is_none() {
@@ -1323,177 +1317,70 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     split
 }
 
-/// Understated opaque header strip for `@bucket:newsletters`: publication rollup, sort cycle pill,
-/// and 1-click unsubscribe pills for active publications (zero `backdrop_blur`).
-fn newsletters_header_strip(k: &Kit, mail: &Mail) -> Option<El> {
-    let summaries: Vec<inbox_api::Summary> = mail
-        .list()
-        .held()
-        .iter()
-        .filter_map(|r| match r {
-            inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } => Some(t.clone()),
-            _ => None,
-        })
-        .collect();
-    if summaries.is_empty() {
+/// Quiet borderless top-right trigger for `@bucket:newsletters` (`Clean up N` when neglected
+/// publications with 3+ consecutive unread issues exist, else quiet `Subscriptions`). Opens the
+/// Subscriptions / Clean up modal so the email list itself stays a pure chronological feed.
+fn newsletters_cleanup_button(k: &Kit, mail: &Mail) -> Option<El> {
+    if inbox_api::SidebarBucket::from_scope(mail.route().scope.mailbox_id())
+        != Some(inbox_api::SidebarBucket::Newsletters)
+        || mail.finder().is_some()
+        || mail.directory().none()
+    {
         return None;
     }
-    let now_ms = mail.clock().now_ms;
-    let groups = mail.newsletters.groups(&summaries, now_ms);
-    if groups.is_empty() {
-        return None;
-    }
-    let stats = crate::mail::newsletters::summary_stats(&groups);
+    let summaries = crate::mail::receipts_view::summaries_from_mail(mail);
+    let groups = mail.newsletters.groups(&summaries, mail.clock().now_ms);
+    let suggested = crate::mail::newsletters::suggested_unsubscribe_count(&groups);
     let i = theme::ink(k.dark);
-
-    let pub_label = if stats.publication_count == 1 {
-        "1 publication".to_owned()
-    } else {
-        format!("{} publications", stats.publication_count)
-    };
-    let summary_text = if stats.unread_issue_count > 0 {
-        format!("{pub_label} · {} unread", stats.unread_issue_count)
-    } else {
-        pub_label
-    };
-
-    let sort_label = mail.newsletters.sort.label();
-    let sort_btn = k.interactive(
-        row()
-            .key("newsletters-sort-btn")
-            .role("button")
-            .label(format!("Sort newsletters: {sort_label}"))
-            .h(24.0)
-            .px(8.0)
-            .center_y()
-            .radius(theme::craft::CELL)
-            .fill(i.well)
-            .border(1.0, i.rule)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover(i.hover)
-            .press(i.pressed)
-            .hover_group()
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(sort_label).font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                s.mail.newsletters.cycle_sort();
-                tx.wake_at(tx.clock());
-            }),
-    );
-
-    let top = row()
-        .key("newsletters-head-top")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(8.0)
-        .flex_wrap()
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .min_w(0.0)
-                .shrink()
-                .flex_wrap()
-                .child(icon(&icons::NEWSLETTERS, 14.0).color(i.muted).a11y_hidden())
-                .child(text("Newsletters").font(weight(ty::META, 600.0)).color(i.text))
-                .child(text("·").font(ty::META).color(i.faint).a11y_hidden())
-                .child(text(summary_text).font(ty::META).color(i.muted)),
+    let (label, tip) = if suggested > 0 {
+        (
+            format!("Clean up, {suggested} suggested to unsubscribe"),
+            format!("Review {suggested} neglected newsletters and subscriptions"),
         )
-        .child(sort_btn);
-
-    let mut chips = row().key("newsletters-pubs").w_full().flex_wrap().gap(6.0).center_y();
-    for group in groups.iter().take(4) {
-        let sender_key = group.sender_key.clone();
-        let display = group.display_name.clone();
-        let cadence = group.cadence_label.clone();
-        let unsubbed = group.unsubscribed;
-        let target = group.unsubscribe_target.clone();
-        let pill_key = format!("nl-pub-{}", sender_key.replace('/', "_"));
-        let mut pill = row()
-            .key(pill_key)
-            .h(26.0)
-            .pl(8.0)
-            .pr(6.0)
-            .gap(6.0)
-            .center_y()
-            .min_w(0.0)
-            .shrink()
-            .max_w(280.0)
-            .radius(theme::craft::CELL)
-            .fill(i.chip)
-            .border(1.0, i.rule)
-            .child(text(display.clone()).font(ty::META).color(i.text).truncate().shrink().min_w(0.0))
-            .child(text(cadence).font(ty::META).color(i.faint));
-        if !unsubbed && let Some(tk) = target {
-            let sk = sender_key.clone();
-            let g_clone = group.clone();
-            let unsub_btn = k.interactive(
-                row()
-                    .key(format!("nl-unsub-{}", sk.replace('/', "_")))
-                    .role("button")
-                    .label(format!("Unsubscribe from {display}"))
-                    .h(20.0)
-                    .px(6.0)
-                    .center_y()
-                    .radius(4.0)
-                    .fill(i.page)
-                    .border(1.0, i.rule)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .hover(i.hover)
-                    .press(i.pressed)
-                    .hover_group()
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(text("Unsubscribe").font(ty::KEY).color(i.muted).group_color(i.text).a11y_hidden())
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                        if let Some(plan) = s.mail.newsletters.begin_unsubscribe_group(&g_clone) {
-                            let mut act = inbox_api::SuggestedAction::new(
-                                format!("nl-unsub-{}", plan.sender_key),
-                                inbox_api::ActionKind::Unsubscribe,
-                                inbox_api::ActionSlot::ReaderAction,
-                                "Unsubscribe",
-                            );
-                            act.detail = Some(format!("Unsubscribe from {}", plan.display_name));
-                            s.send(Event::RunAiAction { key: tk.clone(), action: act }, tx);
-                        }
-                        tx.wake_at(tx.clock());
-                    }),
-            );
-            pill = pill.child(unsub_btn);
-        } else if unsubbed {
-            pill = pill.child(text("Unsubscribed").font(ty::KEY).color(i.faint));
-        }
-        chips = chips.child(pill);
-    }
-
-    let tray = col()
-        .key("newsletters-header-tray")
-        .w_full()
-        .py(8.0)
-        .pl((f::text_x() - f::inset()).max(10.0))
-        .pr(10.0)
-        .gap(7.0)
-        .radius(theme::depth::row())
-        .fill(i.tray)
-        .border(1.0, i.rule)
-        .child(top)
-        .child(chips);
-
-    Some(
-        row()
-            .key("newsletters-header-strip")
-            .role("region")
-            .label("Newsletters")
-            .w_full()
-            .px(f::inset())
-            .pt(f::inset())
-            .child(tray)
-            .transition(rune::Transition::none()),
-    )
+    } else {
+        (
+            "Subscriptions".to_owned(),
+            "Review newsletter subscriptions and unsubscribe".to_owned(),
+        )
+    };
+    let text_label = if suggested > 0 { "Clean up" } else { "Subscriptions" };
+    let b = row()
+        .key("newsletters-cleanup-btn")
+        .role("button")
+        .label(label)
+        .help(tooltip::unless_touch(tip))
+        .h(f::target())
+        .px(9.0)
+        .mr(4.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(text_label).font(ty::META).color(i.muted).group_color(i.text).a11y_hidden())
+        .children((suggested > 0).then(|| {
+            row()
+                .key("newsletters-cleanup-count")
+                .h(18.0)
+                .px(6.0)
+                .center()
+                .radius(9.0)
+                .fill(i.chip)
+                .child(
+                    text(crate::mail::dir::grouped(suggested))
+                        .font(COUNT_FONT)
+                        .color(i.muted)
+                        .group_color(i.text)
+                        .a11y_hidden(),
+                )
+        }))
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            s.send(Event::OpenNewslettersCleanup, tx);
+        });
+    Some(k.interactive(theme::craft::press(b)))
 }
 
 #[cfg(test)]
