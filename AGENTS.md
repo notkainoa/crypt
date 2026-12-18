@@ -34,7 +34,7 @@ CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo test -p inbox-desktop --l
 
 ## Iteration & Git Workflow
 
-- **UI exploration:** When testing layout or visual directions, show side-by-side comparisons before locking in a choice, then iterate live with `./scripts/dev-relaunch.sh`.
+- **UI exploration & visual proof:** When a UI direction is open-ended or comparing options, use the `ui-variants` approach—render 2–3 genuinely different variants and/or capture real before/after screenshots of the running app (via `./scripts/dev-relaunch.sh` / headless capture / `cua-driver`) and present them side-by-side directly in chat using T3 Code's `html_preview` + `html_render`. Do not spin up external browser calibration servers.
 - **Verification & commits:** Run `CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo test -p inbox-desktop --lib` before committing. Split work into clean, focused commits rather than one giant commit, and push fork work to `fork` (e.g., `git push fork HEAD:aplos`).
 
 ## Desktop UI Map
