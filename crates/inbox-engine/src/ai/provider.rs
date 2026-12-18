@@ -1148,11 +1148,24 @@ where
 // Anthropic /v1/messages
 // -------------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnthropicThinkingMode {
+    None,
+    LegacyEnabled,
+    Adaptive,
+}
+
 #[derive(Serialize)]
 struct AnthropicThinking {
     #[serde(rename = "type")]
     kind: &'static str,
-    budget_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_tokens: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct AnthropicOutputConfig {
+    effort: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1164,14 +1177,23 @@ struct AnthropicRequest<'a> {
     messages: Vec<AnthropicMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<AnthropicThinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<AnthropicOutputConfig>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stream: bool,
 }
 
-/// Returns `true` for Claude models that support Anthropic extended thinking (3.7+, 4.x, 5.x, etc.).
-fn anthropic_supports_thinking(model: &str) -> bool {
+/// Determines which Anthropic thinking protocol a Claude model supports:
+/// - Claude 4.6+, 4.7+, 5.x, and Fable -> `Adaptive` (`thinking: { type: "adaptive" }` + `output_config: { effort }`)
+/// - Legacy extended-thinking Claude 3.7 / 4.0 / 4.1 / 4.5 -> `LegacyEnabled` (`thinking: { type: "enabled", budget_tokens }`)
+/// - Older Claude models (< 3.7) -> `None`
+fn anthropic_thinking_mode(model: &str) -> AnthropicThinkingMode {
     let lower = model.trim().to_ascii_lowercase();
-    let rest = lower.strip_prefix("claude-").unwrap_or(&lower);
+    let lower = lower.strip_prefix("anthropic/").unwrap_or(&lower);
+    if lower.contains("fable") {
+        return AnthropicThinkingMode::Adaptive;
+    }
+    let rest = lower.strip_prefix("claude-").unwrap_or(lower);
     let mut major = 0u32;
     let mut minor = 0u32;
     let mut saw_major = false;
@@ -1199,7 +1221,49 @@ fn anthropic_supports_thinking(model: &str) -> bool {
             }
         }
     }
-    (major, minor) >= (3, 7)
+    if (major, minor) >= (4, 6) {
+        AnthropicThinkingMode::Adaptive
+    } else if (major, minor) >= (3, 7) {
+        AnthropicThinkingMode::LegacyEnabled
+    } else {
+        AnthropicThinkingMode::None
+    }
+}
+
+fn anthropic_fallback_mode(
+    current: AnthropicThinkingMode,
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> Option<AnthropicThinkingMode> {
+    if status.as_u16() != 400 || current == AnthropicThinkingMode::None {
+        return None;
+    }
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    match current {
+        AnthropicThinkingMode::LegacyEnabled => {
+            if lower.contains("thinking.type.adaptive")
+                || (lower.contains("adaptive") && lower.contains("thinking"))
+            {
+                Some(AnthropicThinkingMode::Adaptive)
+            } else if lower.contains("thinking") || lower.contains("budget_tokens") {
+                Some(AnthropicThinkingMode::None)
+            } else {
+                None
+            }
+        }
+        AnthropicThinkingMode::Adaptive => {
+            if lower.contains("adaptive")
+                || lower.contains("output_config")
+                || lower.contains("effort")
+                || lower.contains("thinking")
+            {
+                Some(AnthropicThinkingMode::None)
+            } else {
+                None
+            }
+        }
+        AnthropicThinkingMode::None => None,
+    }
 }
 
 #[derive(Serialize)]
@@ -1234,7 +1298,11 @@ struct AnthropicUsage {
     output_tokens: u64,
 }
 
-fn anthropic_body<'a>(req: &'a CompletionRequest, stream: bool) -> AnthropicRequest<'a> {
+fn anthropic_body_with_mode<'a>(
+    req: &'a CompletionRequest,
+    stream: bool,
+    mode: AnthropicThinkingMode,
+) -> AnthropicRequest<'a> {
     let messages = req
         .messages
         .iter()
@@ -1246,30 +1314,49 @@ fn anthropic_body<'a>(req: &'a CompletionRequest, stream: bool) -> AnthropicRequ
             content: &m.content,
         })
         .collect();
-    let thinking = if anthropic_supports_thinking(&req.model) {
-        match req.reasoning {
-            Some(EffectiveReasoning::Low) => Some(AnthropicThinking {
-                kind: "enabled",
-                budget_tokens: 1_024,
-            }),
-            Some(EffectiveReasoning::Medium) => Some(AnthropicThinking {
-                kind: "enabled",
-                budget_tokens: 4_096,
-            }),
-            Some(EffectiveReasoning::High) => Some(AnthropicThinking {
-                kind: "enabled",
-                budget_tokens: 10_240,
-            }),
-            Some(EffectiveReasoning::Off) | None => None,
+    let (thinking, output_config, headroom) = match (mode, req.reasoning) {
+        (
+            AnthropicThinkingMode::Adaptive,
+            Some(eff @ (EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High)),
+        ) => {
+            let (effort, pad) = match eff {
+                EffectiveReasoning::Low => ("low", 1_024u32),
+                EffectiveReasoning::Medium => ("medium", 4_096u32),
+                EffectiveReasoning::High => ("high", 10_240u32),
+                EffectiveReasoning::Off => unreachable!(),
+            };
+            (
+                Some(AnthropicThinking {
+                    kind: "adaptive",
+                    budget_tokens: None,
+                }),
+                Some(AnthropicOutputConfig { effort }),
+                pad,
+            )
         }
-    } else {
-        None
+        (
+            AnthropicThinkingMode::LegacyEnabled,
+            Some(eff @ (EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High)),
+        ) => {
+            let budget = match eff {
+                EffectiveReasoning::Low => 1_024u32,
+                EffectiveReasoning::Medium => 4_096u32,
+                EffectiveReasoning::High => 10_240u32,
+                EffectiveReasoning::Off => unreachable!(),
+            };
+            (
+                Some(AnthropicThinking {
+                    kind: "enabled",
+                    budget_tokens: Some(budget),
+                }),
+                None,
+                budget,
+            )
+        }
+        _ => (None, None, 0u32),
     };
-    let max_tokens = match &thinking {
-        Some(t) => req.max_tokens.saturating_add(t.budget_tokens),
-        None => req.max_tokens,
-    };
-    // Newer Anthropic models (e.g. Opus 4.7+/5.x) and thinking-enabled requests reject `temperature`,
+    let max_tokens = req.max_tokens.saturating_add(headroom);
+    // Newer Anthropic models (e.g. Opus 4.6/4.7/5.x) and thinking-enabled requests reject `temperature`,
     // so `AnthropicRequest` intentionally omits `temperature` completely.
     AnthropicRequest {
         model: &req.model,
@@ -1277,8 +1364,14 @@ fn anthropic_body<'a>(req: &'a CompletionRequest, stream: bool) -> AnthropicRequ
         system: (!req.system.trim().is_empty()).then_some(req.system.as_str()),
         messages,
         thinking,
+        output_config,
         stream,
     }
+}
+
+#[cfg(test)]
+fn anthropic_body<'a>(req: &'a CompletionRequest, stream: bool) -> AnthropicRequest<'a> {
+    anthropic_body_with_mode(req, stream, anthropic_thinking_mode(&req.model))
 }
 
 async fn complete_anthropic(
@@ -1288,45 +1381,58 @@ async fn complete_anthropic(
 ) -> Result<CompletionResponse, ProviderError> {
     let key = require_key(target)?;
     let url = format!("{}/v1/messages", anthropic_root(&target.base_url));
-    let payload = serde_json::to_vec(&anthropic_body(req, false))
-        .map_err(|e| ProviderError::Malformed(e.to_string()))?;
-    let resp = client
-        .post(&url)
-        .header("x-api-key", key)
-        .header("anthropic-version", "2023-06-01")
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(payload)
-        .send()
-        .await
-        .map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(key)))?;
-    let status = resp.status();
-    let retry_after = parse_retry_after(&resp);
-    let bytes = read_bounded(resp).await?;
-    if !status.is_success() {
-        return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
-    }
-    let parsed: AnthropicResponse =
-        serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed(e.to_string()))?;
-    let mut text = String::new();
-    for b in parsed.content {
-        if b.kind == "text"
-            && let Some(t) = b.text
-        {
-            text.push_str(&t);
+    let mut mode = match req.reasoning {
+        Some(EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High) => {
+            anthropic_thinking_mode(&req.model)
         }
+        _ => AnthropicThinkingMode::None,
+    };
+    for _attempt in 0..3 {
+        let payload = serde_json::to_vec(&anthropic_body_with_mode(req, false, mode))
+            .map_err(|e| ProviderError::Malformed(e.to_string()))?;
+        let resp = client
+            .post(&url)
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(key)))?;
+        let status = resp.status();
+        let retry_after = parse_retry_after(&resp);
+        let bytes = read_bounded(resp).await?;
+        if !status.is_success() {
+            if let Some(next_mode) = anthropic_fallback_mode(mode, status, &bytes) {
+                mode = next_mode;
+                continue;
+            }
+            return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
+        }
+        let parsed: AnthropicResponse =
+            serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed(e.to_string()))?;
+        let mut text = String::new();
+        for b in parsed.content {
+            if b.kind == "text"
+                && let Some(t) = b.text
+            {
+                text.push_str(&t);
+            }
+        }
+        let usage = parsed
+            .usage
+            .map(|u| TokenUsage {
+                tokens_in: u.input_tokens,
+                tokens_out: u.output_tokens,
+            })
+            .unwrap_or_default();
+        return Ok(CompletionResponse {
+            text,
+            model: parsed.model.unwrap_or_else(|| req.model.clone()),
+            usage,
+        });
     }
-    let usage = parsed
-        .usage
-        .map(|u| TokenUsage {
-            tokens_in: u.input_tokens,
-            tokens_out: u.output_tokens,
-        })
-        .unwrap_or_default();
-    Ok(CompletionResponse {
-        text,
-        model: parsed.model.unwrap_or_else(|| req.model.clone()),
-        usage,
-    })
+    Err(ProviderError::Malformed("exhausted retries".into()))
 }
 
 async fn stream_anthropic<F>(
@@ -1341,24 +1447,42 @@ where
 {
     let key = require_key(target)?;
     let url = format!("{}/v1/messages", anthropic_root(&target.base_url));
-    let payload = serde_json::to_vec(&anthropic_body(req, true))
-        .map_err(|e| ProviderError::Malformed(e.to_string()))?;
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        r = client
-            .post(&url)
-            .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload)
-            .send() => r.map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(key)))?,
+    let mut mode = match req.reasoning {
+        Some(EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High) => {
+            anthropic_thinking_mode(&req.model)
+        }
+        _ => AnthropicThinkingMode::None,
     };
-    let status = resp.status();
-    let retry_after = parse_retry_after(&resp);
-    if !status.is_success() {
-        let bytes = read_bounded(resp).await?;
-        return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
-    }
+    let resp = {
+        let mut ok_resp = None;
+        for _attempt in 0..3 {
+            let payload = serde_json::to_vec(&anthropic_body_with_mode(req, true, mode))
+                .map_err(|e| ProviderError::Malformed(e.to_string()))?;
+            let r = tokio::select! {
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                r = client
+                    .post(&url)
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01")
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(payload)
+                    .send() => r.map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(key)))?,
+            };
+            let status = r.status();
+            let retry_after = parse_retry_after(&r);
+            if !status.is_success() {
+                let bytes = read_bounded(r).await?;
+                if let Some(next_mode) = anthropic_fallback_mode(mode, status, &bytes) {
+                    mode = next_mode;
+                    continue;
+                }
+                return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
+            }
+            ok_resp = Some(r);
+            break;
+        }
+        ok_resp.ok_or_else(|| ProviderError::Malformed("exhausted retries".into()))?
+    };
     let mut full = String::new();
     let mut usage = TokenUsage::default();
     read_sse_stream(resp, target.provider, &target.base_url, Some(key), cancel, |data| {
@@ -3742,15 +3866,29 @@ mod tests {
             reasoning,
         };
 
-        // 1. Anthropic: NEVER includes `temperature` (triage & chat, with & without thinking, Opus 4.7/5.x).
-        for (model, reasoning, stream, expect_budget) in [
-            ("claude-opus-4-7", Some(EffectiveReasoning::Off), false, None),
-            ("claude-opus-4-7", Some(EffectiveReasoning::Low), false, Some(1_024u64)),
-            ("claude-opus-4-7", Some(EffectiveReasoning::Medium), true, Some(4_096u64)),
-            ("claude-sonnet-4-5", Some(EffectiveReasoning::High), true, Some(10_240u64)),
-            ("claude-haiku-4-5", Some(EffectiveReasoning::Off), false, None),
-            ("claude-5-opus", Some(EffectiveReasoning::Medium), true, Some(4_096u64)),
-            ("claude-3-5-haiku-20241022", Some(EffectiveReasoning::High), false, None),
+        // 1. Anthropic: NEVER includes `temperature` (triage & chat, with & without thinking).
+        //    - Claude 4.6+, 4.7+, 5.x, Fable: adaptive thinking + output_config.effort.
+        //    - Legacy Claude 3.7 / 4.0 / 4.1 / 4.5: enabled + budget_tokens (max_tokens > budget_tokens).
+        //    - Off or older (< 3.7): omits both thinking and output_config.
+        enum ExpectAnthropic {
+            None,
+            Adaptive(&'static str),
+            Legacy(u64),
+        }
+        for (model, reasoning, stream, expect) in [
+            ("claude-opus-4-7", Some(EffectiveReasoning::Off), false, ExpectAnthropic::None),
+            ("claude-opus-4-7", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Adaptive("low")),
+            ("claude-opus-4-7", Some(EffectiveReasoning::Medium), true, ExpectAnthropic::Adaptive("medium")),
+            ("claude-opus-4-6", Some(EffectiveReasoning::High), true, ExpectAnthropic::Adaptive("high")),
+            ("claude-sonnet-4-6", Some(EffectiveReasoning::Medium), false, ExpectAnthropic::Adaptive("medium")),
+            ("claude-haiku-4-6", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Adaptive("low")),
+            ("claude-5-opus", Some(EffectiveReasoning::Medium), true, ExpectAnthropic::Adaptive("medium")),
+            ("claude-fable", Some(EffectiveReasoning::High), true, ExpectAnthropic::Adaptive("high")),
+            ("claude-sonnet-4-5", Some(EffectiveReasoning::High), true, ExpectAnthropic::Legacy(10_240)),
+            ("claude-haiku-4-5", Some(EffectiveReasoning::Off), false, ExpectAnthropic::None),
+            ("claude-opus-4-1-20250805", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Legacy(1_024)),
+            ("claude-3-7-sonnet-20250219", Some(EffectiveReasoning::Medium), true, ExpectAnthropic::Legacy(4_096)),
+            ("claude-3-5-haiku-20241022", Some(EffectiveReasoning::High), false, ExpectAnthropic::None),
         ] {
             let req = mk_req(model, reasoning);
             let v = serde_json::to_value(anthropic_body(&req, stream)).expect("anthropic json");
@@ -3758,15 +3896,22 @@ mod tests {
                 v.get("temperature").is_none(),
                 "Anthropic payload for {model} must NEVER include temperature: {v}"
             );
-            match expect_budget {
-                Some(budget) => {
-                    assert_eq!(v.pointer("/thinking/type").and_then(|x| x.as_str()), Some("enabled"));
-                    assert_eq!(v.pointer("/thinking/budget_tokens").and_then(|x| x.as_u64()), Some(budget));
+            match expect {
+                ExpectAnthropic::Adaptive(effort) => {
+                    assert_eq!(v.pointer("/thinking/type").and_then(|x| x.as_str()), Some("adaptive"), "for {model}: {v}");
+                    assert!(v.pointer("/thinking/budget_tokens").is_none(), "adaptive must omit budget_tokens for {model}: {v}");
+                    assert_eq!(v.pointer("/output_config/effort").and_then(|x| x.as_str()), Some(effort), "for {model}: {v}");
+                }
+                ExpectAnthropic::Legacy(budget) => {
+                    assert_eq!(v.pointer("/thinking/type").and_then(|x| x.as_str()), Some("enabled"), "for {model}: {v}");
+                    assert_eq!(v.pointer("/thinking/budget_tokens").and_then(|x| x.as_u64()), Some(budget), "for {model}: {v}");
+                    assert!(v.get("output_config").is_none(), "legacy enabled must omit output_config for {model}: {v}");
                     let max_toks = v.get("max_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                     assert!(max_toks > budget, "max_tokens ({max_toks}) must exceed budget_tokens ({budget})");
                 }
-                None => {
+                ExpectAnthropic::None => {
                     assert!(v.get("thinking").is_none(), "expected no thinking for {model} / {reasoning:?}: {v}");
+                    assert!(v.get("output_config").is_none(), "expected no output_config for {model} / {reasoning:?}: {v}");
                 }
             }
         }
@@ -3833,5 +3978,96 @@ mod tests {
         let oll_high = serde_json::to_value(openai_body(AiProviderId::Ollama, &mk_req("qwen3:8b", Some(EffectiveReasoning::High)), true, false, true)).unwrap();
         assert_eq!(oll_high.get("think").and_then(|x| x.as_bool()), Some(true));
         assert!(oll_high.get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn anthropic_thinking_400_fallbacks_work_for_complete_and_stream() {
+        let adaptive_err = r#"{"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."}}"#;
+        let reject_adaptive_err = r#"{"type":"error","error":{"type":"invalid_request_error","message":"output_config.effort is not supported for this model"}}"#;
+        let ok_json = r#"{"model":"claude-sonnet-4-5","content":[{"type":"text","text":"Recovered"}],"usage":{"input_tokens":10,"output_tokens":5}}"#;
+        let ok_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Stream ok\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+
+        let (base_url, mut reqs) = spawn_mock_http(vec![
+            // 1. complete(): legacy model gets 400 asking for adaptive -> retries with adaptive -> 200
+            ("400 Bad Request", "application/json", adaptive_err),
+            ("200 OK", "application/json", ok_json),
+            // 2. stream_complete(): adaptive model gets 400 rejecting output_config -> retries without thinking -> 200 SSE
+            ("400 Bad Request", "application/json", reject_adaptive_err),
+            ("200 OK", "text/event-stream", ok_sse),
+        ])
+        .await;
+
+        let target_legacy = ProviderTarget {
+            provider: AiProviderId::Anthropic,
+            model: "claude-sonnet-4-5".into(),
+            base_url: base_url.clone(),
+            api_key: Some(Zeroizing::new("sk-ant-test-key".into())),
+            reasoning: EffectiveReasoning::Medium,
+        };
+        let req_legacy = CompletionRequest {
+            system: "sys".into(),
+            messages: vec![ChatTurn {
+                role: ChatRole::User,
+                content: "hi".into(),
+            }],
+            model: "claude-sonnet-4-5".into(),
+            temperature: Some(0.2),
+            max_tokens: 128,
+            json_mode: false,
+            reasoning: Some(EffectiveReasoning::Medium),
+        };
+        let r1 = complete(&target_legacy, &req_legacy, Duration::from_secs(5))
+            .await
+            .expect("should recover via adaptive fallback");
+        assert_eq!(r1.text, "Recovered");
+
+        let raw1 = reqs.recv().await.expect("attempt 1");
+        let raw2 = reqs.recv().await.expect("attempt 2");
+        assert!(raw1.contains(r#""type":"enabled""#), "first attempt should be legacy enabled: {raw1}");
+        assert!(raw2.contains(r#""type":"adaptive""#), "retry should use adaptive: {raw2}");
+        assert!(raw2.contains(r#""output_config":{"effort":"medium"}"#), "retry should include effort: {raw2}");
+        assert!(!raw2.contains("temperature"), "retry must never include temperature: {raw2}");
+
+        let target_adaptive = ProviderTarget {
+            provider: AiProviderId::Anthropic,
+            model: "claude-opus-4-7".into(),
+            base_url,
+            api_key: Some(Zeroizing::new("sk-ant-test-key".into())),
+            reasoning: EffectiveReasoning::High,
+        };
+        let req_adaptive = CompletionRequest {
+            system: "sys".into(),
+            messages: vec![ChatTurn {
+                role: ChatRole::User,
+                content: "hi".into(),
+            }],
+            model: "claude-opus-4-7".into(),
+            temperature: Some(0.2),
+            max_tokens: 128,
+            json_mode: false,
+            reasoning: Some(EffectiveReasoning::High),
+        };
+        let mut cancel = CancelToken::new();
+        let mut streamed = String::new();
+        let r2 = stream_complete(&target_adaptive, &req_adaptive, Duration::from_secs(5), &mut cancel, |d| {
+            streamed.push_str(d);
+        })
+        .await
+        .expect("should recover by dropping thinking");
+        assert_eq!(streamed, "Stream ok");
+        assert_eq!(r2.text, "Stream ok");
+
+        let raw3 = reqs.recv().await.expect("stream attempt 1");
+        let raw4 = reqs.recv().await.expect("stream attempt 2");
+        assert!(raw3.contains(r#""type":"adaptive""#), "first stream attempt should use adaptive: {raw3}");
+        assert!(raw3.contains(r#""output_config":{"effort":"high"}"#), "first stream attempt should include effort: {raw3}");
+        assert!(!raw4.contains(r#""thinking""#), "stream fallback should omit thinking: {raw4}");
+        assert!(!raw4.contains(r#""output_config""#), "stream fallback should omit output_config: {raw4}");
+        assert!(!raw4.contains("temperature"), "stream fallback must never include temperature: {raw4}");
     }
 }
