@@ -203,7 +203,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Appearance",
             name: "get_theme",
-            description: "The app's colours: the id of a theme of surfaces, greys and an accent, in light and dark. A built-in (\"opencode\", \"slate\", \"cursor\", \"claude\", or \"avec\") or one of the person's own themes; list_themes lists them.",
+            description: "The app's colours: the id of a theme of surfaces, greys and an accent, in light and dark. A built-in (\"opencode\", \"soft\", or \"avec\") or one of the person's own themes; list_themes lists them.",
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({}), &[]),
@@ -221,7 +221,7 @@ pub(super) fn commands() -> Vec<Spec> {
                         "type": "string",
                         "pattern": ID_PATTERN,
                         "examples": Theme::ALL.map(Theme::id),
-                        "description": "A theme's id from list_themes: \"opencode\" (the default), \"slate\", \"cursor\", \"claude\", or \"avec\", built in, or a user theme's (its file's name without .json). Picking a theme also sets the accent it comes with; set_accent after it changes the accent alone."
+                        "description": "A theme's id from list_themes: \"opencode\" (the default), \"soft\", or \"avec\", built in, or a user theme's (its file's name without .json). Picking a theme also sets the accent it comes with; set_accent after it changes the accent alone."
                     }
                 }),
                 &["value"],
@@ -620,7 +620,7 @@ fn theme_file_schema() -> Value {
         "type": "object",
         "properties": {
             "name": { "type": "string", "minLength": 1, "maxLength": NAME_LIMIT, "description": "The name Settings shows." },
-            "extends": { "type": "string", "examples": Theme::ALL.map(Theme::id), "description": "The built-in it starts from; \"slate\" when left out." },
+            "extends": { "type": "string", "examples": Theme::ALL.map(Theme::id), "description": "The built-in it starts from; \"opencode\" when left out." },
             "accent": { "type": "string", "description": "The accent it comes with, such as \"blue\"; the built-in's when left out." },
             "light": colours("light"),
             "dark": colours("dark")

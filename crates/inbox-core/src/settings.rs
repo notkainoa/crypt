@@ -111,34 +111,26 @@ impl Accent {
 /// client has the numbers). A person's own theme files extend one of them (`crate::themes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Theme {
-    /// Cool slate greys and a sky blue.
-    #[serde(rename = "slate")]
-    Slate,
     /// OpenCode's own neutral greys and blue: the default.
     #[default]
     #[serde(rename = "opencode")]
     OpenCode,
-    /// Cursor IDE's neutral charcoal editor surfaces and cool blue focus cues.
-    #[serde(rename = "cursor")]
-    Cursor,
-    /// Claude's warm parchment, soft low-glare charcoal and restrained terracotta.
-    #[serde(rename = "claude")]
-    Claude,
-    /// Avec's borderless warm obsidian, bone-ivory ink and deep cobalt accent.
+    /// Soft neutral surfaces with T3 Soft's gentle contrast and cobalt blue accent.
+    #[serde(rename = "soft")]
+    Soft,
+    /// Avec's seamless obsidian shell, borderless warm charcoal tray, bone ink and cobalt accent.
     #[serde(rename = "avec")]
     Avec,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 5] = [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Claude, Theme::Avec];
+    pub const ALL: [Theme; 3] = [Theme::OpenCode, Theme::Soft, Theme::Avec];
 
     /// Its id in settings, files and controls.
     pub fn id(self) -> &'static str {
         match self {
-            Theme::Slate => "slate",
             Theme::OpenCode => "opencode",
-            Theme::Cursor => "cursor",
-            Theme::Claude => "claude",
+            Theme::Soft => "soft",
             Theme::Avec => "avec",
         }
     }
@@ -149,10 +141,8 @@ impl Theme {
 
     pub fn name(self) -> &'static str {
         match self {
-            Theme::Slate => "Slate",
             Theme::OpenCode => "OpenCode",
-            Theme::Cursor => "Cursor",
-            Theme::Claude => "Claude",
+            Theme::Soft => "Soft",
             Theme::Avec => "Avec",
         }
     }
@@ -160,8 +150,7 @@ impl Theme {
     /// The accent the theme comes with.
     pub fn accent(self) -> Accent {
         match self {
-            Theme::Slate | Theme::OpenCode | Theme::Cursor | Theme::Avec => Accent::Blue,
-            Theme::Claude => Accent::Vermilion,
+            Theme::OpenCode | Theme::Soft | Theme::Avec => Accent::Blue,
         }
     }
 }
@@ -645,9 +634,8 @@ mod aplos_tests {
     #[test]
     fn built_in_themes_round_trip_with_opencode_default() {
         assert_eq!(Theme::default(), Theme::OpenCode);
-        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Slate, Theme::Cursor, Theme::Claude, Theme::Avec]);
-        assert_eq!(Theme::Cursor.accent(), Accent::Blue);
-        assert_eq!(Theme::Claude.accent(), Accent::Vermilion);
+        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Soft, Theme::Avec]);
+        assert_eq!(Theme::Soft.accent(), Accent::Blue);
         assert_eq!(Theme::Avec.accent(), Accent::Blue);
         for theme in Theme::ALL {
             assert_eq!(Theme::from_id(theme.id()), Some(theme));
@@ -657,7 +645,7 @@ mod aplos_tests {
             assert_eq!(decoded, theme);
         }
         // Removed themes stored in older settings JSON still parse into ThemeId cleanly and fall back to OpenCode.
-        for removed in ["paper", "midnight", "catppuccin", "nord", "rose-pine", "tokyo-night", "gruvbox"] {
+        for removed in ["slate", "cursor", "claude", "paper", "midnight", "catppuccin", "nord", "rose-pine", "tokyo-night", "gruvbox"] {
             let s: Settings = serde_json::from_str(&format!(r#"{{"version":1,"preset":"column","theme":"{removed}"}}"#))
                 .expect("removed theme id parses cleanly");
             assert_eq!(s.theme.as_str(), removed);

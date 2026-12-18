@@ -73,7 +73,7 @@ pub const THIS_COMPUTER_CAP: &str = "This computer";
 
 /// Settings › Appearance and ⌘K: the folder a person's theme files are in, and a new one to start from.
 pub const THEMES_FOLDER: &str = "Open themes folder";
-pub const NEW_THEME: &str = "Copy Slate as a new theme";
+pub const NEW_THEME: &str = "Copy OpenCode as a new theme";
 
 /// An account's trouble in a line: what's wrong, since when, and when the next try is.
 /// "Offline since 9:40 PM" (only when the Mac's network is gone), "Can't reach Gmail since

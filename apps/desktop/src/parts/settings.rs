@@ -730,7 +730,7 @@ fn themes<S: Host>(k: &Kit, current: &ThemeId, content_w: f32) -> El {
     } else {
         (content_w - 150.0).clamp(240.0, 360.0)
     };
-    let cols = if grid_w < 240.0 || n == 4 { 2 } else { 3 };
+    let cols = if grid_w < 240.0 || n <= 2 || n == 4 { 2 } else { 3 };
     let w = ((grid_w - (cols as f32 - 1.0) * gap) / cols as f32).floor();
     let half = |r: theme::ThemeRef, accent: Accent, dark: bool, corners: [f32; 4]| {
         let ti = theme::palette(theme::Look { theme: r, accent, dark, ..theme::look() });
@@ -3478,7 +3478,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Report an issue", subtitle: "Send feedback or report a bug", keywords: "help bug feedback support github", section: Section::General, target_key: "report-issue" },
     // Appearance
     SearchEntry { title: "Mode", subtitle: "System, Light, or Dark appearance", keywords: "dark light system appearance mode", section: Section::Appearance, target_key: "mode" },
-    SearchEntry { title: "Theme", subtitle: "Built-in and custom color themes", keywords: "color palette opencode slate custom theme folder", section: Section::Appearance, target_key: "theme" },
+    SearchEntry { title: "Theme", subtitle: "Built-in and custom color themes", keywords: "color palette opencode soft avec custom theme folder", section: Section::Appearance, target_key: "theme" },
     SearchEntry { title: "Accent", subtitle: "Highlight color for unread and focus", keywords: "color colour blue indigo teal green amber rose violet", section: Section::Appearance, target_key: "accent" },
     SearchEntry { title: "Text size", subtitle: "Scale text and controls across the app", keywords: "font size zoom scale smaller larger", section: Section::Appearance, target_key: "text-size" },
     SearchEntry { title: "Sidebar", subtitle: "Drawer overlay or docked sidebar layout", keywords: "drawer docked navigation layout panel", section: Section::Appearance, target_key: "sidebar-setting" },

@@ -494,7 +494,7 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             };
             // The theme as the person chose it; the defaults when the desktop hasn't saved one.
             let values = agents.preferences.snapshot().await.map(|s| s["values"].clone()).unwrap_or(Value::Null);
-            let theme = crate::feedback::theme_words(values["theme"].as_str().unwrap_or("slate"), values["appearance"].as_str().unwrap_or("system"));
+            let theme = crate::feedback::theme_words(values["theme"].as_str().unwrap_or("opencode"), values["appearance"].as_str().unwrap_or("system"));
             let (profile, version, issue) = (agents.profile.clone(), served.version.clone(), *issue);
             Ok(match tokio::task::spawn_blocking(move || crate::feedback::facts(&profile, version, theme, accounts, None)).await {
                 Ok(facts) if issue => ok(json!({"url": inbox_api::feedback::issue_url(&facts)})),

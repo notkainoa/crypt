@@ -346,22 +346,22 @@ pub fn strip_comments(text: &str) -> String {
     out
 }
 
-/// "slate, opencode".
+/// "opencode, soft, avec".
 pub fn built_in_ids() -> String {
     Theme::ALL.map(Theme::id).join(", ")
 }
 
-/// A new theme's file: named `name`, extending Slate, with a few tokens to start from left
+/// A new theme's file: named `name`, extending OpenCode, with a few tokens to start from left
 /// commented out (every token is in docs/themes.md).
 pub fn starter(name: &str) -> String {
     let name = name.replace(['\\', '"'], "");
     format!(
-        r##"// A Crypt theme. It extends Slate: set only the tokens you want to change, in light and dark.
+        r##"// A Crypt theme. It extends OpenCode: set only the tokens you want to change, in light and dark.
 // Colours are #rrggbb, #rrggbbaa or oklch(L C H). Every token is listed in docs/themes.md.
 // Saving this file changes Crypt at once; pick the theme in Settings > Appearance.
 {{
   "name": "{name}",
-  "extends": "slate",
+  "extends": "opencode",
   // "accent": "blue",
   "light": {{
     // "page": "#fbfaf7",
