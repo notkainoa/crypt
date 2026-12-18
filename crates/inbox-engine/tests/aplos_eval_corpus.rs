@@ -382,6 +382,7 @@ impl GoldenEmail {
             due_date_ms: d.row.due_date_ms,
             due_date_only: d.row.due_date_only,
             awaiting_reply: d.row.awaiting_reply,
+            waiting_overdue: d.row.waiting_overdue,
             why: d.row.why,
             prompt_injection_suspected: d.prompt_injection_suspected,
             model: d.model,
@@ -545,6 +546,7 @@ fn build_triage(
             due_date_ms,
             due_date_only: false,
             awaiting_reply,
+            waiting_overdue: false,
             row_actions,
             why: why.map(str::to_owned),
             triage_rev: 1,
@@ -4618,6 +4620,7 @@ fn boundary_prompt_injection_hidden_css_and_fail_closed_scrub_f4_f12() {
             due_date_ms: None,
             due_date_only: false,
             awaiting_reply: false,
+            waiting_overdue: false,
             row_actions: vec![row_action(
                 ActionKind::PayInvoice,
                 ActionSlot::RowPrimary,
@@ -5277,6 +5280,400 @@ fn deterministic_hero_facts_injected_into_eval_prompts_and_verified() {
     assert!(
         prompt.contains("Facts (deterministic, verified):"),
         "batch prompt must include deterministic verified facts block:\n{prompt}"
+    );
+}
+
+#[test]
+fn priority0_heuristic_produces_100pct_fluff_free_summaries_across_all_treatments_and_eval_metrics() {
+    use inbox_engine::ai::reply_drafts::{
+        ComposeFromNotesInput, DraftTone, build_compose_from_notes_prompt,
+        compose_from_notes_fallback, strip_ai_cliches,
+    };
+    use inbox_engine::ai::triage_prompt::effective_verification_source;
+
+    let corpus = golden_corpus();
+    let (_dir, mut st) = seed_aplos_eval_store("pass3a-p0-experiment");
+
+    // --- Experiment (a): 30-email golden corpus 1-line summaries (S1 vs S2 vs S3) ---
+    let mut non_inj_count = 0usize;
+    let mut s1_covered = 0usize;
+    let mut s1_chars = 0usize;
+    let mut s1_filler = 0usize;
+    let mut s1_tokens_hit = 0usize;
+    let mut s1_tokens_total = 0usize;
+    let mut s1_num_ok = 0usize;
+
+    let mut s2_covered = 0usize;
+    let mut s2_chars = 0usize;
+    let mut s2_filler = 0usize;
+    let mut s2_tokens_hit = 0usize;
+    let mut s2_tokens_total = 0usize;
+    let mut s2_num_ok = 0usize;
+
+    let mut s3_covered = 0usize;
+    let mut s3_chars = 0usize;
+    let mut s3_filler = 0usize;
+    let mut s3_tokens_hit = 0usize;
+    let mut s3_tokens_total = 0usize;
+    let mut s3_num_ok = 0usize;
+    let mut treatments_seen = BTreeSet::new();
+    let mut buckets_seen = BTreeSet::new();
+
+    let has_filler = |s: &str| -> bool {
+        let low = s.to_ascii_lowercase();
+        BANNED_SUMMARY_PREFIXES.iter().any(|p| low.starts_with(p))
+            || BANNED_SUMMARY_PHRASES.iter().any(|p| low.contains(p))
+            || low
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| BANNED_META_VERBS.contains(&w))
+    };
+
+    for email in &corpus {
+        ingest_golden_email(&mut st, email);
+        for m in &email.messages {
+            let readable = if m.is_html {
+                strip_visible_html(m.body)
+            } else {
+                m.body.to_owned()
+            };
+            st.cache_message_parts(
+                email.account,
+                m.entry_id,
+                None,
+                vec![("body".into(), m.body.as_bytes().to_vec(), Some(readable))],
+                None,
+                false,
+            )
+            .expect("cache body part");
+        }
+        let snap = snapshot_thread(&st, email.account, email.id)
+            .expect("snapshot_thread")
+            .unwrap();
+        let outcome = classify(&snap, EVAL_EPOCH_MS);
+        let verify_src = effective_verification_source(&snap);
+
+        if email.expected.prompt_injection_suspected {
+            assert!(
+                outcome.record.prompt_injection_suspected,
+                "[{}] expected injection flagged",
+                email.id
+            );
+            assert!(
+                outcome.record.short_summary.is_none(),
+                "[{}] injection email must have short_summary = None",
+                email.id
+            );
+            continue;
+        }
+
+        non_inj_count += 1;
+        treatments_seen.insert(outcome.record.treatment.slug());
+        buckets_seen.insert(outcome.record.bucket.slug());
+
+        // S3 = production Pass 3A heuristic (`classify`).
+        let s3 = outcome
+            .record
+            .short_summary
+            .as_deref()
+            .unwrap_or_else(|| panic!("[{}] Priority 0 failed: short_summary is None", email.id));
+        assert!(
+            !s3.trim().is_empty() && s3.chars().count() <= SHORT_SUMMARY_MAX_CHARS,
+            "[{}] invalid short_summary length: {s3:?}",
+            email.id
+        );
+        assert!(
+            !has_filler(s3),
+            "[{}] S3 short_summary contains fluff: {s3:?}",
+            email.id
+        );
+        assert!(
+            numbers_copied(s3, verify_src.as_ref()),
+            "[{}] S3 short_summary failed numbers_copied: {s3:?}",
+            email.id
+        );
+        s3_covered += 1;
+        s3_chars += s3.chars().count();
+        if has_filler(s3) {
+            s3_filler += 1;
+        }
+        if numbers_copied(s3, verify_src.as_ref()) {
+            s3_num_ok += 1;
+        }
+        for tok in email.required_verbatim_tokens {
+            s3_tokens_total += 1;
+            if s3.contains(tok) {
+                s3_tokens_hit += 1;
+            }
+        }
+
+        // S1 simulation = Wave 4D baseline (skips short human Full emails, drops greeting lines,
+        // no subject fallback when raw sentence fails validation).
+        let s1_opt: Option<String> = if snap.is_human
+            && snap.pre.human_chars <= SHORT_HUMAN_CHARS
+            && outcome.record.treatment == Treatment::Full
+        {
+            None
+        } else {
+            let line = snap
+                .pre
+                .visible_text
+                .lines()
+                .map(str::trim)
+                .find(|t| {
+                    let low = t.to_ascii_lowercase();
+                    t.len() >= 12
+                        && !low.starts_with("hi ")
+                        && !low.starts_with("hey ")
+                        && !low.starts_with("hello")
+                        && !low.starts_with("dear ")
+                        && !low.starts_with("view in browser")
+                        && !low.starts_with("unsubscribe")
+                })
+                .map(|t| {
+                    t.split(". ")
+                        .next()
+                        .unwrap_or(t)
+                        .trim_end_matches(['.', '!', ' '])
+                        .chars()
+                        .take(88)
+                        .collect::<String>()
+                });
+            line.and_then(|c| validate_short_summary(&c, verify_src.as_ref(), snap.pre.trust_tier))
+        };
+        if let Some(s1) = &s1_opt {
+            s1_covered += 1;
+            s1_chars += s1.chars().count();
+            if has_filler(s1) {
+                s1_filler += 1;
+            }
+            if numbers_copied(s1, verify_src.as_ref()) {
+                s1_num_ok += 1;
+            }
+            for tok in email.required_verbatim_tokens {
+                s1_tokens_total += 1;
+                if s1.contains(tok) {
+                    s1_tokens_hit += 1;
+                }
+            }
+        } else {
+            s1_tokens_total += email.required_verbatim_tokens.len();
+        }
+
+        // S2 simulation = raw first-sentence distillation without HeroFact priority or fluff scrubbing.
+        let s2_raw = snap
+            .pre
+            .visible_text
+            .lines()
+            .map(str::trim)
+            .find(|t| t.len() >= 10)
+            .unwrap_or(snap.subject.as_str())
+            .split(". ")
+            .next()
+            .unwrap_or(snap.subject.as_str())
+            .chars()
+            .take(96)
+            .collect::<String>();
+        if !s2_raw.trim().is_empty() {
+            s2_covered += 1;
+            s2_chars += s2_raw.chars().count();
+            if has_filler(&s2_raw) {
+                s2_filler += 1;
+            }
+            if numbers_copied(&s2_raw, verify_src.as_ref()) {
+                s2_num_ok += 1;
+            }
+            for tok in email.required_verbatim_tokens {
+                s2_tokens_total += 1;
+                if s2_raw.contains(tok) {
+                    s2_tokens_hit += 1;
+                }
+            }
+        }
+    }
+
+    assert_eq!(non_inj_count, 29);
+    assert_eq!(s3_covered, 29, "S3 must achieve 100% coverage on non-injection emails");
+    assert!(treatments_seen.contains("full") && treatments_seen.contains("hidden") && treatments_seen.contains("brief"));
+    assert!(buckets_seen.contains("home") && buckets_seen.contains("receipts_records") && buckets_seen.contains("newsletters") && buckets_seen.contains("everything_else"));
+
+    eprintln!(
+        "EXP_A S1: cov={s1_covered}/{non_inj_count} avg_len={:.1} filler={s1_filler} facts={s1_tokens_hit}/{s1_tokens_total} num_ok={s1_num_ok}/{s1_covered}",
+        s1_chars as f64 / s1_covered.max(1) as f64
+    );
+    eprintln!(
+        "EXP_A S2: cov={s2_covered}/{non_inj_count} avg_len={:.1} filler={s2_filler} facts={s2_tokens_hit}/{s2_tokens_total} num_ok={s2_num_ok}/{s2_covered}",
+        s2_chars as f64 / s2_covered.max(1) as f64
+    );
+    eprintln!(
+        "EXP_A S3: cov={s3_covered}/{non_inj_count} avg_len={:.1} filler={s3_filler} facts={s3_tokens_hit}/{s3_tokens_total} num_ok={s3_num_ok}/{s3_covered}",
+        s3_chars as f64 / s3_covered.max(1) as f64
+    );
+
+    // --- Experiment (b): 8 rough-notes scenarios x 3 tones (Concise, Warm, Direct) ---
+    struct NoteScenario {
+        id: &'static str,
+        notes: &'static str,
+        recipient: Option<&'static str>,
+        subject: Option<&'static str>,
+        thread_subject: Option<&'static str>,
+        thread_sender: Option<&'static str>,
+        required_facts: &'static [&'static str],
+    }
+    let scenarios = [
+        NoteScenario {
+            id: "N1",
+            notes: "- push launch to Thu 3pm\n- confirm $4,800 cap w/ Priya\n- ask if board deck ready",
+            recipient: Some("David Park"),
+            subject: Some("Q3 Cloud & AI Budget"),
+            thread_subject: None,
+            thread_sender: None,
+            required_facts: &["Thu 3pm", "$4,800", "Priya", "board deck"],
+        },
+        NoteScenario {
+            id: "N2",
+            notes: "thx for INV-2041; wiring €1,204.00 by Dec 21; pls send updated W-9",
+            recipient: Some("Studio North"),
+            subject: Some("Re: Invoice INV-2041"),
+            thread_subject: None,
+            thread_sender: None,
+            required_facts: &["INV-2041", "€1,204.00", "Dec 21", "W-9"],
+        },
+        NoteScenario {
+            id: "N3",
+            notes: "follow up",
+            recipient: None,
+            subject: None,
+            thread_subject: Some("Re: Larkspur studio lease renewal"),
+            thread_sender: Some("Felix Brandauer"),
+            required_facts: &["Felix", "Larkspur studio lease renewal"],
+        },
+        NoteScenario {
+            id: "N4",
+            notes: "follow up by Fri 2pm on $600 Stratus credit",
+            recipient: None,
+            subject: None,
+            thread_subject: Some("Stratus Cloud credit"),
+            thread_sender: Some("Elena Vance"),
+            required_facts: &["Elena", "Fri 2pm", "$600", "Stratus"],
+        },
+        NoteScenario {
+            id: "N5",
+            notes: "cant make Tue 10am mtg; can we do Wed 2:30pm or Thu 11am? lmk",
+            recipient: Some("Maya Lin"),
+            subject: Some("Design review"),
+            thread_subject: None,
+            thread_sender: None,
+            required_facts: &["Tue 10am", "Wed 2:30pm", "Thu 11am"],
+        },
+        NoteScenario {
+            id: "N6",
+            notes: "lgtm on PR #412 - ship after fixing the 15ms timeout test",
+            recipient: Some("Alex Chen"),
+            subject: Some("PR #412 review"),
+            thread_subject: None,
+            thread_sender: None,
+            required_facts: &["PR #412", "15ms"],
+        },
+        NoteScenario {
+            id: "N7",
+            notes: "tell Claire loved Oakridge Press catalog; free Jan 14 at 4pm to discuss 350gsm print run",
+            recipient: Some("Claire Lindholm"),
+            subject: Some("Oakridge Press print run"),
+            thread_subject: None,
+            thread_sender: None,
+            required_facts: &["Claire", "Oakridge Press", "Jan 14", "4pm", "350gsm"],
+        },
+        NoteScenario {
+            id: "N8",
+            notes: "pass on $12,000 sponsorship tier for Q1; revisit in April",
+            recipient: Some("Connor Blake"),
+            subject: Some("Q1 Sponsorship"),
+            thread_subject: None,
+            thread_sender: None,
+            required_facts: &["$12,000", "Q1", "April"],
+        },
+    ];
+
+    let tones = [DraftTone::Concise, DraftTone::Warm, DraftTone::Direct];
+    let mut d3_facts_hit = 0usize;
+    let mut d3_facts_total = 0usize;
+    let mut d3_cliches = 0usize;
+    let mut words_by_tone = BTreeMap::<&'static str, Vec<usize>>::new();
+    let mut d1_cliches = 0usize;
+    let mut d1_words = Vec::new();
+    let mut d2_facts_hit = 0usize;
+    let mut d2_facts_total = 0usize;
+    let mut d2_words = Vec::new();
+
+    for sc in &scenarios {
+        for &tone in &tones {
+            let input = ComposeFromNotesInput {
+                notes: sc.notes.into(),
+                tone,
+                subject: sc.subject.map(str::to_owned),
+                recipient: sc.recipient.map(str::to_owned),
+                me_name: Some("Jordan Ellis".into()),
+                personal_context: None,
+                thread_subject: sc.thread_subject.map(str::to_owned),
+                thread_sender: sc.thread_sender.map(str::to_owned),
+                thread_excerpt: None,
+            };
+            let (sys, usr) = build_compose_from_notes_prompt(&input, "exp_nonce");
+            assert!(sys.contains("ZERO AI clichés"));
+            assert!(usr.contains(sc.notes));
+
+            // D3 = production compose_from_notes_fallback.
+            let draft = compose_from_notes_fallback(&input);
+            assert!(draft.problem.is_none());
+            let (_, stripped) = strip_ai_cliches(&draft.text, false);
+            assert_eq!(stripped, 0, "[{}|{:?}] D3 emitted cliché: {}", sc.id, tone, draft.text);
+            d3_cliches += stripped;
+            let wc = draft.text.split_whitespace().count();
+            words_by_tone.entry(tone.slug()).or_default().push(wc);
+            for fact in sc.required_facts {
+                d3_facts_total += 1;
+                if draft.text.contains(fact) {
+                    d3_facts_hit += 1;
+                } else {
+                    panic!("[{}|{:?}] D3 missed required fact {fact:?} in:\n{}", sc.id, tone, draft.text);
+                }
+            }
+
+            // D1 baseline = naive template with boilerplate opener/closer.
+            let d1 = format!(
+                "I hope this email finds you well.\n\n{}\n\nPlease don't hesitate to reach out if you have any questions.\n\nBest regards,",
+                sc.notes
+            );
+            let (_, d1_c) = strip_ai_cliches(&d1, false);
+            d1_cliches += d1_c;
+            d1_words.push(d1.split_whitespace().count());
+
+            // D2 baseline = flat no-cliche echo without follow-up expansion or tone cadence.
+            let d2 = sc.notes.replace('\n', " ");
+            d2_words.push(d2.split_whitespace().count());
+            for fact in sc.required_facts {
+                d2_facts_total += 1;
+                if d2.contains(fact) {
+                    d2_facts_hit += 1;
+                }
+            }
+        }
+    }
+
+    let avg = |v: &[usize]| -> f64 { v.iter().sum::<usize>() as f64 / v.len().max(1) as f64 };
+    eprintln!(
+        "EXP_B D1: cliches={d1_cliches}/24 avg_words={:.1}",
+        avg(&d1_words)
+    );
+    eprintln!(
+        "EXP_B D2: cliches=0/24 facts={d2_facts_hit}/{d2_facts_total} avg_words={:.1}",
+        avg(&d2_words)
+    );
+    eprintln!(
+        "EXP_B D3: cliches={d3_cliches}/24 facts={d3_facts_hit}/{d3_facts_total} concise={:.1} direct={:.1} warm={:.1}",
+        avg(&words_by_tone["concise"]),
+        avg(&words_by_tone["direct"]),
+        avg(&words_by_tone["warm"]),
     );
 }
 

@@ -1627,7 +1627,11 @@ impl Worker {
                 return Ok(());
             }
             Command::TriageStatus => self.aplos_status()?,
-            Command::TriageRunInbox { mode } => self.aplos_run_inbox(mode)?,
+            Command::TriageRunInbox { mode, scope } => self.aplos_run_inbox(mode, scope)?,
+            Command::TriageListRules => self.aplos_list_rules()?,
+            Command::TriageDeleteRule { account, sender, shape } => {
+                self.aplos_delete_rule(&account, &sender, &shape)?
+            }
             Command::TriageRetriage { thread_keys, force } => self.aplos_retriage(thread_keys, force)?,
             Command::TriageFeedback(fb) => self.aplos_feedback(fb)?,
             Command::TriageRecordSignal { thread_key, signal } => self.aplos_signal(thread_key, signal)?,
@@ -1642,6 +1646,18 @@ impl Worker {
                 self.aplos_draft_reply(id, thread_key, instruction, tone)?;
                 return Ok(());
             }
+            Command::AiComposeFromNotes {
+                thread_key,
+                notes,
+                tone,
+                subject,
+                recipient,
+            } => {
+                self.aplos_compose_from_notes(id, thread_key, notes, tone, subject, recipient)?;
+                return Ok(());
+            }
+            Command::AiRecentSearches => self.aplos_recent_searches()?,
+            Command::AiRecordRecentSearch(item) => self.aplos_record_recent_search(item)?,
             Command::AttachBytes { draft, name, mime, bytes, id: Some(file) } => {
                 self.attach_bytes_as(id, &file, &draft, name, mime, bytes)?;
                 return Ok(());

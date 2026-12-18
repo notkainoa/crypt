@@ -26,6 +26,47 @@ use inbox_store::triage::{SenderRule, TriageRecord};
 /// Prompt/heuristic schema version stamped onto committed `TriageRecord`s.
 pub const TRIAGE_VERSION: u32 = 1;
 
+/// Threshold (3 days) after which a `Waiting on` thread without reply is considered overdue.
+pub const WAITING_OVERDUE_MS: i64 = 3 * 86_400_000;
+
+/// Compute whether a `Waiting on` thread has passed its follow-up threshold:
+/// either its promised/due date passed (`due_date_ms <= now_ms`) or 3+ days have elapsed since the
+/// newest message with no reply from the other party.
+pub(crate) fn compute_waiting_overdue(
+    bucket: SidebarBucket,
+    section: Option<HomeSection>,
+    due_date_ms: Option<i64>,
+    message_date_ms: i64,
+    now_ms: i64,
+) -> bool {
+    if bucket != SidebarBucket::Home || section != Some(HomeSection::WaitingOn) {
+        return false;
+    }
+    due_date_ms.is_some_and(|d| d <= now_ms)
+        || now_ms.saturating_sub(message_date_ms) >= WAITING_OVERDUE_MS
+}
+
+/// Build the high-priority 1-click `"Follow up"` pill (`ActionKind::AiDraftReply`) for overdue
+/// `Waiting on` threads.
+pub(crate) fn build_waiting_overdue_action(
+    snap: &ThreadSnapshot,
+    slot: ActionSlot,
+) -> SuggestedAction {
+    let mut act = SuggestedAction::new(
+        action_id(
+            ActionKind::AiDraftReply,
+            &format!("follow_up:{}", snap.newest_entry_id),
+        ),
+        ActionKind::AiDraftReply,
+        slot,
+        "Follow up",
+    );
+    act.detail = Some("Write a polite, concise follow-up bumping this thread".into());
+    act.confirm = ConfirmationPolicy::Direct;
+    act.emphasis = ActionEmphasis::Primary;
+    act
+}
+
 /// Full read-only snapshot of one conversation, built synchronously on the actor before
 /// running either local heuristics or detached async LLM triage.
 #[derive(Clone, Debug)]
@@ -454,10 +495,13 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
             } else {
                 DecidedBy::KindMemory
             };
+            let (due_date_ms, _) = effective_due(snap);
+            let waiting_overdue =
+                compute_waiting_overdue(bucket, section, due_date_ms, snap.message_date_ms, now_ms);
             let short = build_short_summary(snap, job, treatment);
             let summary = build_thread_summary(snap, job, short.as_deref());
             let (row_actions, reader_actions, quick_replies) =
-                build_actions(snap, job, bucket, awaiting_reply, now_ms);
+                build_actions(snap, job, bucket, awaiting_reply, waiting_overdue, now_ms);
             let rec = finalize_record(
                 snap,
                 job,
@@ -469,6 +513,7 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 0.95,
                 true,
                 awaiting_reply,
+                waiting_overdue,
                 short,
                 Some(format!("Matched remembered rule for {}", snap.from_addr)),
                 summary,
@@ -610,10 +655,13 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
         treatment = Treatment::Brief;
     }
 
+    let (due_date_ms, _) = effective_due(snap);
+    let waiting_overdue =
+        compute_waiting_overdue(bucket, section, due_date_ms, snap.message_date_ms, now_ms);
     let short = build_short_summary(snap, job, treatment);
     let summary = build_thread_summary(snap, job, short.as_deref());
     let (row_actions, reader_actions, quick_replies) =
-        build_actions(snap, job, bucket, awaiting_reply, now_ms);
+        build_actions(snap, job, bucket, awaiting_reply, waiting_overdue, now_ms);
 
     let state = if needs_llm {
         TriageState::Seeded
@@ -632,6 +680,7 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
         confidence,
         confidence >= 0.85,
         awaiting_reply,
+        waiting_overdue,
         short,
         Some(why_phrase.to_owned()),
         summary,
@@ -656,6 +705,7 @@ fn finalize_record(
     confidence: f32,
     sure: bool,
     awaiting_reply: bool,
+    waiting_overdue: bool,
     short_summary: Option<String>,
     why: Option<String>,
     summary: Option<ThreadSummary>,
@@ -679,6 +729,7 @@ fn finalize_record(
         due_date_ms,
         due_date_only,
         awaiting_reply,
+        waiting_overdue,
         why,
         prompt_injection_suspected: false,
         model: None,
@@ -826,24 +877,22 @@ fn classify_stage2(
 // Stage 3: Deterministic Row Summary, ThreadSummary & Actions
 // =================================================================================================
 
-fn build_short_summary(
+pub(crate) fn build_short_summary(
     snap: &ThreadSnapshot,
     job: AplosJob,
-    treatment: Treatment,
+    _treatment: Treatment,
 ) -> Option<String> {
     let pre = &snap.pre;
     if !pre.injection_signals.is_empty() {
         return None;
     }
-    if snap.is_human && pre.human_chars <= SHORT_HUMAN_CHARS && treatment == Treatment::Full {
-        return None;
-    }
 
-    let candidate: String = if let Some(code) = effective_otp(snap) {
+    let verify_src = heuristic_verification_source(snap);
+    let primary: String = if let Some(code) = effective_otp(snap) {
         format!("Code {code}")
     } else if let Some(HeroFact::Flight { number, from, to, .. }) = &snap.hero {
         if !from.is_empty() && !to.is_empty() {
-            format!("Flight {number} ({from} → {to})")
+            format!("Flight {number} {from} → {to}")
         } else {
             format!("Flight {number}")
         }
@@ -861,21 +910,21 @@ fn build_short_summary(
     } else if let Some(HeroFact::Package { stage, carrier, number, .. }) = &snap.hero {
         let st = package_stage_label(*stage);
         match (carrier.as_deref(), number.as_deref()) {
-            (Some(c), Some(n)) => format!("{st} · {c} {n}"),
-            (Some(c), None) => format!("{st} · {c}"),
+            (Some(c), Some(n)) => format!("{st} via {c} · {n}"),
+            (Some(c), None) => format!("{st} via {c}"),
             (None, Some(n)) => format!("{st} · {n}"),
             (None, None) => st.to_owned(),
         }
     } else if let Some(HeroFact::Total { kind, amount, due, .. }) = &snap.hero {
         match (kind, due) {
             (HeroTotalKind::Invoice, Some(w)) => {
-                format!("{amount} due {}", due_fact_value(w, &pre.verification_source))
+                format!("{amount} invoice due {}", due_fact_value(w, verify_src.as_ref()))
             }
-            (HeroTotalKind::Invoice, None) => format!("{amount} payment due"),
+            (HeroTotalKind::Invoice, None) => format!("{amount} invoice due"),
             (HeroTotalKind::Refund, _) => format!("{amount} refund"),
             (HeroTotalKind::Receipt, _) => {
                 if let Some(date) = pre.dates.first() {
-                    format!("{amount} on {date}")
+                    format!("{amount} paid on {date}")
                 } else {
                     format!("{amount} paid")
                 }
@@ -905,7 +954,7 @@ fn build_short_summary(
         && let Some(amt) = effective_amount(snap)
     {
         if let Some(date) = pre.dates.first() {
-            format!("{amt} on {date}")
+            format!("{amt} paid on {date}")
         } else {
             format!("{amt} paid")
         }
@@ -916,27 +965,59 @@ fn build_short_summary(
             inv_title.clone()
         }
     } else {
-        // First meaningful non-greeting sentence from visible text.
         first_substantive_line(&pre.visible_text, &snap.subject)
     };
 
-    if candidate.trim().is_empty() {
-        return None;
+    // Priority 0 guarantee: every non-injection email across ALL treatments and buckets gets a
+    // clean, fluff-free, verified 1-line summary. Try primary -> distilled body -> distilled
+    // subject -> scrubbed sender note so `short_summary` is never `None`/empty.
+    for raw in [
+        primary,
+        first_substantive_line(&pre.visible_text, &snap.subject),
+        distill_subject_fallback(&snap.subject),
+    ] {
+        let cleaned = sanitize_summary_candidate(&raw, pre.trust_tier);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if let Some(ok) = validate_short_summary(&cleaned, verify_src.as_ref(), pre.trust_tier) {
+            return Some(ok);
+        }
+        let scrubbed = scrub_banned_summary_words(&cleaned, verify_src.as_ref(), pre.trust_tier);
+        if !scrubbed.is_empty()
+            && let Some(ok) = validate_short_summary(&scrubbed, verify_src.as_ref(), pre.trust_tier)
+        {
+            return Some(ok);
+        }
     }
-    let verify_src = heuristic_verification_source(snap);
-    validate_short_summary(&candidate, verify_src.as_ref(), pre.trust_tier)
+
+    // Rock-bottom deterministic fallback for degenerate empty-body/empty-subject messages.
+    let who = snap
+        .from_name
+        .trim()
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let fallback = if !who.is_empty() && !who.contains('.') {
+        format!("Note from {who}")
+    } else {
+        "New message in thread".to_owned()
+    };
+    validate_short_summary(&fallback, verify_src.as_ref(), pre.trust_tier)
+        .or_else(|| Some("New message in thread".to_owned()))
 }
 
-/// Verification source for heuristic summaries: visible text, plus authenticated JSON-LD hero
-/// strings when `snap.hero_from_json_ld` is true (so authenticated Flight/Booking JSON-LD facts
-/// survive `numbers_copied` without ever trusting unauthenticated markup).
+/// Verification source for heuristic summaries: visible text, plus deterministic hero strings
+/// when `snap.hero` is present on a non-impostor message (gating JSON-LD hero facts on
+/// `trust_tier >= 2` so unauthenticated markup is never trusted).
 fn heuristic_verification_source<'a>(snap: &'a ThreadSnapshot) -> std::borrow::Cow<'a, str> {
-    if !snap.hero_from_json_ld {
-        return std::borrow::Cow::Borrowed(&snap.pre.verification_source);
-    }
     let Some(hero) = &snap.hero else {
         return std::borrow::Cow::Borrowed(&snap.pre.verification_source);
     };
+    if snap.pre.trust_tier == 0 || (snap.hero_from_json_ld && snap.pre.trust_tier < 2) {
+        return std::borrow::Cow::Borrowed(&snap.pre.verification_source);
+    }
     let mut s = snap.pre.verification_source.clone();
     match hero {
         HeroFact::Flight { number, airline, from, to, departs, arrives, confirmation, .. } => {
@@ -956,9 +1037,13 @@ fn heuristic_verification_source<'a>(snap: &'a ThreadSnapshot) -> std::borrow::C
             }
             if let Some(d) = departs {
                 s.push(' ');
+                s.push_str(&format_date_only_utc(d.ms));
+                s.push(' ');
                 s.push_str(&format_hero_wall_iso(d));
             }
             if let Some(a) = arrives {
+                s.push(' ');
+                s.push_str(&format_date_only_utc(a.ms));
                 s.push(' ');
                 s.push_str(&format_hero_wall_iso(a));
             }
@@ -972,9 +1057,13 @@ fn heuristic_verification_source<'a>(snap: &'a ThreadSnapshot) -> std::borrow::C
             s.push_str(name);
             if let Some(st) = starts {
                 s.push(' ');
+                s.push_str(&format_date_only_utc(st.ms));
+                s.push(' ');
                 s.push_str(&format_hero_wall_iso(st));
             }
             if let Some(en) = ends {
+                s.push(' ');
+                s.push_str(&format_date_only_utc(en.ms));
                 s.push(' ');
                 s.push_str(&format_hero_wall_iso(en));
             }
@@ -998,6 +1087,8 @@ fn heuristic_verification_source<'a>(snap: &'a ThreadSnapshot) -> std::borrow::C
                 s.push(' ');
             }
             if let Some(a) = arrives {
+                s.push_str(&format_date_only_utc(a.ms));
+                s.push(' ');
                 s.push_str(&format_hero_wall_iso(a));
             }
         }
@@ -1023,35 +1114,284 @@ fn heuristic_verification_source<'a>(snap: &'a ThreadSnapshot) -> std::borrow::C
     std::borrow::Cow::Owned(s)
 }
 
+fn strip_leading_greeting(line: &str) -> &str {
+    let mut s = line.trim();
+    let lower = s.to_ascii_lowercase();
+    let greeting_heads = [
+        "hi ",
+        "hi,",
+        "hey ",
+        "hey,",
+        "hello ",
+        "hello,",
+        "dear ",
+        "good morning",
+        "good afternoon",
+        "good evening",
+    ];
+    if greeting_heads.iter().any(|g| lower.starts_with(g)) {
+        // Strip up to the first comma, em-dash, colon, or exclamation mark within the first 36 chars.
+        if let Some(idx) = s
+            .char_indices()
+            .take_while(|(i, _)| *i <= 36)
+            .find_map(|(i, c)| matches!(c, ',' | '!' | ':' | '—').then_some(i + c.len_utf8()))
+        {
+            s = s[idx..].trim_start_matches([' ', '-', '—', ',', ':', '!']);
+        } else if s.split_whitespace().count() <= 3 {
+            // Pure greeting line like "Hi Jordan" -> skip.
+            return "";
+        }
+    }
+    s
+}
+
 fn first_substantive_line(visible_text: &str, subject: &str) -> String {
-    let subj_norm = subject.trim().to_ascii_lowercase();
-    for line in visible_text.lines() {
-        let t = line.trim();
-        if t.len() < 12 {
+    let subj_norm = inbox_mail::thread_subject(subject)
+        .trim()
+        .to_ascii_lowercase();
+    let mut short_fallback: Option<String> = None;
+
+    for raw_line in visible_text.lines() {
+        let stripped = strip_leading_greeting(raw_line);
+        let t = stripped.trim();
+        if t.len() < 4 {
             continue;
         }
         let low = t.to_ascii_lowercase();
-        if low.starts_with("hi ")
-            || low.starts_with("hello")
-            || low.starts_with("dear ")
-            || low.starts_with("hey ")
-            || low.starts_with("good morning")
-            || low.starts_with("good afternoon")
-            || low.starts_with("view in browser")
+        if low.starts_with("view in browser")
+            || low.starts_with("view online")
             || low.starts_with("unsubscribe")
+            || low.starts_with("manage preferences")
+            || low.starts_with("you are receiving this")
+            || low.starts_with("sent from my ")
+            || low.starts_with("http://")
+            || low.starts_with("https://")
             || low == subj_norm
         {
             continue;
         }
-        // Take up to first sentence break.
-        let sentence = t
-            .split(". ")
-            .next()
-            .unwrap_or(t)
-            .trim_end_matches(['.', '!', ' ']);
-        return truncate_clean(sentence, 88);
+        // Take first sentence (preserving '?' on questions, removing trailing '.'/'!').
+        let sentence = extract_first_sentence(t);
+        if sentence.chars().count() >= 10 {
+            return truncate_clean(&sentence, 88);
+        }
+        if short_fallback.is_none() && sentence.chars().count() >= 4 {
+            short_fallback = Some(sentence);
+        }
     }
-    String::new()
+    short_fallback.unwrap_or_default()
+}
+
+fn extract_first_sentence(text: &str) -> String {
+    let mut end = text.len();
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            let next = idx + ch.len_utf8();
+            let at_end = next >= bytes.len();
+            let followed_by_space = !at_end && bytes[next].is_ascii_whitespace();
+            // Avoid splitting decimal numbers like "$49.00" or abbreviations like "Dr." / "Mr."
+            let prev_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+            let next_digit = !at_end && bytes[next].is_ascii_digit();
+            if (at_end || followed_by_space) && !(ch == '.' && prev_digit && next_digit) {
+                end = if ch == '?' { next } else { idx };
+                break;
+            }
+        }
+    }
+    text[..end].trim_end_matches(['.', '!', ' ', ';', ':']).to_owned()
+}
+
+fn distill_subject_fallback(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let low = s.to_ascii_lowercase();
+        let next = if low.starts_with("re:") {
+            Some(&s[3..])
+        } else if low.starts_with("fwd:") {
+            Some(&s[4..])
+        } else if low.starts_with("fw:") {
+            Some(&s[3..])
+        } else {
+            None
+        };
+        match next {
+            Some(rest) => s = rest.trim_start(),
+            None => break,
+        }
+    }
+    if s.is_empty() {
+        return String::new();
+    }
+    truncate_clean(s, 88)
+}
+
+fn sanitize_summary_candidate(raw: &str, trust_tier: u8) -> String {
+    // Strip URLs and email addresses token-by-token, flatten whitespace, replace '!'.
+    let mut words = Vec::new();
+    for tok in raw.split_whitespace() {
+        let low = tok.to_ascii_lowercase();
+        if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("www.") {
+            continue;
+        }
+        if let Some((l, r)) = tok.split_once('@')
+            && !l.is_empty()
+            && r.contains('.')
+            && !r.starts_with('.')
+        {
+            continue;
+        }
+        let no_bang = tok.replace('!', "");
+        if !no_bang.is_empty() {
+            words.push(no_bang);
+        }
+    }
+    let mut s = words.join(" ");
+    // Strip common meta/fluff prefixes that `validate_short_summary` rejects.
+    let strip_prefixes = [
+        "this email is to inform you that ",
+        "this email is to inform you ",
+        "this email ",
+        "the email ",
+        "this message ",
+        "the message ",
+        "this thread ",
+        "this newsletter ",
+        "this update ",
+        "action required: ",
+        "action required - ",
+        "action required — ",
+        "friendly reminder: ",
+        "gentle reminder: ",
+        "reminder: ",
+        "reminder - ",
+        "reminder — ",
+        "update: ",
+        "update - ",
+        "notification: ",
+        "fyi: ",
+        "heads up: ",
+        "summary: ",
+        "tl;dr: ",
+        "just a quick note to ",
+        "just a quick note: ",
+        "just a quick note — ",
+        "just a quick note - ",
+        "a quick note: ",
+    ];
+    for _ in 0..2 {
+        let low = s.to_ascii_lowercase();
+        let mut matched = false;
+        for p in strip_prefixes {
+            if low.starts_with(p) {
+                s = s[p.len()..].trim().to_owned();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    // Capitalize first ASCII letter after stripping a prefix.
+    if let Some(first) = s.chars().next()
+        && first.is_ascii_lowercase()
+    {
+        let mut chars = s.chars();
+        if let Some(c) = chars.next() {
+            s = format!("{}{}", c.to_ascii_uppercase(), chars.as_str());
+        }
+    }
+    while s.ends_with(['.', '!', ' ', ',', ';', ':', '-', '—']) {
+        s.pop();
+    }
+    if trust_tier < 3 {
+        // Avoid tripping unverified trust-word rejections on heuristic fallback text.
+        s = remove_word_list(&s, &["verified", "official", "legitimate", "legit", "genuine", "authentic", "trusted", "safe"]);
+    }
+    truncate_clean(s.trim(), 90)
+}
+
+fn scrub_banned_summary_words(raw: &str, verify_src: &str, trust_tier: u8) -> String {
+    let mut s = raw.to_owned();
+    let meta_verbs = [
+        "covers",
+        "discusses",
+        "highlights",
+        "outlines",
+        "mentions",
+        "explores",
+        "delves",
+        "dives",
+    ];
+    s = remove_word_list(&s, &meta_verbs);
+    if trust_tier < 3 {
+        s = remove_word_list(
+            &s,
+            &[
+                "verified",
+                "official",
+                "legitimate",
+                "legit",
+                "genuine",
+                "authentic",
+                "trusted",
+                "safe",
+            ],
+        );
+    }
+    let src_low = verify_src.to_ascii_lowercase();
+    let ungrounded_judgements: Vec<&str> = [
+        "important",
+        "urgent",
+        "exciting",
+        "crucial",
+        "critical",
+        "significant",
+    ]
+    .into_iter()
+    .filter(|w| !src_low.contains(*w))
+    .collect();
+    if !ungrounded_judgements.is_empty() {
+        s = remove_word_list(&s, &ungrounded_judgements);
+    }
+    let banned_phrases = [
+        "action required",
+        "no action needed",
+        "no action required",
+        "for your records",
+        "awaiting reply",
+        "awaiting response",
+        "awaiting a reply",
+        "is writing to",
+        "are writing to",
+        "is reaching out",
+        "wants to let you know",
+        "would like to inform",
+    ];
+    for p in banned_phrases {
+        if let Some(pos) = s.to_ascii_lowercase().find(p) {
+            let mut next = String::with_capacity(s.len());
+            next.push_str(&s[..pos]);
+            next.push_str(&s[pos + p.len()..]);
+            s = next;
+        }
+    }
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_clean(collapsed.trim_end_matches(['.', '!', ' ', ',', ';', ':']), 90)
+}
+
+fn remove_word_list(input: &str, banned: &[&str]) -> String {
+    input
+        .split_whitespace()
+        .filter(|tok| {
+            let norm = tok
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase();
+            !banned.contains(&norm.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn build_thread_summary(
@@ -1279,7 +1619,8 @@ fn build_actions(
     snap: &ThreadSnapshot,
     job: AplosJob,
     bucket: SidebarBucket,
-    awaiting_reply: bool,
+    _awaiting_reply: bool,
+    waiting_overdue: bool,
     now_ms: i64,
 ) -> (Vec<SuggestedAction>, Vec<SuggestedAction>, Vec<SuggestedAction>) {
     let pre = &snap.pre;
@@ -1417,22 +1758,12 @@ fn build_actions(
         reader_actions.push(r_rev);
     }
 
-    // 6. Waiting on >= 3 days -> Follow up (prefill only).
-    if awaiting_reply && now_ms - snap.message_date_ms >= 3 * 86_400_000 {
-        let fu = build_verified_action(
-            ActionKind::FollowUp,
-            ActionSlot::RowPrimary,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("Draft a follow-up note".into()),
-        );
-        row_candidates.push(fu.clone());
-        let mut r_fu = fu;
-        r_fu.slot = ActionSlot::ReaderAction;
-        reader_actions.push(r_fu);
+    // 6. Overdue Waiting-on (>= 3 days or promised reply date passed) -> 1-click "Follow up" AI draft pill.
+    if waiting_overdue {
+        let row_fu = build_waiting_overdue_action(snap, ActionSlot::RowPrimary);
+        let reader_fu = build_waiting_overdue_action(snap, ActionSlot::ReaderAction);
+        row_candidates.insert(0, row_fu);
+        reader_actions.insert(0, reader_fu);
     }
 
     // Reader-only contextual actions (attachments, unsubscribe, AI draft reply).
@@ -1836,7 +2167,7 @@ mod tests {
         assert_eq!(r.record.bucket, SidebarBucket::Newsletters);
         assert!(r.record.row_actions.is_empty());
 
-        // 4. Short human ask -> Needs you + Full treatment (never shortened)
+        // 4. Short human ask -> Needs you + Full treatment + crisp 1-line row summary (Priority 0)
         let ask = mk_snap(
             "Lunch Thursday?",
             "Maya Lin",
@@ -1849,7 +2180,10 @@ mod tests {
         assert_eq!(r.record.bucket, SidebarBucket::Home);
         assert_eq!(r.record.section, Some(HomeSection::NeedsYou));
         assert_eq!(r.record.treatment, Treatment::Full);
-        assert!(r.record.short_summary.is_none());
+        assert_eq!(
+            r.record.short_summary.as_deref(),
+            Some("Are you free for lunch Thursday at noon?")
+        );
     }
 
     #[test]
@@ -1886,6 +2220,61 @@ mod tests {
         assert!(r.record.row_actions.is_empty());
         assert!(r.record.why.is_none());
         assert!(!r.needs_llm);
+    }
+
+    #[test]
+    fn waiting_on_overdue_sets_flag_and_emits_follow_up_ai_draft_pill() {
+        let now = 1_797_552_000_000i64;
+        let make_waiting = |age_ms: i64, due_ms: Option<i64>| {
+            let mut snap = mk_snap(
+                "Q3 contract redlines",
+                "Felix Brandauer",
+                "felix@larkspur.example",
+                "Could you review the updated redlines and confirm?",
+                "People",
+                false,
+            );
+            snap.user_wrote_last = true;
+            snap.user_participated = true;
+            snap.has_written_to = true;
+            snap.last_user_text = "Could you review the updated redlines and confirm?".into();
+            snap.message_date_ms = now - age_ms;
+            snap.pre.due_date_ms = due_ms;
+            snap
+        };
+
+        // 1. Fresh WaitingOn (1 day old, no due date) -> NOT overdue, no Follow up pill.
+        let fresh = classify(&make_waiting(86_400_000, None), now);
+        assert_eq!(fresh.record.section, Some(HomeSection::WaitingOn));
+        assert!(!fresh.record.waiting_overdue);
+        assert!(
+            !fresh
+                .record
+                .row_actions
+                .iter()
+                .any(|a| a.label == "Follow up")
+        );
+
+        // 2. WaitingOn >= 3 days -> overdue + 1-click AiDraftReply "Follow up" pill on row & reader!
+        let aged = classify(&make_waiting(3 * 86_400_000 + 60_000, None), now);
+        assert_eq!(aged.record.section, Some(HomeSection::WaitingOn));
+        assert!(aged.record.waiting_overdue);
+        assert_eq!(aged.record.row_actions.len(), 1);
+        assert_eq!(aged.record.row_actions[0].kind, ActionKind::AiDraftReply);
+        assert_eq!(aged.record.row_actions[0].label, "Follow up");
+        assert!(
+            aged.record
+                .reader_actions
+                .iter()
+                .any(|a| a.kind == ActionKind::AiDraftReply && a.label == "Follow up")
+        );
+
+        // 3. WaitingOn < 3 days old BUT promised due date passed -> ALSO overdue + "Follow up" pill!
+        let due_passed = classify(&make_waiting(12 * 3_600_000, Some(now - 3_600_000)), now);
+        assert_eq!(due_passed.record.section, Some(HomeSection::WaitingOn));
+        assert!(due_passed.record.waiting_overdue);
+        assert_eq!(due_passed.record.row_actions[0].kind, ActionKind::AiDraftReply);
+        assert_eq!(due_passed.record.row_actions[0].label, "Follow up");
     }
 
     #[test]

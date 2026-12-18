@@ -493,15 +493,149 @@ impl Worker {
         self.reply(id, Ok(Answer::AiDraft(draft)));
     }
 
+    /// List all live learned and user-saved sender routing rules.
+    pub(super) fn aplos_list_rules(&self) -> Result<Answer> {
+        Ok(Answer::TriageRules(self.store.list_triage_sender_rules()?))
+    }
+
+    /// Soft-delete a learned or user-saved sender routing rule.
+    pub(super) fn aplos_delete_rule(
+        &mut self,
+        account: &str,
+        sender: &str,
+        shape: &str,
+    ) -> Result<Answer> {
+        self.store
+            .delete_triage_sender_rule(account, sender, shape, submission::now())?;
+        Ok(Answer::Configured)
+    }
+
+    /// Persisted `Last searched` threads for the Search/Ask sidebar.
+    pub(super) fn aplos_recent_searches(&self) -> Result<Answer> {
+        Ok(Answer::AiRecentSearches(
+            self.store.list_recent_searches(12)?,
+        ))
+    }
+
+    /// Record a searched/opened thread in persisted `Last searched` history.
+    pub(super) fn aplos_record_recent_search(&mut self, item: RecentSearchItem) -> Result<Answer> {
+        self.store.record_recent_search(&item)?;
+        Ok(Answer::Configured)
+    }
+
+    /// Turn rough shorthand or bullet notes into a ready-to-send email draft off-actor via
+    /// `self.jobs` (live chat model when configured, or instant deterministic fallback when
+    /// offline, in demo mode, or without an API key).
+    pub(super) fn aplos_compose_from_notes(
+        &mut self,
+        id: u64,
+        thread_key: Option<Key>,
+        notes: String,
+        tone: inbox_api::DraftTone,
+        subject: Option<String>,
+        recipient: Option<String>,
+    ) -> Result<()> {
+        let cfg = self.store.ai_config()?;
+        let mut input = crate::ai::reply_drafts::ComposeFromNotesInput {
+            notes,
+            tone: tone.into(),
+            subject,
+            recipient,
+            me_name: None,
+            personal_context: (!cfg.personal_context.trim().is_empty())
+                .then(|| cfg.personal_context.clone()),
+            thread_subject: None,
+            thread_sender: None,
+            thread_excerpt: None,
+        };
+
+        if let Some(ref key) = thread_key
+            && let Ok(ctx) = self
+                .store
+                .writing_context(&key.account, Some(&key.id), None)
+        {
+            if !ctx.me_name.trim().is_empty() {
+                input.me_name = Some(ctx.me_name.clone());
+            }
+            if !ctx.subject.trim().is_empty() {
+                input.thread_subject = Some(ctx.subject.clone());
+            }
+            if let Some(latest) = ctx.messages.last() {
+                let sender = if !latest.from_name.trim().is_empty() {
+                    latest.from_name.clone()
+                } else {
+                    latest.from_address.clone()
+                };
+                if !sender.trim().is_empty() {
+                    input.thread_sender = Some(sender);
+                }
+                let excerpt: String = latest.text.chars().take(1_200).collect();
+                if !excerpt.trim().is_empty() {
+                    input.thread_excerpt = Some(excerpt);
+                }
+            }
+        }
+
+        let is_demo = self.demo
+            || (self.store.has_only_synthetic_accounts().unwrap_or(false)
+                && !secrets::demo_live_ai_allowed());
+        let target = if self.path == NetworkPath::Offline || is_demo {
+            None
+        } else {
+            provider::resolve_target(&self.dir, self.fixture, &cfg, None, true, true)
+                .ok()
+                .flatten()
+        };
+        let now = submission::now();
+        let (target, reserved_tokens) = match target {
+            Some(t) => {
+                let est = provider::estimate_tokens(&input.notes)
+                    .saturating_add(
+                        input
+                            .thread_excerpt
+                            .as_deref()
+                            .map_or(0, provider::estimate_tokens),
+                    )
+                    .saturating_add(600);
+                let cap = cfg.daily_token_cap.saturating_add(cfg.daily_token_cap / 4);
+                if self.store.reserve_ai_tokens(now, "interactive", est, cap)? {
+                    (Some(t), est)
+                } else {
+                    (None, 0)
+                }
+            }
+            None => (None, 0),
+        };
+        let provider_id = target.as_ref().map(|t| t.provider);
+        self.jobs.spawn(async move {
+            let (draft, usage) =
+                crate::ai::reply_drafts::compose_from_notes(target.as_ref(), &input).await;
+            Done::AiDrafted {
+                id,
+                provider: provider_id,
+                reserved_tokens,
+                usage,
+                draft,
+            }
+        });
+        Ok(())
+    }
+
     pub(super) fn aplos_status(&self) -> Result<Answer> {
-        let (pending, done) = self.store.triage_counts()?;
-        let cov = self.store.triage_coverage()?;
+        let now = submission::now();
+        let (_pending, done) = self.store.triage_counts()?;
         let c = self.store.ai_config()?;
-        let used = self.store.ai_tokens_today(submission::now())?;
+        let cov = self
+            .store
+            .triage_coverage_for(&c.disabled_accounts, c.catchup_scope, now)?;
+        let scope_counts = self
+            .store
+            .triage_scope_counts(&c.disabled_accounts, now)?;
+        let used = self.store.ai_tokens_today(now)?;
         let pause_reason = self.current_triage_pause_reason(&c, used);
         Ok(Answer::TriageStatus(TriageStatus {
             active: self.triage.in_flight > 0 || self.triage.active_flag.load(Ordering::Acquire),
-            pending_count: pending,
+            pending_count: cov.pending,
             completed_count: done,
             paused: pause_reason.is_some(),
             daily_tokens_used: used,
@@ -516,6 +650,7 @@ impl Worker {
             in_flight_total: self.triage.in_flight_total,
             last_run_summary: self.triage.last_run_summary.clone(),
             reason: pause_reason.map(str::to_owned),
+            scope_counts,
         }))
     }
 
@@ -539,11 +674,18 @@ impl Worker {
         }
     }
 
-    /// Run inbox-wide triage (`CatchUp` for untriaged threads, or `RetriageAll` for the full inbox).
+    /// Run inbox-wide triage (`CatchUp` for untriaged threads, or `RetriageAll` for the scoped
+    /// window). Honors `scope` (defaulting to `cfg.catchup_scope`) and skips `cfg.disabled_accounts`.
     /// Handles synthetic/demo profiles synchronously with zero live LLM calls and coalesces
     /// duplicate concurrent live triggers cleanly.
-    pub(super) fn aplos_run_inbox(&mut self, mode: TriageRunMode) -> Result<Answer> {
+    pub(super) fn aplos_run_inbox(
+        &mut self,
+        mode: TriageRunMode,
+        scope: Option<TriageCatchupScope>,
+    ) -> Result<Answer> {
         let now = submission::now();
+        let cfg = self.store.ai_config()?;
+        let effective_scope = scope.unwrap_or(cfg.catchup_scope);
         let is_demo = self.demo
             || (self.store.has_only_synthetic_accounts()? && !secrets::demo_live_ai_allowed());
 
@@ -559,8 +701,25 @@ impl Worker {
                     summary: Some("Triage pass already running".into()),
                 }));
             }
-            let (processed, skipped, updated) = self.store.retriage_demo_inbox(mode, now)?;
-            let cov = self.store.triage_coverage()?;
+            let cov_before =
+                self.store
+                    .triage_coverage_for(&cfg.disabled_accounts, effective_scope, now)?;
+            let targets = self.store.inbox_triage_targets_scoped(
+                mode,
+                effective_scope,
+                &cfg.disabled_accounts,
+                now,
+                None,
+            )?;
+            let updated = self.store.retriage_demo_keys(&targets, now)?;
+            let processed = updated.len() as u64;
+            let skipped = match mode {
+                TriageRunMode::CatchUp => cov_before.triaged,
+                TriageRunMode::RetriageAll => (targets.len() as u64).saturating_sub(processed),
+            };
+            let cov =
+                self.store
+                    .triage_coverage_for(&cfg.disabled_accounts, effective_scope, now)?;
             let summary = match mode {
                 TriageRunMode::CatchUp if processed == 0 => {
                     format!("All {} threads already triaged (demo mode)", cov.total)
@@ -618,12 +777,22 @@ impl Worker {
             }));
         }
 
-        let raw_targets = self.store.inbox_triage_targets(mode, None)?;
+        let raw_targets = self.store.inbox_triage_targets_scoped(
+            mode,
+            effective_scope,
+            &cfg.disabled_accounts,
+            now,
+            None,
+        )?;
         let raw_count = raw_targets.len() as u64;
-        let cov = self.store.triage_coverage()?;
+        let cov =
+            self.store
+                .triage_coverage_for(&cfg.disabled_accounts, effective_scope, now)?;
         let targets: Vec<(String, String)> = raw_targets
             .into_iter()
-            .filter(|pair| !self.triage.processing.contains(pair))
+            .filter(|pair| {
+                !cfg.disabled_accounts.contains(&pair.0) && !self.triage.processing.contains(pair)
+            })
             .collect();
 
         if targets.is_empty() {
@@ -693,6 +862,7 @@ impl Worker {
             return Err(Fault::Invalid);
         }
         let now = submission::now();
+        let cfg = self.store.ai_config()?;
         let allow_live_demo = secrets::demo_live_ai_allowed();
         let mut seen = BTreeSet::new();
         let mut demo_pairs = Vec::new();
@@ -700,6 +870,9 @@ impl Worker {
 
         for k in keys {
             let pair = (k.account, k.id);
+            if cfg.disabled_accounts.contains(&pair.0) {
+                continue;
+            }
             if !seen.insert(pair.clone()) {
                 continue;
             }
@@ -756,18 +929,27 @@ impl Worker {
         if is_demo {
             return;
         }
-        let Ok(raw_targets) = self.store.inbox_triage_targets(TriageRunMode::CatchUp, Some(200))
-        else {
+        let now = submission::now();
+        let Ok(raw_targets) = self.store.inbox_triage_targets_scoped(
+            TriageRunMode::CatchUp,
+            cfg.catchup_scope,
+            &cfg.disabled_accounts,
+            now,
+            Some(200),
+        ) else {
             return;
         };
         let targets: Vec<(String, String)> = raw_targets
             .into_iter()
-            .filter(|(a, c)| self.fetches(a) && !self.triage.processing.contains(&(a.clone(), c.clone())))
+            .filter(|(a, c)| {
+                !cfg.disabled_accounts.contains(a)
+                    && self.fetches(a)
+                    && !self.triage.processing.contains(&(a.clone(), c.clone()))
+            })
             .collect();
         if targets.is_empty() {
             return;
         }
-        let now = submission::now();
         if crate::log::ok_or_note(
             "enqueue startup catchup triage",
             self.store
@@ -876,20 +1058,57 @@ impl Worker {
     }
 
     /// Enqueue newly synced arrivals (priority 1) for accounts fetched by this node.
+    ///
+    /// Also checks whether an incoming non-me reply arrived on a `Waiting on` thread and
+    /// immediately transitions it to `Needs you` via `clear_waiting_on_on_reply`, emitting
+    /// `aplos_changed` before enqueueing fresh triage (honoring `cfg.disabled_accounts`).
     pub(super) fn aplos_enqueue_arrivals(&mut self, account: &str, keys: &BTreeSet<Key>) {
         if !self.fetches(account) || keys.is_empty() {
             return;
         }
-        let pairs: Vec<(String, String)> = keys
-            .iter()
-            .filter(|k| k.account == account)
-            .take(50)
-            .map(|k| (k.account.clone(), k.id.clone()))
+        let now = submission::now();
+        let own: Vec<String> = self
+            .store
+            .own_addresses(account)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
             .collect();
+
+        let mut cleared_waiting: Vec<Key> = Vec::new();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for k in keys.iter().filter(|k| k.account == account).take(50) {
+            // Feature 3: Auto-clear `Waiting on` immediately when the other party replies (!from_me).
+            if self.newest_message_is_external(&k.account, &k.id, &own)
+                && crate::log::ok_or_note(
+                    "clear waiting_on on reply",
+                    self.store.clear_waiting_on_on_reply(&k.account, &k.id, now),
+                ) == Some(true)
+            {
+                cleared_waiting.push(k.clone());
+            }
+            pairs.push((k.account.clone(), k.id.clone()));
+        }
+
+        if !cleared_waiting.is_empty() {
+            crate::log::ok_or_note(
+                "aplos_changed on waiting_on reply",
+                self.aplos_changed(cleared_waiting),
+            );
+        }
+
         if pairs.is_empty() {
             return;
         }
-        let now = submission::now();
+        if self
+            .store
+            .ai_config()
+            .ok()
+            .is_some_and(|c| c.disabled_accounts.contains(account))
+        {
+            return;
+        }
         crate::log::ok_or_note(
             "mark arrival triage stale",
             self.store.mark_triage_stale(&pairs, now),
@@ -904,9 +1123,34 @@ impl Worker {
         }
     }
 
+    fn newest_message_is_external(&self, account: &str, conversation: &str, own: &[String]) -> bool {
+        let Ok((_, _, headers, _)) = self.store.message_page_tail(account, conversation, None, 1)
+        else {
+            return false;
+        };
+        let Some(newest) = headers.last() else {
+            return false;
+        };
+        let is_own = !inbox_store::text::relayed(&newest.from.name)
+            && newest
+                .from
+                .address
+                .as_deref()
+                .is_some_and(|a| own.contains(&a.trim().to_ascii_lowercase()));
+        !is_own
+    }
+
     /// Enqueue visible untriaged rows (priority 0) when `RowsInView` updates.
     pub(super) fn aplos_note_in_view(&mut self, account: &str, conversations: &[String]) {
         if !self.fetches(account) || conversations.is_empty() {
+            return;
+        }
+        if self
+            .store
+            .ai_config()
+            .ok()
+            .is_some_and(|c| c.disabled_accounts.contains(account))
+        {
             return;
         }
         let mut missing = Vec::new();
@@ -1012,6 +1256,10 @@ impl Worker {
         for q in queued {
             let pair = (q.account.clone(), q.conversation.clone());
             if self.triage.processing.contains(&pair) {
+                continue;
+            }
+            if cfg.disabled_accounts.contains(&q.account) {
+                to_dequeue.push(pair);
                 continue;
             }
             // Mesh leader dedup: a follower node never spends tokens on accounts it doesn't fetch.
@@ -1122,6 +1370,8 @@ impl Worker {
                     let push = self.push.clone();
                     let active_flag = self.triage.active_flag.clone();
                     let provider_id = target.provider;
+                    let personal_context = (!cfg.personal_context.trim().is_empty())
+                        .then(|| cfg.personal_context.clone());
                     tokio::spawn(async move {
                         let mut guard = TriageBatchGuard::new(
                             active_flag,
@@ -1136,7 +1386,12 @@ impl Worker {
                             _ = cancel.cancelled() => Err("cancelled"),
                             res = tokio::time::timeout(
                                 TRIAGE_BATCH_TIMEOUT,
-                                triage_prompt::run_triage_batch(&target, llm_batch, now),
+                                triage_prompt::run_triage_batch_with_context(
+                                    &target,
+                                    llm_batch,
+                                    now,
+                                    personal_context.as_deref(),
+                                ),
                             ) => match res {
                                 Ok(result) => Ok(result),
                                 Err(_) => Err("timeout"),
@@ -1447,7 +1702,11 @@ impl Worker {
         provider: Option<AiProviderId>,
         pause_reason: Option<&'static str>,
     ) {
-        let cov = self.store.triage_coverage().unwrap_or_default();
+        let cfg = self.store.ai_config().unwrap_or_default();
+        let cov = self
+            .store
+            .triage_coverage_for(&cfg.disabled_accounts, cfg.catchup_scope, submission::now())
+            .unwrap_or_default();
         let done = self.triage.in_flight_done;
         let mode = self.triage.in_flight_mode;
         let summary = if done > 0 {
@@ -1576,15 +1835,19 @@ impl Worker {
             return;
         }
         self.triage.last_progress = Some(Instant::now());
-        let (pending, done) = self.store.triage_counts().unwrap_or((0, 0));
-        let cov = self.store.triage_coverage().unwrap_or_default();
-        let rev = self.store.triage_rev().unwrap_or(0);
+        let now = submission::now();
+        let (_pending, done) = self.store.triage_counts().unwrap_or((0, 0));
         let cfg = self.store.ai_config().unwrap_or_default();
-        let used = self.store.ai_tokens_today(submission::now()).unwrap_or(0);
+        let cov = self
+            .store
+            .triage_coverage_for(&cfg.disabled_accounts, cfg.catchup_scope, now)
+            .unwrap_or_default();
+        let rev = self.store.triage_rev().unwrap_or(0);
+        let used = self.store.ai_tokens_today(now).unwrap_or(0);
         let pause_reason = reason.or_else(|| self.current_triage_pause_reason(&cfg, used));
         self.event(Event::TriageProgress(TriageProgress {
             active: self.triage.in_flight > 0 || self.triage.active_flag.load(Ordering::Acquire),
-            pending,
+            pending: cov.pending,
             done,
             paused: pause_reason.is_some(),
             reason: pause_reason.map(str::to_owned),

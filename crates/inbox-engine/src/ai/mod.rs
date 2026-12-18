@@ -459,6 +459,7 @@ mod tests {
             &mut engine,
             Command::TriageRunInbox {
                 mode: TriageRunMode::CatchUp,
+                scope: None,
             },
         ) else {
             panic!("expected TriageRun");
@@ -474,6 +475,7 @@ mod tests {
             &mut engine,
             Command::TriageRunInbox {
                 mode: TriageRunMode::CatchUp,
+                scope: None,
             },
         ) else {
             panic!("expected TriageRun");
@@ -498,6 +500,7 @@ mod tests {
             &mut engine,
             Command::TriageRunInbox {
                 mode: TriageRunMode::RetriageAll,
+                scope: None,
             },
         ) else {
             panic!("expected TriageRun");
@@ -749,6 +752,7 @@ mod tests {
             &mut engine,
             Command::TriageRunInbox {
                 mode: TriageRunMode::RetriageAll,
+                scope: None,
             },
         ) else {
             panic!("expected TriageRun");
@@ -761,6 +765,7 @@ mod tests {
             &mut engine,
             Command::TriageRunInbox {
                 mode: TriageRunMode::RetriageAll,
+                scope: None,
             },
         ) else {
             panic!("expected TriageRun");
@@ -784,5 +789,327 @@ mod tests {
 
         stop_srv.store(true, Ordering::Relaxed);
         let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn pass3a_rules_recent_searches_compose_notes_scoped_disabled_accounts_and_waiting_clear() {
+        use inbox_api::{
+            DraftTone, HomeSection, RecentSearchItem, SidebarBucket, TriageCatchupScope,
+            TriageFeedback, TriageRunMode,
+        };
+
+        let prof = TempEngineProfile::new("pass3a-e2e");
+        let now = inbox_api::LocalClock::now().now_ms;
+        let day_ms = 86_400_000i64;
+        {
+            let mut st = inbox_store::Store::create(&prof.0, None, true).expect("create store");
+            st.init_credentials().expect("creds");
+            st.init_google().expect("google");
+            st.init_outbox().expect("outbox");
+            st.init_submissions().expect("submissions");
+            st.init_attachments().expect("attachments");
+            st.init_search().expect("search");
+            st.enable_projection(0).expect("projection");
+
+            for (acct, name, addr) in [
+                ("acct_a", "Work", "jordan@work.example"),
+                ("acct_b", "Personal", "jordan@personal.example"),
+            ] {
+                let disc = inbox_source::Discovery {
+                    account: acct.into(),
+                    name: name.into(),
+                    source_kind: "imap".into(),
+                    identity: inbox_source::Actor {
+                        name: "Jordan Ellis".into(),
+                        endpoint: Some(addr.into()),
+                    },
+                    mark_hue: 0.5,
+                    filing: inbox_source::Filing::Folders,
+                    capabilities: vec![(
+                        inbox_source::Feature::Archive,
+                        inbox_source::Support::Native,
+                    )],
+                    stream: "main".into(),
+                    collections: vec![
+                        inbox_source::Collection {
+                            key: format!("{acct}:inbox"),
+                            name: "Inbox".into(),
+                            role: inbox_source::Role::Inbox,
+                        },
+                        inbox_source::Collection {
+                            key: format!("{acct}:all"),
+                            name: "All Mail".into(),
+                            role: inbox_source::Role::All,
+                        },
+                    ],
+                    label_colors: vec![],
+                };
+                st.register(&disc).expect("register");
+            }
+
+            // Ingest 2 threads on acct_a: one recent (2d ago) and one archived/old (60d ago in All Mail only),
+            // plus 1 recent thread on acct_b (which we will disable for AI triage).
+            let ingest_one = |st: &mut inbox_store::Store,
+                              acct: &str,
+                              conv: &str,
+                              entry: &str,
+                              subj: &str,
+                              from_name: &str,
+                              from_addr: &str,
+                              date_ms: i64,
+                              in_inbox: bool| {
+                let mut cols = vec![format!("{acct}:all")];
+                if in_inbox {
+                    cols.push(format!("{acct}:inbox"));
+                }
+                let page = inbox_source::ChangePage {
+                    changes: vec![
+                        inbox_source::Change::Conversation(inbox_source::Conversation {
+                            key: conv.into(),
+                            title: subj.into(),
+                            last_ms: date_ms,
+                            category: "People".into(),
+                            team: false,
+                        }),
+                        inbox_source::Change::Entry(inbox_source::Entry {
+                            size_estimate: None,
+                            key: entry.into(),
+                            conversation: conv.into(),
+                            author: inbox_source::Actor {
+                                name: from_name.into(),
+                                endpoint: Some(from_addr.into()),
+                            },
+                            to: vec![],
+                            cc: vec![],
+                            date_ms,
+                            preview: subj.into(),
+                            unread: true,
+                            starred: false,
+                            collections: cols,
+                            parts: vec![],
+                            quoted: None,
+                            invite: None,
+                        }),
+                    ],
+                    end: inbox_source::PageEnd::Complete("1".into()),
+                };
+                st.ingest(acct, "main", page).expect("ingest");
+            };
+
+            ingest_one(
+                &mut st,
+                "acct_a",
+                "c_recent",
+                "e_recent",
+                "Can you confirm the Q4 timeline?",
+                "Maya Lin",
+                "maya@acme.com",
+                now - 2 * day_ms,
+                true,
+            );
+            ingest_one(
+                &mut st,
+                "acct_a",
+                "c_old60",
+                "e_old60",
+                "October tax filing paperwork",
+                "Pat Lee",
+                "pat@cpa.example",
+                now - 60 * day_ms,
+                false,
+            );
+            ingest_one(
+                &mut st,
+                "acct_b",
+                "c_disabled",
+                "e_disabled",
+                "Weekend plans",
+                "Sam",
+                "sam@friends.example",
+                now - day_ms,
+                true,
+            );
+
+            // Verify `clear_waiting_on_on_reply` transitions WaitingOn -> NeedsYou when a reply lands.
+            let mut rec = inbox_store::triage::TriageRecord {
+                account: "acct_a".into(),
+                conversation: "c_recent".into(),
+                job: inbox_api::AplosJob::Ask,
+                bucket: SidebarBucket::Home,
+                section: Some(HomeSection::WaitingOn),
+                treatment: inbox_api::Treatment::Full,
+                state: inbox_api::TriageState::Ready,
+                decided_by: inbox_api::DecidedBy::Heuristic,
+                confidence: 0.9,
+                sure: true,
+                short_summary: Some("Waiting for Maya".into()),
+                awaiting_reply: true,
+                waiting_overdue: true,
+                ..Default::default()
+            };
+            rec.decided_from_entry = Some("e_recent".into());
+            st.put_thread_triage(&rec, None, now).expect("seed waiting");
+            assert!(
+                st.clear_waiting_on_on_reply("acct_a", "c_recent", now + 1000)
+                    .expect("clear waiting")
+            );
+            let (after, _) = st
+                .triage_record("acct_a", "c_recent")
+                .expect("read")
+                .expect("exists");
+            assert_eq!(after.section, Some(HomeSection::NeedsYou));
+            assert!(!after.awaiting_reply);
+            assert!(!after.waiting_overdue);
+            assert_eq!(after.state, inbox_api::TriageState::Stale);
+
+            // Keep auto_triage off during Engine::start so startup auto-catchup does not race our scoped run assertion.
+            st.patch_ai_config(
+                &AiConfigPatch {
+                    auto_triage: Some(false),
+                    ..AiConfigPatch::default()
+                },
+                now,
+            )
+            .expect("disable auto_triage");
+
+            st.checkpoint().expect("checkpoint");
+        }
+
+        let mut opts = Options::new(prof.0.clone());
+        opts.fixture = true;
+        opts.automatic_sync = false;
+        opts.demo = false;
+        opts.prefetch = false;
+        opts.network_path = inbox_api::NetworkPath::Offline;
+
+        let mut engine = Engine::start(opts, || {}).expect("engine start");
+        let ready_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(Instant::now() < ready_deadline);
+            match engine.try_event() {
+                Some(Event::Ready) => break,
+                Some(Event::StartupFailed(f)) => panic!("startup failed: {f:?}"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+
+        let ask = |e: &mut Engine, cmd: Command| -> Answer {
+            let id = e.submit(cmd).expect("submit");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "command timed out");
+                match e.try_event() {
+                    Some(Event::Reply { id: rid, result }) if rid == id => {
+                        return result.expect("ok");
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+
+        // 1. Disable `acct_b`, set personal_context, and verify TriageStatus.scope_counts excludes `acct_b`.
+        let Answer::AiConfig(cfg) = ask(
+            &mut engine,
+            Command::AiConfigSet(AiConfigPatch {
+                auto_triage: Some(false),
+                personal_context: Some("Prioritize client billing and CPA emails.".into()),
+                catchup_scope: Some(TriageCatchupScope::ActiveAnd14Days),
+                set_account_enabled: Some(("acct_b".into(), false)),
+                ..AiConfigPatch::default()
+            }),
+        ) else {
+            panic!("expected AiConfig");
+        };
+        assert_eq!(cfg.personal_context, "Prioritize client billing and CPA emails.");
+        assert_eq!(cfg.catchup_scope, TriageCatchupScope::ActiveAnd14Days);
+        assert!(cfg.disabled_accounts.contains("acct_b"));
+
+        let Answer::TriageStatus(st) = ask(&mut engine, Command::TriageStatus) else {
+            panic!("expected TriageStatus");
+        };
+        // Only acct_a's 1 recent thread is in ActiveAnd14Days; acct_a's 60d thread is in Last90Days/Everything; acct_b is excluded!
+        assert_eq!(st.scope_counts.active_14d, 1);
+        assert_eq!(st.scope_counts.last_90d, 2);
+        assert_eq!(st.scope_counts.everything, 2);
+        assert_eq!(st.total_count, 1);
+
+        // 2. Scoped TriageRunInbox with ActiveAnd14Days enqueues ONLY c_recent (not c_old60, not acct_b's c_disabled).
+        let Answer::TriageRun(run) = ask(
+            &mut engine,
+            Command::TriageRunInbox {
+                mode: TriageRunMode::CatchUp,
+                scope: Some(TriageCatchupScope::ActiveAnd14Days),
+            },
+        ) else {
+            panic!("expected TriageRun");
+        };
+        assert_eq!(run.enqueued, 1);
+
+        // 3. Learned/user rules round-trip: save rule via TriageFeedback(remember_sender: true) -> TriageListRules -> TriageDeleteRule.
+        let _ = ask(
+            &mut engine,
+            Command::TriageFeedback(TriageFeedback {
+                thread_key: Key::new("acct_a", "c_recent"),
+                bucket: Some(SidebarBucket::Home),
+                section: Some(HomeSection::NeedsYou),
+                treatment: None,
+                remember_sender: true,
+            }),
+        );
+        let Answer::TriageRules(rules) = ask(&mut engine, Command::TriageListRules) else {
+            panic!("expected TriageRules");
+        };
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].sender, "maya@acme.com");
+
+        let _ = ask(
+            &mut engine,
+            Command::TriageDeleteRule {
+                account: rules[0].account.clone(),
+                sender: rules[0].sender.clone(),
+                shape: rules[0].shape.clone(),
+            },
+        );
+        let Answer::TriageRules(rules_after) = ask(&mut engine, Command::TriageListRules) else {
+            panic!("expected TriageRules");
+        };
+        assert!(rules_after.is_empty());
+
+        // 4. Recent searches round-trip.
+        let item = RecentSearchItem {
+            thread_key: Key::new("acct_a", "c_recent"),
+            sender_name: "Maya Lin".into(),
+            sender_address: Some("maya@acme.com".into()),
+            subject: "Can you confirm the Q4 timeline?".into(),
+            preview: "Timeline check".into(),
+            touched_ms: now,
+        };
+        let _ = ask(&mut engine, Command::AiRecordRecentSearch(item.clone()));
+        let Answer::AiRecentSearches(recent) = ask(&mut engine, Command::AiRecentSearches) else {
+            panic!("expected AiRecentSearches");
+        };
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].thread_key, item.thread_key);
+
+        // 5. Inline AI compose from rough notes across Concise/Warm/Direct tones (offline deterministic fallback).
+        for tone in [DraftTone::Concise, DraftTone::Warm, DraftTone::Direct] {
+            let Answer::AiDraft(draft) = ask(
+                &mut engine,
+                Command::AiComposeFromNotes {
+                    thread_key: Some(Key::new("acct_a", "c_recent")),
+                    notes: "- confirm Dec 22 ship date\n- budget capped at $4,800".into(),
+                    tone,
+                    subject: None,
+                    recipient: Some("Maya Lin".into()),
+                },
+            ) else {
+                panic!("expected AiDraft");
+            };
+            assert!(draft.problem.is_none());
+            assert!(draft.text.contains("Dec 22"));
+            assert!(draft.text.contains("$4,800"));
+        }
     }
 }

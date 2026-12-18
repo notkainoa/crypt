@@ -5,9 +5,11 @@
 //! mailbox launches immediately rich, balanced, and searchable with zero API keys.
 use crate::triage::{TriageCommit, TriageRecord};
 use crate::{Result, Store};
+use inbox_api::Key;
 use inbox_api::triage::{
-    ActionEmphasis, ActionKind, ActionSlot, AplosJob, ConfirmationPolicy, DecidedBy,
-    HeroBookingKind, HeroFact, HeroPackageStage, HeroTotalKind, HeroWall, HomeSection,
+    ActionEmphasis, ActionKind, ActionSlot, AiChatMessage, AiChatMessageStatus, AiChatRole,
+    AiChatScope, AiCitation, AplosJob, ConfirmationPolicy, DecidedBy, HeroBookingKind, HeroFact,
+    HeroPackageStage, HeroTotalKind, HeroWall, HomeSection, RecentSearchItem,
     SHORT_SUMMARY_MAX_CHARS, SidebarBucket, SuggestedAction, SummaryEligibility, SummaryFact,
     ThreadSummary, Treatment, TriageRunMode, TriageState, action_id,
 };
@@ -155,10 +157,6 @@ pub fn seed_demo_triage(store: &mut Store, now_ms: i64) -> Result<usize> {
     }
 
     let candidates = load_untriaged_synthetic(store)?;
-    if candidates.is_empty() {
-        return Ok(0);
-    }
-
     let mut written = 0usize;
     for conv in &candidates {
         let mut rec = build_record(conv, now_ms);
@@ -179,7 +177,420 @@ pub fn seed_demo_triage(store: &mut Store, now_ms: i64) -> Result<usize> {
         }
     }
 
+    seed_demo_chats_and_searches(store, now_ms)?;
+
     Ok(written)
+}
+
+/// Seeds 5 realistic multi-turn demo chats (only when `ai_chat_sessions` is empty) and 5 real
+/// `Last searched` entries (only when recent searches is empty) for profiles with synthetic demo
+/// accounts. Idempotent on subsequent calls.
+fn seed_demo_chats_and_searches(store: &mut Store, now_ms: i64) -> Result<()> {
+    let has_synthetic: bool = store
+        .db
+        .query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE kind = 'synthetic')", [], |r| r.get(0))?;
+    if !has_synthetic {
+        return Ok(());
+    }
+
+    // 1. Seed 5 realistic multi-turn demo chats when ai_chat_sessions is empty.
+    if store.has_table("ai_chat_sessions")? {
+        let existing_chats: i64 =
+            store.db.query_row("SELECT count(*) FROM ai_chat_sessions", [], |r| r.get(0))?;
+        if existing_chats == 0 {
+            seed_demo_chat_sessions(store, now_ms)?;
+        }
+    }
+
+    // 2. Seed 5 real Last searched items pointing to real synthetic conversations when empty.
+    if store.list_recent_searches(1)?.is_empty() {
+        seed_demo_recent_searches(store, now_ms)?;
+    }
+
+    Ok(())
+}
+
+fn lookup_demo_conv(store: &Store, conv_id: &str) -> Result<Option<(String, String, String, String)>> {
+    Ok(store
+        .db
+        .prepare_cached(
+            "SELECT c.a, c.title,
+                    coalesce(
+                        (SELECT e.author FROM entries e LEFT JOIN accounts ac ON ac.id=e.a
+                         WHERE e.a=c.a AND e.conversation=c.id
+                           AND lower(trim(coalesce(e.endpoint,''))) != lower(trim(coalesce(ac.endpoint,'')))
+                         ORDER BY e.date_ms DESC, e.id DESC LIMIT 1),
+                        (SELECT e.author FROM entries e WHERE e.a=c.a AND e.conversation=c.id ORDER BY e.date_ms DESC, e.id DESC LIMIT 1),
+                        ''
+                    ),
+                    coalesce((SELECT e.id FROM entries e WHERE e.a=c.a AND e.conversation=c.id ORDER BY e.date_ms DESC, e.id DESC LIMIT 1), '')
+             FROM conversations c
+             JOIN accounts ac ON ac.id = c.a
+             WHERE ac.kind = 'synthetic' AND c.id = ?1
+             LIMIT 1",
+        )?
+        .query_row([conv_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?)
+}
+
+fn make_demo_citation(
+    store: &Store,
+    index: u8,
+    conv_id: &str,
+    date_label: &str,
+    quote: &str,
+) -> Result<Option<AiCitation>> {
+    let Some((account, subject, sender, msg_id)) = lookup_demo_conv(store, conv_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(AiCitation {
+        index,
+        thread_key: Key::new(account, conv_id),
+        message_id: (!msg_id.is_empty()).then_some(msg_id),
+        sender,
+        subject,
+        date_label: date_label.to_owned(),
+        quote: quote.to_owned(),
+    }))
+}
+
+fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
+    let min_ms: i64 = 60_000;
+
+    // Chat 1: Unpaid invoices this month (multi-turn, 2 user + 2 assistant)
+    {
+        let t0 = now_ms - 42 * min_ms;
+        store.create_chat_session("demo-chat-invoices", "unpaid invoices this month", &AiChatScope::AllMail, t0)?;
+        let mut c1 = Vec::new();
+        if let Some(c) = make_demo_citation(store, 1, "aplos-stratus-invoice", "Today", "Amount due: $3,420.00 (#INV-2026-0941)")? {
+            c1.push(c);
+        }
+        if let Some(c) = make_demo_citation(store, 2, "aplos-vendor-credits", "3d ago", "Q4 committed-use credit of $600.00")? {
+            c1.push(c);
+        }
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-invoices-m1".into(),
+            session_id: "demo-chat-invoices".into(),
+            role: AiChatRole::User,
+            text: "What unpaid invoices do I have this month?".into(),
+            scope: AiChatScope::AllMail,
+            citations: vec![],
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0,
+            model: None,
+        })?;
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-invoices-m2".into(),
+            session_id: "demo-chat-invoices".into(),
+            role: AiChatRole::Assistant,
+            text: "You have two unpaid invoices: Stratus Cloud #INV-2026-0941 for $3,420.00 (due in 3 days; awaiting Elena's $600.00 credit for $2,820.00 net) [1][2], and Studio North INV-2041 for €1.204,00.".into(),
+            scope: AiChatScope::AllMail,
+            citations: c1,
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0 + min_ms,
+            model: Some(DEMO_MODEL.into()),
+        })?;
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-invoices-m3".into(),
+            session_id: "demo-chat-invoices".into(),
+            role: AiChatRole::User,
+            text: "Should I wait for Elena's credit before paying Stratus?".into(),
+            scope: AiChatScope::AllMail,
+            citations: vec![],
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0 + 5 * min_ms,
+            model: None,
+        })?;
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-invoices-m4".into(),
+            session_id: "demo-chat-invoices".into(),
+            role: AiChatRole::Assistant,
+            text: "Yes — Elena confirmed the $600.00 Q4 credit 3 days ago, so nudge her for the revised #INV-2026-0941 PDF ($2,820.00 net) before paying.".into(),
+            scope: AiChatScope::AllMail,
+            citations: vec![],
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0 + 6 * min_ms,
+            model: Some(DEMO_MODEL.into()),
+        })?;
+    }
+
+    // Chat 2: Flight confirmation for next week
+    {
+        let t0 = now_ms - 3 * HOUR_MS;
+        store.create_chat_session("demo-chat-flight", "flight confirmation for next week", &AiChatScope::AllMail, t0)?;
+        let mut cites = Vec::new();
+        if let Some(c) = make_demo_citation(store, 1, "aplos-tokyo-flight", "Today", "ANA NH 107 SFO → HND, Ref K9M4TX")? {
+            cites.push(c);
+        }
+        if let Some(c) = make_demo_citation(store, 2, "aplos-tokyo-hotel", "3d ago", "Hotel Aoyama Tokyo #HT-88210, Jan 12–16")? {
+            cites.push(c);
+        }
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-flight-m1".into(),
+            session_id: "demo-chat-flight".into(),
+            role: AiChatRole::User,
+            text: "Find my flight confirmation and hotel booking for Tokyo.".into(),
+            scope: AiChatScope::AllMail,
+            citations: vec![],
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0,
+            model: None,
+        })?;
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-flight-m2".into(),
+            session_id: "demo-chat-flight".into(),
+            role: AiChatRole::Assistant,
+            text: "ANA NH 107 (SFO → HND, Seat 14A) departs Jan 11 at 12:20 PM PST and lands Jan 12 at 4:45 PM JST — Ref K9M4TX ($1,480.00 paid) [1]. Hotel Aoyama Tokyo (#HT-88210, Jan 12–16) is booked and awaiting 5:30 PM check-in confirmation [2].".into(),
+            scope: AiChatScope::AllMail,
+            citations: cites,
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0 + min_ms,
+            model: Some(DEMO_MODEL.into()),
+        })?;
+    }
+
+    // Chat 3: Q3 budget sign-off status
+    {
+        let t0 = now_ms - 7 * HOUR_MS;
+        store.create_chat_session("demo-chat-budget", "did Priya finalize the Q3 budget?", &AiChatScope::AllMail, t0)?;
+        let mut cites = Vec::new();
+        if let Some(c) = make_demo_citation(store, 1, "aplos-q3-budget", "Today", "Option B caps spend at $4,800/mo, Pro at $18/mo")? {
+            cites.push(c);
+        }
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-budget-m1".into(),
+            session_id: "demo-chat-budget".into(),
+            role: AiChatRole::User,
+            text: "Did Priya finalize the Q3 Cloud & AI budget numbers?".into(),
+            scope: AiChatScope::AllMail,
+            citations: vec![],
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0,
+            model: None,
+        })?;
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-budget-m2".into(),
+            session_id: "demo-chat-budget".into(),
+            role: AiChatRole::Assistant,
+            text: "Finance validated AI inference cost under $1.35/user/mo on Groq Cloud, and Priya needs your green light on Option B ($4,800/mo cloud cap, $18/mo Pro tier) by 5:00 PM today [1].".into(),
+            scope: AiChatScope::AllMail,
+            citations: cites,
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0 + min_ms,
+            model: Some(DEMO_MODEL.into()),
+        })?;
+    }
+
+    // Chat 4: Shipping status for orders
+    {
+        let t0 = now_ms - DAY_MS - 2 * HOUR_MS;
+        store.create_chat_session("demo-chat-shipping", "shipping status for my orders", &AiChatScope::AllMail, t0)?;
+        let mut cites = Vec::new();
+        if let Some(c) = make_demo_citation(store, 1, "aplos-espresso-delivery", "Today", "Tracking PP84920173 out for delivery 1:00–3:00 PM")? {
+            cites.push(c);
+        }
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-shipping-m1".into(),
+            session_id: "demo-chat-shipping".into(),
+            role: AiChatRole::User,
+            text: "What is the shipping status for my recent orders?".into(),
+            scope: AiChatScope::AllMail,
+            citations: vec![],
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0,
+            model: None,
+        })?;
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-shipping-m2".into(),
+            session_id: "demo-chat-shipping".into(),
+            role: AiChatRole::Assistant,
+            text: "Your Harbor Coffee & Gear order (#HC-40918, Fellow Stagg EKG Pro) is out for delivery today 1:00–3:00 PM via Parcelpath (PP84920173) [1]. Pinecone Books was already delivered to the porch.".into(),
+            scope: AiChatScope::AllMail,
+            citations: cites,
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0 + min_ms,
+            model: Some(DEMO_MODEL.into()),
+        })?;
+    }
+
+    // Chat 5: Recent security alerts summary
+    {
+        let t0 = now_ms - 2 * DAY_MS;
+        store.create_chat_session("demo-chat-security", "summarize recent security alerts", &AiChatScope::AllMail, t0)?;
+        let mut cites = Vec::new();
+        if let Some(c) = make_demo_citation(store, 1, "t0250", "Today", "Kestrel Bank verification code 705218")? {
+            cites.push(c);
+        }
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-security-m1".into(),
+            session_id: "demo-chat-security".into(),
+            role: AiChatRole::User,
+            text: "Summarize my recent security alerts and sign-in codes.".into(),
+            scope: AiChatScope::AllMail,
+            citations: vec![],
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0,
+            model: None,
+        })?;
+        store.put_chat_message(&AiChatMessage {
+            id: "demo-chat-security-m2".into(),
+            session_id: "demo-chat-security".into(),
+            role: AiChatRole::Assistant,
+            text: "You received a Kestrel Bank verification code (705218, valid 10 min) [1] and a Forgeline CLI device code (W3K9-QT2F). One suspicious Postbox password-expiry email from p0stbox.example was isolated.".into(),
+            scope: AiChatScope::AllMail,
+            citations: cites,
+            proposals: vec![],
+            status: AiChatMessageStatus::Done,
+            created_ms: t0 + min_ms,
+            model: Some(DEMO_MODEL.into()),
+        })?;
+    }
+
+    Ok(())
+}
+
+fn seed_demo_recent_searches(store: &mut Store, now_ms: i64) -> Result<()> {
+    const PREFERRED: [&str; 5] = [
+        "aplos-stratus-invoice",
+        "aplos-tokyo-flight",
+        "aplos-q3-budget",
+        "aplos-espresso-delivery",
+        "aplos-sow-brandt",
+    ];
+    let offsets_ms = [
+        14 * 60_000_i64,
+        52 * 60_000_i64,
+        2 * HOUR_MS + 15 * 60_000_i64,
+        6 * HOUR_MS,
+        DAY_MS + 3 * HOUR_MS,
+    ];
+
+    let mut chosen: Vec<(String, String, String, Option<String>, String, String)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    // First gather preferred showcase threads that exist in this DB.
+    {
+        let mut st = store.db.prepare(
+            "SELECT c.a, c.id, c.title,
+                    coalesce(
+                        (SELECT e.author FROM entries e LEFT JOIN accounts ac ON ac.id=e.a
+                         WHERE e.a=c.a AND e.conversation=c.id
+                           AND lower(trim(coalesce(e.endpoint,''))) != lower(trim(coalesce(ac.endpoint,'')))
+                         ORDER BY e.date_ms DESC, e.id DESC LIMIT 1),
+                        (SELECT e.author FROM entries e WHERE e.a=c.a AND e.conversation=c.id ORDER BY e.date_ms DESC, e.id DESC LIMIT 1),
+                        ''
+                    ),
+                    coalesce(
+                        (SELECT e.endpoint FROM entries e LEFT JOIN accounts ac ON ac.id=e.a
+                         WHERE e.a=c.a AND e.conversation=c.id
+                           AND lower(trim(coalesce(e.endpoint,''))) != lower(trim(coalesce(ac.endpoint,'')))
+                         ORDER BY e.date_ms DESC, e.id DESC LIMIT 1),
+                        (SELECT e.endpoint FROM entries e WHERE e.a=c.a AND e.conversation=c.id ORDER BY e.date_ms DESC, e.id DESC LIMIT 1)
+                    ),
+                    coalesce(
+                        (SELECT t.short_summary FROM thread_triage t WHERE t.a=c.a AND t.conversation=c.id AND t.prompt_injection=0),
+                        (SELECT e.preview FROM entries e WHERE e.a=c.a AND e.conversation=c.id ORDER BY e.date_ms DESC, e.id DESC LIMIT 1),
+                        ''
+                    )
+             FROM conversations c
+             JOIN accounts ac ON ac.id = c.a
+             WHERE ac.kind = 'synthetic' AND c.id = ?1
+             LIMIT 1",
+        )?;
+        for id in PREFERRED {
+            if let Some(row) = st
+                .query_row([id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .optional()?
+                && seen.insert((row.0.clone(), row.1.clone()))
+            {
+                let sender_name = if row.3.trim().is_empty() {
+                    row.4.clone().unwrap_or_else(|| "Unknown".into())
+                } else {
+                    row.3
+                };
+                chosen.push((row.0, row.1, sender_name, row.4.filter(|s| !s.trim().is_empty()), row.2, row.5));
+            }
+        }
+    }
+
+    // Fill up to 5 from newest non-impostor synthetic conversations if needed.
+    if chosen.len() < 5 {
+        let mut st = store.db.prepare(
+            "SELECT c.a, c.id, c.title,
+                    coalesce((SELECT e.author FROM entries e WHERE e.a=c.a AND e.conversation=c.id ORDER BY e.date_ms DESC, e.id DESC LIMIT 1), ''),
+                    (SELECT e.endpoint FROM entries e WHERE e.a=c.a AND e.conversation=c.id ORDER BY e.date_ms DESC, e.id DESC LIMIT 1),
+                    coalesce(
+                        (SELECT t.short_summary FROM thread_triage t WHERE t.a=c.a AND t.conversation=c.id AND t.prompt_injection=0),
+                        (SELECT e.preview FROM entries e WHERE e.a=c.a AND e.conversation=c.id ORDER BY e.date_ms DESC, e.id DESC LIMIT 1),
+                        ''
+                    )
+             FROM conversations c
+             JOIN accounts ac ON ac.id = c.a
+             LEFT JOIN thread_triage t ON (t.a, t.conversation) = (c.a, c.id)
+             WHERE ac.kind = 'synthetic' AND coalesce(t.prompt_injection, 0) = 0
+             ORDER BY c.last_ms DESC, c.a, c.id
+             LIMIT 12",
+        )?;
+        let rows: Vec<_> = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for row in rows {
+            if chosen.len() >= 5 {
+                break;
+            }
+            if seen.insert((row.0.clone(), row.1.clone())) {
+                let sender_name = if row.3.trim().is_empty() {
+                    row.4.clone().unwrap_or_else(|| "Unknown".into())
+                } else {
+                    row.3
+                };
+                chosen.push((row.0, row.1, sender_name, row.4.filter(|s| !s.trim().is_empty()), row.2, row.5));
+            }
+        }
+    }
+
+    for (idx, (account, id, sender_name, sender_address, subject, preview)) in chosen.into_iter().enumerate() {
+        let offset = offsets_ms.get(idx).copied().unwrap_or((idx as i64 + 1) * HOUR_MS);
+        store.record_recent_search(&RecentSearchItem {
+            thread_key: Key::new(account, id),
+            sender_name,
+            sender_address,
+            subject,
+            preview: clamp_short(&preview),
+            touched_ms: now_ms - offset,
+        })?;
+    }
+
+    Ok(())
 }
 
 struct EntryInfo {
@@ -189,6 +600,7 @@ struct EntryInfo {
     preview: String,
     unread: bool,
     from_me: bool,
+    date_ms: i64,
 }
 
 struct InviteInfo {
@@ -297,7 +709,7 @@ fn hydrate_conv_infos(
         let own_lower = own_addr.unwrap_or_default().trim().to_ascii_lowercase();
         let entries: Vec<EntryInfo> = {
             let mut st = store.db.prepare_cached(
-                "SELECT id, author, coalesce(endpoint, ''), preview, unread
+                "SELECT id, author, coalesce(endpoint, ''), preview, unread, date_ms
                  FROM entries
                  WHERE a = ?1 AND conversation = ?2
                  ORDER BY date_ms ASC, id ASC",
@@ -313,6 +725,7 @@ fn hydrate_conv_infos(
                     preview: r.get(3)?,
                     unread: r.get(4)?,
                     from_me,
+                    date_ms: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?
@@ -498,6 +911,7 @@ fn base_record(
         due_date_ms: None,
         due_date_only: false,
         awaiting_reply: matches!(section, Some(HomeSection::WaitingOn)),
+        waiting_overdue: false,
         why: None,
         prompt_injection_suspected: false,
         model: Some(DEMO_MODEL.to_owned()),
@@ -534,30 +948,48 @@ fn build_record(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
     }
 
     // 2. Curated RAG showcase threads (`aplos-*`)
-    if let Some(rec) = build_showcase(conv, now_ms) {
-        return rec;
-    }
-
+    let mut rec = if let Some(rec) = build_showcase(conv, now_ms) {
+        rec
     // 3. Smart cards (`cards.rs` deterministic signatures)
-    if let Some(rec) = build_card(conv, now_ms) {
-        return rec;
-    }
-
+    } else if let Some(rec) = build_card(conv, now_ms) {
+        rec
     // 4. Curated human scripts (`conversations.rs` subjects)
-    if let Some(rec) = build_human_script(conv, now_ms) {
-        return rec;
+    } else if let Some(rec) = build_human_script(conv, now_ms) {
+        rec
+    // 5. Machine-sent & fallback conversations by category
+    } else {
+        match conv.category.as_str() {
+            "Receipts" => build_receipt(conv),
+            "Deliveries" => build_delivery(conv),
+            "Newsletters" => build_newsletter(conv),
+            "Notifications" => build_notification(conv),
+            "Promotions" => build_promotion(conv),
+            "Social" => build_social(conv),
+            _ => build_generic_people(conv, now_ms),
+        }
+    };
+
+    // Priority 0 guarantee: every non-injection demo thread has a crisp, non-empty short_summary.
+    if !rec.prompt_injection_suspected {
+        let missing = rec.short_summary.as_deref().is_none_or(|s| s.trim().is_empty());
+        if missing {
+            let (who, email) = conv.external_sender();
+            let who = if !who.trim().is_empty() { who.trim() } else { email.trim() };
+            let lead = clean_preview_lead_or(conv.newest_preview(), &conv.title);
+            let fallback = if who.is_empty() {
+                clamp_short(&lead)
+            } else {
+                clamp_short(&format!("{who}: {lead}"))
+            };
+            rec.short_summary = Some(if fallback.trim().is_empty() {
+                clamp_short(&conv.title)
+            } else {
+                fallback
+            });
+        }
     }
 
-    // 5. Machine-sent & fallback conversations by category
-    match conv.category.as_str() {
-        "Receipts" => build_receipt(conv),
-        "Deliveries" => build_delivery(conv),
-        "Newsletters" => build_newsletter(conv),
-        "Notifications" => build_notification(conv),
-        "Promotions" => build_promotion(conv),
-        "Social" => build_social(conv),
-        _ => build_generic_people(conv),
-    }
+    rec
 }
 
 fn build_impostor(conv: &ConvInfo) -> TriageRecord {
@@ -625,11 +1057,15 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::WaitingOn), Treatment::Line);
             r.confidence = 0.95;
             r.awaiting_reply = true;
-            r.short_summary = Some("Waiting 2 days on Hotel Aoyama (#HT-88210, Jan 12–16) to confirm 5:30 PM JST check-in.".into());
-            r.why = Some("You wrote last 2 days ago asking for check-in confirmation".into());
-            r.row_actions = vec![with_draft(
-                row_primary(ActionKind::FollowUp, "Follow up", "aplos-tokyo-hotel"),
-                "Hi Hotel Aoyama team — following up on booking #HT-88210 to confirm 5:30 PM JST check-in on Jan 12.",
+            r.waiting_overdue = true;
+            r.short_summary = Some("Waiting 3 days on Hotel Aoyama (#HT-88210, Jan 12–16) to confirm 5:30 PM JST check-in.".into());
+            r.why = Some("You wrote last 3 days ago asking for check-in confirmation".into());
+            r.row_actions = vec![with_detail(
+                with_draft(
+                    row_primary(ActionKind::AiDraftReply, "Follow up", "aplos-tokyo-hotel"),
+                    "Hi Hotel Aoyama team — following up on booking #HT-88210 to confirm 5:30 PM JST check-in on Jan 12.",
+                ),
+                "Polite follow-up on Hotel Aoyama check-in confirmation",
             )];
             r.reader_actions = vec![
                 with_draft(reader_act(ActionKind::FollowUp, "Send polite nudge", "aplos-tokyo-hotel:nudge"), "Hi Hotel Aoyama team — checking in on #HT-88210 regarding 5:30 PM JST check-in."),
@@ -780,11 +1216,15 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::WaitingOn), Treatment::Line);
             r.confidence = 0.96;
             r.awaiting_reply = true;
+            r.waiting_overdue = true;
             r.short_summary = Some("Waiting 3 days on Elena Vance to apply $600.00 credit to #INV-2026-0941 ($2,820 net).".into());
             r.why = Some("You asked Elena 3 days ago for a revised invoice PDF".into());
-            r.row_actions = vec![with_draft(
-                row_primary(ActionKind::FollowUp, "Send nudge", "aplos-vendor-credits"),
-                "Hi Elena — checking in on the $600.00 committed-use credit for #INV-2026-0941 before the due date.",
+            r.row_actions = vec![with_detail(
+                with_draft(
+                    row_primary(ActionKind::AiDraftReply, "Follow up", "aplos-vendor-credits"),
+                    "Hi Elena — checking in on the $600.00 committed-use credit for #INV-2026-0941 before the due date.",
+                ),
+                "Polite follow-up on $600 Stratus Cloud credit",
             )];
             r.reader_actions = vec![
                 with_draft(reader_act(ActionKind::FollowUp, "Nudge Elena Vance", "aplos-vendor-credits:nudge"), "Hi Elena — quick follow-up on applying the $600.00 credit to #INV-2026-0941."),
@@ -905,11 +1345,15 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::WaitingOn), Treatment::Line);
             r.confidence = 0.95;
             r.awaiting_reply = true;
+            r.waiting_overdue = true;
             r.short_summary = Some("Waiting 5 days on Theo Brandt to countersign the £2,800 website & booking SOW.".into());
             r.why = Some("You sent Brandt-Cycles-SOW.pdf 5 days ago with no reply yet".into());
-            r.row_actions = vec![with_draft(
-                row_primary(ActionKind::FollowUp, "Nudge Theo", "aplos-sow-brandt"),
-                "Hi Theo — checking in on Brandt-Cycles-SOW.pdf so we can lock in the February 10 launch timeline.",
+            r.row_actions = vec![with_detail(
+                with_draft(
+                    row_primary(ActionKind::AiDraftReply, "Follow up", "aplos-sow-brandt"),
+                    "Hi Theo — checking in on Brandt-Cycles-SOW.pdf so we can lock in the February 10 launch timeline.",
+                ),
+                "Polite follow-up on signed Brandt Cycles SOW",
             )];
             r.reader_actions = vec![
                 with_draft(reader_act(ActionKind::FollowUp, "Follow up with Theo", "aplos-sow-brandt:nudge"), "Hi Theo — just checking in on the signed SOW."),
@@ -1801,7 +2245,7 @@ fn build_receipt(conv: &ConvInfo) -> TriageRecord {
         (Some(amt), Some(ord)) => clamp_short(&format!("{merchant} receipt ({ord}): {amt} paid.")),
         (Some(amt), None) => clamp_short(&format!("{merchant} statement: {amt} collected by direct debit.")),
         (None, Some(ord)) => clamp_short(&format!("{merchant} order {ord} confirmed and paid.")),
-        (None, None) => clamp_short(&format!("{merchant} receipt: {}", clean_preview_lead(preview))),
+        (None, None) => clamp_short(&format!("{merchant} receipt: {}", clean_preview_lead_or(preview, &conv.title))),
     };
 
     let mut facts = vec![fact("Merchant", merchant.to_owned(), false)];
@@ -1857,12 +2301,13 @@ fn build_delivery(conv: &ConvInfo) -> TriageRecord {
         .as_deref()
         .map(|code| format!("https://{domain}/track/{code}"));
 
+    let lead_text = clean_preview_lead_or(preview, &conv.title);
     let short = if delivered {
-        clamp_short(&format!("{courier} delivered: {}", clean_preview_lead(preview)))
+        clamp_short(&format!("{courier} delivered: {lead_text}"))
     } else if let Some(code) = &tracking {
-        clamp_short(&format!("{courier} ({code}): {}", clean_preview_lead(preview)))
+        clamp_short(&format!("{courier} ({code}): {lead_text}"))
     } else {
-        clamp_short(&format!("{courier}: {}", clean_preview_lead(preview)))
+        clamp_short(&format!("{courier}: {lead_text}"))
     };
 
     let mut facts = vec![fact("Carrier", courier.to_owned(), false)];
@@ -1916,8 +2361,12 @@ fn build_delivery(conv: &ConvInfo) -> TriageRecord {
 fn build_newsletter(conv: &ConvInfo) -> TriageRecord {
     let (pub_name, _) = conv.external_sender();
     let preview = conv.newest_preview();
-    let lead = clean_preview_lead(preview);
-    let short = clamp_short(&format!("{pub_name}: {lead}"));
+    let lead = clean_preview_lead_or(preview, &conv.title);
+    let short = if pub_name.trim().is_empty() {
+        clamp_short(&lead)
+    } else {
+        clamp_short(&format!("{pub_name}: {lead}"))
+    };
 
     let mut r = base_record(conv, AplosJob::Read, SidebarBucket::Newsletters, None, Treatment::Full);
     r.confidence = 0.97;
@@ -1960,7 +2409,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
         let merged = preview.contains("Merged #");
         if merged {
             let mut r = base_record(conv, AplosJob::Update, SidebarBucket::Home, Some(HomeSection::Updates), Treatment::Line);
-            r.short_summary = Some(clamp_short(&format!("{sender}: {}", clean_preview_lead(preview))));
+            r.short_summary = Some(clamp_short(&format!("{sender}: {}", clean_preview_lead_or(preview, &conv.title))));
             r.why = Some("Pull request already merged into main".into());
             if let Some(u) = url {
                 r.reader_actions.push(with_url(reader_act(ActionKind::ReviewDoc, "View merged PR", &u), u));
@@ -1977,7 +2426,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
             return r;
         }
         let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-        r.short_summary = Some(clamp_short(&format!("{sender}: {}", clean_preview_lead(preview))));
+        r.short_summary = Some(clamp_short(&format!("{sender}: {}", clean_preview_lead_or(preview, &conv.title))));
         r.why = Some("Code review or direct PR comment awaiting your input".into());
         if let Some(u) = url {
             if conv.is_unread() {
@@ -2001,7 +2450,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
     // 2. Failed CI builds & Sentinel production crash alerts -> Home › Updates
     if title.starts_with("Build failed:") || lower_email == "alerts@sentinel.example" {
         let mut r = base_record(conv, AplosJob::Update, SidebarBucket::Home, Some(HomeSection::Updates), Treatment::Brief);
-        r.short_summary = Some(clamp_short(&format!("{sender}: {}", clean_preview_lead(preview))));
+        r.short_summary = Some(clamp_short(&format!("{sender}: {}", clean_preview_lead_or(preview, &conv.title))));
         r.why = Some("Production error or failed CI build".into());
         if let Some(u) = url {
             if conv.is_unread() {
@@ -2026,7 +2475,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
     // 3. Routine passed CI builds, Pagewell deploys, automated sign-in notices -> Everything Else (0 row buttons!)
     let mut r = base_record(conv, AplosJob::Other, SidebarBucket::EverythingElse, None, Treatment::Hidden);
     r.confidence = 0.94;
-    r.short_summary = Some(clamp_short(&format!("{sender}: {}", clean_preview_lead(preview))));
+    r.short_summary = Some(clamp_short(&format!("{sender}: {}", clean_preview_lead_or(preview, &conv.title))));
     r.why = Some("Routine automated status notification".into());
     if let Some(u) = url {
         r.reader_actions.push(with_url(reader_act(ActionKind::OpenLink, "Open link", &u), u));
@@ -2046,7 +2495,7 @@ fn build_notification(conv: &ConvInfo) -> TriageRecord {
 
 fn build_promotion(conv: &ConvInfo) -> TriageRecord {
     let (brand, _) = conv.external_sender();
-    let short = clamp_short(&format!("{brand} promo: {}", clean_preview_lead(conv.newest_preview())));
+    let short = clamp_short(&format!("{brand} promo: {}", clean_preview_lead_or(conv.newest_preview(), &conv.title)));
     let mut r = base_record(conv, AplosJob::Other, SidebarBucket::EverythingElse, None, Treatment::Hidden);
     r.confidence = 0.97;
     r.short_summary = Some(short.clone());
@@ -2070,7 +2519,7 @@ fn build_promotion(conv: &ConvInfo) -> TriageRecord {
 
 fn build_social(conv: &ConvInfo) -> TriageRecord {
     let (app, _) = conv.external_sender();
-    let short = clamp_short(&format!("{app}: {}", clean_preview_lead(conv.newest_preview())));
+    let short = clamp_short(&format!("{app}: {}", clean_preview_lead_or(conv.newest_preview(), &conv.title)));
     let mut r = base_record(conv, AplosJob::Other, SidebarBucket::EverythingElse, None, Treatment::Hidden);
     r.confidence = 0.96;
     r.short_summary = Some(short.clone());
@@ -2091,17 +2540,28 @@ fn build_social(conv: &ConvInfo) -> TriageRecord {
     r
 }
 
-fn build_generic_people(conv: &ConvInfo) -> TriageRecord {
+fn build_generic_people(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
     let (who, _) = conv.external_sender();
-    let lead = clean_preview_lead(conv.newest_preview());
-    let short = clamp_short(&format!("{who}: {lead}"));
+    let lead = clean_preview_lead_or(conv.newest_preview(), &conv.title);
+    let short = if who.trim().is_empty() {
+        clamp_short(&lead)
+    } else {
+        clamp_short(&format!("{who}: {lead}"))
+    };
     let waiting = conv.last_from_me() && conv.newest_preview().contains('?');
+    let overdue = waiting && conv.newest().is_some_and(|e| now_ms.saturating_sub(e.date_ms) >= 3 * DAY_MS);
     let section = if waiting { HomeSection::WaitingOn } else { HomeSection::NeedsYou };
     let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(section), Treatment::Full);
     r.awaiting_reply = waiting;
+    r.waiting_overdue = overdue;
     r.short_summary = Some(short.clone());
     r.why = Some(if waiting { "You wrote last with an open question" } else { "Direct conversation with a person" }.into());
-    if waiting {
+    if overdue {
+        r.row_actions = vec![with_detail(
+            row_primary(ActionKind::AiDraftReply, "Follow up", &format!("{}:fu", conv.id)),
+            "Polite follow-up on unanswered message",
+        )];
+    } else if waiting {
         r.row_actions = vec![row_primary(ActionKind::FollowUp, "Follow up", &format!("{}:fu", conv.id))];
     }
     r.reader_actions = vec![reader_act(ActionKind::Snooze, "Snooze", &format!("{}:snooze", conv.id))];
@@ -2121,10 +2581,11 @@ fn build_generic_people(conv: &ConvInfo) -> TriageRecord {
 // Lightweight verbatim extraction helpers (zero regex crate needed)
 // ---------------------------------------------------------------------------------------------
 
-fn clean_preview_lead(preview: &str) -> String {
+fn clean_preview_lead_or(preview: &str, subject: &str) -> String {
     let trimmed = preview.trim();
     if trimmed.is_empty() {
-        return "No preview text".into();
+        let subj = subject.trim();
+        return if subj.is_empty() { "New message".into() } else { subj.to_owned() };
     }
     // Strip leading greetings so summaries are front-loaded.
     let s = trimmed
@@ -2442,8 +2903,15 @@ mod tests {
                     btn.label
                 );
             }
-            if let Some(s) = &tri.row.short_summary {
+            if !tri.prompt_injection_suspected {
+                let s = tri
+                    .row
+                    .short_summary
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("Priority 0: {a}:{c} must have a non-empty short_summary"));
+                assert!(!s.trim().is_empty(), "Priority 0: empty short_summary on {a}:{c}");
                 assert!(!s.starts_with("This email"), "no filler in short_summary on {a}:{c}");
+                assert!(!s.contains("No preview text"), "no generic placeholder on {a}:{c}");
                 assert!(s.chars().count() <= SHORT_SUMMARY_MAX_CHARS);
             }
             match tri.row.row_actions.len() {
@@ -2487,6 +2955,48 @@ mod tests {
         // Verify short human note (<300 chars) skips summary-first
         let lunch = st.thread_triage("work", "t0002").expect("lunch").expect("some");
         assert_eq!(lunch.summary.expect("sum").eligibility, SummaryEligibility::Skip);
+
+        // Verify Waiting on overdue showcase threads carry waiting_overdue = true & 1-click "Follow up" pill.
+        for (acct, id) in [
+            ("personal", "aplos-tokyo-hotel"),
+            ("work", "aplos-vendor-credits"),
+            ("studio", "aplos-sow-brandt"),
+        ] {
+            let tri = st.thread_triage(acct, id).expect("waiting").expect("some");
+            assert_eq!(tri.row.section, Some(HomeSection::WaitingOn));
+            assert!(tri.row.awaiting_reply);
+            assert!(tri.row.waiting_overdue, "{acct}:{id} must be waiting_overdue");
+            assert_eq!(tri.row.row_actions.len(), 1);
+            assert_eq!(tri.row.row_actions[0].kind, ActionKind::AiDraftReply);
+            assert_eq!(tri.row.row_actions[0].label, "Follow up");
+        }
+
+        // Verify demo Recent chats (5 multi-turn chats with assistant previews) & Last searched (5 real threads).
+        let chats = st.list_chat_sessions(20).expect("demo chats");
+        assert_eq!(chats.len(), 5, "expected 5 seeded demo chats");
+        for chat in &chats {
+            assert!(!chat.title.is_empty());
+            assert!(!chat.preview.trim().is_empty(), "chat {} must have assistant preview", chat.id);
+            assert!(chat.message_count >= 2, "chat {} must have >= 2 turns", chat.id);
+        }
+        assert_eq!(st.chat_messages("demo-chat-invoices").expect("msgs").len(), 4);
+
+        let recents = st.list_recent_searches(20).expect("demo recents");
+        assert_eq!(recents.len(), 5, "expected 5 seeded Last searched items");
+        for item in &recents {
+            assert!(!item.sender_name.trim().is_empty());
+            assert!(!item.subject.trim().is_empty());
+            assert!(!item.preview.trim().is_empty());
+            let exists: bool = st
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE a=?1 AND id=?2)",
+                    params![item.thread_key.account, item.thread_key.id],
+                    |r| r.get(0),
+                )
+                .expect("conv exists");
+            assert!(exists, "Last searched item {:?} must point to a real demo thread", item.thread_key);
+        }
 
         // Verify triage_fts is populated and searchable across RAG clusters!
         let tokyo_hits = st.triage_search("Haneda K9M4TX", 10).expect("fts tokyo");

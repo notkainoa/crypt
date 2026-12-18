@@ -1433,3 +1433,327 @@ fn v29_hero_fact_and_due_date_only_persist_round_trip() {
     assert!(row.due_date_only);
     assert_eq!(row.due_date_ms, Some(due_ms));
 }
+
+#[test]
+fn pass3_config_personal_context_scope_and_disabled_accounts() {
+    let (dir, mut st) = open_test_store("pass3-config");
+    let t = now_ms();
+
+    let long_ctx = format!("  {}  ", "x".repeat(4_500));
+    let patched = st
+        .patch_ai_config(
+            &AiConfigPatch {
+                personal_context: Some(long_ctx),
+                catchup_scope: Some(TriageCatchupScope::Last30Days),
+                set_account_enabled: Some(("acct1".into(), false)),
+                ..AiConfigPatch::default()
+            },
+            t,
+        )
+        .unwrap();
+    assert_eq!(patched.personal_context.chars().count(), 4_000);
+    assert_eq!(patched.catchup_scope, TriageCatchupScope::Last30Days);
+    assert!(patched.disabled_accounts.contains("acct1"));
+
+    let view = patched.view(100);
+    assert_eq!(view.personal_context.chars().count(), 4_000);
+    assert_eq!(view.catchup_scope, TriageCatchupScope::Last30Days);
+    assert!(view.disabled_accounts.contains("acct1"));
+
+    // Re-enable acct1 atomically and reopen from disk.
+    st.patch_ai_config(
+        &AiConfigPatch {
+            set_account_enabled: Some(("acct1".into(), true)),
+            catchup_scope: Some(TriageCatchupScope::Last90Days),
+            ..AiConfigPatch::default()
+        },
+        t + 1,
+    )
+    .unwrap();
+    drop(st);
+
+    let reopened = Store::open(dir.path(), true).unwrap();
+    let loaded = reopened.ai_config().unwrap();
+    assert!(!loaded.disabled_accounts.contains("acct1"));
+    assert_eq!(loaded.catchup_scope, TriageCatchupScope::Last90Days);
+    assert_eq!(loaded.personal_context.chars().count(), 4_000);
+}
+
+#[test]
+fn pass3_editable_learned_rules_list_and_delete() {
+    let (_dir, mut st) = open_test_store("pass3-rules");
+    let t = now_ms();
+
+    st.put_sender_rule(&SenderRule {
+        account: "acct1".into(),
+        sender: "memory@example.com".into(),
+        shape: "weekly digest".into(),
+        job: Some(AplosJob::Read),
+        bucket: Some(SidebarBucket::Newsletters),
+        section: None,
+        treatment: Some(Treatment::Full),
+        source: "kind_memory".into(),
+        hits: 5,
+        at_ms: t + 50,
+    })
+    .unwrap();
+    st.put_sender_rule(&SenderRule {
+        account: "acct1".into(),
+        sender: "vip@example.com".into(),
+        shape: String::new(),
+        job: None,
+        bucket: Some(SidebarBucket::Home),
+        section: Some(HomeSection::NeedsYou),
+        treatment: None,
+        source: "user".into(),
+        hits: 2,
+        at_ms: t + 10,
+    })
+    .unwrap();
+    st.put_sender_rule(&SenderRule {
+        account: "acct1".into(),
+        sender: "receipts@example.com".into(),
+        shape: "order #N".into(),
+        job: None,
+        bucket: Some(SidebarBucket::ReceiptsRecords),
+        section: Some(HomeSection::Updates), // non-Home clears section in view
+        treatment: None,
+        source: "user".into(),
+        hits: 9,
+        at_ms: t + 30,
+    })
+    .unwrap();
+
+    // User rules come first (newest first), then kind_memory rules.
+    let rules = st.list_triage_sender_rules().unwrap();
+    assert_eq!(rules.len(), 3);
+    assert_eq!(rules[0].sender, "receipts@example.com");
+    assert_eq!(rules[0].source, "user");
+    assert_eq!(rules[0].bucket, SidebarBucket::ReceiptsRecords);
+    assert_eq!(rules[0].section, None);
+    assert_eq!(rules[0].hits, 9);
+    assert_eq!(rules[1].sender, "vip@example.com");
+    assert_eq!(rules[1].section, Some(HomeSection::NeedsYou));
+    assert_eq!(rules[2].sender, "memory@example.com");
+    assert_eq!(rules[2].source, "kind_memory");
+
+    // Soft-delete removes it from list and returns false on repeat.
+    assert!(st.delete_triage_sender_rule("acct1", "receipts@example.com", "order #N", t + 100).unwrap());
+    assert!(!st.delete_triage_sender_rule("acct1", "receipts@example.com", "order #N", t + 101).unwrap());
+    let after = st.list_triage_sender_rules().unwrap();
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().all(|r| r.sender != "receipts@example.com"));
+}
+
+#[test]
+fn pass3_scoped_counts_coverage_targets_and_disabled_accounts() {
+    let (_dir, mut st) = open_test_store("pass3-scopes");
+    // Register a second account to test disabled_accounts filtering.
+    st.register(&s::Discovery {
+        account: "acct2".into(),
+        name: "Work".into(),
+        source_kind: "synthetic".into(),
+        identity: s::Actor { name: "Work Owner".into(), endpoint: Some("work@example.test".into()) },
+        mark_hue: 0.2,
+        filing: s::Filing::Labels,
+        capabilities: vec![(s::Feature::Archive, s::Support::Native)],
+        stream: "main".into(),
+        collections: vec![
+            s::Collection { key: "acct2:inbox".into(), name: "Inbox".into(), role: s::Role::Inbox },
+            s::Collection { key: "acct2:all".into(), name: "All Mail".into(), role: s::Role::All },
+        ],
+        label_colors: vec![],
+    })
+    .unwrap();
+
+    let day_ms = 86_400_000_i64;
+    let t = now_ms();
+
+    // acct1 threads across age buckets:
+    // 1. 3d ago, inbox, triaged
+    ingest_mail_at(&mut st, "c-3d-inbox", "e1", "a", "People", true, true, t - 3 * day_ms);
+    st.put_thread_triage(&make_record("c-3d-inbox", AplosJob::Ask), None, t).unwrap();
+    // 2. 5d ago, archived, untriaged (inside 14d!)
+    ingest_mail_at(&mut st, "c-5d-arch", "e2", "b", "Receipts", false, false, t - 5 * day_ms);
+    // 3. 20d ago, inbox, untriaged (active inbox <= 30d -> inside ActiveAnd14Days AND Last30Days!)
+    ingest_mail_at(&mut st, "c-20d-inbox", "e3", "c", "People", true, true, t - 20 * day_ms);
+    // 4. 20d ago, archived, untriaged (NOT in ActiveAnd14Days, YES in Last30Days!)
+    ingest_mail_at(&mut st, "c-20d-arch", "e4", "d", "Receipts", false, false, t - 20 * day_ms);
+    // 5. 60d ago, archived, untriaged (YES in Last90Days!)
+    ingest_mail_at(&mut st, "c-60d-arch", "e5", "e", "Receipts", false, false, t - 60 * day_ms);
+    // 6. 150d ago, archived, untriaged (ONLY in Everything!)
+    ingest_mail_at(&mut st, "c-150d-arch", "e6", "f", "Receipts", false, false, t - 150 * day_ms);
+
+    // acct2 thread: 2d ago, inbox, untriaged
+    st.ingest(
+        "acct2",
+        "main",
+        s::ChangePage {
+            changes: vec![
+                s::Change::Conversation(s::Conversation {
+                    key: "w-2d".into(),
+                    title: "Work thread".into(),
+                    last_ms: t - 2 * day_ms,
+                    category: "People".into(),
+                    team: false,
+                }),
+                s::Change::Entry(s::Entry {
+                    size_estimate: None,
+                    key: "we1".into(),
+                    conversation: "w-2d".into(),
+                    author: s::Actor { name: "Boss".into(), endpoint: Some("boss@work.test".into()) },
+                    to: vec![],
+                    cc: vec![],
+                    date_ms: t - 2 * day_ms,
+                    preview: "Status?".into(),
+                    unread: true,
+                    starred: false,
+                    collections: vec!["acct2:inbox".into(), "acct2:all".into()],
+                    parts: vec![],
+                    quoted: None,
+                    invite: None,
+                }),
+            ],
+            end: s::PageEnd::Complete("1".into()),
+        },
+    )
+    .unwrap();
+
+    // All accounts enabled:
+    let empty = std::collections::BTreeSet::new();
+    let counts = st.triage_scope_counts(&empty, t).unwrap();
+    assert_eq!(counts.active_14d, 4); // c-3d-inbox, c-5d-arch, c-20d-inbox, w-2d
+    assert_eq!(counts.last_30d, 5); // + c-20d-arch
+    assert_eq!(counts.last_90d, 6); // + c-60d-arch
+    assert_eq!(counts.everything, 7); // + c-150d-arch
+    assert_eq!(counts.active_14d_untriaged, 3);
+    assert_eq!(counts.last_30d_untriaged, 4);
+    assert_eq!(counts.last_90d_untriaged, 5);
+    assert_eq!(counts.everything_untriaged, 6);
+    assert!(counts.active_14d <= counts.last_30d);
+    assert!(counts.last_30d <= counts.last_90d);
+    assert!(counts.last_90d <= counts.everything);
+
+    // Disabling acct2 removes w-2d from every scope & target query.
+    let disabled = std::collections::BTreeSet::from(["acct2".to_owned()]);
+    let counts_no_acct2 = st.triage_scope_counts(&disabled, t).unwrap();
+    assert_eq!(counts_no_acct2.active_14d, 3);
+    assert_eq!(counts_no_acct2.last_30d, 4);
+    assert_eq!(counts_no_acct2.last_90d, 5);
+    assert_eq!(counts_no_acct2.everything, 6);
+
+    let cov_30 = st.triage_coverage_for(&disabled, TriageCatchupScope::Last30Days, t).unwrap();
+    assert_eq!(cov_30.total, 4);
+    assert_eq!(cov_30.triaged, 1);
+    assert_eq!(cov_30.untriaged, 3);
+
+    let targets_14 = st
+        .inbox_triage_targets_scoped(TriageRunMode::CatchUp, TriageCatchupScope::ActiveAnd14Days, &disabled, t, None)
+        .unwrap();
+    let ids_14: Vec<&str> = targets_14.iter().map(|(_, id)| id.as_str()).collect();
+    assert_eq!(ids_14, vec!["c-5d-arch", "c-20d-inbox"]);
+
+    let targets_all = st
+        .inbox_triage_targets_scoped(TriageRunMode::RetriageAll, TriageCatchupScope::Everything, &disabled, t, None)
+        .unwrap();
+    assert_eq!(targets_all.len(), 6);
+    assert!(targets_all.iter().all(|(a, _)| a == "acct1"));
+}
+
+#[test]
+fn pass3_chat_preview_recent_searches_and_clear_waiting_on_on_reply() {
+    let (dir, mut st) = open_test_store("pass3-chat-recent-waiting");
+    let t = now_ms();
+
+    // 1. Chat preview prefers latest non-empty assistant answer, flattened & capped <= 140 chars.
+    st.create_chat_session("s-prev", "Long answer", &AiChatScope::AllMail, t).unwrap();
+    st.put_chat_message(&AiChatMessage {
+        id: "m1".into(),
+        session_id: "s-prev".into(),
+        role: AiChatRole::User,
+        text: "Summarize everything".into(),
+        created_ms: t + 1,
+        ..AiChatMessage::default()
+    })
+    .unwrap();
+    st.put_chat_message(&AiChatMessage {
+        id: "m2".into(),
+        session_id: "s-prev".into(),
+        role: AiChatRole::Assistant,
+        text: format!("Line one\n\nLine two {}", "word ".repeat(40)),
+        created_ms: t + 2,
+        ..AiChatMessage::default()
+    })
+    .unwrap();
+    // Even if a user sends a follow-up before the next assistant reply arrives, preview keeps latest assistant answer.
+    st.put_chat_message(&AiChatMessage {
+        id: "m3".into(),
+        session_id: "s-prev".into(),
+        role: AiChatRole::User,
+        text: "Wait, what about Tuesday?".into(),
+        created_ms: t + 3,
+        ..AiChatMessage::default()
+    })
+    .unwrap();
+
+    let sessions = st.list_chat_sessions(10).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].preview.starts_with("Line one Line two"));
+    assert!(!sessions[0].preview.contains('\n'));
+    assert!(sessions[0].preview.chars().count() <= 140);
+    assert!(sessions[0].preview.ends_with('…'));
+
+    // 2. Recent searches deduplicate by thread_key, sort newest first, cap at 12.
+    for i in 0..15 {
+        st.record_recent_search(&RecentSearchItem {
+            thread_key: Key::new("acct1", format!("c-{i}")),
+            sender_name: format!("Sender {i}"),
+            sender_address: Some(format!("s{i}@example.com")),
+            subject: format!("Subject {i}"),
+            preview: format!("Preview {i}"),
+            touched_ms: t + i * 1_000,
+        })
+        .unwrap();
+    }
+    // Re-touch an older item to bump it to #1 without duplicating.
+    st.record_recent_search(&RecentSearchItem {
+        thread_key: Key::new("acct1", "c-5"),
+        sender_name: "Sender 5 updated".into(),
+        sender_address: Some("s5@example.com".into()),
+        subject: "Subject 5".into(),
+        preview: "Preview 5".into(),
+        touched_ms: t + 99_000,
+    })
+    .unwrap();
+
+    let recents = st.list_recent_searches(20).unwrap();
+    assert_eq!(recents.len(), 12);
+    assert_eq!(recents[0].thread_key, Key::new("acct1", "c-5"));
+    assert_eq!(recents[0].sender_name, "Sender 5 updated");
+    assert_eq!(recents[1].thread_key, Key::new("acct1", "c-14"));
+
+    // 3. waiting_overdue persistence & clear_waiting_on_on_reply transition.
+    ingest_mail(&mut st, "c-wait", "e-w1", "elena", "People", true);
+    let mut rec = make_record("c-wait", AplosJob::Ask);
+    rec.section = Some(HomeSection::WaitingOn);
+    rec.awaiting_reply = true;
+    rec.waiting_overdue = true;
+    st.put_thread_triage(&rec, Some(0), t).unwrap();
+
+    assert_eq!(aplos_slots(&dir, "c-wait"), vec![("@home".into(), "waiting_on".into())]);
+    let before = st.thread_triage("acct1", "c-wait").unwrap().unwrap();
+    assert!(before.row.waiting_overdue);
+    assert!(before.row.awaiting_reply);
+
+    // Non-me reply arrives -> clear_waiting_on_on_reply moves it to NeedsYou & marks Stale.
+    assert!(st.clear_waiting_on_on_reply("acct1", "c-wait", t + 500).unwrap());
+    assert_eq!(aplos_slots(&dir, "c-wait"), vec![("@home".into(), "needs_you".into())]);
+    let after = st.thread_triage("acct1", "c-wait").unwrap().unwrap();
+    assert_eq!(after.row.section, Some(HomeSection::NeedsYou));
+    assert!(!after.row.awaiting_reply);
+    assert!(!after.row.waiting_overdue);
+    assert_eq!(after.row.state, TriageState::Stale);
+
+    // Calling again is a no-op (returns false).
+    assert!(!st.clear_waiting_on_on_reply("acct1", "c-wait", t + 600).unwrap());
+}

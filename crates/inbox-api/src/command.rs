@@ -883,7 +883,13 @@ pub enum Command {
     TriageRunInbox {
         #[serde(default)]
         mode: crate::triage::TriageRunMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<crate::triage::TriageCatchupScope>,
     },
+    /// Learned and user-saved sender routing rules, newest/user first. Answers `TriageRules`.
+    TriageListRules,
+    /// Soft-delete a learned or user-saved sender routing rule. Answers `Configured`.
+    TriageDeleteRule { account: String, sender: String, shape: String },
     /// Triage these conversations again (at most `MAX_RETRIAGE_KEYS`); `force` even when nothing
     /// changed since the last decision. Answers `Configured` at once; rows follow.
     TriageRetriage { thread_keys: Vec<Key>, force: bool },
@@ -911,9 +917,26 @@ pub enum Command {
     /// Write a reply to a conversation's newest message in the person's voice; never sends or
     /// saves. Answers `AiDraft`.
     AiDraftReply { thread_key: Key, instruction: Option<String>, tone: Option<String> },
+    /// Expand brief user notes into a ready-to-send email draft; never sends or saves.
+    /// Answers `AiDraft`.
+    AiComposeFromNotes {
+        #[serde(default)]
+        thread_key: Option<Key>,
+        notes: String,
+        #[serde(default)]
+        tone: crate::triage::DraftTone,
+        #[serde(default)]
+        subject: Option<String>,
+        #[serde(default)]
+        recipient: Option<String>,
+    },
     /// The unified sidebar's live search: mail search plus the AI summaries' index, best first,
     /// a local read (under 10 ms). Answers `SearchPage`.
     AiUnifiedSearch { query: String, limit: usize },
+    /// Persisted `Last searched` threads for the Search/Ask sidebar. Answers `AiRecentSearches`.
+    AiRecentSearches,
+    /// Record a searched/opened thread in the persisted `Last searched` list. Answers `Configured`.
+    AiRecordRecentSearch(crate::triage::RecentSearchItem),
 }
 
 fn default_rec_limit() -> usize {
@@ -1100,6 +1123,8 @@ impl Command {
             | Self::AiConfigGet
             | Self::TriageStatus
             | Self::TriageRunInbox { .. }
+            | Self::TriageListRules
+            | Self::TriageDeleteRule { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
             | Self::TriageRecordSignal { .. }
@@ -1111,7 +1136,10 @@ impl Command {
             | Self::AiChatLoad { .. }
             | Self::AiChatDelete { .. }
             | Self::AiDraftReply { .. }
-            | Self::AiUnifiedSearch { .. } => false,
+            | Self::AiComposeFromNotes { .. }
+            | Self::AiUnifiedSearch { .. }
+            | Self::AiRecentSearches
+            | Self::AiRecordRecentSearch(_) => false,
         }
     }
     /// Whether it may be asked of any server, any number of times: what it names is the same on
@@ -1302,7 +1330,8 @@ impl Command {
             | Self::AiChatSessions
             | Self::AiChatLoad { .. }
             | Self::AiChatDelete { .. }
-            | Self::AiUnifiedSearch { .. } => true,
+            | Self::AiUnifiedSearch { .. }
+            | Self::AiRecentSearches => true,
             // This Mac's settings, a spend, a learning signal counted once, a model's answer.
             Self::AiConfigSet(_)
             | Self::AiKeySet { .. }
@@ -1310,12 +1339,16 @@ impl Command {
             | Self::AiTestProvider { .. }
             | Self::AiFetchModels { .. }
             | Self::TriageRunInbox { .. }
+            | Self::TriageListRules
+            | Self::TriageDeleteRule { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
             | Self::TriageRecordSignal { .. }
             | Self::AiChatSend(_)
             | Self::AiChatCancel { .. }
-            | Self::AiDraftReply { .. } => false,
+            | Self::AiDraftReply { .. }
+            | Self::AiComposeFromNotes { .. }
+            | Self::AiRecordRecentSearch(_) => false,
         }
     }
     /// Whether it carries a number only one server knows: a revision, a list's cursor, an op, a send,
@@ -1501,6 +1534,8 @@ impl Command {
             | Self::AiFetchModels { .. }
             | Self::TriageStatus
             | Self::TriageRunInbox { .. }
+            | Self::TriageListRules
+            | Self::TriageDeleteRule { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
             | Self::TriageRecordSignal { .. }
@@ -1511,7 +1546,10 @@ impl Command {
             | Self::AiChatLoad { .. }
             | Self::AiChatDelete { .. }
             | Self::AiDraftReply { .. }
-            | Self::AiUnifiedSearch { .. } => false,
+            | Self::AiComposeFromNotes { .. }
+            | Self::AiUnifiedSearch { .. }
+            | Self::AiRecentSearches
+            | Self::AiRecordRecentSearch(_) => false,
         }
     }
     /// Interactive foreground UI read (non-passive list view or user-initiated reader/body):
@@ -1563,7 +1601,9 @@ impl Command {
             | Self::WatchedThreads
             | Self::Snoozes(_)
             | Self::NewMail { for_notification: false, .. }
+            | Self::TriageListRules
             | Self::AiUnifiedSearch { .. }
+            | Self::AiRecentSearches
         ) || matches!(self, Self::Know(k) if k.is_read())
     }
 }

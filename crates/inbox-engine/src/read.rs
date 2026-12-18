@@ -408,6 +408,12 @@ pub(super) fn run(
                     Command::AiUnifiedSearch { query, limit } => {
                         Answer::SearchPage(list::unified_search(st, &mut snaps, &mut people, &query, limit, LocalClock::now(), rev)?)
                     }
+                    Command::TriageListRules => {
+                        Answer::TriageRules(st.list_triage_sender_rules()?)
+                    }
+                    Command::AiRecentSearches => {
+                        Answer::AiRecentSearches(st.list_recent_searches(12)?)
+                    }
                     Command::Files { text, scope, conversation, after, limit } => {
                         if text.len() > 1024 {
                             return Err(Fault::Invalid);

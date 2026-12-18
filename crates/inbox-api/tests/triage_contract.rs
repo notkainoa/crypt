@@ -453,6 +453,7 @@ fn thread_triage_row_and_full_normalization_limits_and_injection_scrub() {
         due_date_ms: Some(1_760_000_000_000),
         due_date_only: false,
         awaiting_reply: false,
+        waiting_overdue: false,
         row_actions: vec![
             executed,
             dismissed,
@@ -686,8 +687,20 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         daily_token_cap: 250_000,
         daily_tokens_used: 12_345,
         key_source: KeySource::Keychain,
+        personal_context: "I lead engineering at Fieldnote.".into(),
+        catchup_scope: TriageCatchupScope::Last30Days,
+        disabled_accounts: std::collections::BTreeSet::from(["acct-archive".to_owned()]),
     };
     assert_eq!(round_trip(&custom_cfg), custom_cfg);
+
+    // Backwards-compatible deserialization of older AiConfigView JSON without Pass 3 fields.
+    let legacy_cfg: AiConfigView = serde_json::from_str(
+        r#"{"provider":"gemini","triage_model":"gemini-2.5-flash","chat_model":"gemini-2.5-pro","auto_triage":true,"daily_token_cap":150000,"daily_tokens_used":0,"key_source":"none"}"#,
+    )
+    .expect("legacy AiConfigView deserializes");
+    assert_eq!(legacy_cfg.personal_context, "");
+    assert_eq!(legacy_cfg.catchup_scope, TriageCatchupScope::ActiveAnd14Days);
+    assert!(legacy_cfg.disabled_accounts.is_empty());
 
     for ks in [KeySource::None, KeySource::Env, KeySource::Keychain] {
         assert_eq!(round_trip(&ks), ks);
@@ -706,6 +719,9 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         clear_custom_base_url: true,
         auto_triage: Some(true),
         daily_token_cap: Some(300_000),
+        personal_context: Some("Prefer concise replies.".into()),
+        catchup_scope: Some(TriageCatchupScope::Last90Days),
+        set_account_enabled: Some(("work".into(), false)),
     };
     assert_eq!(round_trip(&patch), patch);
 
@@ -736,8 +752,20 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         in_flight_total: 20,
         last_run_summary: Some("Triaged 18 threads".into()),
         reason: None,
+        scope_counts: TriageScopeCounts {
+            active_14d: 25,
+            last_30d: 40,
+            last_90d: 90,
+            everything: 250,
+            active_14d_untriaged: 4,
+            last_30d_untriaged: 8,
+            last_90d_untriaged: 12,
+            everything_untriaged: 20,
+        },
     };
     assert_eq!(round_trip(&status), status);
+    assert_eq!(status.scope_counts.total_for(TriageCatchupScope::ActiveAnd14Days), 25);
+    assert_eq!(status.scope_counts.untriaged_for(TriageCatchupScope::Everything), 20);
 
     // Backwards-compatible deserialization of older TriageStatus JSON without new fields.
     let legacy_status: TriageStatus = serde_json::from_str(
@@ -1027,6 +1055,16 @@ fn server_message_unknown_forward_compat_and_aplos_wire_frames() {
             demo: true,
             summary: Some("Caught up 5 threads".into()),
         }),
+        Answer::TriageRules(vec![TriageSenderRuleView {
+            account: "acct1".into(),
+            sender: "news@example.com".into(),
+            shape: String::new(),
+            bucket: SidebarBucket::Newsletters,
+            section: None,
+            source: "user".into(),
+            hits: 4,
+            updated_ms: 1_760_000_000_000,
+        }]),
         Answer::AiChatStarted(AiChatStarted { run_id: "r1".into(), session_id: "s1".into() }),
         Answer::AiChatSessions(vec![AiChatSession {
             id: "s1".into(),
@@ -1041,6 +1079,14 @@ fn server_message_unknown_forward_compat_and_aplos_wire_frames() {
             ..AiChatMessage::default()
         }]),
         Answer::AiDraft(AiDraft { text: "Sure!".into(), model: None, problem: None }),
+        Answer::AiRecentSearches(vec![RecentSearchItem {
+            thread_key: Key::new("acct1", "c1"),
+            sender_name: "Priya".into(),
+            sender_address: Some("priya@fieldnote.example".into()),
+            subject: "Q3 Budget".into(),
+            preview: "Option B approved".into(),
+            touched_ms: 1_760_000_000_000,
+        }]),
         Answer::SearchPage(SearchPage {
             revision: 1,
             top: 0,
@@ -1127,7 +1173,31 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
         ("TriageStatus", Command::TriageStatus, false, true, false, false, false, false),
         (
             "TriageRunInbox",
-            Command::TriageRunInbox { mode: TriageRunMode::CatchUp },
+            Command::TriageRunInbox { mode: TriageRunMode::CatchUp, scope: Some(TriageCatchupScope::Last30Days) },
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "TriageListRules",
+            Command::TriageListRules,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            "TriageDeleteRule",
+            Command::TriageDeleteRule {
+                account: "acct1".into(),
+                sender: "news@example.com".into(),
+                shape: String::new(),
+            },
             false,
             false,
             false,
@@ -1239,9 +1309,25 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
         (
             "AiDraftReply",
             Command::AiDraftReply {
-                thread_key: key,
+                thread_key: key.clone(),
                 instruction: Some("Keep it brief".into()),
                 tone: Some("warm".into()),
+            },
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "AiComposeFromNotes",
+            Command::AiComposeFromNotes {
+                thread_key: Some(key.clone()),
+                notes: "confirm Tuesday 2pm and ask for agenda".into(),
+                tone: DraftTone::Concise,
+                subject: Some("Tuesday sync".into()),
+                recipient: Some("priya@fieldnote.example".into()),
             },
             false,
             false,
@@ -1260,9 +1346,36 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
             true,
             false,
         ),
+        (
+            "AiRecentSearches",
+            Command::AiRecentSearches,
+            false,
+            true,
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            "AiRecordRecentSearch",
+            Command::AiRecordRecentSearch(RecentSearchItem {
+                thread_key: key,
+                sender_name: "Priya".into(),
+                sender_address: Some("priya@fieldnote.example".into()),
+                subject: "Q3 Budget".into(),
+                preview: "Option B approved".into(),
+                touched_ms: 1_760_000_000_000,
+            }),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
     ];
 
-    assert_eq!(table.len(), 21, "all 21 Aplos commands accounted for");
+    assert_eq!(table.len(), 26, "all 26 Aplos commands accounted for");
 
     for (name, cmd, local_only, portable, server_scoped, is_read, is_ui_read, agent_forbidden) in table {
         assert_eq!(cmd.local_only(), local_only, "{name}.local_only()");
@@ -1352,4 +1465,93 @@ fn ai_provider_model_validation_and_legacy_proposal_compat() {
             assert!(!p.model_matches(injected), "{p:?} must reject {injected:?}");
         }
     }
+}
+
+#[test]
+fn pass3_catchup_scope_rules_draft_tone_recent_search_and_waiting_overdue() {
+    // TriageCatchupScope days, labels, defaults, and serde round-trip.
+    assert_eq!(TriageCatchupScope::default(), TriageCatchupScope::ActiveAnd14Days);
+    let scopes = [
+        (TriageCatchupScope::ActiveAnd14Days, "active_and14_days", Some(14), "Active inbox & last 14 days"),
+        (TriageCatchupScope::Last30Days, "last30_days", Some(30), "Last 30 days"),
+        (TriageCatchupScope::Last90Days, "last90_days", Some(90), "Last 90 days"),
+        (TriageCatchupScope::Everything, "everything", None, "Everything"),
+    ];
+    assert_eq!(TriageCatchupScope::ALL.len(), scopes.len());
+    for (scope, wire, days, label) in scopes {
+        assert_eq!(scope.days(), days);
+        assert_eq!(scope.label(), label);
+        assert_eq!(serde_json::to_string(&scope).unwrap(), format!("\"{wire}\""));
+        assert_eq!(round_trip(&scope), scope);
+    }
+
+    // Legacy TriageRunInbox JSON without `scope` deserializes with `scope: None`.
+    let legacy_run: Command = serde_json::from_str(r#"{"TriageRunInbox":{"mode":"catch_up"}}"#).unwrap();
+    assert!(matches!(legacy_run, Command::TriageRunInbox { mode: TriageRunMode::CatchUp, scope: None }));
+
+    // DraftTone slugs, aliases, labels, and round-trip.
+    assert_eq!(DraftTone::default(), DraftTone::Natural);
+    for (tone, slug, label) in [
+        (DraftTone::Natural, "natural", "Natural"),
+        (DraftTone::Concise, "concise", "Concise"),
+        (DraftTone::Warm, "warm", "Warm"),
+        (DraftTone::Direct, "direct", "Direct"),
+        (DraftTone::Formal, "formal", "Formal"),
+    ] {
+        assert_eq!(tone.slug(), slug);
+        assert_eq!(tone.label(), label);
+        assert_eq!(DraftTone::from_slug(slug), Some(tone));
+        assert_eq!(serde_json::to_string(&tone).unwrap(), format!("\"{slug}\""));
+        assert_eq!(round_trip(&tone), tone);
+    }
+    assert_eq!(DraftTone::from_slug("brief"), Some(DraftTone::Concise));
+    assert_eq!(DraftTone::from_option(None), DraftTone::Natural);
+
+    // TriageSenderRuleView & RecentSearchItem round-trips.
+    let rule = TriageSenderRuleView {
+        account: "work".into(),
+        sender: "billing@stratuscloud.example".into(),
+        shape: "invoice #N".into(),
+        bucket: SidebarBucket::ReceiptsRecords,
+        section: None,
+        source: "user".into(),
+        hits: 7,
+        updated_ms: 1_760_000_000_000,
+    };
+    assert_eq!(round_trip(&rule), rule);
+
+    let recent = RecentSearchItem {
+        thread_key: Key::new("work", "aplos-stratus-invoice"),
+        sender_name: "Stratus Cloud Billing".into(),
+        sender_address: Some("billing@stratuscloud.example".into()),
+        subject: "Unpaid invoice #INV-2026-0941".into(),
+        preview: "Unpaid Stratus Cloud invoice #INV-2026-0941 for $3,420.00 is due in 3 days.".into(),
+        touched_ms: 1_760_000_000_000,
+    };
+    assert_eq!(round_trip(&recent), recent);
+
+    // waiting_overdue is preserved in Home::WaitingOn and cleared elsewhere on normalize().
+    let overdue = ThreadTriageRow {
+        job: AplosJob::Ask,
+        bucket: SidebarBucket::Home,
+        section: Some(HomeSection::WaitingOn),
+        awaiting_reply: true,
+        waiting_overdue: true,
+        ..ThreadTriageRow::default()
+    }
+    .normalized();
+    assert!(overdue.waiting_overdue);
+    let json = serde_json::to_string(&overdue).unwrap();
+    assert!(json.contains(r#""waiting_overdue":true"#));
+    assert_eq!(round_trip(&overdue), overdue);
+
+    let moved = ThreadTriageRow {
+        section: Some(HomeSection::NeedsYou),
+        waiting_overdue: true,
+        ..overdue
+    }
+    .normalized();
+    assert!(!moved.waiting_overdue);
+    let moved_json = serde_json::to_string(&moved).unwrap();
+    assert!(!moved_json.contains("waiting_overdue"));
 }

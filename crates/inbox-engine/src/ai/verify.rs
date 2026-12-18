@@ -319,6 +319,7 @@ pub fn apply_injection_fallback(mut heuristic_record: TriageRecord) -> TriageRec
     heuristic_record.prompt_injection_suspected = true;
     heuristic_record.short_summary = None;
     heuristic_record.summary = None;
+    heuristic_record.waiting_overdue = false;
     heuristic_record.row_actions.clear();
     heuristic_record.reader_actions.clear();
     heuristic_record.quick_replies.clear();
@@ -957,11 +958,13 @@ pub fn sanitize_row_actions(
             | ActionKind::RsvpDecline
             | ActionKind::AllowSender
             | ActionKind::BlockSender => true,
+            // Overdue Waiting-on 1-click "Follow up" pill is allowed on Home rows; generic
+            // "Draft reply" remains reader-only for calm row restraint.
+            ActionKind::AiDraftReply => a.label == "Follow up",
             // Explicitly banned on rows (Wave 4D §6.4):
             ActionKind::Archive
             | ActionKind::Snooze
             | ActionKind::QuickReply
-            | ActionKind::AiDraftReply
             | ActionKind::ReplyAll
             | ActionKind::Unsubscribe
             | ActionKind::ViewAttachment

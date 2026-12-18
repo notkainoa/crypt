@@ -21,12 +21,22 @@ use crate::{Error, Result, Store};
 use inbox_api::triage::*;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// History rows kept per conversation (undo, evals).
 const HISTORY_KEEP: i64 = 5;
 /// A learning signal repeated this many times for one sender offers a permanent rule.
 pub const LEARNING_OFFER_AT: u32 = 3;
+/// Maximum characters persisted for `StoredAiConfig.personal_context`.
+pub const PERSONAL_CONTEXT_MAX_CHARS: usize = 4_000;
+/// Maximum characters for a single-line chat session preview.
+const CHAT_PREVIEW_MAX_CHARS: usize = 140;
+/// Maximum entries kept in persisted `Last searched` history.
+const RECENT_SEARCHES_LIMIT: usize = 12;
+const AI_CONFIG_ROW_ID: i64 = 1;
+const RECENT_SEARCHES_ROW_ID: i64 = 2;
+const DAY_MS: i64 = 86_400_000;
+const ACTIVE_INBOX_DAYS: i64 = 30;
 
 /// What a triage writer commits for one conversation (the engine's triage pipeline, or the
 /// demo seed). Lists longer than their limits are cut when written.
@@ -46,6 +56,7 @@ pub struct TriageRecord {
     pub due_date_ms: Option<i64>,
     pub due_date_only: bool,
     pub awaiting_reply: bool,
+    pub waiting_overdue: bool,
     pub why: Option<String>,
     pub prompt_injection_suspected: bool,
     pub model: Option<String>,
@@ -121,6 +132,15 @@ pub struct StoredAiConfig {
     /// Per provider slug: last chosen triage and chat models, preserved across provider switches.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub provider_models: std::collections::BTreeMap<String, StoredProviderModels>,
+    /// User-authored personal context injected into prompts (trimmed, capped at 4,000 chars).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub personal_context: String,
+    /// Saved default catch-up scope for inbox triage runs.
+    #[serde(default)]
+    pub catchup_scope: TriageCatchupScope,
+    /// Account ids with AI triage disabled.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_accounts: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +161,9 @@ impl Default for StoredAiConfig {
             daily_token_cap: v.daily_token_cap,
             keys: Default::default(),
             provider_models: Default::default(),
+            personal_context: v.personal_context,
+            catchup_scope: v.catchup_scope,
+            disabled_accounts: v.disabled_accounts,
         }
     }
 }
@@ -157,6 +180,9 @@ impl StoredAiConfig {
             daily_token_cap: self.daily_token_cap,
             daily_tokens_used,
             key_source: self.keys.get(self.provider.slug()).map_or(KeySource::None, |k| k.source),
+            personal_context: self.personal_context.clone(),
+            catchup_scope: self.catchup_scope,
+            disabled_accounts: self.disabled_accounts.clone(),
         }
     }
 
@@ -221,6 +247,22 @@ impl StoredAiConfig {
         if let Some(cap) = p.daily_token_cap {
             self.daily_token_cap = cap;
         }
+        if let Some(ctx) = &p.personal_context {
+            self.personal_context = ctx.trim().chars().take(PERSONAL_CONTEXT_MAX_CHARS).collect();
+        }
+        if let Some(scope) = p.catchup_scope {
+            self.catchup_scope = scope;
+        }
+        if let Some((acct, enabled)) = &p.set_account_enabled {
+            let acct = acct.trim();
+            if !acct.is_empty() {
+                if *enabled {
+                    self.disabled_accounts.remove(acct);
+                } else {
+                    self.disabled_accounts.insert(acct.to_owned());
+                }
+            }
+        }
     }
 }
 
@@ -255,6 +297,42 @@ const INBOX_CONVS_FALLBACK_CTE: &str = "WITH inbox_convs(a, id, sort_ms) AS (
           JOIN memberships m ON (m.a, m.entry) = (e.a, e.id)
           JOIN collections b ON (b.a, b.id) = (m.a, m.box)
           WHERE e.a = c.a AND e.conversation = c.id AND b.role = 'inbox'
+            AND NOT EXISTS(
+                SELECT 1 FROM memberships m2
+                JOIN collections b2 ON (b2.a, b2.id) = (m2.a, m2.box)
+                WHERE (m2.a, m2.entry) = (e.a, e.id) AND b2.role IN ('junk', 'trash')
+            )
+      )
+)";
+
+const LIVE_CONVS_SLOT_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox) AS (
+    SELECT s.a, s.id, s.date,
+           EXISTS(SELECT 1 FROM scope_slot i WHERE i.scope = '@inboxes' AND i.a = s.a AND i.id = s.id)
+    FROM scope_slot s
+    WHERE s.scope = '@live'
+      AND s.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+      AND s.a NOT IN (SELECT value FROM json_each(?1))
+)";
+
+const LIVE_CONVS_FALLBACK_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox) AS (
+    SELECT c.a, c.id, c.last_ms,
+           EXISTS(
+               SELECT 1 FROM entries e
+               JOIN memberships m ON (m.a, m.entry) = (e.a, e.id)
+               JOIN collections b ON (b.a, b.id) = (m.a, m.box)
+               WHERE e.a = c.a AND e.conversation = c.id AND b.role = 'inbox'
+                 AND NOT EXISTS(
+                     SELECT 1 FROM memberships m2
+                     JOIN collections b2 ON (b2.a, b2.id) = (m2.a, m2.box)
+                     WHERE (m2.a, m2.entry) = (e.a, e.id) AND b2.role IN ('junk', 'trash')
+                 )
+           )
+    FROM conversations c
+    WHERE c.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+      AND c.a NOT IN (SELECT value FROM json_each(?1))
+      AND EXISTS(
+          SELECT 1 FROM entries e
+          WHERE e.a = c.a AND e.conversation = c.id
             AND NOT EXISTS(
                 SELECT 1 FROM memberships m2
                 JOIN collections b2 ON (b2.a, b2.id) = (m2.a, m2.box)
@@ -315,6 +393,8 @@ struct Detail {
     reader_actions: Vec<SuggestedAction>,
     #[serde(default)]
     quick_replies: Vec<SuggestedAction>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    waiting_overdue: bool,
 }
 
 impl TriageRecord {
@@ -350,7 +430,14 @@ impl TriageRecord {
         reader_actions.truncate(MAX_READER_ACTIONS);
         let mut quick_replies = self.quick_replies.clone();
         quick_replies.truncate(MAX_QUICK_REPLIES);
-        serde_json::to_string(&Detail { v: 1, summary: self.summary.clone(), reader_actions, quick_replies }).unwrap_or_default()
+        serde_json::to_string(&Detail {
+            v: 1,
+            summary: self.summary.clone(),
+            reader_actions,
+            quick_replies,
+            waiting_overdue: self.waiting_overdue,
+        })
+        .unwrap_or_default()
     }
 
     fn row_actions_json(&self) -> String {
@@ -472,6 +559,56 @@ impl Store {
         }
         tx.commit()?;
         Ok(n)
+    }
+
+    /// When a new non-me message arrives on a conversation currently in `HomeSection::WaitingOn`,
+    /// transition it out of `WaitingOn` into `HomeSection::NeedsYou`, clear `awaiting_reply` and
+    /// `waiting_overdue`, and mark it `Stale` for fresh triage. Answers whether anything changed.
+    pub fn clear_waiting_on_on_reply(&mut self, account: &str, conversation: &str, now_ms: i64) -> Result<bool> {
+        if !self.has_table("thread_triage")? {
+            return Ok(false);
+        }
+        let tx = self.db.transaction()?;
+        let mut changed = false;
+
+        let over_changed = tx.execute(
+            "UPDATE triage_overrides SET section='needs_you',revision=revision+1,at_ms=?3
+             WHERE a=?1 AND conversation=?2 AND deleted=0 AND section='waiting_on'",
+            params![account, conversation, now_ms],
+        )?;
+        if over_changed > 0 {
+            changed = true;
+        }
+
+        if let Some(mut rec) = read_record(&tx, account, conversation)?
+            && (rec.section == Some(HomeSection::WaitingOn) || rec.awaiting_reply || rec.waiting_overdue)
+        {
+            if rec.bucket == SidebarBucket::Home && rec.section == Some(HomeSection::WaitingOn) {
+                rec.section = Some(HomeSection::NeedsYou);
+            }
+            rec.awaiting_reply = false;
+            rec.waiting_overdue = false;
+            rec.state = TriageState::Stale;
+            rec.decided_from_entry = None;
+            put_record(&tx, &rec, None, now_ms)?;
+            changed = true;
+        }
+
+        if changed {
+            tx.execute(
+                "DELETE FROM ai_thread_held WHERE a=?1 AND conversation=?2 AND dest='waiting_on'",
+                params![account, conversation],
+            )?;
+            if self.indexed {
+                tx.execute(
+                    "INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)",
+                    params![account, conversation],
+                )?;
+                Self::publish(&tx, false)?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// The newest triage revision committed (0 for none).
@@ -688,6 +825,52 @@ impl Store {
         )? > 0)
     }
 
+    /// List all live (non-deleted) sender rules for Settings → AI, user-saved rules first then
+    /// newest first.
+    pub fn list_triage_sender_rules(&self) -> Result<Vec<TriageSenderRuleView>> {
+        if !self.has_table("triage_sender_rules")? {
+            return Ok(vec![]);
+        }
+        let mut st = self.db.prepare_cached(
+            "SELECT a,sender,shape,bucket,section,source,hits,at_ms
+             FROM triage_sender_rules
+             WHERE deleted=0
+             ORDER BY (source='user') DESC, at_ms DESC, a, sender, shape",
+        )?;
+        Ok(st
+            .query_map([], |r| {
+                let bucket = r
+                    .get::<_, Option<String>>(3)?
+                    .as_deref()
+                    .and_then(SidebarBucket::from_slug)
+                    .unwrap_or(SidebarBucket::Home);
+                let section = if bucket == SidebarBucket::Home {
+                    r.get::<_, Option<String>>(4)?.as_deref().and_then(HomeSection::from_slug)
+                } else {
+                    None
+                };
+                Ok(TriageSenderRuleView {
+                    account: r.get(0)?,
+                    sender: r.get(1)?,
+                    shape: r.get(2)?,
+                    bucket,
+                    section,
+                    source: r.get(5)?,
+                    hits: u32::try_from(r.get::<_, i64>(6)?.max(0)).unwrap_or(u32::MAX),
+                    updated_ms: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Soft-delete one sender rule (`deleted = 1, revision = revision + 1, at_ms = now_ms`).
+    pub fn delete_triage_sender_rule(&mut self, account: &str, sender: &str, shape: &str, now_ms: i64) -> Result<bool> {
+        if !self.has_table("triage_sender_rules")? {
+            return Ok(false);
+        }
+        self.delete_sender_rule(account, sender, shape, now_ms)
+    }
+
     // ----- triage_learning -----
 
     /// Count one learning signal (\"see_full\", \"cleared_unread\") for a conversation's sender.
@@ -764,14 +947,14 @@ impl Store {
         if !self.has_table("ai_provider_config")? {
             return Ok(StoredAiConfig::default());
         }
-        let json: Option<String> = self.db.prepare_cached("SELECT config_json FROM ai_provider_config WHERE id=1")?.query_row([], |r| r.get(0)).optional()?;
+        let json: Option<String> = self.db.prepare_cached("SELECT config_json FROM ai_provider_config WHERE id=?1")?.query_row([AI_CONFIG_ROW_ID], |r| r.get(0)).optional()?;
         Ok(json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
     }
 
     /// Keep the AI settings.
     pub fn put_ai_config(&mut self, config: &StoredAiConfig, now_ms: i64) -> Result<()> {
         let json = serde_json::to_string(config).map_err(|_| Error::Invalid("ai config"))?;
-        self.db.execute("INSERT INTO ai_provider_config(id,config_json,updated_ms) VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json,updated_ms=excluded.updated_ms", params![json, now_ms])?;
+        self.db.execute("INSERT INTO ai_provider_config(id,config_json,updated_ms) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json,updated_ms=excluded.updated_ms", params![AI_CONFIG_ROW_ID, json, now_ms])?;
         Ok(())
     }
 
@@ -896,6 +1079,192 @@ impl Store {
         } else {
             Ok(INBOX_CONVS_FALLBACK_CTE)
         }
+    }
+
+    fn live_convs_cte(&self) -> Result<&'static str> {
+        if self.has_table("scope_slot")? {
+            Ok(LIVE_CONVS_SLOT_CTE)
+        } else {
+            Ok(LIVE_CONVS_FALLBACK_CTE)
+        }
+    }
+
+    /// Live conversation counts (total and untriaged) across all four catch-up scopes,
+    /// excluding disabled accounts. Guaranteed monotonic:
+    /// `active_14d <= last_30d <= last_90d <= everything`.
+    pub fn triage_scope_counts(&self, disabled_accounts: &BTreeSet<String>, now_ms: i64) -> Result<TriageScopeCounts> {
+        let cte = self.live_convs_cte()?;
+        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+        let cutoff_14d = now_ms.saturating_sub(14 * DAY_MS);
+        let cutoff_30d = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
+        let cutoff_90d = now_ms.saturating_sub(90 * DAY_MS);
+
+        if !self.has_table("thread_triage")? {
+            let sql = format!(
+                "{cte}
+                 SELECT
+                   coalesce(sum(CASE WHEN (in_inbox = 1 AND sort_ms >= ?3) OR sort_ms >= ?2 THEN 1 ELSE 0 END), 0),
+                   coalesce(sum(CASE WHEN sort_ms >= ?3 THEN 1 ELSE 0 END), 0),
+                   coalesce(sum(CASE WHEN sort_ms >= ?4 THEN 1 ELSE 0 END), 0),
+                   count(*)
+                 FROM live_convs"
+            );
+            let (a14, l30, l90, all): (i64, i64, i64, i64) = self
+                .db
+                .prepare_cached(&sql)?
+                .query_row(params![disabled_json, cutoff_14d, cutoff_30d, cutoff_90d], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+            let (a14, l30, l90, all) = (a14.max(0) as u64, l30.max(0) as u64, l90.max(0) as u64, all.max(0) as u64);
+            return Ok(TriageScopeCounts {
+                active_14d: a14,
+                last_30d: l30,
+                last_90d: l90,
+                everything: all,
+                active_14d_untriaged: a14,
+                last_30d_untriaged: l30,
+                last_90d_untriaged: l90,
+                everything_untriaged: all,
+            });
+        }
+
+        let sql = format!(
+            "{cte}
+             SELECT
+               coalesce(sum(CASE WHEN (lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2 THEN 1 ELSE 0 END), 0),
+               coalesce(sum(CASE WHEN lc.sort_ms >= ?3 THEN 1 ELSE 0 END), 0),
+               coalesce(sum(CASE WHEN lc.sort_ms >= ?4 THEN 1 ELSE 0 END), 0),
+               count(*),
+               coalesce(sum(CASE WHEN ((lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2) AND (t.conversation IS NULL OR t.state NOT IN ('ready','seeded','done')) THEN 1 ELSE 0 END), 0),
+               coalesce(sum(CASE WHEN lc.sort_ms >= ?3 AND (t.conversation IS NULL OR t.state NOT IN ('ready','seeded','done')) THEN 1 ELSE 0 END), 0),
+               coalesce(sum(CASE WHEN lc.sort_ms >= ?4 AND (t.conversation IS NULL OR t.state NOT IN ('ready','seeded','done')) THEN 1 ELSE 0 END), 0),
+               coalesce(sum(CASE WHEN t.conversation IS NULL OR t.state NOT IN ('ready','seeded','done') THEN 1 ELSE 0 END), 0)
+             FROM live_convs lc
+             LEFT JOIN thread_triage t ON (t.a, t.conversation) = (lc.a, lc.id)"
+        );
+        let row: (i64, i64, i64, i64, i64, i64, i64, i64) = self
+            .db
+            .prepare_cached(&sql)?
+            .query_row(params![disabled_json, cutoff_14d, cutoff_30d, cutoff_90d], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            })?;
+        Ok(TriageScopeCounts {
+            active_14d: row.0.max(0) as u64,
+            last_30d: row.1.max(0) as u64,
+            last_90d: row.2.max(0) as u64,
+            everything: row.3.max(0) as u64,
+            active_14d_untriaged: row.4.max(0) as u64,
+            last_30d_untriaged: row.5.max(0) as u64,
+            last_90d_untriaged: row.6.max(0) as u64,
+            everything_untriaged: row.7.max(0) as u64,
+        })
+    }
+
+    /// Triage coverage for a specific catch-up scope, excluding `disabled_accounts`.
+    pub fn triage_coverage_for(
+        &self,
+        disabled_accounts: &BTreeSet<String>,
+        scope: TriageCatchupScope,
+        now_ms: i64,
+    ) -> Result<TriageCoverage> {
+        let cte = self.live_convs_cte()?;
+        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
+        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
+        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+        let scope_where = "((?4 = 1 AND lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2)";
+        if !self.has_table("thread_triage")? {
+            let sql = format!("{cte} SELECT count(*) FROM live_convs lc WHERE {scope_where}");
+            let total: i64 = self
+                .db
+                .prepare_cached(&sql)?
+                .query_row(params![disabled_json, scope_cutoff, active_cutoff, include_active], |r| r.get(0))?;
+            let total = total.max(0) as u64;
+            return Ok(TriageCoverage { total, triaged: 0, untriaged: total, failed: 0, pending: 0 });
+        }
+        let sql = format!(
+            "{cte}
+             SELECT
+               count(*),
+               coalesce(sum(CASE WHEN t.state IN ('ready','seeded','done') THEN 1 ELSE 0 END), 0),
+               coalesce(sum(CASE WHEN t.state IN ('failed','error') THEN 1 ELSE 0 END), 0)
+             FROM live_convs lc
+             LEFT JOIN thread_triage t ON (t.a, t.conversation) = (lc.a, lc.id)
+             WHERE {scope_where}"
+        );
+        let (total, triaged, failed): (i64, i64, i64) = self
+            .db
+            .prepare_cached(&sql)?
+            .query_row(params![disabled_json, scope_cutoff, active_cutoff, include_active], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        let pending: i64 = if self.has_table("triage_queue")? {
+            self.db
+                .prepare_cached("SELECT count(*) FROM triage_queue WHERE a NOT IN (SELECT value FROM json_each(?1))")?
+                .query_row([&disabled_json], |r| r.get(0))?
+        } else {
+            0
+        };
+        let total = total.max(0) as u64;
+        let triaged = triaged.max(0) as u64;
+        let failed = failed.max(0) as u64;
+        let pending = pending.max(0) as u64;
+        Ok(TriageCoverage { total, triaged, untriaged: total.saturating_sub(triaged), failed, pending })
+    }
+
+    /// Scoped conversations eligible for a triage run, newest first, excluding `disabled_accounts`.
+    pub fn inbox_triage_targets_scoped(
+        &self,
+        mode: TriageRunMode,
+        scope: TriageCatchupScope,
+        disabled_accounts: &BTreeSet<String>,
+        now_ms: i64,
+        limit: Option<usize>,
+    ) -> Result<Vec<(String, String)>> {
+        if limit == Some(0) {
+            return Ok(vec![]);
+        }
+        let cte = self.live_convs_cte()?;
+        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
+        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
+        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+        let limit_sql = limit.map_or(-1_i64, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let scope_where = "((?4 = 1 AND lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2)";
+        let sql = match mode {
+            TriageRunMode::RetriageAll => format!(
+                "{cte}
+                 SELECT lc.a, lc.id
+                 FROM live_convs lc
+                 WHERE {scope_where}
+                 ORDER BY lc.sort_ms DESC, lc.a, lc.id
+                 LIMIT ?5"
+            ),
+            TriageRunMode::CatchUp if self.has_table("thread_triage")? => format!(
+                "{cte}
+                 SELECT lc.a, lc.id
+                 FROM live_convs lc
+                 LEFT JOIN thread_triage t ON (t.a, t.conversation) = (lc.a, lc.id)
+                 WHERE {scope_where}
+                   AND (t.conversation IS NULL OR t.state NOT IN ('ready','seeded','done'))
+                 ORDER BY lc.sort_ms DESC, lc.a, lc.id
+                 LIMIT ?5"
+            ),
+            TriageRunMode::CatchUp => format!(
+                "{cte}
+                 SELECT lc.a, lc.id
+                 FROM live_convs lc
+                 WHERE {scope_where}
+                 ORDER BY lc.sort_ms DESC, lc.a, lc.id
+                 LIMIT ?5"
+            ),
+        };
+        let mut st = self.db.prepare_cached(&sql)?;
+        Ok(st
+            .query_map(params![disabled_json, scope_cutoff, active_cutoff, include_active, limit_sql], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Triage coverage across all visible inbox conversations (`@inboxes`).
@@ -1054,19 +1423,27 @@ impl Store {
         Ok(())
     }
 
-    /// Kept chats, the most recent first.
+    /// Kept chats, the most recent first. Populates `preview` from the latest non-empty assistant
+    /// answer (falling back to the latest non-empty turn), flattened to one line and capped to 140
+    /// characters.
     pub fn chat_sessions(&self, limit: usize) -> Result<Vec<AiChatSession>> {
         if !self.has_table("ai_chat_sessions")? {
             return Ok(vec![]);
         }
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut st = self.db.prepare_cached(
-            "SELECT s.id,s.title,s.scope_json,s.created_ms,s.updated_ms,(SELECT count(*) FROM ai_chat_messages m WHERE m.session_id=s.id),
-                    coalesce((SELECT substr(m.text,1,120) FROM ai_chat_messages m WHERE m.session_id=s.id ORDER BY m.seq DESC LIMIT 1),'')
+            "SELECT s.id,s.title,s.scope_json,s.created_ms,s.updated_ms,
+                    (SELECT count(*) FROM ai_chat_messages m WHERE m.session_id=s.id),
+                    coalesce(
+                        (SELECT m.text FROM ai_chat_messages m WHERE m.session_id=s.id AND m.role='assistant' AND trim(m.text)!='' ORDER BY m.seq DESC LIMIT 1),
+                        (SELECT m.text FROM ai_chat_messages m WHERE m.session_id=s.id AND trim(m.text)!='' ORDER BY m.seq DESC LIMIT 1),
+                        ''
+                    )
              FROM ai_chat_sessions s ORDER BY s.updated_ms DESC,s.id LIMIT ?1",
         )?;
         Ok(st
             .query_map([limit], |r| {
+                let raw_preview: String = r.get(6)?;
                 Ok(AiChatSession {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -1074,10 +1451,60 @@ impl Store {
                     created_ms: r.get(3)?,
                     updated_ms: r.get(4)?,
                     message_count: u32::try_from(r.get::<_, i64>(5)?.max(0)).unwrap_or(u32::MAX),
-                    preview: r.get(6)?,
+                    preview: format_chat_preview(&raw_preview),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Alias for `chat_sessions` for readability.
+    pub fn list_chat_sessions(&self, limit: usize) -> Result<Vec<AiChatSession>> {
+        self.chat_sessions(limit)
+    }
+
+    /// Persisted `Last searched` threads, newest first (at most `limit`).
+    pub fn list_recent_searches(&self, limit: usize) -> Result<Vec<RecentSearchItem>> {
+        if limit == 0 || !self.has_table("ai_provider_config")? {
+            return Ok(vec![]);
+        }
+        let json: Option<String> = self
+            .db
+            .prepare_cached("SELECT config_json FROM ai_provider_config WHERE id=?1")?
+            .query_row([RECENT_SEARCHES_ROW_ID], |r| r.get(0))
+            .optional()?;
+        let mut items: Vec<RecentSearchItem> = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        items.sort_by_key(|a| std::cmp::Reverse(a.touched_ms));
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    /// Record a searched/opened thread in persisted `Last searched` history. Deduplicates by
+    /// `thread_key` and keeps the newest 12 entries.
+    pub fn record_recent_search(&mut self, item: &RecentSearchItem) -> Result<()> {
+        if !self.has_table("ai_provider_config")? {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT config_json FROM ai_provider_config WHERE id=?1",
+                [RECENT_SEARCHES_ROW_ID],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut items: Vec<RecentSearchItem> = existing.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        items.retain(|x| x.thread_key != item.thread_key);
+        items.push(item.clone());
+        items.sort_by_key(|a| std::cmp::Reverse(a.touched_ms));
+        items.truncate(RECENT_SEARCHES_LIMIT);
+        let json = serde_json::to_string(&items).map_err(|_| Error::Invalid("recent searches"))?;
+        tx.execute(
+            "INSERT INTO ai_provider_config(id,config_json,updated_ms) VALUES(?1,?2,?3)
+             ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json,updated_ms=excluded.updated_ms",
+            params![RECENT_SEARCHES_ROW_ID, json, item.touched_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// One chat's turns, oldest first. A turn left streaming by a stop reads as cancelled.
@@ -1171,6 +1598,21 @@ impl Placement {
     }
 }
 
+fn format_chat_preview(raw: &str) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return String::new();
+    }
+    if flat.chars().count() <= CHAT_PREVIEW_MAX_CHARS {
+        return flat;
+    }
+    let cut: String = flat.chars().take(CHAT_PREVIEW_MAX_CHARS - 1).collect();
+    match cut.rfind(' ') {
+        Some(pos) if pos >= 60 => format!("{}…", &cut[..pos]),
+        _ => format!("{cut}…"),
+    }
+}
+
 /// A row as shown: the decision, the person's move over it, the list's actual placement last.
 fn effective_row(rec: &TriageRecord, rev: u64, over: Option<&TriageOverride>, place: Option<Placement>) -> ThreadTriageRow {
     let mut row = ThreadTriageRow {
@@ -1184,6 +1626,7 @@ fn effective_row(rec: &TriageRecord, rev: u64, over: Option<&TriageOverride>, pl
         due_date_ms: rec.due_date_ms,
         due_date_only: rec.due_date_only,
         awaiting_reply: rec.awaiting_reply,
+        waiting_overdue: rec.waiting_overdue,
         row_actions: rec.row_actions.clone(),
         why: rec.why.clone(),
         triage_rev: rev,
@@ -1233,6 +1676,7 @@ fn record_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriageRecord> {
         due_date_ms: r.get(11)?,
         due_date_only: r.get(24)?,
         awaiting_reply: r.get(12)?,
+        waiting_overdue: detail.waiting_overdue,
         why: r.get(13)?,
         prompt_injection_suspected: r.get(14)?,
         model: r.get(15)?,

@@ -792,6 +792,9 @@ pub struct ThreadTriageRow {
     /// The person wrote last and waits for an answer: Waiting on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_reply: bool,
+    /// Waiting on thread has passed its follow-up threshold (e.g. >= 3 days or promised date passed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_overdue: bool,
     /// Up to `MAX_ROW_ACTIONS`, live ones only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_actions: Vec<SuggestedAction>,
@@ -814,6 +817,9 @@ impl ThreadTriageRow {
         }
         if self.bucket != SidebarBucket::Home {
             self.section = None;
+        }
+        if self.bucket != SidebarBucket::Home || self.section != Some(HomeSection::WaitingOn) {
+            self.waiting_overdue = false;
         }
         self
     }
@@ -887,6 +893,91 @@ fn default_true() -> bool {
     true
 }
 
+/// Which conversations a catch-up or re-triage run covers (`AiConfigView.catchup_scope`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageCatchupScope {
+    #[default]
+    ActiveAnd14Days,
+    Last30Days,
+    Last90Days,
+    Everything,
+}
+
+impl TriageCatchupScope {
+    pub const ALL: [Self; 4] = [
+        Self::ActiveAnd14Days,
+        Self::Last30Days,
+        Self::Last90Days,
+        Self::Everything,
+    ];
+
+    pub fn days(self) -> Option<i64> {
+        match self {
+            Self::ActiveAnd14Days => Some(14),
+            Self::Last30Days => Some(30),
+            Self::Last90Days => Some(90),
+            Self::Everything => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ActiveAnd14Days => "Active inbox & last 14 days",
+            Self::Last30Days => "Last 30 days",
+            Self::Last90Days => "Last 90 days",
+            Self::Everything => "Everything",
+        }
+    }
+}
+
+/// Live conversation counts per catch-up scope for instant Settings → AI previews.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageScopeCounts {
+    pub active_14d: u64,
+    pub last_30d: u64,
+    pub last_90d: u64,
+    pub everything: u64,
+    pub active_14d_untriaged: u64,
+    pub last_30d_untriaged: u64,
+    pub last_90d_untriaged: u64,
+    pub everything_untriaged: u64,
+}
+
+impl TriageScopeCounts {
+    pub fn total_for(self, scope: TriageCatchupScope) -> u64 {
+        match scope {
+            TriageCatchupScope::ActiveAnd14Days => self.active_14d,
+            TriageCatchupScope::Last30Days => self.last_30d,
+            TriageCatchupScope::Last90Days => self.last_90d,
+            TriageCatchupScope::Everything => self.everything,
+        }
+    }
+
+    pub fn untriaged_for(self, scope: TriageCatchupScope) -> u64 {
+        match scope {
+            TriageCatchupScope::ActiveAnd14Days => self.active_14d_untriaged,
+            TriageCatchupScope::Last30Days => self.last_30d_untriaged,
+            TriageCatchupScope::Last90Days => self.last_90d_untriaged,
+            TriageCatchupScope::Everything => self.everything_untriaged,
+        }
+    }
+}
+
+/// A learned or user-saved sender routing rule, editable in Settings → AI (`Answer::TriageRules`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageSenderRuleView {
+    pub account: String,
+    pub sender: String,
+    pub shape: String,
+    pub bucket: SidebarBucket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<HomeSection>,
+    pub source: String,
+    pub hits: u32,
+    pub updated_ms: i64,
+}
+
 /// How an inbox-wide triage run chooses conversations (`Command::TriageRunInbox`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -941,6 +1032,8 @@ pub struct TriageStatus {
     pub last_run_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub scope_counts: TriageScopeCounts,
 }
 
 impl Default for TriageStatus {
@@ -962,6 +1055,7 @@ impl Default for TriageStatus {
             in_flight_total: 0,
             last_run_summary: None,
             reason: None,
+            scope_counts: TriageScopeCounts::default(),
         }
     }
 }
@@ -1257,6 +1351,15 @@ pub struct AiConfigView {
     pub daily_tokens_used: u64,
     /// The selected provider's key source.
     pub key_source: KeySource,
+    /// User-authored personal context injected into triage & drafting prompts (capped at 4,000 chars).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub personal_context: String,
+    /// Saved default catch-up scope for background and manual inbox triage runs.
+    #[serde(default)]
+    pub catchup_scope: TriageCatchupScope,
+    /// Account ids with AI triage disabled.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub disabled_accounts: std::collections::BTreeSet<String>,
 }
 
 impl Default for AiConfigView {
@@ -1271,6 +1374,9 @@ impl Default for AiConfigView {
             daily_token_cap: DEFAULT_DAILY_TOKEN_CAP,
             daily_tokens_used: 0,
             key_source: KeySource::None,
+            personal_context: String::new(),
+            catchup_scope: TriageCatchupScope::default(),
+            disabled_accounts: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -1293,6 +1399,13 @@ pub struct AiConfigPatch {
     pub auto_triage: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_token_cap: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_scope: Option<TriageCatchupScope>,
+    /// Atomically enable (`true`) or disable (`false`) AI triage for one account id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_account_enabled: Option<(String, bool)>,
 }
 
 /// A provider's connection test.
@@ -1478,7 +1591,90 @@ impl AiChatEvent {
     }
 }
 
-/// An AI-written reply (`Command::AiDraftReply`): the words for the composer, never sent.
+/// A recently searched or opened thread kept for the Search/Ask sidebar's `Last searched` list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentSearchItem {
+    pub thread_key: Key,
+    pub sender_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_address: Option<String>,
+    pub subject: String,
+    pub preview: String,
+    pub touched_ms: i64,
+}
+
+impl Default for RecentSearchItem {
+    fn default() -> Self {
+        Self {
+            thread_key: Key::new("", ""),
+            sender_name: String::new(),
+            sender_address: None,
+            subject: String::new(),
+            preview: String::new(),
+            touched_ms: 0,
+        }
+    }
+}
+
+/// Requested writing tone for AI-composed drafts (`Command::AiComposeFromNotes`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftTone {
+    #[default]
+    Natural,
+    Concise,
+    Warm,
+    Direct,
+    Formal,
+}
+
+impl DraftTone {
+    pub const ALL: [Self; 5] = [
+        Self::Natural,
+        Self::Concise,
+        Self::Warm,
+        Self::Direct,
+        Self::Formal,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Natural => "natural",
+            Self::Concise => "concise",
+            Self::Warm => "warm",
+            Self::Direct => "direct",
+            Self::Formal => "formal",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "natural" | "default" | "auto" => Some(Self::Natural),
+            "concise" | "brief" | "short" | "terse" => Some(Self::Concise),
+            "warm" | "friendly" | "kind" => Some(Self::Warm),
+            "direct" | "crisp" | "clear" | "action" => Some(Self::Direct),
+            "formal" | "professional" | "polished" => Some(Self::Formal),
+            _ => None,
+        }
+    }
+
+    pub fn from_option(raw: Option<&str>) -> Self {
+        raw.and_then(Self::from_slug).unwrap_or(Self::Natural)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Natural => "Natural",
+            Self::Concise => "Concise",
+            Self::Warm => "Warm",
+            Self::Direct => "Direct",
+            Self::Formal => "Formal",
+        }
+    }
+}
+
+/// An AI-written reply (`Command::AiDraftReply`, `Command::AiComposeFromNotes`): the words for the
+/// composer, never sent.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiDraft {
     pub text: String,

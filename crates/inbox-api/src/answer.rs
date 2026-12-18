@@ -224,14 +224,18 @@ pub enum Answer {
     TriageStatus(crate::triage::TriageStatus),
     /// Aplos: outcome of an inbox triage run (TriageRunInbox).
     TriageRun(crate::triage::TriageRunOutcome),
+    /// Aplos: learned and user-saved sender routing rules (TriageListRules).
+    TriageRules(Vec<crate::triage::TriageSenderRuleView>),
     /// Aplos: a chat turn began; its events follow.
     AiChatStarted(crate::triage::AiChatStarted),
     /// Aplos: kept chats, newest first.
     AiChatSessions(Vec<crate::triage::AiChatSession>),
     /// Aplos: one chat's turns, oldest first.
     AiChatMessages(Vec<crate::triage::AiChatMessage>),
-    /// Aplos: an AI-written reply for the composer.
+    /// Aplos: an AI-written reply or composed draft for the composer.
     AiDraft(crate::triage::AiDraft),
+    /// Aplos: persisted `Last searched` threads for the Search/Ask sidebar (AiRecentSearches).
+    AiRecentSearches(Vec<crate::triage::RecentSearchItem>),
 }
 /// How this Mac's OpenCode connection stands, for Settings › OpenCode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
