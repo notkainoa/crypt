@@ -49,7 +49,10 @@ pub fn look(mail: &Mail) -> RowLook {
     let marks = !one && mail.directory().accounts.len() > 1;
     // Two lines a row on a phone's width.
     let narrow = frame::phone();
-    RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow, split: mail.split_on() }
+    // Hide circular sender avatars inside Receipts & Records (`@bucket:records`) for clean
+    // text-only ledger rows; keep them enabled in Inbox, Newsletters, Everything Else, Search, etc.
+    let avatars = !(crate::mail::receipts_view::is_records_scope(&mail.route().scope) && mail.finder().is_none());
+    RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow, split: mail.split_on(), avatars }
 }
 
 pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
@@ -93,7 +96,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             let first = i == 0 && !list.keeps_air(&key);
             let _ = count;
             // It slots back in with the rows after a conversation closes (shell/turn.rs slot).
-            let heading = memo(key, (label, first, look.density, style), || column::header_row(k, label, first, look.density).transition(heading_out()));
+            let heading = memo(key, (label, first, look.density, look.avatars, style), || column::header_row_aligned(k, label, first, look.density, look.avatars).transition(heading_out()));
             let heading = crate::shell::turn::slot(heading, None, i, first_in_sight(mail));
             if inbox_html_rune::touch() {
                 return heading;
@@ -113,7 +116,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             // bundled: its rows are the list's own).
             let inside = matches!(entry, Row::Member { stack, .. } if *stack != "newsletters");
             // The one-line row's room, in steps (whether its preview fits: appearance 61).
-            let room = (column::one_line_room() / 24.0).round() as i32;
+            let room = (column::one_line_room_for(look.avatars) / 24.0).round() as i32;
             // While picking, filled rows beside each other (picked, or the cursor's) are one band
             // (column::set_joined). Not without picks: the cursor's row alone stays a pill.
             let joined = if mail.picking() {
@@ -612,8 +615,8 @@ pub fn open_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune::Popup
 
 /// An emptied list says so, or, while its accounts are still on their first sync, where that
 /// stands, so an empty list never looks broken.
-fn empty_row(k: &Kit, layout: Layout, note: Option<&str>) -> El {
-    memo(EMPTY_KEY, (layout, note, theme::look()), || column::empty_row(k, note))
+fn empty_row(k: &Kit, layout: Layout, note: Option<&str>, avatars: bool) -> El {
+    memo(EMPTY_KEY, (layout, note, avatars, theme::look()), || column::empty_row_aligned(k, note, avatars))
 }
 
 /// The room kept above and below the cursor's row as the keys move it: a row's height, none
@@ -906,13 +909,13 @@ fn held_strip_top(row_rect: [f32; 4], column_y: f32) -> f32 {
 /// `HELD_HEIGHT` (`34pt`) so `Today` starts at `y = 0.0` with zero jump on initial scroll,
 /// pixel-exact alignment with `column::header_row`'s label (`pt(HELD_CROWN)` + `column::held_heading`),
 /// and an inert `HELD_FADE_HEIGHT` bottom fade skirt revealed only while stuck (`stuck_reveal`).
-fn held_band<S: Host>(k: &Kit, label: &str) -> El {
+fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool) -> El {
     let i = theme::ink(k.dark);
     // Only the inner heading opts back into animated changes so `turn::slot_lead` crossfade still
     // animates on conversation close, while the outer sticky band stays inside `instant_changes`
     // and never springs its layout rect when virtual rows above mount or measure.
     let heading = crate::shell::turn::slot_lead(
-        column::held_heading(k, label)
+        column::held_heading_aligned(k, label, avatars)
             .transition(rune::Transition::none())
             .animated_changes(),
     );
@@ -955,7 +958,7 @@ fn held_band<S: Host>(k: &Kit, label: &str) -> El {
 /// next day's band top, with `held_band` held by `El::sticky_top(0.0)`: Rune works out the hold
 /// and push-off from each frame's scroll offset as it paints, so it never trails the scroll and
 /// works identically in reverse when scrolling back up.
-fn held_copies<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
+fn held_copies<S: Host>(k: &Kit, mail: &Mail, avatars: bool) -> Vec<El> {
     let list = mail.list();
     let days = held_days(mail);
     let (Some(column), Some(rows)) = (rune::memo::layout_with("list-column", |r| r[1]), rune::memo::layout_with(&rows_key(mail), |r| r[1] + r[3])) else { return Vec::new() };
@@ -985,7 +988,7 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
                 .a11y_hidden()
                 .transition(rune::Transition::none())
                 .instant_changes()
-                .child(held_band::<S>(k, label)),
+                .child(held_band::<S>(k, label, avatars)),
         );
     }
     out
@@ -1060,7 +1063,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             },
             move |s: &S, i| {
                 if s.mail().list().is_empty() {
-                    return empty_row(&kit, layout, note.as_deref());
+                    return empty_row(&kit, layout, note.as_deref(), look.avatars);
                 }
                 build_row(&kit, s, i, look)
             },
@@ -1095,7 +1098,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
                 tx.live_only();
             }
         });
-    let held = held_copies::<S>(k, mail);
+    let held = held_copies::<S>(k, mail, look.avatars);
     let has_held = !held.is_empty();
     // Room for a notice under the last row, always, not on the list's frame and not only while one
     // is up: a notice floats over the list and nothing it does moves or resizes it, and the last
@@ -1383,5 +1386,43 @@ mod tests {
         let today_top_again = find(&rt, "band-today");
         assert!((today_top_again.rect[1] - 0.0).abs() < 1e-3, "Today stays at 0.0 at scroll_y=0: {:?}", today_top_again.rect);
         assert_eq!(today_top_again.stuck, 0.0);
+    }
+
+    #[test]
+    fn receipts_and_records_hides_row_avatars_while_other_views_keep_them() {
+        use inbox_api::SidebarBucket;
+        let mut mail = Mail::new(
+            inbox_core::Settings::default(),
+            inbox_core::LocalClock::new(0, 0),
+            &std::collections::HashMap::new(),
+        );
+
+        // Default Inbox keeps circular sender avatars.
+        assert!(look(&mail).avatars, "Inbox should show row avatars");
+
+        // Newsletters and Everything Else keep circular sender avatars.
+        mail.step(Event::SetScope(crate::mail::dir::bucket_scope(SidebarBucket::Newsletters)), 0.0);
+        assert!(look(&mail).avatars, "Newsletters should show row avatars");
+
+        mail.step(Event::SetScope(crate::mail::dir::bucket_scope(SidebarBucket::EverythingElse)), 0.0);
+        assert!(look(&mail).avatars, "Everything Else should show row avatars");
+
+        // Receipts & Records hides circular sender avatars for clean text-only ledger rows.
+        mail.step(Event::SetScope(crate::mail::dir::bucket_scope(SidebarBucket::ReceiptsRecords)), 0.0);
+        assert!(!look(&mail).avatars, "Receipts & Records should hide row avatars");
+        assert!(
+            column::one_line_room_for(false) > column::one_line_room_for(true),
+            "hiding avatars should reclaim horizontal room for row text and action pills"
+        );
+
+        // Opening Search while in Receipts & Records keeps avatars enabled on search results.
+        mail.step(Event::FindOpen, 0.0);
+        assert!(look(&mail).avatars, "Search results should keep row avatars");
+        mail.step(Event::FindClose, 0.0);
+        assert!(!look(&mail).avatars, "Closing search returns to Receipts & Records without avatars");
+
+        // Returning to Inbox re-enables avatars.
+        mail.step(Event::SetScope(MailScope::Inboxes), 0.0);
+        assert!(look(&mail).avatars, "Returning to Inbox should restore row avatars");
     }
 }

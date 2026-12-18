@@ -671,6 +671,7 @@ mod tests {
             headings: true,
             narrow: false,
             split: false,
+            avatars: true,
         }
     }
 

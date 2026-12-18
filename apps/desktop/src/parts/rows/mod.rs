@@ -28,6 +28,8 @@ pub struct RowLook {
     pub narrow: bool,
     /// The list is Split view's column: its rows are `split_row`'s.
     pub split: bool,
+    /// Show circular sender avatars on rows (disabled in Receipts & Records for clean ledger rows).
+    pub avatars: bool,
 }
 
 /// Where the row is with the list's cursor.
@@ -52,15 +54,28 @@ pub(super) fn row_pad() -> f32 {
     if theme::frame::phone() { 2.0 } else { 4.0 }
 }
 
+/// Leading horizontal padding inside a row's fill: tight before the avatar gutter when avatars
+/// are shown, or `theme::frame::pad()` for text-only ledger rows (Receipts & Records).
+pub(super) fn row_left_pad(avatars: bool) -> f32 {
+    if avatars { row_pad() } else { theme::frame::pad() }
+}
+
 /// Fixed width of the leading unread-dot gutter before the circular sender avatar, keeping avatars
 /// perfectly vertically aligned across read and unread rows.
 pub(super) fn dot_gutter() -> f32 {
     if theme::frame::phone() { 14.0 } else { 18.0 }
 }
 
-/// X coordinate (from the list's left edge) where every row's circular avatar and day heading sit.
+/// X coordinate (from the list's left edge) where every row's circular avatar sits.
 pub(super) fn avatar_x() -> f32 {
     theme::frame::inset() + row_pad() + dot_gutter()
+}
+
+/// X coordinate (from the list's left edge) where day headings (`Today`, `Yesterday`, etc.) sit:
+/// flush with the circular avatar when avatars are shown, or flush with the row text edge
+/// (`theme::frame::text_x()`) on text-only ledger lists (Receipts & Records).
+pub(super) fn heading_x(avatars: bool) -> f32 {
+    if avatars { avatar_x() } else { theme::frame::text_x() }
 }
 
 /// Circular sender avatar diameter for a row of `density` and 2-line vs 1-line layout.
@@ -91,8 +106,12 @@ pub(super) fn avatar_gap(two_line: bool) -> f32 {
 }
 
 /// X coordinate (from the list's left edge) where the row's sender/text column starts.
-pub(super) fn row_text_x(density: Density, two_line: bool) -> f32 {
-    avatar_x() + avatar_size(density, two_line) + avatar_gap(two_line)
+pub(super) fn row_text_x(density: Density, two_line: bool, avatars: bool) -> f32 {
+    if avatars {
+        avatar_x() + avatar_size(density, two_line) + avatar_gap(two_line)
+    } else {
+        theme::frame::text_x()
+    }
 }
 
 /// Compact leading gutter holding the 6pt unread indicator to the left of the circular avatar.
@@ -102,6 +121,26 @@ pub(super) fn unread_gutter(k: &Kit, unread: bool) -> El {
         return el().key("dot").w(w).min_w(w).h(16.0).a11y_hidden();
     }
     dot(k, true, [w, 16.0], 6.0)
+}
+
+/// Leading unread dot or multi-select checkmark for text-only rows (`!look.avatars`).
+pub(super) fn pick_or_dot(k: &Kit, picked: bool, unread: bool, slot_h: f32) -> El {
+    let w = theme::frame::dot();
+    if picked {
+        let i = theme::ink(k.dark);
+        return row()
+            .key("dot")
+            .w(w)
+            .min_w(w)
+            .h(slot_h)
+            .center()
+            .a11y_hidden()
+            .child(icon(&glyphs::CHECK_SMALL, 14.0).key("pick-check").color(i.accent).transition(rune::Transition::none()));
+    }
+    if !unread {
+        return el().key("dot").w(w).min_w(w).h(slot_h).a11y_hidden();
+    }
+    dot(k, true, [w, slot_h], 7.0)
 }
 
 fn sender_hue(seed: &str) -> f32 {
@@ -692,6 +731,11 @@ mod tests {
         assert_eq!(avatar_size(Density::Default, true), 30.0);
         assert_eq!(avatar_size(Density::Default, false), 22.0);
         assert_eq!(avatar_size(Density::Compact, false), 20.0);
-        assert!(row_text_x(Density::Default, true) > avatar_x());
+        assert!(row_text_x(Density::Default, true, true) > avatar_x());
+        assert_eq!(row_text_x(Density::Default, true, false), theme::frame::text_x());
+        assert_eq!(heading_x(false), theme::frame::text_x());
+        assert_eq!(heading_x(true), avatar_x());
+        assert!(row_text_x(Density::Default, false, false) < row_text_x(Density::Default, false, true));
+        assert!(row_text_x(Density::Default, true, false) < row_text_x(Density::Default, true, true));
     }
 }

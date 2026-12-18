@@ -91,7 +91,7 @@ pub fn set_joined(above: bool, below: bool) {
 /// `after` mounts right-aligned interactive siblings (such as always-visible action pills and the
 /// fixed time column) directly in `inner` **after** `content.a11y_hidden()`, outside any clipped
 /// text container so screen readers, hit testing, and pill keycap shadows stay clean.
-fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> El {
+fn frame(k: &Kit, height: f32, state: RowState, avatars: bool, content: El, after: Vec<El>) -> El {
     let i = theme::ink(k.dark);
     // The row's words are its label (thread_label); its parts aren't read again one by one
     // (appearance 42). The keys and the menu do what they do.
@@ -111,7 +111,7 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> 
         .key("row")
         .w_full()
         .h(height - 2.0 * FILL_INSET)
-        .pl(super::row_pad())
+        .pl(super::row_left_pad(avatars))
         .pr(f::end() - f::inset())
         .center_y()
         .radius(theme::depth::row())
@@ -140,7 +140,7 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> 
 
 /// Same visual frame as [`frame`], without wrapping `body` in `a11y_hidden()` so a 2-line row can
 /// mark its own text lines `a11y_hidden()` while leaving its right-side action pill sibling live.
-fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) -> El {
+fn frame_split_a11y(k: &Kit, height: f32, state: RowState, avatars: bool, body: El) -> El {
     let i = theme::ink(k.dark);
     let (above, below) = JOINED.with(std::cell::Cell::get);
     let fill = match state {
@@ -152,7 +152,7 @@ fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) -> El {
         .key("row")
         .w_full()
         .h(height - 2.0 * FILL_INSET)
-        .pl(super::row_pad())
+        .pl(super::row_left_pad(avatars))
         .pr(f::end() - f::inset())
         .radius(theme::depth::row())
         .cursor(rune::Cursor::Pointer)
@@ -465,8 +465,12 @@ fn time_column(k: &Kit, mail: &Mail, t: &Summary, headed: bool) -> El {
 /// laid out (0: not known yet): the dot, sender, gaps and time take the rest. Nothing else is
 /// kept on every row: the row's own marks and account word take their room from the preview
 /// only where it has them.
+pub fn one_line_room_for(avatars: bool) -> f32 {
+    f::width() - super::row_text_x(Density::Default, false, avatars) - f::sender() - GAP - 16.0 - TIME - f::end()
+}
+
 pub fn one_line_room() -> f32 {
-    f::width() - super::row_text_x(Density::Default, false) - f::sender() - GAP - 16.0 - TIME - f::end()
+    one_line_room_for(true)
 }
 
 /// Returns `true` only when `subject` is strictly bounded to be narrower than `need_room` pt
@@ -639,7 +643,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
     let base_plan = action_pill::plan(mail, t, look, searching).for_state(state);
 
     let (el_out, final_plan) = if look.narrow {
-        let narrow_room = (f::width() - super::row_text_x(look.density, true) - f::end()).max(0.0);
+        let narrow_room = (f::width() - super::row_text_x(look.density, true, look.avatars) - f::end()).max(0.0);
         let plan = base_plan.fit(look, narrow_room);
         let m_el = marks_with_triage::<S>(k, mail, t, plan.has_sign_in(), true);
         let top = row()
@@ -696,16 +700,28 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         let bottom = row().key("bottom").w_full().h(22.0).gap(8.0).center_y().child(line).children(pills);
         let text_col = col().key("text").grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom);
         let picked = mail.is_picked(&t.key);
-        let avatar = super::row_avatar(k, mail, t, mail.in_sent(), picked, super::avatar_size(look.density, true)).mr(super::avatar_gap(true));
-        let body = row().key("body").w_full().h_full().center_y().child(super::unread_gutter(k, unread && !picked)).child(avatar).child(text_col);
-        (frame_split_a11y(k, height, state, body), plan)
+        let body = if look.avatars {
+            let avatar = super::row_avatar(k, mail, t, mail.in_sent(), picked, super::avatar_size(look.density, true)).mr(super::avatar_gap(true));
+            row().key("body").w_full().h_full().center_y().child(super::unread_gutter(k, unread && !picked)).child(avatar).child(text_col)
+        } else {
+            let inner_h = height - 2.0 * FILL_INSET;
+            row()
+                .key("body")
+                .w_full()
+                .h_full()
+                .pt(((inner_h - 19.0 - 22.0 - 2.0) / 2.0).max(0.0).floor())
+                .items_start()
+                .child(super::pick_or_dot(k, picked, unread, 19.0))
+                .child(text_col)
+        };
+        (frame_split_a11y(k, height, state, look.avatars, body), plan)
     } else {
         // The preview/tail shows only when >= 120 pt remain beside the lead words, subtracting
         // account word, marks, and right-aligned action pills from `one_line_room()`.
         let word_w = word.as_deref().map_or(0.0, |w| rune::text::measure(w, &[], ty::META, None).0 + 12.0);
         let word_el = word.map(|w| text(w).key("account-word").font(ty::META).color(i.muted).a11y_hidden());
         let m_el = marks_with_triage::<S>(k, mail, t, base_plan.has_sign_in(), false);
-        let room_before_pills = one_line_room() - word_w - if m_el.is_some() { 76.0 } else { 0.0 };
+        let room_before_pills = one_line_room_for(look.avatars) - word_w - if m_el.is_some() { 76.0 } else { 0.0 };
         let plan = base_plan.fit(look, room_before_pills);
         let pills_w = plan.reserve(look);
         let room = room_before_pills - pills_w;
@@ -769,15 +785,14 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             }
         };
         let picked = mail.is_picked(&t.key);
-        let avatar = super::row_avatar(k, mail, t, mail.in_sent(), picked, super::avatar_size(look.density, false)).mr(super::avatar_gap(false));
-        let mut content = row()
-            .key("body")
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .center_y()
-            .child(super::unread_gutter(k, unread && !picked))
-            .child(avatar)
+        let mut content = row().key("body").grow(1.0).min_w(0.0).h_full().center_y();
+        if look.avatars {
+            let avatar = super::row_avatar(k, mail, t, mail.in_sent(), picked, super::avatar_size(look.density, false)).mr(super::avatar_gap(false));
+            content = content.child(super::unread_gutter(k, unread && !picked)).child(avatar);
+        } else {
+            content = content.child(super::pick_or_dot(k, picked, unread, 20.0));
+        }
+        content = content
             .child(sender(k, t, found, mail.in_sent(), account.as_deref(), initial.as_deref()).w(f::sender()).min_w(f::sender()).mr(GAP))
             .child(line);
         if word_el.is_some() || m_el.is_some() {
@@ -793,7 +808,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             after.push(p.ml(action_pill::CLUSTER_GAP));
         }
         after.push(time_column(k, mail, t, !searching).ml(time_gap).a11y_hidden());
-        (frame(k, height, state, content, after), plan)
+        (frame(k, height, state, look.avatars, content, after), plan)
     };
     el_out
         .role("option")
@@ -825,7 +840,7 @@ pub fn stack_row(k: &Kit, s: &inbox_api::Stack, density: Density, state: RowStat
         )
         .child(el().w(GAP))
         .child(text(s.senders.join(", ")).key("senders").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink());
-    frame(k, row_height(density, false), state, content, Vec::new()).role("option").label(label)
+    frame(k, row_height(density, false), state, true, content, Vec::new()).role("option").label(label)
 }
 
 /// The row that holds back the rest of a section ("21 more"), for an older route.
@@ -841,15 +856,21 @@ pub fn more_row(k: &Kit, hidden: usize, unread: usize, density: Density, state: 
         .child(el().w(super::dot_gutter()))
         .child(text(format!("{hidden} more")).font(weight(ROW_TEXT, 520.0)).color(i.muted))
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.faint));
-    frame(k, row_height(density, false), state, content, Vec::new()).role("option").label(label)
+    frame(k, row_height(density, false), state, true, content, Vec::new()).role("option").label(label)
 }
 
 /// A day's heading ("Today", "Earlier this week", "October"): quiet, on the rows' text edge,
 /// with more air above than below so it belongs to what follows.
 pub fn header_row(k: &Kit, label: &str, first: bool, density: Density) -> El {
+    header_row_aligned(k, label, first, density, true)
+}
+
+/// A day's heading aligned to either the circular avatar edge (`avatars = true`) or the text-only
+/// ledger edge (`avatars = false`, e.g. Receipts & Records).
+pub fn header_row_aligned(k: &Kit, label: &str, first: bool, density: Density, avatars: bool) -> El {
     let i = theme::ink(k.dark);
     let top = if first { 2.0 } else { 22.0 + step(density, 4.0) };
-    let heading = heading_strip().role("heading").label(label.to_owned()).child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint).a11y_hidden());
+    let heading = heading_strip(avatars).role("heading").label(label.to_owned()).child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint).a11y_hidden());
     // Its key names the row under it, so mail landing above that row makes a new heading: gone the
     // frame it's replaced, never fading beside its replacement (a second "Today" for two frames).
     // One whose first row the person took out keeps its key (mail::List::kept_headings).
@@ -857,8 +878,8 @@ pub fn header_row(k: &Kit, label: &str, first: bool, density: Density) -> El {
 }
 
 /// A day heading's strip: the bottom `HEADING_STRIP` points of its row, the label on its foot.
-fn heading_strip() -> El {
-    row().h(HEADING_STRIP).pl(super::avatar_x()).items_end().pb(6.0)
+fn heading_strip(avatars: bool) -> El {
+    row().h(HEADING_STRIP).pl(super::heading_x(avatars)).items_end().pb(6.0)
 }
 
 /// How tall a day heading's strip is: the part of its row that holds at the list's top.
@@ -869,13 +890,23 @@ pub const HEADING_STRIP: f32 = 28.0;
 /// and it covers its own row's strip exactly where that one stands. Not read out: the row's
 /// heading is.
 pub fn held_heading(k: &Kit, label: &str) -> El {
+    held_heading_aligned(k, label, true)
+}
+
+/// Held day heading aligned to match [`header_row_aligned`].
+pub fn held_heading_aligned(k: &Kit, label: &str, avatars: bool) -> El {
     let i = theme::ink(k.dark);
-    heading_strip().w_full().fill(i.page).a11y_hidden().child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint))
+    heading_strip(avatars).w_full().fill(i.page).a11y_hidden().child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint))
 }
 
 /// What an emptied list shows: that it's empty, or where its first sync stands.
 pub fn empty_row(k: &Kit, note: Option<&str>) -> El {
+    empty_row_aligned(k, note, true)
+}
+
+/// Emptied list row aligned to either the avatar edge (`avatars = true`) or text edge (`avatars = false`).
+pub fn empty_row_aligned(k: &Kit, note: Option<&str>, avatars: bool) -> El {
     let i = theme::ink(k.dark);
-    let line = row().h(46.0).pl(super::avatar_x()).center_y().child(text(note.unwrap_or("No conversations").to_owned()).font(ROW_TEXT).color(i.muted).role("status"));
+    let line = row().h(46.0).pl(super::heading_x(avatars)).center_y().child(text(note.unwrap_or("No conversations").to_owned()).font(ROW_TEXT).color(i.muted).role("status"));
     col().w_full().pt(16.0).child(line)
 }
