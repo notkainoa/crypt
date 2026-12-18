@@ -135,7 +135,7 @@ pub fn sending_strip(s: &App, k: &Kit) -> Option<El> {
     Some(col().key("sending-strip").w_full().child(row().h(34.0).pl(f::text_x()).items_end().pb(6.0).child(text("On its way").font(ty::HEADING).color(i.muted)).role("heading").label("On its way")).children(holding).child(el().h(16.0).w_full().a11y_hidden()))
 }
 
-/// Clean icon-only Filter button in the in-card search subheader: opens the search filters menu
+/// Clean icon-only Filter button on the in-card search bar row: opens the search filters menu
 /// with a subtle accent dot when any filter is active.
 fn filter_icon_button(k: &Kit, q: &str) -> El {
     let i = theme::ink(k.dark);
@@ -152,7 +152,7 @@ fn filter_icon_button(k: &Kit, q: &str) -> El {
         .role("button")
         .label(tip.clone())
         .help(tooltip::unless_touch(tip))
-        .size(28.0, 28.0)
+        .size(30.0, 30.0)
         .center()
         .radius(7.0)
         .focusable(true)
@@ -237,7 +237,8 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     let mut head = col().key("find-head").w_full().pb(4.0).gap(2.0);
     let mut empty: Option<El> = None;
 
-    // Rounded in-card search pill (`[ Q <query>   × ]`), leaving the top toolbar completely untouched.
+    // Compact in-card search input matching the sleek `Ask` bar look, with the Filter button
+    // right-aligned on the same horizontal row.
     let close_btn = k.interactive(
         row()
             .key("find-close")
@@ -245,9 +246,9 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             .label("Close search")
             .help(tooltip::unless_touch(tooltip::with_keys("Close search", ["Esc"])))
             .shortcut_hint("Esc".to_owned())
-            .size(24.0, 24.0)
+            .size(26.0, 26.0)
             .center()
-            .radius(12.0)
+            .radius(6.0)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover(i.hover)
@@ -255,22 +256,23 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(icon(&icons::CLOSE, 12.5).color(i.faint).group_color(i.text).a11y_hidden())
+            .child(icon(&icons::CLOSE, 13.0).color(i.faint).group_color(i.text).a11y_hidden())
             .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::FindClose, tx)),
     );
-    let search_pill = theme::craft::well(
+    let search_well = theme::craft::well(
         row()
             .key("search-well")
             .w_full()
-            .max_w(380.0)
-            .min_w(160.0)
-            .h(36.0)
-            .pl(12.0)
-            .pr(6.0)
-            .gap(8.0)
+            .max_w(340.0)
+            .min_w(140.0)
+            .shrink()
+            .h(f::target().max(34.0))
+            .pl(10.0)
+            .pr(4.0)
+            .gap(6.0)
             .center_y()
-            .radius(18.0)
-            .child(icon(&glyphs::SEARCH, 14.5).color(i.muted).a11y_hidden())
+            .radius(theme::craft::WELL)
+            .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
             .child(find_field(s, k))
             .child(close_btn),
         k.dark,
@@ -279,12 +281,15 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         row()
             .key("find-card-bar")
             .w_full()
-            .pt(14.0)
-            .pb(6.0)
+            .pt(12.0)
+            .pb(4.0)
             .pl(left_pad)
             .pr(right_pad)
+            .gap(10.0)
             .center_y()
-            .child(search_pill),
+            .justify_between()
+            .child(search_well)
+            .child(filter_icon_button(k, &f.query)),
     );
     // The model reading a search that found nothing (know.rs).
     head = head.children(crate::parts::answer::reading_search(k, mail));
@@ -360,26 +365,17 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     }
     let answered = !f.answered.is_empty() && f.answered == crate::mail::find::engine_text(q);
     if q.is_empty() {
-        head = head.child(
-            row()
-                .key("find-subheader")
-                .w_full()
-                .min_h(32.0)
-                .pl(left_pad)
-                .pr(right_pad)
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    if !mail.recent().is_empty() {
-                        text("Recent searches").font(ty::HEADING).color(i.muted).role("heading").label("Recent searches")
-                    } else {
-                        el().a11y_hidden()
-                    },
-                )
-                .child(filter_icon_button(k, &f.query)),
-        );
         if !mail.recent().is_empty() {
+            head = head.child(
+                row()
+                    .key("find-recent-heading")
+                    .w_full()
+                    .min_h(28.0)
+                    .pl(left_pad)
+                    .pr(right_pad)
+                    .center_y()
+                    .child(text("Recent searches").font(ty::HEADING).color(i.muted).role("heading").label("Recent searches")),
+            );
             for (n, r) in mail.recent().iter().enumerate() {
                 let words = r.clone();
                 let b = row()
@@ -403,52 +399,37 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     } else if answered || (!f.answered.is_empty() && (f.total > 0 || f.stale)) {
         let shown = if answered { q } else { f.answered.as_str() };
         let empty_msg = format!("Nothing matches “{shown}”.");
-        let results_label = match (f.total, f.more) {
-            (_, true) => "Results 1,000+".to_owned(),
-            (n, false) => format!("Results {}", crate::mail::dir::grouped(n)),
-        };
         let missing = |a: &&inbox_api::Account| a.info.kind != "synthetic" && matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial) && a.trouble.is_none();
         let accounts = &mail.directory().accounts;
         let partial = accounts.iter().filter(missing).any(|a| a.inventory.paused.is_none() && (a.inventory.eta.is_some() || matches!(a.sync, inbox_api::SyncState::Syncing { .. })));
         let paused = !partial && accounts.iter().filter(missing).any(|a| a.inventory.paused.is_some());
         let suffix = if partial {
-            Some("older mail still downloading")
+            Some("Older mail still downloading")
         } else if paused {
-            Some("older mail paused")
+            Some("Older mail paused")
         } else {
             None
         };
-        let mut status_left = row()
-            .key("find-count")
-            .gap(8.0)
-            .center_y()
-            .min_w(0.0)
-            .shrink()
-            .role("status")
-            .label(results_label.clone())
-            .child(text(results_label).font(weight(ty::UI, 560.0)).color(i.text).a11y_hidden());
-        if let Some(hint) = suffix {
-            status_left = status_left
-                .child(text("·").font(ty::META).color(i.faint).a11y_hidden())
-                .child(text(hint).font(ty::META).color(i.muted).a11y_hidden());
+        if suffix.is_some() || f.stale {
+            let mut note_row = row()
+                .key("find-status-note")
+                .w_full()
+                .min_h(26.0)
+                .pl(left_pad)
+                .pr(right_pad)
+                .gap(8.0)
+                .center_y();
+            if let Some(hint) = suffix {
+                note_row = note_row.child(text(hint).font(ty::META).color(i.muted));
+            }
+            if f.stale {
+                if suffix.is_some() {
+                    note_row = note_row.child(text("·").font(ty::META).color(i.faint).a11y_hidden());
+                }
+                note_row = note_row.child(small_button(k, "find-refresh".into(), "Refresh", Event::FindRefresh));
+            }
+            head = head.child(note_row);
         }
-        if f.stale {
-            status_left = status_left
-                .child(text("·").font(ty::META).color(i.faint).a11y_hidden())
-                .child(small_button(k, "find-refresh".into(), "Refresh", Event::FindRefresh));
-        }
-        let subheader = row()
-            .key("find-subheader")
-            .w_full()
-            .min_h(32.0)
-            .pl(left_pad)
-            .pr(right_pad)
-            .gap(8.0)
-            .center_y()
-            .justify_between()
-            .child(status_left)
-            .child(filter_icon_button(k, &f.query));
-        head = head.child(subheader);
 
         if answered && f.total == 0 && !f.stale {
             let note = match (partial, paused) {
@@ -468,20 +449,6 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     .child(text(note).font(ty::UI).color(i.muted).wrap().max_w(520.0).role("status")),
             );
         }
-    } else {
-        head = head.child(
-            row()
-                .key("find-subheader")
-                .w_full()
-                .min_h(32.0)
-                .pl(left_pad)
-                .pr(right_pad)
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .child(row().key("find-count").child(text("Searching…").font(ty::META).color(i.faint)))
-                .child(filter_icon_button(k, &f.query)),
-        );
     }
     if !q.is_empty() && empty.is_none() && f.indexing > 0 {
         head = head.child(line("find-indexing", format!("Still indexing {} messages, so some may be missing.", crate::mail::dir::grouped(f.indexing)), i.faint));

@@ -304,15 +304,19 @@ fn rich_prose<S: UnifiedHost>(k: &Kit, key: String, raw: &str, citations: &[AiCi
 }
 
 // ---------------------------------------------------------------------------------------------
-// Text truncation & submission helpers
+// Submission helpers
 // ---------------------------------------------------------------------------------------------
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
-    }
+/// Returns `true` when submitting a chat prompt should also open/populate the left in-card Search
+/// screen:
+/// - Initial prompt submitted from the Ask search bar (`SidebarMode::SearchAndCommands`), OR
+/// - First prompt of a brand-new empty chat (`messages.is_empty() && active_session_id.is_none()`).
+///
+/// Follow-up turns typed into `Ask a follow up` inside an already-active chat NEVER touch or
+/// overwrite the left Search bar.
+fn should_open_linked_search(state: &UnifiedSidebarState) -> bool {
+    state.mode == SidebarMode::SearchAndCommands
+        || (state.messages.is_empty() && state.active_session_id.is_none())
 }
 
 fn submit_chat_prompt<S: UnifiedHost>(s: &mut S, prompt: String, tx: &mut Tx) {
@@ -330,9 +334,7 @@ fn submit_chat_prompt<S: UnifiedHost>(s: &mut S, prompt: String, tx: &mut Tx) {
     }
     let open = s.mail().shown_key().cloned();
     // Always give the AI agent access to all mail while silently including current open thread context.
-    let was_search_mode = s.unified().mode == SidebarMode::SearchAndCommands;
-    let first_turn = s.unified().messages.is_empty();
-    let reading_thread = s.mail().open_key().is_some() && !s.mail().split_on();
+    let open_linked_search = should_open_linked_search(s.unified());
     {
         let st = s.unified_mut();
         st.scope = AiChatScope::FollowOpen(open);
@@ -344,9 +346,9 @@ fn submit_chat_prompt<S: UnifiedHost>(s: &mut S, prompt: String, tx: &mut Tx) {
     *s.unified_chat_edit() = TextEdit::new("");
     s.unified_chat_edit().focused = true;
     s.unified_ask(AiReq::ChatSend(req), tx);
-    // Linked Ask -> In-Card Search: auto-open the center search results screen pre-filled with the
-    // query so matching emails show immediately beside the AI answer (without stealing focus).
-    if was_search_mode || first_turn || !reading_thread {
+    // Linked Ask -> In-Card Search: only auto-open/populate the center search screen on the
+    // initial prompt when starting a new chat; follow-up turns leave the left search bar intact.
+    if open_linked_search {
         s.unified_open_search(trimmed, false, tx);
     }
     tx.focus_when_shown(CHAT_INPUT_KEY, false);
@@ -1896,9 +1898,9 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
     Some(turn)
 }
 
-/// Docked bottom follow-up composer + quiet `Q Results for "<query>"` chip (sibling OUTSIDE
-/// `chat-scroll`, zero blur, zero scope dropdown).
-fn chat_composer_dock<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, chat_edit: &TextEdit, width_pt: f32, bg: rune::Color) -> El {
+/// Docked bottom follow-up composer (sibling OUTSIDE `chat-scroll`, zero blur, zero scope
+/// dropdown).
+fn chat_composer_dock<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, chat_edit: &TextEdit, bg: rune::Color) -> El {
     let i = theme::ink(k.dark);
     let streaming = state.is_streaming();
     let has_text = !chat_edit.text.trim().is_empty();
@@ -1932,55 +1934,6 @@ fn chat_composer_dock<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, chat
                     s.unified_mut().rev += 1;
                 })),
         );
-    }
-
-    // Quiet `Q Results for "<query>"` chip above the follow-up bar to jump straight to matching
-    // email results in the center panel (e.g. after reading a cited thread).
-    if let Some(last_query) = state
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == AiChatRole::User && !m.text.trim().is_empty())
-        .map(|m| m.text.trim().to_owned())
-    {
-        let q_open = last_query.clone();
-        let chip_label = format!("Results for “{}”", truncate_chars(&last_query, 32));
-        let chip = row()
-            .key("unified-results-chip")
-            .role("button")
-            .label(chip_label.clone())
-            .help("Show matching emails in search")
-            .h(26.0)
-            .px(10.0)
-            .gap(6.0)
-            .center_y()
-            .min_w(0.0)
-            .shrink()
-            .max_w((width_pt - 24.0).max(160.0))
-            .radius(13.0)
-            .fill(i.page)
-            .hover(i.hover)
-            .press(i.pressed)
-            .hover_group()
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .cursor(rune::Cursor::Pointer)
-            .child(icon(&glyphs::SEARCH, 12.0).color(i.faint).group_color(i.text).a11y_hidden())
-            .child(
-                text(chip_label)
-                    .font(ty::META)
-                    .color(i.muted)
-                    .group_color(i.text)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0)
-                    .a11y_hidden(),
-            )
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                s.unified_open_search(q_open.clone(), true, tx);
-            });
-        dock = dock.child(row().key("unified-results-chip-row").w_full().child(k.interactive(chip)));
     }
 
     let placeholder = if streaming {
@@ -2222,7 +2175,7 @@ pub fn view<S: UnifiedHost>(
                 .min_h(0.0)
                 .child(header)
                 .child(k.scroll_bar(scroll))
-                .child(chat_composer_dock::<S>(k, state, chat_edit, width_pt, tray_bg))
+                .child(chat_composer_dock::<S>(k, state, chat_edit, tray_bg))
         }
     };
 
@@ -2322,5 +2275,199 @@ mod tests {
         let h2 = sender_hue("billing@stratus.example");
         assert_eq!(h1, h2);
         assert!((0.0..360.0).contains(&h1));
+    }
+
+    struct TestUnifiedHost {
+        mail: Mail,
+        accounts: crate::accounts::Accounts,
+        unified: UnifiedSidebarState,
+        search_edit: TextEdit,
+        chat_edit: TextEdit,
+        pending_prompt: String,
+        chat_sends: Vec<String>,
+        opened_searches: Vec<(String, bool)>,
+    }
+
+    impl TestUnifiedHost {
+        fn new() -> Self {
+            let mail = Mail::new(
+                inbox_core::Settings::default(),
+                inbox_core::LocalClock::new(1_700_000_000_000, 0),
+                &std::collections::HashMap::new(),
+            );
+            let mut unified = UnifiedSidebarState::default();
+            unified.open = true;
+            unified.mode = SidebarMode::SearchAndCommands;
+            Self {
+                mail,
+                accounts: crate::accounts::Accounts::default(),
+                unified,
+                search_edit: TextEdit::new(""),
+                chat_edit: TextEdit::new(""),
+                pending_prompt: String::new(),
+                chat_sends: Vec::new(),
+                opened_searches: Vec::new(),
+            }
+        }
+    }
+
+    impl Host for TestUnifiedHost {
+        fn mail(&self) -> &Mail { &self.mail }
+        fn send(&mut self, event: Event, _tx: &mut Tx) { let _ = self.mail.step(event, 0.0); }
+        fn send_quiet(&mut self, event: Event) { let _ = self.mail.step(event, 0.0); }
+        fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+        fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+        fn accounts(&self) -> &crate::accounts::Accounts { &self.accounts }
+        fn mac(&self) -> crate::native::MacState { unreachable!() }
+        fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
+        fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+        fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+        fn remote_back(&mut self) -> bool { false }
+        fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+        fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+        fn html(&self) -> &crate::html::Html { unreachable!() }
+        fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
+        fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+        fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+        fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+        fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+        fn compose_enter(&mut self, _: crate::compose::Field) {}
+        fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+        fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+        fn compose_hide_people(&mut self) {}
+        fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+        fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+        fn compose_toggle(&mut self, _: bool) {}
+        fn compose_show_bcc(&mut self) {}
+        fn compose_keep_this(&mut self) {}
+        fn compose_open_other(&mut self, _: &mut Tx) {}
+        fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+        fn compose_line(&mut self, _: &str) {}
+        fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+        fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+        fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+        fn compose_all_files(&mut self) {}
+        fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+        fn cancel_remove(&mut self) -> bool { false }
+        fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+        fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+        fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+        fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+        fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+        fn compose_moving(&mut self, _: f64) {}
+        fn compose_from_open(&mut self) {}
+        fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+        fn compose_later_open(&mut self, _: bool) {}
+        fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_later_unread(&mut self) {}
+        fn compose_from(&mut self, _: String, _: String) {}
+        fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+        fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+        fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+        fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+        fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+        fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+    }
+
+    impl UnifiedHost for TestUnifiedHost {
+        fn unified(&self) -> &UnifiedSidebarState { &self.unified }
+        fn unified_mut(&mut self) -> &mut UnifiedSidebarState { &mut self.unified }
+        fn unified_search_edit(&mut self) -> &mut TextEdit { &mut self.search_edit }
+        fn unified_chat_edit(&mut self) -> &mut TextEdit { &mut self.chat_edit }
+        fn unified_ask(&mut self, req: AiReq, _tx: &mut Tx) {
+            if let AiReq::ChatSend(chat_req) = req {
+                self.chat_sends.push(chat_req.text);
+            }
+        }
+        fn unified_open_search(&mut self, query: String, focus_search: bool, _tx: &mut Tx) {
+            self.opened_searches.push((query, focus_search));
+        }
+        fn unified_open_citation(&mut self, _: Key, _: Option<String>, _: &mut Tx) {}
+        fn unified_execute_proposal(&mut self, _: AiProposedAction, _: &mut Tx) {}
+    }
+
+    fn submit_trigger_view(_s: &TestUnifiedHost, _cx: &mut rune::Cx<TestUnifiedHost>) -> El {
+        el()
+            .key("submit-trigger")
+            .size(100.0, 40.0)
+            .on_press_tx(|s: &mut TestUnifiedHost, tx: &mut Tx| {
+                let prompt = s.pending_prompt.clone();
+                submit_chat_prompt(s, prompt, tx);
+            })
+    }
+
+    fn trigger_submit(rt: &mut rune::Runtime<TestUnifiedHost>, prompt: &str) {
+        rt.state.pending_prompt = prompt.to_owned();
+        rt.frame(0.0);
+        rt.pointer_down(20.0, 20.0);
+        rt.pointer_up(20.0, 20.0);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn initial_ask_populates_search_but_followup_turns_do_not_overwrite_search() {
+        let mut rt = rune::Runtime::new(
+            TestUnifiedHost::new(),
+            submit_trigger_view,
+            (200.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+
+        // 1. Initial Ask submitted from SearchAndCommands opens & populates the left Search bar.
+        assert!(should_open_linked_search(&rt.state.unified));
+        trigger_submit(&mut rt, "invoices from Acme");
+        assert_eq!(rt.state.chat_sends, vec!["invoices from Acme"]);
+        assert_eq!(rt.state.opened_searches, vec![("invoices from Acme".to_owned(), false)]);
+        assert_eq!(rt.state.unified.mode, SidebarMode::AiChat);
+
+        // Finish streaming run so the next turn submits immediately instead of queuing.
+        let _ = rt.state.unified.cancel_active_run();
+
+        // 2. Follow-up turn typed into `Ask a follow up` ONLY sends to AI chat and does NOT touch search.
+        assert!(!should_open_linked_search(&rt.state.unified));
+        trigger_submit(&mut rt, "which one is due first?");
+        assert_eq!(rt.state.chat_sends, vec!["invoices from Acme", "which one is due first?"]);
+        assert_eq!(
+            rt.state.opened_searches,
+            vec![("invoices from Acme".to_owned(), false)],
+            "follow-up turn must NOT overwrite the left Search bar"
+        );
+
+        // 3. Starting a fresh `+ New chat` and submitting its initial prompt DOES populate search.
+        let _ = rt.state.unified.cancel_active_run();
+        rt.state.unified.new_chat(None);
+        assert!(should_open_linked_search(&rt.state.unified));
+        trigger_submit(&mut rt, "flight confirmations");
+        assert_eq!(
+            rt.state.opened_searches,
+            vec![
+                ("invoices from Acme".to_owned(), false),
+                ("flight confirmations".to_owned(), false),
+            ]
+        );
+
+        // 4. Reopening a persisted session and sending a follow-up does NOT overwrite search.
+        let _ = rt.state.unified.cancel_active_run();
+        let _ = rt.state.unified.reopen_session("session-42".to_owned());
+        assert!(!should_open_linked_search(&rt.state.unified));
+        trigger_submit(&mut rt, "ok thanks");
+        assert_eq!(
+            rt.state.opened_searches,
+            vec![
+                ("invoices from Acme".to_owned(), false),
+                ("flight confirmations".to_owned(), false),
+            ]
+        );
     }
 }
