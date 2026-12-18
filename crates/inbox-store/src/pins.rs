@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 /// or `local_actions.id`, allowing `UndoMail(op)` and `UndoPin(op)` to undo seamlessly.
 pub const PIN_OP_BASE: i64 = 1_000_000_000_000;
 
-/// An untouched inbox message old enough to check for expired sign-in / 2FA code auto-archiving.
+/// An active inbox single-message candidate eligible to check for expired sign-in / 2FA code or
+/// magic-link auto-archiving (and upcoming expiry scheduling).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpiredSigninCandidate {
     pub account: String,
@@ -17,6 +18,7 @@ pub struct ExpiredSigninCandidate {
     pub entry: String,
     pub subject: String,
     pub from: String,
+    pub from_addr: Option<String>,
     pub preview: String,
     pub text: String,
     pub date_ms: i64,
@@ -268,44 +270,86 @@ impl Store {
         Ok(prev)
     }
 
-    /// Untouched inbox messages in `[oldest_ms, cutoff_ms]` that are unread, unstarred, unpinned,
-    /// unwatched, not yet auto-archived, and not in Trash/Spam/Sent/Drafts.
+    /// Active inbox single-message candidates in `[oldest_ms, newest_ms]` that are unstarred,
+    /// unsnoozed, unpinned, unwatched, not manually filing/triage-overridden, not yet
+    /// auto-archived, and not in Trash/Spam/Sent/Drafts (accounting for pending `write_job`s).
     pub fn expired_signin_candidates(
         &self,
-        cutoff_ms: i64,
+        newest_ms: i64,
         oldest_ms: i64,
     ) -> Result<Vec<ExpiredSigninCandidate>> {
-        let mut st = self.db.prepare_cached(
+        let has_writes = self.wishlist_table_exists("write_job")?
+            && self.db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM write_job WHERE state IN ('queued','handed','sending','waiting','accepted','uncertain'))",
+            )?.query_row([], |r| r.get::<_, bool>(0))?;
+        let has_triage_overrides = self.wishlist_table_exists("triage_overrides")?;
+        let has_snoozes = self.wishlist_table_exists("snoozes")?;
+
+        let starred_guard = if has_writes {
+            "coalesce((SELECT p.desired FROM write_job j JOIN write_group g ON g.id=j.op JOIN write_patch p ON p.j=j.j WHERE j.entry=e.id AND g.a=e.a AND p.field='starred' AND j.state IN ('queued','handed','sending','uncertain','waiting','accepted') ORDER BY j.j DESC LIMIT 1), e.starred)=0"
+        } else {
+            "e.starred=0"
+        };
+        let inbox_guard = if has_writes {
+            "EXISTS(SELECT 1 FROM collections b WHERE b.a=e.a AND b.role='inbox' AND coalesce((SELECT p.desired FROM write_job j JOIN write_group g ON g.id=j.op JOIN write_patch p ON p.j=j.j WHERE j.entry=e.id AND g.a=e.a AND p.field='box:'||b.id AND j.state IN ('queued','handed','sending','uncertain','waiting','accepted') ORDER BY j.j DESC LIMIT 1), EXISTS(SELECT 1 FROM memberships m WHERE (m.a,m.entry,m.box)=(e.a,e.id,b.id)))=1)"
+        } else {
+            "EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')"
+        };
+        let excluded_box_guard = if has_writes {
+            "NOT EXISTS(SELECT 1 FROM collections b WHERE b.a=e.a AND b.role IN ('junk','trash','sent','drafts') AND coalesce((SELECT p.desired FROM write_job j JOIN write_group g ON g.id=j.op JOIN write_patch p ON p.j=j.j WHERE j.entry=e.id AND g.a=e.a AND p.field='box:'||b.id AND j.state IN ('queued','handed','sending','uncertain','waiting','accepted') ORDER BY j.j DESC LIMIT 1), EXISTS(SELECT 1 FROM memberships m WHERE (m.a,m.entry,m.box)=(e.a,e.id,b.id)))=1)"
+        } else {
+            "NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))"
+        };
+        let snooze_guard = if has_snoozes {
+            "AND NOT EXISTS(SELECT 1 FROM snoozes sz WHERE (sz.a,sz.conversation)=(e.a,e.conversation))"
+        } else {
+            ""
+        };
+        let triage_override_guard = if has_triage_overrides {
+            "AND NOT EXISTS(SELECT 1 FROM triage_overrides tov WHERE (tov.a,tov.conversation)=(e.a,e.conversation) AND tov.deleted=0)"
+        } else {
+            ""
+        };
+
+        let sql = format!(
             "SELECT e.a,e.conversation,e.id,
                     coalesce((SELECT h.subject FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id)),c.title),
                     coalesce(nullif(e.author,''),e.endpoint,''),
+                    e.endpoint,
                     coalesce(e.preview,''),
-                    coalesce((SELECT substr(p.readable,1,2000) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1),''),
+                    coalesce((SELECT substr(p.readable,1,16384) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1),''),
                     e.date_ms
              FROM entries e
              JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
+             JOIN accounts a ON a.id=e.a
              WHERE e.date_ms<=?1 AND e.date_ms>=?2
-               AND e.unread=1 AND e.starred=0
-               AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
-               AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))
+               AND (a.kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+               AND {starred_guard}
+               AND {inbox_guard}
+               AND {excluded_box_guard}
+               {snooze_guard}
                AND NOT EXISTS(SELECT 1 FROM pinned_conversation pc WHERE (pc.a,pc.conversation)=(e.a,e.conversation))
                AND NOT EXISTS(SELECT 1 FROM watched_conversation wc WHERE (wc.a,wc.conversation)=(e.a,e.conversation))
+               AND NOT EXISTS(SELECT 1 FROM filing_override fo WHERE (fo.a,fo.conversation)=(e.a,e.conversation))
+               {triage_override_guard}
                AND NOT EXISTS(SELECT 1 FROM signin_auto_archived sa WHERE (sa.a,sa.entry)=(e.a,e.id))
                AND (SELECT count(*) FROM entries oe WHERE (oe.a,oe.conversation)=(e.a,e.conversation))=1
              ORDER BY e.date_ms DESC
-             LIMIT 200",
-        )?;
+             LIMIT 500"
+        );
+        let mut st = self.db.prepare_cached(&sql)?;
         Ok(st
-            .query_map(params![cutoff_ms, oldest_ms], |r| {
+            .query_map(params![newest_ms, oldest_ms], |r| {
                 Ok(ExpiredSigninCandidate {
                     account: r.get(0)?,
                     conversation: r.get(1)?,
                     entry: r.get(2)?,
                     subject: r.get(3)?,
                     from: r.get(4)?,
-                    preview: r.get(5)?,
-                    text: r.get(6)?,
-                    date_ms: r.get(7)?,
+                    from_addr: r.get(5)?,
+                    preview: r.get(6)?,
+                    text: r.get(7)?,
+                    date_ms: r.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

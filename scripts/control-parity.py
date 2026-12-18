@@ -92,13 +92,13 @@ def compare(tool, field, schema, offered):
 groups_in_ui = settings_choices()
 labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Theme": "theme", "Accent": "accent",
           "Density": "density", "Text size": "text_size", "Bundles": "bundles", "Sign-in codes": "done_after_copy",
-          "Auto-archive sign-in codes": "auto_archive_signin_codes", "Shortcut preset": "keybindings_preset",
+          "Expired sign-in codes & links": "auto_archive_signin_codes", "Shortcut preset": "keybindings_preset",
           "Morning brief": "morning_brief", "Conversations": "reader", "Opening a conversation": "open_motion", "View": "view_layout",
           "From Contacts": "contact_pictures", "From Gravatar": "gravatar"}
 translations = {"notify": {"All mail": "All", "People": "People", "Watched only": "Watched", "Off": "Off"},
                 "text_size": {"90%": "smaller", "100%": "default", "110%": "larger", "125%": "largest"},
                 "done_after_copy": {"Keep": False, "Done once copied": True},
-                "auto_archive_signin_codes": {"Off": False, "After 15 min": True},
+                "auto_archive_signin_codes": {"Keep": False, "Auto-archive": True},
                 "keybindings_preset": {"Crypt": "crypt", "Gmail": "gmail", "Superhuman": "superhuman"},
                 "morning_brief": {"Off": False, "On": True},
                 "contact_pictures": {"Off": False, "On": True}, "gravatar": {"Off": False, "On": True},

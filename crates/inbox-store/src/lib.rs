@@ -558,6 +558,7 @@ impl Store {
         store.init_autopilot()?;
         store.init_files()?;
         store.init_repairs()?;
+        store.init_wishlist()?;
         store.init_triage()?;
         stamp(&store.db)?;
         Ok(store)

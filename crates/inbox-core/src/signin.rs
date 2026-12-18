@@ -27,6 +27,43 @@ const BUTTONS: &[&str] = &["sign in", "sign-in", "log in", "log-in", "login", "v
 const LINK_SUBJECTS: &[&str] = &["sign in to", "log in to", "login link", "sign-in link", "sign in link", "magic link", "verify your email", "confirm your email", "secure link"];
 /// Words before an address in a plain-text mail that make it the sign-in link.
 const LINK_LEADS: &[&str] = &["sign in", "signing in", "log in", "login", "magic link", "verify", "confirm"];
+/// Phrases that identify a security alert, new-login notice, breach, or password-change email
+/// rather than an ephemeral magic sign-in link.
+const SECURITY_ALERTS: &[&str] = &[
+    "security alert",
+    "new sign-in",
+    "new sign in",
+    "new login",
+    "new log-in",
+    "unusual sign-in",
+    "unusual sign in",
+    "unusual login",
+    "suspicious sign-in",
+    "suspicious sign in",
+    "suspicious login",
+    "sign-in alert",
+    "login alert",
+    "signed in from",
+    "logged in from",
+    "signed in on",
+    "logged in on",
+    "password changed",
+    "password was changed",
+    "password has been changed",
+    "password updated",
+    "password was reset",
+    "account compromised",
+    "unauthorized access",
+    "unauthorized sign-in",
+    "unauthorized login",
+    "data breach",
+    "security breach",
+    "recovery email changed",
+    "recovery phone changed",
+    "2-step verification turned",
+    "two-factor authentication was disabled",
+    "two-factor authentication disabled",
+];
 /// The most of a text, and of an HTML body, that is read.
 const TEXT_MAX: usize = 16 * 1024;
 const HTML_MAX: usize = 512 * 1024;
@@ -95,6 +132,20 @@ pub fn fresh(date_ms: i64, expires: Option<i64>, now_ms: i64) -> bool {
 /// When it stops counting: its expiry, or 15 minutes after it came; never past an hour.
 pub fn ends(date_ms: i64, expires: Option<i64>) -> i64 {
     expires.unwrap_or(date_ms + FRESH_MS).min(date_ms + LONGEST_MS)
+}
+
+/// Whether a sign-in that came at `date_ms` (and stops at `expires`, if stated) has expired by
+/// `now_ms`. Future-dated messages (ahead of `now_ms`) are never considered expired.
+pub fn expired(date_ms: i64, expires: Option<i64>, now_ms: i64) -> bool {
+    now_ms >= ends(date_ms, expires) && !fresh(date_ms, expires, now_ms)
+}
+
+/// Whether the subject or start of text reads like a security alert, password-change notice, or
+/// new-device login notification (never to be treated as an ephemeral magic sign-in link).
+pub fn is_security_alert(subject: &str, text: &str) -> bool {
+    let subj = lower(cut(subject, 512));
+    let start = lower(cut(text, 2048));
+    SECURITY_ALERTS.iter().any(|p| has(&subj, p) || has(&start, p))
 }
 
 /// How long "expires in 15 minutes", "valid for 10 min" or "expires in an hour" says, in ms.
@@ -330,5 +381,41 @@ mod tests {
         assert!(looks_like_signin_code("Magic link for Crypt", "Click here to log in."));
         assert!(!looks_like_signin_code("Your order receipt #482910", "Thanks for your purchase."));
         assert!(!looks_like_signin_code("Meeting notes 2026", "Let's chat at 3pm."));
+    }
+
+    #[test]
+    fn expired_respects_default_stated_and_cap_and_ignores_future() {
+        let t0 = 1_700_000_000_000_i64;
+        // Default 15m expiry when none stated
+        assert!(!expired(t0, None, t0 - 10 * 60_000), "future-dated mail is never expired");
+        assert!(!expired(t0, None, t0 + FRESH_MS - 1));
+        assert!(expired(t0, None, t0 + FRESH_MS));
+
+        // Shorter stated expiry (10m)
+        let exp10 = Some(t0 + 10 * 60_000);
+        assert_eq!(ends(t0, exp10), t0 + 10 * 60_000);
+        assert!(!expired(t0, exp10, t0 + 9 * 60_000));
+        assert!(expired(t0, exp10, t0 + 10 * 60_000));
+
+        // Longer stated expiry (30m, below 60m cap)
+        let exp30 = Some(t0 + 30 * 60_000);
+        assert_eq!(ends(t0, exp30), t0 + 30 * 60_000);
+        assert!(!expired(t0, exp30, t0 + 20 * 60_000));
+        assert!(expired(t0, exp30, t0 + 30 * 60_000));
+
+        // Very long stated expiry (2h) is capped at LONGEST_MS (60m)
+        let exp2h = Some(t0 + 120 * 60_000);
+        assert_eq!(ends(t0, exp2h), t0 + LONGEST_MS);
+        assert!(!expired(t0, exp2h, t0 + 59 * 60_000));
+        assert!(expired(t0, exp2h, t0 + LONGEST_MS));
+    }
+
+    #[test]
+    fn security_alert_distinguishes_alerts_from_magic_links() {
+        assert!(is_security_alert("Security alert: New sign-in on Mac", "We noticed a new sign-in from Chrome."));
+        assert!(is_security_alert("Your password was changed", "If you didn't change your password, secure your account."));
+        assert!(is_security_alert("New sign in to Harbor from Chrome on macOS", "Review activity on your account."));
+        assert!(!is_security_alert("Sign in to Harbor", "Use the button below to sign in. This link expires in 15 minutes."));
+        assert!(!is_security_alert("Your Kestrel Bank verification code", "Your Kestrel Bank verification code is 705218. It expires in 10 minutes."));
     }
 }

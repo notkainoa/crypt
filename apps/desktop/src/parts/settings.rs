@@ -3222,14 +3222,14 @@ fn inbox_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         card_row(
             k,
             "auto-archive-signin",
-            "Auto-archive sign-in codes",
-            Some("Keep your inbox clear by archiving expired one-time login codes."),
+            "Expired sign-in codes & links",
+            Some("Automatically archive one-time login codes and magic sign-in links once they expire."),
             segments_w::<S, bool>(
                 k,
-                "Auto-archive sign-in codes",
-                &[false, true],
+                "Expired sign-in codes & links",
+                &[true, false],
                 settings.auto_archive_signin_codes,
-                |b| if b { "After 15 min" } else { "Off" },
+                |b| if b { "Auto-archive" } else { "Keep" },
                 Event::SetAutoArchiveSignin,
                 content_w,
             ),
@@ -3563,7 +3563,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Bundles", subtitle: "Group newsletters and updates in the inbox", keywords: "inbox tabs categories group newsletters", section: Section::Inbox, target_key: "bundles" },
     SearchEntry { title: "Morning brief", subtitle: "Quiet summary of unread mail", keywords: "digest summary brief unread", section: Section::Inbox, target_key: "morning-brief" },
     SearchEntry { title: "Done after copy", subtitle: "Archive verification emails after copying a code", keywords: "otp sign-in code 2fa verification copy archive", section: Section::Inbox, target_key: "codes-done" },
-    SearchEntry { title: "Auto-archive sign-in codes", subtitle: "Archive expired one-time codes after 15 minutes", keywords: "otp 2fa login code expire clean", section: Section::Inbox, target_key: "auto-archive-signin" },
+    SearchEntry { title: "Expired sign-in codes & links", subtitle: "Automatically archive expired one-time codes and magic login links", keywords: "otp 2fa login code magic link expire archive clean", section: Section::Inbox, target_key: "auto-archive-signin" },
     // Snippets
     SearchEntry { title: "Snippets", subtitle: "Reusable text templates triggered with ;", keywords: "canned replies templates macros saved text", section: Section::Snippets, target_key: "snippets-heading" },
     // Rules

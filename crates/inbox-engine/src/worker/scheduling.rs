@@ -873,6 +873,7 @@ impl Worker {
                     // As a round's new mail: the person's rules, the screener, then the list,
                     // and the read-ahead for its previews (else they wait for the next round).
                     self.autopilot_turn();
+                    crate::log::ok_or_note("sync expired signin sweep", self.sweep_expired_signin().map(|_| ()));
                     crate::log::ok_or_note("prepare arrivals", self.prepare_arrivals());
                     if self.fetches(&a) {
                         self.screen_turn();
@@ -937,6 +938,7 @@ impl Worker {
                 // Only where this Mac fetches the account (P4's roles), as in the sync page.
                 // New mail meets the person's rules first, OpenCode or not.
                 self.autopilot_turn();
+                crate::log::ok_or_note("sync expired signin sweep", self.sweep_expired_signin().map(|_| ()));
                 crate::log::ok_or_note("prepare arrivals", self.prepare_arrivals());
                 if fresh && self.fetches(&a) {
                     self.down.remove(&a);

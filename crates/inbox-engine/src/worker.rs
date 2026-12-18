@@ -690,8 +690,11 @@ struct Worker {
     requests: request::Requests,
     /// Arrival-time background remote-image prefetcher.
     image_prefetch: image_prefetch::ImagePrefetch,
-    /// Opt-in auto-archive for untouched sign-in codes older than 15 minutes.
+    /// Auto-archive expired sign-in codes and magic login links (default on).
     auto_archive_signin: bool,
+    /// Cached `(revision, soonest_signin_ends_ms)` for `next_later()` so idle loop iterations
+    /// avoid re-querying SQLite when store state has not changed.
+    next_signin_cache: std::cell::Cell<Option<(u64, Option<i64>)>>,
     arrivals: arrival::Arrivals,
     /// Pending coalesced Notice::Changed merged across back-to-back queued commands.
     pending_change: Option<PendingChange>,
@@ -797,7 +800,7 @@ attach::clean_partial(&o.profile);
     store.init_local_journal()?;
     let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
-      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).is_ok_and(|v|v.trim()=="1"),pending_change:None,coalescing:false,triage:Default::default(),chat_runs:Default::default()};
+      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,triage:Default::default(),chat_runs:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
     crate::log::ok_or_note("store: collect_blobs failed", w.store.collect_blobs(&w.dir));
@@ -867,6 +870,9 @@ attach::clean_partial(&o.profile);
     crate::log::ok_or_note("check messages", w.tidy_checks());
     // Set up any outstanding outgoing transport.
     w.send_setup_soon();
+    if w.auto && !w.mesh_starting() {
+        crate::log::ok_or_note("startup expired signin sweep", w.sweep_expired_signin().map(|_| ()));
+    }
 
     let mut autopilot_due=Instant::now();
     let mut inbox_checked=clock.now_ms;
@@ -1169,6 +1175,7 @@ impl Worker {
             self.send_setup_soon();
         }
         self.revision = self.store.version()?;
+        self.next_signin_cache.set(None);
         if !self.coalescing {
             self.notice(Notice::Changed {
                 revision: self.revision,
@@ -4031,6 +4038,7 @@ impl Worker {
                     // New mail meets the person's rules first, OpenCode or not.
                     if d.added > 0 {
                         self.autopilot_turn();
+                        crate::log::ok_or_note("sync expired signin sweep", self.sweep_expired_signin().map(|_| ()));
                         crate::log::ok_or_note("prepare arrivals", self.prepare_arrivals());
                         self.prefetch_images(false);
                     }

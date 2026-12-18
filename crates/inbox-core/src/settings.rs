@@ -264,8 +264,8 @@ pub struct Settings {
     /// How a conversation opens and closes: a cut (the default) or a cross-fade.
     #[serde(default)]
     pub open_motion: OpenMotion,
-    /// Automatically archive untouched sign-in / 2FA code emails once they are older than 15 min.
-    #[serde(default)]
+    /// Automatically archive sign-in / 2FA code and magic-link emails once they expire; on by default.
+    #[serde(default = "on", alias = "auto_archive_expired_signin")]
     pub auto_archive_signin_codes: bool,
     /// How the window lays out the list and a conversation: Zen (the default) or Split.
     #[serde(default)]
@@ -481,7 +481,7 @@ impl Default for Settings {
             contact_pictures: false,
             gravatar: false,
             open_motion: OpenMotion::Instant,
-            auto_archive_signin_codes: false,
+            auto_archive_signin_codes: true,
             view_layout: ViewLayout::Zen,
             split_width: SPLIT_WIDTH,
             thread_read_mode: ThreadReadMode::Smart,
@@ -496,6 +496,11 @@ impl Settings {
     /// The signature for a send-as address, if it has one with text.
     pub fn signature(&self, address: &str) -> Option<&Signature> {
         self.signatures.get(&address.trim().to_lowercase()).filter(|s| !s.text.trim().is_empty())
+    }
+
+    /// Whether expired sign-in codes and magic login links are automatically archived.
+    pub fn auto_archive_expired_signin(&self) -> bool {
+        self.auto_archive_signin_codes
     }
 
     /// Sets an address's signature; an empty one goes.
@@ -604,8 +609,15 @@ mod aplos_tests {
         let s: Settings = serde_json::from_str(r#"{"version":1,"preset":"column"}"#).expect("old settings parse");
         assert_eq!(s.thread_read_mode, ThreadReadMode::Smart);
         assert!(s.ai_row_summaries && s.ai_row_actions && s.ai_home_sorting);
+        assert!(s.auto_archive_signin_codes && s.auto_archive_expired_signin());
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).expect("ser")).expect("de");
         assert_eq!(back, s);
+
+        let off: Settings = serde_json::from_str(r#"{"version":1,"preset":"column","auto_archive_signin_codes":false}"#).expect("explicit false");
+        assert!(!off.auto_archive_signin_codes && !off.auto_archive_expired_signin());
+
+        let alias: Settings = serde_json::from_str(r#"{"version":1,"preset":"column","auto_archive_expired_signin":false}"#).expect("alias false");
+        assert!(!alias.auto_archive_signin_codes && !alias.auto_archive_expired_signin());
     }
 
     #[test]
