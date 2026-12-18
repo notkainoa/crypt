@@ -21,8 +21,9 @@ use crate::ai::verify::{
     validate_short_summary, validate_why, verify_thread_summary,
 };
 use inbox_api::{
-    ActionKind, ActionSlot, AplosJob, DecidedBy, MAX_QUICK_REPLIES, MAX_READER_ACTIONS,
-    SuggestedAction, SummaryEligibility, SummaryFact, ThreadSummary, Treatment, TriageState,
+    ActionKind, ActionSlot, AplosJob, DecidedBy, HeroBookingKind, HeroFact, HeroPackageStage,
+    HeroTotalKind, MAX_QUICK_REPLIES, MAX_READER_ACTIONS, SuggestedAction, SummaryEligibility,
+    SummaryFact, ThreadSummary, Treatment, TriageState, format_date_only_utc, format_hero_wall_iso,
 };
 use inbox_store::triage::TriageRecord;
 use serde::Deserialize;
@@ -114,6 +115,169 @@ Answer JSON only:\n\
     )
 }
 
+/// Format a deterministic, engine-verified `HeroFact` into concise prompt lines for the
+/// `Facts (deterministic, verified):` block. Never emits raw URLs.
+pub fn format_deterministic_facts(hero: &HeroFact) -> Vec<String> {
+    match hero {
+        HeroFact::Code { code, for_what, .. } => {
+            let line = match for_what.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(w) => format!("code: {code} ({w})"),
+                None => format!("code: {code}"),
+            };
+            vec![line]
+        }
+        HeroFact::Total { kind, amount, due, reference, .. } => {
+            let kind_word = match kind {
+                HeroTotalKind::Invoice => "invoice",
+                HeroTotalKind::Receipt => "receipt",
+                HeroTotalKind::Refund => "refund",
+            };
+            let mut details = vec![kind_word.to_owned()];
+            if let Some(w) = due {
+                details.push(format!("due {}", format_hero_wall_iso(w)));
+            }
+            if let Some(r) = reference.as_deref().filter(|s| !s.trim().is_empty()) {
+                details.push(format!("ref {r}"));
+            }
+            vec![format!("total: {amount} ({})", details.join(", "))]
+        }
+        HeroFact::Flight { number, airline, from, to, departs, arrives, confirmation, .. } => {
+            let mut details = Vec::new();
+            if !from.is_empty() && !to.is_empty() {
+                details.push(format!("{from} -> {to}"));
+            }
+            if let Some(a) = airline.as_deref().filter(|s| !s.trim().is_empty()) {
+                details.push(a.to_owned());
+            }
+            if let Some(d) = departs {
+                details.push(format!("departs {}", format_hero_wall_iso(d)));
+            }
+            if let Some(a) = arrives {
+                details.push(format!("arrives {}", format_hero_wall_iso(a)));
+            }
+            if let Some(c) = confirmation.as_deref().filter(|s| !s.trim().is_empty()) {
+                details.push(format!("confirmation {c}"));
+            }
+            let line = if details.is_empty() {
+                format!("flight: {number}")
+            } else {
+                format!("flight: {number} ({})", details.join(", "))
+            };
+            vec![line]
+        }
+        HeroFact::Package { stage, carrier, item, number, arrives, .. } => {
+            let stage_word = match stage {
+                HeroPackageStage::Preparing => "Preparing to ship",
+                HeroPackageStage::Shipped => "Shipped",
+                HeroPackageStage::OutForDelivery => "Out for delivery",
+                HeroPackageStage::Delivered => "Delivered",
+                HeroPackageStage::Problem => "Delivery problem",
+            };
+            let head = match carrier.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(c) => format!("{stage_word} via {c}"),
+                None => stage_word.to_owned(),
+            };
+            let mut details = Vec::new();
+            if let Some(i) = item.as_deref().filter(|s| !s.trim().is_empty()) {
+                details.push(i.to_owned());
+            }
+            if let Some(n) = number.as_deref().filter(|s| !s.trim().is_empty()) {
+                details.push(format!("tracking {n}"));
+            }
+            if let Some(a) = arrives {
+                details.push(format!("arrives {}", format_hero_wall_iso(a)));
+            }
+            let line = if details.is_empty() {
+                format!("package: {head}")
+            } else {
+                format!("package: {head} ({})", details.join(", "))
+            };
+            vec![line]
+        }
+        HeroFact::Booking { kind, name, starts, ends, place, confirmation, .. } => {
+            let kind_word = match kind {
+                HeroBookingKind::Hotel => "hotel",
+                HeroBookingKind::Restaurant => "restaurant",
+                HeroBookingKind::Event => "event",
+            };
+            let mut details = Vec::new();
+            if let Some(s) = starts {
+                details.push(format!("starts {}", format_hero_wall_iso(s)));
+            }
+            if let Some(e) = ends {
+                details.push(format!("ends {}", format_hero_wall_iso(e)));
+            }
+            if let Some(p) = place.as_deref().filter(|s| !s.trim().is_empty()) {
+                details.push(p.to_owned());
+            }
+            if let Some(c) = confirmation.as_deref().filter(|s| !s.trim().is_empty()) {
+                details.push(format!("confirmation {c}"));
+            }
+            let base = if name.trim().is_empty() {
+                kind_word.to_owned()
+            } else {
+                format!("{kind_word}: {}", name.trim())
+            };
+            let line = if details.is_empty() {
+                format!("booking: {base}")
+            } else {
+                format!("booking: {base} ({})", details.join(", "))
+            };
+            vec![line]
+        }
+    }
+}
+
+/// Per-email verification corpus for `numbers_copied` and `check_batch_isolation`.
+/// Starts with visible-only `pre.verification_source` and, when `snap.hero` is present on a
+/// non-impostor message, appends its engine-verified deterministic fact lines (including
+/// authenticated JSON-LD facts when `snap.hero_from_json_ld` is true and `trust_tier >= 2`).
+pub fn effective_verification_source<'a>(snap: &'a ThreadSnapshot) -> std::borrow::Cow<'a, str> {
+    let Some(hero) = &snap.hero else {
+        return std::borrow::Cow::Borrowed(&snap.pre.verification_source);
+    };
+    if snap.pre.trust_tier == 0 || (snap.hero_from_json_ld && snap.pre.trust_tier < 2) {
+        return std::borrow::Cow::Borrowed(&snap.pre.verification_source);
+    }
+    let lines = format_deterministic_facts(hero);
+    if lines.is_empty() {
+        return std::borrow::Cow::Borrowed(&snap.pre.verification_source);
+    }
+    let mut out = snap.pre.verification_source.clone();
+    for line in lines {
+        out.push('\n');
+        out.push_str(&line);
+    }
+    // Also expose human short date (e.g. "Jan 5") alongside ISO date for wall fields so the
+    // model can format a verified due/departure/arrival date in either ISO or "Jan 5" form.
+    let mut push_wall = |w: &inbox_api::HeroWall| {
+        out.push(' ');
+        out.push_str(&format_date_only_utc(w.ms));
+    };
+    match hero {
+        HeroFact::Total { due: Some(w), .. } => push_wall(w),
+        HeroFact::Package { arrives: Some(w), .. } => push_wall(w),
+        HeroFact::Flight { departs, arrives, .. } => {
+            if let Some(w) = departs {
+                push_wall(w);
+            }
+            if let Some(w) = arrives {
+                push_wall(w);
+            }
+        }
+        HeroFact::Booking { starts, ends, .. } => {
+            if let Some(w) = starts {
+                push_wall(w);
+            }
+            if let Some(w) = ends {
+                push_wall(w);
+            }
+        }
+        _ => {}
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Build the nonce-fenced user prompt for a batch of 1..=4 items.
 pub fn build_batch_user_prompt(items: &[TriageBatchItem], nonce: &str, text_limit: usize) -> String {
     let mut out = String::with_capacity(items.len() * 1024);
@@ -183,6 +347,18 @@ pub fn build_batch_user_prompt(items: &[TriageBatchItem], nonce: &str, text_limi
                     sanitize_header_field(&a.name, nonce),
                     a.mime
                 ));
+            }
+        }
+        if let Some(hero) = &s.hero
+            && pre.trust_tier > 0
+            && (!s.hero_from_json_ld || pre.trust_tier >= 2)
+        {
+            let det_facts = format_deterministic_facts(hero);
+            if !det_facts.is_empty() {
+                out.push_str("Facts (deterministic, verified):\n");
+                for line in det_facts {
+                    out.push_str(&format!("  - {}\n", sanitize_header_field(&line, nonce)));
+                }
             }
         }
 
@@ -569,10 +745,11 @@ fn run_recursive<'a>(
 
         // Check cross-batch contamination (Wave 4D F11): if any item leaks a sibling's token,
         // split the batch so each email is evaluated in total isolation.
-        let batch_sources: Vec<&str> = slice
+        let owned_sources: Vec<std::borrow::Cow<'_, str>> = slice
             .iter()
-            .map(|i| i.snapshot.pre.verification_source.as_str())
+            .map(|i| effective_verification_source(&i.snapshot))
             .collect();
+        let batch_sources: Vec<&str> = owned_sources.iter().map(AsRef::as_ref).collect();
         if slice.len() > 1 {
             let contaminated = parsed.iter().any(|res| {
                 let Some(idx) = item_id_index(&res.id).and_then(|n| n.checked_sub(1)) else {
@@ -692,7 +869,9 @@ fn verify_llm_item(
         true,
     );
 
-    // Validate `short_summary` strictly against THIS email's visible-only verification source.
+    // Validate `short_summary` strictly against THIS email's verification source (visible text +
+    // deterministic hero facts, including authenticated JSON-LD facts when trust_tier >= 2).
+    let verify_src = effective_verification_source(snap);
     let is_short_human = snap.is_human && pre.human_chars <= SHORT_HUMAN_CHARS;
     let short_summary = if is_short_human {
         None
@@ -700,7 +879,7 @@ fn verify_llm_item(
         let verified = llm
             .short
             .as_deref()
-            .and_then(|s| validate_short_summary(s, &pre.verification_source, pre.trust_tier));
+            .and_then(|s| validate_short_summary(s, verify_src.as_ref(), pre.trust_tier));
         if verified.is_none() && llm.short.is_some() && treatment == Treatment::Brief {
             // Verbatim check failed -> degrade Brief to Full.
             treatment = Treatment::Full;
@@ -711,7 +890,7 @@ fn verify_llm_item(
     let why = llm
         .why
         .as_deref()
-        .and_then(|w| validate_why(w, &pre.verification_source, pre.trust_tier))
+        .and_then(|w| validate_why(w, verify_src.as_ref(), pre.trust_tier))
         .or_else(|| item.heuristic.record.why.clone());
 
     // Build verified facts & ThreadSummary.
@@ -719,7 +898,7 @@ fn verify_llm_item(
     for (k, v) in &llm.facts {
         let k = k.trim();
         let v = v.trim();
-        if !k.is_empty() && !v.is_empty() && numbers_copied(v, &pre.verification_source) {
+        if !k.is_empty() && !v.is_empty() && numbers_copied(v, verify_src.as_ref()) {
             let copyable = v.bytes().any(|b| b.is_ascii_digit());
             facts.push(SummaryFact {
                 label: k.chars().take(32).collect(),
@@ -736,7 +915,7 @@ fn verify_llm_item(
 
     let eligibility = if is_short_human
         || matches!(job, AplosJob::NewPerson | AplosJob::Read)
-        || pre.otp_code.is_some()
+        || crate::ai::heuristic::effective_otp(snap).is_some()
         || !llm.sure
         || pre.trust_tier == 0
     {
@@ -764,7 +943,7 @@ fn verify_llm_item(
             eligibility,
             provenance_msg_id: Some(snap.newest_entry_id.clone()),
         },
-        &pre.verification_source,
+        verify_src.as_ref(),
         is_short_human,
         false,
     );
@@ -772,7 +951,7 @@ fn verify_llm_item(
     // Resolve LLM-proposed action strictly through 1-based pre-extracted link index + engine templates.
     let mut row_candidates = item.heuristic.record.row_actions.clone();
     if let Some(act_spec) = &llm.action
-        && let Some(built) = resolve_llm_action(act_spec, snap)
+        && let Some(built) = resolve_llm_action(act_spec, snap, verify_src.as_ref())
     {
         row_candidates.insert(0, built);
     }
@@ -826,7 +1005,11 @@ fn verify_llm_item(
     }
 }
 
-fn resolve_llm_action(spec: &LlmActionSpec, snap: &ThreadSnapshot) -> Option<SuggestedAction> {
+fn resolve_llm_action(
+    spec: &LlmActionSpec,
+    snap: &ThreadSnapshot,
+    verify_src: &str,
+) -> Option<SuggestedAction> {
     let pre = &snap.pre;
     let link = spec.link.and_then(|idx| resolve_link_index(&pre.links, idx));
     match spec.kind.trim().to_ascii_lowercase().as_str() {
@@ -834,7 +1017,7 @@ fn resolve_llm_action(spec: &LlmActionSpec, snap: &ThreadSnapshot) -> Option<Sug
             let code = spec
                 .code
                 .as_deref()
-                .filter(|c| numbers_copied(c, &pre.verification_source))
+                .filter(|c| numbers_copied(c, verify_src))
                 .or_else(|| crate::ai::heuristic::effective_otp(snap))?;
             Some(build_verified_action(
                 ActionKind::CopyCode,
@@ -852,7 +1035,7 @@ fn resolve_llm_action(spec: &LlmActionSpec, snap: &ThreadSnapshot) -> Option<Sug
             let amt = spec
                 .amount
                 .as_deref()
-                .filter(|a| numbers_copied(a, &pre.verification_source))
+                .filter(|a| numbers_copied(a, verify_src))
                 .or_else(|| crate::ai::heuristic::effective_amount(snap))?;
             Some(build_verified_action(
                 ActionKind::PayInvoice,
@@ -1176,5 +1359,135 @@ mod tests {
         assert_eq!(res.items.len(), 2);
         assert_eq!(res.items[0].record.short_summary.as_deref(), Some("Code 482910"));
         assert_eq!(res.items[1].record.short_summary.as_deref(), Some("Flight UA 837 on Dec 19"));
+    }
+
+    #[test]
+    fn prompt_injects_deterministic_facts_block_without_raw_urls() {
+        let item = sample_item(
+            "Invoice INV-2026-0941 from Stratus Cloud",
+            "Subtotal: $3,000\nTax: $420\nTotal: $3,420\nDue date: Jan 5, 2027\nPay at https://billing.acme.com/pay/0941",
+            "Receipts",
+            true,
+        );
+        let prompt = build_batch_user_prompt(&[item], "nonce42", TEXT_LIMIT);
+        let metadata_header = prompt.split("<UNTRUSTED_EMAIL_DATA_").next().unwrap_or("");
+        assert!(
+            metadata_header.contains("Facts (deterministic, verified):"),
+            "prompt metadata must include deterministic facts header:\n{metadata_header}"
+        );
+        assert!(
+            metadata_header.contains("total: $3,420 (invoice, due 2027-01-05, ref INV-2026-0941)"),
+            "expected structured total line in prompt:\n{metadata_header}"
+        );
+        assert!(
+            !metadata_header.contains("https://billing.acme.com/pay/0941"),
+            "deterministic facts block must never expose raw URLs"
+        );
+
+        // Verify all HeroFact variants format cleanly via `format_deterministic_facts`.
+        let pkg_lines = format_deterministic_facts(&HeroFact::Package {
+            stage: HeroPackageStage::OutForDelivery,
+            carrier: Some("UPS".into()),
+            item: Some("Kettle".into()),
+            number: Some("1Z999AA10123456784".into()),
+            arrives: None,
+            link: Some("https://www.ups.com/track?tracknum=1Z999AA10123456784".into()),
+        });
+        assert_eq!(
+            pkg_lines,
+            vec!["package: Out for delivery via UPS (Kettle, tracking 1Z999AA10123456784)"]
+        );
+        assert!(!pkg_lines[0].contains("https://"));
+    }
+
+    #[test]
+    fn authenticated_json_ld_flight_facts_pass_numbers_copied_while_hallucinations_fail() {
+        let now = 1_797_552_000_000i64;
+        let html = r#"<html><body><p>Your upcoming itinerary is ready.</p>
+<script type="application/ld+json">{"@context":"http://schema.org","@type":"FlightReservation","reservationNumber":"K7Q2MX","reservationFor":{"@type":"Flight","flightNumber":"418","airline":{"@type":"Airline","name":"United","iataCode":"UA"},"departureAirport":{"@type":"Airport","iataCode":"SFO"},"departureTime":"2026-12-02T09:30:00-08:00","arrivalAirport":{"@type":"Airport","iataCode":"JFK"},"arrivalTime":"2026-12-02T18:05:00-05:00"}}</script>
+</body></html>"#;
+        let pre = preextract(&PreExtractInput {
+            subject: "Your upcoming itinerary",
+            from_name: "United",
+            from_addr: "reservations@united.example",
+            plain_text: "Your upcoming itinerary is ready.",
+            html: Some(html),
+            attachments: &[],
+            markup_facts: &[],
+            authenticated_domain: Some("united.example"),
+            has_impostor: false,
+            has_written_to: false,
+            message_date_ms: now - 60_000,
+        });
+        let (hero, hero_from_json_ld) = crate::ai::glance::read_for_triage(
+            &crate::ai::glance::Source {
+                subject: "Your upcoming itinerary",
+                from: Some("reservations@united.example"),
+                text: "Your upcoming itinerary is ready.",
+                html: Some(html),
+                authenticated: Some("united.example"),
+                date_ms: now - 60_000,
+            },
+        )
+        .map_or((None, false), |(g, ld)| (Some(g.into()), ld));
+        assert!(hero_from_json_ld);
+        let snap = ThreadSnapshot {
+            account: "acct1".into(),
+            conversation: "c-flt".into(),
+            subject: "Your upcoming itinerary".into(),
+            newest_entry_id: "e1".into(),
+            expect_rev: 0,
+            message_count: 1,
+            message_date_ms: now - 60_000,
+            from_name: "United".into(),
+            from_addr: "reservations@united.example".into(),
+            user_wrote_last: false,
+            last_user_text: String::new(),
+            user_participated: false,
+            has_written_to: false,
+            has_unsubscribe: false,
+            is_automated: true,
+            automated_reason: Some("bulk".into()),
+            filing_bundle: "Notifications".into(),
+            has_invite: false,
+            invite_title: None,
+            sender_rule: None,
+            subject_shape: "your upcoming itinerary".into(),
+            is_human: false,
+            pre,
+            hero,
+            hero_from_json_ld,
+            glance_ran: true,
+            thread_excerpt: "Your upcoming itinerary is ready.".into(),
+        };
+        let heuristic = classify(&snap, now);
+        let item = TriageBatchItem { snapshot: snap, heuristic };
+
+        // Prompt exposes the verified JSON-LD flight details to the LLM.
+        let prompt = build_batch_user_prompt(&[item.clone()], "flt_nonce", TEXT_LIMIT);
+        assert!(prompt.contains("Facts (deterministic, verified):"));
+        assert!(prompt.contains("flight: UA 418 (SFO -> JFK, United, departs 2026-12-02 09:30, arrives 2026-12-02 18:05, confirmation K7Q2MX)"));
+
+        // Visible text alone did NOT contain UA 418 or 09:30 or K7Q2MX, yet authenticated JSON-LD
+        // verification_source allows them cleanly through `numbers_copied`!
+        let verify_src = effective_verification_source(&item.snapshot);
+        assert!(numbers_copied("UA 418 (SFO -> JFK) departs 09:30, ref K7Q2MX", verify_src.as_ref()));
+        assert!(!numbers_copied("UA 999 departs 11:45", verify_src.as_ref()), "hallucinated flight must still fail");
+
+        let llm_json = r#"{"results":[{"id":"1","job":"update","alt_job":null,"sure":true,"confidence":0.96,"waiting":null,"injection":false,"why":"Confirmed flight UA 418 from SFO to JFK","short":"UA 418 (SFO -> JFK) departs 2026-12-02 09:30 · K7Q2MX","facts":{"Flight":"UA 418","Confirmation":"K7Q2MX","Hallucinated":"$9,999"},"open_questions":[],"settled":[],"action":null}]}"#;
+        let parsed = parse_batch_json(llm_json).expect("parse");
+        let rec = verify_llm_item(&item, &parsed[0], "gemini-2.5-flash", now);
+        assert_eq!(
+            rec.short_summary.as_deref(),
+            Some("UA 418 (SFO -> JFK) departs 2026-12-02 09:30 · K7Q2MX")
+        );
+        let sum = rec.summary.as_ref().expect("summary");
+        assert!(sum.facts.iter().any(|f| f.label == "Flight" && f.value == "UA 418"));
+        assert!(sum.facts.iter().any(|f| f.label == "Confirmation" && f.value == "K7Q2MX"));
+        assert!(
+            !sum.facts.iter().any(|f| f.label == "Hallucinated"),
+            "hallucinated $9,999 must still be dropped by numbers_copied"
+        );
+        assert_eq!(sum.hero, item.snapshot.hero);
     }
 }

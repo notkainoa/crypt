@@ -5239,6 +5239,48 @@ fn production_ai_heuristic_and_prompt_builder_smoke_on_30_email_store() {
 }
 
 #[test]
+fn deterministic_hero_facts_injected_into_eval_prompts_and_verified() {
+    use inbox_engine::ai::triage_prompt::{
+        effective_verification_source, format_deterministic_facts,
+    };
+
+    let corpus = golden_corpus();
+    let (_dir, mut st) = seed_aplos_eval_store("prod-ai-hero-prompt");
+    let mut hero_items = Vec::new();
+    for email in &corpus {
+        ingest_golden_email(&mut st, email);
+        let snap = snapshot_thread(&st, email.account, email.id)
+            .expect("snapshot_thread")
+            .unwrap();
+        let outcome = classify(&snap, EVAL_EPOCH_MS);
+        if snap.hero.is_some() && snap.pre.trust_tier > 0 {
+            let verify_src = effective_verification_source(&snap);
+            for line in format_deterministic_facts(snap.hero.as_ref().unwrap()) {
+                assert!(
+                    numbers_copied(&line, verify_src.as_ref()),
+                    "[{}] deterministic fact line must pass numbers_copied: {line}",
+                    email.id
+                );
+            }
+            hero_items.push(TriageBatchItem {
+                snapshot: snap,
+                heuristic: outcome,
+            });
+        }
+    }
+    assert!(
+        !hero_items.is_empty(),
+        "eval corpus must yield at least one email with a deterministic HeroFact"
+    );
+    let sample = &hero_items[..hero_items.len().min(BATCH_SIZE)];
+    let prompt = build_batch_user_prompt(sample, "hero_eval_nonce", 1_000);
+    assert!(
+        prompt.contains("Facts (deterministic, verified):"),
+        "batch prompt must include deterministic verified facts block:\n{prompt}"
+    );
+}
+
+#[test]
 #[ignore = "Wave C live LLM calibration hook: wire inbox_engine::ai::triage_prompt::run_triage_batch against live provider keys"]
 fn wave_c_live_llm_eval_calibration_hook() {
     // Wave C live calibration wiring contract:
