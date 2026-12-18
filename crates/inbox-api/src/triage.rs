@@ -370,6 +370,118 @@ pub enum SummaryEligibility {
     Recommended,
 }
 
+/// A wall-clock time as written by the sender (encoded as UTC milliseconds so a zero-offset clock
+/// renders the exact time written without timezone shifts). `date_only`: no time of day given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HeroWall {
+    pub ms: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub date_only: bool,
+}
+
+/// Where a package is in transit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeroPackageStage {
+    Preparing,
+    #[default]
+    Shipped,
+    OutForDelivery,
+    Delivered,
+    Problem,
+}
+
+/// Kind of reservation or booking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeroBookingKind {
+    Hotel,
+    Restaurant,
+    Event,
+}
+
+/// Kind of monetary total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeroTotalKind {
+    Receipt,
+    Invoice,
+    Refund,
+}
+
+/// Typed, deterministic hero fact extracted from the newest non-impostor message in a thread.
+/// Mirrors `inbox_engine::ai::glance::Glance` as a serde-serializable wire/storage type so the
+/// Summary card and compact strip can render it at 0 ms before any LLM finishes, with typed
+/// glyphs and wall-clock formatting.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeroFact {
+    Code {
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_what: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+    Package {
+        stage: HeroPackageStage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carrier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arrives: Option<HeroWall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+    Flight {
+        number: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        airline: Option<String>,
+        #[serde(default)]
+        from: String,
+        #[serde(default)]
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        departs: Option<HeroWall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arrives: Option<HeroWall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+    Booking {
+        #[serde(rename = "booking_kind")]
+        kind: HeroBookingKind,
+        #[serde(default)]
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        starts: Option<HeroWall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ends: Option<HeroWall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+    Total {
+        #[serde(rename = "total_kind")]
+        kind: HeroTotalKind,
+        amount: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due: Option<HeroWall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+}
+
 /// One verbatim fact from the mail (an amount, a code, a date, a tracking number).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummaryFact {
@@ -386,6 +498,9 @@ pub struct SummaryFact {
 pub struct ThreadSummary {
     /// The one-sentence takeaway.
     pub lead: String,
+    /// Deterministic typed hero fact from the newest non-impostor message (preserved across LLM merges).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hero: Option<HeroFact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<SummaryFact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -602,6 +717,9 @@ pub struct ThreadTriageRow {
     /// A deadline the mail states (ms since the Unix epoch): Needs you sorts dated first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_date_ms: Option<i64>,
+    /// True when `due_date_ms` is a civil date-only deadline (stored at UTC midnight; render without time or timezone shift).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub due_date_only: bool,
     /// The person wrote last and waits for an answer: Waiting on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_reply: bool,
@@ -1471,5 +1589,73 @@ mod tests {
         assert!(!AiProviderId::Ollama.model_matches("claude-sonnet-4-5"));
         assert!(!AiProviderId::Ollama.model_matches("gpt-5"));
         assert!(!AiProviderId::Ollama.model_matches("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn hero_fact_and_due_date_only_serde_round_trip() {
+        let wall_date = HeroWall { ms: 1_799_107_200_000, date_only: true };
+        let wall_time = HeroWall { ms: 1_799_141_400_000, date_only: false };
+        let cases = vec![
+            HeroFact::Code { code: "482913".into(), for_what: Some("Lumen".into()), link: None },
+            HeroFact::Package {
+                stage: HeroPackageStage::OutForDelivery,
+                carrier: Some("UPS".into()),
+                item: Some("Kettle".into()),
+                number: Some("1Z999AA10123456784".into()),
+                arrives: Some(wall_date),
+                link: Some("https://www.ups.com/track?tracknum=1Z999AA10123456784".into()),
+            },
+            HeroFact::Flight {
+                number: "NH 107".into(),
+                airline: Some("ANA".into()),
+                from: "SFO".into(),
+                to: "HND".into(),
+                departs: Some(wall_time),
+                arrives: Some(HeroWall { ms: 1_799_253_900_000, date_only: false }),
+                confirmation: Some("K9M4TX".into()),
+                link: None,
+            },
+            HeroFact::Booking {
+                kind: HeroBookingKind::Hotel,
+                name: "Hotel Aoyama".into(),
+                starts: Some(wall_date),
+                ends: Some(HeroWall { ms: 1_799_452_800_000, date_only: true }),
+                place: Some("Minato-ku, Tokyo".into()),
+                confirmation: Some("HT-88210".into()),
+                link: None,
+            },
+            HeroFact::Total {
+                kind: HeroTotalKind::Invoice,
+                amount: "$3,420.00".into(),
+                due: Some(wall_date),
+                reference: Some("INV-2026-0941".into()),
+                link: Some("https://pay.stratuscloud.example/inv/2026-0941".into()),
+            },
+        ];
+        for hero in cases {
+            let sum = ThreadSummary {
+                lead: "Lead".into(),
+                hero: Some(hero.clone()),
+                ..ThreadSummary::default()
+            };
+            let json = serde_json::to_string(&sum).unwrap();
+            let back: ThreadSummary = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.hero, Some(hero));
+        }
+
+        // Backward compatibility: older JSON without `hero` or `due_date_only` deserializes cleanly.
+        let legacy_sum: ThreadSummary = serde_json::from_str(r#"{"lead":"Legacy"}"#).unwrap();
+        assert!(legacy_sum.hero.is_none());
+
+        let row = ThreadTriageRow {
+            due_date_ms: Some(wall_date.ms),
+            due_date_only: true,
+            ..ThreadTriageRow::default()
+        };
+        let row_json = serde_json::to_string(&row).unwrap();
+        assert!(row_json.contains(r#""due_date_only":true"#));
+        let row_back: ThreadTriageRow = serde_json::from_str(&row_json).unwrap();
+        assert!(row_back.due_date_only);
+        assert_eq!(row_back.due_date_ms, Some(wall_date.ms));
     }
 }

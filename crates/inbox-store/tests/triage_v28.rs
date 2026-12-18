@@ -187,23 +187,26 @@ fn make_record(conv: &str, job: AplosJob) -> TriageRecord {
 
 #[test]
 fn schema_v28_integrity_shapes_table_kinds_and_ddl_locks() {
-    assert_eq!(SCHEMA, 28);
+    assert_eq!(SCHEMA, 29);
     assert_eq!(MIN_READER, 24);
     assert!(MIN_READERS.contains(&(28, 24)));
+    assert!(MIN_READERS.contains(&(29, 24)));
     assert_eq!(shape_fingerprint(), 0xe1b6_51a5_b498_493e);
     assert!(SHAPES.contains(&(28, 0xe1b6_51a5_b498_493e)));
+    assert!(SHAPES.contains(&(29, 0xe1b6_51a5_b498_493e)));
+    assert!(readable(29, Some(24)));
     assert!(readable(28, Some(24)));
     assert!(readable(27, Some(24)));
     assert!(readable(24, Some(24)));
-    assert!(!readable(29, Some(29)));
+    assert!(!readable(30, Some(30)));
 
-    let (dir, st) = open_test_store("schema-v28");
-    st.check_shape().expect("v28 shape check must pass");
+    let (dir, st) = open_test_store("schema-v29");
+    st.check_shape().expect("v29 shape check must pass");
 
     // Verify schema_info and schema_report classify every live table.
-    assert_eq!(schema_info(dir.path()).unwrap(), Some((28, Some(24))));
+    assert_eq!(schema_info(dir.path()).unwrap(), Some((29, Some(24))));
     let (v, min, tables) = schema_report(dir.path()).unwrap().expect("report");
-    assert_eq!(v, 28);
+    assert_eq!(v, 29);
     assert_eq!(min, Some(24));
     let unclassified: Vec<&str> = tables
         .iter()
@@ -1312,6 +1315,7 @@ fn triage_fts_search_prefix_facts_injection_exclusion_and_rebuild() {
     inv.why = Some("CFO asked for sign-off".into());
     inv.summary = Some(ThreadSummary {
         lead: "Approve Acme Q4 software license invoice".into(),
+        hero: None,
         facts: vec![
             SummaryFact { label: "Reference".into(), value: "INV-99421".into(), copyable: true },
             SummaryFact { label: "Amount".into(), value: "$4,800".into(), copyable: true },
@@ -1386,4 +1390,46 @@ fn triage_fts_search_prefix_facts_injection_exclusion_and_rebuild() {
     // Even after rebuild_triage_fts(), prompt-injection rows remain excluded from triage_search().
     st.rebuild_triage_fts().unwrap();
     assert!(st.triage_search("canary", 10).unwrap().is_empty());
+}
+
+#[test]
+fn v29_hero_fact_and_due_date_only_persist_round_trip() {
+    let (_dir, mut st) = open_test_store("hero-v29");
+    let t = now_ms();
+    ingest_mail(&mut st, "c-inv", "e1", "billing", "Receipts", true);
+
+    let due_ms = 1_799_107_200_000_i64; // 2027-01-05T00:00:00Z
+    let hero = HeroFact::Total {
+        kind: HeroTotalKind::Invoice,
+        amount: "$3,420.00".into(),
+        due: Some(HeroWall { ms: due_ms, date_only: true }),
+        reference: Some("INV-2026-0941".into()),
+        link: Some("https://pay.stratuscloud.example/inv/2026-0941".into()),
+    };
+
+    let mut rec = make_record("c-inv", AplosJob::Ask);
+    rec.due_date_ms = Some(due_ms);
+    rec.due_date_only = true;
+    rec.summary = Some(ThreadSummary {
+        lead: "Stratus invoice due Jan 5".into(),
+        hero: Some(hero.clone()),
+        eligibility: SummaryEligibility::Recommended,
+        ..ThreadSummary::default()
+    });
+    st.put_thread_triage(&rec, Some(0), t).unwrap();
+
+    let (stored, _) = st.triage_record("acct1", "c-inv").unwrap().expect("stored");
+    assert_eq!(stored.due_date_ms, Some(due_ms));
+    assert!(stored.due_date_only);
+    assert_eq!(stored.summary.as_ref().and_then(|s| s.hero.clone()), Some(hero.clone()));
+
+    let full = st.thread_triage("acct1", "c-inv").unwrap().expect("thread_triage");
+    assert!(full.row.due_date_only);
+    assert_eq!(full.row.due_date_ms, Some(due_ms));
+    assert_eq!(full.summary.as_ref().and_then(|s| s.hero.clone()), Some(hero));
+
+    let rows = st.triage_rows(&[("acct1".into(), "c-inv".into())]).unwrap();
+    let row = rows.get(&("acct1".into(), "c-inv".into())).expect("row");
+    assert!(row.due_date_only);
+    assert_eq!(row.due_date_ms, Some(due_ms));
 }

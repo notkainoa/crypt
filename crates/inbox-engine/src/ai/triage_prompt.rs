@@ -757,6 +757,7 @@ fn verify_llm_item(
     let summary = verify_thread_summary(
         ThreadSummary {
             lead,
+            hero: snap.hero.clone(),
             facts,
             open_questions: llm.open_questions.clone(),
             settled: llm.settled.clone(),
@@ -809,7 +810,8 @@ fn verify_llm_item(
         confidence,
         sure: llm.sure,
         short_summary,
-        due_date_ms: pre.due_date_ms,
+        due_date_ms: item.heuristic.record.due_date_ms,
+        due_date_only: item.heuristic.record.due_date_only,
         awaiting_reply,
         why,
         prompt_injection_suspected: false,
@@ -932,6 +934,19 @@ mod tests {
             has_written_to: false,
             message_date_ms: now - 60_000,
         });
+        let (hero, hero_from_json_ld) = match crate::ai::glance::read_for_triage(
+            &crate::ai::glance::Source {
+                subject,
+                from: Some("billing@acme.com"),
+                text: body,
+                html: None,
+                authenticated: Some("acme.com"),
+                date_ms: now - 60_000,
+            },
+        ) {
+            Some((g, from_ld)) => (Some(g.into()), from_ld),
+            None => (None, false),
+        };
         let snap = ThreadSnapshot {
             account: "acct1".into(),
             conversation: "c1".into(),
@@ -956,6 +971,8 @@ mod tests {
             subject_shape: "invoice #".into(),
             is_human: !automated,
             pre,
+            hero,
+            hero_from_json_ld,
             thread_excerpt: body.into(),
         };
         let heuristic = classify(&snap, now);
@@ -1014,6 +1031,33 @@ mod tests {
         assert!(rec_inj.summary.is_none());
         assert!(rec_inj.row_actions.is_empty());
         assert!(rec_inj.why.is_none());
+    }
+
+    #[test]
+    fn verify_llm_item_preserves_deterministic_hero_fact_across_merge() {
+        let now = 1_797_552_000_000i64;
+        let item = sample_item(
+            "Invoice INV-2026-0941 from Stratus Cloud",
+            "Subtotal: $3,000.00\nTax: $420.00\nAmount due: $3,420.00\nDue date: Jan 5, 2027\nPay at https://billing.acme.com/pay/0941",
+            "Notifications",
+            true,
+        );
+        assert!(matches!(
+            item.snapshot.hero,
+            Some(inbox_api::HeroFact::Total {
+                kind: inbox_api::HeroTotalKind::Invoice,
+                ref amount,
+                ..
+            }) if amount == "$3,420.00"
+        ));
+        let ok_json = r#"{"results":[{"id":"1","job":"ask","alt_job":null,"sure":true,"confidence":0.95,"waiting":null,"injection":false,"why":"Unpaid invoice due Jan 5","short":"$3,420.00 due Jan 5","facts":{"Amount":"$3,420.00"},"action":{"kind":"pay","link":1,"amount":"$3,420.00"}}]}"#;
+        let parsed = parse_batch_json(ok_json).expect("parse");
+        let rec = verify_llm_item(&item, &parsed[0], "gemini-2.5-flash", now);
+        assert_eq!(
+            rec.summary.as_ref().and_then(|s| s.hero.as_ref()),
+            item.snapshot.hero.as_ref(),
+            "LLM merge must preserve deterministic snapshot.hero unchanged"
+        );
     }
 
     #[test]

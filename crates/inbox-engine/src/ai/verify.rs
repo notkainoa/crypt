@@ -729,7 +729,11 @@ pub fn verify_thread_summary(
     if is_short_human {
         summary.eligibility = SummaryEligibility::Skip;
     }
-    if summary.lead.is_empty() && summary.facts.is_empty() && summary.open_questions.is_empty() {
+    if summary.lead.is_empty()
+        && summary.facts.is_empty()
+        && summary.open_questions.is_empty()
+        && summary.hero.is_none()
+    {
         None
     } else {
         Some(summary)

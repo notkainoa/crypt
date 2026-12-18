@@ -451,6 +451,7 @@ fn thread_triage_row_and_full_normalization_limits_and_injection_scrub() {
         // Multi-byte UTF-8 summary exceeding SHORT_SUMMARY_MAX_CHARS (110).
         short_summary: Some("日本語テスト".repeat(25)),
         due_date_ms: Some(1_760_000_000_000),
+        due_date_only: false,
         awaiting_reply: false,
         row_actions: vec![
             executed,
@@ -500,6 +501,7 @@ fn thread_triage_row_and_full_normalization_limits_and_injection_scrub() {
         row: raw_row,
         summary: Some(ThreadSummary {
             lead: "Acme invoice #42 for $120 due Friday.".into(),
+            hero: None,
             facts: vec![SummaryFact { label: "Total".into(), value: "$120.00".into(), copyable: true }],
             open_questions: vec!["Approve payment?".into()],
             settled: vec!["PO approved".into()],

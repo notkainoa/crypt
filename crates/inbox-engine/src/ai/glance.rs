@@ -145,6 +145,128 @@ pub struct Total {
     pub reference: Option<String>,
 }
 
+impl From<Wall> for inbox_api::HeroWall {
+    fn from(w: Wall) -> Self {
+        Self { ms: w.ms, date_only: w.date_only }
+    }
+}
+
+impl From<Stage> for inbox_api::HeroPackageStage {
+    fn from(s: Stage) -> Self {
+        match s {
+            Stage::Preparing => Self::Preparing,
+            Stage::Shipped => Self::Shipped,
+            Stage::OutForDelivery => Self::OutForDelivery,
+            Stage::Delivered => Self::Delivered,
+            Stage::Problem => Self::Problem,
+        }
+    }
+}
+
+impl From<BookingKind> for inbox_api::HeroBookingKind {
+    fn from(k: BookingKind) -> Self {
+        match k {
+            BookingKind::Hotel => Self::Hotel,
+            BookingKind::Restaurant => Self::Restaurant,
+            BookingKind::Event => Self::Event,
+        }
+    }
+}
+
+impl From<TotalKind> for inbox_api::HeroTotalKind {
+    fn from(k: TotalKind) -> Self {
+        match k {
+            TotalKind::Receipt => Self::Receipt,
+            TotalKind::Invoice => Self::Invoice,
+            TotalKind::Refund => Self::Refund,
+        }
+    }
+}
+
+impl From<Glance> for inbox_api::HeroFact {
+    fn from(g: Glance) -> Self {
+        match g {
+            Glance::Code(c) => Self::Code { code: c.code, for_what: None, link: None },
+            Glance::Package(p) => Self::Package {
+                stage: p.stage.map(Into::into).unwrap_or(inbox_api::HeroPackageStage::Shipped),
+                carrier: p.carrier,
+                item: None,
+                number: p.number,
+                arrives: p.arrives.map(Into::into),
+                link: p.link,
+            },
+            Glance::Flight(f) => Self::Flight {
+                number: f.number,
+                airline: f.airline,
+                from: f.from.unwrap_or_default(),
+                to: f.to.unwrap_or_default(),
+                departs: f.departs.map(Into::into),
+                arrives: f.arrives.map(Into::into),
+                confirmation: f.confirmation,
+                link: None,
+            },
+            Glance::Booking(b) => Self::Booking {
+                kind: b.kind.into(),
+                name: b.name.unwrap_or_default(),
+                starts: b.starts.map(Into::into),
+                ends: b.ends.map(Into::into),
+                place: b.place,
+                confirmation: b.confirmation,
+                link: None,
+            },
+            Glance::Total(t) => Self::Total {
+                kind: t.kind.into(),
+                amount: t.amount,
+                due: t.due.map(Into::into),
+                reference: t.reference,
+                link: None,
+            },
+        }
+    }
+}
+
+/// Whether `s.authenticated` matches `s.from`'s registrable domain (Gmail's schema.org rule:
+/// invisible JSON-LD markup is only trusted when the sender domain is authenticated).
+pub fn sender_authenticated(s: &Source<'_>) -> bool {
+    let (Some(from), Some(auth)) = (s.from, s.authenticated) else {
+        return false;
+    };
+    let from_reg = registrable(domain_of(from));
+    let auth_reg = registrable(auth);
+    !from_reg.is_empty() && from_reg == auth_reg
+}
+
+/// Engine-side triage read: returns `(Glance, from_json_ld)` while tightening JSON-LD trust so
+/// schema.org JSON-LD blocks (flights, bookings, orders, parcels) are accepted ONLY when the
+/// sender's domain is authenticated (`sender_authenticated(s)`). Text-based extraction still
+/// runs over visible text and sender-owned links.
+pub fn read_for_triage(s: &Source<'_>) -> Option<(Glance, bool)> {
+    let ld = if sender_authenticated(s) {
+        json_ld(s)
+    } else {
+        Ld::default()
+    };
+    if let Some(flight) = ld.flight {
+        return Some((Glance::Flight(flight), true));
+    }
+    if let Some(booking) = ld.booking {
+        return Some((Glance::Booking(booking), true));
+    }
+    if let Some(code) = code(s.subject, s.text) {
+        return Some((Glance::Code(Code { code }), false));
+    }
+    if let Some(package) = ld.package {
+        return Some((Glance::Package(package), true));
+    }
+    if let Some(total) = ld.total {
+        return Some((Glance::Total(total), true));
+    }
+    if let Some(package) = text_package(s, &ld.tracks) {
+        return Some((Glance::Package(package), false));
+    }
+    text_total(s).map(|t| (Glance::Total(t), false))
+}
+
 /// The message's one fact, or None. Priority when several are found: a marked-up flight or
 /// booking (a reservation the sender marked up wins over a code-looking confirmation), then a
 /// code, then a marked-up package or total, then a package or total read from the words.
@@ -1997,5 +2119,43 @@ mod tests {
         let html = r#"<script type="application/ld+json">{"@context":"https://schema.org","@type":"TrackAction","target":"https://shop.example/track/P123456789"}</script>"#;
         let s = source("Your order has shipped", Some("updates@shop.example"), "", Some(html));
         assert_eq!(read(&s), package(Some(Stage::Shipped), None, None, Some("https://shop.example/track/P123456789")));
+    }
+
+    #[test]
+    fn read_for_triage_requires_authenticated_domain_for_json_ld_and_converts_to_hero_fact() {
+        let html = r#"<script type="application/ld+json">{"@context":"http://schema.org","@type":"FlightReservation","reservationNumber":"K7Q2MX","reservationFor":{"@type":"Flight","flightNumber":"418","airline":{"@type":"Airline","name":"Northwind","iataCode":"NW"},"departureAirport":{"@type":"Airport","iataCode":"SFO"},"departureTime":"2026-12-02T09:30:00-08:00","arrivalAirport":{"@type":"Airport","iataCode":"JFK"},"arrivalTime":"2026-12-02T18:05:00-05:00"}}</script>"#;
+        // Unauthenticated sender -> JSON-LD flight is NOT trusted for triage.
+        let unauth = Source {
+            subject: "Flight confirmation",
+            from: Some("reservations@northwind.example"),
+            text: "Booking details attached.",
+            html: Some(html),
+            authenticated: None,
+            date_ms: DATE,
+        };
+        assert!(read_for_triage(&unauth).is_none());
+
+        // Mismatched authenticated domain -> JSON-LD flight is NOT trusted for triage.
+        let mismatch = Source { authenticated: Some("spoof.example"), ..unauth };
+        assert!(read_for_triage(&mismatch).is_none());
+
+        // Matching registrable authenticated domain -> JSON-LD flight accepted and converted!
+        let authed = Source { authenticated: Some("mail.northwind.example"), ..unauth };
+        let (g, from_ld) = read_for_triage(&authed).expect("authenticated flight");
+        assert!(from_ld);
+        let hero: inbox_api::HeroFact = g.into();
+        assert_eq!(
+            hero,
+            inbox_api::HeroFact::Flight {
+                number: "NW 418".into(),
+                airline: Some("Northwind".into()),
+                from: "SFO".into(),
+                to: "JFK".into(),
+                departs: Some(inbox_api::HeroWall { ms: at(2026, 12, 2, 9, 30), date_only: false }),
+                arrives: Some(inbox_api::HeroWall { ms: at(2026, 12, 2, 18, 5), date_only: false }),
+                confirmation: Some("K7Q2MX".into()),
+                link: None,
+            }
+        );
     }
 }

@@ -44,6 +44,7 @@ pub struct TriageRecord {
     pub sure: bool,
     pub short_summary: Option<String>,
     pub due_date_ms: Option<i64>,
+    pub due_date_only: bool,
     pub awaiting_reply: bool,
     pub why: Option<String>,
     pub prompt_injection_suspected: bool,
@@ -332,6 +333,7 @@ impl TriageRecord {
             u8::from(self.sure).to_string(),
             self.short_summary.clone().unwrap_or_default(),
             self.due_date_ms.map(|d| d.to_string()).unwrap_or_default(),
+            u8::from(self.due_date_only).to_string(),
             u8::from(self.awaiting_reply).to_string(),
             self.why.clone().unwrap_or_default(),
             u8::from(self.prompt_injection_suspected).to_string(),
@@ -379,6 +381,7 @@ impl Store {
                rev INTEGER NOT NULL,content_hash TEXT NOT NULL,decided_from_entry TEXT,seen_upto TEXT,
                job TEXT NOT NULL,bucket TEXT NOT NULL,section TEXT,treatment TEXT NOT NULL,state TEXT NOT NULL,decided_by TEXT NOT NULL,
                confidence REAL NOT NULL DEFAULT 0,sure INTEGER NOT NULL DEFAULT 0,short_summary TEXT,due_date_ms INTEGER,
+               due_date_only INTEGER NOT NULL DEFAULT 0,
                awaiting_reply INTEGER NOT NULL DEFAULT 0,why TEXT,prompt_injection INTEGER NOT NULL DEFAULT 0,model TEXT,
                prompt_version INTEGER NOT NULL DEFAULT 0,row_actions_json TEXT NOT NULL DEFAULT '[]',detail_json TEXT,
                updated_ms INTEGER NOT NULL,PRIMARY KEY(a,conversation));
@@ -410,6 +413,14 @@ impl Store {
              CREATE TABLE IF NOT EXISTS ai_thread_held(a TEXT NOT NULL,conversation TEXT NOT NULL,dest TEXT NOT NULL,until_ms INTEGER NOT NULL,PRIMARY KEY(a,conversation)) WITHOUT ROWID;
              CREATE VIRTUAL TABLE IF NOT EXISTS triage_fts USING fts5(summary,facts,content='',contentless_delete=1,tokenize='unicode61 remove_diacritics 2',prefix='2 3');",
         )?;
+        // Schema v29 additive migration: add `due_date_only` to existing v28 `thread_triage` tables.
+        if !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_triage') WHERE name='due_date_only')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            self.db.execute_batch("ALTER TABLE thread_triage ADD COLUMN due_date_only INTEGER NOT NULL DEFAULT 0")?;
+        }
         // The summaries' index is derived: rebuilt whole when a repair left it empty.
         let indexed: i64 = self.db.query_row("SELECT count(*) FROM triage_fts", [], |r| r.get(0))?;
         if indexed == 0 && self.db.query_row("SELECT EXISTS(SELECT 1 FROM thread_triage)", [], |r| r.get::<_, bool>(0))? {
@@ -1171,6 +1182,7 @@ fn effective_row(rec: &TriageRecord, rev: u64, over: Option<&TriageOverride>, pl
         decided_by: rec.decided_by,
         short_summary: rec.short_summary.clone(),
         due_date_ms: rec.due_date_ms,
+        due_date_only: rec.due_date_only,
         awaiting_reply: rec.awaiting_reply,
         row_actions: rec.row_actions.clone(),
         why: rec.why.clone(),
@@ -1202,7 +1214,7 @@ fn effective_row(rec: &TriageRecord, rev: u64, over: Option<&TriageOverride>, pl
     row.normalized()
 }
 
-const RECORD_COLUMNS: &str = "t.a,t.conversation,t.job,t.bucket,t.section,t.treatment,t.state,t.decided_by,t.confidence,t.sure,t.short_summary,t.due_date_ms,t.awaiting_reply,t.why,t.prompt_injection,t.model,t.prompt_version,t.row_actions_json,t.detail_json,t.decided_from_entry,t.seen_upto,t.content_hash,t.updated_ms,t.rev";
+const RECORD_COLUMNS: &str = "t.a,t.conversation,t.job,t.bucket,t.section,t.treatment,t.state,t.decided_by,t.confidence,t.sure,t.short_summary,t.due_date_ms,t.awaiting_reply,t.why,t.prompt_injection,t.model,t.prompt_version,t.row_actions_json,t.detail_json,t.decided_from_entry,t.seen_upto,t.content_hash,t.updated_ms,t.rev,t.due_date_only";
 
 fn record_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriageRecord> {
     let detail: Detail = r.get::<_, Option<String>>(18)?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
@@ -1219,6 +1231,7 @@ fn record_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriageRecord> {
         sure: r.get(9)?,
         short_summary: r.get(10)?,
         due_date_ms: r.get(11)?,
+        due_date_only: r.get(24)?,
         awaiting_reply: r.get(12)?,
         why: r.get(13)?,
         prompt_injection_suspected: r.get(14)?,
@@ -1315,11 +1328,11 @@ fn put_record(tx: &Transaction<'_>, rec: &TriageRecord, expect_rev: Option<u64>,
     }
     let rev: i64 = tx.query_row("SELECT coalesce(max(rev),0)+1 FROM thread_triage", [], |r| r.get(0))?;
     tx.execute(
-        "INSERT INTO thread_triage(a,conversation,rev,content_hash,decided_from_entry,seen_upto,job,bucket,section,treatment,state,decided_by,confidence,sure,short_summary,due_date_ms,awaiting_reply,why,prompt_injection,model,prompt_version,row_actions_json,detail_json,updated_ms)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+        "INSERT INTO thread_triage(a,conversation,rev,content_hash,decided_from_entry,seen_upto,job,bucket,section,treatment,state,decided_by,confidence,sure,short_summary,due_date_ms,due_date_only,awaiting_reply,why,prompt_injection,model,prompt_version,row_actions_json,detail_json,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
          ON CONFLICT(a,conversation) DO UPDATE SET rev=excluded.rev,content_hash=excluded.content_hash,decided_from_entry=coalesce(excluded.decided_from_entry,decided_from_entry),seen_upto=coalesce(excluded.seen_upto,seen_upto),
            job=excluded.job,bucket=excluded.bucket,section=excluded.section,treatment=excluded.treatment,state=excluded.state,decided_by=excluded.decided_by,confidence=excluded.confidence,sure=excluded.sure,
-           short_summary=excluded.short_summary,due_date_ms=excluded.due_date_ms,awaiting_reply=excluded.awaiting_reply,why=excluded.why,prompt_injection=excluded.prompt_injection,model=excluded.model,
+           short_summary=excluded.short_summary,due_date_ms=excluded.due_date_ms,due_date_only=excluded.due_date_only,awaiting_reply=excluded.awaiting_reply,why=excluded.why,prompt_injection=excluded.prompt_injection,model=excluded.model,
            prompt_version=excluded.prompt_version,row_actions_json=excluded.row_actions_json,detail_json=excluded.detail_json,updated_ms=excluded.updated_ms",
         params![
             a,
@@ -1338,6 +1351,7 @@ fn put_record(tx: &Transaction<'_>, rec: &TriageRecord, expect_rev: Option<u64>,
             rec.sure,
             rec.short_summary,
             rec.due_date_ms,
+            rec.due_date_only,
             rec.awaiting_reply,
             rec.why,
             rec.prompt_injection_suspected,

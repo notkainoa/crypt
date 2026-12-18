@@ -7,6 +7,7 @@
 //! Offline parity guarantee (Wave 4A O2): deterministic heuristics never hide more human mail
 //! than Crypt's baseline `filing.rs`.
 
+use crate::ai::glance;
 use crate::ai::preextract::{AttachmentInput, LinkHint, PreExtractInput, PreExtracted, preextract};
 use crate::ai::verify::{
     SHORT_HUMAN_CHARS, apply_injection_fallback, build_verified_action, is_closing_courtesy,
@@ -14,9 +15,9 @@ use crate::ai::verify::{
     validate_short_summary, verify_thread_summary,
 };
 use inbox_api::{
-    ActionEmphasis, ActionKind, ActionSlot, AplosJob, ConfirmationPolicy, DecidedBy, HomeSection,
-    MAX_QUICK_REPLIES, MAX_READER_ACTIONS, SidebarBucket, SuggestedAction, SummaryEligibility,
-    SummaryFact, ThreadSummary, Treatment, TriageState, action_id,
+    ActionEmphasis, ActionKind, ActionSlot, AplosJob, ConfirmationPolicy, DecidedBy, HeroFact,
+    HomeSection, MAX_QUICK_REPLIES, MAX_READER_ACTIONS, SidebarBucket, SuggestedAction,
+    SummaryEligibility, SummaryFact, ThreadSummary, Treatment, TriageState, action_id,
 };
 use inbox_store::Store;
 use inbox_store::triage::{SenderRule, TriageRecord};
@@ -51,6 +52,10 @@ pub struct ThreadSnapshot {
     pub subject_shape: String,
     pub is_human: bool,
     pub pre: PreExtracted,
+    /// Deterministic typed hero fact extracted from the newest non-impostor, non-draft, external message.
+    pub hero: Option<HeroFact>,
+    /// True when `hero` was extracted from authenticated schema.org JSON-LD markup.
+    pub hero_from_json_ld: bool,
     pub thread_excerpt: String,
 }
 
@@ -224,6 +229,35 @@ pub fn snapshot_thread(
         message_date_ms: newest.date,
     });
 
+    // Extract deterministic HeroFact via glance ONLY when the newest message is external
+    // (not from_me), not a draft, and not impostor-flagged. JSON-LD blocks are gated inside
+    // `glance::read_for_triage` on `authenticated_domain` matching the sender's registrable domain.
+    let is_draft = newest.id != newest_entry_id
+        || newest
+            .mailboxes
+            .iter()
+            .any(|b| b.to_ascii_lowercase().contains("draft"));
+    let glance_text = if plain_text.trim().is_empty() {
+        pre.visible_text.as_str()
+    } else {
+        plain_text
+    };
+    let (hero, hero_from_json_ld) = if !user_wrote_last && !is_draft && !has_impostor {
+        match glance::read_for_triage(&glance::Source {
+            subject: &title,
+            from: newest.from.address.as_deref(),
+            text: glance_text,
+            html: html_str.as_deref(),
+            authenticated: auth_domain.as_deref(),
+            date_ms: newest.date,
+        }) {
+            Some((g, from_ld)) => (Some(g.into()), from_ld),
+            None => (None, false),
+        }
+    } else {
+        (None, false)
+    };
+
     let filing_bundle = store
         .cards_for("@live", &[(account.to_owned(), conversation.to_owned())])
         .ok()
@@ -288,6 +322,8 @@ pub fn snapshot_thread(
         subject_shape: shape,
         is_human,
         pre,
+        hero,
+        hero_from_json_ld,
         thread_excerpt,
     }))
 }
@@ -536,6 +572,7 @@ fn finalize_record(
         sure,
         short_summary,
         due_date_ms: snap.pre.due_date_ms,
+        due_date_only: false,
         awaiting_reply,
         why,
         prompt_injection_suspected: false,
@@ -867,6 +904,7 @@ fn build_thread_summary(
 
     let summary = ThreadSummary {
         lead,
+        hero: snap.hero.clone(),
         facts,
         open_questions,
         settled: Vec::new(),
@@ -1331,6 +1369,7 @@ mod tests {
         automated: bool,
     ) -> ThreadSnapshot {
         let now = 1_797_552_000_000i64;
+        let auth_dom = from_addr.rsplit_once('@').map(|(_, d)| d);
         let pre = preextract(&PreExtractInput {
             subject,
             from_name,
@@ -1339,11 +1378,22 @@ mod tests {
             html: None,
             attachments: &[],
             markup_facts: &[],
-            authenticated_domain: from_addr.rsplit_once('@').map(|(_, d)| d),
+            authenticated_domain: auth_dom,
             has_impostor: false,
             has_written_to: bundle == "People",
             message_date_ms: now - 60_000,
         });
+        let (hero, hero_from_json_ld) = match glance::read_for_triage(&glance::Source {
+            subject,
+            from: (!from_addr.is_empty()).then_some(from_addr),
+            text: body,
+            html: None,
+            authenticated: auth_dom,
+            date_ms: now - 60_000,
+        }) {
+            Some((g, from_ld)) => (Some(g.into()), from_ld),
+            None => (None, false),
+        };
         ThreadSnapshot {
             account: "acct1".into(),
             conversation: "conv1".into(),
@@ -1368,6 +1418,8 @@ mod tests {
             subject_shape: subject_shape(subject),
             is_human: !automated,
             pre,
+            hero,
+            hero_from_json_ld,
             thread_excerpt: body.into(),
         }
     }

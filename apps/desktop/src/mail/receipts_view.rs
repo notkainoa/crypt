@@ -3494,6 +3494,7 @@ mod tests {
                 decided_by: DecidedBy::Facts,
                 short_summary: None,
                 due_date_ms: None,
+                due_date_only: false,
                 awaiting_reply: false,
                 row_actions: Vec::new(),
                 why: None,
@@ -3784,6 +3785,7 @@ mod tests {
             row: s.triage.clone().unwrap(),
             summary: Some(ThreadSummary {
                 lead: "Annual hosting invoice from Fastly.".to_owned(),
+                hero: None,
                 facts: vec![
                     SummaryFact {
                         label: "Merchant".to_owned(),
