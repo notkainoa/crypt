@@ -6593,9 +6593,16 @@ impl App {
         }
 
         if let Some(started) = self.mail.ai.started.take() {
-            self.mail
+            if let Some(abandoned) = self
+                .mail
                 .unified_chat
-                .mark_run_started(started.run_id, started.session_id);
+                .mark_run_started(started.run_id, started.session_id)
+            {
+                self.mail
+                    .ai
+                    .ask(crate::mail::ai_state::AiReq::ChatCancel { run_id: abandoned });
+                self.pump();
+            }
             changed = true;
         }
 

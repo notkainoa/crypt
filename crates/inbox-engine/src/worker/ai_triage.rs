@@ -791,7 +791,9 @@ impl Worker {
         let targets: Vec<(String, String)> = raw_targets
             .into_iter()
             .filter(|pair| {
-                !cfg.disabled_accounts.contains(&pair.0) && !self.triage.processing.contains(pair)
+                !cfg.disabled_accounts.contains(&pair.0)
+                    && self.fetches(&pair.0)
+                    && !self.triage.processing.contains(pair)
             })
             .collect();
 
@@ -883,7 +885,7 @@ impl Worker {
                 self.demo || (self.store.is_synthetic_account(&pair.0)? && !allow_live_demo);
             if is_synth {
                 demo_pairs.push(pair);
-            } else {
+            } else if self.fetches(&pair.0) {
                 live_pairs.push(pair);
             }
         }
@@ -930,6 +932,13 @@ impl Worker {
             return;
         }
         let now = submission::now();
+        let used = self.store.ai_tokens_today(now).unwrap_or(0);
+        if matches!(
+            self.current_triage_pause_reason(&cfg, used),
+            Some("budget") | Some("auth")
+        ) {
+            return;
+        }
         let Ok(raw_targets) = self.store.inbox_triage_targets_scoped(
             TriageRunMode::CatchUp,
             cfg.catchup_scope,
@@ -1047,7 +1056,7 @@ impl Worker {
     }
 
     pub(super) fn triage_due(&self) -> Option<Instant> {
-        if self.triage.in_flight > 0 {
+        if self.triage.in_flight > 0 && self.triage.active_flag.load(Ordering::Acquire) {
             return None;
         }
         self.triage.next_tick
@@ -1200,7 +1209,13 @@ impl Worker {
     pub(super) fn triage_tick(&mut self) {
         self.triage.next_tick = None;
         if self.triage.in_flight > 0 {
-            return;
+            if self.triage.active_flag.load(Ordering::Acquire) {
+                return;
+            }
+            // Safeguard: batch guard dropped and push channel was full, recover cleanly.
+            self.triage.in_flight = 0;
+            self.triage.processing.clear();
+            self.triage.cancel = None;
         }
         if let Some(until) = self.triage.backoff_until {
             if Instant::now() < until {

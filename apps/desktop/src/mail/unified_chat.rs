@@ -680,16 +680,20 @@ impl UnifiedSidebarState {
     }
 
     /// Binds the `run_id` and `session_id` returned by `Answer::AiChatStarted`.
-    pub fn mark_run_started(&mut self, run_id: String, session_id: String) {
+    ///
+    /// Returns `Some(run_id)` if the run was already abandoned (e.g., user pressed Stop, Esc,
+    /// or New chat before `AiChatStarted` arrived), so the caller can send `AiReq::ChatCancel`
+    /// to stop the engine from continuing to stream and persist an unwanted answer.
+    pub fn mark_run_started(&mut self, run_id: String, session_id: String) -> Option<String> {
         if self.is_ignored(&run_id) {
-            return;
+            return Some(run_id);
         }
         let already_this = self.streaming_run_id.as_deref() == Some(run_id.as_str())
             || self.last_finished_run_id.as_deref() == Some(run_id.as_str());
         if !self.awaiting_run_start && !already_this {
             // User cancelled, switched sessions, or started a new chat before AiChatStarted arrived.
-            self.ignore_run_id(run_id);
-            return;
+            self.ignore_run_id(run_id.clone());
+            return Some(run_id);
         }
         self.awaiting_run_start = false;
         if self.last_finished_run_id.as_deref() != Some(run_id.as_str()) {
@@ -702,6 +706,7 @@ impl UnifiedSidebarState {
             }
         }
         self.rev += 1;
+        None
     }
 
     /// Applies one streaming `AiChatEvent` for `run_id`.

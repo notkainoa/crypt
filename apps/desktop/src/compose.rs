@@ -3253,6 +3253,9 @@ pub struct Composer {
     /// Last AI-written body per draft `(draft_id, body)` to detect whether the user edited text
     /// since the last `⌘J` rewrite.
     pub last_ai_written_body: Option<(String, String)>,
+    /// In-flight `⌘J` compose-from-notes request `(draft_id, body_before_signature)` so stale or
+    /// superseded responses never overwrite the wrong draft or newly typed text.
+    pub compose_notes_req: Option<(String, String)>,
 }
 
 impl Composer {
@@ -3348,6 +3351,7 @@ impl Composer {
             ai_notes_tone: inbox_api::DraftTone::Concise,
             last_rough_notes: None,
             last_ai_written_body: None,
+            compose_notes_req: None,
         }
     }
 
@@ -4148,6 +4152,7 @@ impl Composer {
         self.dirty = None;
         self.dirty_first = None;
         self.line = None;
+        self.compose_notes_req = None;
         self.revision += 1;
         Some(d)
     }
@@ -4162,6 +4167,7 @@ impl Composer {
         self.dirty = None;
         self.dirty_first = None;
         self.line = None;
+        self.compose_notes_req = None;
         self.revision += 1;
         if sent_elsewhere(&d) {
             // Gone already (the engine ended it when it was sent elsewhere): nothing to keep.

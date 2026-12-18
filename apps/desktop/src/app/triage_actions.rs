@@ -617,6 +617,7 @@ impl App {
         }
         let end = self.composer.words_end().min(self.composer.body.text.len());
         let current = self.composer.body.text[..end].trim().to_owned();
+        let body_snapshot = current.clone();
         let reuse_original = self
             .composer
             .last_ai_written_body
@@ -656,6 +657,7 @@ impl App {
             .cloned()
             .or_else(|| (!self.composer.to.text.trim().is_empty()).then(|| self.composer.to.text.trim().to_owned()));
         self.composer.line = None;
+        self.composer.compose_notes_req = Some((d.id.clone(), body_snapshot));
         self.composer.revision += 1;
         self.mail.ai.ask(AiReq::ComposeFromNotes {
             thread_key,
@@ -669,15 +671,32 @@ impl App {
     }
 
     /// Applies an arriving `AiComposeFromNotes` result into the active composer cleanly (with
-    /// single-step Undo preserving the user's original rough notes).
+    /// single-step Undo preserving the user's original rough notes). Drops results belonging to a
+    /// closed/different draft and avoids silently clobbering text edited while the request ran.
     pub(super) fn apply_compose_notes_result(&mut self, ai_draft: inbox_api::AiDraft) {
+        let Some((req_draft_id, req_body)) = self.composer.compose_notes_req.take() else {
+            return;
+        };
+        let Some(active_id) = self.composer.draft.as_ref().map(|d| d.id.clone()) else {
+            return;
+        };
+        if active_id != req_draft_id {
+            return;
+        }
         if !ai_draft.text.trim().is_empty() {
+            let end = self.composer.words_end().min(self.composer.body.text.len());
+            let current_now = self.composer.body.text[..end].trim();
+            if current_now != req_body {
+                self.composer.line = Some((
+                    "Draft ready, but you edited the text — press ⌘J to rewrite.".to_owned(),
+                    false,
+                ));
+                self.composer.revision += 1;
+                return;
+            }
             if crate::parts::compose::insert_ai_draft(&mut self.composer, &ai_draft.text, true) {
-                self.composer.last_ai_written_body = self
-                    .composer
-                    .draft
-                    .as_ref()
-                    .map(|d| (d.id.clone(), ai_draft.text.trim().to_owned()));
+                self.composer.last_ai_written_body =
+                    Some((active_id, ai_draft.text.trim().to_owned()));
                 self.composer.line = None;
             }
         } else if let Some(problem) = ai_draft.problem.as_deref() {
