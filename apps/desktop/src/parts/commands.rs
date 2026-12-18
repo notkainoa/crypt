@@ -316,7 +316,7 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
         r = r.child(icon(&glyphs::CHECK, 14.0).key("cmd-check").color(i.muted).a11y_hidden());
     }
     if let Some(chord) = c.chord {
-        r = r.shortcut_hint(chord).child(caps(k, chord.split(' ').map(str::to_owned).collect()));
+        r = r.shortcut_hint(chord).child(caps(k, crate::mail::commands::chord_caps(chord)));
     } else if let Some(key) = c.keys.first() {
         r = r.shortcut_hint(keys::label(key)).child(caps(k, keys::keycaps(key)));
     }

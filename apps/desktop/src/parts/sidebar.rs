@@ -32,6 +32,334 @@ thread_local! {
     /// The sidebar is open in this frame (set where a layout draws it): with it closed, clipped
     /// to nothing or another layout's, its rows' last places are no targets.
     static SIDEBAR_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Hover dwell timer state for delayed `[⌘] [1]` shortcut pills beside sidebar row labels.
+    static HOVER_DWELL: std::cell::RefCell<HoverDwell> = Default::default();
+    /// Whether the primary modifier (`⌘` on macOS, `Ctrl` elsewhere) is currently held down to
+    /// replace numbered sidebar icons with `[1]..[0]`.
+    static PRIMARY_MOD_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Digits assigned top-to-bottom to the first 10 visible sidebar navigation rows (`⌘1`..`⌘0` on
+/// macOS, `Ctrl+1`..`Ctrl+0` elsewhere).
+pub const SIDEBAR_SHORTCUT_DIGITS: [char; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+
+/// Hover dwell delay (seconds) before revealing `[⌘] [1]` shortcut keycaps beside a sidebar label.
+pub const HOVER_DWELL_SECS: f64 = 0.40;
+
+/// Maps a digit key (`'1'..='9'`, `'0'`) to its 0-based sidebar slot (`0..=9`).
+pub fn digit_to_slot(digit: char) -> Option<usize> {
+    match digit {
+        '1'..='9' => Some((digit as usize) - ('1' as usize)),
+        '0' => Some(9),
+        _ => None,
+    }
+}
+
+/// Maps a 0-based sidebar slot (`0..=9`) to its display digit (`'1'..='9'`, `'0'`).
+pub fn slot_to_digit(slot: usize) -> Option<char> {
+    SIDEBAR_SHORTCUT_DIGITS.get(slot).copied()
+}
+
+/// Compact platform shortcut hint for a numbered sidebar row (`"⌘1"` on macOS, `"Ctrl+1"` elsewhere).
+pub fn shortcut_label(digit: char) -> String {
+    if keys::mac() {
+        format!("⌘{digit}")
+    } else {
+        format!("Ctrl+{digit}")
+    }
+}
+
+/// Individual keycap tokens for a numbered sidebar row (`["⌘", "1"]` on macOS, `["Ctrl", "1"]` elsewhere).
+pub fn shortcut_caps(digit: char) -> Vec<String> {
+    vec![if keys::mac() { "⌘" } else { "Ctrl" }.to_owned(), digit.to_string()]
+}
+
+/// Whether `mods` represents a clean hold of the primary modifier (`⌘` on macOS, `Ctrl` elsewhere)
+/// that should reveal the `[1]..[0]` icon overlay.
+pub fn primary_overlay_mods(mods: rune::Mods) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mods.cmd && !mods.ctrl && !mods.alt && !mods.shift
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mods.cmd && !mods.alt && !mods.shift && !mods.logo
+    }
+}
+
+/// Updates the hold-modifier overlay state from Rune's modifier stream. Returns `true` when the
+/// visible overlay state changed (so the caller skips `tx.live_only()` and redraws immediately).
+pub fn update_modifiers(mods: rune::Mods) -> bool {
+    set_primary_mod_held(primary_overlay_mods(mods))
+}
+
+/// Explicitly sets whether the hold-`⌘`/`Ctrl` number badge overlay is active. Returns `true` if changed.
+pub fn set_primary_mod_held(held: bool) -> bool {
+    PRIMARY_MOD_HELD.with(|c| {
+        let prev = c.get();
+        if prev != held {
+            c.set(held);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Whether the primary modifier (`⌘` on macOS, `Ctrl` elsewhere) is currently held for the
+/// sidebar number badge overlay.
+pub fn primary_mod_held() -> bool {
+    PRIMARY_MOD_HELD.with(std::cell::Cell::get)
+}
+
+/// Clears modifier and hover-dwell state on window focus loss so neither can ever get stuck.
+pub fn on_window_blur() -> bool {
+    let mod_changed = set_primary_mod_held(false);
+    let hover_changed = HOVER_DWELL.with_borrow_mut(HoverDwell::clear);
+    mod_changed || hover_changed
+}
+
+/// Hover dwell state machine for delayed sidebar shortcut keycaps.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HoverDwell {
+    /// Row key currently hovered (e.g. `"nav-0"`, `"nav-later"`, `"nav-bucket-records"`).
+    pub row_key: Option<String>,
+    /// Window clock timestamp (`tx.clock()`) when the pointer entered `row_key`.
+    pub entered_at: f64,
+    /// True once the pointer has dwelled on `row_key` for at least [`HOVER_DWELL_SECS`].
+    pub revealed: bool,
+}
+
+impl HoverDwell {
+    /// Handles a pointer enter/leave transition on `row_key` at `now`.
+    /// Returns `(view_changed, wake_at)`: `view_changed` is true when a visible badge appeared or
+    /// disappeared immediately; `wake_at` is the deadline to schedule via `tx.wake_at(...)`.
+    pub fn on_hover(&mut self, row_key: &str, inside: bool, now: f64) -> (bool, Option<f64>) {
+        if inside {
+            if self.row_key.as_deref() == Some(row_key) {
+                let wake = (!self.revealed).then_some(self.entered_at + HOVER_DWELL_SECS);
+                return (false, wake);
+            }
+            let was_revealed = self.revealed;
+            self.row_key = Some(row_key.to_owned());
+            self.entered_at = now;
+            self.revealed = false;
+            (was_revealed, Some(now + HOVER_DWELL_SECS))
+        } else {
+            if self.row_key.as_deref() != Some(row_key) {
+                return (false, None);
+            }
+            let was_revealed = self.revealed;
+            self.row_key = None;
+            self.revealed = false;
+            (was_revealed, None)
+        }
+    }
+
+    /// Advances the hover dwell clock at `now`. Returns `(view_changed, next_wake)`.
+    pub fn tick(&mut self, now: f64) -> (bool, Option<f64>) {
+        if self.row_key.is_none() || self.revealed {
+            return (false, None);
+        }
+        let due = self.entered_at + HOVER_DWELL_SECS;
+        if now >= due {
+            self.revealed = true;
+            (true, None)
+        } else {
+            (false, Some(due))
+        }
+    }
+
+    /// Clears hover state immediately. Returns `true` if a badge was visible.
+    pub fn clear(&mut self) -> bool {
+        let was_revealed = self.revealed;
+        self.row_key = None;
+        self.revealed = false;
+        was_revealed
+    }
+
+    /// Whether `row_key` should currently display its delayed hover shortcut keycaps.
+    pub fn is_revealed(&self, row_key: &str) -> bool {
+        self.revealed && self.row_key.as_deref() == Some(row_key)
+    }
+}
+
+fn on_row_hover_change(row_key: &str, inside: bool, tx: &mut Tx) {
+    let now = tx.clock();
+    let (view_changed, wake_at) = HOVER_DWELL.with_borrow_mut(|d| d.on_hover(row_key, inside, now));
+    if let Some(due) = wake_at {
+        tx.wake_at(due);
+    }
+    if !view_changed {
+        tx.live_only();
+    }
+}
+
+fn is_hover_revealed(row_key: &str) -> bool {
+    HOVER_DWELL.with_borrow(|d| d.is_revealed(row_key))
+}
+
+fn step_hover(now: f64, tx: &mut Tx) -> bool {
+    HOVER_DWELL.with_borrow_mut(|d| {
+        let (changed, wake_at) = d.tick(now);
+        if let Some(due) = wake_at {
+            tx.wake_at(due);
+        }
+        changed
+    })
+}
+
+/// One numbered navigation destination in the left sidebar (`⌘1`..`⌘0` on macOS, `Ctrl+1`..`Ctrl+0`
+/// elsewhere), in exact top-to-bottom visual order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidebarShortcut {
+    /// 0-based slot index (`0..=9`).
+    pub slot: usize,
+    /// Assigned digit character (`'1'..='9'`, then `'0'`).
+    pub digit: char,
+    /// Display label shown in the sidebar ("Inbox", "Later", "Receipts & Records", ...).
+    pub label: String,
+    /// Stable Rune element key for the row (e.g. `"nav-0"`, `"nav-later"`, `"nav-bucket-records"`).
+    pub row_key: String,
+    /// Target mail scope if the destination navigates directly to a scope.
+    pub scope: Option<MailScope>,
+    /// Event dispatched when activated.
+    pub event: Event,
+}
+
+fn all_mail_scope(mail: &Mail) -> MailScope {
+    let dir = mail.directory();
+    let current_acct = dir.account_of(&mail.route().scope).filter(|_| dir.accounts.len() > 1).map(|a| a.info.id.as_str());
+    if let Some(acct) = current_acct {
+        dir.boxes_of(acct)
+            .find(|b| Role::of(&b.role) == Role::All)
+            .map(|b| MailScope::Mailbox(MailboxId::new(b.id.clone())))
+            .unwrap_or_else(|| MailScope::Mailbox(MailboxId::new("@live".to_owned())))
+    } else {
+        MailScope::Mailbox(MailboxId::new("@live".to_owned()))
+    }
+}
+
+fn mail_row_rank_and_label(e: &SwitchEntry) -> (u8, Option<&'static str>) {
+    match (e.role, e.glyph) {
+        (Some(Role::Archive), _) => (1u8, Some("Done")),
+        (Some(Role::Drafts), _) => (2u8, None),
+        (Some(Role::Sent), _) => (3u8, None),
+        (_, Glyph::Scheduled) => (4u8, None),
+        (Some(Role::Starred), _) => (5u8, None),
+        (Some(Role::Junk), _) => (6u8, None),
+        (Some(Role::Trash), _) => (7u8, None),
+        _ => (8u8, None),
+    }
+}
+
+/// Assigns `⌘1`..`⌘9`, `⌘0` (or `Ctrl+1`..`Ctrl+0` off macOS) dynamically in top-to-bottom order
+/// to the first 10 visible navigation items in the left sidebar.
+pub fn shortcuts(mail: &Mail) -> Vec<SidebarShortcut> {
+    let entries = mail.switcher_entries();
+    let seen = shown(mail, &entries);
+    let reminders_scope = mail.reminders_scope();
+    let mut inbox_item: Option<(String, String, Option<MailScope>, Event)> = None;
+    let mut mail_items: Vec<(u8, String, String, Option<MailScope>, Event)> = Vec::new();
+    let mut label_items: Vec<(String, String, Option<MailScope>, Event)> = Vec::new();
+    for show in seen {
+        let Shown::Entry(n, _) = show else { continue };
+        let e = &entries[n];
+        if e.role == Some(Role::Other) && e.id.is_some() {
+            if reminders_scope.as_ref() == Some(&e.scope) {
+                continue;
+            }
+            label_items.push((format!("nav-{n}"), e.label.clone(), Some(e.scope.clone()), Event::SwitcherPick(n)));
+            continue;
+        }
+        let inbox = e.scope == MailScope::Inboxes || e.role == Some(Role::Inbox);
+        if inbox && inbox_item.is_none() {
+            inbox_item = Some((format!("nav-{n}"), "Inbox".to_owned(), Some(e.scope.clone()), Event::SwitcherPick(n)));
+            continue;
+        }
+        let (rank, label_override) = mail_row_rank_and_label(e);
+        let label = label_override.unwrap_or(&e.label).to_owned();
+        mail_items.push((rank, format!("nav-{n}"), label, Some(e.scope.clone()), Event::SwitcherPick(n)));
+    }
+    let mut ordered: Vec<(String, String, Option<MailScope>, Event)> = Vec::new();
+    if let Some(item) = inbox_item {
+        ordered.push(item);
+    }
+    let has_accounts = !mail.directory().accounts.is_empty();
+    if has_accounts {
+        let later_ev = reminders_scope
+            .clone()
+            .map(Event::SetScope)
+            .unwrap_or_else(|| Event::CommandsWith(crate::mail::commands::REMIND_VERB.into()));
+        ordered.push(("nav-later".to_owned(), "Later".to_owned(), reminders_scope.clone(), later_ev));
+        for bucket in SidebarBucket::BUCKETS {
+            let sc = dir::bucket_scope(bucket);
+            ordered.push((
+                format!("nav-bucket-{}", bucket.slug()),
+                bucket.label().to_owned(),
+                Some(sc.clone()),
+                Event::SetScope(sc),
+            ));
+        }
+        let all_sc = all_mail_scope(mail);
+        ordered.push(("nav-all-mail".to_owned(), "All mail".to_owned(), Some(all_sc.clone()), Event::SetScope(all_sc)));
+    }
+    mail_items.sort_by_key(|(rank, _, _, _, _)| *rank);
+    ordered.extend(mail_items.into_iter().map(|(_, k, l, sc, ev)| (k, l, sc, ev)));
+    if mail.labels_section().is_some_and(|(_, open)| open) {
+        ordered.extend(label_items);
+    }
+    ordered
+        .into_iter()
+        .take(SIDEBAR_SHORTCUT_DIGITS.len())
+        .enumerate()
+        .map(|(slot, (row_key, label, scope, event))| SidebarShortcut {
+            slot,
+            digit: SIDEBAR_SHORTCUT_DIGITS[slot],
+            label,
+            row_key,
+            scope,
+            event,
+        })
+        .collect()
+}
+
+/// Looks up the sidebar navigation item bound to `digit` (`'1'..='9'`, `'0'`).
+pub fn shortcut_for_digit(mail: &Mail, digit: char) -> Option<SidebarShortcut> {
+    let slot = digit_to_slot(digit)?;
+    shortcuts(mail).into_iter().nth(slot)
+}
+
+/// Dispatches the sidebar navigation item bound to `digit` (`⌘1`..`⌘0` on macOS, `Ctrl+1`..`Ctrl+0`
+/// elsewhere) using the vertical sidebar slide transition. Returns `true` if a shortcut matched.
+pub fn activate_shortcut<S: Host>(s: &mut S, digit: char, tx: &mut Tx) -> bool {
+    let Some(item) = shortcut_for_digit(s.mail(), digit) else {
+        return false;
+    };
+    crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::Sidebar);
+    if s.mail().going() {
+        s.send(Event::Go('\0'), tx);
+    }
+    let switcher_open = matches!(s.mail().overlay(), crate::mail::Overlay::Switcher { .. });
+    match item.event {
+        Event::SwitcherPick(n) => {
+            s.send(Event::SwitcherPick(n), tx);
+        }
+        Event::SetScope(sc) => {
+            s.send(Event::SetScope(sc), tx);
+            if switcher_open {
+                s.send(Event::CloseOverlay, tx);
+            }
+            tx.focus_when_shown(crate::parts::list::KEY, false);
+        }
+        other => {
+            if switcher_open {
+                s.send(Event::CloseOverlay, tx);
+            }
+            s.send(other, tx);
+        }
+    }
+    true
 }
 
 /// The start of a frame's view: the sidebar isn't shown until a layout says it is.
@@ -66,8 +394,6 @@ const ROW: f32 = 32.0;
 const SMALL: f32 = 28.0;
 /// How far a nested label steps in.
 const NEST: f32 = 16.0;
-/// The keys' column at a row's end ("G I"), kept on every row so the counts line up.
-const KEYS_W: f32 = 30.0;
 
 /// A navigation entry's glyph.
 pub fn glyph(g: Glyph) -> &'static Icon {
@@ -95,15 +421,113 @@ fn bucket_glyph(bucket: SidebarBucket) -> &'static Icon {
     }
 }
 
-fn count(k: &Kit, n: usize, strong: bool) -> El {
+fn count(k: &Kit, n: usize, strong: bool, current: bool) -> El {
     let i = theme::ink(k.dark);
-    text(dir::grouped(n)).key("count").font(if strong { weight(ty::META, 560.0) } else { ty::META }).color(if strong { i.muted } else { i.faint }).a11y_hidden()
+    let color = if current {
+        i.text
+    } else if strong {
+        i.muted
+    } else {
+        i.faint
+    };
+    text(dir::grouped(n)).key("count").font(if strong || current { weight(ty::META, 560.0) } else { ty::META }).color(color).a11y_hidden()
 }
 
-/// One pressable row: an 18 point lead, the label, then a count or keys.
-/// Callers apply `k.interactive` or `k.interactive_with` (so selected rows keep `i.selected` on hover).
-fn nav_row(k: &Kit, key: String, lead: El, label: &str, current: bool, trailing: Option<El>) -> El {
+/// Rounded-square number badge (`[1]`..`[0]`) that replaces a numbered sidebar row's left icon
+/// while `⌘` (or `Ctrl` on non-Mac) is held. Matches the 18×18 icon slot width so labels never
+/// shift horizontally.
+fn mod_digit_badge(k: &Kit, digit: char, current: bool) -> El {
     let i = theme::ink(k.dark);
+    let bg = if k.dark {
+        rune::Color::WHITE.alpha(if current { 0.16 } else { 0.10 })
+    } else {
+        rune::Color::BLACK.alpha(if current { 0.11 } else { 0.075 })
+    };
+    let rim = if k.dark {
+        rune::Color::WHITE.alpha(if current { 0.12 } else { 0.07 })
+    } else {
+        rune::Color::BLACK.alpha(if current { 0.10 } else { 0.07 })
+    };
+    row()
+        .key(format!("mod-badge-{digit}"))
+        .size(18.0, 18.0)
+        .center()
+        .radius(theme::craft::KEYCAP)
+        .fill(bg)
+        .border(1.0, rim)
+        .child(text(digit.to_string()).font(weight(ty::KEY, 600.0)).color(if current { i.text } else { i.muted }).a11y_hidden())
+        .a11y_hidden()
+}
+
+/// Crisp `[⌘] [1]` (or `[Ctrl] [1]`) keycap pills revealed beside a sidebar row's label after hover dwell.
+fn hover_shortcut_caps(k: &Kit, digit: char, current: bool) -> El {
+    let i = theme::ink(k.dark);
+    let bg = if k.dark {
+        rune::Color::WHITE.alpha(if current { 0.11 } else { 0.09 })
+    } else {
+        rune::Color::BLACK.alpha(if current { 0.08 } else { 0.065 })
+    };
+    let rim = if k.dark {
+        rune::Color::WHITE.alpha(0.06)
+    } else {
+        rune::Color::BLACK.alpha(0.06)
+    };
+    let mut pills = row()
+        .key(format!("hover-shortcut-{digit}"))
+        .gap(4.0)
+        .center_y()
+        .transition(rune::Transition::opacity().springs(rune::SpringPair::new(crate::shell::turn::OPEN_IN, crate::shell::turn::OPEN_OUT)))
+        .a11y_hidden();
+    for cap in shortcut_caps(digit) {
+        let px = if cap.chars().count() > 1 { 4.5 } else { 0.0 };
+        pills = pills.child(
+            row()
+                .min_w(18.0)
+                .h(18.0)
+                .px(px)
+                .center()
+                .radius(theme::craft::KEYCAP)
+                .fill(bg)
+                .border(1.0, rim)
+                .child(text(cap).font(weight(ty::KEY, 540.0)).color(i.muted).a11y_hidden()),
+        );
+    }
+    pills
+}
+
+/// One pressable row: an 18 point lead (icon or hold-`⌘`/`Ctrl` number badge), label (+ optional
+/// delayed hover `[⌘] [1]` keycaps), and far-right trailing count or disclosure.
+fn nav_row_with_shortcut(
+    k: &Kit,
+    key: String,
+    lead: El,
+    label: &str,
+    current: bool,
+    trailing: Option<El>,
+    shortcut_digit: Option<char>,
+    mod_overlay: bool,
+) -> El {
+    let i = theme::ink(k.dark);
+    let show_mod_badge = mod_overlay && !theme::frame::touch() && shortcut_digit.is_some();
+    let lead_el = match (show_mod_badge, shortcut_digit) {
+        (true, Some(d)) => mod_digit_badge(k, d, current),
+        _ => lead,
+    };
+    let hover_caps = (!theme::frame::touch() && !mod_overlay)
+        .then_some(shortcut_digit)
+        .flatten()
+        .filter(|_| is_hover_revealed(&key))
+        .map(|d| hover_shortcut_caps(k, d, current));
+    let label_wrap = row()
+        .key("label-wrap")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(7.0)
+        .center_y()
+        .child(text(label.to_owned()).key("label").font(ty::NAV).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
+        .children(hover_caps);
+    let hover_key = key.clone();
     let mut r = row()
         .key(key)
         .role("button")
@@ -121,13 +545,26 @@ fn nav_row(k: &Kit, key: String, lead: El, label: &str, current: bool, trailing:
         .radius(theme::depth::row())
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(row().key("lead").size(18.0, 18.0).center().child(lead).a11y_hidden())
-        .child(text(label.to_owned()).key("label").font(ty::NAV).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+        .child(row().key("lead").size(18.0, 18.0).center().child(lead_el).a11y_hidden())
+        .child(label_wrap)
         .children(trailing);
+    if let Some(digit) = shortcut_digit.filter(|_| !theme::frame::touch()) {
+        r = r
+            .shortcut_hint(shortcut_label(digit))
+            .on_hover_change_any(move |inside: bool, tx: &mut Tx| {
+                on_row_hover_change(&hover_key, inside, tx);
+            });
+    }
     if current {
         r = r.checked(true);
     }
     r
+}
+
+/// One pressable row without a numbered sidebar shortcut (e.g. Settings, Add account, More labels).
+/// Callers apply `k.interactive` or `k.interactive_with` (so selected rows keep `i.selected` on hover).
+fn nav_row(k: &Kit, key: String, lead: El, label: &str, current: bool, trailing: Option<El>) -> El {
+    nav_row_with_shortcut(k, key, lead, label, current, trailing, None, false)
 }
 
 /// Applies selected/hovered/resting interactive fill to a sidebar row without hover ever
@@ -158,20 +595,6 @@ fn section_heading(k: &Kit, key: &str, name: &str) -> El {
         .label(name.to_owned())
 }
 
-/// Trailing count + key chord column matching `entry_row` alignment.
-fn trailing_slot(k: &Kit, unread: usize, strong: bool, chord: Option<&'static str>) -> Option<El> {
-    let badge = (unread > 0).then(|| count(k, unread, strong));
-    let end = if theme::frame::touch() {
-        None
-    } else {
-        Some(row().w(KEYS_W).center_y().children(chord.map(|c| keycap::words(k, c))))
-    };
-    match (badge, end) {
-        (Some(b), Some(d)) => Some(row().gap(10.0).center_y().child(b).child(d)),
-        (b, d) => b.or(d),
-    }
-}
-
 /// A top-level Aplos bucket or virtual place row (Later, Receipts & Records, Newsletters,
 /// Everything Else, All mail).
 #[allow(clippy::too_many_arguments)]
@@ -184,17 +607,18 @@ fn place_row<S: Host>(
     scope: Option<MailScope>,
     unread: usize,
     strong: bool,
-    chord: Option<&'static str>,
+    shortcut_digit: Option<char>,
+    ctrl_overlay: bool,
     fallback: Option<Event>,
 ) -> El {
     let i = theme::ink(k.dark);
     let current = mail.finder().is_none() && scope.as_ref().is_some_and(|s| *s == mail.route().scope);
     let switcher_open = matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. });
     let lead = icon(glyph_icon, 16.0).color(if current { i.text } else { i.muted });
-    let trailing = trailing_slot(k, unread, strong, chord);
+    let trailing = (unread > 0).then(|| count(k, unread, strong, current));
     let a11y_label = if unread > 0 { format!("{label}, {unread} unread") } else { label.to_owned() };
     let bucket_for_drop = scope.as_ref().and_then(dir::bucket_of);
-    let mut r = nav_row(k, key.to_owned(), lead, label, current, trailing).label(a11y_label);
+    let mut r = nav_row_with_shortcut(k, key.to_owned(), lead, label, current, trailing, shortcut_digit, ctrl_overlay).label(a11y_label);
     r = r.on_press_tx(move |s: &mut S, tx: &mut Tx| {
         crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::Sidebar);
         let open = matches!(s.mail().overlay(), crate::mail::Overlay::Switcher { .. });
@@ -242,7 +666,18 @@ fn in_scope(mail: &Mail, e: &SwitchEntry) -> bool {
     e.scope == MailScope::Inboxes && mail.directory().accounts.len() == 1 && matches!(here, MailScope::Mailbox(id) if mail.directory().inbox_of(&mail.directory().accounts[0].info.id).is_some_and(|b| b.id == id.as_str()))
 }
 
-fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: bool, chord: Option<&'static str>, label_override: Option<&str>, unread_override: Option<(usize, bool)>) -> El {
+#[allow(clippy::too_many_arguments)]
+fn entry_row<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    n: usize,
+    e: &SwitchEntry,
+    open: bool,
+    shortcut_digit: Option<char>,
+    ctrl_overlay: bool,
+    label_override: Option<&str>,
+    unread_override: Option<(usize, bool)>,
+) -> El {
     let i = theme::ink(k.dark);
     let active = matches!(mail.overlay(), crate::mail::Overlay::Switcher { active } if *active == n);
     let current = is_here(mail, e);
@@ -257,10 +692,10 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
     let (badge_n, badge_strong) = unread_override.unwrap_or_else(|| if is_inbox { (mail.needs_you_unread(), true) } else { (e.unread, e.strong) });
     // No "Read-only" badge in normal use: it reads as something wrong. A refused change says
     // so, with Allow changes, where it happens; Settings has the account's state.
-    let trailing = (badge_n > 0).then(|| count(k, badge_n, badge_strong));
+    let trailing = (badge_n > 0).then(|| count(k, badge_n, badge_strong, current));
     let label = if badge_n > 0 && badge_strong { format!("{shown_label}, {badge_n} unread") } else { shown_label.to_owned() };
-    // A label with labels under it: a chevron after its name opens them (closed until opened,
-    // and kept as left).
+    // A label with labels under it: a chevron at the row's far right opens them (closed until
+    // opened, and kept as left).
     let disclose = e.kids.then(|| {
         let id = e.id.clone().unwrap_or_default();
         let b = row()
@@ -279,20 +714,10 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::ToggleLabel(id.clone()), tx));
         k.interactive(b)
     });
-    // Its count, then the pair of keys that goes there, one under the other down the drawer: every
-    // row keeps that column (a label's chevron stands in it), so the counts make one column too.
-    // A phone has no keys, so its counts stand at the row's end.
-    let end = if theme::frame::touch() {
-        disclose
-    } else {
-        // The keys start together ("G I" over "G S"); a chevron keeps to the column's end.
-        Some(match disclose {
-            Some(d) => row().w(KEYS_W).justify_end().center_y().child(d),
-            None => row().w(KEYS_W).center_y().children(chord.map(|c| keycap::words(k, c))),
-        })
-    };
-    let trailing = match (trailing, end) {
-        (Some(t), Some(d)) => Some(row().gap(10.0).center_y().child(t).child(d)),
+    // Counts sit flush at the far right edge of each row; nested labels place their disclosure
+    // chevron right after the count.
+    let trailing = match (trailing, disclose) {
+        (Some(t), Some(d)) => Some(row().gap(6.0).center_y().child(t).child(d)),
         (t, d) => t.or(d),
     };
     // A right-click: Mark All as Read on any mailbox or label with unread mail; on the
@@ -313,7 +738,7 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
     };
     // A label or folder sits under the Labels row, in from it.
     let under = if e.role == Some(Role::Other) && e.id.is_some() { SECTION_IN } else { 0.0 };
-    let r = nav_row(k, format!("nav-{n}"), lead, shown_label, current, trailing)
+    let r = nav_row_with_shortcut(k, format!("nav-{n}"), lead, shown_label, current, trailing, shortcut_digit, ctrl_overlay)
         .label(label)
         .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST + under)
         // As ↩ does: the drawer goes with the chosen place's rows (N8).
@@ -558,7 +983,7 @@ fn account_picker<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     let many = dir.accounts.len() > 1;
     let current = if many { dir.account_of(&mail.route().scope).map(|a| a.info.id.clone()) } else { Some(dir.accounts[0].info.id.clone()) };
     let name = current.as_deref().and_then(|id| dir.account(id)).map_or_else(|| "All accounts".to_owned(), |a| a.info.name.clone());
-    // The menu: All accounts, each account (its initial as an avatar, its unread, ⌘1, ⌘2…),
+    // The menu: All accounts, each account (its initial as an avatar, its unread, ⌥⌘1, ⌥⌘2…),
     // then Add Account… and Manage Accounts….
     let mut items: Vec<(String, String, String, Option<char>)> = Vec::new();
     let mut scopes: Vec<(String, MailScope)> = Vec::new();
@@ -603,7 +1028,7 @@ fn account_picker<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             let mut menu = rune::PopupMenu::new().selected(&selected);
             for (id, title, symbol, digit) in &items {
                 let mut item = rune::PopupItem::new(id.clone(), title.clone()).checked(*id == selected).symbol(symbol.clone());
-                if let Some(shortcut) = digit.and_then(|d| format!("mod+{d}").parse::<rune::Shortcut>().ok()) {
+                if let Some(shortcut) = digit.and_then(|d| format!("alt+mod+{d}").parse::<rune::Shortcut>().ok()) {
                     item = item.key_equivalent(shortcut);
                 }
                 menu = menu.item(item);
@@ -641,14 +1066,16 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
     // A growth stack, so the Labels row's labels fold open and shut (`fold_glide`).
     let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(16.0).growth(rune::GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK });
     let entries = mail.switcher_entries();
-    let places = mail.go_places();
     let seen = shown(mail, &entries);
+    // Dynamic ⌘1..⌘0 (Ctrl+1..Ctrl+0 off macOS) shortcut map in exact top-to-bottom visible order.
+    let shortcut_map: std::collections::HashMap<String, char> = shortcuts(mail).into_iter().map(|s| (s.row_key, s.digit)).collect();
+    let ctrl_overlay = primary_mod_held() && matches!(mail.overlay(), crate::mail::Overlay::None | crate::mail::Overlay::Switcher { .. });
     // Rows folded away or gone since aren't targets.
     let seen_now: std::collections::HashSet<usize> = seen.iter().filter_map(|s| if let Shown::Entry(n, _) = s { Some(*n) } else { None }).collect();
     NAV_RECTS.with_borrow_mut(|m| m.retain(|n, _| seen_now.contains(n)));
     // Primary: Inbox (Needs you badge), Later (Snoozed), Receipts & Records, Newsletters,
     // Everything Else (unread badge). Home tabs live exclusively across the top of Inbox.
-    // Mail: All mail, Done (Archive), Drafts, Sent, (Scheduled), Spam, Trash.
+    // Mail: All mail, Done (Archive), Drafts, Sent, (Scheduled), Starred, Spam, Trash.
     let reminders_scope = mail.reminders_scope();
     let mut mores = 0;
     let mut inbox_row: Option<El> = None;
@@ -665,7 +1092,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
             }
         };
         let e = &entries[n];
-        let chord = places.iter().find(|(_, p)| p.scope == e.scope).map(|(c, _)| crate::mail::commands::place_chord(*c));
+        let digit = shortcut_map.get(&format!("nav-{n}")).copied();
         if e.role == Some(Role::Other) && e.id.is_some() {
             // Later (Reminders) is promoted into the Primary section; skip duplicating it in Labels.
             if reminders_scope.as_ref() == Some(&e.scope) {
@@ -674,25 +1101,16 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
             if let Some(g) = &e.group {
                 labels = labels.children((e.group_start && mores + n > 0).then(|| el().key(format!("nav-group-gap-{n}")).h(4.0))).child(group(k, g).key(format!("nav-group-{n}")).transition(label_in()));
             }
-            labels = labels.child(entry_row::<S>(k, mail, n, e, open, chord, None, None).transition(label_in()));
+            labels = labels.child(entry_row::<S>(k, mail, n, e, open, digit, ctrl_overlay, None, None).transition(label_in()));
             continue;
         }
         let inbox = e.scope == MailScope::Inboxes || e.role == Some(Role::Inbox);
         if inbox && inbox_row.is_none() {
-            inbox_row = Some(entry_row::<S>(k, mail, n, e, open, chord, Some("Inbox"), Some((mail.needs_you_unread(), true))));
+            inbox_row = Some(entry_row::<S>(k, mail, n, e, open, digit, ctrl_overlay, Some("Inbox"), Some((mail.needs_you_unread(), true))));
             continue;
         }
-        let (rank, label_override) = match (e.role, e.glyph) {
-            (Some(Role::Archive), _) => (1u8, Some("Done")),
-            (Some(Role::Drafts), _) => (2u8, None),
-            (Some(Role::Sent), _) => (3u8, None),
-            (_, Glyph::Scheduled) => (4u8, None),
-            (Some(Role::Starred), _) => (5u8, None),
-            (Some(Role::Junk), _) => (6u8, None),
-            (Some(Role::Trash), _) => (7u8, None),
-            _ => (8u8, None),
-        };
-        mail_rows.push((rank, entry_row::<S>(k, mail, n, e, open, chord, label_override, None)));
+        let (rank, label_override) = mail_row_rank_and_label(e);
+        mail_rows.push((rank, entry_row::<S>(k, mail, n, e, open, digit, ctrl_overlay, label_override, None)));
     }
     if let Some(row_el) = inbox_row {
         body = body.child(row_el);
@@ -709,40 +1127,44 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
             reminders_scope.clone(),
             mail.snoozed_count(),
             false,
-            Some("G H"),
+            shortcut_map.get("nav-later").copied(),
+            ctrl_overlay,
             Some(Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())),
         ));
         // Aplos sidebar buckets: Receipts & Records, Newsletters, Everything Else (unread badge).
         for bucket in SidebarBucket::BUCKETS {
             let unread = mail.directory().bucket_unread(bucket);
+            let row_key = format!("nav-bucket-{}", bucket.slug());
             body = body.child(place_row::<S>(
                 k,
                 mail,
-                &format!("nav-bucket-{}", bucket.slug()),
+                &row_key,
                 bucket_glyph(bucket),
                 bucket.label(),
                 Some(dir::bucket_scope(bucket)),
                 unread,
                 false,
-                None,
+                shortcut_map.get(&row_key).copied(),
+                ctrl_overlay,
                 None,
             ));
         }
-        // Mail section: All mail, Done (Archive), Drafts, Sent, (Scheduled), Spam, Trash.
-        let all_mail_scope = {
-            let dir = mail.directory();
-            let current_acct = dir.account_of(&mail.route().scope).filter(|_| dir.accounts.len() > 1).map(|a| a.info.id.as_str());
-            if let Some(acct) = current_acct {
-                dir.boxes_of(acct)
-                    .find(|b| Role::of(&b.role) == Role::All)
-                    .map(|b| MailScope::Mailbox(MailboxId::new(b.id.clone())))
-                    .unwrap_or_else(|| MailScope::Mailbox(MailboxId::new("@live".to_owned())))
-            } else {
-                MailScope::Mailbox(MailboxId::new("@live".to_owned()))
-            }
-        };
+        // Mail section: All mail, Done (Archive), Drafts, Sent, (Scheduled), Starred, Spam, Trash.
+        let all_sc = all_mail_scope(mail);
         body = body.child(section_heading(k, "nav-mail-heading", "Mail"));
-        body = body.child(place_row::<S>(k, mail, "nav-all-mail", &icons::ALL_MAIL, "All mail", Some(all_mail_scope), 0, false, None, None));
+        body = body.child(place_row::<S>(
+            k,
+            mail,
+            "nav-all-mail",
+            &icons::ALL_MAIL,
+            "All mail",
+            Some(all_sc),
+            0,
+            false,
+            shortcut_map.get("nav-all-mail").copied(),
+            ctrl_overlay,
+            None,
+        ));
     }
     mail_rows.sort_by_key(|(rank, _)| *rank);
     for (_, row_el) in mail_rows {
@@ -1351,7 +1773,8 @@ pub fn begin_slide(mail: &Mail, now: f64) {
 /// everything beside it (the band's tabs and search, the rows' times and marks) moves with it
 /// and nothing jumps. True while it's moving; it asks for the next frame. Reduce Motion: there.
 pub fn step(mail: &Mail, now: f64, tx: &mut Tx) -> bool {
-    let Some((from, start, _)) = SLIDE.get() else { return false };
+    let hover_changed = step_hover(now, tx);
+    let Some((from, start, _)) = SLIDE.get() else { return hover_changed };
     let to = pinned_width(mail);
     let t = if crate::shell::turn::reduced() { 1.0 } else { ((now - start) / SLIDE_SECS).clamp(0.0, 1.0) as f32 };
     if t >= 1.0 {
@@ -1361,6 +1784,7 @@ pub fn step(mail: &Mail, now: f64, tx: &mut Tx) -> bool {
     let eased = 1.0 - (1.0 - t).powi(3);
     SLIDE.set(Some((from, start, from + (to - from) * eased)));
     tx.wake_after(std::time::Duration::ZERO);
+    let _ = hover_changed;
     true
 }
 
@@ -1742,5 +2166,300 @@ mod tests {
         assert!(pos("place-@bucket:records-") < pos("place-@bucket:newsletters-"));
         assert!(pos("place-@bucket:newsletters-") < pos("place-@bucket:everything_else-"));
         assert!(pos("place-@bucket:everything_else-") < pos("place-@live-"));
+    }
+
+    fn mail_with_full_sidebar() -> Mail {
+        let mut mail = Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+        let mk_box = |id: &str, name: &str, role: &str| inbox_api::BoxInfo {
+            account: "acct-1".into(),
+            id: id.into(),
+            name: name.into(),
+            role: role.into(),
+            count: inbox_api::Count { total: 0, unread: 0 },
+            parent: None,
+            leaf: name.into(),
+            depth: 0,
+            hidden: false,
+            backfill: inbox_api::BoxBackfill::Complete,
+            assigned: false,
+            suggested_role: None,
+            color: None,
+            provider: None,
+            provider_unit: None,
+        };
+        let mk_unified = |id: &str, name: &str, role: &str| inbox_api::BoxInfo {
+            account: String::new(),
+            id: id.into(),
+            name: name.into(),
+            role: role.into(),
+            count: inbox_api::Count { total: 0, unread: 0 },
+            parent: None,
+            leaf: name.into(),
+            depth: 0,
+            hidden: false,
+            backfill: inbox_api::BoxBackfill::Complete,
+            assigned: false,
+            suggested_role: None,
+            color: None,
+            provider: None,
+            provider_unit: None,
+        };
+        let dir = inbox_api::DirectoryPage {
+            repairing: false,
+            network: inbox_api::NetworkPath::default(),
+            download_anyway: false,
+            disk_full: false,
+            damaged: false,
+            repaired: None,
+            failed_sign_in: None,
+            revision: 1,
+            accounts: vec![inbox_api::Account {
+                step_check: None,
+                send_limit: None,
+                trouble: None,
+                google_client: None,
+                google_built_in: false,
+                microsoft_registration: None,
+                server: None,
+                client_adoption: None,
+                old_grant: None,
+                inventory: inbox_api::Inventory::default(),
+                repair: inbox_api::RepairStatus::default(),
+                identities: Vec::new(),
+                identity_facts: Vec::new(),
+                write_rights: inbox_api::WriteRights::default(),
+                backfill: inbox_api::BackfillState::Complete,
+                last_checked_ms: None,
+                info: inbox_api::AccountInfo {
+                    id: "acct-1".into(),
+                    name: "Personal".into(),
+                    kind: "google".into(),
+                    owner: "Me".into(),
+                    address: Some("me@example.com".into()),
+                    hue: 0.0,
+                    filing: "label".into(),
+                },
+                rights: inbox_api::Capabilities {
+                    can_send: true,
+                    open: true,
+                    mark: inbox_api::Authority::Remote,
+                    star: inbox_api::Authority::Remote,
+                    archive: inbox_api::Authority::Remote,
+                    trash: inbox_api::Authority::Remote,
+                    remote_writes: true,
+                    server: Vec::new(),
+                },
+                sync: inbox_api::SyncState::Idle,
+                last_synced_ms: None,
+                prefetch: inbox_api::PrefetchStatus::default(),
+                pending_changes: 0,
+            }],
+            boxes: vec![
+                mk_box("b-inbox", "INBOX", "inbox"),
+                mk_box("b-reminders", inbox_api::SNOOZE_LABEL, ""),
+                mk_box("b-all", "All Mail", "all"),
+                mk_box("b-archive", "Archive", "archive"),
+                mk_box("b-drafts", "Drafts", "drafts"),
+                mk_box("b-sent", "Sent", "sent"),
+                mk_box("b-starred", "Starred", "flagged"),
+                mk_box("b-spam", "Spam", "junk"),
+                mk_box("b-trash", "Trash", "trash"),
+            ],
+            unified: vec![
+                mk_unified("@inboxes", "Inbox", "inbox"),
+                mk_unified("@archive", "Archive", "archive"),
+                mk_unified("@drafts", "Drafts", "drafts"),
+                mk_unified("@sent", "Sent", "sent"),
+                mk_unified("@starred", "Starred", "flagged"),
+                mk_unified("@junk", "Spam", "junk"),
+                mk_unified("@trash", "Trash", "trash"),
+            ],
+            inbox: inbox_api::Count { total: 5, unread: 2 },
+            provider_inbox: None,
+            provider_starred: None,
+            starred: inbox_api::Count { total: 0, unread: 0 },
+        };
+        mail.engine_ready();
+        let _ = mail.answer(crate::mail::Req::Directory, Ok(inbox_api::Answer::Directory(dir)), 0.0);
+        mail
+    }
+
+    #[test]
+    fn dynamic_sidebar_shortcuts_assign_1_through_0_in_top_to_bottom_order() {
+        let mail = mail_with_full_sidebar();
+        let items = shortcuts(&mail);
+        assert_eq!(items.len(), 10, "at most 10 items get 1..9, 0");
+        let pairs: Vec<(char, &str)> = items.iter().map(|s| (s.digit, s.label.as_str())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ('1', "Inbox"),
+                ('2', "Later"),
+                ('3', "Receipts & Records"),
+                ('4', "Newsletters"),
+                ('5', "Everything Else"),
+                ('6', "All mail"),
+                ('7', "Done"),
+                ('8', "Drafts"),
+                ('9', "Sent"),
+                ('0', "Starred"),
+            ]
+        );
+        // Spam and Trash sit past slot 0 and receive no number shortcut.
+        assert!(!items.iter().any(|s| s.label == "Spam" || s.label == "Trash"));
+        assert_eq!(digit_to_slot('1'), Some(0));
+        assert_eq!(digit_to_slot('9'), Some(8));
+        assert_eq!(digit_to_slot('0'), Some(9));
+        assert_eq!(digit_to_slot('a'), None);
+        assert_eq!(slot_to_digit(0), Some('1'));
+        assert_eq!(slot_to_digit(9), Some('0'));
+        assert_eq!(slot_to_digit(10), None);
+    }
+
+    #[test]
+    fn primary_digit_shortcuts_navigate_to_matching_sidebar_destination() {
+        let mail = mail_with_full_sidebar();
+        let mut host = TestHost { mail, accounts: crate::accounts::Accounts::default(), band_clicks: 0 };
+        let mut tx = rune::Tx::default();
+
+        // Jump to slot 3 (Receipts & Records) via digit '3'.
+        assert!(activate_shortcut(&mut host, '3', &mut tx));
+        assert_eq!(host.mail.route().scope, dir::bucket_scope(SidebarBucket::ReceiptsRecords));
+
+        // Jump to slot 4 (Newsletters) via digit '4'.
+        assert!(activate_shortcut(&mut host, '4', &mut tx));
+        assert_eq!(host.mail.route().scope, dir::bucket_scope(SidebarBucket::Newsletters));
+
+        // Jump to slot 10 (Starred) via digit '0'.
+        assert!(activate_shortcut(&mut host, '0', &mut tx));
+        assert_eq!(host.mail.route().scope, MailScope::Starred);
+
+        // Jump back to slot 1 (Inbox) via digit '1'.
+        assert!(activate_shortcut(&mut host, '1', &mut tx));
+        assert_eq!(host.mail.route().scope, MailScope::Inboxes);
+
+        // Non-digit does nothing.
+        assert!(!activate_shortcut(&mut host, 'x', &mut tx));
+    }
+
+    #[test]
+    fn key_extractors_separate_sidebar_primary_digits_from_opt_primary_accounts() {
+        let cmd_only = rune::Mods { cmd: true, shift: false, alt: false, ctrl: false, logo: cfg!(target_os = "macos") };
+        let opt_cmd = rune::Mods { cmd: true, shift: false, alt: true, ctrl: false, logo: cfg!(target_os = "macos") };
+        let shift_cmd = rune::Mods { cmd: true, shift: true, alt: false, ctrl: false, logo: cfg!(target_os = "macos") };
+
+        // ⌘1..⌘0 -> sidebar navigation, never account switching.
+        let ev_cmd_1 = rune::KeyEvent { key: rune::Key::Command('1'), mods: cmd_only };
+        assert_eq!(crate::app::sidebar_shortcut_digit(&ev_cmd_1, Some('1')), Some('1'));
+        assert_eq!(crate::app::account_shortcut_digit(&ev_cmd_1, Some('1')), None);
+
+        let ev_cmd_0 = rune::KeyEvent { key: rune::Key::Command('0'), mods: cmd_only };
+        assert_eq!(crate::app::sidebar_shortcut_digit(&ev_cmd_0, Some('0')), Some('0'));
+        assert_eq!(crate::app::account_shortcut_digit(&ev_cmd_0, Some('0')), None);
+
+        // ⌥⌘1..⌥⌘9 -> account switching (even when macOS Option maps '1' to '¡'), never sidebar navigation.
+        let ev_opt_cmd_1 = rune::KeyEvent { key: rune::Key::Command('¡'), mods: opt_cmd };
+        assert_eq!(crate::app::sidebar_shortcut_digit(&ev_opt_cmd_1, Some('1')), None);
+        assert_eq!(crate::app::account_shortcut_digit(&ev_opt_cmd_1, Some('1')), Some('1'));
+
+        // ⌥⌘0 -> zoom reset, not an account slot.
+        let ev_opt_cmd_0 = rune::KeyEvent { key: rune::Key::Command('º'), mods: opt_cmd };
+        assert_eq!(crate::app::account_shortcut_digit(&ev_opt_cmd_0, Some('0')), None);
+
+        // ⇧⌘3 -> macOS screenshot chord, never matched by sidebar or accounts.
+        let ev_shift_cmd_3 = rune::KeyEvent { key: rune::Key::Command('3'), mods: shift_cmd };
+        assert_eq!(crate::app::sidebar_shortcut_digit(&ev_shift_cmd_3, Some('3')), None);
+        assert_eq!(crate::app::account_shortcut_digit(&ev_shift_cmd_3, Some('3')), None);
+    }
+
+    #[test]
+    fn hover_dwell_state_machine_delays_reveal_and_clears_immediately() {
+        let mut d = HoverDwell::default();
+        assert!(!d.is_revealed("nav-0"));
+
+        // Enter row A at t = 1.0: starts dwelling, NOT yet revealed, schedules wake.
+        let (changed, wake) = d.on_hover("nav-0", true, 1.0);
+        assert!(!changed);
+        assert_eq!(wake, Some(1.0 + HOVER_DWELL_SECS));
+        assert!(!d.is_revealed("nav-0"));
+
+        // Brief drive-by mouseover leaves at t = 1.15 (< HOVER_DWELL_SECS): clears cleanly with no flash.
+        let (changed, wake) = d.on_hover("nav-0", false, 1.15);
+        assert!(!changed);
+        assert_eq!(wake, None);
+        assert_eq!(d.tick(2.0), (false, None));
+        assert!(!d.is_revealed("nav-0"));
+
+        // Re-enter row A at t = 2.0; before deadline still hidden.
+        let (changed, wake) = d.on_hover("nav-0", true, 2.0);
+        assert!(!changed);
+        assert_eq!(wake, Some(2.0 + HOVER_DWELL_SECS));
+        let (changed, next_wake) = d.tick(2.0 + HOVER_DWELL_SECS - 0.05);
+        assert!(!changed);
+        assert_eq!(next_wake, Some(2.0 + HOVER_DWELL_SECS));
+        assert!(!d.is_revealed("nav-0"));
+
+        // Once dwell elapses, badge reveals!
+        let (changed, next_wake) = d.tick(2.0 + HOVER_DWELL_SECS);
+        assert!(changed);
+        assert_eq!(next_wake, None);
+        assert!(d.is_revealed("nav-0"));
+
+        // Moving to row B hides row A immediately and starts a fresh dwell for row B.
+        let (changed, wake) = d.on_hover("nav-later", true, 3.0);
+        assert!(changed);
+        assert_eq!(wake, Some(3.0 + HOVER_DWELL_SECS));
+        assert!(!d.is_revealed("nav-0"));
+        assert!(!d.is_revealed("nav-later"));
+
+        // Out-of-order leave from old row A does not clobber row B's dwell.
+        let (changed, wake) = d.on_hover("nav-0", false, 3.01);
+        assert!(!changed);
+        assert_eq!(wake, None);
+        assert_eq!(d.row_key.as_deref(), Some("nav-later"));
+
+        // Dwell elapses on row B -> reveals; leaving row B clears immediately.
+        assert_eq!(d.tick(3.0 + HOVER_DWELL_SECS), (true, None));
+        assert!(d.is_revealed("nav-later"));
+        assert_eq!(d.on_hover("nav-later", false, 3.6), (true, None));
+        assert!(!d.is_revealed("nav-later"));
+    }
+
+    #[test]
+    fn hold_primary_modifier_overlay_and_focus_loss_reset() {
+        // Start clean.
+        let _ = on_window_blur();
+        assert!(!primary_mod_held());
+
+        let clean_primary = rune::Mods { cmd: true, shift: false, alt: false, ctrl: false, logo: cfg!(target_os = "macos") };
+        let opt_primary = rune::Mods { cmd: true, shift: false, alt: true, ctrl: false, logo: cfg!(target_os = "macos") };
+        let empty = rune::Mods::default();
+
+        // Holding clean primary modifier activates overlay.
+        assert!(update_modifiers(clean_primary));
+        assert!(primary_mod_held());
+        // Redundant modifier update reports unchanged so caller can mark live_only().
+        assert!(!update_modifiers(clean_primary));
+
+        // Adding Alt (e.g. ⌥⌘ for accounts) disarms the sidebar number overlay.
+        assert!(update_modifiers(opt_primary));
+        assert!(!primary_mod_held());
+
+        // Re-holding clean primary modifier activates overlay again.
+        assert!(update_modifiers(clean_primary));
+        assert!(primary_mod_held());
+
+        // Also seed a revealed hover state, then simulate window blur: BOTH reset cleanly.
+        HOVER_DWELL.with_borrow_mut(|d| {
+            d.on_hover("nav-0", true, 1.0);
+            d.tick(1.0 + HOVER_DWELL_SECS);
+            assert!(d.is_revealed("nav-0"));
+        });
+        assert!(on_window_blur());
+        assert!(!primary_mod_held());
+        assert!(!is_hover_revealed("nav-0"));
+
+        // Release after blur is a clean no-op.
+        assert!(!update_modifiers(empty));
     }
 }

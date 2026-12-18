@@ -1310,8 +1310,8 @@ fn hybrid_body<S: UnifiedHost>(
             if !theme::frame::touch() {
                 if let Some(chord) = m.command.chord {
                     let mut r = row().gap(3.0).center_y().a11y_hidden();
-                    for part in chord.split(' ') {
-                        r = r.child(keycap::chip(k, part));
+                    for part in crate::mail::commands::chord_caps(chord) {
+                        r = r.child(keycap::chip(k, &part));
                     }
                     caps_el = Some(r);
                 } else if let Some(hk) = m.command.keys.first() {

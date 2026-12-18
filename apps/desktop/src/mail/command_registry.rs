@@ -1752,7 +1752,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Home),
         primary_aliases: vec!["go to inbox", "go to home", "inbox", "home"],
         weak_keywords: vec!["main"],
-        shortcut: Some(ShortcutHint::sequence("G", "I")),
+        shortcut: Some(ShortcutHint::cmd("1")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1842,7 +1842,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Bucket(SidebarBucket::ReceiptsRecords)),
         primary_aliases: vec!["receipts and records"],
         weak_keywords: vec!["invoices", "bills", "orders", "statements", "confirmations"],
-        shortcut: Some(ShortcutHint::sequence("G", "R")),
+        shortcut: Some(ShortcutHint::cmd("3")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1860,7 +1860,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Bucket(SidebarBucket::Newsletters)),
         primary_aliases: Vec::new(),
         weak_keywords: vec!["reading", "subscriptions", "digests"],
-        shortcut: Some(ShortcutHint::sequence("G", "N")),
+        shortcut: Some(ShortcutHint::cmd("4")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1878,7 +1878,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Bucket(SidebarBucket::EverythingElse)),
         primary_aliases: Vec::new(),
         weak_keywords: vec!["other", "promotions", "promos", "social", "marketing"],
-        shortcut: Some(ShortcutHint::sequence("G", "O")),
+        shortcut: Some(ShortcutHint::cmd("5")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1896,7 +1896,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Later),
         primary_aliases: vec!["go to snoozed", "go to reminders", "snoozed", "reminders"],
         weak_keywords: vec!["deferred"],
-        shortcut: Some(ShortcutHint::sequence("G", "H")),
+        shortcut: Some(ShortcutHint::cmd("2")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1914,7 +1914,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::AllMail),
         primary_aliases: vec!["all mail"],
         weak_keywords: vec!["everything"],
-        shortcut: Some(ShortcutHint::sequence("G", "A")),
+        shortcut: Some(ShortcutHint::cmd("6")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1932,7 +1932,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Done),
         primary_aliases: vec!["go to archive"],
         weak_keywords: vec!["archive", "completed"],
-        shortcut: Some(ShortcutHint::sequence("G", "E")),
+        shortcut: Some(ShortcutHint::cmd("7")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1950,7 +1950,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Drafts),
         primary_aliases: vec!["drafts"],
         weak_keywords: vec!["unsent"],
-        shortcut: Some(ShortcutHint::sequence("G", "D")),
+        shortcut: Some(ShortcutHint::cmd("8")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1968,7 +1968,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Sent),
         primary_aliases: vec!["sent"],
         weak_keywords: vec!["outbox"],
-        shortcut: Some(ShortcutHint::sequence("G", "T")),
+        shortcut: Some(ShortcutHint::cmd("9")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -1986,7 +1986,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Starred),
         primary_aliases: vec!["starred"],
         weak_keywords: vec!["flagged", "favorites"],
-        shortcut: Some(ShortcutHint::sequence("G", "S")),
+        shortcut: Some(ShortcutHint::cmd("0")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -2004,7 +2004,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Spam),
         primary_aliases: vec!["go to junk"],
         weak_keywords: vec!["junk"],
-        shortcut: Some(ShortcutHint::sequence("G", "!")),
+        shortcut: None,
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -2022,7 +2022,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::GoTo(NavigationTarget::Trash),
         primary_aliases: vec!["go to bin"],
         weak_keywords: vec!["bin", "deleted"],
-        shortcut: Some(ShortcutHint::sequence("G", "#")),
+        shortcut: None,
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -2566,7 +2566,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         action: CommandAction::ZoomReset,
         primary_aliases: vec!["reset zoom"],
         weak_keywords: vec!["font", "default size"],
-        shortcut: Some(ShortcutHint::cmd("0")),
+        shortcut: Some(ShortcutHint::opt_cmd("0")),
         verb_prefix: None,
         requires_query_prefixes: Vec::new(),
         belongs_to_verb: None,
@@ -4254,17 +4254,27 @@ mod tests {
         assert_eq!(hint_mac("ai.open_chat").as_deref(), Some("⌘L"));
         assert_eq!(hint_mac("ai.new_chat").as_deref(), Some("⌥⌘N"));
         assert_eq!(hint_mac("nav.global_search").as_deref(), Some("⇧⌘F"));
+        assert_eq!(hint_mac("go.home").as_deref(), Some("⌘1"));
+        assert_eq!(hint_mac("go.later").as_deref(), Some("⌘2"));
+        assert_eq!(hint_mac("go.records").as_deref(), Some("⌘3"));
+        assert_eq!(hint_mac("go.newsletters").as_deref(), Some("⌘4"));
+        assert_eq!(hint_mac("go.everything_else").as_deref(), Some("⌘5"));
+        assert_eq!(hint_mac("go.all_mail").as_deref(), Some("⌘6"));
+        assert_eq!(hint_mac("go.done").as_deref(), Some("⌘7"));
+        assert_eq!(hint_mac("go.drafts").as_deref(), Some("⌘8"));
+        assert_eq!(hint_mac("go.sent").as_deref(), Some("⌘9"));
+        assert_eq!(hint_mac("go.starred").as_deref(), Some("⌘0"));
         assert_eq!(hint_mac("go.home.needs_you").as_deref(), Some("G 1"));
-        assert_eq!(hint_mac("go.records").as_deref(), Some("G R"));
-        assert_eq!(hint_mac("go.newsletters").as_deref(), Some("G N"));
-        assert_eq!(hint_mac("go.everything_else").as_deref(), Some("G O"));
-        assert_eq!(hint_mac("go.later").as_deref(), Some("G H"));
+        assert_eq!(hint_mac("app.zoom_reset").as_deref(), Some("⌥⌘0"));
 
         // Non-macOS platform formatting uses Ctrl/Shift/Alt + `+` joiner.
         assert_eq!(hint_other("nav.command_palette").as_deref(), Some("Ctrl+K"));
         assert_eq!(hint_other("nav.global_search").as_deref(), Some("Ctrl+Shift+F"));
         assert_eq!(hint_other("ai.new_chat").as_deref(), Some("Ctrl+Alt+N"));
-        assert_eq!(hint_other("go.records").as_deref(), Some("G R"));
+        assert_eq!(hint_other("go.home").as_deref(), Some("Ctrl+1"));
+        assert_eq!(hint_other("go.records").as_deref(), Some("Ctrl+3"));
+        assert_eq!(hint_other("go.starred").as_deref(), Some("Ctrl+0"));
+        assert_eq!(hint_other("app.zoom_reset").as_deref(), Some("Ctrl+Alt+0"));
 
         // Bulk command NEVER carries a single-thread keycap.
         assert_eq!(hint_mac("conv.mark_all_read"), None);

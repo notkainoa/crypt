@@ -198,7 +198,11 @@ pub fn run() {
         families: ("Inter", "IBM Plex Mono"),
         ..AppSpec::new("Crypt", FALLBACK_SIZE, app::init, shell::view)
     };
-    let app = rune::App::new(spec).font_url(crate::web::SANS).font_url(crate::web::MONO).on_ready(|_| crate::web::shown());
+    let app = rune::App::new(spec)
+        .font_url(crate::web::SANS)
+        .font_url(crate::web::MONO)
+        .on_modifiers(app::on_modifiers)
+        .on_ready(|_| crate::web::shown());
     let handle = app.handle();
     let app = app.init(move || {
         let mut s = app::init();
@@ -282,6 +286,7 @@ pub fn run() {
         .standard_menus()
         .on_close(on_close)
         .on_quit(on_quit)
+        .on_modifiers(app::on_modifiers)
         .on_open_url(open_url)
         // A new message from anywhere (status.rs).
         .global_shortcut(status::SHORTCUT, status::quick_compose);
@@ -817,6 +822,7 @@ pub(crate) fn report_issue(s: &mut App, tx: &mut Tx) {
 pub(crate) fn window_focus(s: &mut App, focused: bool) {
     foreground(s, focused);
     if !focused {
+        crate::parts::sidebar::on_window_blur();
         s.composer.save_if_dirty();
     }
 }

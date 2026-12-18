@@ -346,11 +346,19 @@ pub(super) fn run_chord(s: &mut App, tx: &mut Tx, pressed: &inbox_mac::Chord) ->
 /// chord acts once. True when one ran.
 #[cfg(not(target_os = "macos"))]
 pub(super) fn run_ctrl_chord(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    if !ev.mods.cmd || ev.mods.alt || tx.key_repeat() {
+    if !ev.mods.cmd || tx.key_repeat() {
         return false;
     }
     let sheet = matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. } | crate::mail::Overlay::Rule { .. } | crate::mail::Overlay::Shortcuts);
     let looks = !sheet || (matches!(s.mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && s.mail.directory().none());
+    // Ctrl+Alt+0 resets text zoom (Ctrl+0 belongs to the 10th sidebar destination).
+    if ev.mods.alt && !ev.mods.shift && ev.is_command('0') && looks {
+        text_actual(s, tx);
+        return true;
+    }
+    if ev.mods.alt {
+        return false;
+    }
     // Quit and Close Window stay on under a sheet, as their items do.
     if !ev.mods.shift && ev.is_command('q') {
         quit(s, tx);
@@ -370,10 +378,6 @@ pub(super) fn run_ctrl_chord(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> b
     }
     if !ev.mods.shift && ev.is_command('-') && looks {
         text_smaller(s, tx);
-        return true;
-    }
-    if !ev.mods.shift && ev.is_command('0') && looks {
-        text_actual(s, tx);
         return true;
     }
     // Where the reader has Find the window's own keys run it (FindHere), as they do on a Mac;
@@ -536,7 +540,7 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     let at = TextSize::ALL.iter().position(|t| *t == size).unwrap_or(1);
     out.push(Item::new(Menu("View"), "text-bigger", "Make Text Bigger", text_bigger).key("mod+plus").on(looks && at + 1 < TextSize::ALL.len()));
     out.push(Item::new(Menu("View"), "text-smaller", "Make Text Smaller", text_smaller).key("mod+minus").on(looks && at > 0));
-    out.push(Item::new(Menu("View"), "text-actual", "Actual Size", text_actual).key("mod+0").on(looks && size != TextSize::Default));
+    out.push(Item::new(Menu("View"), "text-actual", "Actual Size", text_actual).key("alt+mod+0").on(looks && size != TextSize::Default));
     out.push(Item::separator(Menu("View")));
     for a in Appearance::ALL {
         let title = match a {

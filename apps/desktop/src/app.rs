@@ -7190,11 +7190,106 @@ fn holder(s: &App, tx: &Tx) -> Holder {
     }
 }
 
+/// Extracts a digit (`'1'..='9'`, `'0'`) from a clean primary-modifier chord (`⌘1`..`⌘0` on macOS,
+/// `Ctrl+1`..`Ctrl+0` elsewhere) for left-sidebar navigation.
+pub(crate) fn sidebar_shortcut_digit(ev: &KeyEvent, key_base: Option<char>) -> Option<char> {
+    if !ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if ev.mods.ctrl {
+        return None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if ev.mods.logo {
+        return None;
+    }
+    let from_key = match &ev.key {
+        rune::Key::Command(c) => Some(*c),
+        rune::Key::Text(t) => {
+            let mut chars = t.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+            Some(c)
+        }
+        _ => None,
+    };
+    from_key
+        .filter(|c| c.is_ascii_digit())
+        .or_else(|| key_base.filter(|c| c.is_ascii_digit()))
+}
+
+/// Extracts a digit (`'1'..='9'`) from `⌥⌘1`..`⌥⌘9` (or `Ctrl+Alt+1`..`9` off macOS) for account
+/// switching (`All accounts`, `Personal`, `Work`, ...). Uses `key_base` fallback because Option
+/// remaps digit keys on macOS (e.g. `⌥1` -> `'¡'`).
+pub(crate) fn account_shortcut_digit(ev: &KeyEvent, key_base: Option<char>) -> Option<char> {
+    if !ev.mods.cmd || !ev.mods.alt || ev.mods.shift {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if ev.mods.ctrl {
+        return None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if ev.mods.logo {
+        return None;
+    }
+    let from_key = match &ev.key {
+        rune::Key::Command(c) => Some(*c),
+        rune::Key::Text(t) => {
+            let mut chars = t.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+            Some(c)
+        }
+        _ => None,
+    };
+    let digit = from_key
+        .filter(|c| matches!(c, '1'..='9'))
+        .or_else(|| key_base.filter(|c| matches!(c, '1'..='9')))?;
+    Some(digit)
+}
+
+/// Hears modifier key press/release transitions (and automatic clear on window blur) so holding
+/// `⌘` (or `Ctrl` off macOS) swaps numbered left-sidebar icons into `[1]..[0]` badges.
+pub(crate) fn on_modifiers(_s: &mut App, mods: rune::Mods, tx: &mut Tx) {
+    if !crate::parts::sidebar::update_modifiers(mods) {
+        tx.live_only();
+    }
+}
+
 /// Keys the focused control passed on, or every key while nothing has focus.
 pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The key that just opened a field doesn't type into it (4N7, 4B2): held, or pressed twice.
     if s.blocks_opener(ev, tx) {
         return true;
+    }
+    // Left sidebar navigation (`⌘1`..`⌘9`, `⌘0` on macOS; `Ctrl+1`..`Ctrl+0` elsewhere) and
+    // account switching (`⌥⌘1`..`⌥⌘9`, or `Ctrl+Alt+1`..`9` elsewhere).
+    if s.preview.is_none()
+        && matches!(*s.mail.overlay(), Overlay::None | Overlay::Switcher { .. })
+    {
+        if let Some(digit) = sidebar_shortcut_digit(ev, tx.key_base()) {
+            if tx.key_repeat() {
+                return true;
+            }
+            if crate::parts::sidebar::activate_shortcut(s, digit, tx) {
+                return true;
+            }
+        }
+        if let Some(digit) = account_shortcut_digit(ev, tx.key_base()) {
+            if tx.key_repeat() {
+                return true;
+            }
+            let idx = (digit as usize) - ('1' as usize);
+            if let Some((_, scope, _, _)) = crate::mail::commands::account_choices(&s.mail).into_iter().nth(idx) {
+                let switcher_open = matches!(*s.mail.overlay(), Overlay::Switcher { .. });
+                s.send(Event::SetScope(scope), tx);
+                if switcher_open {
+                    s.send(Event::CloseOverlay, tx);
+                }
+                tx.focus_when_shown(list::KEY, false);
+                return true;
+            }
+        }
     }
     // F6: the keys to the notice's button (Try again, Next…; Undo has Z too), and back.
     if ev.key == rune::Key::Function(6) && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift) {

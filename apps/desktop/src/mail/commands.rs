@@ -176,6 +176,95 @@ pub fn place_key(role: super::dir::Role) -> Option<char> {
     })
 }
 
+/// Static `⌘1`..`⌘0` (macOS) or `Ctrl+1`..`Ctrl+0` (other) chord label for a numbered left-sidebar row.
+pub fn primary_digit_chord(digit: char) -> Option<&'static str> {
+    if crate::keys::mac() {
+        Some(match digit {
+            '1' => "⌘1",
+            '2' => "⌘2",
+            '3' => "⌘3",
+            '4' => "⌘4",
+            '5' => "⌘5",
+            '6' => "⌘6",
+            '7' => "⌘7",
+            '8' => "⌘8",
+            '9' => "⌘9",
+            '0' => "⌘0",
+            _ => return None,
+        })
+    } else {
+        Some(match digit {
+            '1' => "Ctrl+1",
+            '2' => "Ctrl+2",
+            '3' => "Ctrl+3",
+            '4' => "Ctrl+4",
+            '5' => "Ctrl+5",
+            '6' => "Ctrl+6",
+            '7' => "Ctrl+7",
+            '8' => "Ctrl+8",
+            '9' => "Ctrl+9",
+            '0' => "Ctrl+0",
+            _ => return None,
+        })
+    }
+}
+
+/// Static `⌥⌘1`..`⌥⌘9` (macOS) or `Ctrl+Alt+1`..`Ctrl+Alt+9` (other) chord label for account switching.
+pub fn opt_primary_digit_chord(digit: char) -> Option<&'static str> {
+    if crate::keys::mac() {
+        Some(match digit {
+            '1' => "⌥⌘1",
+            '2' => "⌥⌘2",
+            '3' => "⌥⌘3",
+            '4' => "⌥⌘4",
+            '5' => "⌥⌘5",
+            '6' => "⌥⌘6",
+            '7' => "⌥⌘7",
+            '8' => "⌥⌘8",
+            '9' => "⌥⌘9",
+            _ => return None,
+        })
+    } else {
+        Some(match digit {
+            '1' => "Ctrl+Alt+1",
+            '2' => "Ctrl+Alt+2",
+            '3' => "Ctrl+Alt+3",
+            '4' => "Ctrl+Alt+4",
+            '5' => "Ctrl+Alt+5",
+            '6' => "Ctrl+Alt+6",
+            '7' => "Ctrl+Alt+7",
+            '8' => "Ctrl+Alt+8",
+            '9' => "Ctrl+Alt+9",
+            _ => return None,
+        })
+    }
+}
+
+/// Splits a command chord string into individual keycap tokens:
+/// - `"⌘1"` -> `["⌘", "1"]`
+/// - `"⌥⌘1"` -> `["⌥", "⌘", "1"]`
+/// - `"Ctrl+1"` -> `["Ctrl", "1"]`
+/// - `"Ctrl+Alt+1"` -> `["Ctrl", "Alt", "1"]`
+/// - `"G ;"` -> `["G", ";"]`
+pub fn chord_caps(chord: &str) -> Vec<String> {
+    if chord.contains(' ') {
+        return chord.split(' ').filter(|p| !p.is_empty()).map(str::to_owned).collect();
+    }
+    if chord.len() > 1 && chord.contains('+') {
+        return chord.split('+').filter(|p| !p.is_empty()).map(str::to_owned).collect();
+    }
+    let mut caps = Vec::new();
+    let mut rest = chord;
+    while let Some(c) = rest.chars().next().filter(|c| matches!(c, '⌘' | '⇧' | '⌥' | '⌃')).filter(|_| rest.chars().count() > 1) {
+        caps.push(c.to_string());
+        rest = &rest[c.len_utf8()..];
+    }
+    if !rest.is_empty() {
+        caps.push(rest.to_owned());
+    }
+    caps
+}
+
 /// The pair as it's shown.
 pub fn place_chord(key: char) -> &'static str {
     match key {
@@ -612,9 +701,24 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
         let route = s.route();
         let current = &route.scope;
         let dir = s.directory();
-        // The places G goes to, with the pair that does.
-        for (c, e) in s.go_places() {
-            out.push(Command { chord: Some(place_chord(c)), ..choice(GoTo, e.label.clone(), Event::SetScope(e.scope.clone()), *current == e.scope) });
+        // Left sidebar destinations in top-to-bottom order, bound to ⌘1..⌘0 (Ctrl+1..Ctrl+0 off macOS).
+        let sidebar_items = crate::parts::sidebar::shortcuts(s);
+        let mut emitted_scopes: Vec<MailScope> = Vec::new();
+        for item in &sidebar_items {
+            let checked = item.scope.as_ref().is_some_and(|sc| *current == *sc);
+            if let Some(sc) = &item.scope {
+                emitted_scopes.push(sc.clone());
+            }
+            out.push(Command {
+                chord: primary_digit_chord(item.digit),
+                ..choice(GoTo, item.label.clone(), item.event.clone(), checked)
+            });
+        }
+        // Remaining places past the first 10 sidebar slots still appear in the command menu.
+        for (_, e) in s.go_places() {
+            if !emitted_scopes.iter().any(|sc| *sc == e.scope) {
+                out.push(choice(GoTo, e.label.clone(), Event::SetScope(e.scope.clone()), *current == e.scope));
+            }
         }
         for a in dir.accounts.iter().filter(|_| dir.accounts.len() > 1) {
             if let Some(b) = dir.inbox_of(&a.info.id) {
@@ -647,11 +751,15 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
             }
         }
     }
-    // The sidebar's accounts, ⌘1 for All accounts and ⌘2 on for each in order (as its picker
+    // The sidebar's accounts, ⌥⌘1 for All accounts and ⌥⌘2 on for each in order (as its picker
     // shows them).
     for (n, scope, words, on) in account_choices(s) {
         if let Some(digit) = char::from_digit(n as u32 + 1, 10).filter(|_| n < 9) {
-            out.push(Command { checked: Some(on), ..cmd(GoTo, words, Event::SetScope(scope), vec![Hotkey::primary(Key::Char(digit))]) });
+            out.push(Command {
+                chord: opt_primary_digit_chord(digit),
+                checked: Some(on),
+                ..cmd(GoTo, words, Event::SetScope(scope), NO_KEYS)
+            });
         }
     }
     // The default layout's list is already all of the mailbox.
@@ -869,20 +977,35 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
         line(w::UNSUBSCRIBE, one(&kb("unsubscribe"))),
     ]));
     let go = |c: char| place_chord(c).to_owned();
-    out.push(("Go to", vec![
-        line("Inbox", go('i')),
-        line("Other", go('o')),
-        line("Starred", go('s')),
-        line("Drafts", go('d')),
-        line("Sent", go('t')),
-        line("Archive", or(&go('e'), "G A")),
-        line(w::REMINDERS, go('h')),
-        line(w::SNIPPETS, go(';')),
-        line("Spam", go('!')),
-        line("Trash", go('#')),
-        line("Labels", go('l')),
-        line(w::FOLDERS, one(FOLDERS)),
-    ]));
+    let sidebar_items = crate::parts::sidebar::shortcuts(s);
+    let mut go_lines: Vec<(String, String)> = if !sidebar_items.is_empty() {
+        sidebar_items
+            .iter()
+            .map(|item| line(&item.label, crate::parts::sidebar::shortcut_label(item.digit)))
+            .collect()
+    } else {
+        let defaults = [
+            ("Inbox", '1'),
+            ("Later", '2'),
+            ("Receipts & Records", '3'),
+            ("Newsletters", '4'),
+            ("Everything Else", '5'),
+            ("All mail", '6'),
+            ("Done", '7'),
+            ("Drafts", '8'),
+            ("Sent", '9'),
+            ("Starred", '0'),
+        ];
+        defaults
+            .into_iter()
+            .map(|(name, d)| line(name, crate::parts::sidebar::shortcut_label(d)))
+            .collect()
+    };
+    go_lines.push(line("Switch accounts", if mac() { "⌥⌘1–9" } else { "Ctrl+Alt+1–9" }.to_owned()));
+    go_lines.push(line(w::SNIPPETS, go(';')));
+    go_lines.push(line("Labels", go('l')));
+    go_lines.push(line(w::FOLDERS, one(FOLDERS)));
+    out.push(("Go to", go_lines));
     out.push(("Compose", vec![
         line(w::SEND, one(SEND)),
         line(w::SEND_DONE, one(SEND_DONE)),
@@ -909,7 +1032,7 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
         line("Settings", one(SETTINGS)),
         line(w::CHECK_MAIL, one(CHECK_MAIL)),
         line("Bigger or smaller text", (if mac() { "⌘+ or ⌘−" } else { "Ctrl+Plus or Ctrl+Minus" }).to_owned()),
-        line("Actual size", label(&Hotkey::primary(Key::Char('0')))),
+        line("Actual size", if mac() { "⌥⌘0" } else { "Ctrl+Alt+0" }.to_owned()),
     ]));
     out
 }

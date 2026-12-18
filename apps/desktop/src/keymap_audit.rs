@@ -295,7 +295,7 @@ pub const APLOS_BINDINGS: &[Binding] = &[
         "zoom_reset",
         "Reset zoom",
         Context::Global,
-        Shortcut::cmd(KeyCode::Char('0')),
+        Shortcut::opt_cmd(KeyCode::Char('0')),
     ),
     b(
         "cycle_pane_focus",
