@@ -648,7 +648,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
     let account = if look.marks { super::account_named(mail, t) } else { None };
     let initial = account.as_deref().filter(|_| account_mark() == AccountMark::Initial).map(|n| account_initial(mail, n));
     let word = account_word(mail, t, look.marks);
-    let base_plan = action_pill::plan(mail, t, look, searching);
+    let base_plan = action_pill::plan(mail, t, look, searching).for_state(state);
 
     let (el_out, final_plan) = if look.narrow {
         let narrow_room = (f::width() - f::text_x() - f::end()).max(0.0);
@@ -791,7 +791,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         if word_el.is_some() || m_el.is_some() {
             content = content.child(row().gap(12.0).ml(12.0).h_full().center_y().children(word_el).children(m_el));
         }
-        // Mount always-visible 0/1/2 pills and fixed time column as siblings AFTER `content.a11y_hidden()`,
+        // Mount visible 0/1/2 pills (always-visible fresh codes/magic links, or hover/selection-
+        // revealed suggested pills) and fixed time column as siblings AFTER `content.a11y_hidden()`,
         // outside `line`'s `clip_rounded(0.0)` so pill keycap shadows and hit areas stay clean.
         let pills_el = action_pill::cluster::<S>(k, t, look, state, &plan);
         let time_gap = if pills_el.is_some() { action_pill::CLUSTER_GAP } else { 16.0 };

@@ -142,7 +142,7 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
     };
     let height = row_height(look.density);
     let room = (pane_width() - f::text_x() - f::end()).max(0.0);
-    let plan = action_pill::plan(mail, t, look, false).fit(look, room);
+    let plan = action_pill::plan(mail, t, look, false).for_state(state).fit(look, room);
     let lead_copy = super::lead_of(mail, t, false);
     // Its account's word where several are in view, its marks (omitting sign-in if promoted to pill),
     // then when: all of them quiet, none kept room for on a row without them.

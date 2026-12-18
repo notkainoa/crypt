@@ -123,7 +123,9 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             column::set_joined(joined.0, joined.1);
             // A fresh sign-in's action on the row, and its spoken words (parts/signin.rs).
             let signin = mail.signin_row_state(&t.key);
-            // Per-row AI triage fingerprint & pill tier so only updated rows rebuild when triage lands.
+            // Per-row AI triage fingerprint & pill tier so only updated rows rebuild when triage
+            // lands or an ephemeral code/magic link expires; `state` in the memo key below ensures
+            // hover/keyboard-selection (`J`/`K`) pill reveal never serves stale hidden/visible UI.
             let triage = (crate::parts::rows::action_pill::stamp(t), crate::parts::rows::action_pill::gate(mail, t), crate::parts::rows::action_pill::tier(look));
             let r = if look.split {
                 // Split view's row, and whether its conversation is the one beside the list.
