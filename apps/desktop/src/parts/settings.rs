@@ -33,10 +33,73 @@ pub const SEARCH_KEY: &str = "settings-search";
 const SHEET_W: f32 = 560.0;
 const ROW_H: f32 = 48.0;
 /// Full Settings modal geometry.
-const MODAL_MAX_W: f32 = 940.0;
-const MODAL_MAX_H: f32 = 740.0;
-const SIDEBAR_W: f32 = 224.0;
+const MODAL_MIN_W: f32 = 300.0;
+const MODAL_MAX_W: f32 = 1020.0;
+const MODAL_MIN_H: f32 = 360.0;
+const MODAL_MAX_H: f32 = 780.0;
+const SIDEBAR_MIN_W: f32 = 196.0;
+const SIDEBAR_MAX_W: f32 = 236.0;
 const TWO_PANE_MIN_W: f32 = 640.0;
+
+/// Reactive Settings modal dimensions derived from window size and safe-area insets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ModalGeometry {
+    modal_w: f32,
+    modal_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    two_pane: bool,
+    sidebar_w: f32,
+    content_pad_x: f32,
+    content_w: f32,
+}
+
+fn modal_geometry(width: f32, height: f32, safe_top: f32, safe_bottom: f32) -> ModalGeometry {
+    let min_pad_x = if width < 700.0 { 16.0 } else { 24.0 };
+    let min_pad_y = if height < 680.0 { 20.0 } else { 24.0 };
+
+    let avail_w = (width - min_pad_x * 2.0).max(0.0);
+    let avail_h = (height - safe_top - safe_bottom).max(0.0);
+    let max_fit_h = (avail_h - min_pad_y * 2.0).max(0.0);
+
+    // Smoothly reactive proportional sizing so both the modal and its outer margins
+    // breathe with the window instead of locking to fixed side margins, while capping
+    // at ergonomic reading/form bounds on large displays.
+    let target_w = (240.0 + width * 0.56).round();
+    let modal_w = target_w.clamp(MODAL_MIN_W, MODAL_MAX_W).min(avail_w);
+
+    let target_h = (160.0 + avail_h * 0.64).round();
+    let modal_h = target_h.clamp(MODAL_MIN_H, MODAL_MAX_H).min(max_fit_h);
+
+    let two_pane = modal_w >= TWO_PANE_MIN_W;
+    let sidebar_w = if two_pane {
+        (modal_w * 0.23).round().clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+    } else {
+        0.0
+    };
+    let content_pad_x = if !two_pane {
+        16.0
+    } else if modal_w < 740.0 {
+        22.0
+    } else if modal_w >= 960.0 {
+        32.0
+    } else {
+        28.0
+    };
+    let pane_w = if two_pane { modal_w - sidebar_w - 1.0 } else { modal_w };
+    let content_w = (pane_w - content_pad_x * 2.0).max(260.0);
+
+    ModalGeometry {
+        modal_w,
+        modal_h,
+        pad_x: min_pad_x,
+        pad_y: min_pad_y,
+        two_pane,
+        sidebar_w,
+        content_pad_x,
+        content_w,
+    }
+}
 /// Swatch press target: 32pt.
 const TARGET: f32 = 32.0;
 
@@ -3831,11 +3894,17 @@ fn full_settings_modal<S: AiSettingsHost>(
 ) {
     let i = theme::ink(k.dark);
     let safe = theme::frame::safe();
-    let pad_x = if width < 700.0 { 16.0 } else { 32.0 };
-    let pad_y = if height < 680.0 { 20.0 } else { 36.0 };
-    let modal_w = (width - pad_x * 2.0).clamp(300.0, MODAL_MAX_W);
-    let modal_h = (height - safe[0] - safe[2] - pad_y * 2.0).clamp(360.0, MODAL_MAX_H);
-    let two_pane = modal_w >= TWO_PANE_MIN_W;
+    let geo = modal_geometry(width, height, safe[0], safe[2]);
+    let ModalGeometry {
+        modal_w,
+        modal_h,
+        pad_x,
+        pad_y,
+        two_pane,
+        sidebar_w,
+        content_pad_x,
+        content_w,
+    } = geo;
 
     let show_inbox = mail.view().spec.id == PresetId::Column;
     let show_advanced = has_advanced::<S>(k, mail, accounts, remote);
@@ -3891,10 +3960,6 @@ fn full_settings_modal<S: AiSettingsHost>(
     } else {
         None
     };
-
-    let content_pad_x = if two_pane { 28.0 } else { 16.0 };
-    let pane_w = if two_pane { modal_w - SIDEBAR_W - 1.0 } else { modal_w };
-    let content_w = (pane_w - content_pad_x * 2.0).max(260.0);
 
     // Header bar for the right pane.
     let header_title_style = TextStyle::new(20.0, 620.0).lh(26.0).tracking(-0.3);
@@ -4059,8 +4124,8 @@ fn full_settings_modal<S: AiSettingsHost>(
 
         let sidebar = col()
             .key("settings-sidebar")
-            .w(SIDEBAR_W)
-            .min_w(SIDEBAR_W)
+            .w(sidebar_w)
+            .min_w(sidebar_w)
             .h_full()
             .fill(sidebar_fill(k.dark))
             .child(
@@ -5280,5 +5345,66 @@ mod tests {
             .collect();
         assert_eq!(expanded_ids.len(), 10);
         assert!(expanded_ids.contains(&"claude-3-5-haiku-20241022"));
+    }
+
+    #[test]
+    fn modal_geometry_scales_reactively_across_window_sizes() {
+        let safe_top = 28.0;
+        let compact = modal_geometry(800.0, 600.0, safe_top, 0.0);
+        let standard = modal_geometry(1216.0, 808.0, safe_top, 0.0);
+        let large = modal_geometry(1920.0, 1200.0, safe_top, 0.0);
+
+        // Modal dimensions grow smoothly from compact -> standard -> large within ergonomic bounds.
+        assert!(compact.modal_w < standard.modal_w);
+        assert!(standard.modal_w < large.modal_w);
+        assert!(compact.modal_h < standard.modal_h);
+        assert!(standard.modal_h < large.modal_h);
+
+        // Ergonomic bounds & two-pane activation on desktop sizes.
+        assert!(compact.two_pane);
+        assert!(standard.two_pane);
+        assert!(large.two_pane);
+        assert!(compact.modal_w >= TWO_PANE_MIN_W && compact.modal_w <= MODAL_MAX_W);
+        assert_eq!(large.modal_w, MODAL_MAX_W);
+        assert_eq!(large.modal_h, MODAL_MAX_H);
+
+        // Outer margins breathe with window size instead of staying rigidly constant.
+        let compact_margin_x = (800.0 - compact.modal_w) * 0.5;
+        let standard_margin_x = (1216.0 - standard.modal_w) * 0.5;
+        let large_margin_x = (1920.0 - large.modal_w) * 0.5;
+        assert!(compact_margin_x >= compact.pad_x);
+        assert!(compact_margin_x < standard_margin_x);
+        assert!(standard_margin_x < large_margin_x);
+
+        let compact_margin_y = ((600.0 - safe_top) - compact.modal_h) * 0.5;
+        let standard_margin_y = ((808.0 - safe_top) - standard.modal_h) * 0.5;
+        let large_margin_y = ((1200.0 - safe_top) - large.modal_h) * 0.5;
+        assert!(compact_margin_y >= compact.pad_y);
+        assert!(compact_margin_y < standard_margin_y);
+        assert!(standard_margin_y < large_margin_y);
+
+        // Internal pane geometry scales cleanly with modal width.
+        assert!(compact.sidebar_w < standard.sidebar_w);
+        assert!(standard.sidebar_w < large.sidebar_w);
+        assert!(compact.content_w < standard.content_w);
+        assert!(standard.content_w < large.content_w);
+    }
+
+    #[test]
+    fn modal_geometry_never_overflows_narrow_or_tiny_windows() {
+        for (w, h) in [(320.0, 400.0), (500.0, 520.0), (680.0, 580.0), (900.0, 640.0)] {
+            let safe_top = 28.0;
+            let geo = modal_geometry(w, h, safe_top, 0.0);
+            assert!(geo.modal_w <= w - geo.pad_x * 2.0 + 0.01, "width overflow at {w}x{h}");
+            assert!(
+                geo.modal_h <= (h - safe_top) - geo.pad_y * 2.0 + 0.01,
+                "height overflow at {w}x{h}"
+            );
+            assert!(geo.modal_w > 0.0 && geo.modal_h > 0.0);
+        }
+        // Narrow window collapses to single-pane compact layout.
+        let narrow = modal_geometry(560.0, 560.0, 28.0, 0.0);
+        assert!(!narrow.two_pane);
+        assert_eq!(narrow.sidebar_w, 0.0);
     }
 }
