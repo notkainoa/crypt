@@ -121,10 +121,13 @@ pub enum Theme {
     /// Avec's seamless obsidian shell, borderless warm charcoal tray, bone ink and cobalt accent.
     #[serde(rename = "avec")]
     Avec,
+    /// Elevated neutral sidebar paired with a deeper flush main mail canvas and rounded top-left junction.
+    #[serde(rename = "slate")]
+    Slate,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 3] = [Theme::OpenCode, Theme::Soft, Theme::Avec];
+    pub const ALL: [Theme; 4] = [Theme::OpenCode, Theme::Soft, Theme::Avec, Theme::Slate];
 
     /// Its id in settings, files and controls.
     pub fn id(self) -> &'static str {
@@ -132,6 +135,7 @@ impl Theme {
             Theme::OpenCode => "opencode",
             Theme::Soft => "soft",
             Theme::Avec => "avec",
+            Theme::Slate => "slate",
         }
     }
 
@@ -144,13 +148,14 @@ impl Theme {
             Theme::OpenCode => "OpenCode",
             Theme::Soft => "Soft",
             Theme::Avec => "Avec",
+            Theme::Slate => "Slate",
         }
     }
 
     /// The accent the theme comes with.
     pub fn accent(self) -> Accent {
         match self {
-            Theme::OpenCode | Theme::Soft | Theme::Avec => Accent::Blue,
+            Theme::OpenCode | Theme::Soft | Theme::Avec | Theme::Slate => Accent::Blue,
         }
     }
 }
@@ -679,9 +684,10 @@ mod aplos_tests {
     #[test]
     fn built_in_themes_round_trip_with_opencode_default() {
         assert_eq!(Theme::default(), Theme::OpenCode);
-        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Soft, Theme::Avec]);
+        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Soft, Theme::Avec, Theme::Slate]);
         assert_eq!(Theme::Soft.accent(), Accent::Blue);
         assert_eq!(Theme::Avec.accent(), Accent::Blue);
+        assert_eq!(Theme::Slate.accent(), Accent::Blue);
         for theme in Theme::ALL {
             assert_eq!(Theme::from_id(theme.id()), Some(theme));
             let encoded = serde_json::to_string(&theme).expect("serialize theme");
@@ -690,7 +696,7 @@ mod aplos_tests {
             assert_eq!(decoded, theme);
         }
         // Removed themes stored in older settings JSON still parse into ThemeId cleanly and fall back to OpenCode.
-        for removed in ["slate", "cursor", "claude", "paper", "midnight", "catppuccin", "nord", "rose-pine", "tokyo-night", "gruvbox"] {
+        for removed in ["cursor", "claude", "paper", "midnight", "catppuccin", "nord", "rose-pine", "tokyo-night", "gruvbox"] {
             let s: Settings = serde_json::from_str(&format!(r#"{{"version":1,"preset":"column","theme":"{removed}"}}"#))
                 .expect("removed theme id parses cleanly");
             assert_eq!(s.theme.as_str(), removed);

@@ -13,7 +13,7 @@
 //! [`ink`]; memos that cache drawn parts key on [`look`] so a change redraws them (the look also
 //! carries the day and the clock's settings, so a list's dates redraw at midnight).
 //!
-//! A built-in theme ([`Theme`]: OpenCode, the default, Soft, and Avec) sets the
+//! A built-in theme ([`Theme`]: OpenCode, the default, Soft, Avec, and Slate) sets the
 //! surfaces, the greys and its own accent's tuning for light and dark ([`tones`]); everything else
 //! is derived the same way for each. A person's theme file (`crate::themes`, docs/themes.md)
 //! extends one and sets any of the [`Ink`] tokens by name: page, sidebar and raised feed the
@@ -201,12 +201,22 @@ struct Tones {
     /// without specular glare, and restrained hover/cursor steps. Increase Contrast restores full
     /// edges and contrast automatically.
     quiet_chrome: bool,
+    /// When true, renders the main mail pane flush to the top, right, and bottom window edges
+    /// (zero outer floating-tray gutter) with a single rounded top-left corner where it meets the
+    /// elevated left sidebar (`Theme::Slate`). Existing themes keep `false` and stay pixel-identical.
+    flush_canvas: bool,
+}
+
+/// Whether `theme` uses flush-canvas chrome (zero outer gutter on top/right/bottom + rounded
+/// top-left junction against the elevated left sidebar).
+pub fn flush_canvas_of(theme: Theme) -> bool {
+    tones(theme, false).flush_canvas
 }
 
 /// A built-in's tones in a mode. Each meets the module's contrast targets on every ground (the
 /// themes kit's design.py models these numbers; the app's own trees confirm them).
 fn tones(theme: Theme, dark: bool) -> Tones {
-    let t = |[canvas, float]: [(f32, f32, f32); 2], page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift, primary, quiet_chrome| Tones {
+    let t = |[canvas, float]: [(f32, f32, f32); 2], page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift, primary, quiet_chrome, flush_canvas| Tones {
         canvas,
         float,
         page,
@@ -222,14 +232,15 @@ fn tones(theme: Theme, dark: bool) -> Tones {
         shift,
         primary,
         quiet_chrome,
+        flush_canvas,
     };
     match (theme, dark) {
         // OpenCode's desktop theme (oc-2), in four tiers: a #eeeeee canvas, the page a hair under
         // white, floats and sheets white, #161616 ink, its blue-600 (#2f5ae8); in dark the #161616
         // page in a deeper #0a0a0a canvas, floats and sheets a step up each, #a2bcff. Its faint
         // grey (#808080) is raised to 4.5:1 on every fill words sit on.
-        (Theme::OpenCode, false) => t([(0.951, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.992, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.495], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015, None, false),
-        (Theme::OpenCode, true) => t([(0.138, 0.0, 0.0), (0.245, 0.0, 0.0)], (0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.265, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02, None, false),
+        (Theme::OpenCode, false) => t([(0.951, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.992, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.495], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015, None, false, false),
+        (Theme::OpenCode, true) => t([(0.138, 0.0, 0.0), (0.245, 0.0, 0.0)], (0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.265, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02, None, false, false),
         // T3 Soft (https://t3themes.com/themes/t3-soft/): soft neutral surfaces — light canvas
         // oklch(0.973 0 0), page oklch(0.988 0 0), sidebar oklch(0.952 0 0), soft slate-zinc ink
         // oklch(0.274 0.0055 286) and royal cobalt accent/CTA oklch(0.488 0.218 264.1); dark soft
@@ -247,6 +258,7 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             -0.015,
             Some(((0.488, 0.218, 264.1), (1.0, 0.0, 0.0))),
             false,
+            false,
         ),
         (Theme::Soft, true) => t(
             [(0.191, 0.0, 0.0), (0.260, 0.0, 0.0)],
@@ -259,6 +271,7 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             (0.704, 0.158, 253.6),
             0.03,
             Some(((0.531, 0.192, 264.1), (1.0, 0.0, 0.0))),
+            false,
             false,
         ),
         // Avec (measured in Display P3 -> sRGB from BetterShot + /Applications/Avec.app):
@@ -277,6 +290,7 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             -0.015,
             None,
             true,
+            false,
         ),
         (Theme::Avec, true) => t(
             [(0.145, 0.0, 0.0), (0.232, 0.002, 67.7)],
@@ -289,6 +303,41 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             (0.615, 0.158, 252.3),
             0.02,
             None,
+            true,
+            false,
+        ),
+        // Slate (sampled directly from the Aplos flush-canvas mockup):
+        // Dark mode inverts sidebar-vs-canvas depth — elevated #303030 neutral sidebar meeting a
+        // flush #161616 deep mail canvas with a rounded top-left junction, #303030 active tab/row
+        // fills, crisp #F3F3F3/#B7B7B7/#A4A4A4 ink hierarchy, and cool slate-blue accent.
+        // Light mode pairs an elevated #EBEBED macOS-neutral sidebar with a flush #FFFFFF paper
+        // canvas using the same rounded top-left junction and zero outer gutter.
+        (Theme::Slate, false) => t(
+            [(0.940, 0.002, 265.0), (1.0, 0.0, 0.0)],
+            (1.0, 0.0, 0.0),
+            (0.940, 0.002, 265.0),
+            (1.0, 0.0, 0.0),
+            (0.003, 265.0),
+            [0.195, 0.215, 0.455, 0.475],
+            (0.16, 0.003, 265.0),
+            (0.51, 0.18, 258.0),
+            -0.015,
+            None,
+            false,
+            true,
+        ),
+        (Theme::Slate, true) => t(
+            [(0.309, 0.0, 0.0), (0.255, 0.0, 0.0)],
+            (0.200, 0.0, 0.0),
+            (0.309, 0.0, 0.0),
+            (0.275, 0.0, 0.0),
+            (0.0, 0.0),
+            [0.965, 0.930, 0.780, 0.720],
+            (1.0, 0.0, 0.0),
+            (0.78, 0.12, 258.0),
+            0.02,
+            None,
+            false,
             true,
         ),
     }
@@ -407,6 +456,7 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
         )
     });
     let quiet = m.quiet_chrome && !look.contrast;
+    let flush = m.flush_canvas && !look.contrast;
     let mut ink = if look.dark {
         let (primary, on_primary) = custom_primary.unwrap_or_else(|| {
             (
@@ -420,9 +470,9 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             canvas: lch(m.canvas),
             float: lch(m.float),
             tray_edge: if quiet { rune::Color::TRANSPARENT } else { fill(v(0.07, 0.16)) },
-            specular: fill(if quiet { 0.035 } else { v(0.10, 0.16) }),
+            specular: fill(if quiet { 0.035 } else if flush { 0.065 } else { v(0.10, 0.16) }),
             // A dark ground's well goes darker still: black over it, a light rim round it.
-            well: oklcha(0.0, 0.0, 0.0, if quiet { 0.22 } else { v(0.36, 0.5) }),
+            well: oklcha(0.0, 0.0, 0.0, if quiet { 0.22 } else if flush { 0.30 } else { v(0.36, 0.5) }),
             well_edge: fill(if quiet { 0.06 } else { v(0.075, 0.2) }),
             page: tinted(pl),
             sidebar: lch(m.sidebar),
@@ -438,12 +488,12 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             body: grey(v(m.body, (m.body + 0.06).min(0.97))),
             rule: fill(if quiet { 0.055 } else { v(0.08, 0.17) }),
             edge: fill(if quiet { 0.085 } else { v(0.13, 0.24) }),
-            hover: fill(if quiet { 0.035 } else { v(0.045, 0.06) }),
-            selected: fill(if quiet { 0.058 } else { v(0.075, 0.105) }),
+            hover: fill(if quiet { 0.035 } else if flush { 0.05 } else { v(0.045, 0.06) }),
+            selected: fill(if quiet { 0.058 } else if flush { 0.11 } else { v(0.075, 0.105) }),
             list_cursor: fill(if quiet { 0.085 } else { v(0.11, 0.145) }),
             // A sheet's row under the keys: faint words hold 4.5:1 on it over the sheet's tone.
             cursor: fill(if quiet { 0.07 } else { v(0.085, 0.13) }),
-            selection: fill(if quiet { 0.10 } else { v(0.125, 0.17) }),
+            selection: fill(if quiet { 0.10 } else if flush { 0.135 } else { v(0.125, 0.17) }),
             // What's pressed sinks: a shade of black over its hover, so words on it only gain
             // contrast (a lighter press took faint words on a key under 4.5:1).
             pressed: oklcha(0.0, 0.0, 0.0, v(0.20, 0.30)),
@@ -454,8 +504,8 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             accent,
             track: tinted(pl - v(0.033, 0.038)),
             // Avec keeps active sidebar/tab pills subtle (#222221, borderless feel) instead of
-            // bright grey slabs.
-            chosen: tinted((pl + if quiet { 0.052 } else { v(0.105, 0.13) }).min(v(0.37, 0.40))),
+            // bright grey slabs; Slate matches its #303030 elevated surface.
+            chosen: tinted((pl + if quiet { 0.052 } else if flush { 0.109 } else { v(0.105, 0.13) }).min(v(0.37, 0.40))),
             chosen_edge: fill(if quiet { 0.045 } else { v(0.10, 0.40) }),
             primary,
             on_primary,
@@ -481,9 +531,9 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             body: grey(v(m.body, m.body - 0.065)),
             rule: fill(v(0.085, 0.17)),
             edge: fill(v(0.09, 0.22)),
-            hover: fill(v(0.04, 0.055)),
-            selected: fill(v(0.075, 0.10)),
-            list_cursor: fill(v(0.11, 0.14)),
+            hover: fill(if flush { 0.045 } else { v(0.04, 0.055) }),
+            selected: fill(if flush { 0.08 } else { v(0.075, 0.10) }),
+            list_cursor: fill(if flush { 0.105 } else { v(0.11, 0.14) }),
             cursor: fill(v(0.09, 0.125)),
             // The deepest fills words sit on: faint holds 4.5:1 on both.
             selection: fill(v(0.12, 0.16)),
@@ -623,6 +673,18 @@ pub mod depth {
         if super::frame::phone() { 4.0 } else { GUTTER }
     }
 
+    /// Whether the active theme uses flush-canvas chrome (zero outer gutter around the main mail
+    /// pane + rounded top-left corner meeting the elevated left sidebar).
+    pub fn flush_canvas() -> bool {
+        super::flush_canvas_of(super::look().theme.base)
+    }
+
+    /// Outer gutter around the main mail tray: `0.0` for flush-canvas themes (`Slate`), `gutter()`
+    /// for floating-tray themes (`OpenCode`, `Soft`, `Avec`).
+    pub fn outer_gutter() -> f32 {
+        if flush_canvas() { 0.0 } else { gutter() }
+    }
+
     /// The radius of a shape set `inset` inside one of radius `outer`.
     pub fn inner(outer: f32, inset: f32) -> f32 {
         (outer - inset).max(2.0)
@@ -666,6 +728,24 @@ pub mod depth {
         let i = super::ink(dark);
         let e = e.radius(TRAY).fill(i.page).border(1.0, i.tray_edge);
         if dark { e } else { e.box_shadow(Shadow { y: 1.0, blur: 2.0, color: oklcha(0.2, 0.01, 265.0, 0.05), ..Shadow::default() }) }
+    }
+
+    /// Tier 1 (flush-canvas variant for `Theme::Slate`): fills the pane flush to top, right, and
+    /// bottom edges with zero floating-tray border or outer gutter. When the docked left sidebar
+    /// is visible (`side_open`), rounds only the top-left junction (`TRAY`) where the pane meets
+    /// the elevated sidebar; when collapsed/drawer, sits flush square against the native window
+    /// corners. Under light mode or Increase Contrast with the sidebar open, adds a subtle leading
+    /// seam hairline without boxing the flush edges.
+    pub fn flush_tray(e: El, dark: bool, side_open: bool) -> El {
+        let look = super::look();
+        let i = super::ink(dark);
+        let tl = if side_open { TRAY } else { 0.0 };
+        let e = e.corners([tl, 0.0, 0.0, 0.0]).fill(i.page);
+        if side_open && (!dark || look.contrast) {
+            e.border_sides([0.0, 0.0, 0.0, 1.0], i.tray_edge)
+        } else {
+            e
+        }
     }
 
     /// Tier 2: a floating surface (`radius` its corners).
@@ -1273,7 +1353,7 @@ mod tests {
 
     #[test]
     fn built_in_themes_meet_wcag_aa_contrast() {
-        assert_eq!(Theme::ALL.len(), 3);
+        assert_eq!(Theme::ALL.len(), 4);
         let mut failures = Vec::new();
         for theme in Theme::ALL {
             for dark in [false, true] {
@@ -1347,7 +1427,7 @@ mod tests {
             assert!(soft_chroma > 0.15, "Soft primary CTA should be cobalt blue (chroma={soft_chroma:.3}, dark={dark})");
             assert!(ratio(soft.on_primary, soft.primary) >= 4.5);
 
-            for neutral in [Theme::OpenCode, Theme::Avec] {
+            for neutral in [Theme::OpenCode, Theme::Avec, Theme::Slate] {
                 let p = palette(Look { dark, theme: ThemeRef::built_in(neutral), accent: neutral.accent(), contrast: false, dates: (0, 0) });
                 let (_, ch, _) = lch_of(p.primary);
                 assert!(ch < 0.03, "{} primary CTA should remain neutral (chroma={ch:.3}, dark={dark})", neutral.name());
@@ -1360,5 +1440,51 @@ mod tests {
         assert!(avec_dark.specular.a < oc_dark.specular.a, "Avec dark should reduce specular edge glare");
         let avec_dark_hc = palette(Look { dark: true, theme: ThemeRef::built_in(Theme::Avec), accent: Theme::Avec.accent(), contrast: true, dates: (0, 0) });
         assert!(avec_dark_hc.tray_edge.a > 0.0, "Avec dark tray restores hairline under Increase Contrast");
+    }
+
+    #[test]
+    fn slate_inverts_dark_sidebar_depth_gates_flush_canvas_and_keeps_existing_themes_unchanged() {
+        fn srgb_hex(c: Color) -> String {
+            use rune::color::srgb_encode as enc;
+            format!("#{:02x}{:02x}{:02x}", (enc(c.r) * 255.0).round() as u8, (enc(c.g) * 255.0).round() as u8, (enc(c.b) * 255.0).round() as u8)
+        }
+
+        // Flush-canvas capability flag is strictly scoped to Slate.
+        assert!(flush_canvas_of(Theme::Slate));
+        for existing in [Theme::OpenCode, Theme::Soft, Theme::Avec] {
+            assert!(!flush_canvas_of(existing), "{} must keep floating tray chrome", existing.name());
+            set(Look { dark: true, theme: ThemeRef::built_in(existing), accent: existing.accent(), contrast: false, dates: (0, 0) });
+            assert!(!depth::flush_canvas());
+            assert_eq!(depth::outer_gutter(), depth::gutter());
+        }
+
+        // Slate Dark: elevated #303030 sidebar over deeper #161616 flush mail canvas, matching mockup.
+        set(Look { dark: true, theme: ThemeRef::built_in(Theme::Slate), accent: Theme::Slate.accent(), contrast: false, dates: (0, 0) });
+        assert!(depth::flush_canvas());
+        assert_eq!(depth::outer_gutter(), 0.0);
+        let slate_dark = ink(true);
+        assert_eq!(srgb_hex(slate_dark.canvas), "#303030");
+        assert_eq!(srgb_hex(slate_dark.sidebar), "#303030");
+        assert_eq!(srgb_hex(slate_dark.page), "#161616");
+        assert!(lch_of(slate_dark.canvas).0 > lch_of(slate_dark.page).0, "Slate dark sidebar must be lighter than mail canvas");
+        assert_eq!(srgb_hex(blend(slate_dark.selected, slate_dark.page)), "#303030");
+        assert_eq!(srgb_hex(blend(slate_dark.list_cursor, slate_dark.page)), "#303030");
+        // Active sidebar row on #303030 keeps strong contrast for labels and icons.
+        let active_side_dark = blend(slate_dark.selected, slate_dark.sidebar);
+        assert!(ratio(slate_dark.text, active_side_dark) >= 7.0);
+        assert!(ratio(slate_dark.muted, active_side_dark) >= 4.5);
+
+        // Slate Light: elevated neutral macOS-style sidebar + flush pure light paper canvas.
+        set(Look { dark: false, theme: ThemeRef::built_in(Theme::Slate), accent: Theme::Slate.accent(), contrast: false, dates: (0, 0) });
+        assert!(depth::flush_canvas());
+        assert_eq!(depth::outer_gutter(), 0.0);
+        let slate_light = ink(false);
+        assert_eq!(srgb_hex(slate_light.page), "#ffffff");
+        assert!(lch_of(slate_light.canvas).0 < lch_of(slate_light.page).0, "Slate light sidebar must sit cleanly under pure white paper");
+        let active_side_light = blend(slate_light.selected, slate_light.sidebar);
+        assert!(ratio(slate_light.text, active_side_light) >= 7.0);
+        assert!(ratio(slate_light.faint, active_side_light) >= 4.5);
+
+        set(Look::default());
     }
 }

@@ -903,6 +903,38 @@ pub const SCENES: &[Scene] = &[
         scope(s, inbox_core::views::BUCKET_NEWSLETTERS);
         s.step(Event::OpenNewslettersCleanup);
     }),
+    // Slate built-in theme (elevated sidebar + flush mail canvas with rounded top-left junction).
+    ("slate-inbox", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        moves(s, 3);
+    }),
+    ("slate-split", |s| {
+        split_view(s, 0);
+        open_longest(s);
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+    }),
+    ("slate-collapsed", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::ToggleSidebar);
+    }),
+    ("slate-thread", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetViewLayout(inbox_core::settings::ViewLayout::Zen));
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        open_longest(s);
+    }),
+    ("slate-ask", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::OpenUnifiedSearch);
+    }),
+    ("slate-settings", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::OpenSettingsAt("theme"));
+    }),
 ];
 
 /// The inbox's tab that lists a conversation whose subject has `words` (Important, then Other),

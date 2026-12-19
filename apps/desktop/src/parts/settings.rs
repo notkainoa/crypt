@@ -810,13 +810,32 @@ fn themes<S: Host>(k: &Kit, current: &ThemeId, content_w: f32) -> El {
     let w = ((grid_w - (cols as f32 - 1.0) * gap) / cols as f32).floor();
     let half = |r: theme::ThemeRef, accent: Accent, dark: bool, corners: [f32; 4]| {
         let ti = theme::palette(theme::Look { theme: r, accent, dark, ..theme::look() });
-        row()
-            .w(11.0)
-            .h_full()
-            .center()
-            .corners(corners)
-            .fill(ti.page)
-            .child(el().size(5.0, 5.0).radius(2.5).fill(ti.accent))
+        if theme::flush_canvas_of(r.base) {
+            // Preview Slate's elevated sidebar meeting its flush main canvas in each half.
+            row()
+                .w(11.0)
+                .h_full()
+                .corners(corners)
+                .fill(ti.canvas)
+                .child(el().w(4.0).h_full().corners([corners[0], 0.0, 0.0, corners[3]]).fill(ti.canvas))
+                .child(
+                    row()
+                        .w(7.0)
+                        .h_full()
+                        .center()
+                        .corners([2.0, corners[1], corners[2], 0.0])
+                        .fill(ti.page)
+                        .child(el().size(4.0, 4.0).radius(2.0).fill(ti.accent)),
+                )
+        } else {
+            row()
+                .w(11.0)
+                .h_full()
+                .center()
+                .corners(corners)
+                .fill(ti.page)
+                .child(el().size(5.0, 5.0).radius(2.5).fill(ti.accent))
+        }
     };
     let chips: Vec<El> = all
         .into_iter()
@@ -3571,7 +3590,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Report an issue", subtitle: "Send feedback or report a bug", keywords: "help bug feedback support github", section: Section::General, target_key: "report-issue" },
     // Appearance
     SearchEntry { title: "Mode", subtitle: "System, Light, or Dark appearance", keywords: "dark light system appearance mode", section: Section::Appearance, target_key: "mode" },
-    SearchEntry { title: "Theme", subtitle: "Built-in and custom color themes", keywords: "color palette opencode soft avec custom theme folder", section: Section::Appearance, target_key: "theme" },
+    SearchEntry { title: "Theme", subtitle: "Built-in and custom color themes", keywords: "color palette opencode soft avec slate custom theme folder", section: Section::Appearance, target_key: "theme" },
     SearchEntry { title: "Accent", subtitle: "Highlight color for unread and focus", keywords: "color colour blue indigo teal green amber rose violet", section: Section::Appearance, target_key: "accent" },
     SearchEntry { title: "Text size", subtitle: "Scale text and controls across the app", keywords: "font size zoom scale smaller larger", section: Section::Appearance, target_key: "text-size" },
     SearchEntry { title: "Sidebar", subtitle: "Drawer overlay or docked sidebar layout", keywords: "drawer docked navigation layout panel", section: Section::Appearance, target_key: "sidebar-setting" },

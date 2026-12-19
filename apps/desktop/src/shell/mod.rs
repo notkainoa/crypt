@@ -157,7 +157,7 @@ pub struct Chrome {
 pub fn notice_region(s: &App, width: f32) -> (f32, f32) {
     // Always the whole tray, Split view's too: a notice centres on the window, where the search
     // bar used to float at its foot.
-    (crate::parts::sidebar::shown_width(&s.mail).round() + theme::depth::gutter(), zen::arrange(s, width).main)
+    (crate::parts::sidebar::shown_width(&s.mail).round() + theme::depth::outer_gutter(), zen::arrange(s, width).main)
 }
 
 /// The reader is drawn this frame: in the list's place (Zen), or beside it (Split view).
@@ -237,7 +237,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let band_goes = zen::NO_BAND && mail.finder().is_none() && mail.browse_place().is_none();
     zen::set_band(if !band_goes { 1.0 } else { 0.0 });
     // The tray's height: under the band, over the canvas's gutter at the foot.
-    theme::frame::set_body(height - zen::tray_top(height) - theme::depth::gutter());
+    theme::frame::set_body(height - zen::tray_top(height) - theme::depth::outer_gutter());
     // Where a first click into the window, which only brings it forward, may still drag it.
     inbox_mac::set_first_click_strip(head * zoom);
     // Windows caption buttons keep their 46 × 32 window points, independent of text zoom.
@@ -253,7 +253,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let chrome = Chrome { lights: if side > 0.0 && !fading { 0.0 } else { lights }, trailing: cx.chrome_insets().trailing, width, height };
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
-    s.window_height.set((height - head - theme::depth::gutter()).max(1.0));
+    s.window_height.set((height - head - theme::depth::outer_gutter()).max(1.0));
     // App-wide Reduce Motion (user setting OR OS accessibility preference) + conversation open mode.
     turn::begin(cx, settings.open_motion, settings.reduce_motion);
     let body = zen::view(s, &k, chrome);
@@ -265,7 +265,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         theme::frame::dot_x() - theme::frame::target() / 2.0
     };
-    let lead = theme::depth::gutter() + zen::lights_lead(Chrome { lights, ..chrome }).max(toggle_base);
+    let lead = theme::depth::outer_gutter() + zen::lights_lead(Chrome { lights, ..chrome }).max(toggle_base);
     let body = if crate::parts::sidebar::docked(mail) {
         // What the band said of the mail, in the sidebar while the band is gone.
         let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b))).collect() } else { Vec::new() };
@@ -287,7 +287,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // `nav-pinned-head`.
     let button_shown = window_toggle_shown(mail, side, s.fault.filter(|_| !mail.ready()).is_some());
     // It stands over the tray only where the band has gone; with the band it's in the band.
-    zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::gutter() + theme::frame::target() } else { 0.0 });
+    zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::outer_gutter() + theme::frame::target() } else { 0.0 });
     let toggle = button_shown.then(|| zen::sidebar_button(&k, mail).transition(rune::Transition::none()).absolute(lead, top + (head - top - theme::frame::target()) / 2.0).paint_order(3));
     let mut layer = Vec::new();
     // Trailing unified-ai-sidebar mount point (`parts::unified_sidebar::view`), aligned flush

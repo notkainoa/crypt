@@ -72,7 +72,8 @@ pub fn resized(s: &mut App, width: f32, tx: &mut Tx) {
 /// What the tray holds, in a window this wide: the tray (zen::arrange) less its hairline
 /// either side.
 fn held_width(s: &App, window: f32) -> f32 {
-    (zen::arrange(s, window).main - 2.0 * EDGE).max(0.0)
+    let inset = if theme::depth::flush_canvas() { 0.0 } else { EDGE };
+    (zen::arrange(s, window).main - 2.0 * inset).max(0.0)
 }
 
 /// The list column's width in a window this wide: the person's (or where the divider is being
@@ -260,22 +261,36 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     // Zen's band over both columns, first in the tree for the keys and painted over the panes.
     let band = zen::band_over(zen::list_band_for(s, k, a, chrome)).map(|b| zen::place_band(b, a.main, &s.mail).paint_order(1));
     let head = zen::tray_top(chrome.height);
-    let gutter = theme::depth::gutter();
-    // The tray (tier 1) and what it holds, clipped a hair inside its hairline, as zen::view has
-    // them.
-    let ground = theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden();
+    let flush = theme::depth::flush_canvas();
+    let side_open = crate::parts::sidebar::shown_width(&s.mail) > 0.0;
+    let gutter = theme::depth::outer_gutter();
+    // The tray (tier 1) and what it holds, matching `zen::view` (flush-canvas for Slate,
+    // floating inset tray for all existing themes).
+    let ground = if flush {
+        theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark, side_open).a11y_hidden()
+    } else {
+        theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden()
+    };
     let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, chrome, false));
-    let held = el()
-        .key("tray-held")
-        .pin(Some(EDGE), Some(head + EDGE), Some(EDGE), Some(EDGE))
-        .clip_rounded(theme::depth::TRAY - EDGE)
-        .transition(rune::Transition::none())
-        .child(list)
-        .child(reader(s, k, list_w + EDGE, reader_w))
-        .child(divider(k, chrome, list_w));
+    let held = if flush {
+        el().key("tray-held").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).clip_rounded(0.0)
+    } else {
+        el().key("tray-held").pin(Some(EDGE), Some(head + EDGE), Some(EDGE), Some(EDGE)).clip_rounded(theme::depth::TRAY - EDGE)
+    }
+    .transition(rune::Transition::none())
+    .child(list)
+    .child(reader(s, k, list_w + EDGE, reader_w))
+    .child(divider(k, chrome, list_w));
     let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).children(band).child(ground).child(held);
     // The canvas (tier 0) is the window's own fill (shell/mod.rs).
-    rune::row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).transition(rune::Transition::none()).child(main)
+    rune::row()
+        .key("split")
+        .w_full()
+        .h_full()
+        .px(gutter)
+        .pb(if flush { f::safe()[2] } else { gutter + f::safe()[2].min(gutter) })
+        .transition(rune::Transition::none())
+        .child(main)
 }
 
 /// New message in the band, before search: the pencil bare, as the sidebar's button and the

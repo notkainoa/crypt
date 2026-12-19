@@ -35,8 +35,8 @@ pub struct Arrangement {
 }
 
 pub fn arrange(_s: &App, width: f32) -> Arrangement {
-    // The tray: the window less the canvas's gutter either side (theme::depth).
-    Arrangement { side: 0.0, main: (width - 2.0 * theme::depth::gutter()).max(0.0) }
+    // The tray: the window less the canvas's outer gutter either side (0 for flush-canvas themes).
+    Arrangement { side: 0.0, main: (width - 2.0 * theme::depth::outer_gutter()).max(0.0) }
 }
 
 /// A conversation, a new message or a scheduled one takes the list's place.
@@ -93,7 +93,7 @@ thread_local! {
 /// the tray's top.
 pub fn top_row_h(height: f32) -> f32 {
     let (h, top) = head(height);
-    (2.0 * (top + (h - top) / 2.0 - theme::depth::gutter())).max(f::target() + 2.0).round()
+    (2.0 * (top + (h - top) / 2.0 - theme::depth::outer_gutter())).max(f::target() + 2.0).round()
 }
 
 pub fn set_top_row(h: f32, toggle_reach: f32) {
@@ -354,7 +354,7 @@ pub fn band_shown() -> f32 {
 /// gone (the docked sidebar out), on the way between as it comes or goes.
 pub fn tray_top(height: f32) -> f32 {
     let (h, _) = head(height);
-    let g = theme::depth::gutter();
+    let g = theme::depth::outer_gutter();
     (g + (h - g) * BAND.get()).round()
 }
 
@@ -391,7 +391,7 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
     let (h, top) = head(chrome.height);
     // On one row with the traffic lights the controls start past them.
     let lead = if top < 20.0 { lights_lead(chrome) } else { 0.0 };
-    let trail = if top < 20.0 && last { caption_trail(chrome) } else { 0.0 };
+    let trail = band_trail_pad(chrome, last);
     // The glyph stands over the rows' unread dots, the first word over their senders. Its end is
     // the tray's own edge (before Windows' caption buttons, `trail`), so whatever control ends
     // the bar stands the gutter from the window's side that it stands from the window's top.
@@ -402,21 +402,36 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
 }
 
 /// Leading inset (from the tray's left edge) for the top `list-bar` when showing Home tabs:
-/// - Docked sidebar open (`!has_lead_button`): flush with the main email card's left edge (`0.0`),
-///   while still clearing macOS traffic lights (`lights_lead`) if ever present.
+/// - Docked sidebar open (`!has_lead_button`): flush with the main email card's left edge (`0.0`)
+///   on floating-tray themes, or inset by `depth::TRAY` (`12pt`) on flush-canvas themes (`Slate`)
+///   so the active tab pill clears the rounded top-left junction and matches the mockup rhythm.
 /// - Collapsed sidebar or drawer mode (`has_lead_button`): aligned with the window's sidebar
 ///   button (`(f::dot_x() - f::target() / 2.0).max(lights_lead)`), so it clears macOS traffic
 ///   lights and stays locked to `shell/mod.rs`'s floating toggle.
 fn tabs_band_pl(chrome: Chrome, has_lead_button: bool) -> f32 {
     let (_, top) = head(chrome.height);
     let lights = if top < 20.0 { lights_lead(chrome) } else { 0.0 };
-    if has_lead_button { (f::dot_x() - f::target() / 2.0).max(lights) } else { lights }
+    if has_lead_button {
+        (f::dot_x() - f::target() / 2.0).max(lights)
+    } else if theme::depth::flush_canvas() {
+        lights.max(theme::depth::TRAY)
+    } else {
+        lights
+    }
+}
+
+/// Trailing padding for the top bar: `caption_trail` on floating-tray themes, and at least
+/// `depth::TRAY` (`12pt`) on flush-canvas themes where the outer right gutter is `0pt`.
+fn band_trail_pad(chrome: Chrome, last: bool) -> f32 {
+    let (_, top) = head(chrome.height);
+    let trail = if top < 20.0 && last { caption_trail(chrome) } else { 0.0 };
+    if theme::depth::flush_canvas() { trail.max(theme::depth::TRAY) } else { trail }
 }
 
 /// The traffic lights' room at the band's start, from the tray's edge (the band is laid out on
-/// the tray's edges, a gutter in from the window's), with air after them.
+/// the tray's edges, an outer gutter in from the window's), with air after them.
 pub(super) fn lights_lead(chrome: Chrome) -> f32 {
-    if chrome.lights > 0.0 { (chrome.lights + LIGHTS_AIR - theme::depth::gutter()).max(0.0) } else { 0.0 }
+    if chrome.lights > 0.0 { (chrome.lights + LIGHTS_AIR - theme::depth::outer_gutter()).max(0.0) } else { 0.0 }
 }
 
 /// Between the traffic lights and the band's first control: a hair over the 9 pt the lights keep
@@ -441,7 +456,7 @@ fn words_lead(chrome: Chrome, gap: f32) -> f32 {
 
 /// The caption buttons' room at the band's end (Windows), from the tray's edge.
 fn caption_trail(chrome: Chrome) -> f32 {
-    (chrome.trailing - theme::depth::gutter()).max(0.0)
+    (chrome.trailing - theme::depth::outer_gutter()).max(0.0)
 }
 
 /// Where the folders' glyph was at the band's start, in the inbox: how many are unread there, in
@@ -823,8 +838,7 @@ pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
 fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
-    let (_, top) = head(chrome.height);
-    let trail = if top < 20.0 && a.side == 0.0 { caption_trail(chrome) } else { 0.0 };
+    let trail = band_trail_pad(chrome, a.side == 0.0);
     let has_lead_button = !(crate::parts::sidebar::docked(mail) && mail.sidebar_pinned());
     let inner = f::width() - tabs_band_pl(chrome, has_lead_button) - trail - super::split::tail_wide(s);
     let button = if has_lead_button { f::target() + 6.0 } else { 0.0 };
@@ -868,7 +882,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .children(super::split::band_tail(s, k));
     let title = crate::parts::clean::title(k, mail);
     let (h, top) = head(chrome.height);
-    let trail = if top < 20.0 && a.side == 0.0 { caption_trail(chrome) } else { 0.0 };
+    let trail = band_trail_pad(chrome, a.side == 0.0);
     let lead_btn = lead_button(k, mail);
     let has_lead_button = lead_btn.is_some();
     let (strip_key, strip_el) = match tabs(k, mail).filter(|_| title.is_none()) {
@@ -1266,13 +1280,23 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let _ = reading_band;
     let band = list_band_for(s, k, a, chrome);
     let head = tray_top(chrome.height);
-    let gutter = theme::depth::gutter();
+    let flush = theme::depth::flush_canvas();
+    let side_open = crate::parts::sidebar::shown_width(&s.mail) > 0.0;
+    let gutter = theme::depth::outer_gutter();
     // The tray (tier 1): its ground and hairline, then what it holds, clipped a hair inside the
     // hairline so nothing in it (a day's heading held at the top, a designed message's own
-    // ground) ever paints over the edge. The list and the conversation are both in it, so the
-    // frame stays still as one takes the other's place.
-    let ground = theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden();
-    let mut held = el().key("tray-held").pin(Some(1.0), Some(head + 1.0), Some(1.0), Some(1.0)).clip_rounded(theme::depth::TRAY - 1.0).transition(rune::Transition::none()).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0));
+    // ground) ever paints over the edge. Flush-canvas themes (`Slate`) sit flush to top/right/bottom
+    // from `y = 0` (behind the top bar) with a single rounded top-left junction when the sidebar is open.
+    let ground = if flush {
+        theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark, side_open).a11y_hidden()
+    } else {
+        theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden()
+    };
+    let mut held = if flush {
+        el().key("tray-held").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).clip_rounded(0.0).transition(rune::Transition::none()).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0))
+    } else {
+        el().key("tray-held").pin(Some(1.0), Some(head + 1.0), Some(1.0), Some(1.0)).clip_rounded(theme::depth::TRAY - 1.0).transition(rune::Transition::none()).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0))
+    };
     if turn::reader_cut() {
         held = held.child_exit(rune::Transition::none());
     }
@@ -1280,9 +1304,16 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
         held = held.child(reader_pane(s, k, chrome));
     }
     let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).children(band_over(band).map(|b| place_band(b, a.main, &s.mail).paint_order(1))).child(ground).child(held);
-    // The canvas (tier 0) is the window's own fill (shell/mod.rs): the tray stands a gutter in
-    // from its sides and foot, under the band.
-    let split = row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).transition(rune::Transition::none()).child(main);
+    // The canvas (tier 0) is the window's own fill (shell/mod.rs): floating-tray themes inset the
+    // tray by `gutter`, while flush-canvas themes sit flush to the window's top, right, and bottom.
+    let split = row()
+        .key("split")
+        .w_full()
+        .h_full()
+        .px(gutter)
+        .pb(if flush { f::safe()[2] } else { gutter + f::safe()[2].min(gutter) })
+        .transition(rune::Transition::none())
+        .child(main);
     // Arriving from the first run's last step: the inbox rises in as the page lifts away.
     if s.onboard.arriving {
         return split.transition(rune::Transition::offset(0.0, 22.0).combined(rune::Transition::opacity()).springs(rune::SpringPair::new(rune::Spring::new(0.6, 0.0), rune::Spring::NONE))).enter_delay(0.2);
@@ -1341,6 +1372,37 @@ mod tests {
         //    present): matches `shell/mod.rs`'s floating sidebar toggle position.
         let fullscreen_closed = Chrome { lights: 0.0, trailing: 0.0, width: 1240.0, height: 820.0 };
         assert_eq!(tabs_band_pl(fullscreen_closed, true), f::dot_x() - f::target() / 2.0);
+    }
+
+    #[test]
+    fn slate_flush_canvas_clears_top_left_corner_and_keeps_existing_themes_unchanged() {
+        f::set_width(1000.0);
+        f::set_safe([0.0; 4]);
+        f::set_touch(false);
+
+        let docked_open = Chrome { lights: 0.0, trailing: 0.0, width: 1000.0, height: 820.0 };
+        let mac_closed = Chrome { lights: 78.0, trailing: 0.0, width: 1240.0, height: 820.0 };
+
+        // Existing themes keep floating tray gutter (8pt) and 0pt extra band padding.
+        for base in [inbox_core::Theme::OpenCode, inbox_core::Theme::Soft, inbox_core::Theme::Avec] {
+            theme::set(theme::Look { dark: true, theme: theme::ThemeRef::built_in(base), accent: base.accent(), contrast: false, dates: (0, 0) });
+            assert_eq!(theme::depth::outer_gutter(), theme::depth::GUTTER);
+            assert_eq!(tabs_band_pl(docked_open, false), 0.0);
+            assert_eq!(band_trail_pad(docked_open, true), 0.0);
+            assert_eq!(lights_lead(mac_closed), 78.0 + LIGHTS_AIR - theme::depth::GUTTER);
+        }
+
+        // Slate flush-canvas drops outer gutter to 0pt, insets docked tabs/tail by 12pt, and
+        // still clears macOS traffic lights when collapsed (`outer_gutter + lights_lead == 88pt`).
+        theme::set(theme::Look { dark: true, theme: theme::ThemeRef::built_in(inbox_core::Theme::Slate), accent: inbox_core::Theme::Slate.accent(), contrast: false, dates: (0, 0) });
+        assert_eq!(theme::depth::outer_gutter(), 0.0);
+        assert_eq!(tabs_band_pl(docked_open, false), theme::depth::TRAY);
+        assert_eq!(band_trail_pad(docked_open, true), theme::depth::TRAY);
+        assert_eq!(lights_lead(mac_closed), 78.0 + LIGHTS_AIR);
+        assert_eq!(tabs_band_pl(mac_closed, true), 78.0 + LIGHTS_AIR);
+
+        // Reset global look to default so sibling tests see OpenCode.
+        theme::set(theme::Look::default());
     }
 
     #[test]

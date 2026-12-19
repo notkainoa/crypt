@@ -1837,6 +1837,9 @@ pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
 pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, update: bool, head: f32, lead: f32, extras: Vec<El>) -> El {
     shown_this_frame();
     let g = theme::depth::GUTTER;
+    // Flush-canvas themes (`Slate`) have 0pt outer gutter beside the sidebar, so add matching
+    // trailing inset inside the sidebar so rows, picker, and toggle stay symmetrically framed.
+    let trail_g = if theme::depth::flush_canvas() { g } else { 0.0 };
     let scroll = nav_scroll::<S>(k, mail, false);
     col()
         .key("nav-pinned")
@@ -1855,7 +1858,7 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 .w_full()
                 .h(head)
                 .pl(lead)
-                .pr(NAV_INSET)
+                .pr(NAV_INSET + trail_g)
                 .center_y()
                 .window_drag()
                 .child(el().key("nav-pinned-head-spacer").grow(1.0).min_w(0.0).a11y_hidden())
@@ -1868,11 +1871,12 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 .grow(1.0)
                 .min_h(0.0)
                 .pl(g)
+                .pr(trail_g)
                 // What the band said of the mail (new senders, away, the first download).
                 .children(extras.into_iter().map(|e| row().w_full().px(NAV_INSET + 4.0).pb(8.0).min_w(0.0).child(e)))
                 .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(NAV_INSET).pb(6.0).child(p)))
                 .child(k.scroll_bar(scroll))
-                .child(foot::<S>(k, mail, accounts, PINNED - g, update)),
+                .child(foot::<S>(k, mail, accounts, PINNED - g - trail_g, update)),
         )
 }
 
