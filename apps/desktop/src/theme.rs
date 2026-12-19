@@ -13,7 +13,7 @@
 //! [`ink`]; memos that cache drawn parts key on [`look`] so a change redraws them (the look also
 //! carries the day and the clock's settings, so a list's dates redraw at midnight).
 //!
-//! A built-in theme ([`Theme`]: OpenCode, the default, Soft, Avec, and Slate) sets the
+//! A built-in theme ([`Theme`]: OpenCode, the default, Soft, Avec, and T3 Code) sets the
 //! surfaces, the greys and its own accent's tuning for light and dark ([`tones`]); everything else
 //! is derived the same way for each. A person's theme file (`crate::themes`, docs/themes.md)
 //! extends one and sets any of the [`Ink`] tokens by name: page, sidebar and raised feed the
@@ -203,7 +203,7 @@ struct Tones {
     quiet_chrome: bool,
     /// When true, renders the main mail pane flush to the top, right, and bottom window edges
     /// (zero outer floating-tray gutter) with square corners (`[0.0; 4]`) forming a crisp 90°
-    /// vertical seam where it meets the elevated left sidebar (`Theme::Slate`). Existing themes
+    /// vertical seam where it meets the elevated left sidebar (`Theme::T3Code`). Existing themes
     /// keep `false` and stay pixel-identical.
     flush_canvas: bool,
 }
@@ -307,13 +307,13 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             true,
             false,
         ),
-        // Slate (sampled directly from the Aplos flush-canvas mockup):
+        // T3 Code (sampled directly from the Aplos flush-canvas mockup):
         // Dark mode inverts sidebar-vs-canvas depth — elevated #303030 neutral sidebar meeting a
         // flush #161616 deep mail canvas along a crisp 90° vertical seam, #303030 active tab/row
         // fills, crisp #F3F3F3/#B7B7B7/#A4A4A4 ink hierarchy, and cool slate-blue accent.
         // Light mode pairs an elevated #EBEBED macOS-neutral sidebar with a flush #FFFFFF paper
         // canvas using the same square vertical seam and zero outer gutter.
-        (Theme::Slate, false) => t(
+        (Theme::T3Code, false) => t(
             [(0.940, 0.002, 265.0), (1.0, 0.0, 0.0)],
             (1.0, 0.0, 0.0),
             (0.940, 0.002, 265.0),
@@ -327,7 +327,7 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             false,
             true,
         ),
-        (Theme::Slate, true) => t(
+        (Theme::T3Code, true) => t(
             [(0.309, 0.0, 0.0), (0.255, 0.0, 0.0)],
             (0.200, 0.0, 0.0),
             (0.309, 0.0, 0.0),
@@ -505,7 +505,7 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             accent,
             track: tinted(pl - v(0.033, 0.038)),
             // Avec keeps active sidebar/tab pills subtle (#222221, borderless feel) instead of
-            // bright grey slabs; Slate matches its #303030 elevated surface.
+            // bright grey slabs; T3 Code matches its #303030 elevated surface.
             chosen: tinted((pl + if quiet { 0.052 } else if flush { 0.109 } else { v(0.105, 0.13) }).min(v(0.37, 0.40))),
             chosen_edge: fill(if quiet { 0.045 } else { v(0.10, 0.40) }),
             primary,
@@ -680,12 +680,12 @@ pub mod depth {
         super::flush_canvas_of(super::look().theme.base)
     }
 
-    /// Corner radii for flush-canvas trays (`Theme::Slate`): square on all four corners so the
+    /// Corner radii for flush-canvas trays (`Theme::T3Code`): square on all four corners so the
     /// mail canvas meets the docked sidebar along a straight 90° vertical edge from `y = 0` to
     /// the bottom edge with zero top-left rounding or canvas bleed.
     pub const FLUSH_TRAY_CORNERS: [f32; 4] = [0.0; 4];
 
-    /// Outer gutter around the main mail tray: `0.0` for flush-canvas themes (`Slate`), `gutter()`
+    /// Outer gutter around the main mail tray: `0.0` for flush-canvas themes (`T3 Code`), `gutter()`
     /// for floating-tray themes (`OpenCode`, `Soft`, `Avec`).
     pub fn outer_gutter() -> f32 {
         if flush_canvas() { 0.0 } else { gutter() }
@@ -736,7 +736,7 @@ pub mod depth {
         if dark { e } else { e.box_shadow(Shadow { y: 1.0, blur: 2.0, color: oklcha(0.2, 0.01, 265.0, 0.05), ..Shadow::default() }) }
     }
 
-    /// Tier 1 (flush-canvas variant for `Theme::Slate`): fills the pane flush to top, right, and
+    /// Tier 1 (flush-canvas variant for `Theme::T3Code`): fills the pane flush to top, right, and
     /// bottom edges with square `[0.0; 4]` corners and zero floating-tray border or outer gutter.
     /// Meets the docked left sidebar along a straight 90° vertical seam from `y = 0` to the bottom
     /// edge (no top-left rounding). Under light mode or Increase Contrast with the sidebar open,
@@ -1431,7 +1431,7 @@ mod tests {
             assert!(soft_chroma > 0.15, "Soft primary CTA should be cobalt blue (chroma={soft_chroma:.3}, dark={dark})");
             assert!(ratio(soft.on_primary, soft.primary) >= 4.5);
 
-            for neutral in [Theme::OpenCode, Theme::Avec, Theme::Slate] {
+            for neutral in [Theme::OpenCode, Theme::Avec, Theme::T3Code] {
                 let p = palette(Look { dark, theme: ThemeRef::built_in(neutral), accent: neutral.accent(), contrast: false, dates: (0, 0) });
                 let (_, ch, _) = lch_of(p.primary);
                 assert!(ch < 0.03, "{} primary CTA should remain neutral (chroma={ch:.3}, dark={dark})", neutral.name());
@@ -1447,14 +1447,14 @@ mod tests {
     }
 
     #[test]
-    fn slate_inverts_dark_sidebar_depth_gates_flush_canvas_and_keeps_existing_themes_unchanged() {
+    fn t3code_inverts_dark_sidebar_depth_gates_flush_canvas_and_keeps_existing_themes_unchanged() {
         fn srgb_hex(c: Color) -> String {
             use rune::color::srgb_encode as enc;
             format!("#{:02x}{:02x}{:02x}", (enc(c.r) * 255.0).round() as u8, (enc(c.g) * 255.0).round() as u8, (enc(c.b) * 255.0).round() as u8)
         }
 
-        // Flush-canvas capability flag is strictly scoped to Slate.
-        assert!(flush_canvas_of(Theme::Slate));
+        // Flush-canvas capability flag is strictly scoped to T3 Code.
+        assert!(flush_canvas_of(Theme::T3Code));
         for existing in [Theme::OpenCode, Theme::Soft, Theme::Avec] {
             assert!(!flush_canvas_of(existing), "{} must keep floating tray chrome", existing.name());
             set(Look { dark: true, theme: ThemeRef::built_in(existing), accent: existing.accent(), contrast: false, dates: (0, 0) });
@@ -1462,39 +1462,39 @@ mod tests {
             assert_eq!(depth::outer_gutter(), depth::gutter());
         }
 
-        // Slate Dark: elevated #303030 sidebar over deeper #161616 flush mail canvas, matching mockup.
-        set(Look { dark: true, theme: ThemeRef::built_in(Theme::Slate), accent: Theme::Slate.accent(), contrast: false, dates: (0, 0) });
+        // T3 Code Dark: elevated #303030 sidebar over deeper #161616 flush mail canvas, matching mockup.
+        set(Look { dark: true, theme: ThemeRef::built_in(Theme::T3Code), accent: Theme::T3Code.accent(), contrast: false, dates: (0, 0) });
         assert!(depth::flush_canvas());
         assert_eq!(depth::outer_gutter(), 0.0);
-        assert_eq!(depth::FLUSH_TRAY_CORNERS, [0.0; 4], "Slate flush canvas must keep square [0.0; 4] corners");
-        let slate_dark = ink(true);
-        assert_eq!(srgb_hex(slate_dark.canvas), "#303030");
-        assert_eq!(srgb_hex(slate_dark.sidebar), "#303030");
-        assert_eq!(srgb_hex(slate_dark.page), "#161616");
-        assert!(lch_of(slate_dark.canvas).0 > lch_of(slate_dark.page).0, "Slate dark sidebar must be lighter than mail canvas");
-        assert_eq!(srgb_hex(blend(slate_dark.selected, slate_dark.page)), "#303030");
-        assert_eq!(srgb_hex(blend(slate_dark.list_cursor, slate_dark.page)), "#303030");
+        assert_eq!(depth::FLUSH_TRAY_CORNERS, [0.0; 4], "T3 Code flush canvas must keep square [0.0; 4] corners");
+        let t3_dark = ink(true);
+        assert_eq!(srgb_hex(t3_dark.canvas), "#303030");
+        assert_eq!(srgb_hex(t3_dark.sidebar), "#303030");
+        assert_eq!(srgb_hex(t3_dark.page), "#161616");
+        assert!(lch_of(t3_dark.canvas).0 > lch_of(t3_dark.page).0, "T3 Code dark sidebar must be lighter than mail canvas");
+        assert_eq!(srgb_hex(blend(t3_dark.selected, t3_dark.page)), "#303030");
+        assert_eq!(srgb_hex(blend(t3_dark.list_cursor, t3_dark.page)), "#303030");
         // Active sidebar row on #303030 keeps strong contrast for labels and icons.
-        let active_side_dark = blend(slate_dark.selected, slate_dark.sidebar);
-        assert!(ratio(slate_dark.text, active_side_dark) >= 7.0);
-        assert!(ratio(slate_dark.muted, active_side_dark) >= 4.5);
+        let active_side_dark = blend(t3_dark.selected, t3_dark.sidebar);
+        assert!(ratio(t3_dark.text, active_side_dark) >= 7.0);
+        assert!(ratio(t3_dark.muted, active_side_dark) >= 4.5);
 
-        // Slate Light: elevated neutral macOS-style sidebar + flush pure light paper canvas.
-        set(Look { dark: false, theme: ThemeRef::built_in(Theme::Slate), accent: Theme::Slate.accent(), contrast: false, dates: (0, 0) });
+        // T3 Code Light: elevated neutral macOS-style sidebar + flush pure light paper canvas.
+        set(Look { dark: false, theme: ThemeRef::built_in(Theme::T3Code), accent: Theme::T3Code.accent(), contrast: false, dates: (0, 0) });
         assert!(depth::flush_canvas());
         assert_eq!(depth::outer_gutter(), 0.0);
-        let slate_light = ink(false);
-        assert_eq!(srgb_hex(slate_light.page), "#ffffff");
-        assert!(lch_of(slate_light.canvas).0 < lch_of(slate_light.page).0, "Slate light sidebar must sit cleanly under pure white paper");
-        let active_side_light = blend(slate_light.selected, slate_light.sidebar);
-        assert!(ratio(slate_light.text, active_side_light) >= 7.0);
-        assert!(ratio(slate_light.faint, active_side_light) >= 4.5);
+        let t3_light = ink(false);
+        assert_eq!(srgb_hex(t3_light.page), "#ffffff");
+        assert!(lch_of(t3_light.canvas).0 < lch_of(t3_light.page).0, "T3 Code light sidebar must sit cleanly under pure white paper");
+        let active_side_light = blend(t3_light.selected, t3_light.sidebar);
+        assert!(ratio(t3_light.text, active_side_light) >= 7.0);
+        assert!(ratio(t3_light.faint, active_side_light) >= 4.5);
 
         set(Look::default());
     }
 
     #[test]
-    fn slate_flush_tray_mounts_square_from_origin_with_no_top_left_rounding() {
+    fn t3code_flush_tray_mounts_square_from_origin_with_no_top_left_rounding() {
         use rune::{Cx, Env, Runtime};
 
         struct TrayState {
@@ -1502,7 +1502,7 @@ mod tests {
             side_open: bool,
         }
         fn tray_view(s: &TrayState, _cx: &mut Cx<TrayState>) -> El {
-            set(Look { dark: s.dark, theme: ThemeRef::built_in(Theme::Slate), accent: Theme::Slate.accent(), contrast: false, dates: (0, 0) });
+            set(Look { dark: s.dark, theme: ThemeRef::built_in(Theme::T3Code), accent: Theme::T3Code.accent(), contrast: false, dates: (0, 0) });
             depth::flush_tray(
                 el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
                 s.dark,

@@ -811,7 +811,7 @@ fn themes<S: Host>(k: &Kit, current: &ThemeId, content_w: f32) -> El {
     let half = |r: theme::ThemeRef, accent: Accent, dark: bool, corners: [f32; 4]| {
         let ti = theme::palette(theme::Look { theme: r, accent, dark, ..theme::look() });
         if theme::flush_canvas_of(r.base) {
-            // Preview Slate's elevated sidebar meeting its flush main canvas in each half.
+            // Preview T3 Code's elevated sidebar meeting its flush main canvas in each half.
             row()
                 .w(11.0)
                 .h_full()
@@ -3590,7 +3590,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Report an issue", subtitle: "Send feedback or report a bug", keywords: "help bug feedback support github", section: Section::General, target_key: "report-issue" },
     // Appearance
     SearchEntry { title: "Mode", subtitle: "System, Light, or Dark appearance", keywords: "dark light system appearance mode", section: Section::Appearance, target_key: "mode" },
-    SearchEntry { title: "Theme", subtitle: "Built-in and custom color themes", keywords: "color palette opencode soft avec slate custom theme folder", section: Section::Appearance, target_key: "theme" },
+    SearchEntry { title: "Theme", subtitle: "Built-in and custom color themes", keywords: "color palette opencode soft avec t3code t3 code custom theme folder", section: Section::Appearance, target_key: "theme" },
     SearchEntry { title: "Accent", subtitle: "Highlight color for unread and focus", keywords: "color colour blue indigo teal green amber rose violet", section: Section::Appearance, target_key: "accent" },
     SearchEntry { title: "Text size", subtitle: "Scale text and controls across the app", keywords: "font size zoom scale smaller larger", section: Section::Appearance, target_key: "text-size" },
     SearchEntry { title: "Sidebar", subtitle: "Drawer overlay or docked sidebar layout", keywords: "drawer docked navigation layout panel", section: Section::Appearance, target_key: "sidebar-setting" },

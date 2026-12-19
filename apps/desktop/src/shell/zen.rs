@@ -403,7 +403,7 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
 
 /// Leading inset (from the tray's left edge) for the top `list-bar` when showing Home tabs:
 /// - Docked sidebar open (`!has_lead_button`): flush with the main email card's left edge (`0.0`)
-///   on floating-tray themes, or inset by `depth::TRAY` (`12pt`) on flush-canvas themes (`Slate`)
+///   on floating-tray themes, or inset by `depth::TRAY` (`12pt`) on flush-canvas themes (`T3 Code`)
 ///   so the active tab pill stays comfortably spaced off the crisp 90° vertical seam.
 /// - Collapsed sidebar or drawer mode (`has_lead_button`): aligned with the window's sidebar
 ///   button (`(f::dot_x() - f::target() / 2.0).max(lights_lead)`), so it clears macOS traffic
@@ -1285,7 +1285,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let gutter = theme::depth::outer_gutter();
     // The tray (tier 1): its ground and hairline, then what it holds, clipped a hair inside the
     // hairline so nothing in it (a day's heading held at the top, a designed message's own
-    // ground) ever paints over the edge. Flush-canvas themes (`Slate`) sit flush to top/right/bottom
+    // ground) ever paints over the edge. Flush-canvas themes (`T3 Code`) sit flush to top/right/bottom
     // from `y = 0` (behind the top bar) with square `[0.0; 4]` corners along the vertical seam.
     let ground = if flush {
         theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark, side_open).a11y_hidden()
@@ -1375,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn slate_flush_canvas_clears_top_left_corner_and_keeps_existing_themes_unchanged() {
+    fn t3code_flush_canvas_clears_top_left_corner_and_keeps_existing_themes_unchanged() {
         f::set_width(1000.0);
         f::set_safe([0.0; 4]);
         f::set_touch(false);
@@ -1392,9 +1392,9 @@ mod tests {
             assert_eq!(lights_lead(mac_closed), 78.0 + LIGHTS_AIR - theme::depth::GUTTER);
         }
 
-        // Slate flush-canvas drops outer gutter to 0pt, insets docked tabs/tail by 12pt, and
+        // T3 Code flush-canvas drops outer gutter to 0pt, insets docked tabs/tail by 12pt, and
         // still clears macOS traffic lights when collapsed (`outer_gutter + lights_lead == 88pt`).
-        theme::set(theme::Look { dark: true, theme: theme::ThemeRef::built_in(inbox_core::Theme::Slate), accent: inbox_core::Theme::Slate.accent(), contrast: false, dates: (0, 0) });
+        theme::set(theme::Look { dark: true, theme: theme::ThemeRef::built_in(inbox_core::Theme::T3Code), accent: inbox_core::Theme::T3Code.accent(), contrast: false, dates: (0, 0) });
         assert_eq!(theme::depth::outer_gutter(), 0.0);
         assert_eq!(tabs_band_pl(docked_open, false), theme::depth::TRAY);
         assert_eq!(band_trail_pad(docked_open, true), theme::depth::TRAY);

@@ -346,7 +346,7 @@ pub fn strip_comments(text: &str) -> String {
     out
 }
 
-/// "opencode, soft, avec, slate".
+/// "opencode, soft, avec, t3code".
 pub fn built_in_ids() -> String {
     Theme::ALL.map(Theme::id).join(", ")
 }

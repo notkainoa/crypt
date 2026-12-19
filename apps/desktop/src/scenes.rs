@@ -903,36 +903,36 @@ pub const SCENES: &[Scene] = &[
         scope(s, inbox_core::views::BUCKET_NEWSLETTERS);
         s.step(Event::OpenNewslettersCleanup);
     }),
-    // Slate built-in theme (elevated sidebar + flush mail canvas with rounded top-left junction).
-    ("slate-inbox", |s| {
+    // T3 Code built-in theme (elevated sidebar + flush mail canvas with crisp square seam).
+    ("t3code-inbox", |s| {
         preset(s, PresetId::Column);
-        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
         moves(s, 3);
     }),
-    ("slate-split", |s| {
+    ("t3code-split", |s| {
         split_view(s, 0);
         open_longest(s);
-        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
     }),
-    ("slate-collapsed", |s| {
+    ("t3code-collapsed", |s| {
         preset(s, PresetId::Column);
-        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
         s.step(Event::ToggleSidebar);
     }),
-    ("slate-thread", |s| {
+    ("t3code-thread", |s| {
         preset(s, PresetId::Column);
         s.step(Event::SetViewLayout(inbox_core::settings::ViewLayout::Zen));
-        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
         open_longest(s);
     }),
-    ("slate-ask", |s| {
+    ("t3code-ask", |s| {
         preset(s, PresetId::Column);
-        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
         s.step(Event::OpenUnifiedSearch);
     }),
-    ("slate-settings", |s| {
+    ("t3code-settings", |s| {
         preset(s, PresetId::Column);
-        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::Slate)));
+        s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
         s.step(Event::OpenSettingsAt("theme"));
     }),
 ];

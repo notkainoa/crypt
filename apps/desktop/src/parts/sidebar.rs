@@ -1837,7 +1837,7 @@ pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
 pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, update: bool, head: f32, lead: f32, extras: Vec<El>) -> El {
     shown_this_frame();
     let g = theme::depth::GUTTER;
-    // Flush-canvas themes (`Slate`) have 0pt outer gutter beside the sidebar, so add matching
+    // Flush-canvas themes (`T3 Code`) have 0pt outer gutter beside the sidebar, so add matching
     // trailing inset inside the sidebar so rows, picker, and toggle stay symmetrically framed.
     let trail_g = if theme::depth::flush_canvas() { g } else { 0.0 };
     let scroll = nav_scroll::<S>(k, mail, false);

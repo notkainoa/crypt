@@ -127,7 +127,12 @@ impl Preferences {
                 }
                 return Err("Invalid desktop preference.");
             }
-            next.values.insert(name.clone(), value.clone());
+            let stored_value = if name == "theme" {
+                value.as_str().and_then(Theme::from_id).map_or_else(|| value.clone(), |t| json!(t.id()))
+            } else {
+                value.clone()
+            };
+            next.values.insert(name.clone(), stored_value);
         }
         if next.values == current.values {
             return Ok(current.wire());

@@ -35,11 +35,15 @@ use crate::theme::{self, frame as f, ty};
 
 /// The divider's key (its handle takes the drag).
 pub const DIVIDER_KEY: &str = "split-divider";
+/// The straight vertical hairline inside the divider for floating-tray themes.
+pub const RULE_KEY: &str = "split-rule";
 /// The reader's column.
 pub const READER_KEY: &str = "split-reader";
-/// The reader pane's clipped interior (inset `1pt` on top and left inside the framed border).
+/// The reader pane's clipped interior (inset `1pt` on top and left inside the framed border,
+/// mounted only for flush-canvas themes like `T3 Code`).
 pub const READER_CONTENT_KEY: &str = "split-reader-content";
-/// The reader pane's framed top+left border overlay with rounded top-left corner.
+/// The reader pane's framed top+left border overlay with rounded top-left corner (mounted only
+/// for flush-canvas themes like `T3 Code`).
 pub const READER_FRAME_KEY: &str = "split-reader-frame";
 /// The band's view button.
 pub const TOGGLE_KEY: &str = "view-layout";
@@ -47,50 +51,36 @@ pub const TOGGLE_KEY: &str = "view-layout";
 const LIST_SHARE: f32 = 0.42;
 /// How far to each side of the rule the divider takes the pointer.
 const GRIP: f32 = 4.0;
-/// A hairline: the tray's edge, and the reader frame's top/left border width.
+/// A hairline: the tray's edge, and the rule (or reader frame border) between the two columns.
 const EDGE: f32 = 1.0;
-/// Top-left corner radius of Split View's framed reader pane (smooth curve concentric with the
-/// reader's top-left `<` back button and matching `theme::depth::SHEET`).
+/// Top-left corner radius of Split View's framed reader pane in flush-canvas themes (`T3 Code`),
+/// concentric with the reader's top-left `<` back button and matching `theme::depth::SHEET`.
 pub const READER_CORNER: f32 = theme::depth::SHEET;
 
-/// Styling spec for Split View's framed reader pane in the current theme/mode:
-/// - Flush-canvas (`Slate`) and borderless floating-tray (`Avec` Dark): `1pt` top + left border
-///   (`i.edge`), `0pt` right + bottom, rounded top-left corner (`READER_CORNER`).
-/// - Bordered floating-tray (`OpenCode`, `Soft`, `Avec` Light, or Increase Contrast): merges its
-///   `1pt` frame seamlessly into the outer tray's top/right/bottom `i.tray_edge` perimeter (zero
-///   double border on any edge!) while tracing the rounded `READER_CORNER` top-left junction and
-///   left edge down into the tray's bottom border.
+/// Styling spec for Split View's framed reader pane, strictly scoped to flush-canvas themes
+/// (`Theme::T3Code`): `1pt` top + left border (`i.edge`), `0pt` right + bottom, rounded top-left
+/// corner (`READER_CORNER`), concentric clipped interior. Floating-tray themes (`OpenCode`,
+/// `Soft`, `Avec`) return `None` and keep the original floating tray + straight vertical
+/// `split-rule` divider.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ReaderFrameStyle {
-    pub merged_tray: bool,
     pub corners: [f32; 4],
     pub content_corners: [f32; 4],
     pub border_sides: [f32; 4],
     pub border_color: rune::Color,
 }
 
-pub(crate) fn reader_frame_style(dark: bool) -> ReaderFrameStyle {
-    let i = theme::ink(dark);
-    let flush = theme::depth::flush_canvas();
-    let merged_tray = !flush && i.tray_edge.a > 0.0;
-    if merged_tray {
-        let tray_r = theme::depth::TRAY;
-        ReaderFrameStyle {
-            merged_tray: true,
-            corners: [READER_CORNER, tray_r, tray_r, 0.0],
-            content_corners: [(READER_CORNER - EDGE).max(0.0), (tray_r - EDGE).max(0.0), (tray_r - EDGE).max(0.0), 0.0],
-            border_sides: [EDGE, EDGE, EDGE, EDGE],
-            border_color: i.tray_edge,
-        }
-    } else {
-        ReaderFrameStyle {
-            merged_tray: false,
-            corners: [READER_CORNER, 0.0, 0.0, 0.0],
-            content_corners: [(READER_CORNER - EDGE).max(0.0), 0.0, 0.0, 0.0],
-            border_sides: [EDGE, 0.0, 0.0, EDGE],
-            border_color: i.edge,
-        }
+pub(crate) fn reader_frame_style(dark: bool) -> Option<ReaderFrameStyle> {
+    if !theme::depth::flush_canvas() {
+        return None;
     }
+    let i = theme::ink(dark);
+    Some(ReaderFrameStyle {
+        corners: [READER_CORNER, 0.0, 0.0, 0.0],
+        content_corners: [(READER_CORNER - EDGE).max(0.0), 0.0, 0.0, 0.0],
+        border_sides: [EDGE, 0.0, 0.0, EDGE],
+        border_color: i.edge,
+    })
 }
 
 /// Split view is what the window shows this frame.
@@ -228,14 +218,15 @@ fn nothing(k: &Kit) -> El {
 /// put beside the list, or the quiet line. Whatever comes takes the last one's place in one
 /// frame; nothing in it fades or moves as the keys step through the list.
 ///
-/// Framed with a crisp `1pt` border and a rounded top-left corner (`READER_CORNER`), with zero
-/// double border on top, right, or bottom across both flush (`Slate`) and floating-tray
-/// (`OpenCode`, `Soft`, `Avec`) shells. The interior content clips concentrically `1pt` inside
-/// the frame and paints an opaque `.fill(i.page)` so frosted sticky controls (`backdrop_blur`)
-/// inside the isolated clipped layer never bloom.
-fn reader(s: &App, k: &Kit, x: f32, width: f32, style: ReaderFrameStyle) -> El {
+/// - Floating-tray themes (`OpenCode`, `Soft`, `Avec`, `frame == None`): plain column sitting
+///   beside the straight vertical `split-rule` hairline inside the floating tray.
+/// - Flush-canvas theme (`T3 Code`, `frame == Some(style)`): framed with a crisp `1pt` top + left
+///   border and a `16pt` rounded top-left corner (`READER_CORNER`), with `0pt` right/bottom
+///   border. The interior content clips concentrically `1pt` inside the frame and paints an opaque
+///   `.fill(i.page)` so frosted sticky controls (`backdrop_blur`) inside the isolated clipped
+///   layer never bloom.
+fn reader(s: &App, k: &Kit, x: f32, width: f32, frame: Option<ReaderFrameStyle>) -> El {
     let mail = &s.mail;
-    let i = theme::ink(k.dark);
     let look = if mail.on_feed() { Layout::Column.feed() } else { Layout::Column.reader() };
     let body = if mail.composing_new() {
         compose::new_page::<App>(k, mail, &s.composer, look)
@@ -244,19 +235,36 @@ fn reader(s: &App, k: &Kit, x: f32, width: f32, style: ReaderFrameStyle) -> El {
     } else {
         nothing(k)
     };
-    let (pad_r, pad_b) = if style.merged_tray { (EDGE, EDGE) } else { (0.0, 0.0) };
+    let top = zen::reader_top(s, k, true).filter(|_| mail.split_key().is_some() || mail.composing_new());
+    let reader_body = col().key("reader-body").w_full().grow(1.0).min_h(0.0).child_exit(rune::Transition::none()).child(body);
+    let Some(style) = frame else {
+        return col()
+            .key(READER_KEY)
+            .role("region")
+            .label("Conversation")
+            .absolute(x, 0.0)
+            .w(width)
+            .h_full()
+            .min_h(0.0)
+            .transition(rune::Transition::none())
+            .instant_changes()
+            // Icon-only Back (`<`) on top-left and prev/next (`↑`/`↓`) steppers on top-right.
+            .children(top)
+            .child(reader_body);
+    };
+    let i = theme::ink(k.dark);
     let content = col()
         .key(READER_CONTENT_KEY)
-        .pin(Some(EDGE), Some(EDGE), Some(pad_r), Some(pad_b))
+        .pin(Some(EDGE), Some(EDGE), Some(0.0), Some(0.0))
         .min_h(0.0)
         .clip_corners(style.content_corners)
         .fill(i.page)
         .transition(rune::Transition::none())
         .instant_changes()
         // Icon-only Back (`<`) on top-left and prev/next (`↑`/`↓`) steppers on top-right.
-        .children(zen::reader_top(s, k, true).filter(|_| mail.split_key().is_some() || mail.composing_new()))
-        .child(col().key("reader-body").w_full().grow(1.0).min_h(0.0).child_exit(rune::Transition::none()).child(body));
-    let frame = el()
+        .children(top)
+        .child(reader_body);
+    let border = el()
         .key(READER_FRAME_KEY)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .corners(style.corners)
@@ -265,8 +273,7 @@ fn reader(s: &App, k: &Kit, x: f32, width: f32, style: ReaderFrameStyle) -> El {
         .instant_changes()
         .inert()
         .a11y_hidden();
-    let mut pane = el()
-        .key(READER_KEY)
+    el().key(READER_KEY)
         .role("region")
         .label("Conversation")
         .absolute(x, 0.0)
@@ -274,26 +281,38 @@ fn reader(s: &App, k: &Kit, x: f32, width: f32, style: ReaderFrameStyle) -> El {
         .h_full()
         .min_h(0.0)
         .transition(rune::Transition::none())
-        .instant_changes();
-    if style.merged_tray {
-        // Opaque backing under the merged top/right/bottom tray rim so the outer tray's
-        // translucent hairline never double-composites underneath the reader's own frame.
-        pane = pane.corners(style.corners).fill(i.page);
-    }
-    pane.child(content).child(frame)
+        .instant_changes()
+        .child(content)
+        .child(border)
 }
 
-/// The invisible drag strip along the reader frame's straight left edge:
+/// The divider between list and reader, and the strip round it that takes the drag:
 /// the list's column follows the pointer, and its width is kept as the button comes up (Escape
 /// puts it back). A double press puts the column back to the width it comes with.
-fn divider(chrome: Chrome, x: f32, bottom_inset: f32) -> El {
+///
+/// - Floating-tray themes (`framed == false`): mounts the straight vertical `split-rule` hairline
+///   (`i.tray_edge`) from `y = 0` to the tray bottom.
+/// - Flush-canvas theme (`framed == true`, `T3 Code`): invisible drag strip along the framed
+///   reader pane's straight left edge starting below the `16pt` top-left corner curve.
+fn divider(k: &Kit, chrome: Chrome, x: f32, framed: bool) -> El {
     let window = chrome.width;
-    el().key(DIVIDER_KEY)
-        .role("separator")
-        .label("Resize the list")
-        .pin(Some(x - GRIP), Some(READER_CORNER), None, Some(bottom_inset))
-        .w(2.0 * GRIP + EDGE)
-        .cursor(rune::Cursor::ResizeColumn)
+    let base = if framed {
+        el().key(DIVIDER_KEY)
+            .role("separator")
+            .label("Resize the list")
+            .pin(Some(x - GRIP), Some(READER_CORNER), None, Some(0.0))
+            .w(2.0 * GRIP + EDGE)
+    } else {
+        let i = theme::ink(k.dark);
+        el().key(DIVIDER_KEY)
+            .role("separator")
+            .label("Resize the list")
+            .absolute(x - GRIP, 0.0)
+            .w(2.0 * GRIP + EDGE)
+            .h_full()
+            .child(el().key(RULE_KEY).absolute(GRIP, 0.0).w(EDGE).h_full().fill(i.tray_edge).a11y_hidden())
+    };
+    base.cursor(rune::Cursor::ResizeColumn)
         .transition(rune::Transition::none())
         .instant_changes()
         .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
@@ -338,41 +357,31 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let flush = theme::depth::flush_canvas();
     let side_open = crate::parts::sidebar::shown_width(&s.mail) > 0.0;
     let gutter = theme::depth::outer_gutter();
-    // The tray (tier 1) and what it holds, matching `zen::view` (flush-canvas for Slate,
-    // floating inset tray for all existing themes).
+    // The tray (tier 1) and what it holds, matching `zen::view` (flush-canvas for T3 Code,
+    // floating inset tray for OpenCode, Soft, and Avec).
     let ground = if flush {
         theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark, side_open).a11y_hidden()
     } else {
         theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden()
     };
+    let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, chrome, false));
     let frame_style = reader_frame_style(k.dark);
-    let held = if flush {
-        let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, chrome, false));
+    let held = if let Some(style) = frame_style {
         el().key("tray-held")
             .pin(Some(0.0), Some(head), Some(0.0), Some(0.0))
             .clip_rounded(0.0)
             .transition(rune::Transition::none())
             .child(list)
-            .child(reader(s, k, list_w, reader_w + EDGE, frame_style))
-            .child(divider(chrome, list_w, 0.0))
-    } else if frame_style.merged_tray {
-        let list = col().key("split-list").pin(Some(EDGE), Some(EDGE), None, Some(EDGE)).w(list_w).min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, chrome, false));
-        el().key("tray-held")
-            .pin(Some(0.0), Some(head), Some(0.0), Some(0.0))
-            .clip_rounded(theme::depth::TRAY)
-            .transition(rune::Transition::none())
-            .child(list)
-            .child(reader(s, k, EDGE + list_w, reader_w + 2.0 * EDGE, frame_style))
-            .child(divider(chrome, EDGE + list_w, EDGE))
+            .child(reader(s, k, list_w, reader_w + EDGE, Some(style)))
+            .child(divider(k, chrome, list_w, true))
     } else {
-        let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, chrome, false));
         el().key("tray-held")
             .pin(Some(EDGE), Some(head + EDGE), Some(EDGE), Some(EDGE))
             .clip_rounded(theme::depth::TRAY - EDGE)
             .transition(rune::Transition::none())
             .child(list)
-            .child(reader(s, k, list_w, reader_w + EDGE, frame_style))
-            .child(divider(chrome, list_w, 0.0))
+            .child(reader(s, k, list_w + EDGE, reader_w, None))
+            .child(divider(k, chrome, list_w, false))
     };
     let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).children(band).child(ground).child(held);
     // The canvas (tier 0) is the window's own fill (shell/mod.rs).
@@ -419,114 +428,117 @@ mod tests {
     use inbox_core::Theme;
 
     #[test]
-    fn split_reader_frame_style_uses_rounded_top_left_and_avoids_double_borders_across_themes() {
-        // Slate (Dark & Light): flush canvas -> top + left 1pt border only, zero right/bottom.
+    fn split_reader_frame_is_strictly_scoped_to_t3code() {
+        // T3 Code (Dark & Light): flush canvas + 16pt rounded top-left framed reader border
+        // (1pt top + left, 0pt right/bottom).
         for dark in [true, false] {
-            theme::set(theme::Look { dark, theme: theme::ThemeRef::built_in(Theme::Slate), accent: Theme::Slate.accent(), contrast: false, dates: (0, 0) });
-            let style = reader_frame_style(dark);
-            assert!(!style.merged_tray, "Slate must not use merged floating tray framing");
+            theme::set(theme::Look { dark, theme: theme::ThemeRef::built_in(Theme::T3Code), accent: Theme::T3Code.accent(), contrast: false, dates: (0, 0) });
+            assert!(theme::depth::flush_canvas(), "T3 Code must enable flush_canvas (dark={dark})");
+            let style = reader_frame_style(dark).expect("T3 Code must use framed Split View reader border");
             assert_eq!(style.corners, [READER_CORNER, 0.0, 0.0, 0.0]);
             assert_eq!(style.content_corners, [READER_CORNER - EDGE, 0.0, 0.0, 0.0]);
             assert_eq!(style.border_sides, [EDGE, 0.0, 0.0, EDGE]);
-            assert!(style.border_color.a > 0.0, "Slate reader border must be visible (dark={dark})");
+            assert!(style.border_color.a > 0.0, "T3 Code reader border must be visible (dark={dark})");
         }
 
-        // OpenCode & Soft (Dark & Light): bordered floating tray -> merges top/right/bottom into
-        // tray perimeter with zero double border while keeping the rounded top-left reader corner.
-        for base in [Theme::OpenCode, Theme::Soft] {
+        // OpenCode, Soft, and Avec (Dark & Light): keep floating tray chrome and original
+        // straight vertical Split View divider (NO framed rounded reader border).
+        for base in [Theme::OpenCode, Theme::Soft, Theme::Avec] {
             for dark in [true, false] {
                 theme::set(theme::Look { dark, theme: theme::ThemeRef::built_in(base), accent: base.accent(), contrast: false, dates: (0, 0) });
-                let style = reader_frame_style(dark);
-                assert!(style.merged_tray, "{} (dark={dark}) must merge into tray border to prevent double top/right/bottom lines", base.name());
-                assert_eq!(style.corners, [READER_CORNER, theme::depth::TRAY, theme::depth::TRAY, 0.0]);
-                assert_eq!(style.content_corners, [READER_CORNER - EDGE, theme::depth::TRAY - EDGE, theme::depth::TRAY - EDGE, 0.0]);
-                assert_eq!(style.border_sides, [EDGE, EDGE, EDGE, EDGE]);
-                assert!(style.border_color.a > 0.0);
+                assert!(!theme::depth::flush_canvas(), "{} must keep flush_canvas == false (dark={dark})", base.name());
+                assert_eq!(reader_frame_style(dark), None, "{} (dark={dark}) must not mount framed rounded Split View reader border", base.name());
             }
         }
-
-        // Avec Dark (normal contrast): borderless floating tray -> top + left 1pt border using
-        // visible `i.edge` (not transparent `i.tray_edge`).
-        theme::set(theme::Look { dark: true, theme: theme::ThemeRef::built_in(Theme::Avec), accent: Theme::Avec.accent(), contrast: false, dates: (0, 0) });
-        let avec_dark = reader_frame_style(true);
-        assert!(!avec_dark.merged_tray);
-        assert_eq!(avec_dark.corners, [READER_CORNER, 0.0, 0.0, 0.0]);
-        assert_eq!(avec_dark.border_sides, [EDGE, 0.0, 0.0, EDGE]);
-        assert!(avec_dark.border_color.a > 0.0, "Avec dark reader border must stay visible");
 
         theme::set(theme::Look::default());
     }
 
     #[test]
-    fn split_reader_frame_mounts_content_inset_and_divider_handle_cleanly() {
+    fn split_layout_mounts_framed_border_only_for_t3code_and_straight_rule_for_existing_themes() {
         use rune::{Cx, Env, Runtime};
 
-        struct FrameHost {
+        struct SplitHost {
             base: Theme,
             dark: bool,
         }
 
-        fn frame_view(s: &FrameHost, _cx: &mut Cx<FrameHost>) -> El {
+        fn split_host_view(s: &SplitHost, _cx: &mut Cx<SplitHost>) -> El {
             theme::set(theme::Look { dark: s.dark, theme: theme::ThemeRef::built_in(s.base), accent: s.base.accent(), contrast: false, dates: (0, 0) });
-            let style = reader_frame_style(s.dark);
             let i = theme::ink(s.dark);
-            let (pad_r, pad_b) = if style.merged_tray { (EDGE, EDGE) } else { (0.0, 0.0) };
             let list_w = 340.0;
-            let reader_x = if style.merged_tray { EDGE + list_w } else { list_w };
-            let reader_w = if style.merged_tray { 1000.0 - reader_x } else { 1000.0 - list_w };
-            let content = col()
-                .key(READER_CONTENT_KEY)
-                .pin(Some(EDGE), Some(EDGE), Some(pad_r), Some(pad_b))
-                .clip_corners(style.content_corners)
-                .fill(i.page);
-            let frame = el()
-                .key(READER_FRAME_KEY)
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .corners(style.corners)
-                .border_sides(style.border_sides, style.border_color)
-                .inert()
-                .a11y_hidden();
-            let reader = el()
-                .key(READER_KEY)
-                .absolute(reader_x, 0.0)
-                .w(reader_w)
-                .h_full()
-                .child(content)
-                .child(frame);
-            let div = el()
-                .key(DIVIDER_KEY)
-                .pin(Some(reader_x - GRIP), Some(READER_CORNER), None, Some(if style.merged_tray { EDGE } else { 0.0 }))
-                .w(2.0 * GRIP + EDGE);
-            el().key("tray-held").w(1000.0).h(700.0).child(reader).child(div)
+            let reader_w = 1000.0 - list_w - EDGE;
+            if let Some(style) = reader_frame_style(s.dark) {
+                let content = col()
+                    .key(READER_CONTENT_KEY)
+                    .pin(Some(EDGE), Some(EDGE), Some(0.0), Some(0.0))
+                    .clip_corners(style.content_corners)
+                    .fill(i.page);
+                let border = el()
+                    .key(READER_FRAME_KEY)
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .corners(style.corners)
+                    .border_sides(style.border_sides, style.border_color)
+                    .inert()
+                    .a11y_hidden();
+                let reader = el()
+                    .key(READER_KEY)
+                    .absolute(list_w, 0.0)
+                    .w(reader_w + EDGE)
+                    .h_full()
+                    .child(content)
+                    .child(border);
+                let div = el()
+                    .key(DIVIDER_KEY)
+                    .pin(Some(list_w - GRIP), Some(READER_CORNER), None, Some(0.0))
+                    .w(2.0 * GRIP + EDGE);
+                el().key("tray-held").w(1000.0).h(700.0).child(reader).child(div)
+            } else {
+                let reader = col().key(READER_KEY).absolute(list_w + EDGE, 0.0).w(reader_w).h_full();
+                let div = el()
+                    .key(DIVIDER_KEY)
+                    .absolute(list_w - GRIP, 0.0)
+                    .w(2.0 * GRIP + EDGE)
+                    .h_full()
+                    .child(el().key(RULE_KEY).absolute(GRIP, 0.0).w(EDGE).h_full().fill(i.tray_edge).a11y_hidden());
+                el().key("tray-held").w(1000.0).h(700.0).child(reader).child(div)
+            }
         }
 
-        for (base, dark) in [(Theme::Slate, true), (Theme::Slate, false), (Theme::OpenCode, true)] {
-            let mut rt = Runtime::new(
-                FrameHost { base, dark },
-                frame_view,
-                (1000.0, 700.0),
-                Env { scale: 2.0, system_dark: dark },
-            );
-            rt.frame(0.0);
-            let find = |k: &str| {
-                rt.elements()
-                    .into_iter()
-                    .find(|e| e.key.as_deref() == Some(k))
-                    .unwrap_or_else(|| panic!("missing element {k} for {} (dark={dark})", base.name()))
-            };
-            let reader = find(READER_KEY);
-            let content = find(READER_CONTENT_KEY);
-            let frame = find(READER_FRAME_KEY);
-            let div = find(DIVIDER_KEY);
-            assert_eq!(frame.rect, reader.rect, "frame overlay must match reader bounds");
-            assert_eq!(content.rect[0], reader.rect[0] + EDGE, "content must inset 1pt inside left border");
-            assert_eq!(content.rect[1], reader.rect[1] + EDGE, "content must inset 1pt inside top border");
-            let merged = base == Theme::OpenCode;
-            let expected_right_inset = if merged { EDGE } else { 0.0 };
-            assert_eq!(content.rect[2], reader.rect[2] - EDGE - expected_right_inset);
-            assert_eq!(content.rect[3], reader.rect[3] - EDGE - expected_right_inset);
-            assert_eq!(div.rect[0], reader.rect[0] - GRIP);
-            assert_eq!(div.rect[1], READER_CORNER);
+        for base in Theme::ALL {
+            for dark in [true, false] {
+                let mut rt = Runtime::new(
+                    SplitHost { base, dark },
+                    split_host_view,
+                    (1000.0, 700.0),
+                    Env { scale: 2.0, system_dark: dark },
+                );
+                rt.frame(0.0);
+                let elements = rt.elements();
+                let find = |k: &str| elements.iter().find(|e| e.key.as_deref() == Some(k));
+                let reader = find(READER_KEY).unwrap_or_else(|| panic!("missing reader for {}", base.name()));
+                let div = find(DIVIDER_KEY).unwrap_or_else(|| panic!("missing divider for {}", base.name()));
+                if base == Theme::T3Code {
+                    let content = find(READER_CONTENT_KEY).expect("T3 Code must mount framed reader content");
+                    let frame = find(READER_FRAME_KEY).expect("T3 Code must mount framed reader border");
+                    assert!(find(RULE_KEY).is_none(), "T3 Code must not mount straight split-rule");
+                    assert_eq!(frame.rect, reader.rect, "frame overlay must match reader bounds");
+                    assert_eq!(content.rect[0], reader.rect[0] + EDGE, "content must inset 1pt inside left border");
+                    assert_eq!(content.rect[1], reader.rect[1] + EDGE, "content must inset 1pt inside top border");
+                    assert_eq!(content.rect[2], reader.rect[2] - EDGE);
+                    assert_eq!(content.rect[3], reader.rect[3] - EDGE);
+                    assert_eq!(div.rect[0], reader.rect[0] - GRIP);
+                    assert_eq!(div.rect[1], READER_CORNER);
+                } else {
+                    assert!(find(READER_FRAME_KEY).is_none(), "{} must not mount framed reader border", base.name());
+                    assert!(find(READER_CONTENT_KEY).is_none(), "{} must not mount framed reader content clip", base.name());
+                    let rule = find(RULE_KEY).unwrap_or_else(|| panic!("{} must mount straight split-rule hairline", base.name()));
+                    assert_eq!(div.rect[1], 0.0, "{} divider must start at y=0", base.name());
+                    assert_eq!(div.rect[3], 700.0, "{} divider must span full height", base.name());
+                    assert_eq!(rule.rect, [340.0, 0.0, EDGE, 700.0], "{} split-rule must span full height between list and reader", base.name());
+                    assert_eq!(reader.rect[0], 340.0 + EDGE, "{} reader must start right after split-rule", base.name());
+                }
+            }
         }
 
         theme::set(theme::Look::default());

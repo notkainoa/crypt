@@ -121,13 +121,13 @@ pub enum Theme {
     /// Avec's seamless obsidian shell, borderless warm charcoal tray, bone ink and cobalt accent.
     #[serde(rename = "avec")]
     Avec,
-    /// Elevated neutral sidebar paired with a deeper flush main mail canvas and rounded top-left junction.
-    #[serde(rename = "slate")]
-    Slate,
+    /// Elevated neutral sidebar paired with a deeper flush main mail canvas and crisp square seam.
+    #[serde(rename = "t3code", alias = "slate", alias = "t3-code", alias = "t3 code")]
+    T3Code,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [Theme::OpenCode, Theme::Soft, Theme::Avec, Theme::Slate];
+    pub const ALL: [Theme; 4] = [Theme::OpenCode, Theme::Soft, Theme::Avec, Theme::T3Code];
 
     /// Its id in settings, files and controls.
     pub fn id(self) -> &'static str {
@@ -135,12 +135,18 @@ impl Theme {
             Theme::OpenCode => "opencode",
             Theme::Soft => "soft",
             Theme::Avec => "avec",
-            Theme::Slate => "slate",
+            Theme::T3Code => "t3code",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Theme> {
-        Theme::ALL.into_iter().find(|t| t.id() == id)
+        match id.trim().to_ascii_lowercase().as_str() {
+            "opencode" => Some(Theme::OpenCode),
+            "soft" => Some(Theme::Soft),
+            "avec" => Some(Theme::Avec),
+            "t3code" | "slate" | "t3-code" | "t3 code" => Some(Theme::T3Code),
+            _ => None,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -148,23 +154,30 @@ impl Theme {
             Theme::OpenCode => "OpenCode",
             Theme::Soft => "Soft",
             Theme::Avec => "Avec",
-            Theme::Slate => "Slate",
+            Theme::T3Code => "T3 Code",
         }
     }
 
     /// The accent the theme comes with.
     pub fn accent(self) -> Accent {
         match self {
-            Theme::OpenCode | Theme::Soft | Theme::Avec | Theme::Slate => Accent::Blue,
+            Theme::OpenCode | Theme::Soft | Theme::Avec | Theme::T3Code => Accent::Blue,
         }
     }
 }
 
 /// The theme chosen: a built-in's id, or a user theme's (its file's name without `.json`). One
 /// that names a file no longer there reads as the default until it's back.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct ThemeId(pub String);
+
+impl<'de> Deserialize<'de> for ThemeId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Theme::from_id(&raw).map_or(ThemeId(raw), ThemeId::of))
+    }
+}
 
 impl Default for ThemeId {
     fn default() -> Self {
@@ -684,16 +697,34 @@ mod aplos_tests {
     #[test]
     fn built_in_themes_round_trip_with_opencode_default() {
         assert_eq!(Theme::default(), Theme::OpenCode);
-        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Soft, Theme::Avec, Theme::Slate]);
+        assert_eq!(Theme::ALL, [Theme::OpenCode, Theme::Soft, Theme::Avec, Theme::T3Code]);
+        assert_eq!(Theme::T3Code.id(), "t3code");
+        assert_eq!(Theme::T3Code.name(), "T3 Code");
         assert_eq!(Theme::Soft.accent(), Accent::Blue);
         assert_eq!(Theme::Avec.accent(), Accent::Blue);
-        assert_eq!(Theme::Slate.accent(), Accent::Blue);
+        assert_eq!(Theme::T3Code.accent(), Accent::Blue);
         for theme in Theme::ALL {
             assert_eq!(Theme::from_id(theme.id()), Some(theme));
             let encoded = serde_json::to_string(&theme).expect("serialize theme");
             assert_eq!(encoded, format!("\"{}\"", theme.id()));
             let decoded: Theme = serde_json::from_str(&encoded).expect("deserialize theme");
             assert_eq!(decoded, theme);
+        }
+        // Legacy/friendly aliases for T3 Code parse cleanly and canonicalize to "t3code".
+        for alias in ["slate", "t3-code", "t3 code", "T3 Code"] {
+            assert_eq!(Theme::from_id(alias), Some(Theme::T3Code));
+            let s: Settings = serde_json::from_str(&format!(r#"{{"version":1,"preset":"column","theme":"{alias}"}}"#))
+                .expect("t3code alias parses cleanly");
+            assert_eq!(s.theme, ThemeId::of(Theme::T3Code));
+            assert_eq!(s.theme.as_str(), "t3code");
+            assert_eq!(s.theme.built_in(), Some(Theme::T3Code));
+            let encoded = serde_json::to_string(&s.theme).expect("serialize canonical theme id");
+            assert_eq!(encoded, "\"t3code\"");
+        }
+        for alias in ["slate", "t3-code", "t3 code"] {
+            let decoded: Theme = serde_json::from_str(&format!("\"{alias}\"")).expect("deserialize alias");
+            assert_eq!(decoded, Theme::T3Code);
+            assert_eq!(serde_json::to_string(&decoded).expect("re-serialize"), "\"t3code\"");
         }
         // Removed themes stored in older settings JSON still parse into ThemeId cleanly and fall back to OpenCode.
         for removed in ["cursor", "claude", "paper", "midnight", "catppuccin", "nord", "rose-pine", "tokyo-night", "gruvbox"] {

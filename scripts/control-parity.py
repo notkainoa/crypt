@@ -97,6 +97,7 @@ labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Th
           "Row layout": "row_lines",
           "From Contacts": "contact_pictures", "From Gravatar": "gravatar"}
 translations = {"notify": {"All mail": "All", "People": "People", "Watched only": "Watched", "Off": "Off"},
+                "theme": {"OpenCode": "opencode", "Soft": "soft", "Avec": "avec", "T3 Code": "t3code"},
                 "text_size": {"90%": "smaller", "100%": "default", "110%": "larger", "125%": "largest"},
                 "done_after_copy": {"Keep": False, "Done once copied": True},
                 "auto_archive_signin_codes": {"Keep": False, "Auto-archive": True},
