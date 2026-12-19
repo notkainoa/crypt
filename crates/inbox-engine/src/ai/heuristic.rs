@@ -893,6 +893,66 @@ fn classify_stage2(
 // Stage 3: Deterministic Row Summary, ThreadSummary & Actions
 // =================================================================================================
 
+/// Maximum word count for an ultra-short single-message human email whose cleaned body already
+/// fits on one inbox list row with zero greeting/URL/boilerplate fluff.
+pub(crate) const ULTRA_SHORT_SNIPPET_MAX_WORDS: usize = 25;
+
+/// Returns the verbatim single-line cleaned body when `snap` is an ultra-short (`<= 25` words,
+/// `<= SHORT_SUMMARY_MAX_CHARS`) single-message human email with zero greeting/URL/boilerplate
+/// fluff and no structured hero/invite/OTP/amount/tracking extraction.
+pub(crate) fn ultra_short_clean_snippet(snap: &ThreadSnapshot) -> Option<String> {
+    let pre = &snap.pre;
+    if !snap.is_human
+        || snap.message_count > 1
+        || !pre.injection_signals.is_empty()
+        || snap.hero.is_some()
+        || snap.invite_title.is_some()
+        || effective_otp(snap).is_some()
+        || !pre.tracking.is_empty()
+        || !pre.flight_refs.is_empty()
+        || !pre.amounts.is_empty()
+    {
+        return None;
+    }
+    let raw_lines: Vec<&str> = pre
+        .visible_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if raw_lines.is_empty() || raw_lines.len() > 2 {
+        return None;
+    }
+    // Only prefer the raw body when there is zero leading greeting fluff.
+    if strip_leading_greeting(raw_lines[0]) != raw_lines[0] {
+        return None;
+    }
+    let collapsed = raw_lines.join(" ");
+    let low = collapsed.to_ascii_lowercase();
+    if low.contains("http://")
+        || low.contains("https://")
+        || low.contains("unsubscribe")
+        || low.contains("sent from my ")
+    {
+        return None;
+    }
+    let words = collapsed.split_whitespace().count();
+    let chars = collapsed.chars().count();
+    if words == 0
+        || words > ULTRA_SHORT_SNIPPET_MAX_WORDS
+        || chars < 6
+        || chars > inbox_api::SHORT_SUMMARY_MAX_CHARS
+    {
+        return None;
+    }
+    let verify_src = heuristic_verification_source(snap);
+    let cleaned = sanitize_summary_candidate(&collapsed, pre.trust_tier);
+    if cleaned.is_empty() {
+        return None;
+    }
+    validate_short_summary(&cleaned, verify_src.as_ref(), pre.trust_tier)
+}
+
 pub(crate) fn build_short_summary(
     snap: &ThreadSnapshot,
     job: AplosJob,
@@ -901,6 +961,9 @@ pub(crate) fn build_short_summary(
     let pre = &snap.pre;
     if !pre.injection_signals.is_empty() {
         return None;
+    }
+    if let Some(verbatim) = ultra_short_clean_snippet(snap) {
+        return Some(verbatim);
     }
 
     let verify_src = heuristic_verification_source(snap);

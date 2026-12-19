@@ -12,7 +12,7 @@
 
 use crate::ai::heuristic::{
     HeuristicOutcome, TRIAGE_VERSION, ThreadSnapshot, build_short_summary,
-    build_waiting_overdue_action, classify, compute_waiting_overdue,
+    build_waiting_overdue_action, classify, compute_waiting_overdue, ultra_short_clean_snippet,
 };
 use crate::ai::provider::{
     ChatRole, ChatTurn, CompletionRequest, DEFAULT_TIMEOUT, ProviderError, ProviderTarget,
@@ -961,7 +961,8 @@ fn verify_llm_item(
         // Verbatim check failed -> degrade Brief to Full.
         treatment = Treatment::Full;
     }
-    let short_summary = verified
+    let short_summary = ultra_short_clean_snippet(snap)
+        .or(verified)
         .or_else(|| {
             item.heuristic
                 .record
@@ -1809,5 +1810,57 @@ mod tests {
         let rec_team = verify_llm_item(&team, &parsed_team[0], "gemini-2.5-flash", now);
         assert!(rec_team.reader_actions.iter().any(|a| a.kind == ActionKind::ReplyAll));
         assert!(rec_team.reader_actions.iter().any(|a| a.kind == ActionKind::AiDraftReply));
+    }
+
+    #[test]
+    fn ultra_short_clean_single_human_prefers_verbatim_body_while_normal_mail_keeps_ai_summary() {
+        let now = 1_797_552_000_000i64;
+        // 1. Ultra-short 11-word single message with zero greeting/URL fluff (Marcus lunch style):
+        //    both heuristic and LLM verification keep the clean verbatim body rather than a
+        //    redundant AI rewrite.
+        let lunch = sample_item(
+            "Lunch?",
+            "Thai place or the new ramen counter? I can do 12:30.",
+            "People",
+            false,
+        );
+        assert_eq!(
+            lunch.heuristic.record.short_summary.as_deref(),
+            Some("Thai place or the new ramen counter? I can do 12:30")
+        );
+        let llm_lunch = r#"{"results":[{"id":"1","job":"ask","alt_job":null,"sure":true,"confidence":0.95,"waiting":null,"injection":false,"why":"Lunch options","short":"Marcus asks whether you prefer Thai or ramen at 12:30","facts":{},"open_questions":[],"settled":[],"action":null}]}"#;
+        let parsed_lunch = parse_batch_json(llm_lunch).expect("parse");
+        let rec_lunch = verify_llm_item(&lunch, &parsed_lunch[0], "gemini-2.5-flash", now);
+        assert_eq!(
+            rec_lunch.short_summary.as_deref(),
+            Some("Thai place or the new ramen counter? I can do 12:30")
+        );
+
+        // 2. Normal ~50-word human email with greeting fluff keeps the crisp 1-line AI summary!
+        let normal = sample_item(
+            "Q1 planning doc",
+            "Hi Jordan,\n\nI started the Q1 planning doc and left a section for sync reliability. Could you fill in the goals and rough sizing by Thursday? Two or three bullets each is plenty.\n\nThanks,\nPriya",
+            "People",
+            false,
+        );
+        let llm_normal = r#"{"results":[{"id":"1","job":"ask","alt_job":null,"sure":true,"confidence":0.96,"waiting":null,"injection":false,"why":"Priya asks for Q1 sync goals by Thursday","short":"Priya asks for sync reliability goals and sizing by Thursday","facts":{},"open_questions":[],"settled":[],"action":null}]}"#;
+        let parsed_normal = parse_batch_json(llm_normal).expect("parse");
+        let rec_normal = verify_llm_item(&normal, &parsed_normal[0], "gemini-2.5-flash", now);
+        assert_eq!(
+            rec_normal.short_summary.as_deref(),
+            Some("Priya asks for sync reliability goals and sizing by Thursday")
+        );
+
+        // 3. Multi-message thread whose latest message happens to be ultra-short STILL uses the
+        //    AI thread summary rather than only the last 3-word reply.
+        let mut multi = sample_item("Saturday?", "See you there at 10!", "People", false);
+        multi.snapshot.message_count = 3;
+        let llm_multi = r#"{"results":[{"id":"1","job":"update","alt_job":null,"sure":true,"confidence":0.94,"waiting":null,"injection":false,"why":"Confirmed Saturday hike","short":"Hike moved to 10 AM due to rain; confirmed","facts":{},"open_questions":[],"settled":[],"action":null}]}"#;
+        let parsed_multi = parse_batch_json(llm_multi).expect("parse");
+        let rec_multi = verify_llm_item(&multi, &parsed_multi[0], "gemini-2.5-flash", now);
+        assert_eq!(
+            rec_multi.short_summary.as_deref(),
+            Some("Hike moved to 10 AM due to rain; confirmed")
+        );
     }
 }

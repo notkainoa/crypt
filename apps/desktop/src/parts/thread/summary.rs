@@ -17,9 +17,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use inbox_api::{
-    AplosJob, DecidedBy, HeroBookingKind, HeroFact, HeroPackageStage, HeroTotalKind, Key,
-    ReaderPage, SidebarBucket, SummaryEligibility, SummaryFact, ThreadTriage, TriageState,
-    format_date_only_utc, format_hero_wall, format_hero_wall_iso, format_hero_wall_then,
+    ActionKind, AplosJob, ContentState, DecidedBy, HeroBookingKind, HeroFact, HeroPackageStage,
+    HeroTotalKind, Key, ReaderMessage, ReaderPage, SidebarBucket, SummaryEligibility, SummaryFact,
+    TextState, ThreadSummary, ThreadTriage, TriageState, format_date_only_utc, format_hero_wall,
+    format_hero_wall_iso, format_hero_wall_then,
 };
 use inbox_core::settings::ThreadReadMode;
 use inbox_core::time::LocalClock;
@@ -63,6 +64,19 @@ const MAX_OVERRIDES: usize = 256;
 
 /// Height of the slim collapsed Summary / "See full email" / untriaged strips.
 pub const STRIP_H: f32 = 34.0;
+
+/// Minimum cleaned plain-text word count for a single-message email without structured
+/// extracted facts (deadline, unpaid invoice, calendar RSVP) to render a reader summary.
+pub const READER_SUMMARY_MIN_WORDS: usize = 110;
+
+/// Minimum cleaned plain-text character count for a single-message email without structured
+/// extracted facts to render a reader summary.
+pub const READER_SUMMARY_MIN_CHARS: usize = 550;
+
+/// Minimum compression ratio (`body_chars / summary_chars`, checked as
+/// `body_chars * 2 >= summary_chars * 5`) for a single-message email without structured
+/// extracted facts to render a reader summary.
+pub const READER_SUMMARY_MIN_COMPRESSION: f32 = 2.5;
 
 thread_local! {
     /// Explicit user `Summary | Full` overrides for this session, keyed by `key_str(key)`.
@@ -217,25 +231,161 @@ pub fn ensure_full(key: &Key) -> bool {
     was_summary
 }
 
-/// Returns the valid `ThreadTriage` for `key` if a non-empty summary is safe to display.
+/// Returns the cleaned plain-text body (quoted history, signatures, and legal footers folded out)
+/// for a single message, or `None` while the full text is still loading so a truncated ~220-char
+/// preview never falsely suppresses a long email's summary.
+fn cleaned_single_message_body(m: &ReaderMessage) -> Option<String> {
+    if let Some(t) = m.header.text.as_deref()
+        && !t.trim().is_empty()
+    {
+        let split = quote::split(t);
+        let shown = split
+            .shown
+            .iter()
+            .map(|b| b.text.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(if shown.is_empty() { t.trim().to_owned() } else { shown });
+    }
+    if m.content == ContentState::Loaded || m.text == TextState::NoText {
+        return Some(m.header.preview.trim().to_owned());
+    }
+    None
+}
+
+/// Character count of the summary text the reader would display (`bullets` when >= 2, else `lead`).
+fn rendered_summary_chars(summary: &ThreadSummary) -> usize {
+    let bullets: Vec<&str> = summary
+        .bullets
+        .iter()
+        .map(|b| b.trim())
+        .filter(|b| !b.is_empty())
+        .collect();
+    if bullets.len() >= 2 {
+        bullets.iter().map(|b| b.chars().count()).sum()
+    } else {
+        summary.lead.trim().chars().count()
+    }
+}
+
+/// Whether `page`/`triage` carries a structured extracted fact that adds value beyond prose
+/// (deadline/due date, unpaid bill/invoice extraction, or calendar RSVP card/fact).
+fn has_structured_reader_value(page: &ReaderPage, triage: &ThreadTriage) -> bool {
+    if triage.row.due_date_ms.is_some() {
+        return true;
+    }
+    if triage.summary.as_ref().is_some_and(|s| {
+        matches!(s.hero, Some(HeroFact::Total { kind: HeroTotalKind::Invoice, .. }))
+    }) {
+        return true;
+    }
+    if page.messages.iter().any(|m| m.header.invite.is_some()) {
+        return true;
+    }
+    triage
+        .row
+        .row_actions
+        .iter()
+        .chain(&triage.reader_actions)
+        .any(|a| {
+            matches!(
+                a.kind,
+                ActionKind::PayInvoice
+                    | ActionKind::RsvpAccept
+                    | ActionKind::RsvpDecline
+                    | ActionKind::RsvpMaybe
+            )
+        })
+}
+
+/// Whether a single-message thread is a sign-in / OTP verification code or magic sign-in link
+/// where the short email itself *is* the fact (excluding genuine security breach alerts).
+fn is_single_message_signin(page: &ReaderPage, summary: &ThreadSummary, cleaned_body: &str) -> bool {
+    if matches!(summary.hero, Some(HeroFact::Code { .. })) {
+        return true;
+    }
+    if inbox_core::signin::is_security_alert(&page.title, cleaned_body) {
+        return false;
+    }
+    inbox_core::signin::intent(&page.title, cleaned_body)
+        || inbox_core::signin::says_link(&page.title)
+}
+
+/// Whether the reader should show a summary (Summary Card or top summary strip) for `page` and
+/// `triage`.
+///
+/// Hides redundant reader summaries on single-message emails with no structured extracted fact
+/// (deadline/due date, unpaid invoice, calendar RSVP) when any of the following hold:
+/// - Cleaned plain-text body is short (`<= 110` words OR `<= 550` chars),
+/// - Compression ratio is low (`body_chars < 2.5 * summary_chars`), or
+/// - Message is a sign-in / OTP / magic-link transactional alert.
+///
+/// Multi-message threads (`>= 2` messages), long high-compression single messages, and
+/// structured-fact single messages continue to display their reader summary.
+pub fn should_show_reader_summary(page: &ReaderPage, triage: &ThreadTriage) -> bool {
+    if page.messages.iter().any(|m| m.impostor.is_some()) {
+        return false;
+    }
+    if triage.prompt_injection_suspected {
+        return false;
+    }
+    let Some(summary) = triage.summary.as_ref() else {
+        return false;
+    };
+    if summary.lead.trim().is_empty() {
+        return false;
+    }
+
+    // Multi-message threads always keep their summary to recap across folded replies.
+    if page.messages.len() >= 2
+        || page.total >= 2
+        || page.earlier.is_some()
+        || page.next.is_some()
+    {
+        return true;
+    }
+
+    // Structured extracted facts (deadline, unpaid invoice, calendar RSVP) add value beyond prose.
+    if has_structured_reader_value(page, triage) {
+        return true;
+    }
+
+    let Some(msg) = page.messages.first() else {
+        return false;
+    };
+    let Some(cleaned) = cleaned_single_message_body(msg) else {
+        return !is_single_message_signin(page, summary, &msg.header.preview);
+    };
+
+    if is_single_message_signin(page, summary, &cleaned) {
+        return false;
+    }
+
+    let body_words = cleaned.split_whitespace().count();
+    let body_chars = cleaned.chars().count();
+    if body_words <= READER_SUMMARY_MIN_WORDS || body_chars <= READER_SUMMARY_MIN_CHARS {
+        return false;
+    }
+
+    let summary_chars = rendered_summary_chars(summary);
+    if summary_chars == 0 || body_chars.saturating_mul(2) < summary_chars.saturating_mul(5) {
+        return false;
+    }
+
+    true
+}
+
+/// Returns the valid `ThreadTriage` for `key` if a non-empty summary adds value and is safe to
+/// display in the reader.
 pub fn eligible_triage<'a>(mail: &'a Mail, key: &Key) -> Option<&'a ThreadTriage> {
     let page = mail.reader().page.as_ref().filter(|p| p.key == *key)?;
     eligible_triage_for_page(page)
 }
 
 fn eligible_triage_for_page(page: &ReaderPage) -> Option<&ThreadTriage> {
-    if page.messages.iter().any(|m| m.impostor.is_some()) {
-        return None;
-    }
     let triage = page.triage.as_ref()?;
-    if triage.prompt_injection_suspected {
-        return None;
-    }
-    let summary = triage.summary.as_ref()?;
-    if summary.lead.trim().is_empty() {
-        return None;
-    }
-    Some(triage)
+    should_show_reader_summary(page, triage).then_some(triage)
 }
 
 /// Whether `page` defaults to opening in Summary mode under `setting`.
@@ -1213,6 +1363,9 @@ pub fn static_summary_strip(
     triage: &ThreadTriage,
     look: ReaderLook,
 ) -> Option<El> {
+    if !should_show_reader_summary(page, triage) {
+        return None;
+    }
     let summary = triage.summary.as_ref()?;
     let lead = summary.lead.trim();
     let bullets: Vec<&str> = summary
@@ -1378,6 +1531,9 @@ pub fn compact_strip<S: Host>(
     triage: &ThreadTriage,
     look: ReaderLook,
 ) -> Option<El> {
+    if !should_show_reader_summary(page, triage) {
+        return None;
+    }
     if !can_toggle(mail, key) {
         return static_summary_strip(k, mail, key, page, triage, look);
     }
@@ -2108,13 +2264,21 @@ mod tests {
             },
             to: Vec::new(),
             cc: Vec::new(),
-            preview: "Does Thursday at 3pm work?".into(),
+            preview: "Hi team, before Thursday's launch review at 3pm could we align on the rollout checklist, offline sync metrics, and migration guardrails?".into(),
             quoted: None,
             invite: None,
             attachments: Vec::new(),
             mime: None,
             fetchable: true,
-            text: Some("Hi, does Thursday at 3pm work for the launch review?".into()),
+            text: Some(
+                "Hi team,\n\nBefore Thursday's launch review at 3pm, could we align on the rollout checklist, offline sync telemetry, and database migration guardrails? \
+                 We saw three edge cases during yesterday's staging rehearsal across slow mobile connections, and I want to make sure everyone has reviewed the recovery steps before we freeze the release branch.\n\n\
+                 First, please confirm whether the batching change reduces median sync latency enough to hold our 1.5s target on accounts with fifty thousand messages. \
+                 Second, check that the SQLite WAL checkpoint loop never stalls scrolling on older laptops when attachments finish hydrating in the background. \
+                 Third, let me know if you want to keep the feature flag defaulted on for internal testers over the weekend.\n\n\
+                 Thanks,\nAlex"
+                    .into(),
+            ),
             clipped: false,
         };
         ReaderPage {
@@ -2925,9 +3089,11 @@ mod tests {
     }
 
     #[test]
-    fn full_by_default_short_human_renders_static_summary_non_expandable_and_blocks_v() {
+    fn short_single_human_hides_reader_summary_completely_and_blocks_v() {
         let now_ms = 1_797_625_200_000_i64; // 2026-12-18 12:20 PST
-        let key = Key::new("acct-1", "conv-sunday-afternoon-static");
+
+        // 1. Sasha Ellis's 31-word "Sunday afternoon" -> reader hides summary strip completely.
+        let key = Key::new("acct-1", "conv-sunday-afternoon-hidden");
         let mut triage = make_triage(
             AplosJob::Ask,
             SidebarBucket::Home,
@@ -2935,6 +3101,7 @@ mod tests {
             "Sasha says Mum can take Pip Sunday afternoon — cinema or long lunch?",
         );
         triage.row.state = TriageState::Seeded;
+        triage.row.short_summary = Some("Sasha says Mum can take Pip Sunday afternoon — cinema or long lunch?".into());
         triage.model = Some("aplos-demo-seed-v1".into());
         let page = make_custom_page(
             &key,
@@ -2943,11 +3110,12 @@ mod tests {
             "sasha@example.com",
             "Mum says she can take Pip on Sunday afternoon if we want to go to the cinema. Anything you want to see?\n\nIf not, we could just go for a long lunch instead.",
             now_ms,
-            Some(triage),
+            Some(triage.clone()),
         );
         let mail = make_mail_with_page(ThreadReadMode::Smart, now_ms, &key, page);
 
-        // Full-by-default invariants: non-expandable, V disabled, set_mode cannot force Summary.
+        // Suppressed in reader: no eligible triage, non-expandable, V disabled, set_mode cannot force Summary.
+        assert!(eligible_triage(&mail, &key).is_none());
         assert!(!default_opens_in_summary(&mail, &key));
         assert!(!can_toggle(&mail, &key));
         assert!(!has_summary(&mail, &key));
@@ -2955,6 +3123,48 @@ mod tests {
         assert_eq!(toggle_mode(&mail, &key, false), ViewMode::Full);
         set_mode(&key, ViewMode::Summary);
         assert!(!is_summary(&mail, &key, false));
+
+        // Inbox list row summary still renders cleanly for 31-word emails.
+        let list_row = inbox_api::Summary {
+            key: key.clone(),
+            facts: inbox_api::Card {
+                account: key.account.clone(),
+                id: key.id.clone(),
+                subject: "Sunday afternoon".into(),
+                sender: "Sasha Ellis".into(),
+                sender_address: Some("sasha@example.com".into()),
+                preview: "Mum says she can take Pip on Sunday afternoon...".into(),
+                date: now_ms,
+                unread: true,
+                unread_count: 1,
+                messages: 1,
+                starred: false,
+                attachment: false,
+                draft: false,
+                invite: false,
+                team: false,
+                category: "People".into(),
+                basis: String::new(),
+                arrived_at: None,
+            },
+            participants: "Sasha Ellis".into(),
+            people: Vec::new(),
+            lead: "Mum says she can take Pip on Sunday afternoon...".into(),
+            mailboxes: vec!["inbox".into()],
+            fresh: false,
+            impostor: None,
+            signin: None,
+            pinned: false,
+            watched: false,
+            reply_all: false,
+            triage: Some(triage.row.clone()),
+        };
+        assert_eq!(
+            crate::parts::rows::lead_of(&mail, &list_row, false),
+            crate::parts::rows::Lead::Summary(
+                "Sasha says Mum can take Pip Sunday afternoon — cinema or long lunch?"
+            )
+        );
 
         let host = ReaderTestHost {
             mail,
@@ -2968,52 +3178,21 @@ mod tests {
         rt.frame(0.0);
 
         let elems = rt.elements();
-        let static_strip = elems
-            .iter()
-            .find(|e| e.key.as_deref() == Some("summary-static-strip"))
-            .expect("Full-by-default thread must render summary-static-strip");
-        assert_eq!(static_strip.role, "region");
-        assert!(static_strip.help.is_none(), "static summary must have no expand tooltip");
+        assert!(
+            !elems.iter().any(|e| e.key.as_deref() == Some("summary-static-strip")),
+            "short single-message email must NOT render summary-static-strip"
+        );
         assert!(
             !elems.iter().any(|e| e.key.as_deref() == Some("summary-compact-strip")),
-            "Full-by-default thread must NOT render interactive summary-compact-strip"
+            "short single-message email must NOT render summary-compact-strip"
         );
         assert!(
             !elems.iter().any(|e| e.key.as_deref() == Some("summary-card")),
-            "Full-by-default thread must NOT render summary-card"
+            "short single-message email must NOT render summary-card"
         );
         assert!(
-            elems.iter().any(|e| e.key.as_deref() == Some("static-summary-lead")),
-            "static summary lead text must render"
-        );
-        // Must never display "Triaged" or "Demo" provenance anywhere in the summary bar.
-        for e in &elems {
-            if let Some(lbl) = e.label.as_deref() {
-                assert!(!lbl.contains("Triaged"), "unexpected provenance label: {lbl}");
-                assert!(!lbl.contains("Demo"), "unexpected demo provenance label: {lbl}");
-            }
-        }
-
-        // Hovering and clicking the static strip must NOT highlight or switch to Summary.
-        let cx = static_strip.rect[0] + static_strip.rect[2] * 0.5;
-        let cy = static_strip.rect[1] + static_strip.rect[3] * 0.5;
-        rt.pointer_move(cx, cy);
-        for _ in 0..8 {
-            rt.frame(1.0 / 60.0);
-        }
-        let after_hover = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("summary-static-strip"))
-            .unwrap();
-        assert_eq!(after_hover.hover, 0.0, "static summary must not have hover state");
-        rt.pointer_down(cx, cy);
-        rt.pointer_up(cx, cy);
-        rt.frame(0.0);
-        assert!(!is_summary(&rt.state.mail, &key, false));
-        assert!(
-            rt.elements().into_iter().any(|e| e.key.as_deref() == Some("summary-static-strip")),
-            "clicking static summary must remain in Full with static summary"
+            !elems.iter().any(|e| e.key.as_deref() == Some("untriaged-strip")),
+            "triaged short single-message email must NOT render untriaged-strip"
         );
 
         // Focusing reader and pressing `V` must NOT switch to Summary.
@@ -3028,10 +3207,30 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(!is_summary(&rt.state.mail, &key, false));
-        assert!(
-            !rt.elements().into_iter().any(|e| e.key.as_deref() == Some("summary-card")),
-            "pressing V on Full-by-default thread must not open Summary Card"
+        assert!(!rt.elements().into_iter().any(|e| e.key.as_deref() == Some("summary-card")));
+
+        // 2. Marcus Bell's 1-line "Lunch?" -> hidden even under ThreadReadMode::Summary!
+        let m_key = Key::new("acct-1", "conv-marcus-lunch-hidden");
+        let mut m_triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Skip,
+            "Marcus asks: Thai place or new ramen counter at 12:30?",
         );
+        m_triage.row.state = TriageState::Seeded;
+        let m_page = make_custom_page(
+            &m_key,
+            "Lunch?",
+            "Marcus Bell",
+            "marcus@fieldnote.example",
+            "Thai place or the new ramen counter? I can do 12:30.",
+            now_ms,
+            Some(m_triage),
+        );
+        let m_mail = make_mail_with_page(ThreadReadMode::Summary, now_ms, &m_key, m_page);
+        assert!(eligible_triage(&m_mail, &m_key).is_none());
+        assert!(!can_toggle(&m_mail, &m_key));
+        assert!(!is_summary(&m_mail, &m_key, false));
     }
 
     #[test]
@@ -3047,12 +3246,16 @@ mod tests {
             SummaryEligibility::Recommended,
             "Issue #48 covers why local-first sync engines avoid central locks, benchmarks SQLite WAL throughput on M4 Macs, and shares three field notes on offline conflict resolution.",
         );
+        let nl_body = "Welcome back to Systems Weekly Issue #48. This week we dive deep into three production stories from teams building local-first software that stays fast even when laptops spend hours offline.\n\n\
+            1. Local-first sync without central locks: A small engineering team replaced their pessimistic row-locking API with an append-only operation log backed by deterministic merge rules. Across forty thousand active desktop clients, tail sync latency dropped by sixty percent and support tickets about lost edits vanished completely.\n\n\
+            2. SQLite WAL throughput benchmarks on Apple Silicon: We measured sustained concurrent readers alongside batched background writers on M4 hardware with sixty-four kilobyte pages and memory-mapped I/O enabled, comparing checkpoint intervals under realistic mailbox hydration bursts.\n\n\
+            3. Three field notes on offline conflict resolution: Why showing per-paragraph diffs beats last-write-wins, how to design non-color conflict cues for accessibility, and why pinning test clocks catches flaky merge regressions before release.";
         let nl_page = make_custom_page(
             &nl_key,
             "Systems Weekly #48: Local-first sync at scale",
             "Systems Weekly",
             "digest@systemsweekly.example",
-            "Welcome back to Systems Weekly. This week we dive deep into local-first sync engines and SQLite WAL benchmarks.",
+            nl_body,
             now_ms,
             Some(nl_triage),
         );
@@ -3371,5 +3574,242 @@ mod tests {
         assert!(!is_summary(&rt.state.mail, &key, false));
         assert_eq!(toggle_mode(&rt.state.mail, &key, false), ViewMode::Summary);
         assert!(is_summary(&rt.state.mail, &key, false));
+    }
+
+    #[test]
+    fn reader_summary_suppression_rules_cover_signin_compression_long_multi_and_structured() {
+        let now_ms = 1_797_625_200_000_i64;
+
+        // 1. Sign-in / OTP single short message (Kestrel Bank code) -> hidden.
+        let otp_key = Key::new("acct-1", "conv-kestrel-otp");
+        let mut otp_triage = make_triage(
+            AplosJob::Update,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Single-use Kestrel Bank verification code 705218, expires in 10 minutes.",
+        );
+        otp_triage.summary.as_mut().unwrap().hero = Some(HeroFact::Code {
+            code: "705218".into(),
+            for_what: Some("Kestrel Bank".into()),
+            link: None,
+        });
+        let otp_page = make_custom_page(
+            &otp_key,
+            "Your Kestrel Bank verification code",
+            "Kestrel Bank",
+            "security@kestrelbank.example",
+            "Your Kestrel Bank verification code is 705218.\n\nIt expires in 10 minutes. Kestrel Bank will never call, text or email to ask you for this code.",
+            now_ms,
+            Some(otp_triage.clone()),
+        );
+        assert!(!should_show_reader_summary(&otp_page, &otp_triage));
+        let otp_mail = make_mail_with_page(ThreadReadMode::Smart, now_ms, &otp_key, otp_page);
+        assert!(eligible_triage(&otp_mail, &otp_key).is_none());
+        assert!(!can_toggle(&otp_mail, &otp_key));
+        assert!(!is_summary(&otp_mail, &otp_key, false));
+
+        // Magic sign-in link (even with long security boilerplate) -> hidden.
+        let magic_key = Key::new("acct-1", "conv-harbor-magic");
+        let magic_triage = make_triage(
+            AplosJob::Update,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Single-use sign-in link for Harbor, valid for 15 minutes.",
+        );
+        let verbose_magic_body = "Sign in to Harbor using the one-time magic link below. It expires in 15 minutes. ".to_owned()
+            + &"If you did not request this sign-in link you can safely ignore this automated message from our security team. ".repeat(10);
+        let magic_page = make_custom_page(
+            &magic_key,
+            "Sign in to Harbor",
+            "Harbor",
+            "no-reply@harbor.example",
+            &verbose_magic_body,
+            now_ms,
+            Some(magic_triage.clone()),
+        );
+        assert!(!should_show_reader_summary(&magic_page, &magic_triage));
+
+        // 2. Low-compression single message (> 110 words & > 550 chars, but verbose summary < 2.5x) -> hidden.
+        let low_key = Key::new("acct-1", "conv-low-compression");
+        let body_620 = "Our quarterly infrastructure retrospective highlighted five concrete lessons from moving search indexing to a local SQLite FTS5 worker pool. \
+            First, batching writes in groups of fifty reduced disk fsync stalls by more than half across older spinning and SATA drives. \
+            Second, keeping attachment hydration completely separate from header sync prevented large PDF downloads from starving inbox list updates. \
+            Third, pinning virtual clocks inside integration fixtures eliminated every intermittent failure we saw on CI runners last month. \
+            Fourth, bounding per-frame text shaping caches cut memory usage in split view. \
+            Finally, exposing plain metrics in debug logs made regressions easy to diagnose quickly.";
+        assert!(body_620.split_whitespace().count() > READER_SUMMARY_MIN_WORDS - 10);
+        let body_long = format!("{body_620} Next week we will publish the updated benchmark script and share memory profiles from all three desktop platforms.");
+        assert!(body_long.split_whitespace().count() > READER_SUMMARY_MIN_WORDS);
+        assert!(body_long.chars().count() > READER_SUMMARY_MIN_CHARS);
+
+        // Verbose summary (~350 chars for ~780-char body -> 2.2x < 2.5x) -> suppressed!
+        let verbose_lead = "The quarterly infrastructure retrospective covered five lessons from moving search indexing to a local SQLite FTS5 worker pool: batching writes cut fsync stalls in half, separating attachment hydration unblocked inbox list updates, pinning clocks fixed flaky CI tests, bounding shaping caches cut memory usage, and debug metrics eased diagnosis.";
+        assert!(body_long.chars().count() * 2 < verbose_lead.chars().count() * 5);
+        let low_triage = make_triage(
+            AplosJob::Update,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            verbose_lead,
+        );
+        let low_page = make_custom_page(
+            &low_key,
+            "Q4 Infrastructure Retrospective",
+            "Priya Raman",
+            "priya@fieldnote.example",
+            &body_long,
+            now_ms,
+            Some(low_triage.clone()),
+        );
+        assert!(!should_show_reader_summary(&low_page, &low_triage));
+
+        // 3. Same long single message with concise high-compression summary (~110 chars -> > 6x) -> shown!
+        let concise_lead = "Q4 infra retro: SQLite FTS5 batching halved fsync stalls, isolated attachment hydration, and pinned CI clocks.";
+        assert!(body_long.chars().count() * 2 >= concise_lead.chars().count() * 5);
+        let high_triage = make_triage(
+            AplosJob::Update,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            concise_lead,
+        );
+        let high_page = make_custom_page(
+            &low_key,
+            "Q4 Infrastructure Retrospective",
+            "Priya Raman",
+            "priya@fieldnote.example",
+            &body_long,
+            now_ms,
+            Some(high_triage.clone()),
+        );
+        assert!(should_show_reader_summary(&high_page, &high_triage));
+
+        // 4. Multi-message thread (even when each message is short) -> shown!
+        let multi_key = Key::new("acct-1", "conv-multi-short");
+        let multi_triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Priya needs final sign-off on Option B ($4,800/mo cap) by 5 PM today.",
+        );
+        let mut multi_page = make_custom_page(
+            &multi_key,
+            "Q3 Cloud & AI Budget",
+            "David Park",
+            "david@fieldnote.example",
+            "Option B caps monthly spend at $4,800/mo.",
+            now_ms - 3_600_000,
+            Some(multi_triage.clone()),
+        );
+        let mut msg2 = multi_page.messages[0].clone();
+        msg2.header.id = "m-2".into();
+        msg2.header.from.name = "Priya Raman".into();
+        msg2.header.text = Some("Can you sign off on Option B before 5 PM?".into());
+        multi_page.messages.push(msg2);
+        multi_page.total = 2;
+        assert!(should_show_reader_summary(&multi_page, &multi_triage));
+
+        // 5. Short single message WITH structured extracted facts -> shown!
+        // 5a. Unpaid invoice hero (Stratus Cloud style, 46 words)
+        let inv_key = Key::new("acct-1", "conv-stratus-structured");
+        let mut inv_triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Unpaid December cloud bill #INV-2026-0941 from Stratus Cloud ($2,480 compute + $940 S3).",
+        );
+        inv_triage.row.due_date_ms = Some(now_ms + 3 * 86_400_000);
+        inv_triage.row.due_date_only = true;
+        inv_triage.summary.as_mut().unwrap().hero = Some(HeroFact::Total {
+            kind: HeroTotalKind::Invoice,
+            amount: "$3,420.00".into(),
+            due: Some(inbox_api::HeroWall { ms: now_ms + 3 * 86_400_000, date_only: true }),
+            reference: Some("INV-2026-0941".into()),
+            link: Some("https://pay.stratuscloud.example/inv/2026-0941".into()),
+        });
+        let inv_page = make_custom_page(
+            &inv_key,
+            "Unpaid invoice #INV-2026-0941 from Stratus Cloud ($3,420.00)",
+            "Stratus Cloud Billing",
+            "billing@stratuscloud.example",
+            "Hi Jordan,\n\nInvoice #INV-2026-0941 from Stratus Cloud is ready for payment.\n\nAmount due: $3,420.00\nDue date: Dec 21, 2026",
+            now_ms,
+            Some(inv_triage.clone()),
+        );
+        assert!(should_show_reader_summary(&inv_page, &inv_triage));
+
+        // 5b. Explicit deadline (`due_date_ms`) without hero
+        let due_key = Key::new("acct-1", "conv-due-deadline");
+        let mut due_triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Priya asks for Q1 sync goals by Thursday.",
+        );
+        due_triage.row.due_date_ms = Some(now_ms + 2 * 86_400_000);
+        let due_page = make_custom_page(
+            &due_key,
+            "Q1 planning doc",
+            "Priya Raman",
+            "priya@fieldnote.example",
+            "Could you fill in the sync goals by Thursday?",
+            now_ms,
+            Some(due_triage.clone()),
+        );
+        assert!(should_show_reader_summary(&due_page, &due_triage));
+
+        // 5c. Calendar RSVP invite
+        let rsvp_key = Key::new("acct-1", "conv-calendar-rsvp");
+        let rsvp_triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Priya scheduled Conflict viewer design review in Room 2.",
+        );
+        let mut rsvp_page = make_custom_page(
+            &rsvp_key,
+            "Conflict viewer design review",
+            "Priya Raman",
+            "priya@fieldnote.example",
+            "Booking an hour to review the three conflict viewer options.",
+            now_ms,
+            Some(rsvp_triage.clone()),
+        );
+        rsvp_page.messages[0].header.invite = Some(inbox_api::mail::Invitation {
+            title: "Conflict viewer design review".into(),
+            start: now_ms + 86_400_000,
+            end: now_ms + 86_400_000 + 3_600_000,
+            location: "Room 2".into(),
+        });
+        assert!(should_show_reader_summary(&rsvp_page, &rsvp_triage));
+
+        // 5d. Impostor warning ALWAYS suppresses AI summary (security guard: dedicated impostor banner leads).
+        let mut imp_page = inv_page.clone();
+        imp_page.messages[0].impostor = Some(inbox_api::Impostor::Lookalike {
+            domain: "p0stbox.example".into(),
+            like: "postbox.example".into(),
+        });
+        assert!(!should_show_reader_summary(&imp_page, &inv_triage));
+
+        // 6. Short reply carrying huge quoted history is measured on cleaned (unquoted) text -> hidden!
+        let quoted_key = Key::new("acct-1", "conv-short-reply-with-quote");
+        let quoted_triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Optional,
+            "Sam says sounds good for 3pm.",
+        );
+        let quoted_body = format!(
+            "Sounds good for 3pm!\n\nOn Tue, 15 Dec 2026 at 10:00, Jordan wrote:\n{}",
+            "> This is a long quoted message line from earlier in the chain.\n".repeat(20)
+        );
+        let quoted_page = make_custom_page(
+            &quoted_key,
+            "Re: Sync",
+            "Sam",
+            "sam@example.com",
+            &quoted_body,
+            now_ms,
+            Some(quoted_triage.clone()),
+        );
+        assert!(!should_show_reader_summary(&quoted_page, &quoted_triage));
     }
 }
