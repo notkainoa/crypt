@@ -20,8 +20,8 @@ const REPLY_ALL_HERE: &[Hotkey] = &[Hotkey::plain(Key::Enter), ch('a')];
 const FORWARD: &[Hotkey] = &[ch('f')];
 /// Draft with OpenCode (write.rs), in the reader and the composer alike.
 const WRITE: &[Hotkey] = &[Hotkey::primary(Key::Char('j'))];
-/// Reply chips (mail/chips.rs): one key each, in order.
-const CHIPS: [&[Hotkey]; 3] = [&[ch('1')], &[ch('2')], &[ch('3')]];
+/// Reply chips (parts/chips.rs): one key each for the two inline pills, in order.
+const CHIPS: [&[Hotkey]; 2] = [&[ch('1')], &[ch('2')]];
 const NEW_MESSAGE: &[Hotkey] = &[ch('c')];
 const SEND: &[Hotkey] = &[Hotkey::primary(Key::Enter)];
 const SEND_DONE: &[Hotkey] = &[Hotkey { key: Key::Enter, shift: true, primary: true }];

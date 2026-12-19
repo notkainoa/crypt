@@ -1,7 +1,9 @@
 //! Contextual bottom AI actions & reply chips mounted in the reader's unified bottom action row
-//! (and exported via `line` for `parts/suggested_actions.rs`): renders `0..=4` deduplicated
-//! `triage.reader_actions` followed by `1..=3` `triage.quick_replies` (falling back to
-//! `mail.chips()` when no triage quick replies exist), routing all non-legacy AI actions through
+//! (and exported via `line` for `parts/suggested_actions.rs`): collects deduplicated
+//! `triage.reader_actions` followed by `triage.quick_replies` (falling back to `mail.chips()` when
+//! no triage quick replies exist), renders strictly `0..=2` inline pills (`MAX_INLINE_PILLS`) with
+//! keycap hints `"1"` / `"2"`, and moves any additional suggestions into a compact `30×30pt` down-
+//! chevron (`⌄`) native Rune overflow menu. All non-legacy AI actions route through
 //! `Event::RunAiAction` so URL verification, domain mismatch checks, and execution bookkeeping
 //! stay unified.
 
@@ -12,7 +14,7 @@ use inbox_api::{
     ActionEmphasis, ActionKind, ConfirmationPolicy, HeroFact, Key, MAX_QUICK_REPLIES,
     MAX_READER_ACTIONS, SuggestedAction,
 };
-use rune::{El, Transition, Tx, icon, row, text};
+use rune::{El, PopupItem, PopupMenu, Transition, Tx, icon, row, text};
 use rune_kit::Kit;
 
 use crate::host::Host;
@@ -22,8 +24,16 @@ use crate::parts::glance;
 use crate::parts::{keycap, tooltip};
 use crate::theme::{self, ty, weight};
 
-/// The keys that pick the first three bottom suggestions, in order.
-pub const KEYS: [&str; 3] = ["1", "2", "3"];
+/// Maximum number of suggested action / quick-reply pills shown inline on the left side of the
+/// reader's bottom action bar. Additional suggestions move into the compact chevron overflow menu.
+pub const MAX_INLINE_PILLS: usize = 2;
+
+/// The keys that pick the first two inline bottom suggestions, in order.
+pub const KEYS: [&str; MAX_INLINE_PILLS] = ["1", "2"];
+
+/// Element key for the compact chevron overflow button (`items.len() > MAX_INLINE_PILLS`),
+/// also used as the anchor key for its native Rune `PopupMenu`.
+pub const MORE_BUTTON_KEY: &str = "reply-chips-more";
 
 thread_local! {
     /// Action ids executed locally in this session, keyed by `(key_str, action_id)` so actions on
@@ -449,6 +459,79 @@ fn action_icon(kind: ActionKind) -> Option<&'static rune::Icon> {
     })
 }
 
+/// SF Symbol name for an overflow `PopupItem` on macOS (gracefully omitted on platforms without
+/// SF Symbols). Mirrors `action_icon` and adds symbols for the remaining action kinds.
+fn action_symbol(kind: ActionKind) -> Option<&'static str> {
+    Some(match kind {
+        ActionKind::QuickReply => "arrowshape.turn.up.left",
+        ActionKind::AiDraftReply => "square.and.pencil",
+        ActionKind::ReplyAll => "arrowshape.turn.up.left.2",
+        ActionKind::Archive => "archivebox",
+        ActionKind::Snooze | ActionKind::FollowUp => "clock",
+        ActionKind::OpenLink | ActionKind::ReviewDoc => "arrow.up.right.square",
+        ActionKind::TrackPackage => "shippingbox",
+        ActionKind::PayInvoice => "creditcard",
+        ActionKind::RsvpAccept => "checkmark.circle",
+        ActionKind::RsvpDecline => "xmark.circle",
+        ActionKind::RsvpMaybe => "questionmark.circle",
+        ActionKind::AddToCalendar => "calendar",
+        ActionKind::Unsubscribe => "envelope.badge",
+        ActionKind::CopyCode => "doc.on.doc",
+        ActionKind::ViewAttachment => "paperclip",
+        ActionKind::AllowSender => "checkmark.circle",
+        ActionKind::BlockSender => "nosign",
+        ActionKind::MoveBucket => "folder",
+        ActionKind::Unknown => return None,
+    })
+}
+
+fn build_overflow_menu(overflow: &[RailItem]) -> PopupMenu {
+    let mut menu = PopupMenu::new();
+    let mut saw_action = false;
+    let mut separated = false;
+    for (idx, item) in overflow.iter().enumerate() {
+        let is_reply = item.action.kind == ActionKind::QuickReply;
+        if is_reply && saw_action && !separated {
+            menu = menu.separator();
+            separated = true;
+        } else if !is_reply {
+            saw_action = true;
+        }
+        let mut entry = PopupItem::new(format!("overflow-{idx}"), item.action.label.clone());
+        if let Some(sym) = action_symbol(item.action.kind) {
+            entry = entry.symbol(sym);
+        }
+        menu = menu.item(entry);
+    }
+    menu
+}
+
+/// Opens the native Rune overflow menu anchored to `MORE_BUTTON_KEY` listing `items[2..]`.
+/// Clicking any entry executes `dispatch_rail_item` (`Event::RunAiAction` / `Event::Chip`) with
+/// all existing safety, double-click, and RSVP guards. Dismissing (outside click / `Esc`) is a
+/// clean no-op.
+fn open_overflow_menu<S: Host>(mail: &Mail, tx: &mut Tx) {
+    let Some((key, items)) = visible_items(mail) else {
+        return;
+    };
+    if items.len() <= MAX_INLINE_PILLS {
+        return;
+    }
+    let overflow: Vec<RailItem> = items.into_iter().skip(MAX_INLINE_PILLS).collect();
+    let menu = build_overflow_menu(&overflow);
+    tx.popup_menu(menu, MORE_BUTTON_KEY, move |s: &mut S, picked, tx| {
+        let Some(id) = picked else {
+            return;
+        };
+        let Some(idx) = id.strip_prefix("overflow-").and_then(|n| n.parse::<usize>().ok()) else {
+            return;
+        };
+        if let Some(item) = overflow.get(idx) {
+            dispatch_rail_item(s, &key, item, tx);
+        }
+    });
+}
+
 fn dispatch_rail_item<S: Host>(s: &mut S, key: &Key, item: &RailItem, tx: &mut Tx) {
     if let Some(idx) = item.legacy_chip_idx {
         s.send(Event::Chip(idx), tx);
@@ -482,7 +565,7 @@ fn dispatch_rail_item<S: Host>(s: &mut S, key: &Key, item: &RailItem, tx: &mut T
     );
 }
 
-/// Whether plain `1`/`2`/`3` keyboard shortcuts currently belong to the reader's bottom
+/// Whether plain `1`/`2` keyboard shortcuts currently belong to the reader's bottom
 /// suggestion rail: Zen mode with an open thread (`!split_on()`), or Split view when the reader
 /// pane holds focus (`Focus::Reader`).
 pub fn reader_shortcuts_active(mail: &Mail) -> bool {
@@ -494,13 +577,14 @@ pub fn reader_shortcuts_active(mail: &Mail) -> bool {
     }
 }
 
-/// Resolves the open thread key and currently visible bottom rail items using the exact same
-/// `Reply::Closed`, `open_key`, `in_summary`, and `can_reply` rules as `buttons()`.
+/// Resolves the shown thread key (open reader or Split view preview) and currently visible bottom
+/// rail items using the exact same `Reply::Closed`, `shown_key`, `in_summary`, and `can_reply`
+/// rules as `buttons()`.
 pub fn visible_items(mail: &Mail) -> Option<(Key, Vec<RailItem>)> {
     if *mail.reply() != Reply::Closed {
         return None;
     }
-    let key = mail.open_key()?.clone();
+    let key = mail.shown_key()?.clone();
     let in_summary = crate::parts::thread::summary::is_summary(mail, &key, false);
     let can_reply = mail.directory().rights(&key.account).reply;
     let items = collect_rail_items(mail, &key, in_summary, can_reply);
@@ -528,18 +612,22 @@ pub fn trigger_shortcut<S: Host>(s: &mut S, idx: usize, tx: &mut Tx) -> bool {
     true
 }
 
-/// Builds the contextual AI action & quick-reply pill buttons for the unified bottom action bar.
+/// Builds the contextual AI action & quick-reply pill buttons for the unified bottom action bar,
+/// capped strictly to `0..=2` inline pills (`MAX_INLINE_PILLS`) plus a compact `30×30pt` down-
+/// chevron (`⌄`) overflow menu button whenever `items.len() > MAX_INLINE_PILLS`.
 /// Returns an empty `Vec` when nothing is offered or the inline composer is open.
 pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
     let Some((key, items)) = visible_items(mail) else {
         return Vec::new();
     };
+    let total_items = items.len();
+    let has_overflow = total_items > MAX_INLINE_PILLS;
     let show_hints = reader_shortcuts_active(mail);
     let i = theme::ink(k.dark);
     let chip_max_w = (crate::parts::thread::pane() - 180.0).clamp(160.0, 260.0);
-    let mut out = Vec::with_capacity(items.len());
+    let mut out = Vec::with_capacity(total_items.min(MAX_INLINE_PILLS) + usize::from(has_overflow));
 
-    for (n, item) in items.into_iter().enumerate() {
+    for (n, item) in items.into_iter().take(MAX_INLINE_PILLS).enumerate() {
         let a = &item.action;
         let btn_key = format!("reply-chip-{n}");
         let tip_text = a.detail.as_deref().unwrap_or(&a.label);
@@ -618,6 +706,43 @@ pub fn buttons<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
         });
         out.push(k.interactive(theme::craft::press(b)));
     }
+
+    if has_overflow {
+        let more_count = total_items - MAX_INLINE_PILLS;
+        let spoken = if more_count == 1 {
+            "1 more suggestion".to_owned()
+        } else {
+            format!("{more_count} more suggestions")
+        };
+        let more_btn = row()
+            .key(MORE_BUTTON_KEY)
+            .role("button")
+            .label(spoken)
+            .help(tooltip::unless_touch("More suggestions".to_owned()))
+            .help_above()
+            .size(30.0, 30.0)
+            .center()
+            .radius(theme::craft::KEY)
+            .border(1.0, i.rule)
+            .hover(i.hover)
+            .press(i.pressed)
+            .hover_group()
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(
+                icon(&icons::CHEVRON_DOWN, 14.0)
+                    .color(i.muted)
+                    .group_color(i.text)
+                    .a11y_hidden(),
+            )
+            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                open_overflow_menu::<S>(s.mail(), tx);
+            });
+        out.push(k.interactive(theme::craft::press(more_btn)));
+    }
+
     out
 }
 
@@ -1172,7 +1297,8 @@ mod tests {
             ["act-pay", "qr-1", "qr-2"]
         );
 
-        // Command table stays aligned with visible_items for 1/2/3 shortcuts.
+        // Command table stays aligned with the 2 inline pills (`1`/`2`); overflow items (`2..`)
+        // stay searchable in ⌘K without a `"3"` shortcut key.
         assert_eq!(
             mail.event_for_key(inbox_core::Hotkey::plain(inbox_core::Key::Char('1'))),
             Some(Event::RunAiAction { key: key.clone(), action: pay.clone() })
@@ -1183,7 +1309,17 @@ mod tests {
         );
         assert_eq!(
             mail.event_for_key(inbox_core::Hotkey::plain(inbox_core::Key::Char('3'))),
-            Some(Event::RunAiAction { key: key.clone(), action: qr2.clone() })
+            None
+        );
+        let overflow_cmd = mail
+            .commands()
+            .into_iter()
+            .find(|c| c.label == "Long lunch")
+            .expect("overflow suggestion should still appear in command palette");
+        assert!(overflow_cmd.keys.is_empty(), "overflow suggestion must not bind a keycap");
+        assert_eq!(
+            overflow_cmd.event,
+            Event::RunAiAction { key: key.clone(), action: qr2.clone() }
         );
 
         let mut host = ChipTestHost { mail, sent: Vec::new() };
@@ -1191,7 +1327,7 @@ mod tests {
 
         assert!(trigger_shortcut(&mut host, 0, &mut tx));
         assert!(trigger_shortcut(&mut host, 1, &mut tx));
-        assert!(trigger_shortcut(&mut host, 2, &mut tx));
+        assert!(!trigger_shortcut(&mut host, 2, &mut tx));
         assert!(!trigger_shortcut(&mut host, 3, &mut tx));
 
         assert_eq!(
@@ -1199,9 +1335,190 @@ mod tests {
             vec![
                 Event::RunAiAction { key: key.clone(), action: pay },
                 Event::RunAiAction { key: key.clone(), action: qr1 },
-                Event::RunAiAction { key: key.clone(), action: qr2 },
             ]
         );
+    }
+
+    fn chips_runtime_view(host: &ChipTestHost, cx: &mut rune::Cx<ChipTestHost>) -> El {
+        let k = Kit::neutral(cx.env().system_dark);
+        let inner = line::<ChipTestHost>(&k, &host.mail).unwrap_or_else(|| rune::el().key("empty"));
+        rune::col().key("root").w_full().px(16.0).py(16.0).child(inner)
+    }
+
+    fn click_key(rt: &mut rune::Runtime<ChipTestHost>, key_suffix: &str) -> [f32; 4] {
+        rt.frame(0.1);
+        let node = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.path.ends_with(key_suffix))
+            .unwrap_or_else(|| panic!("expected element ending with `{key_suffix}`"));
+        let r = node.rect;
+        let cx = r[0] + r[2] * 0.5;
+        let cy = r[1] + r[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.1);
+        r
+    }
+
+    #[test]
+    fn inline_pills_cap_at_two_and_hide_chevron_for_zero_one_two_items() {
+        for count in 0..=2usize {
+            let key = Key::new("acct-cap", format!("thread-cap-{count}"));
+            let mut triage = inbox_api::ThreadTriage::default();
+            triage.quick_replies = (0..count)
+                .map(|i| {
+                    let mut qr = SuggestedAction::new(
+                        format!("qr-{count}-{i}"),
+                        ActionKind::QuickReply,
+                        ActionSlot::QuickReply,
+                        format!("Reply {i}"),
+                    );
+                    qr.draft_body = Some(format!("Body {i}"));
+                    qr
+                })
+                .collect();
+
+            let host = ChipTestHost {
+                mail: make_test_mail(&key, triage),
+                sent: Vec::new(),
+            };
+            let mut rt = rune::Runtime::new(
+                host,
+                chips_runtime_view,
+                (760.0, 200.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.1);
+
+            let paths: Vec<String> = rt.elements().into_iter().map(|n| n.path).collect();
+            for i in 0..count {
+                let expected = format!("reply-chip-{i}");
+                assert!(
+                    paths.iter().any(|p| p.ends_with(&expected)),
+                    "count={count}: expected `{expected}` in {paths:?}"
+                );
+            }
+            assert!(
+                !paths.iter().any(|p| p.ends_with(&format!("reply-chip-{count}"))),
+                "count={count}: unexpected extra pill"
+            );
+            assert!(
+                !paths.iter().any(|p| p.ends_with(MORE_BUTTON_KEY)),
+                "count={count}: must not render overflow chevron when items <= 2"
+            );
+        }
+    }
+
+    #[test]
+    fn overflow_chevron_opens_native_menu_and_dispatches_overflow_actions() {
+        let key = Key::new("acct-overflow", "thread-overflow-1");
+        let mut triage = inbox_api::ThreadTriage::default();
+        let mut pay = SuggestedAction::new("ov-pay", ActionKind::PayInvoice, ActionSlot::ReaderAction, "Pay $42");
+        pay.url = Some("https://checkout.stripe.com/c/pay/cs_ov_1".into());
+        let mut open = SuggestedAction::new("ov-open", ActionKind::OpenLink, ActionSlot::ReaderAction, "Open invoice");
+        open.url = Some("https://billing.example.com/inv/42".into());
+        let mut rsvp_yes = SuggestedAction::new("ov-rsvp-yes", ActionKind::RsvpAccept, ActionSlot::ReaderAction, "Accept");
+        rsvp_yes.detail = Some("Accept calendar invite".into());
+        let mut qr1 = SuggestedAction::new("ov-qr-1", ActionKind::QuickReply, ActionSlot::QuickReply, "Thanks, paid!");
+        qr1.draft_body = Some("Thanks, just paid this.".into());
+        triage.reader_actions = vec![pay.clone(), open.clone(), rsvp_yes.clone()];
+        triage.quick_replies = vec![qr1.clone()];
+
+        let host = ChipTestHost {
+            mail: make_test_mail(&key, triage),
+            sent: Vec::new(),
+        };
+        let mut rt = rune::Runtime::new(
+            host,
+            chips_runtime_view,
+            (760.0, 200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.1);
+
+        let paths: Vec<String> = rt.elements().into_iter().map(|n| n.path).collect();
+        assert!(paths.iter().any(|p| p.ends_with("reply-chip-0")));
+        assert!(paths.iter().any(|p| p.ends_with("reply-chip-1")));
+        assert!(!paths.iter().any(|p| p.ends_with("reply-chip-2")), "3rd item must be in overflow menu, not inline");
+        assert!(!paths.iter().any(|p| p.ends_with("reply-chip-3")), "4th item must be in overflow menu, not inline");
+        assert!(paths.iter().any(|p| p.ends_with(MORE_BUTTON_KEY)), "chevron overflow button must render when items > 2");
+
+        // Shortcut index 2 must NOT trigger hidden overflow item.
+        {
+            let mut tx = rune::Tx::default();
+            assert!(!trigger_shortcut(&mut rt.state, 2, &mut tx));
+            assert!(rt.state.sent.is_empty());
+        }
+
+        // Clicking chevron opens native Rune PopupMenu sized 30x30 and listing items[2..].
+        let chev_rect = click_key(&mut rt, MORE_BUTTON_KEY);
+        assert!((chev_rect[2] - 30.0).abs() < 0.5, "chevron width should be 30pt, got {}", chev_rect[2]);
+        assert!((chev_rect[3] - 30.0).abs() < 0.5, "chevron height should be 30pt, got {}", chev_rect[3]);
+
+        let menu = rt.popup_menu().expect("clicking chevron should open native PopupMenu").clone();
+        assert_eq!(menu.find("overflow-0").map(|i| i.title()), Some("Accept"));
+        assert_eq!(menu.find("overflow-1").map(|i| i.title()), Some("Thanks, paid!"));
+        assert!(menu.find("overflow-2").is_none());
+
+        // Dismissing menu (outside click / Esc) leaves sent events untouched.
+        rt.resolve_popup(None).expect("dismiss should succeed");
+        assert!(rt.popup_menu().is_none());
+        assert!(rt.state.sent.is_empty());
+
+        // Re-opening and picking overflow-1 dispatches the exact QuickReply action.
+        click_key(&mut rt, MORE_BUTTON_KEY);
+        rt.resolve_popup(Some("overflow-1")).expect("picking overflow-1 should succeed");
+        assert_eq!(
+            rt.state.sent,
+            vec![Event::RunAiAction { key: key.clone(), action: qr1 }]
+        );
+        rt.state.sent.clear();
+
+        // Re-opening and picking overflow-0 (`RsvpAccept`) dispatches RunAiAction and triggers RSVP local guard.
+        click_key(&mut rt, MORE_BUTTON_KEY);
+        rt.resolve_popup(Some("overflow-0")).expect("picking overflow-0 should succeed");
+        assert_eq!(
+            rt.state.sent,
+            vec![Event::RunAiAction { key: key.clone(), action: rsvp_yes }]
+        );
+        assert!(is_local_rsvp_done(&key));
+        // After RSVP is locally executed, only 3 items remain (`pay`, `open`, `qr1`), so `qr1` is now overflow-0.
+        rt.frame(0.1);
+        click_key(&mut rt, MORE_BUTTON_KEY);
+        let menu_after = rt.popup_menu().expect("chevron should still open for remaining 3rd item");
+        assert_eq!(menu_after.find("overflow-0").map(|i| i.title()), Some("Thanks, paid!"));
+        assert!(menu_after.find("overflow-1").is_none());
+        rt.resolve_popup(None).unwrap();
+    }
+
+    #[test]
+    fn overflow_menu_dispatches_legacy_chip_index_cleanly() {
+        let key = Key::new("acct-ov-legacy", "thread-ov-legacy-1");
+        let mut mail = make_test_mail(&key, inbox_api::ThreadTriage::default());
+        assert_eq!(mail.chips_to_ask(), Some(key.clone()));
+        mail.chips_asked(Some(99));
+        mail.chips_answer(
+            99,
+            "msg-1",
+            vec!["Sounds great".into(), "Can we do Tuesday?".into(), "Let me check".into()],
+        );
+
+        let host = ChipTestHost { mail, sent: Vec::new() };
+        let mut rt = rune::Runtime::new(
+            host,
+            chips_runtime_view,
+            (760.0, 200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.1);
+
+        click_key(&mut rt, MORE_BUTTON_KEY);
+        let menu = rt.popup_menu().expect("3 legacy chips should open overflow menu");
+        assert_eq!(menu.find("overflow-0").map(|i| i.title()), Some("Let me check"));
+        rt.resolve_popup(Some("overflow-0")).expect("picking legacy chip should succeed");
+        assert_eq!(rt.state.sent, vec![Event::Chip(2)]);
     }
 
     #[test]
