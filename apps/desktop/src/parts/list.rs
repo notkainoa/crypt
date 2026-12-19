@@ -2003,4 +2003,129 @@ mod tests {
         rt.frame(1.0 / 120.0);
         assert!(!rt.state.collapsed.contains(&dec), "clicking collapsed December header must expand it again");
     }
+
+    #[test]
+    fn rune_runtime_sticky_do_now_above_today_zero_jump_and_push_off() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            let k = Kit::neutral(true);
+            let i = theme::ink(true);
+            let col_y = rune::memo::layout_with("list-column", |r| r[1]);
+            let do_now_top = col_y.and_then(|cy| rune::memo::layout_with("h-do-now", held_row_top).map(|y| (y - cy).max(0.0)));
+            let today_top = col_y.and_then(|cy| rune::memo::layout_with("h-today", held_row_top).map(|y| (y - cy).max(0.0)));
+            let yest_top = col_y.and_then(|cy| rune::memo::layout_with("h-yesterday", held_row_top).map(|y| (y - cy).max(0.0)));
+            let rows_end = col_y.and_then(|cy| rune::memo::layout_with("rows", |r| r[1] + r[3]).map(|y| y - cy));
+
+            let mut held = Vec::new();
+            if let (Some(t0), Some(t1), Some(t2), Some(end)) = (do_now_top, today_top, yest_top, rows_end) {
+                let make_band = |key: &'static str, label: &str| {
+                    let fade = rune::el()
+                        .pin(Some(0.0), Some(HELD_HEIGHT), Some(0.0), None)
+                        .h(HELD_FADE_HEIGHT)
+                        .gradient(i.page, i.page.alpha(0.0))
+                        .inert()
+                        .stuck_reveal(HELD_FADE_REVEAL);
+                    col()
+                        .key(key)
+                        .w_full()
+                        .h(HELD_HEIGHT)
+                        .pt(HELD_CROWN)
+                        .fill(i.page)
+                        .transition(rune::Transition::none())
+                        .sticky_top(0.0)
+                        .child(column::held_heading(&k, label))
+                        .child(fade)
+                };
+                held.push(
+                    col()
+                        .key("held-do-now")
+                        .pin(Some(0.0), Some(t0), Some(0.0), None)
+                        .h(t1 - t0)
+                        .transition(rune::Transition::none())
+                        .instant_changes()
+                        .child(make_band("band-do-now", crate::mail::do_now::HEADING_LABEL)),
+                );
+                held.push(
+                    col()
+                        .key("held-today")
+                        .pin(Some(0.0), Some(t1), Some(0.0), None)
+                        .h(t2 - t1)
+                        .transition(rune::Transition::none())
+                        .instant_changes()
+                        .child(make_band("band-today", "Today")),
+                );
+                held.push(
+                    col()
+                        .key("held-yesterday")
+                        .pin(Some(0.0), Some(t2), Some(0.0), None)
+                        .h(end - t2)
+                        .transition(rune::Transition::none())
+                        .instant_changes()
+                        .child(make_band("band-yesterday", "Yesterday")),
+                );
+            }
+
+            let mut rows = col().key("rows").w_full();
+            rows = rows.child(column::header_row(&k, crate::mail::do_now::HEADING_LABEL, true, Density::Default).key("h-do-now"));
+            for idx in 0..3 {
+                rows = rows.child(rune::el().key(format!("dn-{idx}")).w_full().h(56.0));
+            }
+            rows = rows.child(column::header_row(&k, "Today", false, Density::Default).key("h-today"));
+            for idx in 0..6 {
+                rows = rows.child(rune::el().key(format!("t-{idx}")).w_full().h(56.0));
+            }
+            rows = rows.child(column::header_row(&k, "Yesterday", false, Density::Default).key("h-yesterday"));
+            for idx in 0..8 {
+                rows = rows.child(rune::el().key(format!("y-{idx}")).w_full().h(56.0));
+            }
+
+            let content = col().key("list-column").w_full().pt(LIST_TOP_PAD).child(rows).children(held);
+            col()
+                .key("scroll")
+                .size(400.0, 320.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(content)
+        }
+
+        let mut rt = Runtime::new((), view, (400.0, 320.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 120.0);
+
+        let dn0 = find(&rt, "band-do-now");
+        let today0 = find(&rt, "band-today");
+        assert!((dn0.rect[1] - 0.0).abs() < 1e-3, "Do now must rest at y=0.0 at scroll_y=0: {:?}", dn0.rect);
+        assert!((dn0.rect[3] - HELD_HEIGHT).abs() < 1e-3, "Do now band height must equal HELD_HEIGHT: {:?}", dn0.rect);
+        assert_eq!(dn0.stuck, 0.0);
+
+        let today_initial_y = today0.rect[1];
+        // Initial scroll through the crown zone: Do now must NOT jump by even 0.001pt.
+        for delta in [1.0f32, 2.0, 4.0, 10.0] {
+            rt.wheel(200.0, 160.0, -delta);
+            rt.frame(1.0 / 120.0);
+            let dn = find(&rt, "band-do-now");
+            assert!((dn.rect[1] - 0.0).abs() < 1e-3, "Do now jumped during initial scroll: {:?}", dn.rect);
+        }
+
+        // Mid push-off (Today at y = 14.0): Do now pushed 1:1 to 14 - HELD_HEIGHT = -20.0.
+        let target_mid = today_initial_y - 14.0;
+        rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, target_mid));
+        rt.frame(1.0 / 120.0);
+        let dn_mid = find(&rt, "band-do-now");
+        let today_mid = find(&rt, "band-today");
+        assert!((today_mid.rect[1] - 14.0).abs() < 1e-2, "Today at 14.0: {:?}", today_mid.rect);
+        assert!((dn_mid.rect[1] - (14.0 - HELD_HEIGHT)).abs() < 1e-2, "Do now pushed 1:1: {:?}", dn_mid.rect);
+        assert!(((dn_mid.rect[1] + HELD_HEIGHT) - today_mid.rect[1]).abs() < 1e-2, "zero gap/overlap between Do now and Today");
+
+        // Exact handoff boundary: Do now exits at -HELD_HEIGHT, Today locks at 0.0.
+        rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, today_initial_y));
+        rt.frame(1.0 / 120.0);
+        assert!((find(&rt, "band-do-now").rect[1] - (-HELD_HEIGHT)).abs() < 1e-2);
+        assert!((find(&rt, "band-today").rect[1] - 0.0).abs() < 1e-2);
+
+        // Reverse back to scroll_y = 0.0: Do now returns cleanly to y = 0.0.
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 0.0));
+        rt.frame(1.0 / 120.0);
+        let dn_back = find(&rt, "band-do-now");
+        assert!((dn_back.rect[1] - 0.0).abs() < 1e-3);
+        assert_eq!(dn_back.stuck, 0.0);
+    }
 }

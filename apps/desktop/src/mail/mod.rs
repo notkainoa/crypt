@@ -45,6 +45,7 @@ pub mod ai_state;
 pub mod ai_ergonomics;
 pub mod chat_citations;
 pub mod command_registry;
+pub mod do_now;
 pub mod newsletters;
 pub mod receipts_view;
 pub mod unified_chat;
@@ -1357,6 +1358,9 @@ pub struct List {
     batch: Option<std::collections::HashSet<Key>>,
     /// How many rows the engine's list has: what a page is checked against.
     engine_rows: usize,
+    /// Net change in local heading rows relative to the engine's list (e.g. `+1` when `Do now` is
+    /// inserted above `Today`, minus any date headings pruned when all their rows moved to `Do now`).
+    heading_delta: isize,
     /// Rows the person took out here that the engine's list still has (all inside the held
     /// rows): a row after the held ones is this many further on in the engine's list.
     removed: std::collections::HashSet<Key>,
@@ -1474,6 +1478,7 @@ impl List {
             index: HashMap::new(),
             batch: None,
             engine_rows: total,
+            heading_delta: 0,
             removed: std::collections::HashSet::new(),
             gone: (0, 0),
             ordinals: Vec::new(),
@@ -1541,15 +1546,24 @@ impl List {
     }
 
     /// Where row `i` (here) is in the engine's list: rows after the held ones are `removed`
-    /// further on.
+    /// further on, adjusted for any local heading rows inserted/pruned (`heading_delta`).
     fn engine_index(&self, i: usize) -> usize {
-        if i >= self.end() { i + self.removed.len() } else { i }
+        if i >= self.end() {
+            (i as isize + self.removed.len() as isize - self.heading_delta).max(0) as usize
+        } else {
+            i
+        }
     }
 
     /// The row here for the engine's row `e`.
     fn local_index(&self, e: usize) -> usize {
-        let removed = self.removed.len();
-        if e >= self.end() + removed { e - removed } else { e.min(self.end()) }
+        let removed = self.removed.len() as isize;
+        let engine_end = (self.end() as isize + removed - self.heading_delta).max(0) as usize;
+        if e >= engine_end {
+            (e as isize - removed + self.heading_delta).max(0) as usize
+        } else {
+            e.min(self.end())
+        }
     }
 
     /// The cursor for the engine's page starting at row `i` here.
@@ -8385,6 +8399,11 @@ impl Mail {
             self.remember_signin_summaries(&list.held);
             let signin_keys: std::collections::HashSet<Key> = self.signins().iter().map(|f| f.key.clone()).collect();
             list.exclude_keys(&signin_keys);
+        }
+        // Promote genuinely time-sensitive or triage-urgent threads into a sticky `Do now` section
+        // directly above `Today` — strictly scoped to the `Needs you` Home tab.
+        if self.splits_here() && list.active_tab == Some(inbox_core::views::HOME_NEEDS_YOU) {
+            do_now::apply(&mut list, &self.clock);
         }
         let revision = list.revision;
         let now = self.last_now;
