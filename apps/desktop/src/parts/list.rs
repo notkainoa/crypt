@@ -29,9 +29,9 @@ pub const ROWS_KEY: &str = "message-rows";
 /// offscreen after going back (Density changed and back left the list 22 pt taller); a new key
 /// starts the heights afresh.
 pub fn rows_key(mail: &Mail) -> String {
-    // Split view's rows are another height again.
-    let split = if mail.split_on() { "-split" } else { "" };
-    format!("{ROWS_KEY}-{:?}-{:?}{split}", mail.view().density, mail.settings().text_size)
+    // Two-line mailbox lists have a distinct row height from single-line lists (e.g. Search).
+    let two_line = if mail.two_line_list() { "-split" } else { "" };
+    format!("{ROWS_KEY}-{:?}-{:?}{two_line}", mail.view().density, mail.settings().text_size)
 }
 /// The row that stands in for an emptied list.
 const EMPTY_KEY: &str = "empty";
@@ -54,7 +54,7 @@ pub fn look(mail: &Mail) -> RowLook {
     // Read `band_scope()` (the list currently on screen) so switching places never flips avatars
     // onto stale outgoing rows before the incoming place's page lands.
     let avatars = !(crate::mail::receipts_view::is_records_scope(mail.band_scope()) && mail.finder().is_none());
-    RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow, split: mail.split_on(), avatars }
+    RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow, split: mail.two_line_list(), avatars }
 }
 
 pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
@@ -179,7 +179,14 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     column::set_keys_driving(mail.keys_driving());
     // Sent sets its rows differently ("To …", no unread): its rows aren't the inbox's.
     // The frame's own measures change with the width (a narrow window's edges and columns).
-    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame::text_x().to_bits(), frame::sender().to_bits());
+    // Two-line `split_row` rows do not depend on 1-line `sender()` or `text_x()`, so omitting
+    // those avoids rebuilding every visible row on each frame of a smooth sidebar glide.
+    let frame_sig = if look.split {
+        (frame::inset().to_bits(), frame::end().to_bits())
+    } else {
+        (frame::text_x().to_bits(), frame::sender().to_bits())
+    };
+    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1);
     let row = match entry {
         Row::Heading { .. } if list.bare_heading(i) => return col().h(0.0).a11y_hidden(),
         Row::Heading { label, count, .. } => {
@@ -1413,7 +1420,13 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         .virtual_rows_version((
             mail.list().version,
             look,
-            (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits(), crate::parts::rows::action_pill::tier(look), (split_row::pane_width() / 24.0).round() as i32),
+            (
+                theme::look(),
+                if look.split { frame::inset().to_bits() } else { frame::text_x().to_bits() },
+                if look.split { frame::end().to_bits() } else { frame::sender().to_bits() },
+                crate::parts::rows::action_pill::tier(look),
+                (split_row::pane_width() / 24.0).round() as i32,
+            ),
             mail.directory().row_meta_rev,
             mail.pick_rev(),
             mail.snooze_rev(),

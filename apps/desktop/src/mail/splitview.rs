@@ -60,15 +60,12 @@ impl Mail {
         self.split.wide.set(wide);
     }
 
-    /// Split view is what the window shows: chosen, in a window with room, over a mailbox's own
-    /// list. Search, the attachment browser, cleanup, the screener, Drafts and Scheduled take the
-    /// whole window as they do in Zen.
-    pub fn split_on(&self) -> bool {
-        // Split is how a conversation reads when Split view is selected and the window has room:
-        // the list is Zen's, full width, until a conversation is open (shell/split.rs `active`).
-        // Always Zen keeps conversations full-width even on wide windows.
+    /// True whenever the current view should render 2-line (`split_row`) rows: Split view layout
+    /// is selected over a normal mailbox list, regardless of whether the mail tray is temporarily
+    /// narrower than `SPLIT_FROM` (e.g. when the trailing Ask sidebar docks). Keeps row height and
+    /// layout rock-solid with zero 2-line ↔ 1-line jump while toggling Ask.
+    pub fn two_line_list(&self) -> bool {
         self.settings.view_layout == inbox_core::settings::ViewLayout::Split
-            && self.split.wide.get()
             && self.finder.as_ref().is_none_or(|f| self.split.wait_own && f.split.is_some())
             && self.browse.place.is_none()
             && !self.cleaning()
@@ -76,6 +73,16 @@ impl Mail {
             && !self.in_drafts()
             && !self.in_scheduled()
             && !self.dir.none()
+    }
+
+    /// Split view is what the window shows: chosen, in a window with room, over a mailbox's own
+    /// list. Search, the attachment browser, cleanup, the screener, Drafts and Scheduled take the
+    /// whole window as they do in Zen.
+    pub fn split_on(&self) -> bool {
+        // Split is how a conversation reads when Split view is selected and the window has room:
+        // the list is Zen's, full width, until a conversation is open (shell/split.rs `active`).
+        // Always Zen keeps conversations full-width even on wide windows.
+        self.split.wide.get() && self.two_line_list()
     }
 
     /// The conversation Split view shows beside the list: the open one, else the one a row's

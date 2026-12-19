@@ -59,6 +59,10 @@ pub fn trailing_sidebar_layout(avail_w: f32, open: bool, requested_w: f32) -> Tr
 /// Mounts the trailing `unified-ai-sidebar` flush to the top of the window — either as a docked
 /// sibling beside `body` (`layout.docked == true`, zero dead top space, smooth slide-over via
 /// `slide_t`) or as a trailing overlay sheet inside `layer` (`< 960pt`).
+///
+/// Always keeps the `with-unified-sidebar` -> `beside-unified` + `unified-ai-slot` wrapper mounted
+/// around `body` (even when closed or in overlay mode with a 0 pt slot) so opening/closing Ask
+/// never reparents `body` or remounts the top-bar tab strip (`band_strip`), sidebar, or list.
 pub fn mount_trailing_sidebar(
     body: El,
     trailing: Option<El>,
@@ -67,76 +71,76 @@ pub fn mount_trailing_sidebar(
     dark: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let Some(panel) = trailing else {
-        return body;
-    };
     let t = slide_t.clamp(0.0, 1.0);
     let gutter = theme::depth::gutter();
-    if layout.docked {
-        let shown_w = (layout.sidebar_w * t).round();
-        // Flush to window top/right/bottom (`pt(0)` = zero dead top gap above Ask sidebar).
-        // Clips to `shown_w` while holding the full-width `panel` so text never squishes during
-        // the slide-over open/close glide.
-        let mut slot = col()
-            .key("unified-ai-slot")
-            .w(shown_w)
-            .h_full()
-            .min_w(0.0)
-            .transition(rune::Transition::none());
-        if t < 1.0 {
-            slot = slot.clip_rounded(0.0);
+    let (docked_w, docked_panel) = match trailing {
+        Some(panel) if layout.docked => ((layout.sidebar_w * t).round(), Some(panel)),
+        Some(panel) => {
+            let shown_w = (layout.sidebar_w * t).round();
+            layer.push(
+                rune::el()
+                    .key("unified-ai-scrim")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .fill(theme::depth::scrim(dark))
+                    .opacity(t)
+                    .a11y_hidden(),
+            );
+            layer.push(
+                col()
+                    .key("unified-ai-overlay-layer")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .pt(gutter)
+                    .pr(gutter)
+                    .pb(gutter)
+                    .items_end()
+                    .transition(rune::Transition::none())
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                        crate::parts::unified_sidebar::begin_slide(false, tx.clock());
+                        s.mail.unified_chat.open = false;
+                        s.mail.unified_chat.history_open = false;
+                        s.mail.unified_chat.rev += 1;
+                        tx.focus(crate::parts::list::KEY, false);
+                    })
+                    .child(
+                        col()
+                            .key("unified-ai-overlay-clip")
+                            .w(shown_w)
+                            .h_full()
+                            .clip_rounded(theme::depth::SHEET)
+                            .transition(rune::Transition::none())
+                            .child(panel),
+                    ),
+            );
+            (0.0, None)
         }
-        let slot = slot.child(panel);
-        rune::row()
-            .key("with-unified-sidebar")
-            .w_full()
-            .h_full()
-            .min_w(0.0)
-            .transition(rune::Transition::none())
-            .child(col().key("beside-unified").grow(1.0).min_w(0.0).h_full().transition(rune::Transition::none()).child(body))
-            .child(slot)
-    } else {
-        let shown_w = (layout.sidebar_w * t).round();
-        layer.push(
-            rune::el()
-                .key("unified-ai-scrim")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .fill(theme::depth::scrim(dark))
-                .opacity(t)
-                .a11y_hidden(),
-        );
-        layer.push(
-            col()
-                .key("unified-ai-overlay-layer")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .pt(gutter)
-                .pr(gutter)
-                .pb(gutter)
-                .items_end()
-                .transition(rune::Transition::none())
-                .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                    crate::parts::unified_sidebar::begin_slide(false, tx.clock());
-                    s.mail.unified_chat.open = false;
-                    s.mail.unified_chat.history_open = false;
-                    s.mail.unified_chat.rev += 1;
-                    tx.focus(crate::parts::list::KEY, false);
-                })
-                .child(
-                    col()
-                        .key("unified-ai-overlay-clip")
-                        .w(shown_w)
-                        .h_full()
-                        .clip_rounded(theme::depth::SHEET)
-                        .transition(rune::Transition::none())
-                        .child(panel),
-                ),
-        );
-        body
+        None => (0.0, None),
+    };
+    // Flush to window top/right/bottom (`pt(0)` = zero dead top gap above Ask sidebar).
+    // Clips to `docked_w` while holding the full-width `panel` so text never squishes during
+    // the slide-over open/close glide.
+    let mut slot = col()
+        .key("unified-ai-slot")
+        .w(docked_w)
+        .h_full()
+        .min_w(0.0)
+        .transition(rune::Transition::none())
+        .instant_changes();
+    if docked_panel.is_some() && t < 1.0 {
+        slot = slot.clip_rounded(0.0);
     }
+    let slot = slot.children(docked_panel);
+    rune::row()
+        .key("with-unified-sidebar")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .transition(rune::Transition::none())
+        .child(col().key("beside-unified").grow(1.0).min_w(0.0).h_full().transition(rune::Transition::none()).child(body))
+        .child(slot)
 }
 
 /// What the window's chrome takes: the traffic lights' room at the band's start (macOS), the
@@ -241,8 +245,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     turn::begin(cx, settings.open_motion, settings.reduce_motion);
     let body = zen::view(s, &k, chrome);
     // The pinned sidebar beside it, in a slot that opens and shuts on the layout's spring, the
-    // tray moving over with it (sidebar::docked).
-    let lead = theme::depth::gutter() + zen::lights_lead(Chrome { lights, ..chrome }).max(theme::frame::dot_x() - theme::frame::target() / 2.0);
+    // tray moving over with it (sidebar::docked). Keep `lead` invariant when docked so narrowing
+    // the mail tray (e.g. opening Ask) never shifts the sidebar header or toggle button.
+    let toggle_base = if crate::parts::sidebar::docked(mail) {
+        crate::parts::sidebar::TOGGLE_LEAD
+    } else {
+        theme::frame::dot_x() - theme::frame::target() / 2.0
+    };
+    let lead = theme::depth::gutter() + zen::lights_lead(Chrome { lights, ..chrome }).max(toggle_base);
     let body = if crate::parts::sidebar::docked(mail) {
         // What the band said of the mail, in the sidebar while the band is gone.
         let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b))).collect() } else { Vec::new() };
@@ -488,5 +498,135 @@ mod tests {
         assert!(!narrow.docked);
         assert_eq!(narrow.mail_w, 900.0);
         assert!(narrow.sidebar_w >= UNIFIED_MIN_W && narrow.sidebar_w <= 440.0);
+    }
+
+    #[test]
+    fn toggling_ask_sidebar_never_remounts_or_reanimates_top_bar_tabs() {
+        use rune::{Color, Env, Runtime, el, row};
+
+        struct AskToggleState {
+            open: bool,
+            slide_t: f32,
+        }
+
+        fn test_view(s: &AskToggleState, cx: &mut Cx<AskToggleState>) -> El {
+            let _ = cx;
+            let tabs = row()
+                .key("list-tabs")
+                .h(32.0)
+                .gap(8.0)
+                .child(el().key("tab-needs-you").w(96.0).h(32.0).fill(Color::WHITE))
+                .child(el().key("tab-updates").w(82.0).h(32.0).fill(Color::WHITE));
+            let band = row()
+                .key("list-bar")
+                .w_full()
+                .h(48.0)
+                .center_y()
+                .transition(rune::Transition::none())
+                .child(turn::band_strip(tabs, "band-strip-home"));
+            let body = row()
+                .key("with-sidebar")
+                .w_full()
+                .h_full()
+                .transition(rune::Transition::none())
+                .child(col().key("sidebar-slot").w(crate::parts::sidebar::PINNED).h_full().transition(rune::Transition::none()))
+                .child(
+                    col()
+                        .key("beside-sidebar")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .transition(rune::Transition::none())
+                        .child(band),
+                );
+            let visible = s.open || s.slide_t > 0.001;
+            let layout = trailing_sidebar_layout(1224.0 - crate::parts::sidebar::PINNED, visible, UNIFIED_DEFAULT_W);
+            let panel = visible.then(|| col().key("unified-ai-sidebar").w(layout.sidebar_w).h_full().fill(Color::BLACK));
+            let mut layer = Vec::new();
+            let root = mount_trailing_sidebar(body, panel, layout, s.slide_t, true, &mut layer);
+            rune_kit::root(col().key("window").w(1224.0).h(760.0).child(root), layer)
+        }
+
+        let mut rt = Runtime::new(
+            AskToggleState { open: false, slide_t: 0.0 },
+            test_view,
+            (1224.0, 760.0),
+            Env { scale: 1.0, system_dark: true },
+        );
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        let find = |rt: &Runtime<AskToggleState>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key:?}"))
+        };
+
+        let rest_strip = find(&rt, "band-strip-home");
+        let rest_sidebar = find(&rt, "sidebar-slot");
+        assert!((rest_strip.opacity - 1.0).abs() < 1e-3, "settled strip should be opaque");
+        assert!((rest_sidebar.rect[0] - 0.0).abs() < 0.01);
+        assert!((rest_sidebar.rect[2] - crate::parts::sidebar::PINNED).abs() < 0.01);
+
+        // Step through Ask open (frame 0 -> 1.0) and close (0.65 -> 0.0 -> closed).
+        let steps = [
+            (true, 0.0),
+            (true, 0.15),
+            (true, 0.5),
+            (true, 1.0),
+            (false, 0.65),
+            (false, 0.25),
+            (false, 0.0),
+        ];
+        for (open, slide_t) in steps {
+            rt.state.open = open;
+            rt.state.slide_t = slide_t;
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+
+            let strip = find(&rt, "band-strip-home");
+            assert!(
+                strip.opacity >= 0.999,
+                "toggling Ask (open={open}, slide_t={slide_t}) must never fade/re-animate top-bar tabs (opacity={})",
+                strip.opacity
+            );
+            assert!(
+                (strip.rect[0] - rest_strip.rect[0]).abs() < 0.01 && (strip.rect[1] - rest_strip.rect[1]).abs() < 0.01,
+                "toggling Ask (open={open}, slide_t={slide_t}) shifted top-bar tabs from {:?} to {:?}",
+                rest_strip.rect,
+                strip.rect
+            );
+
+            let sidebar = find(&rt, "sidebar-slot");
+            assert!(
+                (sidebar.rect[0] - rest_sidebar.rect[0]).abs() < 0.01 && (sidebar.rect[2] - crate::parts::sidebar::PINNED).abs() < 0.01,
+                "left sidebar shifted during Ask toggle (open={open}, slide_t={slide_t}): {:?}",
+                sidebar.rect
+            );
+        }
+    }
+
+    #[test]
+    fn ask_search_slot_glides_compose_monotonically_without_duplicate_ask_bars() {
+        let win_w = 964.0_f32;
+        let sidebar_w = UNIFIED_DEFAULT_W;
+        let samples = [0.0_f32, 0.15, 0.35, 0.55, 0.75, 1.0];
+        let mut prev_compose_right = f32::INFINITY;
+        for &t in &samples {
+            let (slot_w, opacity) = split::ask_search_slot_metrics(t, true);
+            let bar_right = win_w - (sidebar_w * t).round();
+            let compose_right = bar_right - slot_w;
+            assert!(
+                compose_right <= prev_compose_right + 1.0,
+                "Compose button jumped rightward at t={t}: {compose_right} > {prev_compose_right}"
+            );
+            prev_compose_right = compose_right;
+            if t >= 0.70 {
+                assert_eq!(opacity, 0.0, "top-bar Ask pill must be invisible while Ask sidebar is >=70% open (t={t})");
+            }
+        }
+        assert_eq!(split::ask_search_slot_metrics(0.0, true), (226.0, 1.0));
+        assert_eq!(split::ask_search_slot_metrics(1.0, true), (0.0, 0.0));
     }
 }

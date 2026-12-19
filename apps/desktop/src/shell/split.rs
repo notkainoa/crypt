@@ -94,24 +94,56 @@ pub fn toggle(_s: &App, _k: &Kit) -> Option<El> {
     None
 }
 
+/// Returns `(slot_width, layer_opacity)` for the top-bar `Ask ⌘K` search pill at slide progress
+/// `open_t` (`0.0` = Ask closed, `1.0` = Ask fully open). Collapsing the slot width linearly in
+/// sync with `open_t` makes `Compose` glide monotonically while fading the pill out early so two
+/// `Ask` boxes never appear side-by-side during close.
+pub(crate) fn ask_search_slot_metrics(open_t: f32, has_compose: bool) -> (f32, f32) {
+    let t = open_t.clamp(0.0, 1.0);
+    let gap = if has_compose { 6.0 } else { 0.0 };
+    let full_w = super::dock::search_wide(false) + gap;
+    if t <= 0.001 {
+        (full_w, 1.0)
+    } else if t >= 0.999 {
+        (0.0, 0.0)
+    } else {
+        let shown_w = (full_w * (1.0 - t)).round();
+        let opacity = (1.0 - t * 1.45).clamp(0.0, 1.0);
+        (shown_w, opacity)
+    }
+}
+
 /// What ends the list's band: Compose and the Ask button (reader controls—icon-only Back and
 /// Previous/Next steppers—live inside the Split view reader pane's own top row).
+///
+/// The Ask button collapses and fades in lockstep with `unified_sidebar::slide_progress` so
+/// Compose glides monotonically (never teleporting rightward on frame 1) and two Ask boxes never
+/// appear side-by-side while the sidebar closes.
 pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
     let mut out = Vec::new();
     if !f::touch() && !s.mail.directory().none() {
-        // New message before Ask: the pencil bare, then the Ask button (hidden while the Ask
-        // sidebar is open so two Ask boxes never appear at once).
         let compose = crate::parts::sidebar::can_compose(&s.mail).then(|| compose_button(k));
-        let ask_bar = (!s.mail.unified_chat.open).then(|| super::dock::search_bar(k, false));
-        match (compose, ask_bar) {
-            (Some(c), Some(bar)) => {
-                out.push(c);
-                // The bar's one rhythm: 6 pt between controls, as ☰ and the tabs have.
-                out.push(bar.ml(6.0));
+        let has_compose = compose.is_some();
+        let gap = if has_compose { 6.0 } else { 0.0 };
+        let open_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
+        let (shown_w, opacity) = ask_search_slot_metrics(open_t, has_compose);
+        if let Some(c) = compose {
+            out.push(c);
+        }
+        if shown_w > 0.0 {
+            let bar = super::dock::search_bar(k, false).ml(gap);
+            let mut slot = rune::row()
+                .key("band-search-slot")
+                .w(shown_w)
+                .h(f::target())
+                .min_w(0.0)
+                .center_y()
+                .transition(rune::Transition::none())
+                .instant_changes();
+            if open_t > 0.001 {
+                slot = slot.clip_rounded(0.0).layer_opacity(opacity).inert();
             }
-            (Some(c), None) => out.push(c),
-            (None, Some(bar)) => out.push(bar),
-            (None, None) => {}
+            out.push(slot.child(bar));
         }
     }
     out
@@ -123,13 +155,10 @@ pub fn tail_wide(s: &App) -> f32 {
     if f::touch() || s.mail.directory().none() {
         return 0.0;
     }
-    let ask_shown = !s.mail.unified_chat.open;
-    let compose = if crate::parts::sidebar::can_compose(&s.mail) {
-        f::target() + if ask_shown { 6.0 } else { 0.0 }
-    } else {
-        0.0
-    };
-    let ask = if ask_shown { super::dock::search_wide(false) } else { 0.0 };
+    let has_compose = crate::parts::sidebar::can_compose(&s.mail);
+    let open_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
+    let compose = if has_compose { f::target() } else { 0.0 };
+    let (ask, _) = ask_search_slot_metrics(open_t, has_compose);
     compose + ask
 }
 

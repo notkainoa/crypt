@@ -21,6 +21,24 @@ use crate::{icons, keys};
 /// The drawer's width.
 pub const WIDTH: f32 = 300.0;
 
+/// Fixed horizontal rhythm for the left sidebar, completely decoupled from the mail tray's width
+/// (`theme::frame::width()`) so opening/closing the trailing Ask sidebar or narrowing the mail
+/// pane never shifts left-sidebar icons, labels, account picker, or footer rows.
+const NAV_INSET: f32 = 6.0;
+const NAV_ROW_PL: f32 = 15.0; // Matches desktop `dot_x() - inset() - 9.0` (30 - 6 - 9)
+const NAV_ROW_GAP: f32 = 7.0; // Matches desktop `(text_x() - dot_x() - 9.0).max(6.0)` (46 - 30 - 9)
+const NAV_TEXT_X: f32 = 40.0; // Matches desktop `text_x() - inset()` (46 - 6)
+const NAV_LINE_X: f32 = 23.5; // Matches desktop `dot_x() - inset() - 0.5` (30 - 6 - 0.5)
+/// Leading X offset (inside window gutter) for the docked sidebar toggle when no macOS traffic
+/// lights sit beside it, invariant across mail-pane width changes.
+pub const TOGGLE_LEAD: f32 = 14.0; // Matches desktop `dot_x() - target() / 2.0` (30 - 16)
+
+/// Sidebar control row height: touch-sized only on genuine touch devices (`finger()`), never
+/// shifting when a desktop mail tray temporarily narrows beside the Ask sidebar.
+fn nav_target() -> f32 {
+    if theme::frame::finger() { 40.0 } else { 32.0 }
+}
+
 thread_local! {
     /// Where each entry's row is in the window (by its index in switcher_entries), as layout
     /// last put it: rows dragged from the list find their target here (a handler can't read
@@ -535,11 +553,11 @@ fn nav_row_with_shortcut(
         .focusable(true)
         .focus_ring(2.0, 0.0, i.accent)
         .w_full()
-        .h(theme::frame::target())
-        // Its glyph under the band's, its words on the rows' text.
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0)
+        .h(nav_target())
+        // Fixed horizontal rhythm independent of the mail tray's width.
+        .pl(NAV_ROW_PL)
         .pr(12.0)
-        .gap((theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0))
+        .gap(NAV_ROW_GAP)
         .center_y()
         // Concentric with the sheet it's in (theme::depth).
         .radius(theme::depth::row())
@@ -727,7 +745,7 @@ fn entry_row<S: Host>(
     let under = if e.role == Some(Role::Other) && e.id.is_some() { SECTION_IN } else { 0.0 };
     let r = nav_row_with_shortcut(k, format!("nav-{n}"), lead, shown_label, current, trailing, shortcut_digit, ctrl_overlay)
         .label(label)
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST + under)
+        .pl(NAV_ROW_PL + f32::from(e.depth) * NEST + under)
         // As ↩ does: the drawer goes with the chosen place's rows (N8).
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::Sidebar);
@@ -892,7 +910,7 @@ fn more_labels<S: Host>(k: &Kit, n: usize, hidden: usize, all: bool, folders: bo
 /// An account's name over its labels, under the Labels row in All accounts.
 fn group(k: &Kit, name: &str) -> El {
     let i = theme::ink(k.dark);
-    row().h(28.0).pl(theme::frame::text_x() - theme::frame::inset() + SECTION_IN).items_end().pb(6.0).child(text(name.to_owned()).font(ty::META).color(i.faint)).role("heading").label(name.to_owned())
+    row().h(28.0).pl(NAV_TEXT_X + SECTION_IN).items_end().pb(6.0).child(text(name.to_owned()).font(ty::META).color(i.faint)).role("heading").label(name.to_owned())
 }
 
 /// A disclosure's spring: the Labels row's chevron turning and its labels folding open or shut.
@@ -920,10 +938,10 @@ fn section_row<S: Host>(k: &Kit, word: &str, open: bool) -> El {
         .focusable(true)
         .focus_ring(2.0, 0.0, i.accent)
         .w_full()
-        .h(theme::frame::target())
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0)
+        .h(nav_target())
+        .pl(NAV_ROW_PL)
         .pr(12.0)
-        .gap((theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0))
+        .gap(NAV_ROW_GAP)
         .center_y()
         .radius(theme::depth::row())
         .hover(i.hover)
@@ -997,10 +1015,10 @@ fn account_picker<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
         .focusable(true)
         .focus_ring(2.0, 0.0, i.accent)
         .w_full()
-        .h(theme::frame::target())
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0)
+        .h(nav_target())
+        .pl(NAV_ROW_PL)
         .pr(10.0)
-        .gap((theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0))
+        .gap(NAV_ROW_GAP)
         .center_y()
         .radius(theme::depth::row())
         .hover(i.hover)
@@ -1051,7 +1069,7 @@ pub fn can_compose(mail: &Mail) -> bool {
 fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
     let i = theme::ink(k.dark);
     // A growth stack, so the Labels row's labels fold open and shut (`fold_glide`).
-    let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(16.0).growth(rune::GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK });
+    let mut body = col().key("nav-body").w_full().px(NAV_INSET).pb(16.0).growth(rune::GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK });
     let entries = mail.switcher_entries();
     let seen = shown(mail, &entries);
     // Dynamic ⌘1..⌘0 (Ctrl+1..Ctrl+0 off macOS) shortcut map in exact top-to-bottom visible order.
@@ -1073,7 +1091,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
         let (n, open) = match show {
             Shown::Entry(n, open) => (n, open),
             Shown::More { hidden, all, folders } => {
-                labels = labels.child(more_labels::<S>(k, mores, hidden, all, folders).pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + SECTION_IN).transition(label_in()));
+                labels = labels.child(more_labels::<S>(k, mores, hidden, all, folders).pl(NAV_ROW_PL + SECTION_IN).transition(label_in()));
                 mores += 1;
                 continue;
             }
@@ -1163,7 +1181,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
         // spring), the labels fade in a few points down from their places as it opens.
         let labels = if open {
             // A hairline down from the row's glyph, along its labels.
-            let x = theme::frame::dot_x() - theme::frame::inset() - 0.5;
+            let x = NAV_LINE_X;
             labels.pt(2.0).pb(2.0).child(el().key("nav-labels-line").pin(Some(x), Some(4.0), None, Some(4.0)).w(1.0).fill(i.rule).transition(label_in()).a11y_hidden())
         } else {
             labels
@@ -1212,10 +1230,10 @@ fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, t
                 .w_full()
                 .h_full()
                 .min_h(0.0)
-                .pt(theme::frame::inset())
+                .pt(NAV_INSET)
                 .clip_rounded(theme::depth::TRAY)
                 // The account picker stands over the places, still as they scroll.
-                .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(theme::frame::inset()).pb(6.0).child(p)))
+                .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(NAV_INSET).pb(6.0).child(p)))
                 .child(k.scroll_bar(scroll))
                 .child(foot::<S>(k, mail, accounts, WIDTH, update)),
         );
@@ -1352,9 +1370,7 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, wid
     // A new version ready: Restart to update, its dot where the rows' glyphs stand, its words on
     // theirs.
     if update {
-        let glyph = theme::frame::dot_x() - theme::frame::inset() - 9.0;
-        let gap = (theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0);
-        lines.push(row().key("nav-update-wrap").w_full().px(theme::frame::inset()).pt(8.0).child(crate::parts::bar::update_line::<S>(k, "nav-update", glyph + 6.0, gap + 6.0)));
+        lines.push(row().key("nav-update-wrap").w_full().px(NAV_INSET).pt(8.0).child(crate::parts::bar::update_line::<S>(k, "nav-update", NAV_ROW_PL + 6.0, NAV_ROW_GAP + 6.0)));
     }
     if lines.is_empty() {
         return body;
@@ -1383,7 +1399,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
     let i = theme::ink(k.dark);
     let dir = mail.directory();
     let settings_keys = keys::label(&Hotkey::primary(Key::Char(',')));
-    let mut foot = row().key("nav-foot").w_full().px(theme::frame::inset()).pt(8.0).pb(12.0).gap(4.0).center_y();
+    let mut foot = row().key("nav-foot").w_full().px(NAV_INSET).pt(8.0).pb(12.0).gap(4.0).center_y();
     // While the mail is the demo's, what it is and adding one's own sit at the foot, in sight.
     let demo = (dir.ready && dir.demo()).then(|| {
         let add = row()
@@ -1594,7 +1610,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 // 2 pt from Settings, so the two targets don't touch.
                 foot = foot.child(add.mr(2.0)).gap(0.0);
             }
-            foot = foot.child(if theme::frame::phone() { gear } else { gear.w(SMALL) });
+            foot = foot.child(if theme::frame::finger() { gear } else { gear.w(SMALL) });
             if stuck {
                 foot = foot.gap(0.0);
             }
@@ -1820,7 +1836,7 @@ pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
 #[allow(clippy::too_many_arguments)]
 pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, update: bool, head: f32, lead: f32, extras: Vec<El>) -> El {
     shown_this_frame();
-    let g = theme::depth::gutter();
+    let g = theme::depth::GUTTER;
     let scroll = nav_scroll::<S>(k, mail, false);
     col()
         .key("nav-pinned")
@@ -1838,8 +1854,8 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 .key("nav-pinned-head")
                 .w_full()
                 .h(head)
-                .pl(lead + theme::frame::target() + 8.0)
-                .pr(theme::frame::inset())
+                .pl(lead + nav_target() + 8.0)
+                .pr(NAV_INSET)
                 .gap(2.0)
                 .center_y()
                 .justify_end()
@@ -1859,8 +1875,8 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 .min_h(0.0)
                 .pl(g)
                 // What the band said of the mail (new senders, away, the first download).
-                .children(extras.into_iter().map(|e| row().w_full().px(theme::frame::inset() + 4.0).pb(8.0).min_w(0.0).child(e)))
-                .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(theme::frame::inset()).pb(6.0).child(p)))
+                .children(extras.into_iter().map(|e| row().w_full().px(NAV_INSET + 4.0).pb(8.0).min_w(0.0).child(e)))
+                .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(NAV_INSET).pb(6.0).child(p)))
                 .child(k.scroll_bar(scroll))
                 .child(foot::<S>(k, mail, accounts, PINNED - g, update)),
         )
@@ -2448,5 +2464,188 @@ mod tests {
 
         // Release after blur is a clean no-op.
         assert!(!update_modifiers(empty));
+    }
+
+    #[test]
+    fn pinned_sidebar_geometry_and_rows_stay_invariant_when_ask_narrows_mail_tray() {
+        struct PinnedHost {
+            host: TestHost,
+            mail_tray_w: f32,
+        }
+
+        impl Host for PinnedHost {
+            fn mail(&self) -> &Mail { self.host.mail() }
+            fn send(&mut self, event: Event, tx: &mut Tx) { self.host.send(event, tx); }
+            fn send_quiet(&mut self, event: Event) { self.host.send_quiet(event); }
+            fn reply_edit(&mut self) -> &mut rune::TextEdit { self.host.reply_edit() }
+            fn thread_find(&self) -> &rune::TextEdit { self.host.thread_find() }
+            fn thread_find_edit(&mut self) -> &mut rune::TextEdit { self.host.thread_find_edit() }
+            fn query_edit(&mut self) -> &mut rune::TextEdit { self.host.query_edit() }
+            fn visible_rows(&mut self, r: std::ops::Range<usize>) { self.host.visible_rows(r); }
+            fn accounts(&self) -> &crate::accounts::Accounts { self.host.accounts() }
+            fn mac(&self) -> crate::native::MacState { self.host.mac() }
+            fn send_when_read(&mut self, k: inbox_api::Key, e: Event, tx: &mut Tx) { self.host.send_when_read(k, e, tx); }
+            fn set_mac(&mut self, c: crate::native::MacChange, tx: &mut Tx) { self.host.set_mac(c, tx); }
+            fn remote_act(&mut self, a: crate::remote::Act, tx: &mut Tx) { self.host.remote_act(a, tx); }
+            fn remote_back(&mut self) -> bool { self.host.remote_back() }
+            fn servers_act(&mut self, a: crate::servers::Act, tx: &mut Tx) { self.host.servers_act(a, tx); }
+            fn invite_edit(&mut self) -> &mut rune::TextEdit { self.host.invite_edit() }
+            fn mac_name_edit(&mut self) -> &mut rune::TextEdit { self.host.mac_name_edit() }
+            fn form_edit(&mut self, f: crate::accounts::Field) -> &mut rune::TextEdit { self.host.form_edit(f) }
+            fn rename_edit(&mut self) -> &mut rune::TextEdit { self.host.rename_edit() }
+            fn client_rename_edit(&mut self) -> &mut rune::TextEdit { self.host.client_rename_edit() }
+            fn account(&mut self, a: crate::accounts::Action, tx: &mut Tx) { self.host.account(a, tx); }
+            fn html(&self) -> &crate::html::Html { self.host.html() }
+            fn html_mut(&mut self) -> &mut crate::html::Html { self.host.html_mut() }
+            fn html_event(&mut self, e: inbox_html_rune::HtmlViewEvent, tx: &mut Tx) { self.host.html_event(e, tx); }
+            fn composer(&self) -> &crate::compose::Composer { self.host.composer() }
+            fn compose_mut(&mut self) -> &mut crate::compose::Composer { self.host.compose_mut() }
+            fn compose_edit(&mut self, f: crate::compose::Field) -> &mut rune::TextEdit { self.host.compose_edit(f) }
+            fn compose_edited(&mut self, f: crate::compose::Field, tx: &mut Tx) { self.host.compose_edited(f, tx); }
+            fn compose_enter(&mut self, f: crate::compose::Field) { self.host.compose_enter(f); }
+            fn compose_suggest(&mut self, f: crate::compose::Field, d: i32) -> bool { self.host.compose_suggest(f, d) }
+            fn compose_accept(&mut self, f: crate::compose::Field) -> bool { self.host.compose_accept(f) }
+            fn compose_hide_people(&mut self) { self.host.compose_hide_people(); }
+            fn compose_pick(&mut self, f: crate::compose::Field, v: String) { self.host.compose_pick(f, v); }
+            fn compose_remove(&mut self, f: crate::compose::Field, i: usize) { self.host.compose_remove(f, i); }
+            fn compose_toggle(&mut self, on: bool) { self.host.compose_toggle(on); }
+            fn compose_show_bcc(&mut self) { self.host.compose_show_bcc(); }
+            fn compose_keep_this(&mut self) { self.host.compose_keep_this(); }
+            fn compose_open_other(&mut self, tx: &mut Tx) { self.host.compose_open_other(tx); }
+            fn compose_paste(&mut self, f: crate::compose::Field, v: &str) { self.host.compose_paste(f, v); }
+            fn compose_line(&mut self, v: &str) { self.host.compose_line(v); }
+            fn compose_attach(&mut self, p: &[std::path::PathBuf], tx: &mut Tx) { self.host.compose_attach(p, tx); }
+            fn compose_attach_picture(&mut self, b: &[u8], tx: &mut Tx) { self.host.compose_attach_picture(b, tx); }
+            fn compose_unattach(&mut self, i: usize, tx: &mut Tx) { self.host.compose_unattach(i, tx); }
+            fn compose_all_files(&mut self) { self.host.compose_all_files(); }
+            fn opener_blocks(&mut self, k: &rune::KeyEvent, tx: &Tx) -> bool { self.host.opener_blocks(k, tx) }
+            fn cancel_remove(&mut self) -> bool { self.host.cancel_remove() }
+            fn signature_edit(&mut self, a: &str) -> &mut rune::TextEdit { self.host.signature_edit(a) }
+            fn signature_changed(&mut self, a: &str, tx: &mut Tx) { self.host.signature_changed(a, tx); }
+            fn signature_open(&mut self, a: Option<String>, tx: &mut Tx) { self.host.signature_open(a, tx); }
+            fn set_default_from(&mut self, a: &str, s: &str, tx: &mut Tx) { self.host.set_default_from(a, s, tx); }
+            fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { self.host.opencode_edit() }
+            fn compose_moving(&mut self, t: f64) { self.host.compose_moving(t); }
+            fn compose_from_open(&mut self) { self.host.compose_from_open(); }
+            fn compose_from_typed(&mut self, v: &str) -> String { self.host.compose_from_typed(v) }
+            fn compose_later_open(&mut self, o: bool) { self.host.compose_later_open(o); }
+            fn compose_later(&mut self) -> &mut rune::TextEdit { self.host.compose_later() }
+            fn compose_later_unread(&mut self) { self.host.compose_later_unread(); }
+            fn compose_from(&mut self, a: String, n: String) { self.host.compose_from(a, n); }
+            fn writer_edit(&mut self) -> &mut rune::TextEdit { self.host.writer_edit() }
+            fn snippet_edit(&mut self, n: bool) -> &mut rune::TextEdit { self.host.snippet_edit(n) }
+            fn rule_edit(&mut self, f: crate::mail::rules::Field) -> &mut rune::TextEdit { self.host.rule_edit(f) }
+            fn agents_act(&mut self, a: crate::agents::Act, tx: &mut Tx) { self.host.agents_act(a, tx); }
+            fn settings_section(&self) -> crate::parts::settings::Section { self.host.settings_section() }
+            fn set_settings_section(&mut self, s: crate::parts::settings::Section) { self.host.set_settings_section(s); }
+            fn settings_search(&self) -> &rune::TextEdit { self.host.settings_search() }
+            fn settings_search_edit(&mut self) -> &mut rune::TextEdit { self.host.settings_search_edit() }
+        }
+
+        fn pinned_view(s: &PinnedHost, cx: &mut rune::Cx<PinnedHost>) -> El {
+            theme::frame::set_touch(false);
+            theme::frame::set_safe([0.0; 4]);
+            theme::frame::set_width(s.mail_tray_w);
+            let settings = s.host.mail.settings();
+            let look = theme::begin(cx, true, &settings.theme, settings.accent, s.host.mail.clock());
+            let k = theme::kit(look);
+            let lead = theme::depth::gutter() + TOGGLE_LEAD;
+            col()
+                .key("sidebar-wrap")
+                .w(PINNED)
+                .h(760.0)
+                .child(pinned::<PinnedHost>(&k, &s.host.mail, &s.host.accounts, false, 48.0, lead, Vec::new()))
+        }
+
+        let mut mail = mail_with_full_sidebar();
+        mail.set_sidebar_docked(true);
+        let state = PinnedHost {
+            host: TestHost { mail, accounts: crate::accounts::Accounts::default(), band_clicks: 0 },
+            mail_tray_w: 948.0,
+        };
+        let mut rt = rune::Runtime::new(state, pinned_view, (PINNED, 760.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        let snapshot = |rt: &rune::Runtime<PinnedHost>| -> Vec<(String, [f32; 4])> {
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| {
+                    let k = e.key?;
+                    if matches!(k.as_str(), "nav-pinned" | "nav-account-picker" | "nav-later" | "nav-settings" | "lead" | "label") {
+                        Some((k, e.rect))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        let wide = snapshot(&rt);
+        assert!(wide.iter().any(|(k, _)| k == "nav-pinned"));
+        assert!(wide.iter().any(|(k, _)| k == "nav-account-picker"));
+        assert!(wide.iter().any(|(k, _)| k == "nav-settings"));
+
+        // Narrow mail tray below 760pt (Ask mid-slide 700pt, Ask open 568pt, even 480pt):
+        // EVERY sidebar container, row, icon (`lead`), and text (`label`) must shift 0.0pt.
+        for tray_w in [700.0_f32, 568.0, 480.0] {
+            rt.state.mail_tray_w = tray_w;
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            let narrowed = snapshot(&rt);
+            assert_eq!(wide.len(), narrowed.len(), "sidebar elements changed at tray_w={tray_w}");
+            for ((k0, r0), (k1, r1)) in wide.iter().zip(narrowed.iter()) {
+                assert_eq!(k0, k1);
+                assert!(
+                    (r0[0] - r1[0]).abs() < 0.01 && (r0[2] - r1[2]).abs() < 0.01,
+                    "sidebar element {k0:?} shifted when mail tray narrowed to {tray_w}pt: wide={r0:?} vs narrow={r1:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ask_narrowing_below_split_from_keeps_two_line_rows_and_rows_key_stable() {
+        let mut mail = mail_with_full_sidebar();
+        theme::frame::set_touch(false);
+
+        // 1. Default Split view layout, Ask closed (`948pt >= 960pt` split-wide):
+        theme::frame::set_width(948.0);
+        mail.set_split_wide(true);
+        assert!(mail.split_on());
+        assert!(mail.two_line_list());
+        let wide_look = crate::parts::list::look(&mail);
+        let wide_key = crate::parts::list::rows_key(&mail);
+        let two_line_h = crate::parts::rows::split_row::row_height(wide_look.density);
+        let one_line_h = crate::parts::rows::column::row_height(wide_look.density, false);
+        assert!(wide_look.split);
+        assert_eq!(crate::parts::list::estimate(wide_look), two_line_h);
+
+        // 2. Ask docks beside the list (`568pt < 960pt`): Split view auto-folds for thread opens
+        //    (`split_on() == false`), while inbox rows STAY 2-line with identical `rows_key`!
+        theme::frame::set_width(568.0);
+        mail.set_split_wide(false);
+        assert!(!mail.split_on(), "Ask docking should auto-fold Split reader to Zen");
+        assert!(mail.two_line_list(), "inbox rows must stay 2-line when Ask narrows the pane");
+        let ask_look = crate::parts::list::look(&mail);
+        assert!(ask_look.split);
+        assert_eq!(crate::parts::list::estimate(ask_look), two_line_h);
+        assert_eq!(crate::parts::list::rows_key(&mail), wide_key, "rows_key must not change when Ask toggles");
+
+        // 3. Explicit Always Zen layout stays 1-line across Ask open/close too.
+        let _ = mail.step(Event::SetViewLayout(inbox_core::settings::ViewLayout::Zen), 1.0);
+        theme::frame::set_width(948.0);
+        let zen_wide = crate::parts::list::look(&mail);
+        assert!(!zen_wide.split);
+        assert_eq!(crate::parts::list::estimate(zen_wide), one_line_h);
+        theme::frame::set_width(568.0);
+        let zen_ask = crate::parts::list::look(&mail);
+        assert!(!zen_ask.split);
+        assert_eq!(crate::parts::list::estimate(zen_ask), one_line_h);
+
+        // 4. In-card Search stays outside `two_line_list()`.
+        let _ = mail.step(Event::SetViewLayout(inbox_core::settings::ViewLayout::Split), 2.0);
+        let _ = mail.step(Event::FindOpen, 2.0);
+        assert!(!mail.two_line_list());
     }
 }

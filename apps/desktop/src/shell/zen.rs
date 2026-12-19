@@ -1252,7 +1252,8 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
         return super::split::view(s, k, chrome);
     }
     let a = arrange(s, chrome.width);
-    // The reader is laid out for the width it has this frame, not the last one's.
+    // Both 2-line list rows and the reader lay out for the width they have this frame.
+    crate::parts::rows::split_row::set_pane_width(a.main);
     thread::set_pane_now(Some(a.main));
     let shown = reader_visible(s);
     // One band over the list and the conversation alike, so what's in it stays put as a
