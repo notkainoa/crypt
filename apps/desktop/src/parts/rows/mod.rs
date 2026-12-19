@@ -1,5 +1,5 @@
-//! List rows: the rows' states, the unread dot, the hover actions and how the list builds them;
-//! the template is `column`'s.
+//! List rows: the rows' states, unread/read typography & fade hierarchy, hover actions, and how
+//! the list builds them; the template is `column`'s.
 
 pub mod action_pill;
 pub mod column;
@@ -42,40 +42,74 @@ pub enum RowState {
     Focused,
 }
 
-/// The unread dot, centred in a slot that keeps its place when there's none.
-pub fn dot(k: &Kit, on: bool, slot: [f32; 2], size: f32) -> El {
+/// Subtle opacity softening applied to circular sender avatars on read rows so unread rows pop
+/// cleanly while read rows recede gently (Avec-inspired, never applied to picked check circles).
+pub const READ_AVATAR_OPACITY: f32 = 0.75;
+
+/// Visual tone for a conversation row's unread vs read hierarchy (Avec-inspired):
+/// - **Unread:** crisp full-brightness primary text (`i.text`), semibold sender weight, legible
+///   secondary preview/tail (`i.muted`), and full-opacity circular avatar.
+/// - **Read:** noticeably calmer, gently faded hierarchy — regular-weight `i.muted` sender,
+///   `i.faint` lead/preview/metadata, and softened circular avatar (`READ_AVATAR_OPACITY`),
+///   keeping >= 4.5:1 WCAG AA contrast across OpenCode, Soft, and Avec in Dark & Light modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowTone {
+    pub sender_color: rune::Color,
+    pub sender_weight: f32,
+    pub lead_color: rune::Color,
+    pub tail_color: rune::Color,
+    pub meta_color: rune::Color,
+    pub time_color: rune::Color,
+    pub avatar_opacity: f32,
+}
+
+/// Computes the unread or read visual hierarchy for a conversation row.
+pub fn row_tone(k: &Kit, unread: bool) -> RowTone {
     let i = theme::ink(k.dark);
-    let s = row().key("dot").w(slot[0]).min_w(slot[0]).h(slot[1]).center().a11y_hidden();
-    if on { s.child(el().key("unread-dot").size(size, size).radius(size / 2.0).fill(i.accent)) } else { s }
+    if unread {
+        RowTone {
+            sender_color: i.text,
+            sender_weight: column::SENDER_UNREAD,
+            lead_color: i.text,
+            tail_color: i.muted,
+            meta_color: i.muted,
+            time_color: i.muted,
+            avatar_opacity: 1.0,
+        }
+    } else {
+        RowTone {
+            sender_color: i.muted,
+            sender_weight: column::SENDER_READ,
+            lead_color: i.faint,
+            tail_color: i.faint,
+            meta_color: i.faint,
+            time_color: i.faint,
+            avatar_opacity: READ_AVATAR_OPACITY,
+        }
+    }
 }
 
-/// Leading horizontal padding inside a row's fill before the unread-dot gutter.
-pub(super) fn row_pad() -> f32 {
-    if theme::frame::phone() { 2.0 } else { 4.0 }
+/// Leading horizontal padding inside a row's fill: balanced against the trailing edge without a
+/// dead unread-dot gutter (desktop: 6pt inset + 14pt pad = 20pt; phone: 4pt + 10pt = 14pt).
+pub(super) fn row_left_pad() -> f32 {
+    if theme::frame::phone() { 10.0 } else { 14.0 }
 }
 
-/// Leading horizontal padding inside a row's fill: tight before the avatar gutter when avatars
-/// are shown, or `theme::frame::pad()` for text-only ledger rows (Receipts & Records).
-pub(super) fn row_left_pad(avatars: bool) -> f32 {
-    if avatars { row_pad() } else { theme::frame::pad() }
-}
-
-/// Fixed width of the leading unread-dot gutter before the circular sender avatar, keeping avatars
-/// perfectly vertically aligned across read and unread rows.
-pub(super) fn dot_gutter() -> f32 {
-    if theme::frame::phone() { 14.0 } else { 18.0 }
+/// X coordinate (from the list's left edge) where every row's leading content starts (circular
+/// avatar on avatar lists, or sender text on text-only ledger lists like Receipts & Records).
+pub(super) fn lead_x() -> f32 {
+    theme::frame::inset() + row_left_pad()
 }
 
 /// X coordinate (from the list's left edge) where every row's circular avatar sits.
 pub(super) fn avatar_x() -> f32 {
-    theme::frame::inset() + row_pad() + dot_gutter()
+    lead_x()
 }
 
-/// X coordinate (from the list's left edge) where day headings (`Today`, `Yesterday`, etc.) sit:
-/// flush with the circular avatar when avatars are shown, or flush with the row text edge
-/// (`theme::frame::text_x()`) on text-only ledger lists (Receipts & Records).
-pub(crate) fn heading_x(avatars: bool) -> f32 {
-    if avatars { avatar_x() } else { theme::frame::text_x() }
+/// X coordinate (from the list's left edge) where sticky section, day, and month headings sit:
+/// flush with the row's leading edge (`lead_x()`) across both avatar lists and Receipts & Records.
+pub(crate) fn heading_x(_avatars: bool) -> f32 {
+    lead_x()
 }
 
 /// Circular sender avatar diameter for a row of `density` and 2-line vs 1-line layout.
@@ -110,37 +144,21 @@ pub(super) fn row_text_x(density: Density, two_line: bool, avatars: bool) -> f32
     if avatars {
         avatar_x() + avatar_size(density, two_line) + avatar_gap(two_line)
     } else {
-        theme::frame::text_x()
+        lead_x()
     }
 }
 
-/// Compact leading gutter holding the 6pt unread indicator to the left of the circular avatar.
-pub(super) fn unread_gutter(k: &Kit, unread: bool) -> El {
-    let w = dot_gutter();
-    if !unread {
-        return el().key("dot").w(w).min_w(w).h(16.0).a11y_hidden();
-    }
-    dot(k, true, [w, 16.0], 6.0)
-}
-
-/// Leading unread dot or multi-select checkmark for text-only rows (`!look.avatars`).
-pub(super) fn pick_or_dot(k: &Kit, picked: bool, unread: bool, slot_h: f32) -> El {
-    let w = theme::frame::dot();
+/// Compact multi-select checkmark slot shown on text-only ledger rows (`!look.avatars`, e.g.
+/// Receipts & Records) ONLY while multi-selection is active (`mail.picking() || picked`), so
+/// normal reading keeps a clean left margin with zero dead dot gutter.
+pub(super) fn pick_slot(k: &Kit, picked: bool, slot_h: f32) -> El {
+    let w = 18.0;
+    let mut slot = row().key("pick-slot").w(w).min_w(w).h(slot_h).mr(6.0).center().a11y_hidden();
     if picked {
         let i = theme::ink(k.dark);
-        return row()
-            .key("dot")
-            .w(w)
-            .min_w(w)
-            .h(slot_h)
-            .center()
-            .a11y_hidden()
-            .child(icon(&glyphs::CHECK_SMALL, 14.0).key("pick-check").color(i.accent).transition(rune::Transition::none()));
+        slot = slot.child(icon(&glyphs::CHECK_SMALL, 14.0).key("pick-check").color(i.accent).transition(rune::Transition::none()));
     }
-    if !unread {
-        return el().key("dot").w(w).min_w(w).h(slot_h).a11y_hidden();
-    }
-    dot(k, true, [w, slot_h], 7.0)
+    slot
 }
 
 fn sender_hue(seed: &str) -> f32 {
@@ -211,10 +229,11 @@ pub(super) fn avatar_target(mail: &crate::mail::Mail, s: &Summary, sent: bool) -
 
 /// Circular sender avatar / brand logo for inbox & search rows (Avec-style):
 /// - When the row is multi-selected (`picked`), swaps cleanly in place to a filled accent circle
-///   with a crisp white checkmark (zero horizontal shift).
+///   with a crisp white checkmark (zero horizontal shift, full opacity).
 /// - Otherwise uses Contacts / BIMI / Gravatar pictures and built-in brand logos (`mail::faces`),
-///   falling back to a crisp deterministic tinted initials circle (`theme::face`).
-pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: bool, picked: bool, size: f32) -> El {
+///   falling back to a crisp deterministic tinted initials circle (`theme::face`), softened to
+///   `READ_AVATAR_OPACITY` on read rows so unread rows stand out at a glance.
+pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: bool, picked: bool, unread: bool, size: f32) -> El {
     use crate::mail::faces::Face;
     let i = theme::ink(k.dark);
     let r = size / 2.0;
@@ -248,7 +267,7 @@ pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: b
             .a11y_hidden()
     };
 
-    match crate::mail::faces::face(mail, &s.key.account, addr) {
+    let avatar = match crate::mail::faces::face(mail, &s.key.account, addr) {
         Face::Picture(px, [w, h]) if w > 0.0 && h > 0.0 => {
             let scale = (size / w).max(size / h);
             round_clip(el()).child(el().size((w * scale).round(), (h * scale).round()).pixels(&px))
@@ -294,7 +313,8 @@ pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: b
                 .a11y_hidden()
                 .child(text(letters).font(rune::TextStyle::new(font_size, 620.0).lh(size)).color(fg))
         }
-    }
+    };
+    if unread { avatar } else { avatar.opacity(READ_AVATAR_OPACITY) }
 }
 
 /// Which of the person's addresses the conversation's newest message came to, when the row
@@ -732,10 +752,146 @@ mod tests {
         assert_eq!(avatar_size(Density::Default, false), 22.0);
         assert_eq!(avatar_size(Density::Compact, false), 20.0);
         assert!(row_text_x(Density::Default, true, true) > avatar_x());
-        assert_eq!(row_text_x(Density::Default, true, false), theme::frame::text_x());
-        assert_eq!(heading_x(false), theme::frame::text_x());
+        assert_eq!(row_text_x(Density::Default, true, false), lead_x());
+        assert_eq!(heading_x(false), lead_x());
         assert_eq!(heading_x(true), avatar_x());
+        assert_eq!(avatar_x(), lead_x());
         assert!(row_text_x(Density::Default, false, false) < row_text_x(Density::Default, false, true));
         assert!(row_text_x(Density::Default, true, false) < row_text_x(Density::Default, true, true));
+    }
+
+    #[test]
+    fn unread_and_read_row_tones_have_distinct_hierarchy_across_themes_and_modes() {
+        for base in inbox_core::Theme::ALL {
+            for dark in [false, true] {
+                theme::set(theme::Look {
+                    dark,
+                    theme: theme::ThemeRef::built_in(base),
+                    accent: base.accent(),
+                    contrast: false,
+                    dates: (0, 0),
+                });
+                let k = Kit::neutral(dark);
+                let i = theme::ink(dark);
+                let unread = row_tone(&k, true);
+                let read = row_tone(&k, false);
+
+                assert_eq!(unread.sender_color, i.text);
+                assert_eq!(unread.lead_color, i.text);
+                assert_eq!(unread.tail_color, i.muted);
+                assert_eq!(unread.time_color, i.muted);
+                assert_eq!(unread.avatar_opacity, 1.0);
+                assert!(unread.sender_weight > read.sender_weight, "unread sender must be heavier than read sender");
+
+                assert_eq!(read.sender_color, i.muted);
+                assert_eq!(read.sender_weight, 400.0, "read sender must be regular weight, never bold");
+                assert_eq!(read.lead_color, i.faint);
+                assert_eq!(read.tail_color, i.faint);
+                assert_eq!(read.time_color, i.faint);
+                assert_eq!(read.avatar_opacity, READ_AVATAR_OPACITY);
+                assert!(read.avatar_opacity < unread.avatar_opacity);
+                assert_ne!(unread.sender_color, read.sender_color);
+                assert_ne!(unread.lead_color, read.lead_color);
+            }
+        }
+    }
+
+    #[test]
+    fn rows_render_without_unread_dot_and_preserve_a11y_and_pick_check() {
+        use rune::{Cx, Env, Runtime};
+
+        #[derive(Clone, Copy)]
+        struct Mode {
+            avatars: bool,
+            split: bool,
+            narrow: bool,
+        }
+
+        fn view(m: &Mode, _: &mut Cx<Mode>) -> El {
+            let k = Kit::neutral(true);
+            let mut mail = crate::mail::Mail::new(
+                inbox_core::Settings::default(),
+                inbox_core::LocalClock::new(1_700_000_060_000, 0),
+                &std::collections::HashMap::new(),
+            );
+            let mut unread_s = summary_with_treatment(inbox_api::Treatment::Full, Some("Unread summary"));
+            unread_s.key = inbox_api::Key::new("acct", "unread-1");
+            unread_s.facts.unread = true;
+
+            let mut read_s = summary_with_treatment(inbox_api::Treatment::Full, Some("Read summary"));
+            read_s.key = inbox_api::Key::new("acct", "read-1");
+            read_s.facts.unread = false;
+
+            let look = RowLook {
+                layout: crate::layout::Layout::Column,
+                density: Density::Default,
+                template: RowTemplate::OneLine,
+                marks: false,
+                headings: true,
+                narrow: m.narrow,
+                split: m.split,
+                avatars: m.avatars,
+            };
+            let r_unread = if m.split {
+                split_row::thread_row::<crate::app::App>(&k, &mail, &unread_s, look, RowState::Rest, false)
+            } else {
+                column::thread_row::<crate::app::App>(&k, &mail, &unread_s, look, RowState::Rest)
+            };
+            let r_read = if m.split {
+                split_row::thread_row::<crate::app::App>(&k, &mail, &read_s, look, RowState::Rest, false)
+            } else {
+                column::thread_row::<crate::app::App>(&k, &mail, &read_s, look, RowState::Rest)
+            };
+
+            // Pick the read row and render it too to verify pick-check works on both avatar and ledger rows.
+            mail.step(crate::mail::Event::TogglePickOf(read_s.key.clone()), 0.0);
+            let r_picked = if m.split {
+                split_row::thread_row::<crate::app::App>(&k, &mail, &read_s, look, RowState::Selected, false)
+            } else {
+                column::thread_row::<crate::app::App>(&k, &mail, &read_s, look, RowState::Selected)
+            };
+
+            rune::col()
+                .w_full()
+                .child(column::header_row_aligned(&k, "Today", true, Density::Default, m.avatars).key("hdr"))
+                .child(r_unread.key("row-unread"))
+                .child(r_read.key("row-read"))
+                .child(r_picked.key("row-picked"))
+        }
+
+        // Verify both unread & read rows in column (1-line + 2-line) and split_row render zero
+        // `unread-dot` elements while keeping `"unread"` in the a11y label and `pick-check` when picked.
+        for (avatars, split, narrow) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let mut rt = Runtime::new(Mode { avatars, split, narrow }, view, (900.0, 240.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+
+            assert!(
+                elements.iter().all(|e| e.key.as_deref() != Some("unread-dot")),
+                "mode (avatars={avatars}, split={split}, narrow={narrow}) must never render an unread-dot"
+            );
+            assert!(
+                elements.iter().any(|e| e.key.as_deref() == Some("pick-check")),
+                "mode (avatars={avatars}, split={split}, narrow={narrow}) must still render pick-check for picked rows"
+            );
+            let unread_row = elements.iter().find(|e| e.key.as_deref() == Some("row-unread")).expect("row-unread");
+            assert!(
+                unread_row.label.as_deref().is_some_and(|l| l.contains("unread")),
+                "unread row must retain 'unread' in accessibility label: {:?}",
+                unread_row.label
+            );
+            let read_row = elements.iter().find(|e| e.key.as_deref() == Some("row-read")).expect("row-read");
+            assert!(
+                read_row.label.as_deref().is_some_and(|l| !l.contains("unread")),
+                "read row must not claim 'unread' in accessibility label: {:?}",
+                read_row.label
+            );
+        }
     }
 }

@@ -73,8 +73,8 @@ fn sender_row(k: &Kit, mail: &Mail, n: usize, g: &SenderGroup, screener: bool, a
     let when = mail.clock().list_date(g.latest_ms);
     let label = format!("{}, {count}{unread}, newest {}, {when}", g.name, crate::words::subject(&g.subject));
     use crate::parts::rows::column::{ROW_TEXT, SENDER_READ, SENDER_UNREAD};
-    let who = text(g.name.clone()).font(weight(ROW_TEXT, if g.unread > 0 { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink().min_w(0.0);
-    let subject = text(count).font(ROW_TEXT).color(i.text).truncate().shrink().min_w(0.0);
+    let who = text(g.name.clone()).font(weight(ROW_TEXT, if g.unread > 0 { SENDER_UNREAD } else { SENDER_READ })).color(if g.unread > 0 { i.text } else { i.muted }).truncate().shrink().min_w(0.0);
+    let subject = text(count).font(ROW_TEXT).color(if g.unread > 0 { i.text } else { i.faint }).truncate().shrink().min_w(0.0);
     let preview = text(crate::words::subject(&g.subject)).font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0);
     let date = text(when).font(ty::META).color(i.faint).group_opacity(1.0, 0.0);
     let mut r = row()

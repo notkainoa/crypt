@@ -3371,7 +3371,7 @@ pub fn month_group_header_strip_with_export<S: 'static>(
     };
     header = header
         .h(28.0)
-        .pl((lead_x - 16.0).max(12.0))
+        .pl(lead_x)
         .pr(if has_export { 6.0 } else { trail_x })
         .gap(6.0)
         .center_y()
