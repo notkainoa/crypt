@@ -170,6 +170,15 @@ pub fn list_covered(s: &App) -> bool {
     !split::active(s) && zen::reader_visible(s)
 }
 
+/// Whether the window-level floating sidebar toggle (positioned after macOS traffic lights in the
+/// top bar) should be rendered. When the docked sidebar is open (`side > 0.0`), the toggle lives
+/// right-aligned inside `nav-pinned-head` instead, so no duplicate left-aligned button is drawn.
+fn window_toggle_shown(mail: &crate::mail::Mail, side: f32, fault_blocking: bool) -> bool {
+    let docked_collapsed = crate::parts::sidebar::docked(mail) && side == 0.0;
+    let drawer_no_band = !crate::parts::sidebar::docked(mail) && zen::NO_BAND && zen::band_shown() == 0.0;
+    (docked_collapsed || drawer_no_band) && !mail.directory().none() && !fault_blocking
+}
+
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mail = &s.mail;
     // Drops land on the drawer only where this frame's layout shows it.
@@ -272,11 +281,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         body
     };
-    // The toggle, the window's own: where the band's first control is, the same place whether
-    // the sidebar is out or away, so it never moves as the sidebar comes and goes.
-    // Where the band has gone (zen::NO_BAND) it stands there whatever the sidebar is: the toggle,
-    // or the drawer's three lines.
-    let button_shown = (crate::parts::sidebar::docked(mail) || (zen::NO_BAND && zen::band_shown() == 0.0)) && !mail.directory().none() && s.fault.filter(|_| !mail.ready()).is_none();
+    // The window-level toggle: shown after macOS traffic lights when the docked sidebar is
+    // collapsed (`side == 0.0`) so the user can reopen it (or in drawer mode when the band is
+    // hidden). While the docked sidebar is open, the toggle lives right-aligned inside
+    // `nav-pinned-head`.
+    let button_shown = window_toggle_shown(mail, side, s.fault.filter(|_| !mail.ready()).is_some());
     // It stands over the tray only where the band has gone; with the band it's in the band.
     zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::gutter() + theme::frame::target() } else { 0.0 });
     let toggle = button_shown.then(|| zen::sidebar_button(&k, mail).transition(rune::Transition::none()).absolute(lead, top + (head - top - theme::frame::target()) / 2.0).paint_order(3));
@@ -632,5 +641,26 @@ mod tests {
         }
         assert_eq!(split::ask_search_slot_metrics(0.0, true), (226.0, 1.0));
         assert_eq!(split::ask_search_slot_metrics(1.0, true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn window_toggle_shown_only_when_docked_sidebar_is_collapsed() {
+        let mut mail = crate::parts::sidebar::tests::mail_with_full_sidebar();
+
+        // 1. Docked & open: toggle lives right-aligned inside `nav-pinned-head`, not on the left.
+        mail.set_sidebar_docked(true);
+        assert!(!window_toggle_shown(&mail, crate::parts::sidebar::PINNED, false));
+        assert!(!window_toggle_shown(&mail, 120.0, false));
+
+        // 2. Docked & collapsed: window-level toggle renders after macOS traffic lights.
+        assert!(window_toggle_shown(&mail, 0.0, false));
+        assert!(!window_toggle_shown(&mail, 0.0, true));
+
+        // 3. Drawer mode (`!docked`): `zen::lead_button` renders the drawer button in the top bar
+        //    after macOS traffic lights, so no duplicate floating window toggle is needed when the
+        //    band is shown.
+        mail.set_sidebar_docked(false);
+        zen::set_band(1.0);
+        assert!(!window_toggle_shown(&mail, 0.0, false));
     }
 }

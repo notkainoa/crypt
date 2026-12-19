@@ -1804,8 +1804,8 @@ pub fn pinned_width(mail: &Mail) -> f32 {
     if docked(mail) && mail.sidebar_pinned() { PINNED } else { 0.0 }
 }
 
-/// The sidebar's toggle: a window with its sidebar, at the band's start while it's away and at
-/// the same place in the sidebar's head while it's out.
+/// The sidebar's toggle: a window with its sidebar, right-aligned in the docked sidebar's head
+/// while it's open and at the band's start (past the traffic lights) while it's collapsed.
 pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
     let i = theme::ink(k.dark);
     let on = mail.sidebar_pinned();
@@ -1830,9 +1830,9 @@ pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
     k.interactive(theme::craft::press(b))
 }
 
-/// The pinned sidebar: on the window's own ground beside the tray, the toggle in its head where
-/// the band has it (`lead`, from the window's edge, past the traffic lights), then the account
-/// picker, the places and labels, and the foot, as the drawer has them.
+/// The pinned sidebar: on the window's own ground beside the tray, with the right-aligned
+/// sidebar toggle in its head (past the traffic lights spacer), then the account picker, the
+/// places and labels, and the foot, as the drawer has them.
 #[allow(clippy::too_many_arguments)]
 pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, update: bool, head: f32, lead: f32, extras: Vec<El>) -> El {
     shown_this_frame();
@@ -1847,25 +1847,19 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         .min_h(0.0)
         .pl(theme::frame::safe()[3])
         .pb(g + theme::frame::safe()[2].min(g))
-        // The toggle stands over this head, still, the window's own (shell/mod.rs `toggle_at`).
-        // Search and New message at its end, glyphs alone, on the toggle's line.
+        // Right-aligned sidebar toggle on the traffic lights' line; Search & Compose live in the
+        // main top bar so the sidebar header stays uncluttered.
         .child(
             row()
                 .key("nav-pinned-head")
                 .w_full()
                 .h(head)
-                .pl(lead + nav_target() + 8.0)
+                .pl(lead)
                 .pr(NAV_INSET)
-                .gap(2.0)
                 .center_y()
-                .justify_end()
                 .window_drag()
-                .child(bare_button::<S>(k, "nav-search", &glyphs::SEARCH, "Search", tooltip::with_keys("Search", keys::primary('k')), &keys::primary('k'), Event::OpenUnifiedSearch))
-                .children(can_compose(mail).then(|| {
-                    let hk = crate::keybindings::primary_key("compose", inbox_core::Hotkey::plain(inbox_core::Key::Char('c')));
-                    let caps = keys::keycaps(&hk);
-                    bare_button::<S>(k, "nav-compose", &icons::COMPOSE, "Compose", tooltip::with_hotkey("Compose", &hk), &caps, Event::Compose(crate::compose::Mode::New))
-                })),
+                .child(el().key("nav-pinned-head-spacer").grow(1.0).min_w(0.0).a11y_hidden())
+                .child(toggle::<S>(k, mail)),
         )
         .child(
             col()
@@ -1880,36 +1874,6 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 .child(k.scroll_bar(scroll))
                 .child(foot::<S>(k, mail, accounts, PINNED - g, update)),
         )
-}
-
-/// Search, at the docked sidebar's top: the band's search well, as wide as the sidebar. A press
-/// opens the command menu, as ⌘K does.
-fn search<S: Host>(k: &Kit) -> El {
-    let i = theme::ink(k.dark);
-    let hotkey = inbox_core::Hotkey::primary(inbox_core::Key::Char('k'));
-    // One key for the shortcut ("⌘K"), so "Search" keeps its room beside the toggle.
-    let caps = row().key("nav-search-caps").center_y().a11y_hidden().child(keycap::chip(k, &crate::keys::keycaps(&hotkey).join("")));
-    let b = row()
-        .key("nav-search")
-        .role("button")
-        .label("Search or run a command")
-        .shortcut_hint(crate::keys::label(&hotkey))
-        .w_full()
-        .h(theme::frame::target())
-        .pl(9.0)
-        .pr(5.0)
-        .gap(7.0)
-        .center_y()
-        .radius(theme::craft::WELL)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
-        .child(text("Search").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-        .children((!theme::frame::touch()).then_some(caps))
-        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenUnifiedSearch, tx));
-    k.interactive(theme::craft::well(b, k.dark))
 }
 
 /// Every sidebar destination's page key (`Mail::page`) in the exact top-to-bottom order shown
@@ -2015,7 +1979,7 @@ pub fn bare_button<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &st
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct TestHost {
@@ -2171,7 +2135,7 @@ mod tests {
         assert!(pos("place-@bucket:everything_else-") < pos("place-@live-"));
     }
 
-    fn mail_with_full_sidebar() -> Mail {
+    pub(crate) fn mail_with_full_sidebar() -> Mail {
         let mut mail = Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
         let mk_box = |id: &str, name: &str, role: &str| inbox_api::BoxInfo {
             account: "acct-1".into(),
@@ -2658,5 +2622,69 @@ mod tests {
         let _ = mail.step(Event::SetRowLines(inbox_core::settings::RowLines::TwoLine), 2.0);
         let _ = mail.step(Event::FindOpen, 2.0);
         assert!(!mail.two_line_list());
+    }
+
+    #[test]
+    fn pinned_sidebar_header_omits_search_and_compose_and_right_aligns_toggle() {
+        fn pinned_head_view(s: &TestHost, cx: &mut rune::Cx<TestHost>) -> El {
+            theme::frame::set_touch(false);
+            theme::frame::set_safe([0.0; 4]);
+            theme::frame::set_width(948.0);
+            let settings = s.mail.settings();
+            let look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(look);
+            let lead = 88.0; // macOS traffic lights + air
+            col()
+                .key("sidebar-wrap")
+                .w(PINNED)
+                .h(760.0)
+                .child(pinned::<TestHost>(&k, &s.mail, &s.accounts, false, 48.0, lead, Vec::new()))
+        }
+
+        let mut mail = mail_with_full_sidebar();
+        mail.set_sidebar_docked(true);
+        let state = TestHost { mail, accounts: crate::accounts::Accounts::default(), band_clicks: 0 };
+        let mut rt = rune::Runtime::new(state, pinned_head_view, (PINNED, 760.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        let elems = rt.elements();
+        assert!(
+            !elems.iter().any(|e| matches!(e.key.as_deref(), Some("nav-search" | "nav-compose"))),
+            "docked sidebar header must not render duplicate Search or Compose buttons"
+        );
+
+        let find = |key: &str| {
+            elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key:?}"))
+                .rect
+        };
+
+        let head_rect = find("nav-pinned-head");
+        let toggle_rect = find(crate::shell::zen::FOLDERS_KEY);
+        let picker_rect = find("nav-account-picker");
+
+        let head_mid_x = head_rect[0] + head_rect[2] / 2.0;
+        let head_right = head_rect[0] + head_rect[2];
+        let toggle_right = toggle_rect[0] + toggle_rect[2];
+        let picker_right = picker_rect[0] + picker_rect[2];
+
+        assert!(
+            toggle_rect[0] > head_mid_x,
+            "docked sidebar toggle must be right-aligned (x={} should be > head midpoint {})",
+            toggle_rect[0],
+            head_mid_x
+        );
+        assert!(
+            (toggle_right - (head_right - NAV_INSET)).abs() < 0.5,
+            "docked sidebar toggle right edge ({toggle_right}) must match head right - NAV_INSET ({})",
+            head_right - NAV_INSET
+        );
+        assert!(
+            (toggle_right - picker_right).abs() < 0.5,
+            "docked sidebar toggle right edge ({toggle_right}) must align with account picker right edge ({picker_right})"
+        );
     }
 }
