@@ -23,7 +23,7 @@ use inbox_api::{
 };
 use inbox_core::settings::ThreadReadMode;
 use inbox_core::time::LocalClock;
-use rune::{El, Icon, Tx, col, el, icon, row, text};
+use rune::{El, Icon, Span, Tx, col, el, icon, rich, row, text};
 use rune_kit::Kit;
 
 use super::{
@@ -156,7 +156,12 @@ pub fn set_mode(key: &Key, mode: ViewMode) {
 }
 
 /// Toggles `key` between `ViewMode::Summary` and `ViewMode::Full`, returning the new mode.
+/// No-op (stays `ViewMode::Full`) on Full-by-default threads where the full summary is already
+/// shown statically above the email.
 pub fn toggle_mode(mail: &Mail, key: &Key, show_composer: bool) -> ViewMode {
+    if !can_toggle(mail, key) {
+        return ViewMode::Full;
+    }
     let next = if is_summary(mail, key, show_composer) {
         ViewMode::Full
     } else {
@@ -233,9 +238,40 @@ fn eligible_triage_for_page(page: &ReaderPage) -> Option<&ThreadTriage> {
     Some(triage)
 }
 
-/// Whether the thread currently has a safe, displayable reader summary.
+/// Whether `page` defaults to opening in Summary mode under `setting`.
+///
+/// Threads where this is `false` send the user straight to the full email on open (short human
+/// mail, Newsletters, New people under `Smart`; any thread under `ThreadReadMode::Full`; impostor,
+/// prompt-injection, or untriaged threads). Those threads render their full summary statically
+/// above the email and disable Summary <-> Full toggling.
+fn default_opens_in_summary_for_page(setting: ThreadReadMode, page: &ReaderPage) -> bool {
+    let Some(triage) = eligible_triage_for_page(page) else {
+        return false;
+    };
+    let has_impostor = page.messages.iter().any(|m| m.impostor.is_some());
+    let human_chars = estimate_human_chars(page, triage);
+    compute_default_in_summary(setting, Some(triage), has_impostor, human_chars)
+}
+
+/// Whether `key` defaults to opening in Summary mode under the user's current `ThreadReadMode`.
+pub fn default_opens_in_summary(mail: &Mail, key: &Key) -> bool {
+    let Some(page) = mail.reader().page.as_ref().filter(|p| p.key == *key) else {
+        return false;
+    };
+    default_opens_in_summary_for_page(mail.settings().thread_read_mode, page)
+}
+
+/// Whether `key` supports toggling between the Summary Card and Full email views (clicking the
+/// summary strip or pressing `V`). True only for Summary-first threads.
+pub fn can_toggle(mail: &Mail, key: &Key) -> bool {
+    default_opens_in_summary(mail, key)
+}
+
+/// Whether `key` has an interactive Summary <-> Full toggle (used by `V` shortcut guards).
+/// To check whether a thread has any displayable summary (including static summaries on
+/// Full-by-default threads), use [`eligible_triage`].
 pub fn has_summary(mail: &Mail, key: &Key) -> bool {
-    eligible_triage(mail, key).is_some()
+    can_toggle(mail, key)
 }
 
 /// Pure decision helper matching `ThreadReadMode::opens_in_summary`.
@@ -298,20 +334,22 @@ fn estimate_human_chars(page: &ReaderPage, triage: &ThreadTriage) -> Option<usiz
 /// Whether `key` should currently render in `Summary` mode.
 ///
 /// Enforces:
-/// - Explicit user choice (`OVERRIDES`) always wins, including while inline compose is active
-///   (initial composer open snaps to Full once via `sync_composer_open` / `ensure_full`).
+/// - Full-by-default threads (`!default_opens_in_summary`) NEVER enter `Summary` mode; they
+///   render their entire summary statically above the full email.
+/// - On Summary-first threads, explicit user choice (`OVERRIDES`) always wins, including while
+///   inline compose is active (initial composer open snaps to Full once via `sync_composer_open`
+///   / `ensure_full`).
 /// - No auto-flip after open: once a loaded `ReaderPage` opens without a summary, a summary
 ///   landing later does not auto-flip the open page out from under the user.
 pub fn is_summary(mail: &Mail, key: &Key, _show_composer: bool) -> bool {
     let Some(page) = mail.reader().page.as_ref().filter(|p| p.key == *key) else {
         return false;
     };
-    let triage = eligible_triage_for_page(page);
-    if triage.is_none() {
-        // Latch `Full` once the page is loaded without a summary so late-arriving triage
-        // does not cause a layout jump.
-        let ks = key_str(key);
-        let setting = mail.settings().thread_read_mode;
+    let setting = mail.settings().thread_read_mode;
+    let ks = key_str(key);
+    if !default_opens_in_summary_for_page(setting, page) {
+        // Latch `Full` once the page is loaded without a summary (or when it opens in Full by
+        // default) so late-arriving triage does not cause a layout jump.
         OPENED_AS.with_borrow_mut(|o| {
             if o.as_ref().is_none_or(|(k, m, _)| *k != ks || *m != setting) {
                 *o = Some((ks, setting, false));
@@ -319,11 +357,9 @@ pub fn is_summary(mail: &Mail, key: &Key, _show_composer: bool) -> bool {
         });
         return false;
     }
-    let ks = key_str(key);
     if let Some(mode) = OVERRIDES.with_borrow(|m| m.get(&ks).copied()) {
         return mode == ViewMode::Summary;
     }
-    let setting = mail.settings().thread_read_mode;
     OPENED_AS.with_borrow_mut(|o| {
         if let Some((k, m, latched)) = o.as_ref()
             && *k == ks
@@ -331,12 +367,8 @@ pub fn is_summary(mail: &Mail, key: &Key, _show_composer: bool) -> bool {
         {
             return *latched;
         }
-        let triage_ref = triage;
-        let has_impostor = page.messages.iter().any(|m| m.impostor.is_some());
-        let human_chars = triage_ref.and_then(|t| estimate_human_chars(page, t));
-        let opens = compute_default_in_summary(setting, triage_ref, has_impostor, human_chars);
-        *o = Some((ks, setting, opens));
-        opens
+        *o = Some((ks, setting, true));
+        true
     })
 }
 
@@ -1103,8 +1135,8 @@ fn hero_fact_block<S: Host>(
         )
 }
 
-/// Inner content of the slim 1-line Summary strip (shared between steady `compact_strip` and the
-/// animated two-card swap).
+/// Inner content of the interactive 1-line Summary strip shown on Summary-first threads when
+/// reading in `Full` mode. Uses a concise `"Summary ⌄"` cue instead of debug provenance.
 fn compact_strip_content(
     k: &Kit,
     clock: &LocalClock,
@@ -1114,9 +1146,9 @@ fn compact_strip_content(
 ) -> El {
     let i = theme::ink(k.dark);
     let tail = if triage.row.state == TriageState::Stale {
-        "Updating…".to_owned()
+        "Updating…"
     } else {
-        format_provenance(triage).unwrap_or_else(|| "Summary".to_owned())
+        "Summary"
     };
     let hero_prefix = triage
         .summary
@@ -1169,9 +1201,175 @@ fn compact_strip_content(
         )
 }
 
-/// Quiet 1-line summary lead strip rendered above messages when reading in `Full` mode and a
-/// summary exists. Clicking switches cleanly in one frame into `Summary` mode (matching Crypt's
-/// native folded-message card: no press scale, no height-clip tween).
+/// Static, non-expandable full summary rendered above messages on Full-by-default threads
+/// (short human mail, Newsletters, New people under `Smart`, or any thread under
+/// `ThreadReadMode::Full`). Never truncates summary text or bullets, and omits provenance text,
+/// expand chevron, hover/press/focus states, and click handlers.
+pub fn static_summary_strip(
+    k: &Kit,
+    mail: &Mail,
+    key: &Key,
+    page: &ReaderPage,
+    triage: &ThreadTriage,
+    look: ReaderLook,
+) -> Option<El> {
+    let summary = triage.summary.as_ref()?;
+    let lead = summary.lead.trim();
+    let bullets: Vec<&str> = summary
+        .bullets
+        .iter()
+        .map(|b| b.trim())
+        .filter(|b| !b.is_empty())
+        .collect();
+    if lead.is_empty() && bullets.is_empty() {
+        return None;
+    }
+
+    let i = theme::ink(k.dark);
+    let clock = mail.clock();
+    let code_fresh = summary
+        .hero
+        .as_ref()
+        .is_none_or(|h| !matches!(h, HeroFact::Code { .. }) || code_status_for_page(mail, key, page, triage).fresh);
+    let hero_prefix = summary
+        .hero
+        .as_ref()
+        .and_then(|h| compact_hero_label(h, clock, code_fresh).map(|lbl| (hero_glyph(h), lbl)));
+    let glyph = hero_prefix.as_ref().map(|(g, _)| *g).unwrap_or(&SUMMARY_LINES);
+    let has_hero_prefix = hero_prefix.is_some();
+
+    let hero_includes_due = matches!(
+        summary.hero.as_ref(),
+        Some(HeroFact::Total { kind: HeroTotalKind::Invoice, due: Some(_), .. })
+    );
+    let due_chip = (!hero_includes_due)
+        .then_some(triage.row.due_date_ms)
+        .flatten()
+        .map(|ms| due_well_chip(k, Some("Due"), format_due_chip_value(ms, triage.row.due_date_only, clock)));
+
+    let has_bullets = bullets.len() >= 2;
+    let body = if has_bullets {
+        let mut list = col()
+            .key("static-summary-bullets")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(5.0);
+        if let Some((_, badge)) = hero_prefix {
+            list = list.child(
+                text(badge)
+                    .key("static-summary-hero")
+                    .font(weight(ty::UI, 600.0))
+                    .color(i.text)
+                    .wrap()
+                    .w_full()
+                    .selectable(true)
+                    .selection_color(k.selection()),
+            );
+        }
+        for (idx, item) in bullets.into_iter().enumerate() {
+            list = list.child(
+                row()
+                    .key(format!("static-summary-bullet-{idx}"))
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(text("•").font(ty::UI).color(i.faint).a11y_hidden())
+                    .child(
+                        text(item.to_owned())
+                            .font(ty::UI)
+                            .color(i.muted)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .selectable(true)
+                            .selection_color(k.selection()),
+                    ),
+            );
+        }
+        list
+    } else if let Some((_, badge)) = hero_prefix {
+        if lead.is_empty() {
+            text(badge)
+                .key("static-summary-lead")
+                .font(weight(ty::UI, 600.0))
+                .color(i.text)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .selectable(true)
+                .selection_color(k.selection())
+        } else {
+            let shown = format!("{badge} · {lead}");
+            let sep_start = badge.len();
+            let sep_end = sep_start + " · ".len();
+            let spans = vec![
+                Span::new(0, sep_start).color(i.text).weight(600.0),
+                Span::new(sep_start, sep_end).color(i.faint),
+                Span::new(sep_end, shown.len()).color(i.muted),
+            ];
+            rich(shown, spans)
+                .key("static-summary-lead")
+                .font(ty::UI)
+                .color(i.muted)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .selectable(true)
+                .selection_color(k.selection())
+        }
+    } else {
+        text(lead.to_owned())
+            .key("static-summary-lead")
+            .font(ty::UI)
+            .color(i.muted)
+            .wrap()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .selectable(true)
+            .selection_color(k.selection())
+    };
+
+    let reach = bleed(look, 0.0);
+    // Avoid a redundant `≡ •` double-marker on multi-bullet summaries unless a hero glyph heads it.
+    let leading_icon = (!has_bullets || has_hero_prefix).then(|| {
+        row()
+            .h(ty::UI.line_height)
+            .center_y()
+            .shrink()
+            .child(icon(glyph, 13.0).color(i.muted).a11y_hidden())
+    });
+    Some(
+        row()
+            .key("summary-static-strip")
+            .role("region")
+            .label("Summary")
+            .w(reach_width(look, reach))
+            .ml(-reach)
+            .px(card_pad(look, reach))
+            .py(if has_bullets { 10.0 } else { 7.5 })
+            .min_h(STRIP_H)
+            .mb(SPACE)
+            .gap(8.0)
+            .items_start()
+            .radius(CARD_R)
+            .fill(card_ink(k.dark))
+            .children(leading_icon)
+            .child(body)
+            .children(due_chip),
+    )
+}
+
+/// Summary strip rendered above messages when reading in `Full` mode and a summary exists:
+/// - For **Full-by-default** threads (`!can_toggle`): renders [`static_summary_strip`] with the
+///   full, unwrapped summary text / bullets and zero expand chrome or click handler.
+/// - For **Summary-first** threads (`can_toggle`): renders a quiet 1-line clickable strip that
+///   switches cleanly in one frame back into `Summary` mode (matching Crypt's native
+///   folded-message card: no press scale, no height-clip tween).
 pub fn compact_strip<S: Host>(
     k: &Kit,
     mail: &Mail,
@@ -1180,6 +1378,9 @@ pub fn compact_strip<S: Host>(
     triage: &ThreadTriage,
     look: ReaderLook,
 ) -> Option<El> {
+    if !can_toggle(mail, key) {
+        return static_summary_strip(k, mail, key, page, triage, look);
+    }
     let summary = triage.summary.as_ref()?;
     let lead = summary.lead.trim();
     if lead.is_empty() {
@@ -2464,5 +2665,711 @@ mod tests {
             assert_eq!(format_due_chip_value(tue_utc + 4 * DAY_MS, true, clock), "Sat");
             assert_eq!(format_due_chip_value(tue_utc + 10 * DAY_MS, true, clock), "Jan 15");
         }
+    }
+
+    struct ReaderTestHost {
+        mail: Mail,
+        html: crate::html::Html,
+        composer: crate::compose::Composer,
+        key: Key,
+        pane_w: f32,
+        pane_h: f32,
+    }
+
+    impl Host for ReaderTestHost {
+        fn mail(&self) -> &Mail { &self.mail }
+        fn send(&mut self, event: Event, _tx: &mut Tx) { let _ = self.mail.step(event, 0.0); }
+        fn send_quiet(&mut self, event: Event) { let _ = self.mail.step(event, 0.0); }
+        fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+        fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+        fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+        fn mac(&self) -> crate::native::MacState { unreachable!() }
+        fn send_when_read(&mut self, _: Key, _: Event, _: &mut Tx) {}
+        fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+        fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+        fn remote_back(&mut self) -> bool { false }
+        fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+        fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+        fn html(&self) -> &crate::html::Html { &self.html }
+        fn html_mut(&mut self) -> &mut crate::html::Html { &mut self.html }
+        fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+        fn composer(&self) -> &crate::compose::Composer { &self.composer }
+        fn compose_mut(&mut self) -> &mut crate::compose::Composer { &mut self.composer }
+        fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+        fn compose_enter(&mut self, _: crate::compose::Field) {}
+        fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+        fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+        fn compose_hide_people(&mut self) {}
+        fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+        fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+        fn compose_toggle(&mut self, _: bool) {}
+        fn compose_show_bcc(&mut self) {}
+        fn compose_keep_this(&mut self) {}
+        fn compose_open_other(&mut self, _: &mut Tx) {}
+        fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+        fn compose_line(&mut self, _: &str) {}
+        fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+        fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+        fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+        fn compose_all_files(&mut self) {}
+        fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+        fn cancel_remove(&mut self) -> bool { false }
+        fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+        fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+        fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+        fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+        fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+        fn compose_moving(&mut self, _: f64) {}
+        fn compose_from_open(&mut self) {}
+        fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+        fn compose_later_open(&mut self, _: bool) {}
+        fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_later_unread(&mut self) {}
+        fn compose_from(&mut self, _: String, _: String) {}
+        fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+        fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+        fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+        fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+        fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+        fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+    }
+
+    fn reader_test_view(s: &ReaderTestHost, cx: &mut rune::Cx<ReaderTestHost>) -> El {
+        let settings = s.mail.settings();
+        let theme_look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
+        let k = theme::kit(theme_look);
+        let i = theme::ink(k.dark);
+        let look = ReaderLook {
+            title: theme::reading::TITLE_NARROW,
+            body: theme::reading::BODY,
+            sender: theme::reading::SENDER,
+            measure: theme::reading::MEASURE,
+            top: 26.0,
+            title_in_band: false,
+        };
+        super::super::set_pane_now(Some(s.pane_w));
+        col()
+            .w(s.pane_w)
+            .h(s.pane_h)
+            .fill(i.page)
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .child(super::super::thread_view::<ReaderTestHost>(
+                &k,
+                &s.mail,
+                &s.html,
+                &s.composer,
+                &s.key,
+                look,
+            ))
+    }
+
+    fn make_mail_with_page(
+        read_mode: ThreadReadMode,
+        now_ms: i64,
+        key: &Key,
+        page: ReaderPage,
+    ) -> Mail {
+        let mut settings = inbox_core::Settings::default();
+        settings.thread_read_mode = read_mode;
+        let mut mail = Mail::new(
+            settings,
+            LocalClock::new(now_ms, -8 * 3600),
+            &std::collections::HashMap::new(),
+        );
+        let dir = inbox_api::DirectoryPage {
+            network: inbox_api::NetworkPath::default(),
+            download_anyway: false,
+            disk_full: false,
+            damaged: false,
+            repairing: false,
+            repaired: None,
+            failed_sign_in: None,
+            revision: 1,
+            accounts: vec![inbox_api::Account {
+                step_check: None,
+                send_limit: None,
+                trouble: None,
+                google_client: None,
+                google_built_in: false,
+                microsoft_registration: None,
+                server: None,
+                client_adoption: None,
+                old_grant: None,
+                inventory: inbox_api::Inventory::default(),
+                repair: inbox_api::RepairStatus::default(),
+                identities: Vec::new(),
+                identity_facts: Vec::new(),
+                write_rights: inbox_api::WriteRights::default(),
+                backfill: inbox_api::BackfillState::Complete,
+                last_checked_ms: None,
+                info: inbox_api::AccountInfo {
+                    id: key.account.clone(),
+                    name: "Personal".into(),
+                    kind: "google".into(),
+                    owner: "Me".into(),
+                    address: Some("me@example.com".into()),
+                    hue: 0.0,
+                    filing: "label".into(),
+                },
+                rights: inbox_api::Capabilities {
+                    can_send: true,
+                    open: true,
+                    mark: inbox_api::Authority::Remote,
+                    star: inbox_api::Authority::Remote,
+                    archive: inbox_api::Authority::Remote,
+                    trash: inbox_api::Authority::Remote,
+                    remote_writes: true,
+                    server: Vec::new(),
+                },
+                sync: inbox_api::SyncState::Idle,
+                last_synced_ms: None,
+                prefetch: inbox_api::PrefetchStatus::default(),
+                pending_changes: 0,
+            }],
+            boxes: Vec::new(),
+            unified: Vec::new(),
+            inbox: inbox_api::Count { total: 1, unread: 1 },
+            provider_inbox: None,
+            provider_starred: None,
+            starred: inbox_api::Count::default(),
+        };
+        mail.engine_ready();
+        let _ = mail.answer(crate::mail::Req::Directory, Ok(inbox_api::Answer::Directory(dir)), 0.0);
+        let _ = mail.step(crate::mail::Event::Activate(crate::mail::Item::Thread(key.clone())), 0.0);
+        let _ = mail.answer(
+            crate::mail::Req::Reader { key: key.clone(), after: None },
+            Ok(inbox_api::Answer::Reader(page)),
+            1.0,
+        );
+        mail
+    }
+
+    fn make_custom_page(
+        key: &Key,
+        title: &str,
+        sender_name: &str,
+        sender_addr: &str,
+        body: &str,
+        date_ms: i64,
+        triage: Option<ThreadTriage>,
+    ) -> ReaderPage {
+        let header = inbox_api::Header {
+            automated: None,
+            images_allowed: false,
+            unsubscribe: None,
+            problem: None,
+            arrived_at: None,
+            starred: false,
+            size_estimate: None,
+            unread: false,
+            parts: Vec::new(),
+            mailboxes: Vec::new(),
+            id: format!("m-{}", key.id),
+            date: date_ms,
+            from: inbox_api::mail::Person {
+                name: sender_name.into(),
+                address: Some(sender_addr.into()),
+            },
+            to: vec![inbox_api::mail::Person {
+                name: "Me".into(),
+                address: Some("me@example.com".into()),
+            }],
+            cc: Vec::new(),
+            preview: body.chars().take(120).collect(),
+            quoted: None,
+            invite: None,
+            attachments: Vec::new(),
+            mime: None,
+            fetchable: true,
+            text: Some(body.into()),
+            clipped: false,
+        };
+        ReaderPage {
+            earlier: None,
+            failure: None,
+            failed: 0,
+            ready: 1,
+            start: None,
+            focus: None,
+            key: key.clone(),
+            title: title.into(),
+            revision: 1,
+            total: 1,
+            messages: vec![inbox_api::ReaderMessage {
+                text_cut: None,
+                from_raw: format!("{sender_name} <{sender_addr}>"),
+                headers: inbox_api::MessageHeaders::default(),
+                text: inbox_api::TextState::Here,
+                from_me: false,
+                header,
+                content: inbox_api::ContentState::Loaded,
+                markup: Vec::new(),
+                authenticated_domain: None,
+                impostor: None,
+            }],
+            next: None,
+            triage,
+        }
+    }
+
+    #[test]
+    fn full_by_default_short_human_renders_static_summary_non_expandable_and_blocks_v() {
+        let now_ms = 1_797_625_200_000_i64; // 2026-12-18 12:20 PST
+        let key = Key::new("acct-1", "conv-sunday-afternoon-static");
+        let mut triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Skip,
+            "Sasha says Mum can take Pip Sunday afternoon — cinema or long lunch?",
+        );
+        triage.row.state = TriageState::Seeded;
+        triage.model = Some("aplos-demo-seed-v1".into());
+        let page = make_custom_page(
+            &key,
+            "Sunday afternoon",
+            "Sasha Ellis",
+            "sasha@example.com",
+            "Mum says she can take Pip on Sunday afternoon if we want to go to the cinema. Anything you want to see?\n\nIf not, we could just go for a long lunch instead.",
+            now_ms,
+            Some(triage),
+        );
+        let mail = make_mail_with_page(ThreadReadMode::Smart, now_ms, &key, page);
+
+        // Full-by-default invariants: non-expandable, V disabled, set_mode cannot force Summary.
+        assert!(!default_opens_in_summary(&mail, &key));
+        assert!(!can_toggle(&mail, &key));
+        assert!(!has_summary(&mail, &key));
+        assert!(!is_summary(&mail, &key, false));
+        assert_eq!(toggle_mode(&mail, &key, false), ViewMode::Full);
+        set_mode(&key, ViewMode::Summary);
+        assert!(!is_summary(&mail, &key, false));
+
+        let host = ReaderTestHost {
+            mail,
+            html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            composer: crate::compose::Composer::new(None),
+            key: key.clone(),
+            pane_w: 840.0,
+            pane_h: 560.0,
+        };
+        let mut rt = rune::Runtime::new(host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let elems = rt.elements();
+        let static_strip = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("summary-static-strip"))
+            .expect("Full-by-default thread must render summary-static-strip");
+        assert_eq!(static_strip.role, "region");
+        assert!(static_strip.help.is_none(), "static summary must have no expand tooltip");
+        assert!(
+            !elems.iter().any(|e| e.key.as_deref() == Some("summary-compact-strip")),
+            "Full-by-default thread must NOT render interactive summary-compact-strip"
+        );
+        assert!(
+            !elems.iter().any(|e| e.key.as_deref() == Some("summary-card")),
+            "Full-by-default thread must NOT render summary-card"
+        );
+        assert!(
+            elems.iter().any(|e| e.key.as_deref() == Some("static-summary-lead")),
+            "static summary lead text must render"
+        );
+        // Must never display "Triaged" or "Demo" provenance anywhere in the summary bar.
+        for e in &elems {
+            if let Some(lbl) = e.label.as_deref() {
+                assert!(!lbl.contains("Triaged"), "unexpected provenance label: {lbl}");
+                assert!(!lbl.contains("Demo"), "unexpected demo provenance label: {lbl}");
+            }
+        }
+
+        // Hovering and clicking the static strip must NOT highlight or switch to Summary.
+        let cx = static_strip.rect[0] + static_strip.rect[2] * 0.5;
+        let cy = static_strip.rect[1] + static_strip.rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after_hover = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("summary-static-strip"))
+            .unwrap();
+        assert_eq!(after_hover.hover, 0.0, "static summary must not have hover state");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(!is_summary(&rt.state.mail, &key, false));
+        assert!(
+            rt.elements().into_iter().any(|e| e.key.as_deref() == Some("summary-static-strip")),
+            "clicking static summary must remain in Full with static summary"
+        );
+
+        // Focusing reader and pressing `V` must NOT switch to Summary.
+        let rx = 420.0;
+        let ry = 300.0;
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("v".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!is_summary(&rt.state.mail, &key, false));
+        assert!(
+            !rt.elements().into_iter().any(|e| e.key.as_deref() == Some("summary-card")),
+            "pressing V on Full-by-default thread must not open Summary Card"
+        );
+    }
+
+    #[test]
+    fn full_by_default_multiline_bullets_newsletter_and_always_full_never_truncate() {
+        let now_ms = 1_797_625_200_000_i64;
+
+        // 1. Newsletter under Smart in a narrow Split-view pane (460pt): wraps onto multiple lines
+        //    with zero truncation and cannot expand.
+        let nl_key = Key::new("acct-1", "conv-newsletter-narrow");
+        let nl_triage = make_triage(
+            AplosJob::Read,
+            SidebarBucket::Newsletters,
+            SummaryEligibility::Recommended,
+            "Issue #48 covers why local-first sync engines avoid central locks, benchmarks SQLite WAL throughput on M4 Macs, and shares three field notes on offline conflict resolution.",
+        );
+        let nl_page = make_custom_page(
+            &nl_key,
+            "Systems Weekly #48: Local-first sync at scale",
+            "Systems Weekly",
+            "digest@systemsweekly.example",
+            "Welcome back to Systems Weekly. This week we dive deep into local-first sync engines and SQLite WAL benchmarks.",
+            now_ms,
+            Some(nl_triage),
+        );
+        let nl_mail = make_mail_with_page(ThreadReadMode::Smart, now_ms, &nl_key, nl_page);
+        assert!(!default_opens_in_summary(&nl_mail, &nl_key));
+        assert!(!can_toggle(&nl_mail, &nl_key));
+        let nl_host = ReaderTestHost {
+            mail: nl_mail,
+            html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            composer: crate::compose::Composer::new(None),
+            key: nl_key.clone(),
+            pane_w: 460.0,
+            pane_h: 560.0,
+        };
+        let mut nl_rt = rune::Runtime::new(nl_host, reader_test_view, (460.0, 560.0), rune::Env::new(true, 1.0));
+        nl_rt.frame(0.0);
+        let nl_elems = nl_rt.elements();
+        let nl_strip = nl_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("summary-static-strip"))
+            .expect("Newsletter under Smart must render static summary");
+        let nl_lead = nl_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("static-summary-lead"))
+            .expect("Newsletter static lead must render");
+        assert!(
+            nl_lead.rect[3] > ty::UI.line_height * 1.5,
+            "long newsletter summary in 460pt split pane must wrap across multiple lines, got height {}",
+            nl_lead.rect[3]
+        );
+        assert!(
+            nl_strip.rect[3] > STRIP_H + 10.0,
+            "static strip must grow vertically to show full wrapped summary, got height {}",
+            nl_strip.rect[3]
+        );
+
+        // 2. Complex multi-bullet thread + Due chip under ThreadReadMode::Full ("Always Full"):
+        //    shows all bullets + Due chip statically, non-expandable.
+        let full_key = Key::new("acct-1", "conv-wren-fox-always-full");
+        let mut full_triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Juliet wants larger prices and a sourdough drawing swap by the 5th.",
+        );
+        full_triage.row.due_date_ms = Some(1_797_897_600_000); // +3 days UTC civil
+        full_triage.row.due_date_only = true;
+        full_triage.summary.as_mut().unwrap().bullets = vec![
+            "Make menu prices slightly larger and swap cinnamon bun for a sourdough drawing".into(),
+            "Deliver print-ready files by the 5th ahead of printing on the 8th".into(),
+        ];
+        let full_page = make_custom_page(
+            &full_key,
+            "Wren & Fox menu boards",
+            "Juliet Hart",
+            "juliet@wrenandfox.example",
+            "Hi! We love the new menu boards. Two small tweaks before we go to print on the 8th: could you bump the price type size slightly and swap the cinnamon bun illustration for a sourdough loaf? If you can send print-ready PDFs by the 5th that gives our printer plenty of room.",
+            now_ms,
+            Some(full_triage),
+        );
+        let full_mail = make_mail_with_page(ThreadReadMode::Full, now_ms, &full_key, full_page);
+        assert!(!default_opens_in_summary(&full_mail, &full_key));
+        assert!(!can_toggle(&full_mail, &full_key));
+        assert!(!is_summary(&full_mail, &full_key, false));
+        let full_host = ReaderTestHost {
+            mail: full_mail,
+            html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            composer: crate::compose::Composer::new(None),
+            key: full_key.clone(),
+            pane_w: 840.0,
+            pane_h: 560.0,
+        };
+        let mut full_rt = rune::Runtime::new(full_host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
+        full_rt.frame(0.0);
+        let full_elems = full_rt.elements();
+        assert!(full_elems.iter().any(|e| e.key.as_deref() == Some("summary-static-strip")));
+        assert!(full_elems.iter().any(|e| e.key.as_deref() == Some("static-summary-bullets")));
+        assert!(full_elems.iter().any(|e| e.key.as_deref() == Some("static-summary-bullet-0")));
+        assert!(full_elems.iter().any(|e| e.key.as_deref() == Some("static-summary-bullet-1")));
+        assert!(full_elems.iter().any(|e| e.key.as_deref() == Some("summary-due")));
+        assert!(!full_elems.iter().any(|e| e.key.as_deref() == Some("summary-compact-strip")));
+
+        // 3. Invoice hero under ThreadReadMode::Full: renders hero prefix + lead without duplicating Due chip.
+        let inv_key = Key::new("acct-1", "conv-invoice-always-full");
+        let mut inv_triage = make_triage(
+            AplosJob::Update,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Stratus Cloud sent December invoice INV-2026-0941 for production compute.",
+        );
+        inv_triage.row.due_date_ms = Some(1_799_107_200_000);
+        inv_triage.row.due_date_only = true;
+        inv_triage.summary.as_mut().unwrap().hero = Some(HeroFact::Total {
+            kind: HeroTotalKind::Invoice,
+            amount: "$3,420".into(),
+            due: Some(inbox_api::HeroWall { ms: 1_799_107_200_000, date_only: true }),
+            reference: Some("INV-2026-0941".into()),
+            link: None,
+        });
+        let inv_page = make_custom_page(
+            &inv_key,
+            "Stratus Cloud invoice INV-2026-0941",
+            "Stratus Cloud Billing",
+            "billing@stratuscloud.example",
+            "Your December invoice INV-2026-0941 for $3,420.00 is ready and due Jan 5.",
+            now_ms,
+            Some(inv_triage),
+        );
+        let inv_mail = make_mail_with_page(ThreadReadMode::Full, now_ms, &inv_key, inv_page);
+        assert!(!can_toggle(&inv_mail, &inv_key));
+        let inv_host = ReaderTestHost {
+            mail: inv_mail,
+            html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            composer: crate::compose::Composer::new(None),
+            key: inv_key.clone(),
+            pane_w: 840.0,
+            pane_h: 560.0,
+        };
+        let mut inv_rt = rune::Runtime::new(inv_host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
+        inv_rt.frame(0.0);
+        let inv_elems = inv_rt.elements();
+        assert!(inv_elems.iter().any(|e| e.key.as_deref() == Some("summary-static-strip")));
+        assert!(inv_elems.iter().any(|e| e.key.as_deref() == Some("static-summary-lead")));
+        assert!(
+            !inv_elems.iter().any(|e| e.key.as_deref() == Some("summary-due")),
+            "invoice hero prefix already contains due date so summary-due chip must not duplicate it"
+        );
+
+        // 4. New person under Smart (even with long body): Full-by-default -> static summary.
+        let np_key = Key::new("acct-1", "conv-new-person-smart");
+        let np_triage = make_triage(
+            AplosJob::NewPerson,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Maya introduces herself from Northwind Design and asks for a 20-minute intro call next week.",
+        );
+        let long_body = "Hi there, ".to_owned() + &"I noticed your work on Aplos Mail and wanted to introduce myself. ".repeat(10);
+        let np_page = make_custom_page(
+            &np_key,
+            "Quick intro from Northwind",
+            "Maya Patel",
+            "maya@northwind.example",
+            &long_body,
+            now_ms,
+            Some(np_triage),
+        );
+        let np_mail = make_mail_with_page(ThreadReadMode::Smart, now_ms, &np_key, np_page);
+        assert!(!default_opens_in_summary(&np_mail, &np_key));
+        assert!(!can_toggle(&np_mail, &np_key));
+    }
+
+    #[test]
+    fn untriaged_empty_and_impostor_threads_render_no_static_summary_box() {
+        let now_ms = 1_797_625_200_000_i64;
+
+        // 1. Triaged with empty lead -> zero summary box, zero untriaged strip.
+        let empty_key = Key::new("acct-1", "conv-empty-lead");
+        let mut empty_triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Skip,
+            "   ",
+        );
+        empty_triage.row.state = TriageState::Ready;
+        let empty_page = make_custom_page(
+            &empty_key,
+            "Quick note",
+            "Sam",
+            "sam@example.com",
+            "Thanks!",
+            now_ms,
+            Some(empty_triage),
+        );
+        let empty_mail = make_mail_with_page(ThreadReadMode::Smart, now_ms, &empty_key, empty_page);
+        assert!(eligible_triage(&empty_mail, &empty_key).is_none());
+        assert!(!can_toggle(&empty_mail, &empty_key));
+        let empty_host = ReaderTestHost {
+            mail: empty_mail,
+            html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            composer: crate::compose::Composer::new(None),
+            key: empty_key.clone(),
+            pane_w: 840.0,
+            pane_h: 560.0,
+        };
+        let mut empty_rt = rune::Runtime::new(empty_host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
+        empty_rt.frame(0.0);
+        let empty_elems = empty_rt.elements();
+        assert!(!empty_elems.iter().any(|e| e.key.as_deref() == Some("summary-static-strip")));
+        assert!(!empty_elems.iter().any(|e| e.key.as_deref() == Some("summary-compact-strip")));
+        assert!(!empty_elems.iter().any(|e| e.key.as_deref() == Some("untriaged-strip")));
+
+        // 2. Impostor-flagged message with Ready triage -> zero summary box, zero untriaged strip.
+        let imp_key = Key::new("acct-1", "conv-impostor-no-summary");
+        let mut imp_triage = make_triage(
+            AplosJob::Update,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Suspicious billing update",
+        );
+        imp_triage.row.state = TriageState::Ready;
+        let mut imp_page = make_custom_page(
+            &imp_key,
+            "Urgent wire transfer",
+            "CEO",
+            "ceo@evil.example",
+            "Please wire funds immediately.",
+            now_ms,
+            Some(imp_triage),
+        );
+        imp_page.messages[0].impostor = Some(inbox_api::Impostor::Lookalike {
+            domain: "evil.example".into(),
+            like: "company.example".into(),
+        });
+        let imp_mail = make_mail_with_page(ThreadReadMode::Summary, now_ms, &imp_key, imp_page);
+        assert!(eligible_triage(&imp_mail, &imp_key).is_none());
+        assert!(!can_toggle(&imp_mail, &imp_key));
+        assert!(!is_summary(&imp_mail, &imp_key, false));
+        let imp_host = ReaderTestHost {
+            mail: imp_mail,
+            html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            composer: crate::compose::Composer::new(None),
+            key: imp_key.clone(),
+            pane_w: 840.0,
+            pane_h: 560.0,
+        };
+        let mut imp_rt = rune::Runtime::new(imp_host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
+        imp_rt.frame(0.0);
+        let imp_elems = imp_rt.elements();
+        assert!(!imp_elems.iter().any(|e| e.key.as_deref() == Some("summary-static-strip")));
+        assert!(!imp_elems.iter().any(|e| e.key.as_deref() == Some("summary-compact-strip")));
+        assert!(!imp_elems.iter().any(|e| e.key.as_deref() == Some("summary-card")));
+        assert!(!imp_elems.iter().any(|e| e.key.as_deref() == Some("untriaged-strip")));
+    }
+
+    #[test]
+    fn summary_first_thread_still_opens_in_summary_card_and_swaps_cleanly() {
+        let now_ms = 1_797_625_200_000_i64;
+        let key = Key::new("acct-1", "conv-summary-first-regression");
+        let mut triage = make_triage(
+            AplosJob::Ask,
+            SidebarBucket::Home,
+            SummaryEligibility::Recommended,
+            "Larkspur plans 140 field devices in March and asks whether concurrent offline edits and change attribution work.",
+        );
+        triage.row.state = TriageState::Seeded;
+        triage.model = Some("aplos-demo-seed-v1".into());
+        triage.row.due_date_ms = Some(1_797_811_200_000);
+        triage.row.due_date_only = true;
+        triage.summary.as_mut().unwrap().bullets = vec![
+            "Confirm whether a notebook can be edited on two offline devices at once".into(),
+            "Confirm whether users can see who changed what after reconnecting (140-device March rollout)".into(),
+        ];
+        let long_body = "Hi team,\n\nWe're planning a March rollout across 140 field tablets that spend most of each shift offline. Before we finalize the pilot, could you confirm two things for our security & field ops review?\n\n1. Can two field techs edit the same inspection notebook while both devices are offline, without losing entries when they reconnect?\n2. After sync completes, can supervisors see who changed what field and when?\n\nThanks so much — hoping to sign off by Thursday.\n\nBest,\nKemi";
+        let page = make_custom_page(
+            &key,
+            "Larkspur rollout: field teams in March",
+            "Kemi Okafor",
+            "kemi@larkspur.example",
+            long_body,
+            now_ms,
+            Some(triage),
+        );
+        let mail = make_mail_with_page(ThreadReadMode::Smart, now_ms, &key, page);
+
+        assert!(default_opens_in_summary(&mail, &key));
+        assert!(can_toggle(&mail, &key));
+        assert!(has_summary(&mail, &key));
+        assert!(is_summary(&mail, &key, false));
+
+        let host = ReaderTestHost {
+            mail,
+            html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            composer: crate::compose::Composer::new(None),
+            key: key.clone(),
+            pane_w: 840.0,
+            pane_h: 560.0,
+        };
+        let mut rt = rune::Runtime::new(host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Opens in Summary Card with clickable "See full email" strip.
+        let elems = rt.elements();
+        assert!(elems.iter().any(|e| e.key.as_deref() == Some("summary-card")));
+        let full_strip = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("summary-full-strip"))
+            .expect("Summary-first thread must render See full email strip");
+
+        // Clicking "See full email" switches to Full with interactive summary-compact-strip.
+        let fx = full_strip.rect[0] + full_strip.rect[2] * 0.5;
+        let fy = full_strip.rect[1] + full_strip.rect[3] * 0.5;
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+        assert!(!is_summary(&rt.state.mail, &key, false));
+
+        let elems_full = rt.elements();
+        let compact = elems_full
+            .iter()
+            .find(|e| e.key.as_deref() == Some("summary-compact-strip"))
+            .expect("Summary-first thread in Full must render interactive summary-compact-strip");
+        assert_eq!(compact.role, "button");
+        assert!(!elems_full.iter().any(|e| e.key.as_deref() == Some("summary-static-strip")));
+
+        // Clicking summary-compact-strip swaps right back to Summary Card.
+        let cx = compact.rect[0] + compact.rect[2] * 0.5;
+        let cy = compact.rect[1] + compact.rect[3] * 0.5;
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(is_summary(&rt.state.mail, &key, false));
+        assert!(rt.elements().into_iter().any(|e| e.key.as_deref() == Some("summary-card")));
+
+        // Pressing V via toggle_mode swaps cleanly both ways.
+        assert_eq!(toggle_mode(&rt.state.mail, &key, false), ViewMode::Full);
+        assert!(!is_summary(&rt.state.mail, &key, false));
+        assert_eq!(toggle_mode(&rt.state.mail, &key, false), ViewMode::Summary);
+        assert!(is_summary(&rt.state.mail, &key, false));
     }
 }

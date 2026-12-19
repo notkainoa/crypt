@@ -3948,8 +3948,9 @@ fn page<S: Host>(
         if ready || mail.reader_stepped() { body } else { body.opacity(0.0).a11y_hidden() }
     };
 
-    // Full mode: slim Summary card (when triaged with summary) or quiet untriaged strip
-    // (when untriaged / Pending / Failed) above the full email.
+    // Full mode: static full summary (for Full-by-default threads), interactive Summary strip
+    // (for Summary-first threads flipped to Full), or quiet untriaged strip (when untriaged /
+    // Pending / Failed) above the full email.
     let top_strip = match triage {
         Some(t) => summary::compact_strip::<S>(k, mail, key, page, t, look),
         None => summary::untriaged_strip::<S>(k, mail, key, page, look),
@@ -4236,6 +4237,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     let show_composer = can_reply && composing;
     summary::sync_composer_open(key, show_composer);
     let in_summary = summary::is_summary(mail, key, show_composer);
+    let can_toggle_summary = summary::can_toggle(mail, key);
     let triage_rev = mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| p.triage.as_ref()).map_or(0, |t| t.row.triage_rev);
     let retriage_busy = mail.ai.retriage_in_flight.is_some();
     let promote_done = mail
@@ -4257,7 +4259,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         mail.directory().revision,
         html.revision,
         (mail.files().photos_ready(), crate::mail::faces::revision()),
-        (in_summary, triage_rev, mail.ai.triage_rev, retriage_busy, summary::mode_rev()),
+        (in_summary, can_toggle_summary, triage_rev, mail.ai.triage_rev, retriage_busy, summary::mode_rev()),
     );
     let to = mail
         .reader()
@@ -4476,7 +4478,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
                     && !s.mail().going()
                     && plain
                     && matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("v"))
-                    && summary::has_summary(s.mail(), &key_for_keys)
+                    && summary::can_toggle(s.mail(), &key_for_keys)
                 {
                     if tx.key_repeat() {
                         return true;
