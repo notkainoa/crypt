@@ -64,9 +64,11 @@ impl Mail {
     /// list. Search, the attachment browser, cleanup, the screener, Drafts and Scheduled take the
     /// whole window as they do in Zen.
     pub fn split_on(&self) -> bool {
-        // Split is how a conversation reads whenever the window has room: the list is Zen's,
-        // full width, until a conversation is open (shell/split.rs `active`).
-        self.split.wide.get()
+        // Split is how a conversation reads when Split view is selected and the window has room:
+        // the list is Zen's, full width, until a conversation is open (shell/split.rs `active`).
+        // Always Zen keeps conversations full-width even on wide windows.
+        self.settings.view_layout == inbox_core::settings::ViewLayout::Split
+            && self.split.wide.get()
             && self.finder.as_ref().is_none_or(|f| self.split.wait_own && f.split.is_some())
             && self.browse.place.is_none()
             && !self.cleaning()
@@ -342,5 +344,28 @@ mod tests {
         assert!(m.composing_new());
         m.land(List::default(), false, &mut Effects::new());
         assert!(!m.composing_new());
+    }
+
+    #[test]
+    fn view_layout_split_auto_falls_back_to_zen_when_narrow_and_always_zen_never_splits() {
+        use inbox_core::settings::ViewLayout;
+        let mut m = mail();
+        // Default is Split: splits when wide, auto-Zen when narrow.
+        assert_eq!(m.settings().view_layout, ViewLayout::Split);
+        m.set_split_wide(true);
+        assert!(m.split_on(), "Split view should split on wide windows");
+        m.set_split_wide(false);
+        assert!(!m.split_on(), "Split view should auto-fall back to Zen on narrow windows");
+
+        // Switching to Always Zen stays in Zen even on wide windows.
+        m.set_split_wide(true);
+        m.step(Event::SetViewLayout(ViewLayout::Zen), 1.0);
+        assert_eq!(m.settings().view_layout, ViewLayout::Zen);
+        assert!(!m.split_on(), "Always Zen must stay in Zen even on wide windows");
+
+        // Switching back to Split restores split view on wide windows.
+        m.step(Event::SetViewLayout(ViewLayout::Split), 2.0);
+        assert_eq!(m.settings().view_layout, ViewLayout::Split);
+        assert!(m.split_on(), "Switching back to Split should re-enable split view when wide");
     }
 }

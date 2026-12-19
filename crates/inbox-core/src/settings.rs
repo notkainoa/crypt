@@ -275,7 +275,7 @@ pub struct Settings {
     /// Automatically archive sign-in / 2FA code and magic-link emails once they expire; on by default.
     #[serde(default = "on", alias = "auto_archive_expired_signin")]
     pub auto_archive_signin_codes: bool,
-    /// How the window lays out the list and a conversation: Zen (the default) or Split.
+    /// How the window lays out the list and a conversation: Split (the default, auto-Zen when narrow) or Always Zen.
     #[serde(default)]
     pub view_layout: ViewLayout,
     /// Split view's list column, in points (`SPLIT_WIDTH_MIN..=SPLIT_WIDTH_MAX`).
@@ -337,20 +337,20 @@ impl ThreadReadMode {
     }
 }
 
-/// How the window lays out the list and a conversation (Settings › Appearance › View).
+/// How the window lays out the list and a conversation (Settings › Appearance › Inbox view).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ViewLayout {
     /// The list takes the whole window, and an open conversation takes the list's place.
-    #[default]
     Zen,
     /// The list keeps a column at the window's start and the conversation reads beside it. A
     /// window narrower than `SPLIT_FROM` lays out as Zen until it's wide again.
+    #[default]
     Split,
 }
 
 impl ViewLayout {
-    pub const ALL: [ViewLayout; 2] = [ViewLayout::Zen, ViewLayout::Split];
+    pub const ALL: [ViewLayout; 2] = [ViewLayout::Split, ViewLayout::Zen];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -491,7 +491,7 @@ impl Default for Settings {
             open_motion: OpenMotion::Instant,
             reduce_motion: false,
             auto_archive_signin_codes: true,
-            view_layout: ViewLayout::Zen,
+            view_layout: ViewLayout::Split,
             split_width: SPLIT_WIDTH,
             thread_read_mode: ThreadReadMode::Smart,
             ai_row_summaries: true,
@@ -544,6 +544,7 @@ impl Settings {
             && self.accent == theme_accent()
             && self.text_size == TextSize::default()
             && !self.reduce_motion
+            && self.view_layout == ViewLayout::default()
             && self.changes.get(&self.preset).is_none_or(|c| c.density.is_none())
     }
 
@@ -569,6 +570,7 @@ impl Settings {
         self.accent = theme_accent();
         self.text_size = TextSize::default();
         self.reduce_motion = false;
+        self.view_layout = ViewLayout::default();
         self.change(|c| c.density = None);
     }
 
@@ -682,5 +684,22 @@ mod aplos_tests {
         assert!(!ThreadReadMode::Full.opens_in_summary(true, None, false));
         let m: ThreadReadMode = serde_json::from_str("\"summary\"").expect("slug");
         assert_eq!(m, ThreadReadMode::Summary);
+    }
+
+    #[test]
+    fn view_layout_defaults_to_split_and_resets_with_appearance() {
+        let mut s = Settings::default();
+        assert_eq!(s.view_layout, ViewLayout::Split);
+        assert!(s.is_appearance_default());
+
+        s.view_layout = ViewLayout::Zen;
+        assert!(!s.is_appearance_default());
+        let json = serde_json::to_string(&s).expect("serialize");
+        let parsed: Settings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.view_layout, ViewLayout::Zen);
+
+        s.reset_appearance();
+        assert_eq!(s.view_layout, ViewLayout::Split);
+        assert!(s.is_appearance_default());
     }
 }

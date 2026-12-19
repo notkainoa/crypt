@@ -10,7 +10,7 @@ use inbox_api::{
     ReasoningLevel, SidebarBucket, TriageCatchupScope, TriageRunMode, curated_latest_models,
     reasoning_description, reasoning_resolved_label,
 };
-use inbox_core::settings::ThreadReadMode;
+use inbox_core::settings::{ThreadReadMode, ViewLayout};
 use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
 use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
@@ -133,7 +133,19 @@ pub fn section_for_key(key: &str) -> Section {
     if key == "snippets-heading" || key == "snippets" || key.starts_with("snippet-") {
         return Section::Snippets;
     }
-    if matches!(key, "appearance-heading" | "mode" | "theme" | "accent" | "text-size" | "sidebar-setting" | "reduce-motion" | "opening" | "reset-appearance")
+    if matches!(
+        key,
+        "appearance-heading"
+            | "mode"
+            | "theme"
+            | "accent"
+            | "text-size"
+            | "sidebar-setting"
+            | "view-layout-setting"
+            | "reduce-motion"
+            | "opening"
+            | "reset-appearance"
+    )
         || key.starts_with("theme-")
     {
         return Section::Appearance;
@@ -1048,6 +1060,7 @@ fn appearance_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             true,
         ),
         sidebar_setting::<S>(k, mail.sidebar_docked(), content_w),
+        view_layout_setting::<S>(k, settings.view_layout, content_w),
         card_row(
             k,
             "reduce-motion",
@@ -3482,6 +3495,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Accent", subtitle: "Highlight color for unread and focus", keywords: "color colour blue indigo teal green amber rose violet", section: Section::Appearance, target_key: "accent" },
     SearchEntry { title: "Text size", subtitle: "Scale text and controls across the app", keywords: "font size zoom scale smaller larger", section: Section::Appearance, target_key: "text-size" },
     SearchEntry { title: "Sidebar", subtitle: "Drawer overlay or docked sidebar layout", keywords: "drawer docked navigation layout panel", section: Section::Appearance, target_key: "sidebar-setting" },
+    SearchEntry { title: "Inbox view", subtitle: "Split view or always Zen reading layout", keywords: "split view zen mode reading layout conversation pane side by side", section: Section::Appearance, target_key: "view-layout-setting" },
     SearchEntry { title: "Reduce motion", subtitle: "Minimize slide, fold, and fade transitions across the app", keywords: "animation motion reduce accessibility slide fold fade transition", section: Section::Appearance, target_key: "reduce-motion" },
     // Accounts
     SearchEntry { title: "Connected accounts", subtitle: "Manage Gmail, Outlook, iCloud, and IMAP accounts", keywords: "email account add remove sign in sync", section: Section::Accounts, target_key: "accounts-heading" },
@@ -4805,6 +4819,156 @@ fn docked_picture(k: &Kit, w: f32) -> El {
         .children(rows)
 }
 
+/// Settings › Appearance › Inbox view: two visual layout cards (Split vs Always Zen).
+fn view_layout_setting<S: Host>(k: &Kit, layout: ViewLayout, content_w: f32) -> El {
+    let i = theme::ink(k.dark);
+    let gap = 10.0;
+    let inner_w = (content_w - 32.0).max(200.0);
+    let w = if theme::frame::phone() { inner_w } else { ((inner_w - gap) / 2.0).floor() };
+    let options = [
+        (ViewLayout::Split, "Split", "List & email side by side · auto Zen when narrow"),
+        (ViewLayout::Zen, "Always Zen", "Full-width list and conversation, never splits"),
+    ];
+    let mut cards = row()
+        .key("view-layout-choices")
+        .w_full()
+        .gap(gap)
+        .role("radiogroup")
+        .label("Inbox view")
+        .focus_group();
+    for (at, (value, name, about)) in options.into_iter().enumerate() {
+        let on = layout == value;
+        let (font, color) = chosen_style(on);
+        let picture = match value {
+            ViewLayout::Split => split_picture(k, w - 16.0),
+            ViewLayout::Zen => zen_picture(k, w - 16.0),
+        };
+        let mut c = col()
+            .key(format!("view-layout-{}", value.name()))
+            .role("radio")
+            .label(format!("{name}: {about}"))
+            .checked(on)
+            .position_in_set(at + 1, 2)
+            .w(w)
+            .padding(8.0)
+            .gap(8.0)
+            .radius(10.0)
+            .border(1.0, i.rule)
+            .focusable(true)
+            .focus_selected(on)
+            .focus_ring(2.0, 0.0, i.accent)
+            .hover(i.hover)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(picture)
+            .child(
+                col()
+                    .px(2.0)
+                    .gap(2.0)
+                    .child(text(name).font(font).color(color).a11y_hidden())
+                    .child(text(about).font(ty::META).color(i.muted).wrap().w_full().a11y_hidden()),
+            )
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SetViewLayout(value), tx));
+        if on {
+            c = c.fill(i.chosen).border(1.5, i.accent);
+        }
+        cards = cards.child(k.interactive(c));
+    }
+    col()
+        .key("view-layout-setting")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(text("Inbox view").font(ty::CONTROL).color(i.text).a11y_hidden())
+        .child(cards)
+}
+
+fn split_picture(k: &Kit, w: f32) -> El {
+    let i = theme::ink(k.dark);
+    let h = (w * 0.56).round();
+    let band = vec![
+        el().absolute(w / 2.0 - 18.0, 5.0).w(36.0).h(8.0).radius(4.0).fill(i.well),
+        el().absolute(w / 2.0 - 17.0, 6.0).w(12.0).h(6.0).radius(3.0).fill(i.raised),
+        el().absolute(w - 34.0, 5.0).w(28.0).h(8.0).radius(4.0).fill(i.well),
+    ];
+    let inner_w = w - 10.0;
+    let pane_h = h - 22.0;
+    let list_w = (inner_w * 0.37).round();
+    let gap = 3.0;
+    let reader_x = 5.0 + list_w + gap;
+    let reader_w = (inner_w - list_w - gap).max(20.0);
+
+    let list_pane = el().absolute(5.0, 17.0).w(list_w).h(pane_h).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
+    let reader_pane = el().absolute(reader_x, 17.0).w(reader_w).h(pane_h).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
+
+    let mut list_rows = Vec::new();
+    for n in 0..5 {
+        let y = 23.0 + n as f32 * 11.5;
+        if n == 1 {
+            list_rows.push(el().absolute(8.0, y - 2.0).w(list_w - 6.0).h(10.0).radius(3.0).fill(i.chosen));
+            list_rows.push(el().absolute(8.0, y - 1.0).w(1.5).h(8.0).radius(1.0).fill(i.accent));
+        }
+        list_rows.push(mini_line(k, 12.0, y, (list_w - 18.0) * if n % 2 == 0 { 0.56 } else { 0.68 }, n == 1));
+        list_rows.push(mini_line(k, 12.0, y + 4.0, (list_w - 18.0) * 0.88, false));
+    }
+
+    let rx = reader_x + 8.0;
+    let rw = (reader_w - 16.0).max(16.0);
+    let reader_content = vec![
+        el().absolute(rx, 24.0).size(8.0, 8.0).radius(4.0).fill(i.well).border(1.0, i.edge),
+        mini_line(k, rx + 11.0, 24.5, rw * 0.55, true),
+        mini_line(k, rx + 11.0, 29.0, rw * 0.34, false),
+        el().absolute(rx, 37.0).w(rw).h(1.0).fill(i.rule),
+        mini_line(k, rx, 42.5, rw * 0.92, false),
+        mini_line(k, rx, 48.0, rw * 0.84, false),
+        mini_line(k, rx, 53.5, rw * 0.9, false),
+        mini_line(k, rx, 59.0, rw * 0.62, false),
+        mini_line(k, rx, 67.0, rw * 0.86, false),
+        mini_line(k, rx, 72.5, rw * 0.54, false),
+    ];
+
+    mini_window(k, w)
+        .children(mini_lights(k))
+        .children(band)
+        .child(list_pane)
+        .child(reader_pane)
+        .children(list_rows)
+        .children(reader_content)
+}
+
+fn zen_picture(k: &Kit, w: f32) -> El {
+    let i = theme::ink(k.dark);
+    let h = (w * 0.56).round();
+    let band = vec![
+        el().absolute(w / 2.0 - 18.0, 5.0).w(36.0).h(8.0).radius(4.0).fill(i.well),
+        el().absolute(w / 2.0 - 17.0, 6.0).w(12.0).h(6.0).radius(3.0).fill(i.raised),
+        el().absolute(w - 34.0, 5.0).w(28.0).h(8.0).radius(4.0).fill(i.well),
+    ];
+    let tray = el().absolute(5.0, 17.0).w(w - 10.0).h(h - 22.0).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
+
+    // Centered single-column Zen reading view (full-width canvas, no list beside it).
+    let col_w = ((w - 10.0) * 0.58).round();
+    let cx = ((w - col_w) / 2.0).round();
+    let content = vec![
+        mini_line(k, cx, 24.5, col_w * 0.62, true),
+        el().absolute(cx, 31.5).size(7.0, 7.0).radius(3.5).fill(i.well).border(1.0, i.edge),
+        mini_line(k, cx + 10.0, 33.5, col_w * 0.36, false),
+        el().absolute(cx, 42.0).w(col_w).h(1.0).fill(i.rule),
+        mini_line(k, cx, 47.5, col_w * 0.96, false),
+        mini_line(k, cx, 53.0, col_w * 0.9, false),
+        mini_line(k, cx, 58.5, col_w * 0.94, false),
+        mini_line(k, cx, 64.0, col_w * 0.68, false),
+        mini_line(k, cx, 72.0, col_w * 0.88, false),
+    ];
+
+    mini_window(k, w)
+        .children(mini_lights(k))
+        .children(band)
+        .child(tray)
+        .children(content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4848,6 +5012,145 @@ mod tests {
         let motion_hits = search_matches("reduce motion", &all);
         assert!(motion_hits.iter().any(|e| e.target_key == "reduce-motion" && e.section == Section::Appearance));
         assert_eq!(section_for_key("reduce-motion"), Section::Appearance);
+
+        let view_hits = search_matches("split view", &all);
+        assert!(view_hits.iter().any(|e| e.target_key == "view-layout-setting" && e.section == Section::Appearance));
+        let zen_hits = search_matches("zen mode", &all);
+        assert!(zen_hits.iter().any(|e| e.target_key == "view-layout-setting" && e.section == Section::Appearance));
+        assert_eq!(section_for_key("view-layout-setting"), Section::Appearance);
+    }
+
+    #[test]
+    fn view_layout_cards_render_and_dispatch_set_view_layout() {
+        struct SettingsHost {
+            mail: Mail,
+            dispatched: Vec<Event>,
+        }
+        impl Host for SettingsHost {
+            fn mail(&self) -> &Mail { &self.mail }
+            fn send(&mut self, event: Event, _tx: &mut Tx) {
+                self.dispatched.push(event.clone());
+                let _ = self.mail.step(event, 0.0);
+            }
+            fn send_quiet(&mut self, event: Event) {
+                self.dispatched.push(event.clone());
+                let _ = self.mail.step(event, 0.0);
+            }
+            fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+            fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+            fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+            fn mac(&self) -> crate::native::MacState { unreachable!() }
+            fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
+            fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
+            fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
+            fn remote_back(&mut self) -> bool { false }
+            fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
+            fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
+            fn html(&self) -> &crate::html::Html { unreachable!() }
+            fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
+            fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
+            fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+            fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+            fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
+            fn compose_enter(&mut self, _: crate::compose::Field) {}
+            fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+            fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+            fn compose_hide_people(&mut self) {}
+            fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+            fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+            fn compose_toggle(&mut self, _: bool) {}
+            fn compose_show_bcc(&mut self) {}
+            fn compose_keep_this(&mut self) {}
+            fn compose_open_other(&mut self, _: &mut Tx) {}
+            fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+            fn compose_line(&mut self, _: &str) {}
+            fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
+            fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
+            fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
+            fn compose_all_files(&mut self) {}
+            fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
+            fn cancel_remove(&mut self) -> bool { false }
+            fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+            fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
+            fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
+            fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
+            fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+            fn compose_moving(&mut self, _: f64) {}
+            fn compose_from_open(&mut self) {}
+            fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+            fn compose_later_open(&mut self, _: bool) {}
+            fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn compose_later_unread(&mut self) {}
+            fn compose_from(&mut self, _: String, _: String) {}
+            fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+            fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
+            fn settings_section(&self) -> Section { Section::Appearance }
+            fn set_settings_section(&mut self, _: Section) {}
+            fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+            fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        }
+
+        fn build_appearance(s: &SettingsHost, cx: &mut rune::Cx<SettingsHost>) -> El {
+            let settings = s.mail.settings();
+            let look = theme::begin(cx, false, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(look);
+            appearance_section::<SettingsHost>(&k, &s.mail, 640.0)
+        }
+
+        let mail = Mail::new(
+            inbox_core::Settings::default(),
+            inbox_core::time::LocalClock::new(1_700_000_000_000, 0),
+            &std::collections::HashMap::new(),
+        );
+        let mut rt = rune::Runtime::new(
+            SettingsHost { mail, dispatched: Vec::new() },
+            build_appearance,
+            (720.0, 1200.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        let click_key = |rt: &mut rune::Runtime<SettingsHost>, key: &str| {
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("expected element with key `{key}` to render"));
+            let cx = el.rect[0] + el.rect[2] * 0.5;
+            let cy = el.rect[1] + el.rect[3] * 0.5;
+            rt.pointer_move(cx, cy);
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(0.0);
+        };
+
+        assert!(
+            rt.elements().iter().any(|e| e.key.as_deref() == Some("view-layout-Split")),
+            "Split layout card should render in Appearance"
+        );
+        assert!(
+            rt.elements().iter().any(|e| e.key.as_deref() == Some("view-layout-Zen")),
+            "Always Zen layout card should render in Appearance"
+        );
+
+        click_key(&mut rt, "view-layout-Zen");
+        assert_eq!(rt.state.mail.settings().view_layout, ViewLayout::Zen);
+        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetViewLayout(ViewLayout::Zen))));
+
+        click_key(&mut rt, "view-layout-Split");
+        assert_eq!(rt.state.mail.settings().view_layout, ViewLayout::Split);
+        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetViewLayout(ViewLayout::Split))));
     }
 
     #[test]
