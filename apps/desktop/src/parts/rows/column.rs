@@ -463,8 +463,23 @@ fn time_column(mail: &Mail, t: &Summary, headed: bool, tone: RowTone) -> El {
 /// laid out (0: not known yet): the dot, sender, gaps and time take the rest. Nothing else is
 /// kept on every row: the row's own marks and account word take their room from the preview
 /// only where it has them.
+/// Effective sender column width for 1-line rows: uses a compact proportional share inside
+/// Split view's narrow list column so sender + subject + time stay crisp without overflowing.
+pub fn sender_width() -> f32 {
+    if f::split() {
+        (super::split_row::pane_width() * 0.30).clamp(84.0, 140.0).floor()
+    } else {
+        f::sender()
+    }
+}
+
+fn sender_gap() -> f32 {
+    if f::split() { 10.0 } else { GAP }
+}
+
 pub fn one_line_room_for(avatars: bool) -> f32 {
-    f::width() - super::row_text_x(Density::Default, false, avatars) - f::sender() - GAP - 16.0 - TIME - f::end()
+    let pane_w = if f::split() { super::split_row::pane_width() } else { f::width() };
+    pane_w - super::row_text_x(Density::Default, false, avatars) - sender_width() - sender_gap() - 16.0 - TIME - f::end()
 }
 
 pub fn one_line_room() -> f32 {
@@ -792,8 +807,9 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         } else if picking {
             content = content.child(super::pick_slot(k, picked, 20.0));
         }
+        let sw = sender_width();
         content = content
-            .child(sender(k, t, found, mail.in_sent(), account.as_deref(), initial.as_deref(), tone).w(f::sender()).min_w(f::sender()).mr(GAP))
+            .child(sender(k, t, found, mail.in_sent(), account.as_deref(), initial.as_deref(), tone).w(sw).min_w(sw).mr(sender_gap()))
             .child(line);
         if word_el.is_some() || m_el.is_some() {
             content = content.child(row().gap(12.0).ml(12.0).h_full().center_y().children(word_el).children(m_el));

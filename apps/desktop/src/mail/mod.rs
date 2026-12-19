@@ -685,6 +685,8 @@ pub enum Event {
     /// them (mail/splitview.rs).
     SetViewLayout(inbox_core::settings::ViewLayout),
     ToggleViewLayout,
+    /// Settings › Appearance › Row layout: Auto (by list pane width), 2 lines, or 1 line.
+    SetRowLines(inbox_core::settings::RowLines),
     /// Split view's list column, as the divider beside it was dragged to (points).
     SetSplitWidth(u16),
     /// A click on a row in Split view: its conversation beside the list.
@@ -9871,6 +9873,14 @@ impl Mail {
             Event::ToggleViewLayout => {
                 let other = self.settings.view_layout.other();
                 fx.extend(self.step_inner(Event::SetViewLayout(other), now));
+            }
+            Event::SetRowLines(row_lines) => {
+                if self.settings.row_lines != row_lines {
+                    self.settings.row_lines = row_lines;
+                    self.revs.list += 1;
+                    self.list.version = self.list.version.wrapping_add(1);
+                    self.look_changed(&mut fx);
+                }
             }
             Event::SetSplitWidth(points) => {
                 let before = self.settings.split_width;

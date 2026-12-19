@@ -5616,7 +5616,7 @@ impl Host for App {
         }
         // Zen, Split and Drawer/Docked sidebar layout changes swap in one frame, and Split view's
         // reader cuts to the row chosen.
-        if matches!(event, Event::SetViewLayout(_) | Event::ToggleViewLayout | Event::SetSidebarDocked(_) | Event::SplitShow(_)) {
+        if matches!(event, Event::SetViewLayout(_) | Event::ToggleViewLayout | Event::SetRowLines(_) | Event::SetSidebarDocked(_) | Event::SplitShow(_)) {
             tx.instant();
         }
         // Rows leave or come back by the person's hand: the lists that land after it keep that

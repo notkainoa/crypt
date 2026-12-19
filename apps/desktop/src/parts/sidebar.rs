@@ -2632,19 +2632,30 @@ mod tests {
         assert_eq!(crate::parts::list::estimate(ask_look), two_line_h);
         assert_eq!(crate::parts::list::rows_key(&mail), wide_key, "rows_key must not change when Ask toggles");
 
-        // 3. Explicit Always Zen layout stays 1-line across Ask open/close too.
-        let _ = mail.step(Event::SetViewLayout(inbox_core::settings::ViewLayout::Zen), 1.0);
+        // 3. Explicit `RowLines::OneLine` stays 1-line across Ask open/close too; `RowLines::Auto`
+        //    uses 1-line when wide (>= 880pt) and 2-line when Ask narrows the pane (< 880pt).
+        let _ = mail.step(Event::SetRowLines(inbox_core::settings::RowLines::OneLine), 1.0);
         theme::frame::set_width(948.0);
-        let zen_wide = crate::parts::list::look(&mail);
-        assert!(!zen_wide.split);
-        assert_eq!(crate::parts::list::estimate(zen_wide), one_line_h);
+        let one_wide = crate::parts::list::look(&mail);
+        assert!(!one_wide.split);
+        assert_eq!(crate::parts::list::estimate(one_wide), one_line_h);
         theme::frame::set_width(568.0);
-        let zen_ask = crate::parts::list::look(&mail);
-        assert!(!zen_ask.split);
-        assert_eq!(crate::parts::list::estimate(zen_ask), one_line_h);
+        let one_ask = crate::parts::list::look(&mail);
+        assert!(!one_ask.split);
+        assert_eq!(crate::parts::list::estimate(one_ask), one_line_h);
+
+        let _ = mail.step(Event::SetRowLines(inbox_core::settings::RowLines::Auto), 1.5);
+        theme::frame::set_width(948.0);
+        let auto_wide = crate::parts::list::look(&mail);
+        assert!(!auto_wide.split, "Auto uses 1-line when wide (>= 880pt)");
+        assert_eq!(crate::parts::list::estimate(auto_wide), one_line_h);
+        theme::frame::set_width(568.0);
+        let auto_ask = crate::parts::list::look(&mail);
+        assert!(auto_ask.split, "Auto switches to 2-line when Ask narrows pane below 880pt");
+        assert_eq!(crate::parts::list::estimate(auto_ask), two_line_h);
 
         // 4. In-card Search stays outside `two_line_list()`.
-        let _ = mail.step(Event::SetViewLayout(inbox_core::settings::ViewLayout::Split), 2.0);
+        let _ = mail.step(Event::SetRowLines(inbox_core::settings::RowLines::TwoLine), 2.0);
         let _ = mail.step(Event::FindOpen, 2.0);
         assert!(!mail.two_line_list());
     }

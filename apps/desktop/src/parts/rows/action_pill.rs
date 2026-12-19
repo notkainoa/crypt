@@ -66,7 +66,7 @@ pub enum Tier {
 }
 
 pub fn tier(look: RowLook) -> Tier {
-    let w = f::width();
+    let w = if f::split() { super::split_row::pane_width() } else { f::width() };
     if look.split || look.narrow || w < 680.0 {
         Tier::Narrow
     } else if w < 860.0 {

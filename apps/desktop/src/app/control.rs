@@ -11,8 +11,8 @@ use super::*;
 use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
-const KEYS: [&str; 27] = [
-    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "reduce_motion", "view_layout", "split_width",
+const KEYS: [&str; 28] = [
+    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "reduce_motion", "view_layout", "row_lines", "split_width",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -71,6 +71,7 @@ impl Known {
         values.insert("open_motion".to_owned(), json(settings.open_motion));
         values.insert("reduce_motion".to_owned(), json(settings.reduce_motion));
         values.insert("view_layout".to_owned(), json(settings.view_layout));
+        values.insert("row_lines".to_owned(), json(settings.row_lines));
         values.insert("split_width".to_owned(), json(settings.split_width));
         Known {
             values,
@@ -212,6 +213,13 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         && s.mail.settings().view_layout != v
     {
         s.send(Event::SetViewLayout(v), tx);
+        changed = true;
+    }
+    if !holds("row_lines")
+        && let Some(v) = values.get("row_lines").and_then(|v| serde_json::from_value::<inbox_core::settings::RowLines>(v.clone()).ok())
+        && s.mail.settings().row_lines != v
+    {
+        s.send(Event::SetRowLines(v), tx);
         changed = true;
     }
     if !holds("split_width")

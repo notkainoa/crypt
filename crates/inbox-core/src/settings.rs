@@ -278,6 +278,9 @@ pub struct Settings {
     /// How the window lays out the list and a conversation: Split (the default, auto-Zen when narrow) or Always Zen.
     #[serde(default)]
     pub view_layout: ViewLayout,
+    /// How many lines each conversation row takes in mailbox lists: Auto (by pane width), 2 lines (default), or 1 line.
+    #[serde(default)]
+    pub row_lines: RowLines,
     /// Split view's list column, in points (`SPLIT_WIDTH_MIN..=SPLIT_WIDTH_MAX`).
     #[serde(default = "split_width", deserialize_with = "clamped_split_width")]
     pub split_width: u16,
@@ -364,6 +367,43 @@ impl ViewLayout {
         match self {
             ViewLayout::Zen => ViewLayout::Split,
             ViewLayout::Split => ViewLayout::Zen,
+        }
+    }
+}
+
+/// How many lines each conversation row takes in mailbox lists (Settings › Appearance › Row layout).
+/// `Auto` renders 1-line rows when the list pane is wide (`>= AUTO_ONE_LINE_MIN`) and 2-line rows
+/// when narrower (e.g. Split view's list column, narrow windows, or docked Ask sidebar).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RowLines {
+    Auto,
+    #[default]
+    TwoLine,
+    OneLine,
+}
+
+/// Minimum list pane width (in points) for `RowLines::Auto` to render 1-line rows;
+/// panes narrower than this switch to 2-line rows.
+pub const AUTO_ONE_LINE_MIN: f32 = 880.0;
+
+impl RowLines {
+    pub const ALL: [RowLines; 3] = [RowLines::Auto, RowLines::TwoLine, RowLines::OneLine];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RowLines::Auto => "Auto",
+            RowLines::TwoLine => "2 lines",
+            RowLines::OneLine => "1 line",
+        }
+    }
+
+    /// Whether a mailbox list of width `pane_width` points should render 2-line rows.
+    pub fn is_two_line(self, pane_width: f32) -> bool {
+        match self {
+            RowLines::TwoLine => true,
+            RowLines::OneLine => false,
+            RowLines::Auto => pane_width < AUTO_ONE_LINE_MIN,
         }
     }
 }
@@ -492,6 +532,7 @@ impl Default for Settings {
             reduce_motion: false,
             auto_archive_signin_codes: true,
             view_layout: ViewLayout::Split,
+            row_lines: RowLines::TwoLine,
             split_width: SPLIT_WIDTH,
             thread_read_mode: ThreadReadMode::Smart,
             ai_row_summaries: true,
@@ -545,6 +586,7 @@ impl Settings {
             && self.text_size == TextSize::default()
             && !self.reduce_motion
             && self.view_layout == ViewLayout::default()
+            && self.row_lines == RowLines::default()
             && self.changes.get(&self.preset).is_none_or(|c| c.density.is_none())
     }
 
@@ -571,6 +613,7 @@ impl Settings {
         self.text_size = TextSize::default();
         self.reduce_motion = false;
         self.view_layout = ViewLayout::default();
+        self.row_lines = RowLines::default();
         self.change(|c| c.density = None);
     }
 
@@ -700,6 +743,55 @@ mod aplos_tests {
 
         s.reset_appearance();
         assert_eq!(s.view_layout, ViewLayout::Split);
+        assert!(s.is_appearance_default());
+    }
+
+    #[test]
+    fn row_lines_serde_default_and_appearance_reset() {
+        assert_eq!(RowLines::default(), RowLines::TwoLine);
+        assert_eq!(RowLines::ALL, [RowLines::Auto, RowLines::TwoLine, RowLines::OneLine]);
+        for (variant, slug, label) in [
+            (RowLines::Auto, "\"auto\"", "Auto"),
+            (RowLines::TwoLine, "\"two-line\"", "2 lines"),
+            (RowLines::OneLine, "\"one-line\"", "1 line"),
+        ] {
+            assert_eq!(variant.name(), label);
+            let encoded = serde_json::to_string(&variant).expect("serialize row_lines");
+            assert_eq!(encoded, slug);
+            let decoded: RowLines = serde_json::from_str(&encoded).expect("deserialize row_lines");
+            assert_eq!(decoded, variant);
+        }
+
+        // Width threshold checks.
+        assert!(RowLines::TwoLine.is_two_line(1400.0));
+        assert!(RowLines::TwoLine.is_two_line(360.0));
+        assert!(!RowLines::OneLine.is_two_line(1400.0));
+        assert!(!RowLines::OneLine.is_two_line(360.0));
+        assert!(RowLines::Auto.is_two_line(AUTO_ONE_LINE_MIN - 1.0));
+        assert!(RowLines::Auto.is_two_line(360.0));
+        assert!(!RowLines::Auto.is_two_line(AUTO_ONE_LINE_MIN));
+        assert!(!RowLines::Auto.is_two_line(1200.0));
+
+        // Legacy JSON without `row_lines` defaults to TwoLine.
+        let legacy: Settings = serde_json::from_str(r#"{"version":1,"preset":"column"}"#).expect("legacy parses");
+        assert_eq!(legacy.row_lines, RowLines::TwoLine);
+        assert!(legacy.is_appearance_default());
+
+        // Non-default row_lines marks appearance modified and resets back to TwoLine.
+        let mut s = Settings::default();
+        assert_eq!(s.row_lines, RowLines::TwoLine);
+        assert!(s.is_appearance_default());
+
+        s.row_lines = RowLines::Auto;
+        assert!(!s.is_appearance_default());
+        let json = serde_json::to_string(&s).expect("serialize settings");
+        let parsed: Settings = serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(parsed.row_lines, RowLines::Auto);
+
+        s.row_lines = RowLines::OneLine;
+        assert!(!s.is_appearance_default());
+        s.reset_appearance();
+        assert_eq!(s.row_lines, RowLines::TwoLine);
         assert!(s.is_appearance_default());
     }
 }

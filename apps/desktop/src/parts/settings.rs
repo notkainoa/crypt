@@ -10,7 +10,7 @@ use inbox_api::{
     ReasoningLevel, SidebarBucket, TriageCatchupScope, TriageRunMode, curated_latest_models,
     reasoning_description, reasoning_resolved_label,
 };
-use inbox_core::settings::{ThreadReadMode, ViewLayout};
+use inbox_core::settings::{RowLines, ThreadReadMode, ViewLayout};
 use inbox_core::{Accent, Appearance, PresetId, TextSize, Theme, ThemeId};
 use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
@@ -142,6 +142,7 @@ pub fn section_for_key(key: &str) -> Section {
             | "text-size"
             | "sidebar-setting"
             | "view-layout-setting"
+            | "row-lines"
             | "reduce-motion"
             | "opening"
             | "reset-appearance"
@@ -1061,6 +1062,22 @@ fn appearance_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         ),
         sidebar_setting::<S>(k, mail.sidebar_docked(), content_w),
         view_layout_setting::<S>(k, settings.view_layout, content_w),
+        card_row(
+            k,
+            "row-lines",
+            "Row layout",
+            Some("Auto uses 1 line when wide and 2 lines in narrow panes."),
+            segments_w::<S, RowLines>(
+                k,
+                "Row layout",
+                &RowLines::ALL,
+                settings.row_lines,
+                RowLines::name,
+                Event::SetRowLines,
+                content_w,
+            ),
+            true,
+        ),
         card_row(
             k,
             "reduce-motion",
@@ -3496,6 +3513,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Text size", subtitle: "Scale text and controls across the app", keywords: "font size zoom scale smaller larger", section: Section::Appearance, target_key: "text-size" },
     SearchEntry { title: "Sidebar", subtitle: "Drawer overlay or docked sidebar layout", keywords: "drawer docked navigation layout panel", section: Section::Appearance, target_key: "sidebar-setting" },
     SearchEntry { title: "Inbox view", subtitle: "Split view or always Zen reading layout", keywords: "split view zen mode reading layout conversation pane side by side", section: Section::Appearance, target_key: "view-layout-setting" },
+    SearchEntry { title: "Row layout", subtitle: "Auto on width, 2 lines, or 1 line", keywords: "1 line 2 line auto rows compact list density", section: Section::Appearance, target_key: "row-lines" },
     SearchEntry { title: "Reduce motion", subtitle: "Minimize slide, fold, and fade transitions across the app", keywords: "animation motion reduce accessibility slide fold fade transition", section: Section::Appearance, target_key: "reduce-motion" },
     // Accounts
     SearchEntry { title: "Connected accounts", subtitle: "Manage Gmail, Outlook, iCloud, and IMAP accounts", keywords: "email account add remove sign in sync", section: Section::Accounts, target_key: "accounts-heading" },
@@ -5018,6 +5036,12 @@ mod tests {
         let zen_hits = search_matches("zen mode", &all);
         assert!(zen_hits.iter().any(|e| e.target_key == "view-layout-setting" && e.section == Section::Appearance));
         assert_eq!(section_for_key("view-layout-setting"), Section::Appearance);
+
+        let row_hits = search_matches("row layout", &all);
+        assert!(row_hits.iter().any(|e| e.target_key == "row-lines" && e.section == Section::Appearance));
+        let line_hits = search_matches("1 line", &all);
+        assert!(line_hits.iter().any(|e| e.target_key == "row-lines" && e.section == Section::Appearance));
+        assert_eq!(section_for_key("row-lines"), Section::Appearance);
     }
 
     #[test]
@@ -5151,6 +5175,42 @@ mod tests {
         click_key(&mut rt, "view-layout-Split");
         assert_eq!(rt.state.mail.settings().view_layout, ViewLayout::Split);
         assert!(matches!(rt.state.dispatched.last(), Some(Event::SetViewLayout(ViewLayout::Split))));
+
+        // Row layout segmented control: renders Auto / 2 lines / 1 line and dispatches SetRowLines.
+        let click_radio = |rt: &mut rune::Runtime<SettingsHost>, label: &str| {
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "radio" && e.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("expected radio `{label}` to render"));
+            let cx = el.rect[0] + el.rect[2] * 0.5;
+            let cy = el.rect[1] + el.rect[3] * 0.5;
+            rt.pointer_move(cx, cy);
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(0.0);
+        };
+
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("row-lines")), "Row layout row should render in Appearance");
+        for label in ["Auto", "2 lines", "1 line"] {
+            assert!(
+                rt.elements().iter().any(|e| e.role == "radio" && e.label.as_deref() == Some(label)),
+                "Row layout option `{label}` should render"
+            );
+        }
+        assert_eq!(rt.state.mail.settings().row_lines, RowLines::TwoLine);
+
+        click_radio(&mut rt, "Auto");
+        assert_eq!(rt.state.mail.settings().row_lines, RowLines::Auto);
+        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetRowLines(RowLines::Auto))));
+
+        click_radio(&mut rt, "1 line");
+        assert_eq!(rt.state.mail.settings().row_lines, RowLines::OneLine);
+        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetRowLines(RowLines::OneLine))));
+
+        click_radio(&mut rt, "2 lines");
+        assert_eq!(rt.state.mail.settings().row_lines, RowLines::TwoLine);
+        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetRowLines(RowLines::TwoLine))));
     }
 
     #[test]

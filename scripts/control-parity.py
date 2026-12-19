@@ -94,6 +94,7 @@ labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Th
           "Density": "density", "Text size": "text_size", "Bundles": "bundles", "Sign-in codes": "done_after_copy",
           "Expired sign-in codes & links": "auto_archive_signin_codes", "Shortcut preset": "keybindings_preset",
           "Morning brief": "morning_brief", "Conversations": "reader", "Reduce motion": "reduce_motion", "View": "view_layout",
+          "Row layout": "row_lines",
           "From Contacts": "contact_pictures", "From Gravatar": "gravatar"}
 translations = {"notify": {"All mail": "All", "People": "People", "Watched only": "Watched", "Off": "Off"},
                 "text_size": {"90%": "smaller", "100%": "default", "110%": "larger", "125%": "largest"},
@@ -102,6 +103,7 @@ translations = {"notify": {"All mail": "All", "People": "People", "Watched only"
                 "keybindings_preset": {"Crypt": "crypt", "Gmail": "gmail", "Superhuman": "superhuman"},
                 "morning_brief": {"Off": False, "On": True},
                 "reduce_motion": {"Off": False, "On": True},
+                "row_lines": {"Auto": "auto", "2 lines": "two-line", "1 line": "one-line"},
                 "contact_pictures": {"Off": False, "On": True}, "gravatar": {"Off": False, "On": True},
                 "bundles": {"Off": False, "On": True}, "open_at_login": {"Off": False, "On": True}}
 if "Open at login" in groups_in_ui:  # hidden when the OS doesn't offer a login item
@@ -221,7 +223,7 @@ for label,cmd in [
 for label,why in [
  ("Load images automatically","Settings has an On/Off switch; only per-sender exceptions have controls"),
  ("Allow or revoke agent grants, or widen an agent's mail access","Owner control in Settings or local terminal; a control can only narrow access"),("Install executable actions","Owner-configured; only confirmed clearing is exposed"),("Copy a prompt for your agent","Clipboard text for the person to paste; nothing to control"),("Show or regenerate service password","Owner credential"),("Pair another device or approve mesh trust","Owner compares code or issues invitation"),("Open OS privacy/login/system settings","Operating system owns approval"),("Connect to a remote OpenCode endpoint","Owner supplies the remote address in Settings"),("Install an update","Signed release updater, owner only")]: row("Settings",label,"",why)
-choices("Views",[("List density","density"),("Zen or Split view","view_layout"),("Split view's list width","split_width"),("Inbox bundles","bundles"),("Navigator visibility","nav_hidden"),("Saved-search split collection","splits"),("Active built-in tab","tab"),("Pinned labels","pinned_labels")])
+choices("Views",[("List density","density"),("Zen or Split view","view_layout"),("Row layout","row_lines"),("Split view's list width","split_width"),("Inbox bundles","bundles"),("Navigator visibility","nav_hidden"),("Saved-search split collection","splits"),("Active built-in tab","tab"),("Pinned labels","pinned_labels")])
 for label,cmd in [("Mailbox scope","list_mailboxes current_mailbox open_mailbox"),("Current window context","current_view"),("Inbox split counts","split_counts"),("Open saved split","open_split"),("List supported layouts and views","list_views")]:row("Views",label,cmd)
 for label,cmd in [("List accounts","list_accounts"),("Sync, history and error state","account_state"),("Retry sync","sync_account"),("Add IMAP incl SMTP","add_imap_account"),("Add Google or Microsoft","add_account sign_in_status"),("Sign in again","sign_in_again"),("Change IMAP password","set_imap_password"),("Rename account","rename_account"),("Remove account","remove_account"),("Folder assignments","account_state set_account_role"),("Enable IMAP writes","allow_account_writes"),("List Google and Microsoft OAuth clients","list_google_clients list_sign_in_clients"),("Register a custom Google client","add_google_client"),("Rename/remove Google client","rename_google_client remove_google_client"),("Adopt existing client","adopt_google_clients"),("Set IMAP From identity","set_imap_identity"),("Choose client for reauthorization","move_google_account")]:row("Accounts",label,cmd)
 row("Accounts","Retry credential-store adoption","", "OS keychain prompt is owner-only; automatic adoption is available")

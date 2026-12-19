@@ -842,6 +842,9 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     for t in TextSize::ALL {
         out.push(choice(Group::Appearance, format!("Text size: {}", t.name()), Event::SetTextSize(t), settings.text_size == t));
     }
+    for r in inbox_core::settings::RowLines::ALL {
+        out.push(choice(Group::Appearance, format!("Row layout: {}", r.name()), Event::SetRowLines(r), settings.row_lines == r));
+    }
     if *s.overlay() != Overlay::Settings {
         out.push(cmd(Group::Settings, "Open settings", Event::OpenSettings, SETTINGS));
     }
@@ -1421,6 +1424,7 @@ fn alias(event: &Event) -> &'static str {
         Event::Filter(_) => "show only",
         Event::SetBundles(_) => "group newsletters bundle",
         Event::ToggleViewLayout | Event::SetViewLayout(_) => "layout reading pane side by side columns three pane outlook list beside full width",
+        Event::SetRowLines(_) => "row layout 1 line 2 lines auto rows compact list density",
         Event::SetDensity(_) => "spacing compact comfortable rows",
         Event::SetAppearance(_) => "mode theme night",
         Event::SetTheme(_) => "theme colours colors palette scheme look",

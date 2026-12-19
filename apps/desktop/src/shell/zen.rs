@@ -1253,6 +1253,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     }
     let a = arrange(s, chrome.width);
     // Both 2-line list rows and the reader lay out for the width they have this frame.
+    s.mail.set_list_pane_width(a.main);
     crate::parts::rows::split_row::set_pane_width(a.main);
     thread::set_pane_now(Some(a.main));
     let shown = reader_visible(s);

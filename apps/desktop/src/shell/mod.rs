@@ -211,8 +211,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Split view where it's chosen and the mail area has its room (auto-folds Split → Zen when
     // the docked right sidebar narrows the mail area below `SPLIT_FROM`).
     mail.set_split_wide(split::fits(width) && !cx.hover_none());
-    theme::frame::set_split(split::active(s));
-    theme::frame::set_width(zen::arrange(s, width).main);
+    let split_active = split::active(s);
+    theme::frame::set_split(split_active);
+    let tray_w = zen::arrange(s, width).main;
+    theme::frame::set_width(tray_w);
+    let list_pane_w = if split_active { split::list_width(s, width) } else { tray_w };
+    mail.set_list_pane_width(list_pane_w);
     // Full screen leaves no traffic lights over the content (Rune's inset is 0 then); a debug
     // build can draw it headless (INBOX_TEST_FULL_SCREEN).
     theme::frame::set_lights(!cfg!(target_os = "macos") || (cx.titlebar_inset() > 0.0 && !test_full_screen()));

@@ -22,6 +22,9 @@ use super::{Effect, Effects, Event, Item, Key, LAND_SECS, Mail, Overlay, Reply, 
 pub struct State {
     /// The window has Split's room this frame (the shell says so before it builds anything).
     wide: Cell<bool>,
+    /// The actual list pane width in points this frame (`None` until the shell sets it, falling
+    /// back to `theme::frame::width()` so headless unit tests work seamlessly).
+    list_width: Cell<Option<f32>>,
     /// A conversation is shown beside the list: a row was chosen, by the keys or a click.
     shown: bool,
     /// The app is putting the cursor on a list's first row, not the person.
@@ -60,19 +63,41 @@ impl Mail {
         self.split.wide.set(wide);
     }
 
-    /// True whenever the current view should render 2-line (`split_row`) rows: Split view layout
-    /// is selected over a normal mailbox list, regardless of whether the mail tray is temporarily
-    /// narrower than `SPLIT_FROM` (e.g. when the trailing Ask sidebar docks). Keeps row height and
-    /// layout rock-solid with zero 2-line ↔ 1-line jump while toggling Ask.
-    pub fn two_line_list(&self) -> bool {
-        self.settings.view_layout == inbox_core::settings::ViewLayout::Split
-            && self.finder.as_ref().is_none_or(|f| self.split.wait_own && f.split.is_some())
+    /// Sets the list pane's actual width in points for this frame (the tray width when the list
+    /// spans full width, or Split view's list column width when a conversation is open beside it).
+    pub fn set_list_pane_width(&self, width: f32) {
+        if width.is_finite() && width > 0.0 {
+            self.split.list_width.set(Some(width));
+        }
+    }
+
+    /// The list pane's actual width in points this frame (falls back to `theme::frame::width()`
+    /// before a frame has set it explicitly).
+    pub fn list_pane_width(&self) -> f32 {
+        self.split.list_width.get().unwrap_or_else(crate::theme::frame::width)
+    }
+
+    /// Whether the current view is a normal mailbox list eligible for Split view and `RowLines`
+    /// resolution. Search, the attachment browser, cleanup, the screener, Drafts, and Scheduled
+    /// keep their standard full-width list layout.
+    fn splittable_list(&self) -> bool {
+        self.finder.as_ref().is_none_or(|f| self.split.wait_own && f.split.is_some())
             && self.browse.place.is_none()
             && !self.cleaning()
             && !self.screening()
             && !self.in_drafts()
             && !self.in_scheduled()
             && !self.dir.none()
+    }
+
+    /// True whenever the current view should render 2-line (`split_row`) rows according to
+    /// `settings.row_lines` and the actual list pane width:
+    /// - `RowLines::TwoLine` (default): always 2-line (zero jump when toggling Ask)
+    /// - `RowLines::OneLine`: always 1-line at every desktop width
+    /// - `RowLines::Auto`: 1-line when wide (`>= 880pt`) and 2-line when narrower (e.g. Split
+    ///   list column, narrow window, or docked Ask sidebar)
+    pub fn two_line_list(&self) -> bool {
+        self.splittable_list() && self.settings.row_lines.is_two_line(self.list_pane_width())
     }
 
     /// Split view is what the window shows: chosen, in a window with room, over a mailbox's own
@@ -82,7 +107,9 @@ impl Mail {
         // Split is how a conversation reads when Split view is selected and the window has room:
         // the list is Zen's, full width, until a conversation is open (shell/split.rs `active`).
         // Always Zen keeps conversations full-width even on wide windows.
-        self.split.wide.get() && self.two_line_list()
+        self.settings.view_layout == inbox_core::settings::ViewLayout::Split
+            && self.split.wide.get()
+            && self.splittable_list()
     }
 
     /// The conversation Split view shows beside the list: the open one, else the one a row's
@@ -374,5 +401,49 @@ mod tests {
         m.step(Event::SetViewLayout(ViewLayout::Split), 2.0);
         assert_eq!(m.settings().view_layout, ViewLayout::Split);
         assert!(m.split_on(), "Switching back to Split should re-enable split view when wide");
+    }
+
+    #[test]
+    fn two_line_list_honors_row_lines_setting_across_widths_and_layouts() {
+        use inbox_core::settings::{AUTO_ONE_LINE_MIN, RowLines, ViewLayout};
+        let mut m = mail();
+        m.set_split_wide(true);
+
+        // 1. Default (`RowLines::TwoLine`): always 2-line at wide and narrow widths, in Split and Zen.
+        assert_eq!(m.settings().row_lines, RowLines::TwoLine);
+        m.set_list_pane_width(1200.0);
+        assert!(m.two_line_list(), "TwoLine must be 2-line when wide");
+        m.set_list_pane_width(360.0);
+        assert!(m.two_line_list(), "TwoLine must be 2-line when narrow");
+        m.step(Event::SetViewLayout(ViewLayout::Zen), 1.0);
+        m.set_list_pane_width(1200.0);
+        assert!(m.two_line_list(), "TwoLine must stay 2-line in Always Zen");
+
+        // 2. `RowLines::OneLine`: always 1-line at wide and narrow widths (while Split view stays enabled).
+        m.step(Event::SetViewLayout(ViewLayout::Split), 2.0);
+        m.step(Event::SetRowLines(RowLines::OneLine), 3.0);
+        assert_eq!(m.settings().row_lines, RowLines::OneLine);
+        assert!(m.split_on(), "OneLine must not disable Split view");
+        m.set_list_pane_width(1200.0);
+        assert!(!m.two_line_list(), "OneLine must be 1-line when wide");
+        m.set_list_pane_width(360.0);
+        assert!(!m.two_line_list(), "OneLine must be 1-line when narrow");
+
+        // 3. `RowLines::Auto`: 1-line when >= AUTO_ONE_LINE_MIN (880pt), 2-line when narrower.
+        m.step(Event::SetRowLines(RowLines::Auto), 4.0);
+        assert_eq!(m.settings().row_lines, RowLines::Auto);
+        m.set_list_pane_width(AUTO_ONE_LINE_MIN);
+        assert!(!m.two_line_list(), "Auto must use 1-line at >= 880pt");
+        m.set_list_pane_width(1100.0);
+        assert!(!m.two_line_list(), "Auto must use 1-line on wide full-width lists");
+        m.set_list_pane_width(AUTO_ONE_LINE_MIN - 1.0);
+        assert!(m.two_line_list(), "Auto must switch to 2-line below 880pt");
+        m.set_list_pane_width(360.0);
+        assert!(m.two_line_list(), "Auto must use 2-line in Split view's narrow list column");
+        m.step(Event::SetViewLayout(ViewLayout::Zen), 5.0);
+        m.set_list_pane_width(1100.0);
+        assert!(!m.two_line_list(), "Auto must use 1-line when wide in Always Zen");
+        m.set_list_pane_width(640.0);
+        assert!(m.two_line_list(), "Auto must use 2-line when Ask narrows Always Zen");
     }
 }

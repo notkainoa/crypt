@@ -184,7 +184,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     let frame_sig = if look.split {
         (frame::inset().to_bits(), frame::end().to_bits())
     } else {
-        (frame::text_x().to_bits(), frame::sender().to_bits())
+        (frame::text_x().to_bits(), column::sender_width().to_bits())
     };
     let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1);
     let row = match entry {
@@ -1423,7 +1423,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             (
                 theme::look(),
                 if look.split { frame::inset().to_bits() } else { frame::text_x().to_bits() },
-                if look.split { frame::end().to_bits() } else { frame::sender().to_bits() },
+                if look.split { frame::end().to_bits() } else { column::sender_width().to_bits() },
                 crate::parts::rows::action_pill::tier(look),
                 (split_row::pane_width() / 24.0).round() as i32,
             ),
