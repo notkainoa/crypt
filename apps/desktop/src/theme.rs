@@ -202,13 +202,14 @@ struct Tones {
     /// edges and contrast automatically.
     quiet_chrome: bool,
     /// When true, renders the main mail pane flush to the top, right, and bottom window edges
-    /// (zero outer floating-tray gutter) with a single rounded top-left corner where it meets the
-    /// elevated left sidebar (`Theme::Slate`). Existing themes keep `false` and stay pixel-identical.
+    /// (zero outer floating-tray gutter) with square corners (`[0.0; 4]`) forming a crisp 90°
+    /// vertical seam where it meets the elevated left sidebar (`Theme::Slate`). Existing themes
+    /// keep `false` and stay pixel-identical.
     flush_canvas: bool,
 }
 
-/// Whether `theme` uses flush-canvas chrome (zero outer gutter on top/right/bottom + rounded
-/// top-left junction against the elevated left sidebar).
+/// Whether `theme` uses flush-canvas chrome (zero outer gutter on top/right/bottom + crisp square
+/// vertical seam against the elevated left sidebar).
 pub fn flush_canvas_of(theme: Theme) -> bool {
     tones(theme, false).flush_canvas
 }
@@ -308,10 +309,10 @@ fn tones(theme: Theme, dark: bool) -> Tones {
         ),
         // Slate (sampled directly from the Aplos flush-canvas mockup):
         // Dark mode inverts sidebar-vs-canvas depth — elevated #303030 neutral sidebar meeting a
-        // flush #161616 deep mail canvas with a rounded top-left junction, #303030 active tab/row
+        // flush #161616 deep mail canvas along a crisp 90° vertical seam, #303030 active tab/row
         // fills, crisp #F3F3F3/#B7B7B7/#A4A4A4 ink hierarchy, and cool slate-blue accent.
         // Light mode pairs an elevated #EBEBED macOS-neutral sidebar with a flush #FFFFFF paper
-        // canvas using the same rounded top-left junction and zero outer gutter.
+        // canvas using the same square vertical seam and zero outer gutter.
         (Theme::Slate, false) => t(
             [(0.940, 0.002, 265.0), (1.0, 0.0, 0.0)],
             (1.0, 0.0, 0.0),
@@ -674,10 +675,15 @@ pub mod depth {
     }
 
     /// Whether the active theme uses flush-canvas chrome (zero outer gutter around the main mail
-    /// pane + rounded top-left corner meeting the elevated left sidebar).
+    /// pane + crisp 90° vertical seam meeting the elevated left sidebar).
     pub fn flush_canvas() -> bool {
         super::flush_canvas_of(super::look().theme.base)
     }
+
+    /// Corner radii for flush-canvas trays (`Theme::Slate`): square on all four corners so the
+    /// mail canvas meets the docked sidebar along a straight 90° vertical edge from `y = 0` to
+    /// the bottom edge with zero top-left rounding or canvas bleed.
+    pub const FLUSH_TRAY_CORNERS: [f32; 4] = [0.0; 4];
 
     /// Outer gutter around the main mail tray: `0.0` for flush-canvas themes (`Slate`), `gutter()`
     /// for floating-tray themes (`OpenCode`, `Soft`, `Avec`).
@@ -731,16 +737,14 @@ pub mod depth {
     }
 
     /// Tier 1 (flush-canvas variant for `Theme::Slate`): fills the pane flush to top, right, and
-    /// bottom edges with zero floating-tray border or outer gutter. When the docked left sidebar
-    /// is visible (`side_open`), rounds only the top-left junction (`TRAY`) where the pane meets
-    /// the elevated sidebar; when collapsed/drawer, sits flush square against the native window
-    /// corners. Under light mode or Increase Contrast with the sidebar open, adds a subtle leading
-    /// seam hairline without boxing the flush edges.
+    /// bottom edges with square `[0.0; 4]` corners and zero floating-tray border or outer gutter.
+    /// Meets the docked left sidebar along a straight 90° vertical seam from `y = 0` to the bottom
+    /// edge (no top-left rounding). Under light mode or Increase Contrast with the sidebar open,
+    /// adds a subtle leading seam hairline without boxing the flush edges.
     pub fn flush_tray(e: El, dark: bool, side_open: bool) -> El {
         let look = super::look();
         let i = super::ink(dark);
-        let tl = if side_open { TRAY } else { 0.0 };
-        let e = e.corners([tl, 0.0, 0.0, 0.0]).fill(i.page);
+        let e = e.corners(FLUSH_TRAY_CORNERS).fill(i.page);
         if side_open && (!dark || look.contrast) {
             e.border_sides([0.0, 0.0, 0.0, 1.0], i.tray_edge)
         } else {
@@ -1462,6 +1466,7 @@ mod tests {
         set(Look { dark: true, theme: ThemeRef::built_in(Theme::Slate), accent: Theme::Slate.accent(), contrast: false, dates: (0, 0) });
         assert!(depth::flush_canvas());
         assert_eq!(depth::outer_gutter(), 0.0);
+        assert_eq!(depth::FLUSH_TRAY_CORNERS, [0.0; 4], "Slate flush canvas must keep square [0.0; 4] corners");
         let slate_dark = ink(true);
         assert_eq!(srgb_hex(slate_dark.canvas), "#303030");
         assert_eq!(srgb_hex(slate_dark.sidebar), "#303030");
@@ -1485,6 +1490,44 @@ mod tests {
         assert!(ratio(slate_light.text, active_side_light) >= 7.0);
         assert!(ratio(slate_light.faint, active_side_light) >= 4.5);
 
+        set(Look::default());
+    }
+
+    #[test]
+    fn slate_flush_tray_mounts_square_from_origin_with_no_top_left_rounding() {
+        use rune::{Cx, Env, Runtime};
+
+        struct TrayState {
+            dark: bool,
+            side_open: bool,
+        }
+        fn tray_view(s: &TrayState, _cx: &mut Cx<TrayState>) -> El {
+            set(Look { dark: s.dark, theme: ThemeRef::built_in(Theme::Slate), accent: Theme::Slate.accent(), contrast: false, dates: (0, 0) });
+            depth::flush_tray(
+                el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
+                s.dark,
+                s.side_open,
+            )
+        }
+
+        for dark in [true, false] {
+            for side_open in [true, false] {
+                let mut rt = Runtime::new(
+                    TrayState { dark, side_open },
+                    tray_view,
+                    (1020.0, 820.0),
+                    Env { scale: 2.0, system_dark: dark },
+                );
+                rt.frame(0.0);
+                let tray = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some("tray"))
+                    .expect("flush tray must mount");
+                assert_eq!(tray.rect, [0.0, 0.0, 1020.0, 820.0], "flush tray must cover y=0..bottom flush");
+                assert_eq!(depth::FLUSH_TRAY_CORNERS, [0.0; 4]);
+            }
+        }
         set(Look::default());
     }
 }

@@ -404,7 +404,7 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
 /// Leading inset (from the tray's left edge) for the top `list-bar` when showing Home tabs:
 /// - Docked sidebar open (`!has_lead_button`): flush with the main email card's left edge (`0.0`)
 ///   on floating-tray themes, or inset by `depth::TRAY` (`12pt`) on flush-canvas themes (`Slate`)
-///   so the active tab pill clears the rounded top-left junction and matches the mockup rhythm.
+///   so the active tab pill stays comfortably spaced off the crisp 90° vertical seam.
 /// - Collapsed sidebar or drawer mode (`has_lead_button`): aligned with the window's sidebar
 ///   button (`(f::dot_x() - f::target() / 2.0).max(lights_lead)`), so it clears macOS traffic
 ///   lights and stays locked to `shell/mod.rs`'s floating toggle.
@@ -1286,7 +1286,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     // The tray (tier 1): its ground and hairline, then what it holds, clipped a hair inside the
     // hairline so nothing in it (a day's heading held at the top, a designed message's own
     // ground) ever paints over the edge. Flush-canvas themes (`Slate`) sit flush to top/right/bottom
-    // from `y = 0` (behind the top bar) with a single rounded top-left junction when the sidebar is open.
+    // from `y = 0` (behind the top bar) with square `[0.0; 4]` corners along the vertical seam.
     let ground = if flush {
         theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark, side_open).a11y_hidden()
     } else {

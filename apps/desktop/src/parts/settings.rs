@@ -823,7 +823,7 @@ fn themes<S: Host>(k: &Kit, current: &ThemeId, content_w: f32) -> El {
                         .w(7.0)
                         .h_full()
                         .center()
-                        .corners([2.0, corners[1], corners[2], 0.0])
+                        .corners([0.0, corners[1], corners[2], 0.0])
                         .fill(ti.page)
                         .child(el().size(4.0, 4.0).radius(2.0).fill(ti.accent)),
                 )
