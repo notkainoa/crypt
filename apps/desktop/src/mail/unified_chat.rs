@@ -31,8 +31,6 @@ pub const DEFAULT_WIDTH_PT: f32 = 380.0;
 pub const MIN_WIDTH_PT: f32 = 320.0;
 /// Maximum resizable width in points.
 pub const MAX_WIDTH_PT: f32 = 520.0;
-/// Minimum window width to dock the right sidebar beside the mail tray; narrower windows overlay.
-pub const DOCK_MIN_WINDOW_PT: f32 = 960.0;
 /// Maximum number of recent searches retained.
 pub const MAX_RECENT_SEARCHES: usize = 8;
 

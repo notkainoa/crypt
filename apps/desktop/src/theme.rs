@@ -1164,6 +1164,9 @@ pub mod frame {
 
     thread_local! {
         static WIDTH: std::cell::Cell<f32> = const { std::cell::Cell::new(1000.0) };
+        /// Full window viewport width (excluding docked sidebars), so narrowing the mail tray
+        /// beside docked sidebars on desktop (`>= MIN_SIZE`) never triggers phone/touch mode.
+        static WINDOW_WIDTH: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
     }
     /// The list's width this frame; the view sets it before building anything.
     pub fn set_width(w: f32) {
@@ -1172,8 +1175,15 @@ pub mod frame {
     pub fn width() -> f32 {
         WIDTH.get()
     }
+    /// The full window viewport width (before subtracting docked sidebars).
+    pub fn set_window_width(w: f32) {
+        WINDOW_WIDTH.set(Some(w));
+    }
+    pub fn window_width() -> f32 {
+        WINDOW_WIDTH.get().unwrap_or_else(width)
+    }
     pub fn phone() -> bool {
-        width() < PHONE
+        window_width() < PHONE
     }
     thread_local! {
         static TOUCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

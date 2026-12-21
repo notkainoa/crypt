@@ -17,107 +17,68 @@ use crate::theme;
 /// The root's key.
 const ROOT: &str = "window";
 
-/// Breakpoint and width limits for the trailing `unified-ai-sidebar` (Wave C mounts the live
-/// `parts::unified_sidebar::view` into this slot).
-pub const UNIFIED_DOCK_FROM: f32 = 960.0;
+/// Width limits for the always-docked trailing `unified-ai-sidebar` (`parts::unified_sidebar::view`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub const UNIFIED_DEFAULT_W: f32 = 380.0;
 pub const UNIFIED_MIN_W: f32 = 320.0;
 pub const UNIFIED_MAX_W: f32 = 520.0;
+/// Preferred minimum width kept for the mail tray on wide windows before narrowing Ask.
 const MIN_MAIL_TRAY: f32 = 560.0;
+/// Maximum share of `avail_w` the docked Ask sidebar may take on narrow windows, keeping the mail
+/// pane at >= 55% of `avail_w` and smoothly continuous with `avail_w - MIN_MAIL_TRAY` at ~1018pt.
+const UNIFIED_MAX_SHARE: f32 = 0.45;
 
-/// Resolved geometry for the trailing `unified-ai-sidebar` in a window of width `avail_w`.
+/// Resolved geometry for the trailing `unified-ai-sidebar` in a remaining width of `avail_w`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrailingSidebarLayout {
-    /// True when docked beside the mail tray (`avail_w >= 960pt`); false when rendered as a
-    /// trailing overlay drawer (or closed).
+    /// True whenever the trailing Ask sidebar is open/visible (always docked beside the mail
+    /// tray, never rendered as a floating drawer/overlay); false only when closed.
     pub docked: bool,
-    /// Width reserved for the trailing sidebar panel itself (0 when closed).
+    /// Width reserved for the docked trailing sidebar panel itself (0 when closed).
     pub sidebar_w: f32,
-    /// Remaining width available to the mail tray (Split view auto-folds to Zen when `< 960pt`).
+    /// Remaining width available to the mail tray (Split view auto-folds to Zen when `< SPLIT_FROM`).
     pub mail_w: f32,
 }
 
-/// Computes docked vs overlay geometry for the trailing `unified-ai-sidebar`.
+/// Computes always-docked side-by-side geometry for the trailing `unified-ai-sidebar`.
+///
+/// Wide windows preserve at least `MIN_MAIL_TRAY` (560pt) for the mail pane while clamping Ask in
+/// `UNIFIED_MIN_W..=UNIFIED_MAX_W` (`320..=520pt`). Narrow windows (`< ~1018pt` available width,
+/// down to `MIN_SIZE = 640×440pt` with or without the docked left sidebar) smoothly clamp Ask to
+/// at most `floor(avail_w * 0.45)` so both panes stay strictly positive, balanced, and
+/// non-overlapping with `mail_w >= 55%` of `avail_w`.
 pub fn trailing_sidebar_layout(avail_w: f32, open: bool, requested_w: f32) -> TrailingSidebarLayout {
-    if !open {
-        return TrailingSidebarLayout { docked: false, sidebar_w: 0.0, mail_w: avail_w };
+    let avail = avail_w.max(0.0);
+    if !open || avail <= 0.0 {
+        return TrailingSidebarLayout { docked: false, sidebar_w: 0.0, mail_w: avail };
     }
-    if avail_w >= UNIFIED_DOCK_FROM {
-        let max_w = UNIFIED_MAX_W.min((avail_w - MIN_MAIL_TRAY).max(UNIFIED_MIN_W));
-        let sidebar_w = requested_w.clamp(UNIFIED_MIN_W, max_w).round();
-        let mail_w = (avail_w - sidebar_w).max(0.0);
-        TrailingSidebarLayout { docked: true, sidebar_w, mail_w }
-    } else {
-        let min_overlay = UNIFIED_MIN_W.min((avail_w - 16.0).max(240.0));
-        let max_overlay = (avail_w - 32.0).max(min_overlay).min(440.0);
-        let sidebar_w = requested_w.clamp(min_overlay, max_overlay).round();
-        TrailingSidebarLayout { docked: false, sidebar_w, mail_w: avail_w }
-    }
+    let max_w = (avail - MIN_MAIL_TRAY)
+        .max((avail * UNIFIED_MAX_SHARE).floor())
+        .min(UNIFIED_MAX_W)
+        .max(0.0);
+    let min_w = UNIFIED_MIN_W.min(max_w);
+    let sidebar_w = requested_w.clamp(min_w, max_w).round().min(avail);
+    let mail_w = (avail - sidebar_w).max(0.0);
+    TrailingSidebarLayout { docked: true, sidebar_w, mail_w }
 }
 
-/// Mounts the trailing `unified-ai-sidebar` flush to the top of the window — either as a docked
-/// sibling beside `body` (`layout.docked == true`, zero dead top space, smooth slide-over via
-/// `slide_t`) or as a trailing overlay sheet inside `layer` (`< 960pt`).
+/// Mounts the trailing `unified-ai-sidebar` flush to the top of the window as a docked sibling
+/// beside `body` (zero dead top space, smooth slide-over via `slide_t`; never a floating
+/// drawer/overlay).
 ///
 /// Always keeps the `with-unified-sidebar` -> `beside-unified` + `unified-ai-slot` wrapper mounted
-/// around `body` (even when closed or in overlay mode with a 0 pt slot) so opening/closing Ask
-/// never reparents `body` or remounts the top-bar tab strip (`band_strip`), sidebar, or list.
+/// around `body` (even when closed with a 0 pt slot) so opening/closing Ask never reparents
+/// `body` or remounts the top-bar tab strip (`band_strip`), sidebar, or list.
 pub fn mount_trailing_sidebar(
     body: El,
     trailing: Option<El>,
     layout: TrailingSidebarLayout,
     slide_t: f32,
-    dark: bool,
-    layer: &mut Vec<El>,
 ) -> El {
     let t = slide_t.clamp(0.0, 1.0);
-    let gutter = theme::depth::gutter();
     let (docked_w, docked_panel) = match trailing {
         Some(panel) if layout.docked => ((layout.sidebar_w * t).round(), Some(panel)),
-        Some(panel) => {
-            let shown_w = (layout.sidebar_w * t).round();
-            layer.push(
-                rune::el()
-                    .key("unified-ai-scrim")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(theme::depth::scrim(dark))
-                    .opacity(t)
-                    .a11y_hidden(),
-            );
-            layer.push(
-                col()
-                    .key("unified-ai-overlay-layer")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .pt(gutter)
-                    .pr(gutter)
-                    .pb(gutter)
-                    .items_end()
-                    .transition(rune::Transition::none())
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                        crate::parts::unified_sidebar::begin_slide(false, tx.clock());
-                        s.mail.unified_chat.open = false;
-                        s.mail.unified_chat.history_open = false;
-                        s.mail.unified_chat.rev += 1;
-                        tx.focus(crate::parts::list::KEY, false);
-                    })
-                    .child(
-                        col()
-                            .key("unified-ai-overlay-clip")
-                            .w(shown_w)
-                            .h_full()
-                            .clip_rounded(theme::depth::SHEET)
-                            .transition(rune::Transition::none())
-                            .child(panel),
-                    ),
-            );
-            (0.0, None)
-        }
-        None => (0.0, None),
+        _ => (0.0, None),
     };
     // Flush to window top/right/bottom (`pt(0)` = zero dead top gap above Ask sidebar).
     // Clips to `docked_w` while holding the full-width `panel` so text never squishes during
@@ -206,10 +167,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     theme::frame::set_safe(safe);
     #[cfg(target_arch = "wasm32")]
     theme::frame::set_caret(if cx.touch_controls() { cx.caret(crate::parts::compose::AREA_KEY).map(|r| r.map(|n| n / zoom)) } else { None });
+    // Record the full window viewport width before subtracting docked sidebars so narrowing the
+    // mail pane beside docked left/right sidebars on desktop (`>= MIN_SIZE`) never flips into
+    // phone/touch layout mid-slide.
+    let viewport_width = (width - safe[1] - safe[3]).max(0.0);
+    theme::frame::set_window_width(viewport_width);
     // The docked sidebar's room comes off the window's (sidebar::docked): what's beside it is
     // laid out as a window that much narrower.
     let side = crate::parts::sidebar::shown_width(mail).round();
-    let avail_width = width - safe[1] - safe[3] - side;
+    let avail_width = (viewport_width - side).max(0.0);
     // Trailing unified-ai-sidebar plumbing (`s.mail.unified_chat.open` & smooth slide-over glide).
     let unified_slide_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
     let unified_visible = s.mail.unified_chat.open || unified_slide_t > 0.001;
@@ -290,8 +256,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::outer_gutter() + theme::frame::target() } else { 0.0 });
     let toggle = button_shown.then(|| zen::sidebar_button(&k, mail).transition(rune::Transition::none()).absolute(lead, top + (head - top - theme::frame::target()) / 2.0).paint_order(3));
     let mut layer = Vec::new();
-    // Trailing unified-ai-sidebar mount point (`parts::unified_sidebar::view`), aligned flush
-    // with the top toolbar chrome (`head`) and gliding smoothly on open/close.
+    // Trailing unified-ai-sidebar mount point (`parts::unified_sidebar::view`), always docked
+    // flush with the top toolbar chrome (`head`) and gliding smoothly on open/close.
     let trailing_panel: Option<El> = unified_visible.then(|| {
         crate::parts::unified_sidebar::view::<App>(
             &k,
@@ -301,10 +267,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             &s.unified_chat,
             trailing_layout.sidebar_w,
             head,
-            !trailing_layout.docked,
         )
     });
-    let body = mount_trailing_sidebar(body, trailing_panel, trailing_layout, unified_slide_t, dark, &mut layer);
+    let body = mount_trailing_sidebar(body, trailing_panel, trailing_layout, unified_slide_t);
     if unified_visible {
         layer.extend(crate::parts::unified_sidebar::history_popover::<App>(
             &k,
@@ -377,7 +342,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         // The window crossing Split view's width lands its other arrangement in one frame.
         .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
             let side = crate::parts::sidebar::shown_width(&s.mail).round();
-            split::resized(s, r[2] - side, tx)
+            let avail_w = (r[2] - side).max(0.0);
+            let slide_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
+            let visible = s.mail.unified_chat.open || slide_t > 0.001;
+            let layout = trailing_sidebar_layout(avail_w, visible, s.mail.unified_chat.width_pt);
+            let ask_w = if layout.docked { (layout.sidebar_w * slide_t).round() } else { 0.0 };
+            split::resized(s, (avail_w - ask_w).max(0.0), tx)
         })
         .on_drop_files(crate::app::dropped_files)
         .on_key_up(crate::app::on_key_up)
@@ -486,31 +456,154 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trailing_sidebar_layout_docks_wide_folds_split_and_overlays_narrow() {
-        // Closed: zero width reserved
+    fn trailing_sidebar_layout_always_docks_clamps_narrow_and_folds_split() {
+        // Closed: zero width reserved, full mail width kept.
         let closed = trailing_sidebar_layout(1280.0, false, UNIFIED_DEFAULT_W);
         assert!(!closed.docked);
         assert_eq!(closed.sidebar_w, 0.0);
         assert_eq!(closed.mail_w, 1280.0);
 
-        // Ultra-wide (1440pt): docked 380pt, mail area stays >= 960pt (3-pane Split fits)
+        // Ultra-wide (1440pt): docked 380pt, mail area stays >= 960pt (3-pane Split fits).
         let wide = trailing_sidebar_layout(1440.0, true, UNIFIED_DEFAULT_W);
         assert!(wide.docked);
         assert_eq!(wide.sidebar_w, 380.0);
+        assert_eq!(wide.mail_w, 1060.0);
         assert!(split::fits(wide.mail_w));
 
-        // Standard desktop (1200pt): docked 380pt, mail area < 960pt (auto-folds Split -> Zen)
+        // Standard desktop (1200pt): docked 380pt, mail area < 960pt (auto-folds Split -> Zen).
         let mid = trailing_sidebar_layout(1200.0, true, UNIFIED_DEFAULT_W);
         assert!(mid.docked);
         assert_eq!(mid.sidebar_w, 380.0);
+        assert_eq!(mid.mail_w, 820.0);
         assert!(!split::fits(mid.mail_w));
         assert!(mid.mail_w >= MIN_MAIL_TRAY);
 
-        // Narrow (< 960pt): overlay drawer, full mail width preserved underneath
-        let narrow = trailing_sidebar_layout(900.0, true, UNIFIED_DEFAULT_W);
-        assert!(!narrow.docked);
-        assert_eq!(narrow.mail_w, 900.0);
-        assert!(narrow.sidebar_w >= UNIFIED_MIN_W && narrow.sidebar_w <= 440.0);
+        // Medium (960pt): still docked (never drawer/overlay), auto-folds Split -> Zen.
+        let med = trailing_sidebar_layout(960.0, true, UNIFIED_DEFAULT_W);
+        assert!(med.docked);
+        assert_eq!(med.sidebar_w, 380.0);
+        assert_eq!(med.mail_w, 580.0);
+        assert!(!split::fits(med.mail_w));
+
+        // Narrow (760pt, 680pt, 640pt MIN_SIZE — both with left sidebar collapsed and docked 260pt):
+        // always docked side-by-side, strictly positive non-overlapping widths, mail >= 55% of avail.
+        for win_w in [1440.0_f32, 960.0, 760.0, 680.0, 640.0] {
+            for side_w in [0.0_f32, crate::parts::sidebar::PINNED] {
+                let avail_w = win_w - side_w;
+                for req_w in [UNIFIED_MIN_W, UNIFIED_DEFAULT_W, UNIFIED_MAX_W] {
+                    let l = trailing_sidebar_layout(avail_w, true, req_w);
+                    assert!(l.docked, "Ask must stay docked at win_w={win_w}, side_w={side_w}");
+                    assert!(l.sidebar_w > 0.0, "Ask width must stay positive at avail_w={avail_w}");
+                    assert!(l.mail_w > 0.0, "Mail width must stay positive at avail_w={avail_w}");
+                    assert!(
+                        (l.sidebar_w + l.mail_w - avail_w).abs() < 0.01,
+                        "Ask ({}) + Mail ({}) must partition avail_w ({avail_w}) with zero overlap",
+                        l.sidebar_w,
+                        l.mail_w
+                    );
+                    assert!(
+                        l.sidebar_w <= UNIFIED_MAX_W,
+                        "Ask width ({}) must never exceed UNIFIED_MAX_W ({UNIFIED_MAX_W})",
+                        l.sidebar_w
+                    );
+                    assert!(
+                        l.mail_w >= (avail_w * (1.0 - UNIFIED_MAX_SHARE)).floor(),
+                        "Mail width ({}) must keep >= 55% of avail_w ({avail_w})",
+                        l.mail_w
+                    );
+                    if win_w <= 960.0 {
+                        assert!(!split::fits(l.mail_w), "Split view must auto-fold to Zen at win_w={win_w}");
+                    }
+                }
+            }
+        }
+
+        // Exact narrow clamping checkpoints at default requested width (380pt):
+        let n760 = trailing_sidebar_layout(760.0, true, UNIFIED_DEFAULT_W);
+        assert_eq!((n760.sidebar_w, n760.mail_w), (342.0, 418.0));
+        let n680 = trailing_sidebar_layout(680.0, true, UNIFIED_DEFAULT_W);
+        assert_eq!((n680.sidebar_w, n680.mail_w), (306.0, 374.0));
+        let n640 = trailing_sidebar_layout(640.0, true, UNIFIED_DEFAULT_W);
+        assert_eq!((n640.sidebar_w, n640.mail_w), (288.0, 352.0));
+        let min_with_left = trailing_sidebar_layout(640.0 - crate::parts::sidebar::PINNED, true, UNIFIED_DEFAULT_W);
+        assert_eq!((min_with_left.sidebar_w, min_with_left.mail_w), (171.0, 209.0));
+
+        // Monotonic scaling across every width from MIN_SIZE (with docked left sidebar) to ultra-wide.
+        let mut prev_sidebar = 0.0_f32;
+        let mut prev_mail = 0.0_f32;
+        for w in (380..=1920).step_by(20) {
+            let l = trailing_sidebar_layout(w as f32, true, UNIFIED_DEFAULT_W);
+            assert!(l.docked);
+            assert!(l.sidebar_w >= prev_sidebar, "sidebar_w regressed at w={w}: {} < {prev_sidebar}", l.sidebar_w);
+            assert!(l.mail_w >= prev_mail, "mail_w regressed at w={w}: {} < {prev_mail}", l.mail_w);
+            prev_sidebar = l.sidebar_w;
+            prev_mail = l.mail_w;
+        }
+    }
+
+    #[test]
+    fn ask_sidebar_always_mounts_docked_never_overlay_across_desktop_widths() {
+        use rune::{Color, Env, Runtime, el, row};
+
+        struct MountState {
+            win_w: f32,
+            side_w: f32,
+        }
+
+        fn mount_view(s: &MountState, _cx: &mut Cx<MountState>) -> El {
+            let avail_w = s.win_w - s.side_w;
+            let layout = trailing_sidebar_layout(avail_w, true, UNIFIED_DEFAULT_W);
+            let body = row()
+                .key("with-sidebar")
+                .w_full()
+                .h_full()
+                .child(col().key("sidebar-slot").w(s.side_w).h_full())
+                .child(col().key("beside-sidebar").grow(1.0).min_w(0.0).h_full().child(el().key("mail-pane").w_full().h_full().fill(Color::WHITE)));
+            let panel = Some(col().key("unified-ai-sidebar").w(layout.sidebar_w).h_full().fill(Color::BLACK));
+            let root = mount_trailing_sidebar(body, panel, layout, 1.0);
+            rune_kit::root(col().key("window").w(s.win_w).h(760.0).child(root), Vec::new())
+        }
+
+        for win_w in [1440.0_f32, 960.0, 760.0, 680.0, 640.0] {
+            for side_w in [0.0_f32, crate::parts::sidebar::PINNED] {
+                let mut rt = Runtime::new(
+                    MountState { win_w, side_w },
+                    mount_view,
+                    (win_w, 760.0),
+                    Env { scale: 1.0, system_dark: true },
+                );
+                rt.frame(0.0);
+                let elems = rt.elements();
+                let find = |k: &str| elems.iter().find(|e| e.key.as_deref() == Some(k));
+
+                // Never mounts overlay scrim or floating drawer elements at any width.
+                assert!(find("unified-ai-scrim").is_none(), "must never mount overlay scrim at win_w={win_w}");
+                assert!(find("unified-ai-overlay-layer").is_none(), "must never mount overlay layer at win_w={win_w}");
+                assert!(find("unified-ai-overlay-clip").is_none(), "must never mount overlay clip at win_w={win_w}");
+
+                let mail = find("mail-pane").expect("mail-pane must mount");
+                let slot = find("unified-ai-slot").expect("unified-ai-slot must mount");
+                let ask = find("unified-ai-sidebar").expect("unified-ai-sidebar must mount");
+                let expected = trailing_sidebar_layout(win_w - side_w, true, UNIFIED_DEFAULT_W);
+
+                assert!(mail.rect[2] > 0.0, "mail pane must have positive width at win_w={win_w}, side_w={side_w}");
+                assert!(ask.rect[2] > 0.0, "Ask pane must have positive width at win_w={win_w}, side_w={side_w}");
+                assert!((mail.rect[2] - expected.mail_w).abs() < 0.5, "mail width mismatch at win_w={win_w}, side_w={side_w}: got {} expected {}", mail.rect[2], expected.mail_w);
+                assert!((slot.rect[2] - expected.sidebar_w).abs() < 0.5, "slot width mismatch at win_w={win_w}, side_w={side_w}");
+                assert!((ask.rect[2] - expected.sidebar_w).abs() < 0.5, "Ask width mismatch at win_w={win_w}, side_w={side_w}");
+                // Side-by-side, zero overlap: mail right edge meets Ask left edge cleanly.
+                let mail_right = mail.rect[0] + mail.rect[2];
+                assert!(
+                    (mail_right - slot.rect[0]).abs() < 0.5,
+                    "mail right ({mail_right}) must meet docked Ask left ({}) cleanly at win_w={win_w}, side_w={side_w}",
+                    slot.rect[0]
+                );
+                assert!(
+                    (slot.rect[0] + slot.rect[2] - win_w).abs() < 0.5,
+                    "docked Ask must flush-align to right window edge at win_w={win_w}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -518,12 +611,24 @@ mod tests {
         use rune::{Color, Env, Runtime, el, row};
 
         struct AskToggleState {
+            win_w: f32,
             open: bool,
             slide_t: f32,
         }
 
         fn test_view(s: &AskToggleState, cx: &mut Cx<AskToggleState>) -> El {
             let _ = cx;
+            theme::frame::set_window_width(s.win_w);
+            theme::frame::set_touch(false);
+            let visible = s.open || s.slide_t > 0.001;
+            let avail_w = (s.win_w - crate::parts::sidebar::PINNED).max(0.0);
+            let layout = trailing_sidebar_layout(avail_w, visible, UNIFIED_DEFAULT_W);
+            let shown_ask = if layout.docked { (layout.sidebar_w * s.slide_t).round() } else { 0.0 };
+            let mail_w = (avail_w - shown_ask).max(0.0);
+            theme::frame::set_width((mail_w - 2.0 * theme::depth::outer_gutter()).max(0.0));
+            assert!(!theme::frame::phone(), "desktop window {}pt must never flip into phone mode when Ask docks", s.win_w);
+            assert!(!theme::frame::touch(), "desktop window {}pt must never flip into touch mode when Ask docks", s.win_w);
+
             let tabs = row()
                 .key("list-tabs")
                 .h(32.0)
@@ -552,71 +657,70 @@ mod tests {
                         .transition(rune::Transition::none())
                         .child(band),
                 );
-            let visible = s.open || s.slide_t > 0.001;
-            let layout = trailing_sidebar_layout(1224.0 - crate::parts::sidebar::PINNED, visible, UNIFIED_DEFAULT_W);
             let panel = visible.then(|| col().key("unified-ai-sidebar").w(layout.sidebar_w).h_full().fill(Color::BLACK));
-            let mut layer = Vec::new();
-            let root = mount_trailing_sidebar(body, panel, layout, s.slide_t, true, &mut layer);
-            rune_kit::root(col().key("window").w(1224.0).h(760.0).child(root), layer)
+            let root = mount_trailing_sidebar(body, panel, layout, s.slide_t);
+            rune_kit::root(col().key("window").w(s.win_w).h(760.0).child(root), Vec::new())
         }
 
-        let mut rt = Runtime::new(
-            AskToggleState { open: false, slide_t: 0.0 },
-            test_view,
-            (1224.0, 760.0),
-            Env { scale: 1.0, system_dark: true },
-        );
-        rt.frame(0.0);
-        rt.frame(0.5);
-
-        let find = |rt: &Runtime<AskToggleState>, key: &str| {
-            rt.elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some(key))
-                .unwrap_or_else(|| panic!("missing element {key:?}"))
-        };
-
-        let rest_strip = find(&rt, "band-strip-home");
-        let rest_sidebar = find(&rt, "sidebar-slot");
-        assert!((rest_strip.opacity - 1.0).abs() < 1e-3, "settled strip should be opaque");
-        assert!((rest_sidebar.rect[0] - 0.0).abs() < 0.01);
-        assert!((rest_sidebar.rect[2] - crate::parts::sidebar::PINNED).abs() < 0.01);
-
-        // Step through Ask open (frame 0 -> 1.0) and close (0.65 -> 0.0 -> closed).
-        let steps = [
-            (true, 0.0),
-            (true, 0.15),
-            (true, 0.5),
-            (true, 1.0),
-            (false, 0.65),
-            (false, 0.25),
-            (false, 0.0),
-        ];
-        for (open, slide_t) in steps {
-            rt.state.open = open;
-            rt.state.slide_t = slide_t;
-            rt.invalidate();
-            rt.frame(1.0 / 60.0);
-
-            let strip = find(&rt, "band-strip-home");
-            assert!(
-                strip.opacity >= 0.999,
-                "toggling Ask (open={open}, slide_t={slide_t}) must never fade/re-animate top-bar tabs (opacity={})",
-                strip.opacity
+        for win_w in [1224.0_f32, 760.0, 640.0] {
+            let mut rt = Runtime::new(
+                AskToggleState { win_w, open: false, slide_t: 0.0 },
+                test_view,
+                (win_w, 760.0),
+                Env { scale: 1.0, system_dark: true },
             );
-            assert!(
-                (strip.rect[0] - rest_strip.rect[0]).abs() < 0.01 && (strip.rect[1] - rest_strip.rect[1]).abs() < 0.01,
-                "toggling Ask (open={open}, slide_t={slide_t}) shifted top-bar tabs from {:?} to {:?}",
-                rest_strip.rect,
-                strip.rect
-            );
+            rt.frame(0.0);
+            rt.frame(0.5);
 
-            let sidebar = find(&rt, "sidebar-slot");
-            assert!(
-                (sidebar.rect[0] - rest_sidebar.rect[0]).abs() < 0.01 && (sidebar.rect[2] - crate::parts::sidebar::PINNED).abs() < 0.01,
-                "left sidebar shifted during Ask toggle (open={open}, slide_t={slide_t}): {:?}",
-                sidebar.rect
-            );
+            let find = |rt: &Runtime<AskToggleState>, key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing element {key:?}"))
+            };
+
+            let rest_strip = find(&rt, "band-strip-home");
+            let rest_sidebar = find(&rt, "sidebar-slot");
+            assert!((rest_strip.opacity - 1.0).abs() < 1e-3, "settled strip should be opaque");
+            assert!((rest_sidebar.rect[0] - 0.0).abs() < 0.01);
+            assert!((rest_sidebar.rect[2] - crate::parts::sidebar::PINNED).abs() < 0.01);
+
+            // Step through Ask open (frame 0 -> 1.0) and close (0.65 -> 0.0 -> closed).
+            let steps = [
+                (true, 0.0),
+                (true, 0.15),
+                (true, 0.5),
+                (true, 1.0),
+                (false, 0.65),
+                (false, 0.25),
+                (false, 0.0),
+            ];
+            for (open, slide_t) in steps {
+                rt.state.open = open;
+                rt.state.slide_t = slide_t;
+                rt.invalidate();
+                rt.frame(1.0 / 60.0);
+
+                let strip = find(&rt, "band-strip-home");
+                assert!(
+                    strip.opacity >= 0.999,
+                    "toggling Ask (win_w={win_w}, open={open}, slide_t={slide_t}) must never fade/re-animate top-bar tabs (opacity={})",
+                    strip.opacity
+                );
+                assert!(
+                    (strip.rect[0] - rest_strip.rect[0]).abs() < 0.01 && (strip.rect[1] - rest_strip.rect[1]).abs() < 0.01,
+                    "toggling Ask (win_w={win_w}, open={open}, slide_t={slide_t}) shifted top-bar tabs from {:?} to {:?}",
+                    rest_strip.rect,
+                    strip.rect
+                );
+
+                let sidebar = find(&rt, "sidebar-slot");
+                assert!(
+                    (sidebar.rect[0] - rest_sidebar.rect[0]).abs() < 0.01 && (sidebar.rect[2] - crate::parts::sidebar::PINNED).abs() < 0.01,
+                    "left sidebar shifted during Ask toggle (win_w={win_w}, open={open}, slide_t={slide_t}): {:?}",
+                    sidebar.rect
+                );
+            }
         }
     }
 

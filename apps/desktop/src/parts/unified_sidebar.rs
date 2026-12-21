@@ -1931,7 +1931,7 @@ fn chat_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarSt
     let key_base = format!("unified-turn-{idx}-{}", msg.id.replace('/', "_"));
     match msg.role {
         AiChatRole::User => {
-            let max_bubble_w = (width_pt - 52.0).max(160.0);
+            let max_bubble_w = (width_pt - 52.0).max(160.0_f32.min((width_pt - 28.0).max(80.0)));
             let pill_bg = if k.dark { i.page } else { i.chip };
             row()
                 .key(key_base)
@@ -2255,7 +2255,8 @@ fn chat_composer_dock<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, chat
 // ---------------------------------------------------------------------------------------------
 
 /// Renders the complete Unified Right-Hand Ask Sidebar (Pre-Chat Empty / Hybrid Search & Commands,
-/// Active Multi-Turn Streaming AI Chat) aligned flush with the top toolbar chrome (`head_h`).
+/// Active Multi-Turn Streaming AI Chat) aligned flush with the top toolbar chrome (`head_h`),
+/// always docked side-by-side beside the mail pane.
 ///
 /// Zero `backdrop_blur` is used anywhere inside this surface.
 #[allow(clippy::too_many_arguments)]
@@ -2267,10 +2268,9 @@ pub fn view<S: UnifiedHost>(
     chat_edit: &TextEdit,
     width_pt: f32,
     head_h: f32,
-    overlay: bool,
 ) -> El {
     let i = theme::ink(k.dark);
-    let tray_bg = if overlay { i.raised } else { i.canvas };
+    let tray_bg = i.canvas;
     let q = state.query.trim();
     let commands_only = q.starts_with('>');
     let cmd_limit = if commands_only { COMMANDS_ONLY_LIMIT } else { HYBRID_CMD_LIMIT };
@@ -2383,8 +2383,9 @@ pub fn view<S: UnifiedHost>(
         }
     };
 
-    // Opaque surface: flush against top/right/bottom window chrome when docked (zero dead top space,
-    // zero border seam beside Compose); elevated rounded sheet when overlaid on narrow windows.
+    // Opaque docked surface: flush against top/right/bottom window chrome (zero dead top space,
+    // zero border seam on floating-tray themes; symmetric 1pt leading seam on flush-canvas light
+    // or Increase Contrast mode matching `depth::flush_tray` on the left sidebar).
     let mut surface = col()
         .key(SIDEBAR_KEY)
         .role("complementary")
@@ -2395,19 +2396,12 @@ pub fn view<S: UnifiedHost>(
         .fill(tray_bg)
         .transition(rune::Transition::none())
         .on_press(|_: &mut S| {});
-    if overlay {
-        surface = surface
-            .radius(depth::SHEET)
-            .border(1.0, i.edge)
-            .clip_rounded(depth::SHEET);
+    if depth::flush_canvas() && (!k.dark || theme::look().contrast) {
+        surface = surface.border_sides([0.0, 0.0, 0.0, 1.0], i.tray_edge);
     }
     let surface = surface.child(col().w_full().h_full().min_h(0.0).fill(tray_bg).child(inner));
 
-    if overlay {
-        return k.elevate(surface, &k.elevation.overlay);
-    }
-
-    // Left-edge drag resize handle positioned cleanly over the gutter seam (`-4..+4pt`) so the
+    // Left-edge drag resize handle positioned cleanly over the seam (`-4..+4pt`) so the
     // sidebar fits its exact `width_pt` slot without clipping 8pt off the right edge.
     let handle = el()
         .key(RESIZE_KEY)
@@ -2417,8 +2411,8 @@ pub fn view<S: UnifiedHost>(
         .w(8.0)
         .h_full()
         .cursor(rune::Cursor::ResizeColumn)
-        .on_drag(|s: &mut S, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
-            rune::Phase::Down => d.data = s.unified().width_pt,
+        .on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
+            rune::Phase::Down => d.data = width_pt,
             rune::Phase::Move => {
                 // Dragging left widens the trailing right-hand sidebar.
                 s.unified_mut().set_width(d.data - d.dx);
@@ -2694,7 +2688,7 @@ mod tests {
     fn sidebar_with_popover_view(s: &TestUnifiedHost, cx: &mut rune::Cx<TestUnifiedHost>) -> El {
         let look = theme::begin(cx, true, &inbox_core::ThemeId::default(), inbox_core::Accent::Blue, s.mail.clock());
         let k = theme::kit(look);
-        let sidebar = view::<TestUnifiedHost>(&k, &s.mail, &s.unified, &s.search_edit, &s.chat_edit, 380.0, 48.0, false);
+        let sidebar = view::<TestUnifiedHost>(&k, &s.mail, &s.unified, &s.search_edit, &s.chat_edit, 380.0, 48.0);
         let layer: Vec<El> = history_popover::<TestUnifiedHost>(&k, &s.mail, &s.unified, 380.0).into_iter().collect();
         rune_kit::root(
             row()
