@@ -115,10 +115,27 @@ pub fn search_wide(compact: bool) -> f32 {
     if compact { 150.0 } else { 220.0 }
 }
 
+/// Responsive width for the top-bar `Ask ⌘K` well given the available mail pane width (with Ask
+/// closed): stays at its full `220pt` on roomy panes (`>= 680pt`), and smoothly scales down to a
+/// crisp `124pt` compact pill on narrow/compact panes (`<= 584pt`, e.g., `520pt` compact windows
+/// and `700pt` windows with the `260pt` docked left sidebar) so top-bar tabs (`Needs you · Updates`)
+/// stay legible without clipping.
+pub fn band_search_wide(avail_mail_w: f32) -> f32 {
+    if avail_mail_w <= 0.0 {
+        return search_wide(false);
+    }
+    (avail_mail_w - 460.0).clamp(124.0, search_wide(false)).round()
+}
+
 /// Ask at the band's end, after Compose: a well ("Ask" and a quiet ⌘K in it), a press opening the
 /// Ask sidebar as ⌘K does. `compact`: a conversation's actions stand before it, so it gives them
 /// room.
 pub fn search_bar(k: &Kit, compact: bool) -> El {
+    search_bar_width(k, search_wide(compact))
+}
+
+/// Same as [`search_bar`], sized to an explicit width `width`.
+pub fn search_bar_width(k: &Kit, width: f32) -> El {
     let i = theme::ink(k.dark);
     let words = "Ask or run a command";
     let hotkey = inbox_core::Hotkey::primary(inbox_core::Key::Char('k'));
@@ -132,7 +149,7 @@ pub fn search_bar(k: &Kit, compact: bool) -> El {
         // It shows its name and its keys: no tooltip.
         .shortcut_hint(crate::keys::label(&hotkey))
         .h(f::target())
-        .w(search_wide(compact))
+        .w(width)
         .pl(9.0)
         .pr(10.0)
         .gap(8.0)

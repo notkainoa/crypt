@@ -1800,16 +1800,18 @@ pub fn shown_width(mail: &Mail) -> f32 {
 pub const PINNED: f32 = 260.0;
 
 /// How much of the window the pinned sidebar takes: none while it's put away (collapsed by the
-/// user or transiently tucked by Ask on a narrow window `< BOTH_SIDEBARS_MIN_W`).
+/// user, transiently tucked below `LEFT_SIDEBAR_MIN_W`, or tucked by Ask below `BOTH_SIDEBARS_MIN_W`).
 pub fn pinned_width(mail: &Mail) -> f32 {
     if docked(mail) && mail.sidebar_effectively_pinned() { PINNED } else { 0.0 }
 }
 
 /// The sidebar's toggle: a window with its sidebar, right-aligned in the docked sidebar's head
-/// while it's open and at the band's start (past the traffic lights) while it's collapsed.
+/// while it's open and at the band's start (past the traffic lights) while it's collapsed or
+/// auto-tucked (opening a transient slide-over drawer below `LEFT_SIDEBAR_MIN_W`).
 pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
     let i = theme::ink(k.dark);
-    let on = mail.sidebar_effectively_pinned();
+    let on = mail.sidebar_effectively_pinned()
+        || (mail.sidebar_docked() && matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. }));
     let words = if on { "Hide Sidebar" } else { "Show Sidebar" };
     let b = row()
         .key(crate::shell::zen::FOLDERS_KEY)

@@ -134,13 +134,13 @@ pub fn toggle(_s: &App, _k: &Kit) -> Option<El> {
 }
 
 /// Returns `(slot_width, layer_opacity)` for the top-bar `Ask ⌘K` search pill at slide progress
-/// `open_t` (`0.0` = Ask closed, `1.0` = Ask fully open). Collapsing the slot width linearly in
-/// sync with `open_t` makes `Compose` glide monotonically while fading the pill out early so two
-/// `Ask` boxes never appear side-by-side during close.
-pub(crate) fn ask_search_slot_metrics(open_t: f32, has_compose: bool) -> (f32, f32) {
+/// `open_t` (`0.0` = Ask closed, `1.0` = Ask fully open), sized for `search_w`. Collapsing the
+/// slot width linearly in sync with `open_t` makes `Compose` glide monotonically while fading the
+/// pill out early so two `Ask` boxes never appear side-by-side during close.
+pub(crate) fn ask_search_slot_metrics_for(open_t: f32, has_compose: bool, search_w: f32) -> (f32, f32) {
     let t = open_t.clamp(0.0, 1.0);
     let gap = if has_compose { 6.0 } else { 0.0 };
-    let full_w = super::dock::search_wide(false) + gap;
+    let full_w = search_w + gap;
     if t <= 0.001 {
         (full_w, 1.0)
     } else if t >= 0.999 {
@@ -150,6 +150,19 @@ pub(crate) fn ask_search_slot_metrics(open_t: f32, has_compose: bool) -> (f32, f
         let opacity = (1.0 - t * 1.45).clamp(0.0, 1.0);
         (shown_w, opacity)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn ask_search_slot_metrics(open_t: f32, has_compose: bool) -> (f32, f32) {
+    ask_search_slot_metrics_for(open_t, has_compose, super::dock::search_wide(false))
+}
+
+/// Rest mail pane width (full window width minus docked left sidebar) so the top-bar `Ask ⌘K`
+/// pill adapts smoothly to narrow/compact windows without wobbling during Ask slide-over glides.
+fn band_search_width(s: &App) -> f32 {
+    let side = crate::parts::sidebar::shown_width(&s.mail).round();
+    let avail_mail_w = (f::window_width() - side).max(0.0);
+    super::dock::band_search_wide(avail_mail_w)
 }
 
 /// What ends the list's band: Compose and the Ask button (reader controls—icon-only Back and
@@ -165,12 +178,13 @@ pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
         let has_compose = compose.is_some();
         let gap = if has_compose { 6.0 } else { 0.0 };
         let open_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
-        let (shown_w, opacity) = ask_search_slot_metrics(open_t, has_compose);
+        let search_w = band_search_width(s);
+        let (shown_w, opacity) = ask_search_slot_metrics_for(open_t, has_compose, search_w);
         if let Some(c) = compose {
             out.push(c);
         }
         if shown_w > 0.0 {
-            let bar = super::dock::search_bar(k, false).ml(gap);
+            let bar = super::dock::search_bar_width(k, search_w).ml(gap);
             let mut slot = rune::row()
                 .key("band-search-slot")
                 .w(shown_w)
@@ -197,7 +211,7 @@ pub fn tail_wide(s: &App) -> f32 {
     let has_compose = crate::parts::sidebar::can_compose(&s.mail);
     let open_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
     let compose = if has_compose { f::target() } else { 0.0 };
-    let (ask, _) = ask_search_slot_metrics(open_t, has_compose);
+    let (ask, _) = ask_search_slot_metrics_for(open_t, has_compose, band_search_width(s));
     compose + ask
 }
 

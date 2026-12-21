@@ -73,9 +73,11 @@ const FIRST_MIN: (f64, f64) = (1000.0, 700.0);
 const FIRST_MAX: (f64, f64) = (1680.0, 1050.0);
 
 /// The smallest window every layout still reads well in (the layouts' own: `shell`).
-/// Fits 13"/14" MacBook half-screen tiling while keeping the sidebar footer, Settings modal,
-/// and compose dock uncramped.
-pub(crate) const MIN_SIZE: (f32, f32) = (720.0, 540.0);
+/// Stays right at the desktop floor (`>= theme::frame::PHONE` 520pt so phone/touch mode never
+/// misfires on desktop), fits ~1/3 of a MacBook display cleanly, and auto-tucks the docked left
+/// navigation sidebar below `LEFT_SIDEBAR_MIN_W` (700pt) so mail, Settings, compose dock, and
+/// reader stay spacious and uncramped.
+pub(crate) const MIN_SIZE: (f32, f32) = (520.0, 520.0);
 
 /// How long quitting waits for the engine to finish its work, checkpoint the mail database and
 /// let the profile go before the process ends anyway.

@@ -12,7 +12,7 @@ use rune::{Cx, El, Tx, col};
 
 use crate::app::App;
 #[cfg_attr(not(test), allow(unused_imports))]
-pub use crate::mail::BOTH_SIDEBARS_MIN_W;
+pub use crate::mail::{BOTH_SIDEBARS_MIN_W, LEFT_SIDEBAR_MIN_W};
 use crate::parts::{commands, notice, settings};
 use crate::theme;
 
@@ -46,10 +46,10 @@ pub struct TrailingSidebarLayout {
 ///
 /// Wide windows preserve at least `MIN_MAIL_TRAY` (560pt) for the mail pane while clamping Ask in
 /// `UNIFIED_MIN_W..=UNIFIED_MAX_W` (`320..=520pt`). Narrow windows (`< ~1018pt` available width,
-/// down to `MIN_SIZE = 720×540pt` where narrow-window mutual exclusion tucks the docked left
-/// sidebar below `BOTH_SIDEBARS_MIN_W = 980pt`) smoothly clamp Ask to at most `floor(avail_w *
-/// 0.45)` so both panes stay strictly positive, balanced, and non-overlapping with `mail_w >= 55%`
-/// of `avail_w`.
+/// down to `MIN_SIZE = 520×520pt` where progressive narrow-window auto-tuck hides the docked left
+/// sidebar below `LEFT_SIDEBAR_MIN_W = 700pt` and below `BOTH_SIDEBARS_MIN_W = 980pt` when Ask is
+/// open) smoothly clamp Ask to at most `floor(avail_w * 0.45)` so both panes stay strictly
+/// positive, balanced, and non-overlapping with `mail_w >= 55%` of `avail_w`.
 pub fn trailing_sidebar_layout(avail_w: f32, open: bool, requested_w: f32) -> TrailingSidebarLayout {
     let avail = avail_w.max(0.0);
     if !open || avail <= 0.0 {
@@ -342,8 +342,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             // written is kept now (native/).
             crate::native::window_focus(s, focused);
         })
-        // The window crossing narrow-window sidebar exclusion (`BOTH_SIDEBARS_MIN_W`) or Split
-        // view's width reconciles docked sidebars and lands Split/Zen cleanly.
+        // The window crossing progressive narrow-window sidebar thresholds (`LEFT_SIDEBAR_MIN_W`,
+        // `BOTH_SIDEBARS_MIN_W`) or Split view's width reconciles docked sidebars and lands
+        // Split/Zen cleanly.
         .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
             let safe = theme::frame::safe();
             let viewport_w = (r[2] - safe[1] - safe[3]).max(0.0);
@@ -504,11 +505,11 @@ mod tests {
         assert_eq!(med.mail_w, 580.0);
         assert!(!split::fits(med.mail_w));
 
-        // Narrow (760pt, 720pt MIN_SIZE) and wider widths (980pt, 1020pt, 1440pt):
+        // Compact (520pt MIN_SIZE, 620pt), narrow (700pt, 760pt), and wider widths (980pt, 1020pt, 1440pt):
         // always docked side-by-side, strictly positive non-overlapping widths, mail >= 55% of avail.
-        // Below BOTH_SIDEBARS_MIN_W (980pt), narrow-window mutual exclusion tucks the docked left
-        // sidebar so Ask gets the full viewport width; at >= 980pt both may be open together.
-        for win_w in [1440.0_f32, 1020.0, BOTH_SIDEBARS_MIN_W, 960.0, 760.0, crate::native::MIN_SIZE.0] {
+        // Below BOTH_SIDEBARS_MIN_W (980pt), narrow-window auto-tuck hides the docked left sidebar
+        // so Ask gets the full viewport width; at >= 980pt both may be open together.
+        for win_w in [1440.0_f32, 1020.0, BOTH_SIDEBARS_MIN_W, 960.0, 760.0, LEFT_SIDEBAR_MIN_W, 620.0, crate::native::MIN_SIZE.0] {
             let side_widths: &[f32] = if win_w >= BOTH_SIDEBARS_MIN_W {
                 &[0.0, crate::parts::sidebar::PINNED]
             } else {
@@ -548,8 +549,10 @@ mod tests {
         // Exact narrow clamping checkpoints at default requested width (380pt):
         let n760 = trailing_sidebar_layout(760.0, true, UNIFIED_DEFAULT_W);
         assert_eq!((n760.sidebar_w, n760.mail_w), (342.0, 418.0));
-        let n720 = trailing_sidebar_layout(crate::native::MIN_SIZE.0, true, UNIFIED_DEFAULT_W);
+        let n720 = trailing_sidebar_layout(720.0, true, UNIFIED_DEFAULT_W);
         assert_eq!((n720.sidebar_w, n720.mail_w), (324.0, 396.0));
+        let n520 = trailing_sidebar_layout(crate::native::MIN_SIZE.0, true, UNIFIED_DEFAULT_W);
+        assert_eq!((n520.sidebar_w, n520.mail_w), (234.0, 286.0));
         // At 980pt with docked left sidebar (260pt), remaining 720pt cleanly splits 396pt Mail + 324pt Ask.
         let both_980 = trailing_sidebar_layout(BOTH_SIDEBARS_MIN_W - crate::parts::sidebar::PINNED, true, UNIFIED_DEFAULT_W);
         assert_eq!((both_980.sidebar_w, both_980.mail_w), (324.0, 396.0));
@@ -557,10 +560,10 @@ mod tests {
         let both_1020 = trailing_sidebar_layout(1020.0 - crate::parts::sidebar::PINNED, true, UNIFIED_DEFAULT_W);
         assert_eq!((both_1020.sidebar_w, both_1020.mail_w), (342.0, 418.0));
 
-        // Monotonic scaling across every width from MIN_SIZE (720pt) to ultra-wide.
+        // Monotonic scaling across every width from MIN_SIZE (520pt) to ultra-wide.
         let mut prev_sidebar = 0.0_f32;
         let mut prev_mail = 0.0_f32;
-        for w in (720..=1920).step_by(20) {
+        for w in (520..=1920).step_by(20) {
             let l = trailing_sidebar_layout(w as f32, true, UNIFIED_DEFAULT_W);
             assert!(l.docked);
             assert!(l.sidebar_w >= prev_sidebar, "sidebar_w regressed at w={w}: {} < {prev_sidebar}", l.sidebar_w);
@@ -593,7 +596,7 @@ mod tests {
             rune_kit::root(col().key("window").w(s.win_w).h(760.0).child(root), Vec::new())
         }
 
-        for win_w in [1440.0_f32, 1020.0, BOTH_SIDEBARS_MIN_W, 960.0, 760.0, crate::native::MIN_SIZE.0] {
+        for win_w in [1440.0_f32, 1020.0, BOTH_SIDEBARS_MIN_W, 960.0, 760.0, LEFT_SIDEBAR_MIN_W, 620.0, crate::native::MIN_SIZE.0] {
             let side_widths: &[f32] = if win_w >= BOTH_SIDEBARS_MIN_W {
                 &[0.0, crate::parts::sidebar::PINNED]
             } else {
@@ -803,9 +806,207 @@ mod tests {
     }
 
     #[test]
-    fn min_window_size_is_720_by_540() {
-        assert_eq!(crate::native::MIN_SIZE, (720.0, 540.0));
+    fn compact_min_window_size_and_thresholds() {
+        assert_eq!(crate::native::MIN_SIZE, (520.0, 520.0));
+        assert_eq!(LEFT_SIDEBAR_MIN_W, 700.0);
         assert_eq!(BOTH_SIDEBARS_MIN_W, 980.0);
+        // Compact floor stays at/above `theme::frame::PHONE` so desktop never misfires phone mode.
+        assert!(crate::native::MIN_SIZE.0 >= theme::frame::PHONE);
+    }
+
+    #[test]
+    fn resizing_across_700pt_auto_tucks_and_restores_docked_left_sidebar() {
+        let mut mail = crate::parts::sidebar::tests::mail_with_full_sidebar();
+        mail.set_sidebar_docked(true);
+        mail.set_sidebar_pinned(true);
+
+        // Start at 900pt: docked left sidebar is open.
+        assert!(!mail.reconcile_narrow_sidebars(900.0, None));
+        assert!(!mail.left_hidden_by_width());
+        assert!(!mail.left_hidden_by_ask());
+        assert!(mail.sidebar_pinned());
+        assert!(mail.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail), crate::parts::sidebar::PINNED);
+
+        // Shrink 900pt -> 620pt: auto-tucks docked left sidebar without mutating persisted pref.
+        assert!(mail.reconcile_narrow_sidebars(620.0, None));
+        assert!(mail.left_hidden_by_width());
+        assert!(!mail.left_hidden_by_ask());
+        assert!(mail.sidebar_pinned(), "persisted sidebar_pinned must NOT be mutated");
+        assert!(!mail.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail), 0.0);
+        assert!(window_toggle_shown(&mail, 0.0, false));
+
+        // Staying narrow (620pt -> 520pt): idempotent.
+        assert!(!mail.reconcile_narrow_sidebars(520.0, None));
+        assert!(mail.left_hidden_by_width());
+
+        // Widen back 520pt -> 720pt: restores docked left sidebar cleanly.
+        assert!(mail.reconcile_narrow_sidebars(720.0, None));
+        assert!(!mail.left_hidden_by_width());
+        assert!(!mail.left_hidden_by_ask());
+        assert!(mail.sidebar_pinned());
+        assert!(mail.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail), crate::parts::sidebar::PINNED);
+
+        // Exact threshold boundary: 699pt tucks, 700pt restores.
+        assert!(mail.reconcile_narrow_sidebars(LEFT_SIDEBAR_MIN_W - 1.0, None));
+        assert!(mail.left_hidden_by_width());
+        assert!(mail.reconcile_narrow_sidebars(LEFT_SIDEBAR_MIN_W, None));
+        assert!(!mail.left_hidden_by_width());
+
+        // Frame-1 guard: before first layout (`viewport_width == 0`), narrow window width hides
+        // docked sidebar immediately on Frame 1 without flashing cramped chrome.
+        let mut frame1 = crate::parts::sidebar::tests::mail_with_full_sidebar();
+        frame1.set_sidebar_docked(true);
+        frame1.set_sidebar_pinned(true);
+        theme::frame::set_window_width(520.0);
+        assert!(!frame1.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&frame1), 0.0);
+        theme::frame::set_window_width(1000.0);
+        assert!(frame1.sidebar_effectively_pinned());
+    }
+
+    #[test]
+    fn manual_collapse_stays_collapsed_when_widening_across_700pt() {
+        let mut mail = crate::parts::sidebar::tests::mail_with_full_sidebar();
+        mail.set_sidebar_docked(true);
+        mail.set_sidebar_pinned(false);
+
+        assert!(!mail.reconcile_narrow_sidebars(620.0, None));
+        assert!(!mail.left_hidden_by_width());
+        assert!(!mail.sidebar_pinned());
+        assert!(!mail.sidebar_effectively_pinned());
+
+        // Widening 620pt -> 720pt -> 1200pt must never force a manually collapsed sidebar open.
+        assert!(!mail.reconcile_narrow_sidebars(720.0, None));
+        assert!(!mail.sidebar_pinned());
+        assert!(!mail.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail), 0.0);
+        assert!(!mail.reconcile_narrow_sidebars(1200.0, None));
+        assert!(!mail.sidebar_pinned());
+        assert!(!mail.sidebar_effectively_pinned());
+    }
+
+    #[test]
+    fn handoff_across_700pt_and_980pt_while_ask_is_open() {
+        use crate::mail::Event;
+
+        // Path A: 620pt (Ask open) -> 760pt (hands off to left_hidden_by_ask) -> 1020pt (restores).
+        let mut mail = crate::parts::sidebar::tests::mail_with_full_sidebar();
+        mail.set_sidebar_docked(true);
+        mail.set_sidebar_pinned(true);
+        assert!(mail.reconcile_narrow_sidebars(620.0, None));
+        assert!(mail.left_hidden_by_width());
+        assert!(!mail.left_hidden_by_ask());
+
+        let _ = mail.step(Event::OpenUnifiedSearch, 1.0);
+        assert!(mail.unified_chat.open);
+        assert!(mail.left_hidden_by_width());
+        assert!(!mail.left_hidden_by_ask());
+        assert!(mail.sidebar_pinned());
+
+        // Widen 620pt -> 760pt while Ask stays open: seamless hand-off to `left_hidden_by_ask`.
+        assert!(mail.reconcile_narrow_sidebars(760.0, None));
+        assert!(!mail.left_hidden_by_width());
+        assert!(mail.left_hidden_by_ask());
+        assert!(!mail.sidebar_effectively_pinned());
+        assert!(mail.sidebar_pinned());
+
+        // Widen 760pt -> 1020pt while Ask stays open: docked left sidebar restores beside Ask.
+        assert!(mail.reconcile_narrow_sidebars(1020.0, None));
+        assert!(!mail.left_hidden_by_width());
+        assert!(!mail.left_hidden_by_ask());
+        assert!(mail.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail), crate::parts::sidebar::PINNED);
+
+        // Path B: 620pt (Ask open) -> 760pt (hand-off) -> close Ask at 760pt (restores left!).
+        let mut mail_b = crate::parts::sidebar::tests::mail_with_full_sidebar();
+        mail_b.set_sidebar_docked(true);
+        mail_b.set_sidebar_pinned(true);
+        assert!(mail_b.reconcile_narrow_sidebars(620.0, None));
+        let _ = mail_b.step(Event::OpenUnifiedSearch, 1.0);
+        assert!(mail_b.reconcile_narrow_sidebars(760.0, None));
+        assert!(!mail_b.left_hidden_by_width());
+        assert!(mail_b.left_hidden_by_ask());
+
+        mail_b.unified_chat.open = false;
+        assert!(mail_b.on_ask_closed(None));
+        assert!(!mail_b.left_hidden_by_width());
+        assert!(!mail_b.left_hidden_by_ask());
+        assert!(mail_b.sidebar_pinned());
+        assert!(mail_b.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail_b), crate::parts::sidebar::PINNED);
+
+        // Path C: closing Ask while still < 700pt (520pt) keeps left tucked until widened >= 700pt.
+        let mut mail_c = crate::parts::sidebar::tests::mail_with_full_sidebar();
+        mail_c.set_sidebar_docked(true);
+        mail_c.set_sidebar_pinned(true);
+        assert!(mail_c.reconcile_narrow_sidebars(520.0, None));
+        let _ = mail_c.step(Event::OpenUnifiedSearch, 1.0);
+        mail_c.unified_chat.open = false;
+        assert!(!mail_c.on_ask_closed(None));
+        assert!(mail_c.left_hidden_by_width());
+        assert!(!mail_c.sidebar_effectively_pinned());
+        assert!(mail_c.reconcile_narrow_sidebars(700.0, None));
+        assert!(mail_c.sidebar_effectively_pinned());
+    }
+
+    #[test]
+    fn toggle_sidebar_below_700pt_opens_transient_drawer_without_mutating_prefs() {
+        use crate::mail::{Event, Overlay};
+
+        let mut mail = crate::parts::sidebar::tests::mail_with_full_sidebar();
+        mail.set_sidebar_docked(true);
+        mail.set_sidebar_pinned(true);
+        assert!(mail.reconcile_narrow_sidebars(560.0, None));
+        assert!(mail.left_hidden_by_width());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail), 0.0);
+
+        // Clicking [◧] / ToggleSidebar at 560pt opens transient slide-over drawer instead of
+        // forcing a 260pt docked column, without clobbering `sidebar_docked` or `sidebar_pinned`.
+        let fx = mail.step(Event::ToggleSidebar, 1.0);
+        assert!(matches!(mail.overlay(), Overlay::Switcher { .. }), "ToggleSidebar < 700pt must open transient drawer");
+        assert!(mail.sidebar_docked(), "persisted sidebar_docked must stay true");
+        assert!(mail.sidebar_pinned(), "persisted sidebar_pinned must stay true");
+        assert!(mail.left_hidden_by_width());
+        assert!(!mail.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail), 0.0);
+        assert!(!fx.iter().any(|e| matches!(e, crate::mail::Effect::SavePanes)), "compact drawer toggle must not persist pref changes");
+
+        // Pressing Esc / CloseOverlay dismisses the transient drawer cleanly.
+        let _ = mail.step(Event::CloseOverlay, 2.0);
+        assert_eq!(*mail.overlay(), Overlay::None);
+        assert!(mail.sidebar_docked());
+        assert!(mail.sidebar_pinned());
+
+        // Re-opening transient drawer and then opening Ask dismisses the drawer and docks Ask side-by-side.
+        let _ = mail.step(Event::ToggleSidebar, 3.0);
+        assert!(matches!(mail.overlay(), Overlay::Switcher { .. }));
+        let _ = mail.step(Event::OpenUnifiedSearch, 4.0);
+        assert_eq!(*mail.overlay(), Overlay::None, "opening Ask must dismiss any open compact left drawer");
+        assert!(mail.unified_chat.open);
+        let ask_520 = trailing_sidebar_layout(520.0, true, UNIFIED_DEFAULT_W);
+        assert!(ask_520.docked);
+        assert_eq!((ask_520.sidebar_w, ask_520.mail_w), (234.0, 286.0));
+
+        // Closing Ask, reopening compact drawer, and widening >= 700pt restores docked left and dismisses drawer.
+        mail.unified_chat.open = false;
+        let _ = mail.step(Event::ToggleSidebar, 5.0);
+        assert!(matches!(mail.overlay(), Overlay::Switcher { .. }));
+        assert!(mail.reconcile_narrow_sidebars(720.0, None));
+        assert_eq!(*mail.overlay(), Overlay::None, "widening >= 700pt must dismiss transient drawer when docked left restores");
+        assert!(mail.sidebar_effectively_pinned());
+        assert_eq!(crate::parts::sidebar::pinned_width(&mail), crate::parts::sidebar::PINNED);
+
+        // Explicit Drawer preference (`sidebar_docked == false`) remains completely untouched at all widths.
+        let mut drawer_pref = crate::parts::sidebar::tests::mail_with_full_sidebar();
+        drawer_pref.set_sidebar_docked(false);
+        assert!(!drawer_pref.reconcile_narrow_sidebars(560.0, None));
+        assert!(!drawer_pref.left_hidden_by_width());
+        assert!(!drawer_pref.left_hidden_by_ask());
+        assert!(!drawer_pref.reconcile_narrow_sidebars(900.0, None));
+        assert!(!drawer_pref.sidebar_docked());
     }
 
     #[test]
