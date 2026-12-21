@@ -64,6 +64,11 @@ use self::dir::{Dir, Rights};
 
 /// Seconds the undo notice stays.
 pub const NOTICE_SECS: f64 = 5.0;
+/// Minimum full window viewport width (pt) at which the docked left navigation sidebar and the
+/// always-docked right Ask sidebar may remain open side-by-side simultaneously. Below this width,
+/// opening Ask transiently tucks the docked left sidebar without mutating the user's persisted
+/// `sidebar_pinned` preference, and closing Ask or widening to `>= BOTH_SIDEBARS_MIN_W` restores it.
+pub const BOTH_SIDEBARS_MIN_W: f32 = 980.0;
 /// How long a notice whose Undo the engine keeps stays (Done, Remind me, a move, a label):
 /// Superhuman's toasts stay about 9 s. A message in its hold and a discarded draft keep
 /// NOTICE_SECS: their undo lives only as long as the hold.
@@ -2917,6 +2922,11 @@ pub struct Mail {
     sidebar_pinned: bool,
     /// The sidebar is docked (a toggle), not a drawer.
     sidebar_docked: bool,
+    /// Transiently tucks the docked left sidebar while Ask is open on narrow windows
+    /// (`< BOTH_SIDEBARS_MIN_W`), without mutating the user's persisted `sidebar_pinned` pref.
+    left_hidden_by_ask: bool,
+    /// Last laid-out full window viewport width in points (`0.0` before first layout).
+    viewport_width: f32,
     /// While the cursor moves, a preview shows what's on this computer and fetches nothing;
     /// once it has rested here (seconds on the frame clock), the preview fetches what's missing.
     preview_rests_at: Option<f64>,
@@ -3308,6 +3318,8 @@ impl Mail {
             nav_hidden: false,
             sidebar_pinned: true,
             sidebar_docked: true,
+            left_hidden_by_ask: false,
+            viewport_width: 0.0,
             preview_rests_at: None,
             bundles: false,
             finder: None,
@@ -4264,13 +4276,120 @@ impl Mail {
         self.revs.list += 1;
     }
 
-    /// The sidebar stays open beside the list (sidebar::docked).
+    /// The sidebar stays open beside the list (sidebar::docked). Persisted preference; never
+    /// clobbered by transient narrow-window auto-tuck (`left_hidden_by_ask`).
     pub fn sidebar_pinned(&self) -> bool {
         self.sidebar_pinned
     }
 
     pub fn set_sidebar_pinned(&mut self, on: bool) {
         self.sidebar_pinned = on;
+    }
+
+    /// Whether the docked left sidebar is currently shown on screen (both pinned by the user
+    /// and NOT transiently tucked by Ask on a narrow window `< BOTH_SIDEBARS_MIN_W`).
+    pub fn sidebar_effectively_pinned(&self) -> bool {
+        if !self.sidebar_pinned || self.left_hidden_by_ask {
+            return false;
+        }
+        // Before the first `on_layout_tx` records `viewport_width`, consult the current frame's
+        // window width so Frame 1 (and single-frame headless snaps) never flash a cramped 3-pane
+        // layout at `< BOTH_SIDEBARS_MIN_W`.
+        if self.viewport_width == 0.0
+            && self.sidebar_docked
+            && self.unified_chat.open
+            && Self::is_narrow_for_both_sidebars(crate::theme::frame::window_width())
+        {
+            return false;
+        }
+        true
+    }
+
+    /// True while the docked left sidebar is transiently tucked by an open Ask sidebar on a
+    /// narrow window (`< BOTH_SIDEBARS_MIN_W`). Non-persisted runtime state.
+    pub fn left_hidden_by_ask(&self) -> bool {
+        self.left_hidden_by_ask
+    }
+
+    /// Last laid-out full window viewport width in points (`0.0` before first layout).
+    pub fn viewport_width(&self) -> f32 {
+        self.viewport_width
+    }
+
+    #[cfg(test)]
+    pub fn set_viewport_width(&mut self, width: f32) {
+        self.viewport_width = width.max(0.0);
+    }
+
+    /// Whether a known viewport width is too narrow for both docked sidebars simultaneously.
+    pub fn is_narrow_for_both_sidebars(width: f32) -> bool {
+        width > 0.0 && width < BOTH_SIDEBARS_MIN_W
+    }
+
+    /// Called after Ask opens (`unified_chat.open == true`). On narrow windows
+    /// (`< BOTH_SIDEBARS_MIN_W`) in Docked sidebar mode, transiently tucks the open docked left
+    /// sidebar without mutating the persisted `sidebar_pinned` preference.
+    pub fn on_ask_opened(&mut self, slide_now: Option<f64>) -> bool {
+        if self.unified_chat.open
+            && self.sidebar_docked
+            && self.sidebar_pinned
+            && !self.left_hidden_by_ask
+            && Self::is_narrow_for_both_sidebars(self.viewport_width)
+        {
+            if let Some(now) = slide_now {
+                crate::parts::sidebar::begin_slide(self, now);
+            }
+            self.left_hidden_by_ask = true;
+            return true;
+        }
+        false
+    }
+
+    /// Called after Ask closes (`unified_chat.open == false`). Restores the docked left sidebar
+    /// if it was transiently tucked by Ask.
+    pub fn on_ask_closed(&mut self, slide_now: Option<f64>) -> bool {
+        if !self.unified_chat.open && self.left_hidden_by_ask {
+            if let Some(now) = slide_now {
+                crate::parts::sidebar::begin_slide(self, now);
+            }
+            self.left_hidden_by_ask = false;
+            return true;
+        }
+        false
+    }
+
+    /// Reconciles narrow-window mutual exclusion for a given full window viewport width:
+    /// - `< BOTH_SIDEBARS_MIN_W` with docked left sidebar + Ask open: tucks left transiently.
+    /// - `>= BOTH_SIDEBARS_MIN_W` (or Ask closed / Drawer mode) while tucked: restores left.
+    /// Returns `true` if `left_hidden_by_ask` changed.
+    pub fn reconcile_narrow_sidebars(&mut self, viewport_width: f32, slide_now: Option<f64>) -> bool {
+        let w = viewport_width.max(0.0);
+        self.viewport_width = w;
+        let want_tuck = self.sidebar_docked
+            && self.sidebar_pinned
+            && self.unified_chat.open
+            && Self::is_narrow_for_both_sidebars(w);
+        if want_tuck != self.left_hidden_by_ask {
+            if let Some(now) = slide_now {
+                crate::parts::sidebar::begin_slide(self, now);
+            }
+            self.left_hidden_by_ask = want_tuck;
+            return true;
+        }
+        false
+    }
+
+    /// Reconciles narrow-window mutual exclusion using the last laid-out `viewport_width` (if known).
+    pub fn reconcile_narrow_sidebars_if_known(&mut self, slide_now: Option<f64>) -> bool {
+        if self.viewport_width <= 0.0 {
+            return if !self.unified_chat.open && self.left_hidden_by_ask {
+                self.on_ask_closed(slide_now)
+            } else {
+                false
+            };
+        }
+        let w = self.viewport_width;
+        self.reconcile_narrow_sidebars(w, slide_now)
     }
 
     /// The sidebar is docked in the window, a toggle opening and closing it (Settings ›
@@ -4281,6 +4400,9 @@ impl Mail {
 
     pub fn set_sidebar_docked(&mut self, on: bool) {
         self.sidebar_docked = on;
+        if !on {
+            self.left_hidden_by_ask = false;
+        }
     }
 
     /// The person hid the right column.
@@ -9961,15 +10083,19 @@ impl Mail {
             Event::OpenUnifiedSearch => {
                 self.set_overlay(Overlay::None);
                 self.unified_chat.open_search();
+                self.on_ask_opened(None);
             }
             Event::ToggleAiChat => {
                 self.set_overlay(Overlay::None);
                 if self.unified_chat.open && self.unified_chat.mode == unified_chat::SidebarMode::AiChat {
                     self.unified_chat.open = false;
+                    self.unified_chat.history_open = false;
                     self.unified_chat.rev += 1;
+                    self.on_ask_closed(None);
                 } else {
                     let open = self.open_key().cloned();
                     self.unified_chat.open_chat(open);
+                    self.on_ask_opened(None);
                 }
             }
             Event::RunAiAction { .. }
@@ -10237,9 +10363,14 @@ impl Mail {
             }
             Event::SetSidebarDocked(on) => {
                 self.sidebar_docked = on;
-                // Docked, it comes out open: the choice shows what it does at once.
+                // Docked, it comes out open: the choice shows what it does at once (unless Ask is
+                // open on a narrow window `< BOTH_SIDEBARS_MIN_W`, where mutual exclusion applies).
                 if on {
                     self.sidebar_pinned = true;
+                    self.left_hidden_by_ask =
+                        self.unified_chat.open && Self::is_narrow_for_both_sidebars(self.viewport_width);
+                } else {
+                    self.left_hidden_by_ask = false;
                 }
                 self.revs.settings += 1;
                 fx.push(Effect::SavePanes);
@@ -10248,7 +10379,26 @@ impl Mail {
                 // The sidebar slides from where it is now (sidebar::step lays the window out
                 // again each frame on the way).
                 crate::parts::sidebar::begin_slide(self, now);
-                self.sidebar_pinned = !self.sidebar_pinned;
+                let currently_open = if self.sidebar_docked {
+                    self.sidebar_effectively_pinned()
+                } else {
+                    self.sidebar_pinned
+                };
+                let next_open = !currently_open;
+                self.left_hidden_by_ask = false;
+                self.sidebar_pinned = next_open;
+                // Explicitly opening the docked left sidebar while Ask is open on a narrow window
+                // (`< BOTH_SIDEBARS_MIN_W`) closes Ask so the user gets 2-pane Left + Mail.
+                if next_open
+                    && self.sidebar_docked
+                    && self.unified_chat.open
+                    && Self::is_narrow_for_both_sidebars(self.viewport_width)
+                {
+                    crate::parts::unified_sidebar::begin_slide(false, now);
+                    self.unified_chat.open = false;
+                    self.unified_chat.history_open = false;
+                    self.unified_chat.rev += 1;
+                }
                 if matches!(self.overlay, Overlay::Switcher { .. }) {
                     self.set_overlay(Overlay::None);
                 }

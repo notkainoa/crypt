@@ -73,7 +73,9 @@ const FIRST_MIN: (f64, f64) = (1000.0, 700.0);
 const FIRST_MAX: (f64, f64) = (1680.0, 1050.0);
 
 /// The smallest window every layout still reads well in (the layouts' own: `shell`).
-const MIN_SIZE: (f32, f32) = (640.0, 440.0);
+/// Fits 13"/14" MacBook half-screen tiling while keeping the sidebar footer, Settings modal,
+/// and compose dock uncramped.
+pub(crate) const MIN_SIZE: (f32, f32) = (720.0, 540.0);
 
 /// How long quitting waits for the engine to finish its work, checkpoint the mail database and
 /// let the profile go before the process ends anyway.

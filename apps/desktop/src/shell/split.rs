@@ -96,13 +96,14 @@ pub fn fits(width: f32) -> bool {
 
 /// The window was laid out `width` wide: where that crosses Split view's width while Split is
 /// chosen, the other arrangement takes the window in one frame, nothing in it fading or
-/// springing across.
-pub fn resized(s: &mut App, width: f32, tx: &mut Tx) {
+/// springing across. Returns `true` when `split_fits` changed.
+pub fn resized(s: &mut App, width: f32, tx: &mut Tx) -> bool {
     let fits = fits(width);
     if s.split_fits.replace(Some(fits)) != Some(fits) {
         tx.instant();
+        true
     } else {
-        tx.live_only();
+        false
     }
 }
 

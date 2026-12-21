@@ -5638,9 +5638,20 @@ impl Host for App {
         };
         // INBOX_METRICS: how long an action on several picked conversations takes to apply.
         let bulk = (self.metrics.report && self.mail.picking()).then(|| (self.mail.picked().len(), format!("{event:?}"))).filter(|(_, e)| matches!(e.as_str(), "Archive" | "Delete" | "ToggleStar" | "ToggleRead"));
+        let was_unified_open = self.mail.unified_chat.open;
         let started = Instant::now();
         let fx = self.mail.step(event, tx.clock());
         self.run(fx, Some(tx));
+        if was_unified_open && !self.mail.unified_chat.open {
+            self.unified_chat.focused = false;
+            self.unified_search.focused = false;
+            if matches!(self.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
+                self.asked = None;
+            }
+            if tx.focused().is_some_and(|k| focus_has_prefix(k, "unified-")) {
+                self.restore_main_focus(Some(tx));
+            }
+        }
         // Search closed (Escape, Back from the results, its close button): the list's band, its
         // brief and its rows are there whole the frame it goes, nothing fading or growing in
         // under it (acceptance O9).
@@ -6490,6 +6501,7 @@ impl App {
             crate::parts::unified_sidebar::begin_slide(true, tx.clock());
         }
         self.mail.unified_chat.open_search();
+        self.mail.on_ask_opened(Some(tx.clock()));
         self.unified_search.focused = true;
         self.unified_chat.focused = false;
         self.asked = Some((Wanted::UnifiedSearch, 0));
@@ -6511,6 +6523,7 @@ impl App {
             self.mail.unified_chat.open = false;
             self.mail.unified_chat.history_open = false;
             self.mail.unified_chat.rev += 1;
+            self.mail.on_ask_closed(Some(tx.clock()));
             self.unified_chat.focused = false;
             self.unified_search.focused = false;
             self.asked = None;
@@ -6521,6 +6534,7 @@ impl App {
             }
             let open = self.mail.open_key().cloned();
             self.mail.unified_chat.open_chat(open);
+            self.mail.on_ask_opened(Some(tx.clock()));
             self.unified_chat.focused = true;
             self.unified_search.focused = false;
             self.asked = Some((Wanted::UnifiedChat, 0));
@@ -6559,6 +6573,7 @@ impl App {
             }
             EscOutcome::CloseSidebar => {
                 crate::parts::unified_sidebar::begin_slide(false, tx.clock());
+                self.mail.on_ask_closed(Some(tx.clock()));
                 self.unified_chat.focused = false;
                 self.unified_search.focused = false;
                 if matches!(self.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
@@ -6855,6 +6870,15 @@ impl crate::parts::unified_sidebar::UnifiedHost for App {
             .unified_chat
             .mark_proposal_executed(&proposal.id);
         self.pump();
+        tx.wake_at(tx.clock());
+    }
+    fn unified_closed(&mut self, tx: &mut Tx) {
+        self.mail.on_ask_closed(Some(tx.clock()));
+        self.unified_chat.focused = false;
+        self.unified_search.focused = false;
+        if matches!(self.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
+            self.asked = None;
+        }
         tx.wake_at(tx.clock());
     }
 }
@@ -7494,6 +7518,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 crate::parts::unified_sidebar::begin_slide(false, tx.clock());
                 s.mail.unified_chat.open = false;
                 s.mail.unified_chat.rev += 1;
+                s.mail.on_ask_closed(Some(tx.clock()));
                 s.unified_search.focused = false;
                 s.unified_chat.focused = false;
                 if matches!(s.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
@@ -8518,11 +8543,14 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // goes in this change, which draws it (shell/turn.rs).
     let reader = crate::shell::turn::tend_reader(s, tx);
     s.place_reader(tx);
+    // Keep narrow-window sidebar mutual exclusion reconciled before stepping slide animations.
+    let narrow_reconciled = s.mail.reconcile_narrow_sidebars_if_known(Some(now));
     // The left and trailing Ask sidebars coming or going: lay the window out smoothly per frame.
     let sliding = crate::parts::sidebar::step(&s.mail, now, tx);
     let unified_sliding = crate::parts::unified_sidebar::step(s.mail.unified_chat.open, now, tx);
     changed
         || ai_changed
+        || narrow_reconciled
         || sliding
         || unified_sliding
         || picture_landed

@@ -472,7 +472,7 @@ fn lead_button(k: &Kit, mail: &Mail) -> Option<El> {
         // Its room: the toggle itself stands over it, still, as the sidebar comes and goes
         // (shell/mod.rs).
         let _ = k;
-        (!mail.sidebar_pinned()).then(|| el().key("sidebar-toggle-room").size(f::target(), f::target()).a11y_hidden())
+        (!mail.sidebar_effectively_pinned()).then(|| el().key("sidebar-toggle-room").size(f::target(), f::target()).a11y_hidden())
     } else {
         Some(unread_button(k, mail))
     }
@@ -839,7 +839,7 @@ fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
     let trail = band_trail_pad(chrome, a.side == 0.0);
-    let has_lead_button = !(crate::parts::sidebar::docked(mail) && mail.sidebar_pinned());
+    let has_lead_button = !(crate::parts::sidebar::docked(mail) && mail.sidebar_effectively_pinned());
     let inner = f::width() - tabs_band_pl(chrome, has_lead_button) - trail - super::split::tail_wide(s);
     let button = if has_lead_button { f::target() + 6.0 } else { 0.0 };
     let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0) + sorting_wide(mail);
@@ -935,7 +935,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .shrink()
         .center_y()
         .clip_rounded(0.0)
-        .children(lead_btn.map(|b| turn::lead_slot(b.min_w(0.0))))
+        .children(lead_btn.map(|b| turn::lead_slot(b).w(f::target()).min_w(f::target()).grow(0.0)))
         .child(strip)
         .children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
     tabs_bar.child(start).child(end)

@@ -155,6 +155,9 @@ pub trait UnifiedHost: Host {
     fn unified_open_citation(&mut self, key: Key, message_id: Option<String>, tx: &mut Tx);
     /// Executes an explicitly confirmed AI proposed action (never auto-executed for tainted actions).
     fn unified_execute_proposal(&mut self, proposal: AiProposedAction, tx: &mut Tx);
+    /// Called immediately after the unified Ask sidebar closes (`×`, `Esc`, etc.) so the host can
+    /// restore a transiently tucked docked left sidebar on narrow windows.
+    fn unified_closed(&mut self, _tx: &mut Tx) {}
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -512,6 +515,7 @@ fn dispatch_escape<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
         }
         EscOutcome::CloseSidebar => {
             begin_slide(false, tx.clock());
+            s.unified_closed(tx);
             tx.focus(crate::parts::list::KEY, false);
         }
     }
@@ -539,6 +543,7 @@ fn close_sidebar<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
     st.open = false;
     st.history_open = false;
     st.rev += 1;
+    s.unified_closed(tx);
     tx.focus(crate::parts::list::KEY, false);
 }
 
