@@ -370,22 +370,23 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let band = zen::band_over(zen::list_band_for(s, k, a, chrome)).map(|b| zen::place_band(b, a.main, &s.mail).paint_order(1));
     let head = zen::tray_top(chrome.height);
     let flush = theme::depth::flush_canvas();
-    let side_open = crate::parts::sidebar::shown_width(&s.mail) > 0.0;
+    let side_open = chrome.side > 0.0;
     let gutter = theme::depth::outer_gutter();
     // The tray (tier 1) and what it holds, matching `zen::view` (flush-canvas for T3 Code,
     // floating inset tray for OpenCode, Soft, and Avec).
     let ground = if flush {
-        theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark, side_open).a11y_hidden()
+        theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()).instant_changes(), k.dark, side_open).a11y_hidden()
     } else {
-        theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden()
+        theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()).instant_changes(), k.dark).a11y_hidden()
     };
-    let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, chrome, false));
+    let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).instant_changes().child(zen::list_pane(s, k, chrome, false));
     let frame_style = reader_frame_style(k.dark);
     let held = if let Some(style) = frame_style {
         el().key("tray-held")
             .pin(Some(0.0), Some(head), Some(0.0), Some(0.0))
             .clip_rounded(0.0)
             .transition(rune::Transition::none())
+            .instant_changes()
             .child(list)
             .child(reader(s, k, list_w, reader_w + EDGE, Some(style)))
             .child(divider(k, chrome, list_w, true))
@@ -394,11 +395,12 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
             .pin(Some(EDGE), Some(head + EDGE), Some(EDGE), Some(EDGE))
             .clip_rounded(theme::depth::TRAY - EDGE)
             .transition(rune::Transition::none())
+            .instant_changes()
             .child(list)
             .child(reader(s, k, list_w + EDGE, reader_w, None))
             .child(divider(k, chrome, list_w, false))
     };
-    let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).children(band).child(ground).child(held);
+    let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).instant_changes().children(band).child(ground).child(held);
     // The canvas (tier 0) is the window's own fill (shell/mod.rs).
     rune::row()
         .key("split")
@@ -407,6 +409,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
         .px(gutter)
         .pb(if flush { f::safe()[2] } else { gutter + f::safe()[2].min(gutter) })
         .transition(rune::Transition::none())
+        .instant_changes()
         .child(main)
 }
 

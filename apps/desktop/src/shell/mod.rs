@@ -108,13 +108,15 @@ pub fn mount_trailing_sidebar(
 }
 
 /// What the window's chrome takes: the traffic lights' room at the band's start (macOS), the
-/// caption buttons' at its end (Windows), and the window's size as last laid out.
+/// caption buttons' at its end (Windows), the window's size as last laid out, and the docked left
+/// sidebar's live animated width (`0.0..=sidebar::PINNED`).
 #[derive(Clone, Copy, Debug)]
 pub struct Chrome {
     pub lights: f32,
     pub trailing: f32,
     pub width: f32,
     pub height: f32,
+    pub side: f32,
 }
 
 /// Where the notice centres, as (left edge, width): the list, or what took its place.
@@ -134,13 +136,16 @@ pub fn list_covered(s: &App) -> bool {
     !split::active(s) && zen::reader_visible(s)
 }
 
-/// Whether the window-level floating sidebar toggle (positioned after macOS traffic lights in the
-/// top bar) should be rendered. When the docked sidebar is open (`side > 0.0`), the toggle lives
-/// right-aligned inside `nav-pinned-head` instead, so no duplicate left-aligned button is drawn.
-fn window_toggle_shown(mail: &crate::mail::Mail, side: f32, fault_blocking: bool) -> bool {
-    let docked_collapsed = crate::parts::sidebar::docked(mail) && side == 0.0;
-    let drawer_no_band = !crate::parts::sidebar::docked(mail) && zen::NO_BAND && zen::band_shown() == 0.0;
-    (docked_collapsed || drawer_no_band) && !mail.directory().none() && !fault_blocking
+/// Whether the single continuous window-level `[◧]` sidebar toggle should be rendered.
+/// In docked mode (`sidebar::docked(mail)`), one stable window-level `"open-folders"` button
+/// stays mounted across the entire `0 <-> 260` slide, planted beside macOS traffic lights when
+/// narrow and riding 1:1 with the sidebar's right edge out to its right-aligned header position.
+/// In drawer mode (`!docked`), `zen::lead_button` renders the inline drawer button inside the
+/// top bar instead (unless the band is hidden under `NO_BAND`).
+fn window_toggle_shown(mail: &crate::mail::Mail, fault_blocking: bool) -> bool {
+    let docked = crate::parts::sidebar::docked(mail);
+    let drawer_no_band = !docked && zen::NO_BAND && zen::band_shown() == 0.0;
+    (docked || drawer_no_band) && !mail.directory().none() && !fault_blocking
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -215,26 +220,24 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         cx.set_titlebar(rune::Titlebar::new(strip).traffic_lights(18.0, ((strip - 14.0) / 2.0).round()));
     }
     let lights = if test_full_screen() { 0.0 } else { cx.titlebar_inset() };
-    // The traffic lights stand over the pinned sidebar's head, not the band.
-    // While the band fades in or out with the sidebar it's laid out where it lands, past the
-    // lights (zen::place_band).
-    let fading = side > 0.0 && zen::band_shown() > 0.0 && zen::band_shown() < 1.0;
-    let chrome = Chrome { lights: if side > 0.0 && !fading { 0.0 } else { lights }, trailing: cx.chrome_insets().trailing, width, height };
+    // Pass real window `lights` and live animated `side` into `Chrome` so top-bar leading inset
+    // tracks `side` continuously across `0 <-> 260` with zero discrete frame-1 or final-frame jump.
+    let chrome = Chrome { lights, trailing: cx.chrome_insets().trailing, width, height, side };
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
     s.window_height.set((height - head - theme::depth::outer_gutter()).max(1.0));
     // App-wide Reduce Motion (user setting OR OS accessibility preference) + conversation open mode.
     turn::begin(cx, settings.open_motion, settings.reduce_motion);
     let body = zen::view(s, &k, chrome);
-    // The pinned sidebar beside it, in a slot that opens and shuts on the layout's spring, the
-    // tray moving over with it (sidebar::docked). Keep `lead` invariant when docked so narrowing
-    // the mail tray (e.g. opening Ask) never shifts the sidebar header or toggle button.
-    let toggle_base = if crate::parts::sidebar::docked(mail) {
-        crate::parts::sidebar::TOGGLE_LEAD
+    // The pinned sidebar beside it, in a slot that opens and shuts smoothly on `sidebar::step`,
+    // the tray moving over with it (`sidebar::docked`). Keep `lead` invariant when docked so
+    // narrowing the mail tray (e.g. opening Ask) never shifts the sidebar header or toggle button.
+    let lead = if crate::parts::sidebar::docked(mail) {
+        zen::docked_toggle_lead(chrome)
     } else {
-        theme::frame::dot_x() - theme::frame::target() / 2.0
+        (theme::depth::outer_gutter() + (theme::frame::dot_x() - theme::frame::target() / 2.0))
+            .max(if top < 20.0 { zen::window_lights_x(lights) } else { 0.0 })
     };
-    let lead = theme::depth::outer_gutter() + zen::lights_lead(Chrome { lights, ..chrome }).max(toggle_base);
     let body = if crate::parts::sidebar::docked(mail) {
         // What the band said of the mail, in the sidebar while the band is gone.
         let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b))).collect() } else { Vec::new() };
@@ -245,19 +248,31 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .w_full()
             .h_full()
             .transition(rune::Transition::none())
+            .instant_changes()
             .child(slot)
-            .child(col().key("beside-sidebar").grow(1.0).min_w(0.0).h_full().transition(rune::Transition::none()).child(body))
+            .child(col().key("beside-sidebar").grow(1.0).min_w(0.0).h_full().transition(rune::Transition::none()).instant_changes().child(body))
     } else {
         body
     };
-    // The window-level toggle: shown after macOS traffic lights when the docked sidebar is
-    // collapsed (`side == 0.0`) so the user can reopen it (or in drawer mode when the band is
-    // hidden). While the docked sidebar is open, the toggle lives right-aligned inside
-    // `nav-pinned-head`.
-    let button_shown = window_toggle_shown(mail, side, s.fault.filter(|_| !mail.ready()).is_some());
+    // Single continuous window-level `[◧]` sidebar toggle (`"open-folders"`): stays mounted across
+    // the entire `0 <-> 260` slide in docked mode, planted beside macOS traffic lights (`lead`)
+    // when narrow and riding 1:1 with the sidebar's right edge out to its right-aligned header
+    // resting position (`PINNED - pinned_toggle_inset() - target`).
+    let blocking_screen = s.fault.filter(|_| !mail.ready()).is_some()
+        || crate::native::checking(s)
+        || !matches!(s.native.mail_upgrade, crate::native::MailUpgrade::None)
+        || s.onboard.shown;
+    let button_shown = window_toggle_shown(mail, blocking_screen);
     // It stands over the tray only where the band has gone; with the band it's in the band.
     zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::outer_gutter() + theme::frame::target() } else { 0.0 });
-    let toggle = button_shown.then(|| zen::sidebar_button(&k, mail).transition(rune::Transition::none()).absolute(lead, top + (head - top - theme::frame::target()) / 2.0).paint_order(3));
+    let toggle_x = if crate::parts::sidebar::docked(mail) { zen::docked_toggle_x(side, lead) } else { lead };
+    let toggle = button_shown.then(|| {
+        zen::sidebar_button(&k, mail)
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .absolute(toggle_x, top + (head - top - theme::frame::target()) / 2.0)
+            .paint_order(3)
+    });
     let mut layer = Vec::new();
     // Trailing unified-ai-sidebar mount point (`parts::unified_sidebar::view`), always docked
     // flush with the top toolbar chrome (`head`) and gliding smoothly on open/close.
@@ -785,24 +800,21 @@ mod tests {
     }
 
     #[test]
-    fn window_toggle_shown_only_when_docked_sidebar_is_collapsed() {
+    fn window_toggle_shown_continuously_when_docked_and_never_duplicates_drawer_button() {
         let mut mail = crate::parts::sidebar::tests::mail_with_full_sidebar();
 
-        // 1. Docked & open: toggle lives right-aligned inside `nav-pinned-head`, not on the left.
+        // 1. Docked mode: ONE continuous window-level toggle stays mounted across all `side` values
+        //    (unless a blocking fault/onboarding screen is up).
         mail.set_sidebar_docked(true);
-        assert!(!window_toggle_shown(&mail, crate::parts::sidebar::PINNED, false));
-        assert!(!window_toggle_shown(&mail, 120.0, false));
+        assert!(window_toggle_shown(&mail, false));
+        assert!(!window_toggle_shown(&mail, true));
 
-        // 2. Docked & collapsed: window-level toggle renders after macOS traffic lights.
-        assert!(window_toggle_shown(&mail, 0.0, false));
-        assert!(!window_toggle_shown(&mail, 0.0, true));
-
-        // 3. Drawer mode (`!docked`): `zen::lead_button` renders the drawer button in the top bar
+        // 2. Drawer mode (`!docked`): `zen::lead_button` renders the drawer button in the top bar
         //    after macOS traffic lights, so no duplicate floating window toggle is needed when the
         //    band is shown.
         mail.set_sidebar_docked(false);
         zen::set_band(1.0);
-        assert!(!window_toggle_shown(&mail, 0.0, false));
+        assert!(!window_toggle_shown(&mail, false));
     }
 
     #[test]
@@ -835,7 +847,7 @@ mod tests {
         assert!(mail.sidebar_pinned(), "persisted sidebar_pinned must NOT be mutated");
         assert!(!mail.sidebar_effectively_pinned());
         assert_eq!(crate::parts::sidebar::pinned_width(&mail), 0.0);
-        assert!(window_toggle_shown(&mail, 0.0, false));
+        assert!(window_toggle_shown(&mail, false));
 
         // Staying narrow (620pt -> 520pt): idempotent.
         assert!(!mail.reconcile_narrow_sidebars(520.0, None));
@@ -1031,7 +1043,7 @@ mod tests {
             assert!(mail.sidebar_pinned(), "persisted sidebar_pinned preference must NOT be clobbered");
             assert!(!mail.sidebar_effectively_pinned());
             assert_eq!(crate::parts::sidebar::pinned_width(&mail), 0.0);
-            assert!(window_toggle_shown(&mail, 0.0, false));
+            assert!(window_toggle_shown(&mail, false));
 
             // Closing Ask (simulating × / Esc) automatically restores the docked left sidebar.
             mail.unified_chat.open = false;
@@ -1199,5 +1211,388 @@ mod tests {
                 assert!(!split::fits(layout.mail_w), "Split view auto-folds to Zen at {wide_w}pt with both sidebars");
             }
         }
+    }
+
+    #[test]
+    fn sidebar_slide_keeps_single_toggle_and_monotonic_tabs_without_overlap_or_remount() {
+        use inbox_core::Theme;
+        use rune::{Color, Env, Runtime, el, row};
+
+        struct SlideState {
+            base: Theme,
+            win_w: f32,
+            lights: f32,
+            side: f32,
+            docked: bool,
+        }
+
+        fn slide_view(s: &SlideState, cx: &mut Cx<SlideState>) -> El {
+            let _ = cx;
+            theme::set(theme::Look {
+                dark: true,
+                theme: theme::ThemeRef::built_in(s.base),
+                accent: s.base.accent(),
+                contrast: false,
+                dates: (0, 0),
+            });
+            theme::frame::set_safe([0.0; 4]);
+            theme::frame::set_touch(false);
+            theme::frame::set_window_width(s.win_w);
+            let avail_w = (s.win_w - s.side).max(0.0);
+            let gutter = theme::depth::outer_gutter();
+            let tray_w = (avail_w - 2.0 * gutter).max(0.0);
+            theme::frame::set_width(tray_w);
+
+            let (head, top) = zen::head(820.0);
+            let chrome = Chrome {
+                lights: s.lights,
+                trailing: 0.0,
+                width: avail_w,
+                height: 820.0,
+                side: s.side,
+            };
+            let lead = if s.docked {
+                zen::docked_toggle_lead(chrome)
+            } else {
+                (gutter + (theme::frame::dot_x() - theme::frame::target() / 2.0))
+                    .max(if top < 20.0 { zen::window_lights_x(s.lights) } else { 0.0 })
+            };
+
+            let tabs_list = row()
+                .key("list-tabs")
+                .h(theme::frame::target())
+                .gap(6.0)
+                .center_y()
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .child(el().key("list-split-needs_you").w(96.0).h(theme::frame::target()).fill(Color::WHITE))
+                .child(el().key("list-split-updates").w(76.0).h(theme::frame::target()).fill(Color::WHITE))
+                .child(el().key("list-split-new_people").w(94.0).h(theme::frame::target()).fill(Color::WHITE))
+                .child(el().key("list-split-waiting_on").w(86.0).h(theme::frame::target()).fill(Color::WHITE))
+                .child(el().key("list-split-signins").w(72.0).h(theme::frame::target()).fill(Color::WHITE));
+            let tabs_scroll = row()
+                .key("tabs")
+                .min_w(0.0)
+                .shrink()
+                .scroll_x()
+                .scroll_edge_fade(16.0)
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .child(tabs_list);
+            let strip = turn::band_strip(tabs_scroll, "band-strip-home");
+            let strip = if !s.docked { strip.ml(zen::TOGGLE_TAB_GAP) } else { strip };
+            let drawer_btn = (!s.docked).then(|| {
+                el().key(zen::FOLDERS_KEY)
+                    .size(theme::frame::target(), theme::frame::target())
+                    .fill(Color::WHITE)
+            });
+            let band_start = row()
+                .key("band-start")
+                .grow(1.0)
+                .h_full()
+                .min_w(0.0)
+                .mr(12.0)
+                .shrink()
+                .center_y()
+                .clip_rounded(0.0)
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .children(drawer_btn)
+                .child(strip);
+            let search_w = dock::band_search_wide(avail_w);
+            let band_end = row()
+                .key("band-end")
+                .h(theme::frame::target())
+                .center_y()
+                .justify_end()
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .child(el().key("band-compose").size(theme::frame::target(), theme::frame::target()).fill(Color::WHITE))
+                .child(
+                    row()
+                        .key("band-search-slot")
+                        .w(search_w + 6.0)
+                        .h(theme::frame::target())
+                        .center_y()
+                        .transition(rune::Transition::none())
+                        .instant_changes()
+                        .child(el().key("band-search").w(search_w).h(theme::frame::target()).ml(6.0).fill(Color::WHITE)),
+                );
+            let list_bar = row()
+                .key("list-bar")
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .w_full()
+                .h(head)
+                .pt(top)
+                .pl(zen::tabs_band_pl(chrome, s.docked))
+                .pr(if theme::depth::flush_canvas() { theme::depth::TRAY } else { 0.0 })
+                .center_y()
+                .child(band_start)
+                .child(band_end);
+            let mail_pane = row()
+                .key("split")
+                .w_full()
+                .h_full()
+                .px(gutter)
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .child(
+                    el().key("main")
+                        .w(tray_w)
+                        .h_full()
+                        .min_w(0.0)
+                        .transition(rune::Transition::none())
+                        .instant_changes()
+                        .child(list_bar.absolute(0.0, 0.0)),
+                );
+            let body = if s.docked {
+                let nav_head = row()
+                    .key("nav-pinned-head")
+                    .w_full()
+                    .h(head)
+                    .pl(lead)
+                    .pr(crate::parts::sidebar::pinned_toggle_inset())
+                    .center_y()
+                    .child(el().key("nav-pinned-head-spacer").grow(1.0).min_w(0.0));
+                let pinned_el = col()
+                    .key("nav-pinned")
+                    .transition(rune::Transition::none())
+                    .instant_changes()
+                    .w(crate::parts::sidebar::PINNED)
+                    .h_full()
+                    .child(nav_head)
+                    .ml(s.side - crate::parts::sidebar::PINNED);
+                let slot = col()
+                    .key("sidebar-slot")
+                    .w(s.side)
+                    .h_full()
+                    .min_w(0.0)
+                    .clip_rounded(0.0)
+                    .transition(rune::Transition::none())
+                    .instant_changes()
+                    .children((s.side > 0.0).then_some(pinned_el));
+                row()
+                    .key("with-sidebar")
+                    .w_full()
+                    .h_full()
+                    .transition(rune::Transition::none())
+                    .instant_changes()
+                    .child(slot)
+                    .child(
+                        col()
+                            .key("beside-sidebar")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h_full()
+                            .transition(rune::Transition::none())
+                            .instant_changes()
+                            .child(mail_pane),
+                    )
+            } else {
+                mail_pane
+            };
+            let toggle = s.docked.then(|| {
+                let toggle_x = zen::docked_toggle_x(s.side, lead);
+                el().key(zen::FOLDERS_KEY)
+                    .size(theme::frame::target(), theme::frame::target())
+                    .fill(Color::WHITE)
+                    .transition(rune::Transition::none())
+                    .instant_changes()
+                    .absolute(toggle_x, top + (head - top - theme::frame::target()) / 2.0)
+                    .paint_order(3)
+            });
+            rune_kit::root(
+                col()
+                    .key("window")
+                    .w(s.win_w)
+                    .h(820.0)
+                    .child(body)
+                    .children(toggle),
+                Vec::new(),
+            )
+        }
+
+        let samples: [f32; 8] = [0.0, 40.0, 80.0, 120.0, 160.0, 200.0, 240.0, crate::parts::sidebar::PINNED];
+
+        for base in [Theme::T3Code, Theme::OpenCode] {
+            for lights in [78.0_f32, 0.0] {
+                for win_w in [1280.0_f32, 700.0] {
+                    let mut rt = Runtime::new(
+                        SlideState { base, win_w, lights, side: 0.0, docked: true },
+                        slide_view,
+                        (win_w, 820.0),
+                        Env { scale: 1.0, system_dark: true },
+                    );
+                    rt.frame(0.0);
+                    rt.frame(0.5);
+
+                    let expected_inset = if base == Theme::T3Code { 14.0 } else { 6.0 };
+                    let expected_open_pl = if base == Theme::T3Code { theme::depth::TRAY } else { 0.0 };
+                    let expected_gutter = if base == Theme::T3Code { 0.0 } else { theme::depth::GUTTER };
+                    let min_toggle_x = if lights > 0.0 {
+                        lights + 10.0
+                    } else {
+                        expected_gutter + crate::parts::sidebar::TOGGLE_LEAD
+                    };
+
+                    // Sweep 1: Opening 0 -> 260
+                    let mut prev_toggle_x = f32::NEG_INFINITY;
+                    let mut prev_tabs_x = f32::NEG_INFINITY;
+                    let mut open_coords = Vec::new();
+                    for &side in &samples {
+                        rt.state.side = side;
+                        rt.invalidate();
+                        rt.frame(1.0 / 60.0);
+
+                        let elems = rt.elements();
+                        let toggles: Vec<_> = elems.iter().filter(|e| e.key.as_deref() == Some(zen::FOLDERS_KEY)).collect();
+                        assert_eq!(
+                            toggles.len(),
+                            1,
+                            "must have exactly ONE open-folders toggle at side={side} ({:?}, lights={lights}, win_w={win_w})",
+                            base
+                        );
+                        let toggle = toggles[0];
+                        let toggle_x = toggle.rect[0];
+                        let toggle_right = toggle.rect[0] + toggle.rect[2];
+
+                        // Toggle never overlaps macOS traffic lights and is monotonically non-decreasing.
+                        assert!(
+                            toggle_x >= min_toggle_x - 0.01,
+                            "toggle overlapped traffic lights at side={side}: x={toggle_x} < {min_toggle_x} ({:?})",
+                            base
+                        );
+                        assert!(
+                            toggle_x >= prev_toggle_x - 0.01,
+                            "toggle jumped backwards while opening at side={side}: {toggle_x} < {prev_toggle_x} ({:?})",
+                            base
+                        );
+                        assert!(
+                            toggle.opacity >= 0.999,
+                            "toggle must stay opaque without remount fade at side={side} (opacity={})",
+                            toggle.opacity
+                        );
+
+                        // Every Home tab stays mounted and opaque (zero unmount/remount across slide).
+                        let strip = elems.iter().find(|e| e.key.as_deref() == Some("band-strip-home")).expect("band-strip-home must stay mounted");
+                        assert!(strip.opacity >= 0.999, "band-strip-home faded/remounted at side={side} (opacity={})", strip.opacity);
+                        for tab_key in ["list-split-needs_you", "list-split-updates", "list-split-new_people", "list-split-waiting_on", "list-split-signins"] {
+                            let tab = elems.iter().find(|e| e.key.as_deref() == Some(tab_key))
+                                .unwrap_or_else(|| panic!("tab {tab_key} unmounted at side={side} ({:?})", base));
+                            assert!(tab.opacity >= 0.999, "tab {tab_key} faded at side={side} (opacity={})", tab.opacity);
+                        }
+
+                        let needs_you = elems.iter().find(|e| e.key.as_deref() == Some("list-split-needs_you")).unwrap();
+                        let tabs_x = needs_you.rect[0];
+
+                        // Needs you tab is strictly non-decreasing, never overlaps toggle, never dips under traffic lights.
+                        assert!(
+                            tabs_x >= prev_tabs_x - 0.01,
+                            "Needs you tab jumped backwards while opening at side={side}: {tabs_x} < {prev_tabs_x} ({:?}, lights={lights})",
+                            base
+                        );
+                        assert!(
+                            tabs_x >= toggle_right + zen::TOGGLE_TAB_GAP - 0.01,
+                            "Needs you tab ({tabs_x}) overlapped or crowded toggle right ({toggle_right}) at side={side} ({:?}, lights={lights})",
+                            base
+                        );
+                        assert!(
+                            tabs_x >= side + expected_gutter + expected_open_pl - 0.01,
+                            "Needs you tab ({tabs_x}) clipped left of mail pane inset ({}) at side={side} ({:?})",
+                            side + expected_gutter + expected_open_pl,
+                            base
+                        );
+
+                        prev_toggle_x = toggle_x;
+                        prev_tabs_x = tabs_x;
+                        open_coords.push((side, toggle_x, tabs_x));
+                    }
+
+                    // Resting endpoints at side=0 and side=260.
+                    let (_, t0, x0) = open_coords[0];
+                    let (_, t260, x260) = *open_coords.last().unwrap();
+                    assert!((t0 - min_toggle_x).abs() < 0.01, "closed toggle x mismatch ({:?}): {t0} vs {min_toggle_x}", base);
+                    assert!(
+                        (x0 - (min_toggle_x + 32.0 + zen::TOGGLE_TAB_GAP)).abs() < 0.01,
+                        "closed Needs you x mismatch ({:?}): {x0} vs {}",
+                        base,
+                        min_toggle_x + 32.0 + zen::TOGGLE_TAB_GAP
+                    );
+                    assert!(
+                        ((t260 + 32.0) - (crate::parts::sidebar::PINNED - expected_inset)).abs() < 0.01,
+                        "open toggle right edge mismatch ({:?}): {} vs {}",
+                        base,
+                        t260 + 32.0,
+                        crate::parts::sidebar::PINNED - expected_inset
+                    );
+                    assert!(
+                        (x260 - (crate::parts::sidebar::PINNED + expected_gutter + expected_open_pl)).abs() < 0.01,
+                        "open Needs you x mismatch ({:?}): {x260} vs {}",
+                        base,
+                        crate::parts::sidebar::PINNED + expected_gutter + expected_open_pl
+                    );
+
+                    // Sweep 2: Closing 260 -> 0 (exact reverse trajectory, zero rightward kick!)
+                    let mut prev_close_toggle = f32::INFINITY;
+                    let mut prev_close_tabs = f32::INFINITY;
+                    for &(side, expected_t, expected_x) in open_coords.iter().rev() {
+                        rt.state.side = side;
+                        rt.invalidate();
+                        rt.frame(1.0 / 60.0);
+
+                        let elems = rt.elements();
+                        let toggles: Vec<_> = elems.iter().filter(|e| e.key.as_deref() == Some(zen::FOLDERS_KEY)).collect();
+                        assert_eq!(toggles.len(), 1, "must keep exactly ONE toggle while closing at side={side}");
+                        let toggle_x = toggles[0].rect[0];
+                        let needs_you = elems.iter().find(|e| e.key.as_deref() == Some("list-split-needs_you")).unwrap();
+                        let tabs_x = needs_you.rect[0];
+
+                        assert!(
+                            toggle_x <= prev_close_toggle + 0.01,
+                            "toggle kicked rightward while closing at side={side}: {toggle_x} > {prev_close_toggle}"
+                        );
+                        assert!(
+                            tabs_x <= prev_close_tabs + 0.01,
+                            "Needs you tab kicked rightward while closing at side={side}: {tabs_x} > {prev_close_tabs}"
+                        );
+                        assert!(
+                            (toggle_x - expected_t).abs() < 0.01 && (tabs_x - expected_x).abs() < 0.01,
+                            "closing path diverged from opening path at side={side} ({:?}): got ({toggle_x}, {tabs_x}), expected ({expected_t}, {expected_x})",
+                            base
+                        );
+                        prev_close_toggle = toggle_x;
+                        prev_close_tabs = tabs_x;
+                    }
+                }
+            }
+
+            // Drawer mode (`docked == false`) + compact 520pt window check:
+            // exactly one toggle beside traffic lights, Needs you cleanly spaced right beside it.
+            for (docked, win_w) in [(false, 1280.0_f32), (true, 520.0_f32)] {
+                let mut rt = Runtime::new(
+                    SlideState { base, win_w, lights: 78.0, side: 0.0, docked },
+                    slide_view,
+                    (win_w, 820.0),
+                    Env { scale: 1.0, system_dark: true },
+                );
+                rt.frame(0.0);
+                rt.frame(0.5);
+                let elems = rt.elements();
+                let toggles: Vec<_> = elems.iter().filter(|e| e.key.as_deref() == Some(zen::FOLDERS_KEY)).collect();
+                assert_eq!(toggles.len(), 1, "expected 1 toggle for docked={docked}, win_w={win_w}, base={:?}", base);
+                let toggle = toggles[0];
+                let needs_you = elems.iter().find(|e| e.key.as_deref() == Some("list-split-needs_you")).unwrap();
+                assert!((toggle.rect[0] - 88.0).abs() < 0.5, "toggle x should sit beside traffic lights at 88pt, got {}", toggle.rect[0]);
+                assert!(
+                    (needs_you.rect[0] - (toggle.rect[0] + toggle.rect[2] + zen::TOGGLE_TAB_GAP)).abs() < 0.5,
+                    "Needs you should sit 6pt past toggle (got {} vs {})",
+                    needs_you.rect[0],
+                    toggle.rect[0] + toggle.rect[2] + zen::TOGGLE_TAB_GAP
+                );
+            }
+        }
+
+        theme::set(theme::Look::default());
     }
 }

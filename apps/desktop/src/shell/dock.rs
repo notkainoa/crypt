@@ -144,6 +144,8 @@ pub fn search_bar_width(k: &Kit, width: f32) -> El {
     let caps = keycap::words_for(k, &hotkey);
     let b = row()
         .key("band-search")
+        .transition(rune::Transition::none())
+        .instant_changes()
         .role("button")
         .label(words)
         // It shows its name and its keys: no tooltip.

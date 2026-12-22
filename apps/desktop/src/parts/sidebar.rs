@@ -33,6 +33,13 @@ const NAV_LINE_X: f32 = 23.5; // Matches desktop `dot_x() - inset() - 0.5` (30 -
 /// lights sit beside it, invariant across mail-pane width changes.
 pub const TOGGLE_LEAD: f32 = 14.0; // Matches desktop `dot_x() - target() / 2.0` (30 - 16)
 
+/// Trailing inset inside the docked sidebar head (`nav-pinned-head`) for the right-aligned
+/// sidebar toggle button, matching `account_picker`'s trailing edge in both floating-tray
+/// (`NAV_INSET = 6pt`) and flush-canvas (`NAV_INSET + GUTTER = 14pt`) themes.
+pub fn pinned_toggle_inset() -> f32 {
+    NAV_INSET + if theme::depth::flush_canvas() { theme::depth::GUTTER } else { 0.0 }
+}
+
 /// Sidebar control row height: touch-sized only on genuine touch devices (`finger()`), never
 /// shifting when a desktop mail tray temporarily narrows beside the Ask sidebar.
 fn nav_target() -> f32 {
@@ -1791,8 +1798,22 @@ pub fn step(mail: &Mail, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
+#[cfg(debug_assertions)]
+fn test_sidebar_width() -> Option<f32> {
+    static W: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        inbox_api::lab_var_os!("INBOX_TEST_SIDEBAR_W")
+            .and_then(|v| v.to_str().and_then(|s| s.parse::<f32>().ok()))
+            .map(|w| w.clamp(0.0, PINNED))
+    })
+}
+
 /// How wide the sidebar is this frame: on its way, or where it rests.
 pub fn shown_width(mail: &Mail) -> f32 {
+    #[cfg(debug_assertions)]
+    if docked(mail) && let Some(w) = test_sidebar_width() {
+        return w;
+    }
     SLIDE.get().map_or_else(|| pinned_width(mail), |(_, _, w)| w)
 }
 
@@ -1848,24 +1869,25 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         .key("nav-pinned")
         // It rides its slot's end as the slot opens and shuts (`step`): in from the leading edge.
         .transition(rune::Transition::none())
+        .instant_changes()
         .w(PINNED)
         .h_full()
         .min_h(0.0)
         .pl(theme::frame::safe()[3])
         .pb(g + theme::frame::safe()[2].min(g))
-        // Right-aligned sidebar toggle on the traffic lights' line; Search & Compose live in the
-        // main top bar so the sidebar header stays uncluttered.
+        // Header strip on the traffic lights' line; the single continuous window-level sidebar
+        // toggle (`shell/mod.rs`) aligns right inside this header at rest (`PINNED -
+        // pinned_toggle_inset() - target`) so it never clips or teleports during the slide.
         .child(
             row()
                 .key("nav-pinned-head")
                 .w_full()
                 .h(head)
                 .pl(lead)
-                .pr(NAV_INSET + trail_g)
+                .pr(pinned_toggle_inset())
                 .center_y()
                 .window_drag()
-                .child(el().key("nav-pinned-head-spacer").grow(1.0).min_w(0.0).a11y_hidden())
-                .child(toggle::<S>(k, mail)),
+                .child(el().key("nav-pinned-head-spacer").grow(1.0).min_w(0.0).a11y_hidden()),
         )
         .child(
             col()
@@ -2670,24 +2692,31 @@ pub(crate) mod tests {
         };
 
         let head_rect = find("nav-pinned-head");
-        let toggle_rect = find(crate::shell::zen::FOLDERS_KEY);
         let picker_rect = find("nav-account-picker");
+
+        // `nav-pinned-head` preserves its full header height without mounting a duplicate toggle
+        // (the single continuous window-level toggle lives in `shell/mod.rs` and right-aligns to
+        // `PINNED - pinned_toggle_inset()`).
+        assert!(
+            !elems.iter().any(|e| e.key.as_deref() == Some(crate::shell::zen::FOLDERS_KEY)),
+            "nav-pinned-head must not mount a duplicate sidebar toggle"
+        );
+        assert!((head_rect[3] - 48.0).abs() < 0.5, "nav-pinned-head must preserve full header height");
 
         let head_mid_x = head_rect[0] + head_rect[2] / 2.0;
         let head_right = head_rect[0] + head_rect[2];
-        let toggle_right = toggle_rect[0] + toggle_rect[2];
         let picker_right = picker_rect[0] + picker_rect[2];
+        let toggle_x = crate::shell::zen::docked_toggle_x(PINNED, 88.0);
+        let toggle_right = toggle_x + theme::frame::target();
 
         assert!(
-            toggle_rect[0] > head_mid_x,
-            "docked sidebar toggle must be right-aligned (x={} should be > head midpoint {})",
-            toggle_rect[0],
-            head_mid_x
+            toggle_x > head_mid_x,
+            "docked sidebar toggle must be right-aligned (x={toggle_x} should be > head midpoint {head_mid_x})"
         );
         assert!(
-            (toggle_right - (head_right - NAV_INSET)).abs() < 0.5,
-            "docked sidebar toggle right edge ({toggle_right}) must match head right - NAV_INSET ({})",
-            head_right - NAV_INSET
+            (toggle_right - (head_right - pinned_toggle_inset())).abs() < 0.5,
+            "docked sidebar toggle right edge ({toggle_right}) must match head right - pinned_toggle_inset ({})",
+            head_right - pinned_toggle_inset()
         );
         assert!(
             (toggle_right - picker_right).abs() < 0.5,

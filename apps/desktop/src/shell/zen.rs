@@ -178,7 +178,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
         return None;
     }
     let i = theme::ink(k.dark);
-    let mut r = row().key("list-tabs").role("tablist").label("Inbox").gap(TAB_GAP).center_y();
+    let mut r = row().key("list-tabs").role("tablist").label("Inbox").gap(TAB_GAP).center_y().transition(rune::Transition::none()).instant_changes();
     let mut saw_home = false;
     let mut divider_done = false;
     for t in tabs {
@@ -276,7 +276,9 @@ fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
         .role("tablist")
         .label("Receipts & Records categories")
         .gap(TAB_GAP)
-        .center_y();
+        .center_y()
+        .transition(rune::Transition::none())
+        .instant_changes();
     for filter in view.category_counts.visible_filters() {
         let count = view.category_counts.for_filter(filter);
         let active = active_filter == filter && !mail.composing_new() && !in_search;
@@ -401,22 +403,51 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
     (b, (f::text_x().max(x + f::target()) - x - f::target()).max(0.0))
 }
 
-/// Leading inset (from the tray's left edge) for the top `list-bar` when showing Home tabs:
-/// - Docked sidebar open (`!has_lead_button`): flush with the main email card's left edge (`0.0`)
-///   on floating-tray themes, or inset by `depth::TRAY` (`12pt`) on flush-canvas themes (`T3 Code`)
-///   so the active tab pill stays comfortably spaced off the crisp 90° vertical seam.
-/// - Collapsed sidebar or drawer mode (`has_lead_button`): aligned with the window's sidebar
-///   button (`(f::dot_x() - f::target() / 2.0).max(lights_lead)`), so it clears macOS traffic
-///   lights and stays locked to `shell/mod.rs`'s floating toggle.
-fn tabs_band_pl(chrome: Chrome, has_lead_button: bool) -> f32 {
+/// Horizontal gap between the `[◧]` sidebar toggle button and the first top-bar tab (`Needs you`)
+/// when the docked sidebar is collapsed (`side = 0`) or in Drawer mode.
+pub const TOGGLE_TAB_GAP: f32 = 6.0;
+
+/// Window-x where controls clear the macOS traffic lights (0 when no traffic lights sit in the band).
+pub(super) fn window_lights_x(lights: f32) -> f32 {
+    if lights > 0.0 { lights + LIGHTS_AIR } else { 0.0 }
+}
+
+/// Window-x of the `[◧]` toggle button's collapsed resting position beside the macOS traffic lights
+/// (or aligned to `sidebar::TOGGLE_LEAD` in fullscreen / non-macOS windows).
+pub(crate) fn docked_toggle_lead(chrome: Chrome) -> f32 {
     let (_, top) = head(chrome.height);
-    let lights = if top < 20.0 { lights_lead(chrome) } else { 0.0 };
-    if has_lead_button {
-        (f::dot_x() - f::target() / 2.0).max(lights)
-    } else if theme::depth::flush_canvas() {
-        lights.max(theme::depth::TRAY)
+    let lights_x = if top < 20.0 { window_lights_x(chrome.lights) } else { 0.0 };
+    (theme::depth::outer_gutter() + crate::parts::sidebar::TOGGLE_LEAD).max(lights_x)
+}
+
+/// Continuous window-x of the single window-level `[◧]` toggle button at live sidebar width `side`:
+/// - At `side = 0.0`: sits cleanly beside the macOS traffic lights (`lead`).
+/// - Opening `0 -> 260`: stays planted at `lead` until the sidebar's right edge catches up, then
+///   rides 1:1 with the sidebar's right edge out to its right-aligned header resting position
+///   (`PINNED - pinned_toggle_inset() - target`).
+/// - Closing `260 -> 0`: rides smoothly inward and stops cleanly at `lead`.
+pub fn docked_toggle_x(side: f32, lead: f32) -> f32 {
+    (side - crate::parts::sidebar::pinned_toggle_inset() - f::target()).max(lead)
+}
+
+/// Leading inset (from the mail tray's left edge at window `x = chrome.side + outer_gutter()`) for
+/// the top `list-bar`:
+/// - **Docked mode (`docked == true`)**: continuously tracks `chrome.side` so the first tab's
+///   window-x is `max(closed_tabs_x, chrome.side + outer_gutter() + open_tabs_pl)`. Strictly
+///   monotonic across `0 <-> 260`, never dipping beneath the traffic lights or `[◧]` toggle.
+/// - **Drawer mode (`docked == false`)**: aligns the inline drawer button (`unread_button`) past
+///   the traffic lights / over the unread dot column.
+pub(crate) fn tabs_band_pl(chrome: Chrome, docked: bool) -> f32 {
+    let (_, top) = head(chrome.height);
+    let gutter = theme::depth::outer_gutter();
+    if docked {
+        let lead = docked_toggle_lead(chrome);
+        let closed_tabs_x = lead + f::target() + TOGGLE_TAB_GAP;
+        let open_tabs_pl = if theme::depth::flush_canvas() { theme::depth::TRAY } else { 0.0 };
+        (closed_tabs_x - (chrome.side + gutter)).max(open_tabs_pl)
     } else {
-        lights
+        let lights = if top < 20.0 { lights_lead(chrome) } else { 0.0 };
+        (f::dot_x() - f::target() / 2.0).max(lights)
     }
 }
 
@@ -428,10 +459,15 @@ fn band_trail_pad(chrome: Chrome, last: bool) -> f32 {
     if theme::depth::flush_canvas() { trail.max(theme::depth::TRAY) } else { trail }
 }
 
-/// The traffic lights' room at the band's start, from the tray's edge (the band is laid out on
-/// the tray's edges, an outer gutter in from the window's), with air after them.
+/// The traffic lights' remaining room at the band's start, from the mail tray's left edge
+/// (`chrome.side + outer_gutter()`), shrinking continuously to `0.0` as the docked sidebar covers
+/// the traffic lights.
 pub(super) fn lights_lead(chrome: Chrome) -> f32 {
-    if chrome.lights > 0.0 { (chrome.lights + LIGHTS_AIR - theme::depth::outer_gutter()).max(0.0) } else { 0.0 }
+    if chrome.lights > 0.0 {
+        (chrome.lights + LIGHTS_AIR - chrome.side - theme::depth::outer_gutter()).max(0.0)
+    } else {
+        0.0
+    }
 }
 
 /// Between the traffic lights and the band's first control: a hair over the 9 pt the lights keep
@@ -465,14 +501,15 @@ fn caption_trail(chrome: Chrome) -> f32 {
 /// as the glyph did (← and G still do), where each account's line has its action (Ryan,
 /// 2026-12-02: "get rid of the two dots here… show like how many unread").
 
-/// What starts the band: the sidebar's toggle while the sidebar is away (none while it's out:
-/// its head has it), else the three lines that open the drawer.
+/// What starts the band inside `band-start`:
+/// - Docked mode (`sidebar::docked(mail) == true`): `None` across the entire `0 <-> 260` slide!
+///   The single window-level `[◧]` toggle floats continuously at `docked_toggle_x(side, lead)`
+///   (`shell/mod.rs`), and `list-bar`'s continuous `.pl(tabs_band_pl(chrome, true))` reserves its
+///   exact space with zero conditional mount/unmount.
+/// - Drawer mode (`sidebar::docked(mail) == false`): the three-line drawer button (`unread_button`).
 fn lead_button(k: &Kit, mail: &Mail) -> Option<El> {
     if crate::parts::sidebar::docked(mail) {
-        // Its room: the toggle itself stands over it, still, as the sidebar comes and goes
-        // (shell/mod.rs).
-        let _ = k;
-        (!mail.sidebar_effectively_pinned()).then(|| el().key("sidebar-toggle-room").size(f::target(), f::target()).a11y_hidden())
+        None
     } else {
         Some(unread_button(k, mail))
     }
@@ -580,7 +617,7 @@ fn place(k: &Kit, mail: &Mail) -> El {
     } else {
         k.interactive(pill)
     };
-    row().key("band-place").role("tablist").label(name).center_y().min_w(0.0).shrink().child(pill)
+    row().key("band-place").role("tablist").label(name).center_y().min_w(0.0).shrink().transition(rune::Transition::none()).instant_changes().child(pill)
 }
 
 /// Cached single-line text width measurement for band labels, tabs and counts (avoids repeated
@@ -655,7 +692,7 @@ fn tabs(k: &Kit, mail: &Mail) -> Option<El> {
     // has them (list_tabs). Crossfade/slide on sidebar place switches is driven by
     // `turn::band_strip` so Home tabs never double-fade or jump on horizontal tab switches.
     let r = list_tabs(k, mail)?;
-    Some(row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).child(r))
+    Some(row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).transition(rune::Transition::none()).instant_changes().child(r))
 }
 
 /// The band's inner width, between its start (past the traffic lights) and its end (before
@@ -839,9 +876,9 @@ fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
     let trail = band_trail_pad(chrome, a.side == 0.0);
-    let has_lead_button = !(crate::parts::sidebar::docked(mail) && mail.sidebar_effectively_pinned());
-    let inner = f::width() - tabs_band_pl(chrome, has_lead_button) - trail - super::split::tail_wide(s);
-    let button = if has_lead_button { f::target() + 6.0 } else { 0.0 };
+    let docked = crate::parts::sidebar::docked(mail);
+    let inner = f::width() - tabs_band_pl(chrome, docked) - trail - super::split::tail_wide(s);
+    let button = if docked { 0.0 } else { f::target() + TOGGLE_TAB_GAP };
     let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0) + sorting_wide(mail);
     // "3 new" after the tabs or place pill, with the gap before it.
     let n = mail.arrived();
@@ -870,6 +907,8 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .h(f::target())
         .center_y()
         .justify_end()
+        .transition(rune::Transition::none())
+        .instant_changes()
         .children(triage_status(k, mail))
         .children(crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome)))
         .children(away(s, k))
@@ -883,6 +922,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let title = crate::parts::clean::title(k, mail);
     let (h, top) = head(chrome.height);
     let trail = band_trail_pad(chrome, a.side == 0.0);
+    let docked = crate::parts::sidebar::docked(mail);
     let lead_btn = lead_button(k, mail);
     let has_lead_button = lead_btn.is_some();
     let (strip_key, strip_el) = match tabs(k, mail).filter(|_| title.is_none()) {
@@ -890,7 +930,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         None => match records_tabs(k, mail).filter(|_| title.is_none()) {
             Some(rec_tabs) => (
                 "band-strip-records".to_owned(),
-                row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).child(rec_tabs),
+                row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).transition(rune::Transition::none()).instant_changes().child(rec_tabs),
             ),
             None => {
                 let pill = match title {
@@ -903,6 +943,8 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
                         .shrink()
                         .radius(8.0)
                         .fill(i.selected)
+                        .transition(rune::Transition::none())
+                        .instant_changes()
                         .child(clean_title),
                     None => place(k, mail),
                 };
@@ -911,7 +953,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         },
     };
     let strip = turn::band_strip(strip_el, &strip_key);
-    let strip = if has_lead_button { strip.ml(6.0) } else { strip };
+    let strip = if has_lead_button { strip.ml(TOGGLE_TAB_GAP) } else { strip };
     let tabs_bar = row()
         .key("list-bar")
         .transition(rune::Transition::none())
@@ -919,7 +961,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .w_full()
         .h(h)
         .pt(top)
-        .pl(tabs_band_pl(chrome, has_lead_button))
+        .pl(tabs_band_pl(chrome, docked))
         .pr(trail)
         .center_y()
         .window_drag();
@@ -935,6 +977,8 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .shrink()
         .center_y()
         .clip_rounded(0.0)
+        .transition(rune::Transition::none())
+        .instant_changes()
         .children(lead_btn.map(|b| turn::lead_slot(b).w(f::target()).min_w(f::target()).grow(0.0)))
         .child(strip)
         .children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
@@ -944,11 +988,29 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
 /// The band over the attachment browser: back to where it was opened, its name and how many.
 fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
-    let (b, gap) = band("files-bar", chrome, a.side == 0.0);
+    let docked = crate::parts::sidebar::docked(mail);
+    let (b, is_lit) = if docked {
+        let (h, top) = head(chrome.height);
+        let trail = band_trail_pad(chrome, a.side == 0.0);
+        let bar = row()
+            .key("files-bar")
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .w_full()
+            .h(h)
+            .pt(top)
+            .pl(tabs_band_pl(chrome, true))
+            .pr(trail)
+            .center_y()
+            .window_drag();
+        (bar, true)
+    } else {
+        let (bar, _) = band("files-bar", chrome, a.side == 0.0);
+        (bar, lit(chrome))
+    };
     // Back as the rest of the app has it ("‹ Inbox", no key round it), then the files' title;
     // at the end Compose and their search, both bare.
-    let _ = (gap, a);
-    b.child(back_named::<App>(k, mail.browse_back_name(), lit(chrome)))
+    b.child(back_named::<App>(k, mail.browse_back_name(), is_lit))
         .child(crate::parts::browse::title(k, mail).ml(10.0))
         .child(el().key("spacer").grow(1.0).min_w(12.0).a11y_hidden())
         .children(away(s, k))
@@ -1281,21 +1343,21 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let band = list_band_for(s, k, a, chrome);
     let head = tray_top(chrome.height);
     let flush = theme::depth::flush_canvas();
-    let side_open = crate::parts::sidebar::shown_width(&s.mail) > 0.0;
+    let side_open = chrome.side > 0.0;
     let gutter = theme::depth::outer_gutter();
     // The tray (tier 1): its ground and hairline, then what it holds, clipped a hair inside the
     // hairline so nothing in it (a day's heading held at the top, a designed message's own
     // ground) ever paints over the edge. Flush-canvas themes (`T3 Code`) sit flush to top/right/bottom
     // from `y = 0` (behind the top bar) with square `[0.0; 4]` corners along the vertical seam.
     let ground = if flush {
-        theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark, side_open).a11y_hidden()
+        theme::depth::flush_tray(el().key("tray").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none()).instant_changes(), k.dark, side_open).a11y_hidden()
     } else {
-        theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()), k.dark).a11y_hidden()
+        theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).transition(rune::Transition::none()).instant_changes(), k.dark).a11y_hidden()
     };
     let mut held = if flush {
-        el().key("tray-held").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).clip_rounded(0.0).transition(rune::Transition::none()).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0))
+        el().key("tray-held").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)).clip_rounded(0.0).transition(rune::Transition::none()).instant_changes().child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0))
     } else {
-        el().key("tray-held").pin(Some(1.0), Some(head + 1.0), Some(1.0), Some(1.0)).clip_rounded(theme::depth::TRAY - 1.0).transition(rune::Transition::none()).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0))
+        el().key("tray-held").pin(Some(1.0), Some(head + 1.0), Some(1.0), Some(1.0)).clip_rounded(theme::depth::TRAY - 1.0).transition(rune::Transition::none()).instant_changes().child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0))
     };
     if turn::reader_cut() {
         held = held.child_exit(rune::Transition::none());
@@ -1303,7 +1365,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     if shown {
         held = held.child(reader_pane(s, k, chrome));
     }
-    let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).children(band_over(band).map(|b| place_band(b, a.main, &s.mail).paint_order(1))).child(ground).child(held);
+    let main = el().key("main").w(a.main).h_full().min_w(0.0).transition(rune::Transition::none()).instant_changes().children(band_over(band).map(|b| place_band(b, a.main, &s.mail).paint_order(1))).child(ground).child(held);
     // The canvas (tier 0) is the window's own fill (shell/mod.rs): floating-tray themes inset the
     // tray by `gutter`, while flush-canvas themes sit flush to the window's top, right, and bottom.
     let split = row()
@@ -1313,6 +1375,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
         .px(gutter)
         .pb(if flush { f::safe()[2] } else { gutter + f::safe()[2].min(gutter) })
         .transition(rune::Transition::none())
+        .instant_changes()
         .child(main);
     // Arriving from the first run's last step: the inbox rises in as the page lifts away.
     if s.onboard.arriving {
@@ -1355,23 +1418,29 @@ mod tests {
         f::set_width(1000.0);
         f::set_safe([0.0; 4]);
         f::set_touch(false);
+        theme::set(theme::Look::default());
 
-        // 1. Docked sidebar open (`chrome.lights == 0`, no lead button in band): flush with email
-        //    card left edge (`0.0`).
-        let docked_open = Chrome { lights: 0.0, trailing: 0.0, width: 1000.0, height: 820.0 };
-        assert_eq!(tabs_band_pl(docked_open, false), 0.0);
+        // 1. Docked sidebar open (`side == 260`): flush with floating tray left edge (`0.0`).
+        let docked_open = Chrome { lights: 78.0, trailing: 0.0, width: 1000.0, height: 820.0, side: sidebar::PINNED };
+        assert_eq!(tabs_band_pl(docked_open, true), 0.0);
 
-        // 2. Sidebar closed / drawer mode on macOS windowed (`chrome.lights == 78.0`, lead button
-        //    present): clears traffic lights with `LIGHTS_AIR` margin.
-        let mac_closed = Chrome { lights: 78.0, trailing: 0.0, width: 1240.0, height: 820.0 };
+        // 2. Docked sidebar collapsed on macOS windowed (`lights == 78.0`, `side == 0.0`): clears
+        //    traffic lights + `[◧]` toggle + `TOGGLE_TAB_GAP`.
+        let mac_closed = Chrome { lights: 78.0, trailing: 0.0, width: 1240.0, height: 820.0, side: 0.0 };
         let expected_lights = lights_lead(mac_closed);
         assert!(expected_lights >= 78.0, "expected lights_lead to clear macOS traffic lights, got {expected_lights}");
-        assert_eq!(tabs_band_pl(mac_closed, true), expected_lights);
+        assert_eq!(
+            tabs_band_pl(mac_closed, true),
+            docked_toggle_lead(mac_closed) + f::target() + TOGGLE_TAB_GAP - theme::depth::outer_gutter()
+        );
+        // Drawer mode (`docked == false`): aligns inline drawer button past traffic lights.
+        assert_eq!(tabs_band_pl(mac_closed, false), expected_lights);
 
-        // 3. Sidebar closed / drawer mode in full screen (`chrome.lights == 0.0`, lead button
-        //    present): matches `shell/mod.rs`'s floating sidebar toggle position.
-        let fullscreen_closed = Chrome { lights: 0.0, trailing: 0.0, width: 1240.0, height: 820.0 };
-        assert_eq!(tabs_band_pl(fullscreen_closed, true), f::dot_x() - f::target() / 2.0);
+        // 3. Fullscreen (`lights == 0.0`, `side == 0.0`): matches toggle lead + button + gap when
+        //    docked, and unread-dot alignment in drawer mode.
+        let fullscreen_closed = Chrome { lights: 0.0, trailing: 0.0, width: 1240.0, height: 820.0, side: 0.0 };
+        assert_eq!(tabs_band_pl(fullscreen_closed, true), sidebar::TOGGLE_LEAD + f::target() + TOGGLE_TAB_GAP);
+        assert_eq!(tabs_band_pl(fullscreen_closed, false), f::dot_x() - f::target() / 2.0);
     }
 
     #[test]
@@ -1380,26 +1449,29 @@ mod tests {
         f::set_safe([0.0; 4]);
         f::set_touch(false);
 
-        let docked_open = Chrome { lights: 0.0, trailing: 0.0, width: 1000.0, height: 820.0 };
-        let mac_closed = Chrome { lights: 78.0, trailing: 0.0, width: 1240.0, height: 820.0 };
+        let docked_open = Chrome { lights: 78.0, trailing: 0.0, width: 1000.0, height: 820.0, side: sidebar::PINNED };
+        let mac_closed = Chrome { lights: 78.0, trailing: 0.0, width: 1240.0, height: 820.0, side: 0.0 };
 
-        // Existing themes keep floating tray gutter (8pt) and 0pt extra band padding.
+        // Existing themes keep floating tray gutter (8pt) and 0pt extra band padding when open.
         for base in [inbox_core::Theme::OpenCode, inbox_core::Theme::Soft, inbox_core::Theme::Avec] {
             theme::set(theme::Look { dark: true, theme: theme::ThemeRef::built_in(base), accent: base.accent(), contrast: false, dates: (0, 0) });
             assert_eq!(theme::depth::outer_gutter(), theme::depth::GUTTER);
-            assert_eq!(tabs_band_pl(docked_open, false), 0.0);
+            assert_eq!(tabs_band_pl(docked_open, true), 0.0);
             assert_eq!(band_trail_pad(docked_open, true), 0.0);
             assert_eq!(lights_lead(mac_closed), 78.0 + LIGHTS_AIR - theme::depth::GUTTER);
+            assert_eq!(tabs_band_pl(mac_closed, false), 78.0 + LIGHTS_AIR - theme::depth::GUTTER);
+            assert_eq!(tabs_band_pl(mac_closed, true), 78.0 + LIGHTS_AIR + f::target() + TOGGLE_TAB_GAP - theme::depth::GUTTER);
         }
 
         // T3 Code flush-canvas drops outer gutter to 0pt, insets docked tabs/tail by 12pt, and
-        // still clears macOS traffic lights when collapsed (`outer_gutter + lights_lead == 88pt`).
+        // still clears macOS traffic lights + toggle when collapsed.
         theme::set(theme::Look { dark: true, theme: theme::ThemeRef::built_in(inbox_core::Theme::T3Code), accent: inbox_core::Theme::T3Code.accent(), contrast: false, dates: (0, 0) });
         assert_eq!(theme::depth::outer_gutter(), 0.0);
-        assert_eq!(tabs_band_pl(docked_open, false), theme::depth::TRAY);
+        assert_eq!(tabs_band_pl(docked_open, true), theme::depth::TRAY);
         assert_eq!(band_trail_pad(docked_open, true), theme::depth::TRAY);
         assert_eq!(lights_lead(mac_closed), 78.0 + LIGHTS_AIR);
-        assert_eq!(tabs_band_pl(mac_closed, true), 78.0 + LIGHTS_AIR);
+        assert_eq!(tabs_band_pl(mac_closed, false), 78.0 + LIGHTS_AIR);
+        assert_eq!(tabs_band_pl(mac_closed, true), 78.0 + LIGHTS_AIR + f::target() + TOGGLE_TAB_GAP);
 
         // Reset global look to default so sibling tests see OpenCode.
         theme::set(theme::Look::default());
@@ -1438,14 +1510,14 @@ mod tests {
             let settings = s.mail.settings();
             let look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
             let k = theme::kit(look);
-            let chrome = Chrome { lights: 0.0, trailing: 0.0, width: 1000.0, height: 820.0 };
+            let chrome = Chrome { lights: 0.0, trailing: 0.0, width: 1000.0, height: 820.0, side: sidebar::PINNED };
             let (h, top) = head(chrome.height);
             row()
                 .key("list-bar")
                 .w(1000.0)
                 .h(h)
                 .pt(top)
-                .pl(tabs_band_pl(chrome, false))
+                .pl(tabs_band_pl(chrome, true))
                 .center_y()
                 .child(turn::band_strip(place(&k, &s.mail), &place_strip_key(&s.mail)))
         }
