@@ -4300,6 +4300,7 @@ mod tests {
 
         let mut cfg = store.ai_config().expect("cfg");
         cfg.daily_token_cap = 1_000;
+        cfg.auto_triage = true; // Opt-in: the background lane is closed without it.
         store.put_ai_config(&cfg, BASE_NOW_MS).expect("put cfg");
 
         let hydrated = DailyTokenBudget::hydrate_from_store(&store, BASE_NOW_MS).expect("hydrate");

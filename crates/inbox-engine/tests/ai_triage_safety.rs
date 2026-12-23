@@ -2158,7 +2158,7 @@ fn engine_ai_commands_round_trip_cleanly_offline() {
         Answer::AiConfig(cfg) => {
             assert_eq!(cfg.provider, AiProviderId::Gemini);
             assert_eq!(cfg.daily_token_cap, DEFAULT_DAILY_TOKEN_CAP);
-            assert!(cfg.auto_triage);
+            assert!(!cfg.auto_triage, "background AI is opt-in");
             assert!(matches!(
                 cfg.key_source,
                 KeySource::None | KeySource::Env | KeySource::Keychain

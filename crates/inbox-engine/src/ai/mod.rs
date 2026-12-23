@@ -546,6 +546,8 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let tag_hits = Arc::new(AtomicUsize::new(0));
         let tag_hits_srv = tag_hits.clone();
+        let chat_hits = Arc::new(AtomicUsize::new(0));
+        let chat_hits_srv = chat_hits.clone();
         let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_srv_bg = stop_srv.clone();
         listener.set_nonblocking(true).expect("nonblocking");
@@ -568,6 +570,7 @@ mod tests {
                             let _ = sock.write_all(resp.as_bytes());
                         } else {
                             // Slow completion response to test single-flight coalescing.
+                            chat_hits_srv.fetch_add(1, Ordering::Relaxed);
                             std::thread::sleep(Duration::from_millis(350));
                             let body = r#"{"model":"llama3.2:latest","choices":[{"message":{"content":"{\"results\":[{\"id\":\"1\",\"job\":\"ask\",\"alt_job\":null,\"sure\":true,\"confidence\":0.92,\"waiting\":false,\"injection\":false,\"why\":\"Asks for confirmation\",\"short\":\"Confirm launch plan\",\"facts\":{},\"open_questions\":[],\"settled\":[],\"action\":null}]}"}}],"usage":{"prompt_tokens":50,"completion_tokens":20}}"#;
                             let resp = format!(
@@ -658,6 +661,20 @@ mod tests {
                 end: inbox_source::PageEnd::Complete("1".into()),
             };
             st.ingest("acct-live", "main", page).expect("ingest");
+            // A reachable provider, auto-triage left at its default (off), and a row queued for
+            // merely being on screen, as `RowsInView` queues it.
+            st.patch_ai_config(
+                &AiConfigPatch {
+                    provider: Some(AiProviderId::Ollama),
+                    triage_model: Some("llama3.2:latest".into()),
+                    custom_base_url: Some(format!("http://{addr}")),
+                    ..AiConfigPatch::default()
+                },
+                now,
+            )
+            .expect("configure provider");
+            st.enqueue_triage(&[("acct-live".into(), "c1".into())], 0, "visible", now)
+                .expect("enqueue visible row");
             st.checkpoint().expect("checkpoint");
         }
 
@@ -746,6 +763,36 @@ mod tests {
         };
         assert_eq!(m3.source, AiModelsSource::Live);
         assert_eq!(tag_hits.load(Ordering::Relaxed), 2);
+
+        // AI is opt-in: with auto-triage off, a reachable provider gets nothing from a row merely
+        // being on screen. The row is still sorted on this device.
+        let settled = |engine: &mut Engine| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let Answer::TriageStatus(st) = ask(engine, Command::TriageStatus) else {
+                    panic!("expected TriageStatus");
+                };
+                if !st.active && st.triaged_count == 1 && st.pending_count == 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "triage did not settle: {st:?}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        settled(&mut engine);
+        assert_eq!(chat_hits.load(Ordering::Relaxed), 0, "no mail may leave before opting in");
+
+        // Opting in covers the mail that was sorted on this device before.
+        let auto = |on: bool| {
+            Command::AiConfigSet(AiConfigPatch {
+                auto_triage: Some(on),
+                ..AiConfigPatch::default()
+            })
+        };
+        let _ = ask(&mut engine, auto(true));
+        settled(&mut engine);
+        assert_eq!(chat_hits.load(Ordering::Relaxed), 1, "opting in must reach the provider");
+        let _ = ask(&mut engine, auto(false));
 
         // 2. Live TriageRunInbox single-flight coalescing: first starts, immediate second coalesces!
         let Answer::TriageRun(run1) = ask(
@@ -962,7 +1009,7 @@ mod tests {
             assert!(!after.waiting_overdue);
             assert_eq!(after.state, inbox_api::TriageState::Stale);
 
-            // Keep auto_triage off during Engine::start so startup auto-catchup does not race our scoped run assertion.
+            // auto_triage off (the default), said outright: Engine::start sorts on this device only.
             st.patch_ai_config(
                 &AiConfigPatch {
                     auto_triage: Some(false),
@@ -1036,10 +1083,11 @@ mod tests {
         assert_eq!(st.total_count, 1);
 
         // 2. Scoped TriageRunInbox with ActiveAnd14Days enqueues ONLY c_recent (not c_old60, not acct_b's c_disabled).
+        // RetriageAll: with auto-triage off the start already sorted c_recent on this device.
         let Answer::TriageRun(run) = ask(
             &mut engine,
             Command::TriageRunInbox {
-                mode: TriageRunMode::CatchUp,
+                mode: TriageRunMode::RetriageAll,
                 scope: Some(TriageCatchupScope::ActiveAnd14Days),
             },
         ) else {

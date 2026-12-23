@@ -528,7 +528,9 @@ pub fn format_provenance(triage: &ThreadTriage) -> Option<String> {
         return Some("Updating…".to_owned());
     }
     let model = triage.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
-    if model == Some("aplos-demo-seed-v1") || triage.row.state == TriageState::Seeded {
+    // Real mail sorted on this device is seeded too, but no model decided it.
+    let by_model = matches!(triage.row.decided_by, DecidedBy::Decisions | DecidedBy::Thinking);
+    if model == Some("aplos-demo-seed-v1") || (triage.row.state == TriageState::Seeded && by_model) {
         return Some("Triaged · Demo".to_owned());
     }
     match triage.row.decided_by {
@@ -2187,14 +2189,19 @@ mod tests {
         t.model = Some("gemini-2.5-flash".into());
         assert_eq!(format_provenance(&t).as_deref(), Some("Updating…"));
 
-        // Demo seed model or Seeded state -> "Triaged · Demo"
+        // Demo seed model or a seeded model decision -> "Triaged · Demo"
         t.row.state = TriageState::Ready;
         t.model = Some("aplos-demo-seed-v1".into());
         assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Demo"));
 
         t.row.state = TriageState::Seeded;
+        t.row.decided_by = DecidedBy::Decisions;
         t.model = None;
         assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Demo"));
+
+        // Real mail sorted on this device while AI is off never reads as demo.
+        t.row.decided_by = DecidedBy::Heuristic;
+        assert_eq!(format_provenance(&t).as_deref(), Some("Heuristic"));
 
         // AI model providers under Ready + Decisions / Thinking
         t.row.state = TriageState::Ready;

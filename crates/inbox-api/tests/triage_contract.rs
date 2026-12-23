@@ -672,7 +672,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
     assert_eq!(cfg.provider, AiProviderId::Gemini);
     assert_eq!(cfg.daily_token_cap, DEFAULT_DAILY_TOKEN_CAP);
     assert_eq!(cfg.daily_tokens_used, 0);
-    assert!(cfg.auto_triage);
+    assert!(!cfg.auto_triage, "background AI is opt-in");
     assert_eq!(cfg.key_source, KeySource::None);
     let cfg_json = serde_json::to_string(&cfg).unwrap();
     assert!(!cfg_json.contains("\"api_key\""));

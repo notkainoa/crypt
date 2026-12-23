@@ -578,6 +578,16 @@ impl Store {
         Ok(n)
     }
 
+    /// Mark stale the decisions made on this device that were still waiting for a model
+    /// (`seeded`, no model named), so turning AI on covers mail sorted before. Mail suspected of
+    /// prompt injection stays as it is: it never goes to a model. Answers how many changed.
+    pub fn mark_local_triage_stale(&mut self, now_ms: i64) -> Result<usize> {
+        if !self.has_table("thread_triage")? {
+            return Ok(0);
+        }
+        Ok(self.db.execute("UPDATE thread_triage SET state='stale',updated_ms=?1 WHERE state='seeded' AND model IS NULL AND prompt_injection=0", params![now_ms])?)
+    }
+
     /// When a new non-me message arrives on a conversation currently in `HomeSection::WaitingOn`,
     /// transition it out of `WaitingOn` into `HomeSection::NeedsYou`, clear `awaiting_reply` and
     /// `waiting_overdue`, and mark it `Stale` for fresh triage. Answers whether anything changed.
@@ -1033,7 +1043,9 @@ impl Store {
     // ----- triage_queue -----
 
     /// Queue conversations (coalesced: a queued one keeps its place, at the better priority).
-    /// A `"forced"` reason upgrades in place even at equal priority and resets backoff/attempts.
+    /// A `"forced"` reason upgrades in place even at equal priority and resets backoff/attempts;
+    /// the person's other asks (`"catchup"`, `"asked"`) take over a background reason, so a row that
+    /// was already queued for being on screen still counts as asked for.
     pub fn enqueue_triage(&mut self, keys: &[(String, String)], priority: i64, reason: &str, now_ms: i64) -> Result<usize> {
         let tx = self.db.transaction()?;
         let mut n = 0;
@@ -1042,7 +1054,7 @@ impl Store {
                 "INSERT INTO triage_queue(a,conversation,priority,reason,enqueued_ms) VALUES(?1,?2,?3,?4,?5)
                  ON CONFLICT(a,conversation) DO UPDATE SET
                    priority=min(priority,excluded.priority),
-                   reason=CASE WHEN excluded.reason='forced' OR excluded.priority<priority THEN excluded.reason ELSE reason END,
+                   reason=CASE WHEN excluded.reason='forced' OR excluded.priority<priority OR (excluded.reason IN ('catchup','asked') AND reason<>'forced') THEN excluded.reason ELSE reason END,
                    not_before_ms=CASE WHEN excluded.reason='forced' THEN 0 ELSE not_before_ms END,
                    attempts=CASE WHEN excluded.reason='forced' THEN 0 ELSE attempts END",
                 params![a, c, priority, reason, now_ms],
@@ -2277,6 +2289,43 @@ mod tests {
         assert_eq!(batch[0].priority, 0);
         assert_eq!(batch[0].reason, "forced");
         assert_eq!(batch[0].attempts, 0);
+    }
+
+    #[test]
+    fn asking_takes_over_a_background_queue_reason_but_not_the_reverse() {
+        let (_d, mut st) = store("asked-reason");
+        let t = now();
+        let key = [("acct1".to_owned(), "c1".to_owned())];
+        let reason = |st: &Store| st.next_triage_batch(10, t + 1_000).unwrap()[0].reason.clone();
+        st.enqueue_triage(&key, 0, "visible", t).unwrap();
+        st.enqueue_triage(&key, 0, "catchup", t).unwrap();
+        assert_eq!(reason(&st), "catchup");
+        st.enqueue_triage(&key, 0, "visible", t).unwrap();
+        assert_eq!(reason(&st), "catchup");
+        st.enqueue_triage(&key, 0, "forced", t).unwrap();
+        st.enqueue_triage(&key, 0, "catchup", t).unwrap();
+        assert_eq!(reason(&st), "forced");
+    }
+
+    #[test]
+    fn mark_local_triage_stale_only_touches_on_device_decisions() {
+        let (_d, mut st) = store("local-stale");
+        let t = now();
+        for (c, e) in [("c-local", "e1"), ("c-model", "e2"), ("c-ready", "e3"), ("c-injected", "e4")] {
+            mail(&mut st, c, e, "ann", "People", true);
+            let mut r = rec(c, AplosJob::Ask);
+            r.model = None;
+            r.state = TriageState::Seeded;
+            match c {
+                "c-model" => r.model = Some("m".into()),
+                "c-ready" => r.state = TriageState::Ready,
+                "c-injected" => r.prompt_injection_suspected = true,
+                _ => {}
+            }
+            st.put_thread_triage(&r, None, t).unwrap();
+        }
+        assert_eq!(st.mark_local_triage_stale(t + 1).unwrap(), 1);
+        assert_eq!(st.triage_record("acct1", "c-local").unwrap().unwrap().0.state, TriageState::Stale);
     }
 
     #[test]

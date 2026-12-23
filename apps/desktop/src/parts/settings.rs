@@ -2485,9 +2485,9 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         .build(k);
 
     let auto_triage_desc = if cfg.auto_triage {
-        "Auto-triage on launch & arrival: ON — new and untriaged emails catch up automatically in the background."
+        "On: new and untriaged emails are sent to your AI provider in the background."
     } else {
-        "Auto-triage on launch & arrival: OFF — emails are only triaged when you click Catch up or Re-triage."
+        "Off: emails are sorted on this device. They only go to your AI provider when you ask, such as with Re-triage, Ask or a draft."
     };
 
     let triage_rows = vec![

@@ -2066,7 +2066,8 @@ impl Default for AiConfigView {
             triage_reasoning: ReasoningLevel::Auto,
             chat_reasoning: ReasoningLevel::Auto,
             custom_base_url: None,
-            auto_triage: true,
+            // Opt-in: no mail reaches a provider in the background until the person turns this on.
+            auto_triage: false,
             daily_token_cap: DEFAULT_DAILY_TOKEN_CAP,
             daily_tokens_used: 0,
             key_source: KeySource::None,

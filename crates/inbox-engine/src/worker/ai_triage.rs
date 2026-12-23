@@ -138,7 +138,9 @@ impl Worker {
         let base_url_changed = patch.clear_custom_base_url
             || patch.custom_base_url.is_some()
             || preview.custom_base_url != current.custom_base_url;
-        let auto_triage_enabled_now = !current.auto_triage && preview.auto_triage;
+        // Turned on, or on with another provider: mail sorted on this device until now is due.
+        let auto_triage_starts =
+            preview.auto_triage && (!current.auto_triage || preview.provider != current.provider);
 
         self.store.patch_ai_config(&patch, submission::now())?;
         if base_url_changed {
@@ -147,7 +149,8 @@ impl Worker {
         }
         self.triage.auth_paused = None;
         self.triage.backoff_until = None;
-        if auto_triage_enabled_now {
+        if auto_triage_starts {
+            self.aplos_revisit_local();
             self.aplos_auto_catchup();
         }
         self.triage_kick();
@@ -180,6 +183,10 @@ impl Worker {
             self.triage.auth_paused = None;
         }
         self.triage.backoff_until = None;
+        if cfg.auto_triage && cfg.provider == provider {
+            self.aplos_revisit_local();
+            self.aplos_auto_catchup();
+        }
         self.triage_kick();
         Ok(Answer::AiConfig(self.aplos_config_view()?))
     }
@@ -916,15 +923,35 @@ impl Worker {
         Ok(Answer::Configured)
     }
 
-    /// Automatically enqueue untriaged inbox threads when `auto_triage` is enabled (on startup,
-    /// sync completion, or when the user enables `auto_triage`).
+    /// Make mail sorted on this device due for the model, now that AI is on and has a provider it
+    /// can reach. Demo profiles keep their seeded decisions.
+    fn aplos_revisit_local(&mut self) {
+        let Ok(cfg) = self.store.ai_config() else {
+            return;
+        };
+        let is_demo = self.demo
+            || (self.store.has_only_synthetic_accounts().unwrap_or(true)
+                && !secrets::demo_live_ai_allowed());
+        let reachable = provider::resolve_target(&self.dir, self.fixture, &cfg, None, false, false)
+            .ok()
+            .flatten()
+            .is_some();
+        if is_demo || !cfg.auto_triage || !reachable {
+            return;
+        }
+        crate::log::ok_or_note(
+            "revisit on-device triage",
+            self.store.mark_local_triage_stale(submission::now()),
+        );
+    }
+
+    /// Automatically enqueue untriaged inbox threads (on startup, sync completion, or when the
+    /// user enables `auto_triage`). With `auto_triage` off they are sorted on this device only:
+    /// `triage_tick` never gives background work to a provider then.
     pub(super) fn aplos_auto_catchup(&mut self) {
         let Ok(cfg) = self.store.ai_config() else {
             return;
         };
-        if !cfg.auto_triage {
-            return;
-        }
         let is_demo = self.demo
             || (self.store.has_only_synthetic_accounts().unwrap_or(false)
                 && !secrets::demo_live_ai_allowed());
@@ -966,7 +993,11 @@ impl Worker {
         )
         .is_some()
         {
-            if self.triage.in_flight == 0 && self.triage.in_flight_mode.is_none() {
+            // On-device sorting isn't an AI run, so it shows no progress.
+            if cfg.auto_triage
+                && self.triage.in_flight == 0
+                && self.triage.in_flight_mode.is_none()
+            {
                 self.triage.in_flight_mode = Some(TriageRunMode::CatchUp);
                 self.triage.in_flight_done = 0;
                 self.triage.in_flight_total = targets.len() as u64;
@@ -1303,9 +1334,12 @@ impl Worker {
                 && !secrets::demo_live_ai_allowed()
                 && q.priority > 0;
             let is_manual = q.reason == "forced" || q.reason == "catchup";
+            // What the person asked for by name. Priority says nothing here: rows merely on screen
+            // are queued at 0 too, and they are background work.
+            let asked = is_manual || q.reason == "asked";
             let forced_explicit = q.priority == 0 && q.reason == "forced";
             let can_call_llm = live_target.is_some()
-                && (cfg.auto_triage || q.priority == 0)
+                && (cfg.auto_triage || asked)
                 && (outcome.needs_llm || forced_explicit)
                 && !outcome.record.prompt_injection_suspected
                 && !poisoned

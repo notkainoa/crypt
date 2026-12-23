@@ -771,12 +771,16 @@ fn sorting_words(ai: &crate::mail::ai_state::AiState) -> Option<(String, bool, &
         return Some((label, false, "AI triage is running — click to view status in Settings → AI"));
     }
 
+    // Off is the person's choice (and the default), not something to nag about.
+    if reason == Some("off") {
+        return None;
+    }
+
     if paused && (pending > 0 || untriaged > 0) {
         let why = match reason {
             Some("budget") => "Daily AI token cap reached — click to open Settings → AI",
             Some("auth") => "AI provider needs an API key — click to open Settings → AI",
             Some("offline") => "AI triage paused while offline — click to open Settings → AI",
-            Some("off") => "Auto-triage is off — click to open Settings → AI",
             _ => "AI triage is paused — click to open Settings → AI",
         };
         return Some(("AI paused".to_owned(), true, why));
@@ -1570,6 +1574,10 @@ mod tests {
 
         ai.progress = Some(inbox_api::TriageProgress { active: false, pending: 7, paused: true, reason: Some("budget".into()), ..Default::default() });
         assert!(matches!(sorting_words(&ai), Some((ref w, true, _)) if w == "AI paused"));
+
+        // Off is the default and a choice: no pill about it.
+        ai.progress = Some(inbox_api::TriageProgress { active: false, pending: 7, paused: true, reason: Some("off".into()), total_count: 271, untriaged_count: 14, ..Default::default() });
+        assert!(sorting_words(&ai).is_none());
 
         ai.progress = Some(inbox_api::TriageProgress { active: false, pending: 0, paused: false, total_count: 271, triaged_count: 257, untriaged_count: 14, ..Default::default() });
         assert!(matches!(sorting_words(&ai), Some((ref w, false, _)) if w == "14 untriaged"));
