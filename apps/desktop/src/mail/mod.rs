@@ -22,6 +22,8 @@ pub mod strip;
 /// Every conversation reads as Cards (parts/thread.rs): Turns is no longer a choice in
 /// Settings, whatever an earlier one said; its code is kept.
 pub const CARDS_ONLY: bool = true;
+#[cfg(test)]
+mod reader_wait_tests;
 mod followup;
 pub mod quiet;
 pub mod know;
@@ -88,6 +90,9 @@ pub const TROUBLE_SECS: f64 = 6.0;
 /// How long a message's text may take before the reader says it's coming (loading lines under
 /// its start): a body from this computer comes in a frame or two, and lines would flicker.
 const WAIT_SAYS: f64 = 0.5;
+/// How long the reader waits to ask again for a conversation the engine had no room to read (all
+/// through a repair of the mail store, which answers every read so at once).
+const READER_AGAIN: f64 = 0.25;
 /// Rows the first page of a list asks for, then each later page.
 const FIRST_PAGE: usize = 64;
 const PAGE: usize = 100;
@@ -2902,6 +2907,9 @@ pub struct Mail {
     dir_failed: bool,
     repair_now: RepairNow,
     want_reader: Option<(Key, bool, Option<String>)>,
+    /// The engine had no room to read this conversation: it's asked for again at this time, or
+    /// as soon as the engine says that it changed. Another one is asked for at once.
+    reader_again: Option<(Key, f64)>,
     reader_busy: bool,
     /// Writer-worker side-effect for opening a conversation (pinning, eager hydrate, demo read
     /// mark, open_request), dispatched in parallel so the fast WAL reader never waits on it.
@@ -3319,6 +3327,7 @@ impl Mail {
             dir_failed: false,
             repair_now: RepairNow::Done,
             want_reader: None,
+            reader_again: None,
             reader_busy: false,
             want_open: None,
             open_busy: false,
@@ -6235,6 +6244,7 @@ impl Mail {
         let list_settled = self.load.is_none() && self.list_busy.is_none();
         if !self.reader_busy
             && let Some((key, _open, after)) = self.want_reader.clone()
+            && self.reader_again.as_ref().is_none_or(|(k, _)| *k != key)
         {
             self.want_reader = None;
             self.reader_busy = true;
@@ -6735,6 +6745,7 @@ impl Mail {
             && (c.whole_account && c.accounts.contains(&key.account) || c.threads.contains(&key) || c.accounts.is_empty() && c.threads.is_empty())
         {
             self.want_reader.get_or_insert((key, false, None));
+            self.reader_again = None;
         }
         // A page read ahead that changed is read again when it's next wanted.
         if c.reader {
@@ -7954,6 +7965,10 @@ impl Mail {
                 }
             }
             Err(Fault::Full) => {
+                // Not at once: it would be answered the same, over and over.
+                let at = self.last_now + READER_AGAIN;
+                self.reader_again = Some((key.clone(), at));
+                fx.push(Effect::WakeAt(at));
                 self.want_reader.get_or_insert((key, open, None));
             }
             Err(f) if self.reader.key.as_ref() == Some(&key) => {
@@ -10016,6 +10031,11 @@ impl Mail {
             Event::NoticeFocus(on) => fx.extend(self.hold_notice(None, Some(on), now)),
             Event::Tick => {
                 self.note_waiting(now);
+                // The reader's wait is over: it asks in the next frame.
+                if self.reader_again.as_ref().is_some_and(|(_, at)| now >= *at) {
+                    self.reader_again = None;
+                    fx.push(Effect::WakeAt(now));
+                }
                 // The held Tab stopped: its tab's list is read now.
                 if self.tab_due && now >= self.tab_hold {
                     self.tab_due = false;
