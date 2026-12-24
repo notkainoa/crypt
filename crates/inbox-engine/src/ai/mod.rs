@@ -556,9 +556,28 @@ mod tests {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
                         let _ = sock.set_nonblocking(false);
+                        // All of the request first: closing with some of it unread drops the
+                        // connection, and the app rightly puts a failed request off for longer
+                        // than this test waits.
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut req = Vec::new();
                         let mut buf = [0u8; 8192];
-                        let n = sock.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        loop {
+                            let n = sock.read(&mut buf).unwrap_or(0);
+                            req.extend_from_slice(&buf[..n]);
+                            let head = req.windows(4).position(|w| w == b"\r\n\r\n");
+                            let whole = head.is_some_and(|end| {
+                                let length = String::from_utf8_lossy(&req[..end])
+                                    .lines()
+                                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                    .unwrap_or(0);
+                                req.len() >= end + 4 + length
+                            });
+                            if n == 0 || whole {
+                                break;
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&req);
                         let first = req.lines().next().unwrap_or("");
                         if first.contains("/api/tags") {
                             tag_hits_srv.fetch_add(1, Ordering::Relaxed);
