@@ -1065,8 +1065,9 @@ from `count.total` and `provider.total`; hide a number only where neither is com
 given (an IMAP folder before its first look, a provider that gave nothing).
 
 Where they come from: Gmail labels.get (threadsTotal, threadsUnread; 1 unit each) for every
-label at the pass's first page, then the Inbox at most once a minute with the pass's pages and
-the new-mail look; IMAP, the folder's EXISTS and the size of UID SEARCH UNSEEN when a folder's
+label once, six at a time beside the pass's pages from the first one on (no page waits for them;
+the Inbox's comes first, the others are kept together), then the Inbox at most once a minute with
+the pass's pages and the new-mail look; IMAP, the folder's EXISTS and the size of UID SEARCH UNSEEN when a folder's
 plan still has mail to fetch. Kept in `provider_count` (schema 12, compatible). When a place's
 pass ends the two are compared once: a difference is logged ("provider count differs at the end
 of a pass", both numbers) and the provider's figure is forgotten.

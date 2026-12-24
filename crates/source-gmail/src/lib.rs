@@ -1,5 +1,6 @@
 //! Read-only Gmail v1. Page data, observation marks and cursor are committed by the engine together.
 mod http;
+mod counts;
 pub mod discover;
 pub mod oauth;
 pub mod microsoft;
@@ -26,6 +27,7 @@ impl Sha256 {
 mod parts;
 use futures_util::{StreamExt, TryStreamExt, stream};
 pub use http::{HISTORY, INVENTORY_READ, Api, Lane, Priority, ProbeLimit, ProbeReport, QUOTA_WINDOW, Vault, one_click_gate, one_click_post};
+pub use counts::{count_labels, counts_due};
 use inbox_source as s;
 pub use s::SourceError as Error;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -1746,46 +1748,6 @@ impl Gmail {
     /// `behind`: the account is downloading a backlog (its sync is running). Then only the
     /// newest inbox messages are looked at (history comes oldest first, so new mail would wait
     /// behind the backlog, which the sync reads anyway); the live checkpoint stays.
-    /// Round 12: Gmail's own counts while a pass runs (labels.get, 1 unit each): every label at
-    /// the first look, then the Inbox at most once a minute. Best effort: a count that can't be
-    /// read is left as it was.
-    async fn provider_counts(&self, c: &mut Vec<s::Change>) {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Counts {
-            #[serde(default)]
-            threads_total: u64,
-            #[serde(default)]
-            threads_unread: u64,
-        }
-        let all = {
-            let mut at = self.api.counted.lock().unwrap_or_else(|p| p.into_inner());
-            match *at {
-                None => {
-                    *at = Some(std::time::Instant::now());
-                    true
-                }
-                Some(t) if t.elapsed() >= std::time::Duration::from_secs(60) => {
-                    *at = Some(std::time::Instant::now());
-                    false
-                }
-                Some(_) => return,
-            }
-        };
-        let ids: Vec<String> = if all {
-            match self.api.get::<Labels>("labels", &query(&[("fields", "labels(id,name)")]), 1, 1024 * 1024).await {
-                Ok(l) => l.labels.into_iter().map(|l| l.id).filter(|i| valid(i).is_ok()).take(500).collect(),
-                Err(_) => vec!["INBOX".to_owned()],
-            }
-        } else {
-            vec!["INBOX".to_owned()]
-        };
-        for id in ids {
-            if let Ok(n) = self.api.get::<Counts>(&format!("labels/{id}"), &query(&[("fields", "threadsTotal,threadsUnread")]), 1, 4096).await {
-                c.push(s::Change::ProviderCount { collection: mailbox(&self.account, &id), total: n.threads_total, unread: n.threads_unread, conversations: true });
-            }
-        }
-    }
     pub async fn check_visible(
         &self,
         p: s::Progress,
@@ -1804,7 +1766,7 @@ impl Gmail {
                 },
             };
             self.newest_inbox(lookup, &mut out).await?;
-            self.provider_counts(&mut out.changes).await;
+            counts::inbox_again(&self.api, &self.account, &mut out.changes).await;
             return Ok(out);
         }
         if p.continuation.is_none() && p.checkpoint.is_none() {
@@ -2710,7 +2672,7 @@ impl s::Source for Gmail {
                 // minutes old.
                 self.estimate.lock().await.take();
                 let mut page = self.front(f, &mut *self.known.lock().await).await?;
-                self.provider_counts(&mut page.changes).await;
+                counts::inbox_again(&self.api, &self.account, &mut page.changes).await;
                 return Ok(page);
             }
             if r.stream == LIVE_STREAM {
@@ -2747,11 +2709,12 @@ impl s::Source for Gmail {
                     page: None,
                 }
             };
-            // Round 12: Gmail's own counts while a first pass runs (every label at its first
-            // page, then the Inbox at most once a minute; the new-mail look reads them too).
+            // Round 12: Gmail's own counts while a first pass runs (every label once, beside the
+            // pages from the first one on: count_labels; then the Inbox at most once a minute; the
+            // new-mail look reads it too).
             let mut counts = vec![];
             if matches!(cursor, Cursor::Scan { .. } | Cursor::Chunk { .. }) {
-                self.provider_counts(&mut counts).await;
+                counts::inbox_again(&self.api, &self.account, &mut counts).await;
             }
             let mut known = self.known.lock().await;
             let estimate = self.estimate.lock().await.take();

@@ -1,0 +1,386 @@
+//! Gmail's own count of every label while a pass runs (labels.get, 1 unit each): asked for beside
+//! the mail, never before it, so a mailbox with hundreds of labels shows its first mail as soon as
+//! one with none.
+use crate::http::{self, Api, Lane, Priority};
+use crate::{Error, Labels, Result, mailbox, query, s, valid};
+use futures_util::{StreamExt, stream};
+use serde::Deserialize;
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+const INBOX: &str = "INBOX";
+/// How many counts are asked for at once.
+const AT_ONCE: usize = 6;
+/// The most labels counted.
+const MOST: usize = 500;
+
+/// The first count of every label, as far as it got: a round that ends early leaves the rest to
+/// the next one.
+#[derive(Default)]
+pub(crate) struct Counting {
+    /// Labels without an answer yet, the Inbox first (None: not begun).
+    left: Option<Vec<String>>,
+    /// Answers not kept in the mailbox yet: (label, total, unread).
+    got: Vec<(String, u64, u64)>,
+}
+impl Counting {
+    fn done(&self) -> bool {
+        self.got.is_empty() && self.left.as_ref().is_some_and(Vec::is_empty)
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Counts {
+    #[serde(default)]
+    threads_total: u64,
+    #[serde(default)]
+    threads_unread: u64,
+}
+async fn read(api: &Api, id: &str) -> Result<Counts> {
+    api.get(&format!("labels/{id}"), &query(&[("fields", "threadsTotal,threadsUnread")]), 1, 4096).await
+}
+fn change(account: &str, id: &str, total: u64, unread: u64) -> s::Change {
+    s::Change::ProviderCount { collection: mailbox(account, id), total, unread, conversations: true }
+}
+
+/// The Inbox's count again, at most once a minute while a pass runs. The first look only starts
+/// the minute: every label is counted beside the pages then (count_labels), the Inbox first. Best
+/// effort: a count that can't be read is left as it was.
+pub(crate) async fn inbox_again(api: &Api, account: &str, out: &mut Vec<s::Change>) {
+    let due = {
+        let mut at = api.counted.lock().unwrap_or_else(|p| p.into_inner());
+        let due = at.is_some_and(|t| t.elapsed() >= Duration::from_secs(60));
+        if due || at.is_none() {
+            *at = Some(Instant::now());
+        }
+        due
+    };
+    if due && let Ok(n) = read(api, INBOX).await {
+        out.push(change(account, INBOX, n.threads_total, n.threads_unread));
+    }
+}
+
+/// Whether labels are still to be counted for the pass this progress is in: from its first page
+/// on, until each was asked for once (and nobody is at it now).
+pub fn counts_due(api: &Api, p: &s::Progress) -> bool {
+    let begun = api.counted.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    begun && p.continuation.is_some() && api.counting.try_lock().is_ok_and(|c| !c.done())
+}
+
+/// Every label's count, once, a few at a time and beside the mail (http::aside). `keep` stores
+/// them: the Inbox's as soon as it is there, the others together, so the sidebar changes once. It
+/// answers whether they were kept; if not, this stops. Dropped or stopped on the way, the next
+/// call goes on with the labels that had no answer.
+pub async fn count_labels<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn(Vec<s::Change>) -> F) {
+    Lane::new(Priority::Fresh).run(http::aside(count(api, account, keep))).await;
+}
+async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn(Vec<s::Change>) -> F) {
+    let mut counting = api.counting.lock().await;
+    let Counting { left, got } = &mut *counting;
+    if left.is_none() {
+        *left = labels(api).await;
+    }
+    let Some(left) = left else { return };
+    if left.first().is_some_and(|l| l == INBOX) {
+        *api.counted.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    }
+    let mut answers = stream::iter(left.clone())
+        .map(|id| async move {
+            let n = read(api, &id).await;
+            (id, n)
+        })
+        .buffer_unordered(AT_ONCE);
+    while let Some((id, n)) = answers.next().await {
+        let mut slow_down = false;
+        match n {
+            Ok(n) => got.push((id.clone(), n.threads_total, n.threads_unread)),
+            // No answer about this label: it and the rest wait for the next call.
+            Err(Error::Offline | Error::NotSent | Error::Tls | Error::Authorization | Error::Credentials | Error::Throttled | Error::RetryAfter(_) | Error::InvalidCheckpoint) => break,
+            // Refused, gone, unreadable: passed over. Too many requests even after waiting: the
+            // rest leaves the account to its mail for now.
+            Err(e) => slow_down = matches!(e, Error::Provider(p) if p.retry_after.is_some()),
+        }
+        left.retain(|l| *l != id);
+        if slow_down {
+            break;
+        }
+        if id == INBOX && !hand_over(account, got, &keep).await {
+            return;
+        }
+    }
+    drop(answers);
+    hand_over(account, got, &keep).await;
+}
+async fn hand_over<F: Future<Output = bool>>(account: &str, got: &mut Vec<(String, u64, u64)>, keep: &impl Fn(Vec<s::Change>) -> F) -> bool {
+    if got.is_empty() {
+        return true;
+    }
+    let kept = keep(got.iter().map(|(id, total, unread)| change(account, id, *total, *unread)).collect()).await;
+    if kept {
+        got.clear();
+    }
+    kept
+}
+/// The labels to count, the Inbox first: as the round has just read them (Gmail::discover), else
+/// asked for.
+async fn labels(api: &Api) -> Option<Vec<String>> {
+    let read = api.catalog.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(_, _, l)| l.clone());
+    let list: Labels = match read {
+        Some(l) => http::decode_value("labels.list", l).ok()?,
+        None => api.get("labels", &query(&[("fields", "labels(id,name)")]), 1, 1024 * 1024).await.ok()?,
+    };
+    let mut ids: Vec<String> = list.labels.into_iter().map(|l| l.id).filter(|i| valid(i).is_ok()).collect();
+    ids.sort_by_key(|i| i != INBOX);
+    ids.truncate(MOST);
+    Some(ids)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{Gmail, STREAM, oauth};
+    use s::Source as _;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Semaphore;
+
+    /// Answers a path (below users/me/, without its query): status, extra header lines, body.
+    type Answers = Arc<dyn Fn(&str) -> (u16, &'static str, String) + Send + Sync>;
+    /// A made-up Gmail on a loopback port. Label counts wait for `gate`, all but the Inbox's;
+    /// everything else is answered at once.
+    struct Server {
+        base: String,
+        asked: Arc<Mutex<Vec<String>>>,
+        gate: Arc<Semaphore>,
+        most_at_once: Arc<AtomicUsize>,
+    }
+    impl Server {
+        async fn new(answers: Answers) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let asked = Arc::new(Mutex::new(vec![]));
+            let gate = Arc::new(Semaphore::new(0));
+            let most_at_once = Arc::new(AtomicUsize::new(0));
+            let now = Arc::new(AtomicUsize::new(0));
+            let (log, wait, most) = (asked.clone(), gate.clone(), most_at_once.clone());
+            tokio::spawn(async move {
+                while let Ok((mut c, _)) = listener.accept().await {
+                    let (log, wait, most, now, answers) = (log.clone(), wait.clone(), most.clone(), now.clone(), answers.clone());
+                    tokio::spawn(async move {
+                        let mut seen = vec![];
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match c.read(&mut buf).await {
+                                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                                    _ => return,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&seen).into_owned();
+                            seen.clear();
+                            let target = head.split(' ').nth(1).unwrap_or("");
+                            let path = target.split('?').next().unwrap_or("").trim_start_matches("/gmail/v1/users/me/").to_owned();
+                            log.lock().unwrap().push(path.clone());
+                            if path.starts_with("labels/") {
+                                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                                if path != "labels/INBOX" {
+                                    wait.acquire().await.unwrap().forget();
+                                }
+                                now.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            let (status, more, body) = answers(&path);
+                            let said = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{more}\r\n{body}", body.len());
+                            if c.write_all(said.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            Self { base, asked, gate, most_at_once }
+        }
+        fn api(&self) -> Arc<Api> {
+            let access = oauth::Access { token: zeroize::Zeroizing::new("made-up".into()), expires: Instant::now() + Duration::from_secs(3600) };
+            Arc::new(Api::new(Some(&self.base), &oauth::ClientConfig::BuiltIn, Some(access), None).unwrap())
+        }
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+        fn counted(&self) -> Vec<String> {
+            self.asked().into_iter().filter_map(|p| p.strip_prefix("labels/").map(str::to_owned)).collect()
+        }
+    }
+    const NAMES: [&str; 14] = ["SENT", "Label_1", "label_1", "INBOX", "UNREAD", "Label_2", "Label_3", "Label_4", "Label_5", "Label_6", "Label_7", "Label_8", "Label_9", "Label_10"];
+    /// A mailbox of three mails. Label_2's count is refused, Label_3's answer has no figures,
+    /// Label_4 has gone, Label_5's answer isn't JSON.
+    fn mailbox_of_three(path: &str) -> (u16, &'static str, String) {
+        let ok = |b: String| (200, "", b);
+        match path {
+            "profile" => ok(r#"{"emailAddress":"someone@example.test","historyId":"100","messagesTotal":3}"#.into()),
+            "labels" => ok(format!(r#"{{"labels":[{}]}}"#, NAMES.map(|n| format!(r#"{{"id":"{n}","name":"{n}","type":"user"}}"#)).join(","))),
+            "messages" => ok(r#"{"messages":[{"id":"a1","threadId":"a1"},{"id":"a2","threadId":"a2"},{"id":"a3","threadId":"a3"}]}"#.into()),
+            "labels/Label_2" => (400, "", r#"{"error":{"code":400,"errors":[{"reason":"invalidArgument"}]}}"#.into()),
+            "labels/Label_3" => ok("{}".into()),
+            "labels/Label_4" => (404, "", r#"{"error":{"code":404,"errors":[{"reason":"notFound"}]}}"#.into()),
+            "labels/Label_5" => ok("<html>".into()),
+            p if p.starts_with("labels/") => {
+                let n: usize = p.bytes().map(usize::from).sum();
+                ok(format!(r#"{{"threadsTotal":{n},"threadsUnread":{}}}"#, n / 7))
+            }
+            p => match p.strip_prefix("messages/") {
+                Some(id) => ok(format!(r#"{{"id":"{id}","threadId":"{id}","historyId":"90","labelIds":["INBOX"],"internalDate":"1760000000000","sizeEstimate":10,"snippet":"","payload":{{"mimeType":"text/plain","filename":"","headers":[]}}}}"#)),
+                None => (404, "", "{}".into()),
+            },
+        }
+    }
+    type Rows = BTreeMap<String, (u64, u64, bool)>;
+    fn rows(changes: &[s::Change]) -> Rows {
+        changes.iter().filter_map(|c| match c {
+            s::Change::ProviderCount { collection, total, unread, conversations } => Some((collection.clone(), (*total, *unread, *conversations))),
+            _ => None,
+        }).collect()
+    }
+    /// How it was before: the labels in a row, each waiting for the last.
+    async fn one_by_one(api: &Api, account: &str) -> Rows {
+        let mut out = vec![];
+        for id in NAMES {
+            if let Ok(n) = read(api, id).await {
+                out.push(change(account, id, n.threads_total, n.threads_unread));
+            }
+        }
+        rows(&out)
+    }
+    fn asking(continuation: Option<String>) -> s::PullRequest {
+        s::PullRequest { new_only: false, stream: STREAM.into(), progress: s::Progress { checkpoint: None, continuation }, page_size: 256 }
+    }
+    async fn until(what: impl Fn() -> bool) {
+        while !what() {
+            tokio::task::yield_now().await;
+        }
+    }
+    /// What must not hang, given up after a while instead of hanging the tests.
+    async fn comes<T>(what: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), what).await.expect("waits for a count")
+    }
+
+    /// The first page of a new account comes though no label's count is ever answered. (Before,
+    /// it waited for every one of them.)
+    #[tokio::test]
+    async fn the_first_page_waits_for_no_count() {
+        let server = Server::new(Arc::new(mailbox_of_three)).await;
+        let api = server.api();
+        let gmail = Gmail::new(api.clone(), "a".into(), None, vec![]);
+        gmail.discover().await.unwrap();
+        assert!(!counts_due(&api, &s::Progress::default()), "nothing to count before a page is there");
+        let page = comes(gmail.pull(asking(None))).await.unwrap();
+        assert_eq!(page.changes.iter().filter(|c| matches!(c, s::Change::Entry(_))).count(), 3);
+        assert!(rows(&page.changes).is_empty());
+        assert!(server.counted().is_empty(), "{:?}", server.asked());
+        // From here on they are due, and a second page within the minute asks for none itself.
+        let s::PageEnd::More(next) = page.end else { panic!("a pass goes on") };
+        assert!(counts_due(&api, &s::Progress { checkpoint: None, continuation: Some(next.clone()) }));
+        comes(gmail.pull(asking(Some(next)))).await.unwrap();
+        assert!(server.counted().is_empty(), "{:?}", server.asked());
+    }
+
+    /// The same counts as one by one, the Inbox's first and alone, never more than a few at once,
+    /// each label asked for once, and the labels not listed again.
+    #[tokio::test]
+    async fn the_counts_are_what_they_were() {
+        let server = Server::new(Arc::new(mailbox_of_three)).await;
+        server.gate.add_permits(1000);
+        let want = one_by_one(&server.api(), "a").await;
+        assert_eq!(want.len(), NAMES.len() - 3);
+        // Two accounts with the same labels.
+        for account in ["a", "A"] {
+            server.asked.lock().unwrap().clear();
+            server.most_at_once.store(0, Ordering::SeqCst);
+            let api = server.api();
+            Gmail::new(api.clone(), account.into(), None, vec![]).discover().await.unwrap();
+            assert_eq!(labels(&api).await.unwrap().first().map(String::as_str), Some(INBOX));
+            let kept = Mutex::new(vec![]);
+            count_labels(&api, account, |c| {
+                kept.lock().unwrap().push(rows(&c));
+                std::future::ready(true)
+            }).await;
+            let kept = kept.into_inner().unwrap();
+            assert_eq!(kept.len(), 2, "the Inbox, then the rest at once");
+            assert!(kept[0].contains_key(&mailbox(account, INBOX)));
+            let all: Rows = kept.into_iter().flatten().collect();
+            assert_eq!(all, want.iter().map(|(k, v)| (k.replacen("a:", &format!("{account}:"), 1), *v)).collect::<Rows>());
+            let mut asked = server.counted();
+            asked.sort();
+            let mut names = NAMES.map(str::to_owned).to_vec();
+            names.sort();
+            assert_eq!(asked, names);
+            assert!(server.most_at_once.load(Ordering::SeqCst) <= AT_ONCE);
+            assert_eq!(server.asked().iter().filter(|p| *p == "labels").count(), 1);
+            assert!(!counts_due(&api, &s::Progress { checkpoint: None, continuation: Some("x".into()) }));
+        }
+    }
+
+    /// Counts under way take none of the places that mail reads have: a page of old mail, read one
+    /// request at a time, comes while they hang.
+    #[tokio::test]
+    async fn mail_goes_on_beside_the_counts() {
+        let server = Server::new(Arc::new(mailbox_of_three)).await;
+        let api = server.api();
+        let counting = {
+            let api = api.clone();
+            tokio::spawn(async move { count_labels(&api, "a", |_| std::future::ready(true)).await })
+        };
+        // The Inbox's was answered, and the next took its turn.
+        until(|| server.counted().len() == AT_ONCE + 1).await;
+        let gmail = Gmail::new(api, "a".into(), None, vec![]);
+        let page = comes(Lane::new(Priority::Backfill).run(gmail.pull(asking(None)))).await.unwrap();
+        assert!(page.changes.iter().any(|c| matches!(c, s::Change::Entry(_))));
+        assert_eq!(server.counted().len(), AT_ONCE + 1, "none was answered meanwhile");
+        counting.abort();
+    }
+
+    /// A round that ends on the way, its first counts not kept: the next one asks only for what had
+    /// no answer, and hands over what was read before.
+    #[tokio::test]
+    async fn a_round_cut_short_goes_on_where_it_was() {
+        let server = Server::new(Arc::new(mailbox_of_three)).await;
+        let api = server.api();
+        // The Inbox's answer is the only one there is.
+        count_labels(&api, "a", |_| std::future::ready(false)).await;
+        // (The requests given up may still wait at the server: enough answers for them too.)
+        server.gate.add_permits(1000);
+        let kept = Mutex::new(Rows::new());
+        count_labels(&api, "a", |c| {
+            kept.lock().unwrap().extend(rows(&c));
+            std::future::ready(true)
+        }).await;
+        assert_eq!(server.counted().iter().filter(|l| *l == INBOX).count(), 1);
+        let want = one_by_one(&server.api(), "a").await;
+        assert_eq!(kept.into_inner().unwrap(), want);
+        assert!(!counts_due(&api, &s::Progress { checkpoint: None, continuation: Some("x".into()) }));
+    }
+
+    /// Google asks for a pause of a minute: the counts stop asking, and the rest stays to be done.
+    #[tokio::test]
+    async fn a_long_pause_stops_the_counts() {
+        let server = Server::new(Arc::new(|path: &str| match path {
+            "labels/INBOX" => mailbox_of_three(path),
+            p if p.starts_with("labels/") => (429, "Retry-After: 60\r\n", "{}".into()),
+            p => mailbox_of_three(p),
+        })).await;
+        server.gate.add_permits(1000);
+        let api = server.api();
+        Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+        count_labels(&api, "a", |_| std::future::ready(true)).await;
+        let next = s::Progress { checkpoint: None, continuation: Some("x".into()) };
+        assert!(counts_due(&api, &next), "the rest is still to come");
+        count_labels(&api, "a", |_| std::future::ready(true)).await;
+        // An account signed out or removed asks for nothing either.
+        api.retire();
+        count_labels(&api, "a", |_| std::future::ready(true)).await;
+        // The first few, and nothing during the pause.
+        assert!(server.counted().len() <= AT_ONCE + 1, "{:?}", server.counted());
+    }
+}
