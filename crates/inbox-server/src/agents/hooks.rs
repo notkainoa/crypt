@@ -228,8 +228,8 @@ impl State {
 /// hooks-log.json: the feeds' places read up to, and what the hooks did.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Log {
-    /// The arrivals feed's seq read up to; None until the first look, so mail from before it
-    /// never fires.
+    /// The arrivals feed's seq read up to; None while no hook waits for new mail, so mail from
+    /// before a hook was written never fires it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<i64>,
     /// The event feed's cursor read up to, for sends; None while no hook waits for one, so a
@@ -861,12 +861,39 @@ impl Logs {
         self.save(&log);
     }
 
+    /// What this look asks the arrivals feed: nothing while no hook that can run waits for new
+    /// mail. The feed's place is forgotten then, so a hook written later starts from then.
+    fn look(&self, hooks: &[Hook]) -> Look {
+        let wanted = hooks.iter().any(|hook| !hook.off && hook.on.contains(&EventKind::Arrived));
+        let mut log = self.lock();
+        match (wanted, log.after) {
+            (true, None) => Look::Begin,
+            (true, Some(_)) => Look::Arrivals,
+            (false, None) => Look::Nothing,
+            (false, Some(_)) => {
+                log.after = None;
+                self.save(&log);
+                Look::Nothing
+            }
+        }
+    }
+
     /// Writes the log beside itself, flushed, and renames it in: a crash leaves the old one whole.
     fn save(&self, log: &Log) {
         let Ok(bytes) = serde_json::to_vec(log) else { return };
         // Best effort: what is in force here stands whether or not this could be written.
         let _ignored = write(&self.path, &bytes);
     }
+}
+
+/// What one look asks the arrivals feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    Nothing,
+    /// Where the feed ends, to start from there.
+    Begin,
+    /// What came after the place kept.
+    Arrivals,
 }
 
 /// What one event says of its mail, before a hook's filters are held against it.
@@ -932,10 +959,10 @@ impl Session {
     async fn tick(&mut self) {
         self.running.retain(|handle| !handle.is_finished());
         self.reread();
-        if self.logs.lock().after.is_none() {
-            self.begin().await;
-        } else {
-            self.arrivals().await;
+        match self.logs.look(&self.hooks) {
+            Look::Nothing => {}
+            Look::Begin => self.begin().await,
+            Look::Arrivals => self.arrivals().await,
         }
         self.sends().await;
         self.due().await;
@@ -955,7 +982,8 @@ impl Session {
         self.served.hub.want_signals(wants_signals(&self.hooks));
     }
 
-    /// The first look ever: what came before it doesn't fire, only what comes after.
+    /// The first look with a hook that waits for new mail: what came before it doesn't fire, only
+    /// what comes after.
     async fn begin(&mut self) {
         let last = match ask(&self.served, Command::NewMail { after: 0, limit: 1, for_notification: false }).await {
             Ok(Answer::Arrivals(page)) => page.last,
@@ -1717,5 +1745,127 @@ mod tests {
         assert!(read.iter().all(|hook| mine(Some(&open), hook)));
         assert!(read.iter().all(|hook| mine(None, hook)));
         assert_eq!(read.iter().filter(|hook| mine(Some(&limited), hook)).map(|hook| hook.name.as_str()).collect::<Vec<_>>(), vec!["agent's"]);
+    }
+
+    /// An hour of looks, one every EVERY.
+    const HOUR: u64 = 3_600 / EVERY.as_secs();
+
+    /// The loop's looks at new mail with a made-up feed in the engine's place: the seqs of the mail
+    /// in it, and how many questions it was asked.
+    struct Looking {
+        profile: PathBuf,
+        logs: Logs,
+        mail: i64,
+        asked: u64,
+    }
+
+    impl Looking {
+        fn new(name: &str) -> io::Result<Looking> {
+            let profile = std::env::temp_dir().join(format!("aplos-hooks-{name}-{}-{}", std::process::id(), now()));
+            std::fs::create_dir_all(&profile)?;
+            Ok(Looking { logs: Logs::open(&profile), profile, mail: 0, asked: 0 })
+        }
+
+        /// One look, as tick takes it: what it asks, then the place moved and the firings added.
+        fn look(&mut self, hooks: &[Hook]) {
+            let after = self.logs.lock().after;
+            let look = self.logs.look(hooks);
+            if look == Look::Nothing {
+                return;
+            }
+            self.asked += 1;
+            self.logs.lock().after = Some(self.mail);
+            if look == Look::Begin {
+                return;
+            }
+            let mut fresh = Vec::new();
+            for seq in after.unwrap_or(0) + 1..=self.mail {
+                for hook in hooks.iter().filter(|hook| !hook.off && hook.on.contains(&EventKind::Arrived)) {
+                    fresh.push(Firing::blank(&hook.name, EventKind::Arrived, format!("m{seq}"), 0));
+                }
+            }
+            self.logs.add(fresh);
+        }
+
+        fn fired(&self) -> Vec<String> {
+            self.logs.lock().firings.iter().map(|firing| firing.key().to_owned()).collect()
+        }
+    }
+
+    impl Drop for Looking {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.profile);
+        }
+    }
+
+    fn on(events: &[&str]) -> Vec<Hook> {
+        hooks(json!({"hooks": [{"name": "h", "on": events, "run": {"command": [test_cmd()]}}]})).unwrap_or_default()
+    }
+
+    #[test]
+    fn new_mail_is_asked_for_only_while_a_hook_waits_for_it() -> io::Result<()> {
+        let mut off = on(&["mail.arrived"]);
+        off[0].off = true;
+        for (name, hooks, asked) in [
+            ("none", Vec::new(), 0),
+            ("sent", on(&["mail.sent"]), 0),
+            ("off", off, 0),
+            ("arrived", on(&["mail.arrived"]), HOUR),
+            ("both", on(&["mail.sent", "mail.arrived"]), HOUR),
+        ] {
+            let mut looking = Looking::new(name)?;
+            for _ in 0..HOUR {
+                looking.look(&hooks);
+            }
+            assert_eq!(looking.asked, asked, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_place_in_the_feed_is_forgotten_once_when_no_hook_waits() -> io::Result<()> {
+        let mut looking = Looking::new("forgotten")?;
+        // As an earlier version left it: a place kept, and no hook.
+        std::fs::write(looking.profile.join(LOG), r#"{"after":7,"firings":[]}"#)?;
+        looking.logs = Logs::open(&looking.profile);
+        looking.look(&[]);
+        assert_eq!(looking.logs.lock().after, None);
+        assert_eq!(read_log(&looking.profile).after, None);
+        // Nothing is written again: the file taken away stays away.
+        std::fs::remove_file(looking.profile.join(LOG))?;
+        for _ in 0..HOUR {
+            looking.look(&[]);
+        }
+        assert!(!looking.profile.join(LOG).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_hook_fires_only_for_mail_from_after_it_was_written() -> io::Result<()> {
+        let hook = on(&["mail.arrived"]);
+        let mut looking = Looking::new("later")?;
+        looking.look(&[]);
+        looking.mail = 3;
+        looking.look(&[]);
+        // Added later: the mail already here doesn't fire, the next one does, once.
+        looking.look(&hook);
+        looking.look(&hook);
+        assert!(looking.fired().is_empty());
+        looking.mail = 4;
+        looking.look(&hook);
+        looking.look(&hook);
+        assert_eq!(looking.fired(), ["m4"]);
+        // Removed, and added again after more mail.
+        looking.look(&[]);
+        looking.mail = 9;
+        looking.look(&[]);
+        looking.look(&hook);
+        looking.look(&hook);
+        assert_eq!(looking.fired(), ["m4"]);
+        looking.mail = 10;
+        looking.look(&hook);
+        looking.look(&hook);
+        assert_eq!(looking.fired(), ["m4", "m10"]);
+        Ok(())
     }
 }
