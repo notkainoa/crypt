@@ -491,6 +491,9 @@ pub(super) fn catalog_labels(tx: &rusqlite::Transaction<'_>, d: &s::Discovery) -
     Ok(changed)
 }
 
+/// `+a` keeps SQLite off `slot_entity`, which walks every row of the account: these come from the
+/// three scopes' own rows (the primary key).
+pub(crate) const WARM_THREADS: &str = "WITH newest AS (SELECT id,min(CASE WHEN scope=?2 THEN 0 WHEN scope='@inboxes' THEN 1 ELSE 2 END) priority,max(u) unread,max(date) latest FROM scope_slot WHERE +a=?1 AND scope IN (?2,'@inboxes','@starred') GROUP BY id ORDER BY priority,latest DESC,id LIMIT 20) SELECT id FROM newest ORDER BY priority,unread DESC,latest DESC,id";
 impl Store {
     pub fn pin_google_thread(&self, a: &str, t: &str) -> Result<usize> {
         Ok(self
@@ -501,7 +504,7 @@ impl Store {
         Ok(self.db.query_row("SELECT e.id FROM entries e WHERE e.a=?1 AND e.conversation=?2 AND EXISTS(SELECT 1 FROM parts p WHERE p.a=e.a AND p.entry=e.id AND p.downloadable AND p.original IS NULL) ORDER BY unread DESC,date_ms DESC,id DESC LIMIT 1",[a,t],|r|r.get(0)).optional()?)
     }
     pub fn warm_threads(&self, a: &str, scope: &str) -> Result<Vec<String>> {
-        Ok(self.db.prepare("WITH newest AS (SELECT id,min(CASE WHEN scope=?2 THEN 0 WHEN scope='@inboxes' THEN 1 ELSE 2 END) priority,max(u) unread,max(date) latest FROM scope_slot WHERE a=?1 AND scope IN (?2,'@inboxes','@starred') GROUP BY id ORDER BY priority,latest DESC,id LIMIT 20) SELECT id FROM newest ORDER BY priority,unread DESC,latest DESC,id")?.query_map([a,scope],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        Ok(self.db.prepare(WARM_THREADS)?.query_map([a,scope],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
     pub fn missing_google_bodies(&self, a: &str, t: &str, limit: usize) -> Result<Vec<String>> {
         Ok(self.db.prepare("SELECT e.id FROM entries e WHERE e.a=?1 AND e.conversation=?2 AND EXISTS(SELECT 1 FROM parts p WHERE p.a=e.a AND p.entry=e.id AND p.downloadable AND p.original IS NULL) ORDER BY unread DESC,date_ms DESC,id DESC LIMIT ?3")?.query_map(params![a,t,limit],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
@@ -778,5 +781,143 @@ impl Store {
             }
         }
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::{StatementStatus::VmStep, ToSql, types::Value};
+
+    const AHEAD_BEFORE: &str = "WITH newest AS (SELECT id,min(CASE WHEN scope=?2 THEN 0 WHEN scope='@inboxes' THEN 1 ELSE 2 END) priority,max(u) unread,max(date) latest FROM scope_slot WHERE a=?1 AND scope IN (?2,'@inboxes','@starred') GROUP BY id ORDER BY priority,latest DESC,id LIMIT 20) SELECT id FROM newest ORDER BY priority,unread DESC,latest DESC,id";
+    struct Profile(std::path::PathBuf);
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn store(name: &str) -> Result<(Profile, Store)> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = Profile(std::env::temp_dir().join(format!("inbox-ahead-{name}-{}-{stamp}", std::process::id())));
+        let mut store = Store::create(&dir.0, None, true)?;
+        store.init_credentials()?;
+        store.init_google()?;
+        store.init_outbox()?;
+        store.init_submissions()?;
+        store.init_attachments()?;
+        store.init_search()?;
+        store.init_wishlist()?;
+        store.enable_projection(0)?;
+        Ok((dir, store))
+    }
+    /// The same numbers each run, each below the one asked for.
+    fn dice(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |n| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        }
+    }
+    /// What a question answers, in its order, and SQLite's own count of the steps it took.
+    fn ask(store: &Store, sql: &str, args: &[&dyn ToSql]) -> Result<(Vec<Vec<Value>>, i32)> {
+        let mut q = store.db.prepare(sql)?;
+        let columns = q.column_count();
+        let rows = q.query_map(args, |r| (0..columns).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Value>>>())?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((rows, q.get_status(VmStep)))
+    }
+    fn plan(store: &Store, sql: &str, args: &[&dyn ToSql]) -> Result<Vec<String>> {
+        let mut q = store.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        Ok(q.query_map(args, |r| r.get(3))?.collect::<rusqlite::Result<_>>()?)
+    }
+    fn listed(store: &Store, scope: &str, a: &str, id: &str, unread: bool, date: i64) -> Result<()> {
+        store.db.execute("INSERT INTO scope_slot VALUES(?1,?2,?3,'People',0,0,?4,0,?5)", params![scope, a, id, unread, date])?;
+        Ok(())
+    }
+
+    #[test]
+    fn read_ahead_picks_what_it_picked_before() -> Result<()> {
+        let (_dir, store) = store("known")?;
+        // The mailbox on screen first, then the inboxes, then starred; the unread of each first.
+        for (scope, id, unread, date) in [("a:x", "c1", false, 1), ("a:x", "c2", true, 1), ("@inboxes", "c3", false, 9), ("@inboxes", "c4", false, 9), ("@inboxes", "c1", true, 8), ("@starred", "c5", true, 20), ("@live", "c6", true, 30)] {
+            listed(&store, scope, "a", id, unread, date)?;
+        }
+        listed(&store, "@inboxes", "b", "c7", true, 40)?;
+        assert_eq!(store.warm_threads("a", "a:x")?, ["c1", "c2", "c3", "c4", "c5"]);
+        assert_eq!(store.warm_threads("a", "@inboxes")?, ["c1", "c3", "c4", "c5"]);
+        assert_eq!(store.warm_threads("b", "@inboxes")?, ["c7"]);
+        assert_eq!(store.warm_threads("empty", "@inboxes")?, [""; 0]);
+
+        let mut roll = dice(0x9e37_79b9_7f4a_7c15);
+        let accounts: Vec<String> = (0..60).map(|i| format!("m{i}")).collect();
+        store.db.execute_batch("BEGIN")?;
+        for (i, a) in accounts.iter().enumerate() {
+            // One in ten is empty; few dates, so many are equal.
+            for c in 0..if i % 10 == 0 { 0 } else { roll(60) } {
+                for scope in ["@inboxes", "@starred", "@live", &format!("{a}:x")] {
+                    if roll(2) == 0 {
+                        listed(&store, scope, a, &format!("c{c}"), roll(2) == 0, roll(9) as i64)?;
+                    }
+                }
+            }
+        }
+        store.db.execute_batch("COMMIT")?;
+        let mut full = 0;
+        for a in &accounts {
+            for scope in ["@inboxes", "@starred", "@none", &format!("{a}:x")] {
+                let args: [&dyn ToSql; 2] = [a, &scope];
+                let old = ask(&store, AHEAD_BEFORE, &args)?.0;
+                assert_eq!(ask(&store, WARM_THREADS, &args)?.0, old, "{a}, {scope}");
+                assert_eq!(store.warm_threads(a, scope)?.len(), old.len());
+                full += usize::from(old.len() == 20);
+            }
+        }
+        assert!(full > 60, "the limit was met: {full}");
+        Ok(())
+    }
+
+    /// If the first half fails, SQLite picks the right index without help: `+a` can go.
+    #[test]
+    fn read_ahead_uses_the_lists_own_rows() -> Result<()> {
+        let (_dir, store) = store("plan")?;
+        let args: [&dyn ToSql; 2] = [&"a", &"@inboxes"];
+        let before = plan(&store, AHEAD_BEFORE, &args)?;
+        assert!(before.iter().any(|p| p == "SEARCH scope_slot USING INDEX slot_entity (a=?)"), "`+a` isn't needed: {before:#?}");
+        let now = plan(&store, WARM_THREADS, &args)?;
+        assert!(now.iter().any(|p| p == "SEARCH scope_slot USING PRIMARY KEY (scope=?)"), "{now:#?}");
+        Ok(())
+    }
+
+    /// Steps before and now with so many messages, two to a conversation, each conversation in
+    /// three lists and the last 100 in the inbox.
+    fn settled(messages: i64) -> Result<(i32, i32)> {
+        let (_dir, store) = store(&format!("steps-{messages}"))?;
+        store.db.execute("WITH RECURSIVE k(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM k WHERE i<?1)
+            INSERT INTO scope_slot SELECT s.value,'a','c'||i,'People',0,0,0,0,i FROM k,json_each('[\"@live\",\"@home\",\"a:x\",\"@inboxes\"]') s WHERE s.value!='@inboxes' OR i>?1-100", [messages / 2])?;
+        let args: [&dyn ToSql; 2] = [&"a", &"@inboxes"];
+        let clock = std::time::Instant::now();
+        let (old, old_steps) = ask(&store, AHEAD_BEFORE, &args)?;
+        let old_time = clock.elapsed();
+        let clock = std::time::Instant::now();
+        let (new, new_steps) = ask(&store, WARM_THREADS, &args)?;
+        println!("{messages} messages, read-ahead: {old_steps} steps in {old_time:?} before, {new_steps} in {:?} now", clock.elapsed());
+        assert_eq!(new, old);
+        assert_eq!(new.len(), 20);
+        Ok((old_steps, new_steps))
+    }
+
+    #[test]
+    fn read_ahead_costs_the_same_in_a_large_mailbox() -> Result<()> {
+        let ((old_small, small), (old_large, large)) = (settled(1_000)?, settled(4_000)?);
+        assert!(large < 15_000 && large - small < 500, "{small}, {large}");
+        assert!(old_large - old_small > 6_000, "it grew with the mailbox: {old_small}, {old_large}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "a measurement: run with --ignored --nocapture"]
+    fn read_ahead_at_100_000_messages() -> Result<()> {
+        assert!(settled(100_000)?.1 < 15_000);
+        Ok(())
     }
 }
