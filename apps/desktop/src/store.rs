@@ -231,6 +231,14 @@ impl Store {
         }
     }
 
+    /// Keeps nothing, and counts how often the sync times would have been written since it was
+    /// last asked.
+    #[cfg(test)]
+    pub fn counting() -> (Store, impl Fn() -> usize) {
+        let (tx, rx) = mpsc::channel::<Write>();
+        (Store { writer: Some(tx) }, move || rx.try_iter().filter(|w| matches!(w, Write::Synced(_))).count())
+    }
+
     pub fn save(&self, settings: &Settings) {
         self.send(Write::Settings(settings.clone()));
     }
