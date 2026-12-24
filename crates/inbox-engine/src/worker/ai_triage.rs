@@ -53,6 +53,29 @@ pub(super) struct TriageRunner {
     pub(super) failures: BTreeMap<(String, String), (u32, i64)>,
 }
 
+impl TriageRunner {
+    /// Count one more failed try for a conversation, and answer how many it has had. At
+    /// `MAX_THREAD_FAILURES` it keeps the rules' answer for `POISON_COOLDOWN_MS`.
+    fn count_failure(&mut self, pair: &(String, String), now: i64) -> u32 {
+        let entry = self.failures.entry(pair.clone()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= MAX_THREAD_FAILURES {
+            entry.1 = now + POISON_COOLDOWN_MS;
+        }
+        entry.0
+    }
+
+    /// Count a batch that ended without an answer as a failed try for each conversation in it.
+    /// A cancelled one says nothing about the provider.
+    fn count_aborted(&mut self, pairs: &[(String, String)], reason: &str, now: i64) {
+        if reason != "cancelled" {
+            for pair in pairs {
+                self.count_failure(pair, now);
+            }
+        }
+    }
+}
+
 /// RAII guard moved into every spawned off-actor triage batch task.
 /// If the task panics or is dropped before settling, clears `active_flag` immediately and notifies
 /// the writer actor via `Push::TriageAborted` so `in_flight`, `processing`, and reserved tokens
@@ -1594,10 +1617,8 @@ impl Worker {
             self.triage.processing.remove(&pair);
 
             if item.defer_transient {
-                let entry = self.triage.failures.entry(pair.clone()).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(1);
-                if entry.0 >= MAX_THREAD_FAILURES {
-                    entry.1 = now + POISON_COOLDOWN_MS;
+                let failed = self.triage.count_failure(&pair, now);
+                if failed >= MAX_THREAD_FAILURES {
                     // Poisoned: commit heuristic fallback so row never spins.
                     if let Ok(TriageCommit::Written { .. }) =
                         self.store.put_thread_triage(&item.record, Some(item.expect_rev), now)
@@ -1606,7 +1627,7 @@ impl Worker {
                     }
                     to_dequeue.push(pair);
                 } else {
-                    let defer_ms = result.rate_limited_ms.unwrap_or(15_000 * i64::from(entry.0));
+                    let defer_ms = result.rate_limited_ms.unwrap_or(15_000 * i64::from(failed));
                     crate::log::ok_or_note(
                         "defer_triage",
                         self.store
@@ -1719,6 +1740,7 @@ impl Worker {
             );
         }
         crate::log::note("AI triage batch aborted", reason);
+        self.triage.count_aborted(&pairs, reason, now);
 
         if reason == "timeout" || reason == "aborted" {
             let defer_ms = if reason == "timeout" { 30_000 } else { 15_000 };
@@ -1917,6 +1939,38 @@ impl Worker {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_that_times_out_or_panics_counts_toward_the_limit_and_a_cancelled_one_does_not() {
+        let pairs = [
+            ("acct1".to_owned(), "conv1".to_owned()),
+            ("acct1".to_owned(), "conv2".to_owned()),
+        ];
+        let now = 1_797_552_000_000;
+        let given_up = |t: &TriageRunner| {
+            pairs.iter().all(|p| {
+                t.failures
+                    .get(p)
+                    .is_some_and(|(n, until)| *n >= MAX_THREAD_FAILURES && now < *until)
+            })
+        };
+        for reason in ["timeout", "aborted"] {
+            let mut t = TriageRunner::default();
+            t.count_aborted(&pairs, reason, now);
+            t.count_aborted(&pairs, reason, now);
+            assert!(!given_up(&t), "{reason}: two tries are not the limit");
+            t.count_aborted(&pairs, "cancelled", now);
+            assert!(!given_up(&t), "{reason}: a cancel is not a try");
+            t.count_aborted(&pairs, reason, now);
+            assert!(given_up(&t), "{reason}: the third try is the last");
+        }
+
+        let mut t = TriageRunner::default();
+        for _ in 0..10 {
+            t.count_aborted(&pairs, "cancelled", now);
+        }
+        assert!(t.failures.is_empty());
+    }
 
     #[tokio::test]
     async fn triage_batch_guard_recovers_active_flag_and_sends_aborted_on_panic() {
