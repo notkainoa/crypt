@@ -189,13 +189,70 @@ impl SignalRow {
     }
 }
 
-/// Snapshot of a sender's current mailbox placement and list metadata.
-struct SenderContext {
+/// Where a sender's mail goes now: their newest message, the name on it, and its split.
+struct Placement {
+    entry: String,
     name: String,
-    current_split: Option<String>,
-    listish: bool,
-    unsubscribe: Option<(String, String, Unsubscribe)>,
+    split: &'static str,
 }
+
+/// The way a sender's own signals say their mail should move, before any mail is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// Out of Important.
+    Demote,
+    /// Into Important.
+    Promote,
+}
+
+impl Turn {
+    /// `None` for a sender no suggestion can be made for, wherever their mail goes now.
+    fn of(r: &SignalRow, p_engage: f64) -> Option<Self> {
+        let unopened = r.archived_unopened.saturating_add(r.deleted_unopened);
+        let denom = r.opened.saturating_add(unopened);
+        let open_rate = if denom > 0 {
+            f64::from(r.opened) / f64::from(denom)
+        } else {
+            0.0
+        };
+        if unopened >= DEMOTE_MIN_UNOPENED
+            && p_engage <= DEMOTE_MAX_P_ENGAGE
+            && r.replied == 0
+            && r.starred_or_pinned == 0
+            && open_rate <= DEMOTE_MAX_OPEN_RATE
+        {
+            return Some(Self::Demote);
+        }
+        let positive_actions = r.opened.saturating_add(r.starred_or_pinned);
+        let mostly_positive =
+            unopened == 0 || r.opened.saturating_add(r.replied) >= unopened.saturating_mul(3);
+        (p_engage >= PROMOTE_MIN_P_ENGAGE
+            && (r.replied >= 1 || positive_actions >= PROMOTE_MIN_OPENS)
+            && mostly_positive)
+            .then_some(Self::Promote)
+    }
+}
+
+/// A sender whose signals pass, still to be checked against where their mail goes.
+struct Candidate<'r> {
+    row: &'r SignalRow,
+    turn: Turn,
+    p_engage: f64,
+    confidence: f64,
+    strength: f64,
+}
+
+/// How many of a sender's newest messages are looked at for a way to unsubscribe.
+const NEWEST: usize = 10;
+
+/// Every message from the senders in ?1 (a JSON list), in every account. No index holds the
+/// sender, so this reads each message once, however many senders are asked about: ask for all of
+/// them together. In file order, which is cheaper than an index when every row is read anyway.
+const MESSAGES_FROM: &str = "SELECT a,lower(trim(endpoint)),date_ms,row_id FROM entries NOT INDEXED \
+     WHERE lower(trim(endpoint)) IN (SELECT value FROM json_each(?1))";
+/// The same within the account ?2, without reading the others.
+const MESSAGES_FROM_IN: &str = "SELECT a,lower(trim(endpoint)),date_ms,row_id FROM entries \
+     WHERE a=?2 AND lower(trim(endpoint)) IN (SELECT value FROM json_each(?1))";
 
 /// Snapshot taken before an interactive archive/trash action so signals are only recorded once
 /// the action actually commits.
@@ -621,14 +678,31 @@ impl Store {
         sender: &str,
     ) -> Result<Option<(String, String, Unsubscribe)>> {
         let sender = sender.trim().to_ascii_lowercase();
-        let entries: Vec<(String, String)> = self
+        let newest = self
             .db
             .prepare_cached(
-                "SELECT id, conversation FROM entries WHERE a=?1 AND lower(trim(endpoint))=?2 ORDER BY date_ms DESC, row_id DESC LIMIT 10",
+                "SELECT row_id FROM entries WHERE a=?1 AND lower(trim(endpoint))=?2 ORDER BY date_ms DESC, row_id DESC LIMIT 10",
             )?
-            .query_map(params![a, &sender], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (entry, conv) in entries {
+            .query_map(params![a, &sender], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        self.unsubscribe_among(a, &newest)
+    }
+
+    /// The first of these messages that can be unsubscribed from and hasn't been.
+    fn unsubscribe_among(
+        &self,
+        a: &str,
+        newest: &[i64],
+    ) -> Result<Option<(String, String, Unsubscribe)>> {
+        for row_id in newest {
+            let Some((entry, conv)) = self
+                .db
+                .prepare_cached("SELECT id,conversation FROM entries WHERE row_id=?1")?
+                .query_row([row_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .optional()?
+            else {
+                continue;
+            };
             if let Some(u) = self.unsubscribe(a, &entry)?
                 && u.done_ms.is_none()
             {
@@ -638,61 +712,98 @@ impl Store {
         Ok(None)
     }
 
-    /// Inspect the sender's latest conversation placement, display name, list signals, and
-    /// unsubscribe capability (works even after their messages were archived out of Inbox).
-    fn sender_context(&self, a: &str, sender: &str) -> Result<SenderContext> {
-        let row: Option<(String, String, String, String)> = self
+    /// Each of these senders' newest messages in their account (`row_id`, newest first, at most
+    /// `NEWEST`), in the order asked. One pass over the mail for all of them, and none when
+    /// there is nobody to ask about.
+    fn newest_messages(&self, senders: &[&SignalRow]) -> Result<Vec<Vec<i64>>> {
+        let mut wanted: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+        for (at, r) in senders.iter().enumerate() {
+            wanted.entry(&r.account).or_default().insert(&r.sender, at);
+        }
+        let mut found: Vec<Vec<(i64, i64)>> = vec![vec![]; senders.len()];
+        let mut keep = |rows: &mut rusqlite::Rows<'_>| -> Result<()> {
+            while let Some(r) = rows.next()? {
+                // The same address may write to an account where nothing is asked about it.
+                let (Ok(a), Ok(sender)) = (r.get_ref(0)?.as_str(), r.get_ref(1)?.as_str()) else {
+                    continue;
+                };
+                let Some(&at) = wanted.get(a).and_then(|of| of.get(sender)) else {
+                    continue;
+                };
+                let message: (i64, i64) = (r.get(2)?, r.get(3)?);
+                let place = found[at].partition_point(|kept| *kept > message);
+                if place < NEWEST {
+                    found[at].insert(place, message);
+                    found[at].truncate(NEWEST);
+                }
+            }
+            Ok(())
+        };
+        let accounts: usize = self
+            .db
+            .prepare_cached("SELECT count(*) FROM accounts")?
+            .query_row([], |r| r.get(0))?;
+        if !wanted.is_empty() && wanted.len() >= accounts {
+            let names: BTreeSet<&str> = wanted.values().flat_map(|of| of.keys().copied()).collect();
+            let names = serde_json::json!(names).to_string();
+            keep(&mut self.db.prepare_cached(MESSAGES_FROM)?.query([names])?)?;
+        } else {
+            for (a, of) in &wanted {
+                let names = serde_json::json!(of.keys().collect::<Vec<_>>()).to_string();
+                keep(&mut self.db.prepare_cached(MESSAGES_FROM_IN)?.query([names.as_str(), *a])?)?;
+            }
+        }
+        Ok(found
+            .into_iter()
+            .map(|of| of.into_iter().map(|(_, row_id)| row_id).collect())
+            .collect())
+    }
+
+    /// Where the sender's mail goes, by their newest message (also after it was archived out of
+    /// Inbox). `None` when they have no mail here.
+    fn sender_placement(&self, sender: &str, newest: &[i64]) -> Result<Option<Placement>> {
+        let Some(row_id) = newest.first() else {
+            return Ok(None);
+        };
+        Ok(self
             .db
             .prepare_cached(
-                "SELECT e.id, e.author, e.conversation, \
+                "SELECT e.id, e.author, \
                  coalesce((SELECT f.bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)), c.category) \
                  FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) \
-                 WHERE e.a=?1 AND lower(trim(e.endpoint))=?2 \
-                 ORDER BY e.date_ms DESC, e.row_id DESC LIMIT 1",
+                 WHERE e.row_id=?1",
             )?
-            .query_row(params![a, sender], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            .query_row([row_id], |r| {
+                let author: String = r.get(1)?;
+                let name = author.trim();
+                Ok(Placement {
+                    entry: r.get(0)?,
+                    name: if name.is_empty() { sender } else { name }.to_owned(),
+                    split: bundle_to_split(&r.get::<_, String>(2)?),
+                })
             })
-            .optional()?;
-        let Some((entry_id, author, _conv, bundle)) = row else {
-            return Ok(SenderContext {
-                name: sender.to_owned(),
-                current_split: None,
-                listish: false,
-                unsubscribe: None,
-            });
-        };
-        let name = author.trim();
-        let name = if name.is_empty() {
-            sender.to_owned()
-        } else {
-            name.to_owned()
-        };
+            .optional()?)
+    }
+
+    /// Whether a message's own headers mark it as sent to a list or in bulk.
+    fn sent_to_many(&self, a: &str, entry: &str) -> Result<bool> {
         let has_signals: bool = self
             .db
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_signals')",
             )?
             .query_row([], |r| r.get(0))?;
-        let sig = if has_signals {
-            self.db
-                .prepare_cached("SELECT bits FROM mail_signals WHERE a=?1 AND entry=?2")?
-                .query_row(params![a, &entry_id], |r| r.get::<_, i64>(0))
-                .optional()?
-                .map(Signals::from_bits)
-                .unwrap_or_default()
-        } else {
-            Signals::default()
-        };
-        let unsubscribe = self.sender_unsubscribe(a, sender)?;
-        let listish =
-            unsubscribe.is_some() || sig.list || sig.unsubscribe || sig.bulk || sig.campaign;
-        Ok(SenderContext {
-            name,
-            current_split: Some(bundle_to_split(&bundle).to_owned()),
-            listish,
-            unsubscribe,
-        })
+        if !has_signals {
+            return Ok(false);
+        }
+        let sig = self
+            .db
+            .prepare_cached("SELECT bits FROM mail_signals WHERE a=?1 AND entry=?2")?
+            .query_row(params![a, entry], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(Signals::from_bits)
+            .unwrap_or_default();
+        Ok(sig.list || sig.unsubscribe || sig.bulk || sig.campaign)
     }
 
     fn load_signal_rows(&self, account: Option<&str>) -> Result<Vec<SignalRow>> {
@@ -791,7 +902,8 @@ impl Store {
             )?
             .query_row([], |r| r.get(0))?;
 
-        let mut out = Vec::new();
+        // The order needs no mail, so only the senders that are answered are looked up.
+        let mut scored = Vec::new();
         for r in &rows {
             if let Some(ref f) = needle
                 && !r.sender.contains(f.as_str())
@@ -800,9 +912,25 @@ impl Store {
                 continue;
             }
             let dom_prior = Self::domain_prior_for(&agg, r, now_ms);
-            let (p_engage, effective_samples, confidence, domain_fallback_used) =
+            let score =
                 score_sender(r.pos_weight, r.neg_weight, r.last_event_ms, now_ms, dom_prior);
-            let ctx = self.sender_context(&r.account, &r.sender)?;
+            scored.push((score, r));
+        }
+        scored.sort_by(|((_, nx, ..), x), ((_, ny, ..), y)| {
+            ny.total_cmp(nx)
+                .then(y.last_event_ms.cmp(&x.last_event_ms))
+                .then_with(|| x.sender.cmp(&y.sender))
+        });
+        scored.truncate(limit.clamp(1, 200));
+        let newest = self.newest_messages(&scored.iter().map(|&(_, r)| r).collect::<Vec<_>>())?;
+
+        let mut out = Vec::with_capacity(scored.len());
+        for ((score, r), messages) in scored.into_iter().zip(&newest) {
+            let (p_engage, effective_samples, confidence, domain_fallback_used) = score;
+            let (name, current_split) = match self.sender_placement(&r.sender, messages)? {
+                Some(p) => (p.name, Some(p.split.to_owned())),
+                None => (r.sender.clone(), None),
+            };
             let choice = if has_choice {
                 self.sender_choice(&r.account, &r.sender)?
             } else {
@@ -813,8 +941,8 @@ impl Store {
                 account: r.account.clone(),
                 sender: r.sender.clone(),
                 domain: r.domain.clone(),
-                name: ctx.name,
-                current_split: ctx.current_split,
+                name,
+                current_split,
                 choice,
                 opened: r.opened,
                 replied: r.replied,
@@ -830,13 +958,6 @@ impl Store {
                 why,
             });
         }
-        out.sort_by(|x, y| {
-            y.effective_samples
-                .total_cmp(&x.effective_samples)
-                .then(y.last_event_ms.cmp(&x.last_event_ms))
-                .then_with(|| x.sender.cmp(&y.sender))
-        });
-        out.truncate(limit.clamp(1, 200));
         Ok(out)
     }
 
@@ -892,8 +1013,15 @@ impl Store {
             )?
             .query_row([], |r| r.get(0))?;
 
-        let mut scored: Vec<(f64, Recommendation)> = Vec::new();
+        // Everything that needs no mail comes first: most senders end here.
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
         for r in &rows {
+            let dom_prior = Self::domain_prior_for(&agg, r, now_ms);
+            let (p_engage, _n_eff, confidence, _dom_used) =
+                score_sender(r.pos_weight, r.neg_weight, r.last_event_ms, now_ms, dom_prior);
+            let Some(turn) = Turn::of(r, p_engage) else {
+                continue;
+            };
             if has_blocked {
                 let blocked: bool = self
                     .db
@@ -917,38 +1045,57 @@ impl Store {
                     continue;
                 }
             }
-            let ctx = self.sender_context(&r.account, &r.sender)?;
-            let Some(current_split) = ctx.current_split else {
+            if turn == Turn::Promote
+                && self.is_dismissed(
+                    &r.account,
+                    &r.sender,
+                    RecommendationKind::PromoteToImportant,
+                    r.total_events(),
+                    now_ms,
+                )?
+            {
+                continue;
+            }
+            candidates.push(Candidate {
+                row: r,
+                turn,
+                p_engage,
+                confidence,
+                strength: confidence * (p_engage - 0.5).abs(),
+            });
+        }
+        // The order needs no mail either, so the looking stops once `limit` are found.
+        candidates.sort_by(|x, y| {
+            y.strength
+                .total_cmp(&x.strength)
+                .then(y.row.last_event_ms.cmp(&x.row.last_event_ms))
+                .then_with(|| x.row.sender.cmp(&y.row.sender))
+        });
+        let newest = self.newest_messages(&candidates.iter().map(|c| c.row).collect::<Vec<_>>())?;
+
+        let limit = limit.clamp(1, 100);
+        let mut out: Vec<Recommendation> = Vec::new();
+        for (candidate, messages) in candidates.into_iter().zip(&newest) {
+            if out.len() == limit {
+                break;
+            }
+            let Candidate { row: r, turn, p_engage, confidence, .. } = candidate;
+            let Some(placed) = self.sender_placement(&r.sender, messages)? else {
                 continue;
             };
-            let dom_prior = Self::domain_prior_for(&agg, r, now_ms);
-            let (p_engage, _n_eff, confidence, _dom_used) =
-                score_sender(r.pos_weight, r.neg_weight, r.last_event_ms, now_ms, dom_prior);
-            let unopened = r.archived_unopened.saturating_add(r.deleted_unopened);
-            let total_events = r.total_events();
-
-            if current_split == "important" {
-                let denom = r.opened.saturating_add(unopened);
-                let open_rate = if denom > 0 {
-                    f64::from(r.opened) / f64::from(denom)
-                } else {
-                    0.0
-                };
-                if unopened >= DEMOTE_MIN_UNOPENED
-                    && p_engage <= DEMOTE_MAX_P_ENGAGE
-                    && r.replied == 0
-                    && r.starred_or_pinned == 0
-                    && open_rate <= DEMOTE_MAX_OPEN_RATE
-                {
-                    let has_unsub = ctx.unsubscribe.is_some();
+            let important = placed.split == "important";
+            match turn {
+                Turn::Demote if important => {
+                    let unsubscribe = self.unsubscribe_among(&r.account, messages)?;
+                    let has_unsub = unsubscribe.is_some();
                     let kind = if r.deleted_unopened >= UNSUB_MIN_DELETED_UNOPENED && has_unsub {
                         RecommendationKind::UnsubscribeCandidate
-                    } else if ctx.listish {
+                    } else if has_unsub || self.sent_to_many(&r.account, &placed.entry)? {
                         RecommendationKind::DemoteToFeed
                     } else {
                         RecommendationKind::DemoteToOther
                     };
-                    if self.is_dismissed(&r.account, &r.sender, kind, total_events, now_ms)? {
+                    if self.is_dismissed(&r.account, &r.sender, kind, r.total_events(), now_ms)? {
                         continue;
                     }
                     let (suggested_split, mut actions) = match kind {
@@ -980,82 +1127,56 @@ impl Store {
                         actions.push(RecommendationAction::Unsubscribe);
                     }
                     actions.push(RecommendationAction::Keep);
-                    let reason = demote_reason(&ctx.name, r, kind);
-                    let strength = confidence * (0.5 - p_engage).abs();
-                    scored.push((
-                        strength,
-                        Recommendation {
-                            id: recommendation_id(kind, &r.account, &r.sender),
-                            account: r.account.clone(),
-                            sender: r.sender.clone(),
-                            name: ctx.name,
-                            kind,
-                            current_split,
-                            suggested_split: suggested_split.to_owned(),
-                            reason,
-                            actions,
-                            p_engage,
-                            confidence,
-                            opened: r.opened,
-                            replied: r.replied,
-                            archived_unopened: r.archived_unopened,
-                            deleted_unopened: r.deleted_unopened,
-                            starred_or_pinned: r.starred_or_pinned,
-                            last_event_ms: r.last_event_ms,
-                            unsubscribe: ctx.unsubscribe,
-                        },
-                    ));
+                    let reason = demote_reason(&placed.name, r, kind);
+                    out.push(Recommendation {
+                        id: recommendation_id(kind, &r.account, &r.sender),
+                        account: r.account.clone(),
+                        sender: r.sender.clone(),
+                        name: placed.name,
+                        kind,
+                        current_split: placed.split.to_owned(),
+                        suggested_split: suggested_split.to_owned(),
+                        reason,
+                        actions,
+                        p_engage,
+                        confidence,
+                        opened: r.opened,
+                        replied: r.replied,
+                        archived_unopened: r.archived_unopened,
+                        deleted_unopened: r.deleted_unopened,
+                        starred_or_pinned: r.starred_or_pinned,
+                        last_event_ms: r.last_event_ms,
+                        unsubscribe,
+                    });
                 }
-            } else {
-                let positive_actions = r.opened.saturating_add(r.starred_or_pinned);
-                let mostly_positive = unopened == 0
-                    || r.opened.saturating_add(r.replied) >= unopened.saturating_mul(3);
-                if p_engage >= PROMOTE_MIN_P_ENGAGE
-                    && (r.replied >= 1 || positive_actions >= PROMOTE_MIN_OPENS)
-                    && mostly_positive
-                {
+                Turn::Promote if !important => {
                     let kind = RecommendationKind::PromoteToImportant;
-                    if self.is_dismissed(&r.account, &r.sender, kind, total_events, now_ms)? {
-                        continue;
-                    }
-                    let reason = promote_reason(&ctx.name, &current_split, r);
-                    let strength = confidence * (p_engage - 0.5).abs();
-                    scored.push((
-                        strength,
-                        Recommendation {
-                            id: recommendation_id(kind, &r.account, &r.sender),
-                            account: r.account.clone(),
-                            sender: r.sender.clone(),
-                            name: ctx.name,
-                            kind,
-                            current_split,
-                            suggested_split: "important".to_owned(),
-                            reason,
-                            actions: vec![RecommendationAction::MoveToImportant],
-                            p_engage,
-                            confidence,
-                            opened: r.opened,
-                            replied: r.replied,
-                            archived_unopened: r.archived_unopened,
-                            deleted_unopened: r.deleted_unopened,
-                            starred_or_pinned: r.starred_or_pinned,
-                            last_event_ms: r.last_event_ms,
-                            unsubscribe: ctx.unsubscribe,
-                        },
-                    ));
+                    let reason = promote_reason(&placed.name, placed.split, r);
+                    out.push(Recommendation {
+                        id: recommendation_id(kind, &r.account, &r.sender),
+                        account: r.account.clone(),
+                        sender: r.sender.clone(),
+                        name: placed.name,
+                        kind,
+                        current_split: placed.split.to_owned(),
+                        suggested_split: "important".to_owned(),
+                        reason,
+                        actions: vec![RecommendationAction::MoveToImportant],
+                        p_engage,
+                        confidence,
+                        opened: r.opened,
+                        replied: r.replied,
+                        archived_unopened: r.archived_unopened,
+                        deleted_unopened: r.deleted_unopened,
+                        starred_or_pinned: r.starred_or_pinned,
+                        last_event_ms: r.last_event_ms,
+                        unsubscribe: self.unsubscribe_among(&r.account, messages)?,
+                    });
                 }
+                _ => {}
             }
         }
-        scored.sort_by(|(sx, x), (sy, y)| {
-            sy.total_cmp(sx)
-                .then(y.last_event_ms.cmp(&x.last_event_ms))
-                .then_with(|| x.sender.cmp(&y.sender))
-        });
-        Ok(scored
-            .into_iter()
-            .take(limit.clamp(1, 100))
-            .map(|(_, rec)| rec)
-            .collect())
+        Ok(out)
     }
 
     /// Record a dismissal cooldown for a recommendation so Crypt does not repeat it.
@@ -1537,5 +1658,340 @@ mod tests {
         assert!(crate::readable(28, Some(24)));
         // A schema-25 binary runs `(1..=25).contains(&v) || v > 25 && min.is_some_and(|m| m <= 25)`.
         const { assert!(crate::SCHEMA >= 26 && crate::MIN_READER <= 25) };
+    }
+
+    /// How suggestions read the mail before: these two, for each sender.
+    const ONE_SENDER: &str = "SELECT e.id, e.author, \
+         coalesce((SELECT f.bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)), c.category) \
+         FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) \
+         WHERE e.a=?1 AND lower(trim(e.endpoint))=?2 \
+         ORDER BY e.date_ms DESC, e.row_id DESC LIMIT 1";
+    const ONE_SENDER_UNSUBSCRIBE: &str = "SELECT id, conversation FROM entries WHERE a=?1 AND lower(trim(endpoint))=?2 ORDER BY date_ms DESC, row_id DESC LIMIT 10";
+
+    type FoundUnsubscribe = Option<(String, String, Unsubscribe)>;
+
+    /// One sender's `(name, split, listish, unsubscribe)`, as it was looked up before.
+    fn context_before(st: &Store, a: &str, sender: &str) -> Option<(String, String, bool, FoundUnsubscribe)> {
+        let (entry, author, bundle): (String, String, String) = st
+            .db
+            .prepare_cached(ONE_SENDER)
+            .expect("context")
+            .query_row(params![a, sender], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .expect("context row")?;
+        let sig = st
+            .db
+            .query_row("SELECT bits FROM mail_signals WHERE a=?1 AND entry=?2", params![a, &entry], |r| r.get::<_, i64>(0))
+            .optional()
+            .expect("signals")
+            .map(Signals::from_bits)
+            .unwrap_or_default();
+        let messages: Vec<(String, String)> = st
+            .db
+            .prepare_cached(ONE_SENDER_UNSUBSCRIBE)
+            .expect("messages")
+            .query_map(params![a, sender], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("message rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("message rows");
+        let unsubscribe = messages.into_iter().find_map(|(entry, conversation)| {
+            let u = st.unsubscribe(a, &entry).expect("unsubscribe")?;
+            u.done_ms.is_none().then_some((entry, conversation, u))
+        });
+        let name = if author.trim().is_empty() { sender } else { author.trim() };
+        let listish = unsubscribe.is_some() || sig.list || sig.unsubscribe || sig.bulk || sig.campaign;
+        Some((name.to_owned(), bundle_to_split(&bundle).to_owned(), listish, unsubscribe))
+    }
+
+    /// The suggestions as they were made before: mail first, one sender at a time.
+    fn recommendations_before(st: &Store, account: Option<&str>, limit: usize, now: i64) -> Vec<Recommendation> {
+        let rows = st.load_signal_rows(account).expect("rows");
+        let agg = Store::domain_aggregates(&rows, now);
+        let mut scored: Vec<(f64, Recommendation)> = vec![];
+        for r in &rows {
+            let blocked: bool = st
+                .db
+                .query_row("SELECT EXISTS(SELECT 1 FROM blocked_sender WHERE address=?1)", [&r.sender], |x| x.get(0))
+                .expect("blocked");
+            let choice = st.sender_choice(&r.account, &r.sender).expect("choice");
+            if blocked || !matches!(choice, None | Some(SenderChoiceKind::Keep | SenderChoiceKind::Yes)) {
+                continue;
+            }
+            let Some((name, current_split, listish, unsubscribe)) = context_before(st, &r.account, &r.sender) else {
+                continue;
+            };
+            let prior = Store::domain_prior_for(&agg, r, now);
+            let (p_engage, _, confidence, _) = score_sender(r.pos_weight, r.neg_weight, r.last_event_ms, now, prior);
+            let unopened = r.archived_unopened.saturating_add(r.deleted_unopened);
+            let (kind, suggested_split, actions, reason) = if current_split == "important" {
+                let denom = r.opened.saturating_add(unopened);
+                let open_rate = if denom > 0 { f64::from(r.opened) / f64::from(denom) } else { 0.0 };
+                if unopened < DEMOTE_MIN_UNOPENED
+                    || p_engage > DEMOTE_MAX_P_ENGAGE
+                    || r.replied > 0
+                    || r.starred_or_pinned > 0
+                    || open_rate > DEMOTE_MAX_OPEN_RATE
+                {
+                    continue;
+                }
+                use RecommendationAction::{Keep, MoveToFeed, MoveToOther, Unsubscribe as Leave};
+                let (kind, split, mut actions) =
+                    if r.deleted_unopened >= UNSUB_MIN_DELETED_UNOPENED && unsubscribe.is_some() {
+                        (RecommendationKind::UnsubscribeCandidate, "other", vec![Leave, MoveToOther, MoveToFeed])
+                    } else if listish {
+                        (RecommendationKind::DemoteToFeed, "feed", vec![MoveToFeed, MoveToOther])
+                    } else {
+                        (RecommendationKind::DemoteToOther, "other", vec![MoveToOther, MoveToFeed])
+                    };
+                if unsubscribe.is_some() && !actions.contains(&Leave) {
+                    actions.push(Leave);
+                }
+                actions.push(Keep);
+                (kind, split, actions, demote_reason(&name, r, kind))
+            } else {
+                let positive = r.opened.saturating_add(r.starred_or_pinned);
+                let mostly = unopened == 0 || r.opened.saturating_add(r.replied) >= unopened.saturating_mul(3);
+                if p_engage < PROMOTE_MIN_P_ENGAGE || (r.replied < 1 && positive < PROMOTE_MIN_OPENS) || !mostly {
+                    continue;
+                }
+                (
+                    RecommendationKind::PromoteToImportant,
+                    "important",
+                    vec![RecommendationAction::MoveToImportant],
+                    promote_reason(&name, &current_split, r),
+                )
+            };
+            if st.is_dismissed(&r.account, &r.sender, kind, r.total_events(), now).expect("dismissed") {
+                continue;
+            }
+            scored.push((
+                confidence * (p_engage - 0.5).abs(),
+                Recommendation {
+                    id: recommendation_id(kind, &r.account, &r.sender),
+                    account: r.account.clone(),
+                    sender: r.sender.clone(),
+                    name,
+                    kind,
+                    current_split,
+                    suggested_split: suggested_split.to_owned(),
+                    reason,
+                    actions,
+                    p_engage,
+                    confidence,
+                    opened: r.opened,
+                    replied: r.replied,
+                    archived_unopened: r.archived_unopened,
+                    deleted_unopened: r.deleted_unopened,
+                    starred_or_pinned: r.starred_or_pinned,
+                    last_event_ms: r.last_event_ms,
+                    unsubscribe,
+                },
+            ));
+        }
+        scored.sort_by(|(sx, x), (sy, y)| {
+            sy.total_cmp(sx)
+                .then(y.last_event_ms.cmp(&x.last_event_ms))
+                .then_with(|| x.sender.cmp(&y.sender))
+        });
+        scored.into_iter().take(limit.clamp(1, 100)).map(|(_, rec)| rec).collect()
+    }
+
+    /// Another account beside `test_store`'s.
+    fn add_account(st: &mut Store, id: &str) {
+        st.register(&s::Discovery {
+            account: id.into(),
+            name: id.into(),
+            source_kind: "google".into(),
+            identity: s::Actor { name: "Test Owner".into(), endpoint: Some(format!("owner@{id}.test")) },
+            mark_hue: 0.5,
+            filing: s::Filing::Labels,
+            capabilities: vec![(s::Feature::Archive, s::Support::Native)],
+            stream: "main".into(),
+            collections: vec![s::Collection { key: format!("{id}:inbox"), name: "Inbox".into(), role: s::Role::Inbox }],
+            label_colors: vec![],
+        })
+        .expect("register");
+    }
+
+    /// One message in its own conversation, written straight to the tables.
+    fn put_message(st: &Store, a: &str, id: &str, author: &str, endpoint: Option<&str>, date_ms: i64, category: &str) {
+        st.db
+            .prepare_cached("INSERT INTO conversations(a,id,title,last_ms,category,team) VALUES(?1,?2,'',?3,?4,0)")
+            .expect("conversation")
+            .execute(params![a, id, date_ms, category])
+            .expect("conversation row");
+        st.db
+            .prepare_cached("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) VALUES(?1,?2,?2,?3,?4,?5,'',0,0)")
+            .expect("message")
+            .execute(params![a, id, author, endpoint, date_ms])
+            .expect("message row");
+    }
+
+    /// `n` = opened, replied, archived unopened, deleted unopened, starred.
+    fn put_signal(st: &Store, a: &str, sender: &str, n: [u32; 5], last_ms: i64) {
+        let [opened, replied, archived, deleted, starred] = n;
+        let pos = f64::from(opened) * W_OPENED + f64::from(replied) * W_REPLIED + f64::from(starred) * W_STARRED;
+        let neg = f64::from(archived) * W_ARCHIVED_UNOPENED + f64::from(deleted) * W_DELETED_UNOPENED;
+        let domain = sender.rsplit_once('@').map_or("", |(_, d)| d);
+        st.db
+            .prepare_cached(
+                "INSERT INTO sender_signal(a,sender,domain,opened,replied,archived_unopened,deleted_unopened,starred_or_pinned,pos_weight,neg_weight,last_event_ms) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            )
+            .expect("signal")
+            .execute(params![a, sender, domain, opened, replied, archived, deleted, starred, pos, neg, last_ms])
+            .expect("signal row");
+    }
+
+    /// Times run, and SQLite's steps in all, of a statement kept on this connection.
+    fn work(st: &Store, sql: &str) -> (i32, i32) {
+        let q = st.db.prepare_cached(sql).expect("statement");
+        (q.get_status(rusqlite::StatementStatus::Run), q.get_status(rusqlite::StatementStatus::VmStep))
+    }
+
+    #[test]
+    fn suggestions_are_the_same_as_one_sender_at_a_time() {
+        const DAY: i64 = 86_400_000;
+        let now = 1_780_000_000_000_i64;
+        let (_dir, mut st) = test_store("same");
+        add_account(&mut st, "acct2");
+        add_account(&mut st, "acct3");
+        st.init_quiet().expect("quiet");
+        // The same numbers on every run (a linear congruential generator).
+        let mut seed = 7_u64;
+        let mut pick = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for a in ["acct1", "acct2", "acct3"] {
+            // Ids are the same in every account, and dates tie often.
+            for m in 0..700 {
+                let who = pick(64);
+                let endpoint = match pick(8) {
+                    0 => format!("  S{who}@List{}.Test ", who % 7),
+                    1 => format!("s{who}@LIST{}.test", who % 7),
+                    // Only spaces and ASCII letters are folded, so these are other senders.
+                    2 => format!("\ts{who}@list{}.test", who % 7),
+                    3 => format!("É{who}@list{}.test", who % 7),
+                    _ => format!("s{who}@list{}.test", who % 7),
+                };
+                let author = ["", "  ", " Ann Lee ", "Zoë \"Z\" O'Neil"][pick(4) as usize];
+                let category = ["People", "People", "Newsletters", "Updates"][pick(4) as usize];
+                let id = format!("m{m}");
+                let endpoint = (pick(40) > 0).then_some(endpoint);
+                put_message(&st, a, &id, author, endpoint.as_deref(), now - pick(12) as i64 * DAY, category);
+                if pick(3) == 0 {
+                    let bundle = ["People", "Newsletters", "Notifications"][pick(3) as usize];
+                    st.db.execute("INSERT INTO filing(a,id,bundle,basis) VALUES(?1,?2,?3,'')", params![a, id, bundle]).expect("filing");
+                }
+                if pick(6) == 0 {
+                    let header = ["<https://list.test/leave>", "<mailto:leave@list.test>", "nothing to follow"][pick(3) as usize];
+                    st.db
+                        .execute("INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,unsub,unsub_post) VALUES(?1,?2,'','','','',?3,1)", params![a, id, header])
+                        .expect("header");
+                    if pick(3) == 0 {
+                        st.unsubscribed(a, &id, "link", now).expect("unsubscribed");
+                    }
+                }
+                if pick(5) == 0 {
+                    st.db.execute("INSERT INTO mail_signals(a,entry,bits) VALUES(?1,?2,?3)", params![a, id, pick(256) as i64]).expect("signals");
+                }
+            }
+            // 64 to 69 have no mail at all.
+            for who in 0..70 {
+                let sender = format!("{}{who}@list{}.test", if who % 9 == 0 { "É" } else { "s" }, who % 7);
+                let few = |v: u64| u32::try_from(v).expect("small");
+                let n = match pick(5) {
+                    0 | 1 => [0, 0, few(pick(6)), few(pick(6)), 0],
+                    2 | 3 => [few(pick(6)), few(pick(3)), 0, 0, few(pick(3))],
+                    _ => [few(pick(9)), few(pick(2)), few(pick(4)), few(pick(3)), few(pick(2))],
+                };
+                put_signal(&st, a, &sender, n, now - pick(3) as i64 * 20 * DAY);
+                match pick(16) {
+                    0 => st.set_sender_choice(a, &sender, Some(SenderChoiceKind::Keep), now).expect("keep"),
+                    1 => st.set_sender_choice(a, &sender, Some(SenderChoiceKind::Feed), now).expect("feed"),
+                    2 => {
+                        st.db.execute("INSERT OR IGNORE INTO blocked_sender(address,name,at_ms) VALUES(?1,'',0)", [&sender]).expect("block");
+                    }
+                    3 | 4 => {
+                        let kind = [RecommendationKind::DemoteToFeed, RecommendationKind::DemoteToOther, RecommendationKind::UnsubscribeCandidate, RecommendationKind::PromoteToImportant][pick(4) as usize];
+                        st.dismiss_recommendation(&recommendation_id(kind, a, &sender), now).expect("dismiss");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut kinds = BTreeSet::new();
+        for at in [now, now + 30 * DAY, now + 100 * DAY] {
+            for account in [None, Some("acct1"), Some("acct2"), Some("acct3"), Some("nobody")] {
+                for limit in [1, 3, 20, 100] {
+                    let new = st.recommendations(account, limit, at).expect("suggestions");
+                    assert_eq!(new, recommendations_before(&st, account, limit, at), "{account:?}, {limit}, {at}");
+                    kinds.extend(new.iter().map(|r| r.kind.as_str()));
+                }
+                // The names and splits of `sender_insights` come from the same place.
+                for seen in st.sender_insights(account, None, 200, at).expect("insights") {
+                    let (name, split) = match context_before(&st, &seen.account, &seen.sender) {
+                        Some((name, split, ..)) => (name, Some(split)),
+                        None => (seen.sender.clone(), None),
+                    };
+                    assert_eq!((seen.name, seen.current_split), (name, split), "{}", seen.sender);
+                }
+            }
+        }
+        assert_eq!(kinds.len(), 4, "every kind of suggestion came up: {kinds:?}");
+        // Leaving a list by hand still looks up its one sender the same way.
+        for who in 0..70 {
+            let sender = format!("s{who}@list{}.test", who % 7);
+            let before = context_before(&st, "acct2", &sender).and_then(|c| c.3);
+            assert_eq!(st.sender_unsubscribe("acct2", &sender).expect("unsubscribe"), before);
+        }
+    }
+
+    #[test]
+    fn suggestions_read_the_mail_once_however_many_senders() {
+        const SENDERS: i32 = 60;
+        const EACH: i32 = 20;
+        let now = 1_780_000_000_000_i64;
+        let (_dir, mut st) = test_store("once");
+        // As the app's reading connection has it, so that no statement's counts are dropped.
+        st.db.set_prepared_statement_cache_capacity(96);
+        for m in 0..SENDERS * EACH {
+            let sender = format!("s{}@list{0}.test", m % SENDERS);
+            put_message(&st, "acct1", &format!("m{m}"), "", Some(&sender), now - i64::from(m), "People");
+        }
+        // Dealt with, but nothing to suggest: no mail is read at all.
+        for who in 0..SENDERS {
+            put_signal(&st, "acct1", &format!("s{who}@list{who}.test"), [2, 0, 1, 1, 0], now);
+        }
+        assert!(st.recommendations(None, 100, now).expect("none").is_empty());
+        assert_eq!(work(&st, MESSAGES_FROM).0 + work(&st, MESSAGES_FROM_IN).0, 0);
+
+        // Every one of them could be suggested: one read of the mail for them all.
+        st.db.execute("DELETE FROM sender_signal", []).expect("clear");
+        for who in 0..SENDERS {
+            put_signal(&st, "acct1", &format!("s{who}@list{who}.test"), [0, 0, 4, 0, 0], now);
+        }
+        let new = st.recommendations(None, 100, now).expect("all");
+        assert_eq!(new.len(), 60);
+        let (runs, steps) = work(&st, MESSAGES_FROM);
+        assert_eq!((runs, work(&st, MESSAGES_FROM_IN).0), (1, 0));
+        // The way it was: two reads of the mail for each sender.
+        assert_eq!(new, recommendations_before(&st, None, 100, now));
+        let (one, two) = (work(&st, ONE_SENDER), work(&st, ONE_SENDER_UNSUBSCRIBE));
+        assert_eq!((one.0, two.0), (SENDERS, SENDERS));
+        assert!(steps * 20 < one.1 + two.1, "{steps} steps now, {} before", one.1 + two.1);
+
+        // The names and splits of the person's senders: one read as well.
+        assert_eq!(st.sender_insights(None, None, 200, now).expect("insights").len(), 60);
+        assert_eq!(work(&st, MESSAGES_FROM).0, 2);
+
+        // With a second account nobody asks about, only the first one's mail is read.
+        add_account(&mut st, "acct2");
+        for m in 0..SENDERS * EACH {
+            put_message(&st, "acct2", &format!("m{m}"), "", Some("s1@list1.test"), now, "People");
+        }
+        assert_eq!(st.recommendations(None, 100, now).expect("two accounts"), new);
+        assert_eq!((work(&st, MESSAGES_FROM).0, work(&st, MESSAGES_FROM_IN).0), (2, 1));
     }
 }
