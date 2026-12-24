@@ -989,16 +989,34 @@ impl Store {
     }
 }
 
+/// How many messages have no header evidence, from the kept tally. This app's own copies of sent
+/// mail never have any. They are counted among the messages, not the sends: a send can still name
+/// a copy that has gone, and each of those would hide one message.
+const REPAIR_LEFT: &str = "SELECT coalesce((SELECT entries-signals FROM entry_tally WHERE a=?1),0)
+    -(SELECT count(*) FROM entries e WHERE e.a=?1 AND e.id>=?1||':out:' AND e.id<?1||':out;'
+      AND NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id)))";
+const REPAIR_ALL: &str = "SELECT e.id FROM entries e WHERE e.a=?1 AND (NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
+                  OR EXISTS(SELECT 1 FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id) AND h.bcc IS NULL)
+                     AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts'))
+                AND NOT EXISTS(SELECT 1 FROM submission u WHERE u.a=e.a AND u.local_entry=e.id) ORDER BY e.date_ms DESC,e.id LIMIT ?2";
+/// REPAIR_ALL when every message has its evidence: only drafts read before Bcc was kept are left.
+/// CROSS JOIN keeps the order, from the Drafts folders on.
+const REPAIR_DRAFTS: &str = "SELECT DISTINCT e.id FROM collections b CROSS JOIN memberships m ON (m.box,m.a)=(b.id,b.a)
+    CROSS JOIN compose_headers h ON (h.a,h.entry)=(m.a,m.entry) CROSS JOIN entries e ON (e.a,e.id)=(m.a,m.entry)
+    WHERE b.a=?1 AND b.role='drafts' AND h.bcc IS NULL
+      AND NOT EXISTS(SELECT 1 FROM submission u WHERE u.a=e.a AND u.local_entry=e.id) ORDER BY e.date_ms DESC,e.id LIMIT ?2";
 impl Store {
     /// Already-synced provider messages with no header evidence yet (synced before signals
     /// were read), newest first. Local copies of sent mail are left out.
     pub fn repair_targets(&self, a: &str, limit: usize) -> Result<Vec<String>> {
+        // Asked after every sync round: messages are gone through only while one lacks evidence.
+        let left: i64 = self
+            .db
+            .prepare_cached(REPAIR_LEFT)?
+            .query_row([a], |r| r.get(0))?;
         Ok(self
             .db
-            .prepare("SELECT e.id FROM entries e WHERE e.a=?1 AND (NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
-                  OR EXISTS(SELECT 1 FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id) AND h.bcc IS NULL)
-                     AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts'))
-                AND NOT EXISTS(SELECT 1 FROM submission u WHERE u.a=e.a AND u.local_entry=e.id) ORDER BY e.date_ms DESC,e.id LIMIT ?2")?
+            .prepare_cached(if left > 0 { REPAIR_ALL } else { REPAIR_DRAFTS })?
             .query_map(params![a, limit as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -1119,5 +1137,435 @@ impl Store {
             .filter(|r| check_token(&r.4).is_some())
             .map(|(id, a, mid, remote_entry, subject)| CheckSent { id, a, mid, remote_entry, subject })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_source as s;
+    use rusqlite::{Connection, StatementStatus::VmStep};
+
+    /// The repair search as it was, which went through every message each time.
+    const BEFORE: &str = "SELECT e.id FROM entries e WHERE e.a=?1 AND (NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
+                  OR EXISTS(SELECT 1 FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id) AND h.bcc IS NULL)
+                     AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts'))
+                AND NOT EXISTS(SELECT 1 FROM submission u WHERE u.a=e.a AND u.local_entry=e.id) ORDER BY e.date_ms DESC,e.id LIMIT ?2";
+
+    struct Profile(std::path::PathBuf);
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn store(name: &str) -> Result<(Profile, Store)> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = Profile(std::env::temp_dir().join(format!(
+            "inbox-repair-{name}-{}-{stamp}",
+            std::process::id()
+        )));
+        let store = Store::create(&dir.0, None, true)?;
+        store.init_credentials()?;
+        store.init_google()?;
+        store.init_outbox()?;
+        store.init_submissions()?;
+        store.init_attachments()?;
+        store.init_search()?;
+        Ok((dir, store))
+    }
+    /// An account with an inbox, a Sent folder and two Drafts folders.
+    fn account(db: &Connection, a: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO accounts VALUES(?1,?1,'imap',?1,?1,0,'labels',0)",
+            [a],
+        )?;
+        for (id, role) in [
+            ("i", "inbox"),
+            ("s", "sent"),
+            ("d", "drafts"),
+            ("d2", "drafts"),
+        ] {
+            db.execute(
+                "INSERT INTO collections VALUES(?1,?1||':'||?2,?2,?3)",
+                params![a, id, role],
+            )?;
+        }
+        Ok(())
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Bcc {
+        /// Its headers were never kept.
+        NoHeaders,
+        /// Kept before Bcc was.
+        Unread,
+        Read,
+    }
+    fn message(
+        db: &Connection,
+        a: &str,
+        id: &str,
+        date: i64,
+        boxes: &[&str],
+        evidence: bool,
+        bcc: Bcc,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO conversations VALUES(?1,?2,'t',?3,'People',0)",
+            params![a, id, date],
+        )?;
+        db.execute("INSERT INTO entries(a,id,conversation,author,date_ms,preview,unread,starred) VALUES(?1,?2,?2,'x',?3,'',0,0)", params![a, id, date])?;
+        if evidence {
+            db.execute("INSERT INTO mail_signals VALUES(?1,?2,1)", [a, id])?;
+        }
+        if bcc != Bcc::NoHeaders {
+            db.execute("INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,bcc) VALUES(?1,?2,'','[]','[]','',?3)", params![a, id, (bcc == Bcc::Read).then_some("[]")])?;
+        }
+        for b in boxes {
+            db.execute(
+                "INSERT INTO memberships VALUES(?1,?2,?1||':'||?3)",
+                [a, id, b],
+            )?;
+        }
+        Ok(())
+    }
+    /// An accepted send, 20 KB of it, and the copy of it kept here (or gone, the send still naming it).
+    fn sent(
+        db: &Connection,
+        a: &str,
+        date: i64,
+        boxes: &[&str],
+        bcc: Bcc,
+        gone: bool,
+    ) -> Result<()> {
+        db.execute("INSERT INTO submission(a,state,due,mid,draft,raw,envelope,sender,name,reply) VALUES(?1,'accepted',?2,hex(randomblob(16)),'{}',zeroblob(20000),'[]','','',0)", params![a, date])?;
+        let n = db.last_insert_rowid();
+        let id = format!("{a}:out:{n}");
+        db.execute(
+            "UPDATE submission SET local_entry=?2 WHERE id=?1",
+            params![n, id],
+        )?;
+        if !gone {
+            message(db, a, &id, date, boxes, false, bcc)?;
+        }
+        Ok(())
+    }
+    fn before(store: &Store, a: &str, limit: usize) -> Result<(Vec<String>, i32)> {
+        let mut q = store.db.prepare(BEFORE)?;
+        let ids = q
+            .query_map(params![a, limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((ids, q.get_status(VmStep)))
+    }
+    /// repair_targets, and SQLite's own count of the steps its statements took.
+    fn counted(store: &Store, a: &str, limit: usize) -> Result<(Vec<String>, i32)> {
+        let all = [REPAIR_LEFT, REPAIR_ALL, REPAIR_DRAFTS];
+        for sql in all {
+            store.db.prepare_cached(sql)?.reset_status(VmStep);
+        }
+        let ids = store.repair_targets(a, limit)?;
+        let mut steps = 0;
+        for sql in all {
+            steps += store.db.prepare_cached(sql)?.get_status(VmStep);
+        }
+        assert!(steps > 0, "its statements are not the ones counted");
+        Ok((ids, steps))
+    }
+
+    #[test]
+    fn repair_search_finds_what_it_found_before() -> Result<()> {
+        use Bcc::{NoHeaders, Read, Unread};
+        let (_dir, store) = store("same")?;
+        let db = &store.db;
+        for a in ["empty", "whole", "one", "gone", "drafts", "whole:out"] {
+            account(db, a)?;
+        }
+        // Everything read. Its own copies never have evidence, wherever they are.
+        message(db, "whole", "whole:m1", 1, &["i"], true, Read)?;
+        message(db, "whole", "whole:m2", 2, &["d"], true, Read)?;
+        message(db, "whole", "whole:m3", 3, &["i"], true, Unread)?;
+        message(db, "whole", "whole:m4", 4, &["d"], true, NoHeaders)?;
+        sent(db, "whole", 5, &["s"], Read, false)?;
+        sent(db, "whole", 6, &["d"], Unread, false)?;
+        message(db, "one", "one:m1", 1, &["i"], true, Read)?;
+        message(db, "one", "one:m2", 2, &["i"], false, Read)?;
+        sent(db, "one", 3, &["s"], Read, false)?;
+        // Two sends name copies that have gone: neither may hide the message without evidence.
+        message(db, "gone", "gone:m1", 1, &["i"], false, NoHeaders)?;
+        message(db, "gone", "gone:m2", 2, &["i"], true, Read)?;
+        sent(db, "gone", 3, &["s"], Read, true)?;
+        sent(db, "gone", 4, &["s"], Read, true)?;
+        // In both Drafts folders: once. Same date: by ID.
+        message(db, "drafts", "drafts:m1", 1, &["d", "d2"], true, Unread)?;
+        message(db, "drafts", "drafts:m3", 2, &["d2"], true, Unread)?;
+        message(db, "drafts", "drafts:m2", 2, &["d", "i"], true, Unread)?;
+        message(db, "drafts", "drafts:m4", 3, &["d"], true, Read)?;
+        // Its name begins as another account's copies do.
+        message(db, "whole:out", "whole:out:m1", 1, &["i"], false, Read)?;
+        for (a, want) in [
+            ("empty", vec![]),
+            ("nobody", vec![]),
+            ("whole", vec![]),
+            ("one", vec!["one:m2"]),
+            ("gone", vec!["gone:m1"]),
+            ("drafts", vec!["drafts:m2", "drafts:m3", "drafts:m1"]),
+            ("whole:out", vec!["whole:out:m1"]),
+        ] {
+            assert_eq!(store.repair_targets(a, 12)?, want, "{a}");
+            assert_eq!(before(&store, a, 12)?.0, want, "{a}, as it was");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repair_search_agrees_on_mixed_mailboxes() -> Result<()> {
+        let (_dir, store) = store("mixed")?;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut roll = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let accounts: Vec<String> = (0..300)
+            .map(|i| format!("a{i}{}", ["", ":out", "%"][i % 3]))
+            .collect();
+        store.db.execute_batch("BEGIN")?;
+        for a in &accounts {
+            account(&store.db, a)?;
+            // Two in three are read through, one in ten is empty.
+            let (whole, empty) = (roll(3) > 0, roll(10) == 0);
+            for m in 0..if empty { 0 } else { 1 + roll(25) } {
+                let boxes: Vec<&str> = ["i", "s", "d", "d2"]
+                    .into_iter()
+                    .filter(|_| roll(3) == 0)
+                    .collect();
+                let bcc = [Bcc::NoHeaders, Bcc::Unread, Bcc::Read, Bcc::Read][roll(4) as usize];
+                let evidence = whole || roll(3) > 0;
+                message(
+                    &store.db,
+                    a,
+                    &format!("{a}:m{m}"),
+                    roll(8) as i64,
+                    &boxes,
+                    evidence,
+                    bcc,
+                )?;
+            }
+            for _ in 0..roll(5) {
+                let bcc = if roll(4) == 0 { Bcc::Unread } else { Bcc::Read };
+                sent(
+                    &store.db,
+                    a,
+                    roll(8) as i64,
+                    &[["s", "d"][roll(2) as usize]],
+                    bcc,
+                    roll(4) == 0,
+                )?;
+            }
+        }
+        store.db.execute_batch("COMMIT")?;
+        let (mut messages, mut drafts, mut nothing) = (0, 0, 0);
+        for a in &accounts {
+            for limit in [1, 12, 48] {
+                assert_eq!(
+                    store.repair_targets(a, limit)?,
+                    before(&store, a, limit)?.0,
+                    "{a}, at most {limit}"
+                );
+            }
+            let left: i64 = store.db.query_row(REPAIR_LEFT, [a], |r| r.get(0))?;
+            match store.repair_targets(a, 1)?.len() {
+                0 => nothing += 1,
+                _ if left > 0 => messages += 1,
+                _ => drafts += 1,
+            }
+        }
+        assert!(
+            messages > 30 && drafts > 30 && nothing > 30,
+            "each kind was asked about: {messages}, {drafts}, {nothing}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repair_search_uses_its_indexes() -> Result<()> {
+        let (_dir, store) = store("plan")?;
+        for (sql, uses) in [
+            (
+                REPAIR_LEFT,
+                &[
+                    "SEARCH entry_tally USING PRIMARY KEY (a=?)",
+                    "SEARCH e USING COVERING INDEX sqlite_autoindex_entries_1 (a=? AND id>? AND id<?)",
+                ][..],
+            ),
+            (
+                REPAIR_DRAFTS,
+                &[
+                    "SEARCH b USING INDEX by_role (a=? AND role=?)",
+                    "SEARCH m USING COVERING INDEX in_scope (box=? AND a=?)",
+                    "SEARCH h USING INDEX sqlite_autoindex_compose_headers_1 (a=? AND entry=?)",
+                    "SEARCH e USING INDEX sqlite_autoindex_entries_1 (a=? AND id=?)",
+                ][..],
+            ),
+        ] {
+            let mut q = store.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let n = q.parameter_count();
+            let plan = q
+                .query_map(
+                    rusqlite::params_from_iter(["a", "1"].into_iter().take(n)),
+                    |r| r.get::<_, String>(3),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for part in uses {
+                assert!(plan.iter().any(|p| p == part), "{part}: {plan:#?}");
+            }
+            assert!(
+                !plan
+                    .iter()
+                    .any(|p| p.starts_with("SCAN") && p != "SCAN CONSTANT ROW"),
+                "{plan:#?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Steps on a repaired mailbox of so many messages, with 20 drafts and 40 copies of sent
+    /// mail: as it was, and now.
+    fn repaired(messages: i64) -> Result<(i32, i32)> {
+        let (_dir, store) = store(&format!("steps-{messages}"))?;
+        let a = "me@x.test";
+        store.db.execute_batch("BEGIN")?;
+        account(&store.db, a)?;
+        for sql in [
+            "INSERT INTO conversations SELECT ?1,?1||':m'||i,'t',i,'People',0 FROM k",
+            "INSERT INTO entries(a,id,conversation,author,date_ms,preview,unread,starred) SELECT ?1,?1||':m'||i,?1||':m'||i,'x',i,'',0,0 FROM k",
+            "INSERT INTO mail_signals SELECT ?1,?1||':m'||i,1 FROM k",
+            "INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,bcc) SELECT ?1,?1||':m'||i,'','[]','[]','','[]' FROM k",
+            "INSERT INTO memberships SELECT ?1,?1||':m'||i,?1||':i' FROM k",
+        ] {
+            store.db.execute(&format!("WITH RECURSIVE k(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM k WHERE i<?2) {sql}"), params![a, messages])?;
+        }
+        for i in 0..20 {
+            message(
+                &store.db,
+                a,
+                &format!("{a}:d{i}"),
+                i,
+                &["d"],
+                true,
+                Bcc::Read,
+            )?;
+        }
+        for i in 0..40 {
+            sent(&store.db, a, i, &["s"], Bcc::Read, false)?;
+        }
+        store.db.execute_batch("COMMIT")?;
+        let clock = std::time::Instant::now();
+        let (old, old_steps) = before(&store, a, 12)?;
+        let old_time = clock.elapsed();
+        let clock = std::time::Instant::now();
+        let (new, new_steps) = counted(&store, a, 12)?;
+        println!(
+            "{messages} messages: {old_steps} steps in {old_time:?} before, {new_steps} in {:?} now",
+            clock.elapsed()
+        );
+        assert!(old.is_empty() && new.is_empty());
+        Ok((old_steps, new_steps))
+    }
+
+    #[test]
+    fn repair_search_costs_the_same_in_a_large_mailbox() -> Result<()> {
+        let (old_small, small) = repaired(1_000)?;
+        let (old_large, large) = repaired(4_000)?;
+        assert!(small < 2_000 && large < 2_000, "{small}, {large}");
+        assert!(
+            old_small > 10_000 && old_large > 3 * old_small,
+            "it grew with the mailbox: {old_small}, {old_large}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "a measurement: run with --ignored --nocapture"]
+    fn repair_search_at_100_000_messages() -> Result<()> {
+        assert!(repaired(100_000)?.1 < 2_000);
+        Ok(())
+    }
+
+    #[test]
+    fn first_repair_runs_to_its_end() -> Result<()> {
+        let (_dir, mut store) = store("first")?;
+        let a = "a";
+        account(&store.db, a)?;
+        // The drafts are the oldest: they are left when every message has its evidence.
+        for i in 0..5 {
+            message(
+                &store.db,
+                a,
+                &format!("a:d{i}"),
+                i,
+                &["d", "d2"],
+                true,
+                Bcc::Unread,
+            )?;
+        }
+        for i in 0..96 {
+            message(
+                &store.db,
+                a,
+                &format!("a:m{i}"),
+                100 + i,
+                &["i"],
+                false,
+                if i % 3 == 0 {
+                    Bcc::Unread
+                } else {
+                    Bcc::NoHeaders
+                },
+            )?;
+        }
+        for i in 0..3 {
+            sent(&store.db, a, 300 + i, &["s"], Bcc::Read, i == 0)?;
+        }
+        let mut batches = vec![];
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let ids = store.repair_targets(a, 12)?;
+            assert_eq!(ids, before(&store, a, 12)?.0);
+            if ids.is_empty() {
+                break;
+            }
+            batches.push(ids.len());
+            for id in ids {
+                assert!(seen.insert(id.clone()), "{id} was asked for twice");
+                // The provider no longer has this one.
+                if id == "a:m50" {
+                    store.signals_unavailable(a, &id)?;
+                    continue;
+                }
+                let headers = s::MailHeaders {
+                    unsubscribe: None,
+                    unsubscribe_post: false,
+                    bcc: vec![],
+                    delivery_addresses: Default::default(),
+                    mid: format!("<{id}@x.test>"),
+                    refs: vec![],
+                    reply_to: vec![],
+                    subject: String::new(),
+                    signals: s::Signals {
+                        known: true,
+                        ..Default::default()
+                    },
+                    authenticated: None,
+                };
+                store.ingest_target(a, vec![s::Change::MailHeaders { entry: id, headers }])?;
+            }
+        }
+        assert_eq!(batches, [12, 12, 12, 12, 12, 12, 12, 12, 5]);
+        assert_eq!(seen.len(), 101);
+        assert_eq!(store.repair_pending(a)?, 0);
+        Ok(())
     }
 }
