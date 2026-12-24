@@ -824,7 +824,7 @@ impl Store {
     /// How many of a conversation's messages have text still to download (round 9: many, and
     /// the conversation's bodies come in one call).
     pub fn missing_in_conversation(&self, a: &str, c: &str) -> Result<usize> {
-        Ok(self.db.prepare_cached("SELECT count(DISTINCT p.entry) FROM parts p JOIN entries e ON e.a=p.a AND e.id=p.entry WHERE e.a=?1 AND e.conversation=?2 AND p.filename IS NULL AND p.downloadable AND p.original IS NULL")?.query_row([a, c], |r| r.get::<_, i64>(0))? as usize)
+        Ok(self.db.prepare_cached(MISSING_IN_CONVERSATION)?.query_row([a, c], |r| r.get::<_, i64>(0))? as usize)
     }
     pub fn conversation_for(&self, a: &str, entry: &str) -> Result<Option<String>> {
         Ok(self
@@ -834,6 +834,9 @@ impl Store {
             .optional()?)
     }
 }
+/// CROSS JOIN keeps the order: the conversation's messages, then their parts, not every part of the
+/// account.
+pub(crate) const MISSING_IN_CONVERSATION: &str = "SELECT count(DISTINCT p.entry) FROM entries e CROSS JOIN parts p ON p.a=e.a AND p.entry=e.id WHERE e.a=?1 AND e.conversation=?2 AND p.filename IS NULL AND p.downloadable AND p.original IS NULL";
 fn person(r: &rusqlite::Row<'_>) -> rusqlite::Result<Person> {
     Ok(Person {
         name: r.get(0)?,

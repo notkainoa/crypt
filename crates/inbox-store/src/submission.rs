@@ -922,6 +922,17 @@ pub fn mailbox_display(v: &str) -> String {
     }
     v.trim_matches('"').to_string()
 }
+const VISIBLE: &str = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
+/// Provider drafts, from the Drafts folders instead of every message (CROSS JOIN keeps the order).
+/// DISTINCT: one in two Drafts folders is one row. Equal dates by account and ID, so a limit always
+/// keeps the same ones.
+pub(crate) fn server_drafts_sql() -> String {
+    format!("SELECT DISTINCT e.a,e.id,e.conversation,c.title,e.preview,e.date_ms FROM collections b CROSS JOIN memberships m ON (m.box,m.a)=(b.id,b.a)
+            CROSS JOIN entries e ON (e.a,e.id)=(m.a,m.entry) JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
+            WHERE b.role='drafts' AND (?1 IS NULL OR b.a=?1) AND b.a IN({VISIBLE})
+            AND NOT EXISTS(SELECT 1 FROM draft_continues k WHERE k.a=e.a AND k.entry=e.id)
+            ORDER BY e.date_ms DESC,e.a,e.id LIMIT ?2")
+}
 impl Store {
     /// Drafts kept here that no mailbox's own count has: one saved on its server is counted there.
     pub fn local_draft_counts(&self) -> Result<std::collections::HashMap<String, usize>> {
@@ -938,11 +949,10 @@ impl Store {
     /// Local drafts and provider drafts, newest first, for one account or every visible one.
     pub fn draft_rows(&self, account: Option<&str>, limit: usize) -> Result<Vec<DraftRow>> {
         let mut out = vec![];
-        let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
         if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='compose_draft')", [], |r| r.get::<_, bool>(0))? {
             let saved = self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='draft_saved')", [], |r| r.get::<_, bool>(0))?;
             let sql = format!(
-                "SELECT d.data,{} FROM compose_draft d WHERE (?1 IS NULL OR d.a=?1) AND d.a IN({visible})",
+                "SELECT d.data,{} FROM compose_draft d WHERE (?1 IS NULL OR d.a=?1) AND d.a IN({VISIBLE})",
                 if saved { "coalesce((SELECT saved_ms FROM draft_saved s WHERE s.id=d.id),0)" } else { "0" }
             );
             for row in self.db.prepare(&sql)?.query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
@@ -964,10 +974,7 @@ impl Store {
                 });
             }
         }
-        let sql = format!("SELECT e.a,e.id,e.conversation,c.title,e.preview,e.date_ms FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-            WHERE (?1 IS NULL OR e.a=?1) AND e.a IN({visible}) AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts')
-            AND NOT EXISTS(SELECT 1 FROM draft_continues k WHERE k.a=e.a AND k.entry=e.id)
-            ORDER BY e.date_ms DESC LIMIT ?2");
+        let sql = server_drafts_sql();
         let rows = self
             .db
             .prepare(&sql)?
