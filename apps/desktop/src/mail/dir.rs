@@ -503,6 +503,12 @@ impl Dir {
         if a.info.kind == "google" { partial && (a.inventory.eta.is_some() || a.inventory.of_about.is_some_and(|all| all > a.inventory.messages)) } else { partial && a.info.kind != "synthetic" }
     }
 
+    /// An account of the person's own whose first download isn't over: never checked, or older
+    /// mail still to come.
+    pub fn downloading(a: &Account) -> bool {
+        a.info.kind != "synthetic" && (a.last_checked_ms.is_none() || matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial))
+    }
+
     /// Its counts are only of what's here so far: its first download is under way, or has begun
     /// and the server hasn't said yet how much there is.
     pub fn climbing(a: &Account) -> bool {

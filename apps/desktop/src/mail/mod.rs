@@ -5,6 +5,8 @@
 //! [`Mail::step`] (what the person did) or [`Mail::answer`] and [`Mail::notice`] (what the
 //! engine said); [`Mail::pump`] says which requests to send next. Nothing here waits.
 
+#[cfg(test)]
+mod first_inbox_tests;
 pub mod find;
 pub mod commands;
 pub mod dir;
@@ -105,6 +107,20 @@ const RELOAD_GAP: f64 = 0.5;
 /// How long an empty list gathers a first download's first rows before it reads them (first_gather),
 /// unless the download ends sooner.
 const FIRST_GATHER: f64 = 1.5;
+/// After a first download the engine still files its mail into Home's tabs, a few conversations at
+/// a time, so rows come and go: an empty list is Inbox zero only once nothing has changed for
+/// FIRST_QUIET, or FIRST_SETTLE after the download (triage may go on for minutes).
+const FIRST_QUIET: f64 = 1.5;
+const FIRST_SETTLE: f64 = 6.0;
+/// A download that's over, its mail still being filed: the revision last read, when it will have
+/// been quiet long enough, and when the wait is over whatever happens.
+#[derive(Clone, Copy, Debug)]
+struct FirstSettle {
+    revision: u64,
+    quiet: f64,
+    over: f64,
+}
+
 /// The most rows a refresh reloads before it replaces what's on screen; rows past it page in
 /// Seconds the cursor rests on a conversation before its preview fetches what isn't here.
 const PREVIEW_REST: f64 = 0.35;
@@ -3083,9 +3099,11 @@ pub struct Mail {
     /// has (once a run).
     first_wait: Option<f64>,
     gathered: bool,
-    /// An account whose first download just ended while the list here was still empty: the
-    /// list says it's syncing (not Inbox zero) until it has been read again.
+    /// The account whose first download runs, or whose mail came just now: an empty list says
+    /// it's syncing (not Inbox zero) until that's over (`first_pending`).
     first_coming: Option<String>,
+    /// Its download is over and its mail is being filed (None: the download still runs).
+    first_settle: Option<FirstSettle>,
     /// Messages a first download has brought so far: the rounds over, and the one running.
     first_count: (usize, usize),
     /// The list on screen landed while a first download ran: the next one keeps the cursor on
@@ -3412,6 +3430,7 @@ impl Mail {
             first_wait: None,
             gathered: false,
             first_coming: None,
+            first_settle: None,
             first_count: (0, 0),
             first_rows: false,
             last_reload: f64::NEG_INFINITY,
@@ -3564,7 +3583,7 @@ impl Mail {
     /// The unread count beside the band's place name: none for Sent and Drafts.
     pub fn band_unread(&self) -> usize {
         // A first inbox on its way: its count comes with its rows, in the same frame.
-        if self.list.total() == 0 && (self.first_coming.is_some() || (self.downloading() && self.inbox_here())) {
+        if self.list.total() == 0 && (self.first_pending().is_some() || (self.downloading() && self.inbox_here())) {
             return 0;
         }
         let scope = self.band_scope();
@@ -6795,12 +6814,16 @@ impl Mail {
             let done = if ended { self.first_count.0 + delta.added } else { self.first_count.0 };
             self.first_count = (done, if ended { 0 } else { delta.added });
         }
-        if ended && (first || delta.added > 0) && self.list.total() == 0 && self.inbox_here() {
+        // Mail a routine sync brought into an empty inbox: it says so until it's read, once.
+        if ended && !first && delta.added > 0 && self.first_coming.is_none() && self.list.total() == 0 && self.inbox_here() {
             self.first_coming = Some(account.to_owned());
-            self.schedule_reload();
-            self.reload_now();
+            self.first_settle = Some(FirstSettle { revision: self.latest, quiet: self.last_now, over: self.last_now });
+        }
+        if ended && (first || delta.added > 0) {
+            self.read_empty_now();
         }
         self.dir.set_sync(account, state, delta, now_ms());
+        self.follow_first();
         self.revs.dir += 1;
     }
 
@@ -6811,7 +6834,56 @@ impl Mail {
 
     /// An account of the person's own is in its first download.
     fn downloading(&self) -> bool {
-        self.dir.accounts.iter().any(|a| a.info.kind != "synthetic" && (a.last_checked_ms.is_none() || matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial)))
+        self.dir.accounts.iter().any(dir::Dir::downloading)
+    }
+
+    /// The account an empty inbox waits for: its first download runs, or its mail is being filed.
+    fn first_pending(&self) -> Option<&str> {
+        self.first_coming.as_deref().filter(|_| !self.first_lapsed())
+    }
+
+    /// The wait is long over, though no read has landed to say so (the list had rows, and nothing
+    /// changed since): an inbox emptied later is Inbox zero.
+    fn first_lapsed(&self) -> bool {
+        self.first_settle.is_some_and(|s| self.last_now >= s.over + FIRST_QUIET)
+    }
+
+    /// Follows a first download to its end. The directory says how far it is and the sync's own
+    /// notices when it stops, in either order: it's over when both do, and its mail is filed for a
+    /// moment after that (`land`).
+    fn follow_first(&mut self) {
+        if self.first_lapsed() {
+            self.first_coming = None;
+            self.first_settle = None;
+        }
+        if let Some(a) = self.dir.accounts.iter().find(|a| dir::Dir::downloading(a)) {
+            if self.first_coming.is_none() || self.first_settle.is_some() {
+                self.first_coming = Some(a.info.id.clone());
+                self.first_settle = None;
+            }
+            return;
+        }
+        if self.first_settle.is_some() {
+            return;
+        }
+        let Some(id) = &self.first_coming else { return };
+        match self.dir.account(id) {
+            // Removed: nothing of it is coming.
+            None => self.first_coming = None,
+            Some(a) if matches!(a.sync, SyncState::Syncing { .. }) => {}
+            Some(_) => {
+                self.first_settle = Some(FirstSettle { revision: self.latest, quiet: self.last_now + FIRST_QUIET, over: self.last_now + FIRST_SETTLE });
+                self.read_empty_now();
+            }
+        }
+    }
+
+    /// The empty inbox is read again at once.
+    fn read_empty_now(&mut self) {
+        if self.list.total() == 0 && self.inbox_here() {
+            self.schedule_reload();
+            self.reload_now();
+        }
     }
 
     /// The empty inbox gathering a first download's first rows: read as they came, they showed a
@@ -6829,8 +6901,7 @@ impl Mail {
         if self.list.total() != 0 || !self.inbox_here() {
             return None;
         }
-        let downloading = |a: &&inbox_api::Account| a.info.kind != "synthetic" && (a.last_checked_ms.is_none() || matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial));
-        let a = self.first_coming.as_deref().and_then(|id| self.dir.account(id)).or_else(|| self.dir.accounts.iter().find(downloading))?;
+        let a = self.first_pending().and_then(|id| self.dir.account(id)).or_else(|| self.dir.accounts.iter().find(|a| dir::Dir::downloading(a)))?;
         let (done, now) = self.first_count;
         Some(dir::syncing_so_far(dir::line_name(a), done + now))
     }
@@ -7028,6 +7099,7 @@ impl Mail {
                             _ => None,
                         };
                         self.dir.replace(page);
+                        self.follow_first();
                         self.revs.dir += 1;
                         // from:me and to:me in search are the person's own addresses (find.rs).
                         find::set_me(self.dir.accounts.iter().flat_map(|a| a.info.address.iter().cloned().chain(a.identities.iter().map(|i| i.address.clone()))).collect());
@@ -8653,9 +8725,22 @@ impl Mail {
         // between two reads): still the same first inbox.
         let first_download = downloading || (same_place && self.first_rows);
         self.first_rows = downloading;
-        // A read begun before the download ended, still empty, isn't the one that has its mail.
-        if list.total() > 0 || revision >= self.latest {
-            self.first_coming = None;
+        // The download is over: its mail has been filed once a read finds nothing new for a while
+        // (a read begun before its last change says nothing). Rows that come first don't end the
+        // wait: filing may move them on.
+        if let Some(settle) = &mut self.first_settle {
+            if revision > settle.revision {
+                settle.revision = revision;
+                settle.quiet = (now + FIRST_QUIET).min(settle.over);
+            }
+            if revision >= self.latest && now >= settle.quiet {
+                self.first_coming = None;
+                self.first_settle = None;
+            } else if list.total() == 0 {
+                // Read once more when it's been quiet long enough: that read has the last word.
+                let at = if now < settle.quiet { settle.quiet } else { now + RELOAD_GAP };
+                self.reload_due = Some(self.reload_due.map_or(at, |t| t.min(at)));
+            }
         }
         if list.total() > 0 {
             self.first_wait = None;
