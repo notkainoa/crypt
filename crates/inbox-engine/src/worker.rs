@@ -20,6 +20,7 @@ mod roles;
 mod drafts;
 mod live;
 mod pacing;
+mod reconnect;
 mod scheduling;
 mod submission;
 mod outfiles;
@@ -153,6 +154,8 @@ struct Watch {
     epoch: u64,
     due: Instant,
     attempt: u8,
+    /// Its failed tries, by whether anybody answered: how long to wait for the next.
+    tries: reconnect::Tries,
     /// When the current run of failures began (UTC ms).
     fail_since: Option<i64>,
     /// Sign-in needed because the person's own Google client refused ("clientInvalid"…).
@@ -1085,6 +1088,7 @@ impl Worker {
                 deep: false,
                 due: Instant::now(),
                 attempt: 0,
+                tries: Default::default(),
                 fail_since: None,
                 state: SyncState::Idle,
                 job: None,
@@ -4187,6 +4191,7 @@ impl Worker {
         });
         crate::log::ok_or_note("record sync outcome", self.store.note_sync_outcome(a, r.as_ref().err().map(ToString::to_string).as_deref()));
         let watched = self.watched(a);
+        let nobody = r.as_ref().is_err_and(|f| self.nobody_answered(a, f));
         let Some(w) = self.accounts.get_mut(a) else {
             return;
         };
@@ -4233,16 +4238,14 @@ impl Worker {
                 read::forget_pace(&self.meta, a);
                 // A connection lost after this round saved new mail (a long first download over
                 // a link that drops): the next try comes within 5 s and the backoff starts over.
-                // A round that saved nothing backs off as before.
                 let progressed = w.delta.added > 0;
                 if progressed {
                     w.attempt = 0;
                 }
+                let failed = reconnect::Failed { first: w.attempt == 0, nobody, saved: progressed, front: self.foreground || watched, poll: self.poll, chance: reconnect::chance(a) };
+                let delay = w.tries.failed(&failed, Instant::now());
                 w.attempt = w.attempt.saturating_add(1);
                 w.fail_since.get_or_insert(submission::now());
-                let delay = (self.poll * 2u32.pow(u32::from(w.attempt.min(8))))
-                    .min(Duration::from_secs(300));
-                let delay = if progressed { delay.min(Duration::from_secs(5)) } else { delay };
                 // A send waiting: at most 30 s between tries for as long as it waits (a long outage
                 // too: it goes within 30 s of the server's return, not on the sync backoff).
                 let sending = self.store.next_hold(a).ok().flatten().is_some();

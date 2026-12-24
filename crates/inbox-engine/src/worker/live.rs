@@ -49,8 +49,9 @@ impl Worker {
     /// last FRESH_FOR has a quick look for new mail, at most one under way per account, and an
     /// IMAP inbox's IDLE is set up again if it went (a sleep, a network change). Gmail: the
     /// history since the last look (one history.list); IMAP: the inbox's UIDs above the last
-    /// known one on a connection of its own. No backoff is cleared (CheckNow does that), and an
-    /// account cooling down, failing or signed out waits for its own next try.
+    /// known one on a connection of its own. No backoff is cleared (CheckNow does that). An account
+    /// whose server didn't answer is tried now (reconnect.rs: not again within a few seconds); one
+    /// cooling down, refused or signed out waits for its own next try.
     pub(super) fn freshen(&mut self, why: &str) {
         if !self.auto || self.path == NetworkPath::Offline {
             return;
@@ -59,6 +60,18 @@ impl Worker {
         let mut looked = Vec::new();
         for a in self.accounts.keys().cloned().collect::<Vec<_>>() {
             let Some(w) = self.accounts.get(&a) else { continue };
+            let asked_to_wait = !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero();
+            if let SyncState::Retry { cause, .. } = &w.state
+                && w.job.is_none()
+                && !asked_to_wait
+                && self.nobody_answered(&a, cause)
+            {
+                if let Some(w) = self.accounts.get_mut(&a) {
+                    w.due = w.tries.forward(w.due, Instant::now());
+                }
+                looked.push(format!("{a} tries again"));
+                continue;
+            }
             let skip = if !matches!(w.state, SyncState::Idle | SyncState::Syncing { .. }) {
                 Some("not syncing")
             } else if now - w.fresh_ms < FRESH_FOR {
@@ -67,7 +80,7 @@ impl Worker {
                 Some("looking")
             } else if w.writing {
                 Some("writing")
-            } else if !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero() {
+            } else if asked_to_wait {
                 Some("cooling down")
             } else {
                 None

@@ -231,6 +231,29 @@ enum QueryMode {
     MessageId,
 }
 
+/// The sign-ins (server and user, small letters) sent and not answered: the connection went, or
+/// nothing came.
+static UNANSWERED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>> =
+    std::sync::LazyLock::new(Default::default);
+fn sign_in_key(host: &str, user: &str) -> (String, String) {
+    (host.trim_end_matches('.').to_ascii_lowercase(), user.to_ascii_lowercase())
+}
+/// Noted before it is sent, so that one given up on counts as unanswered.
+fn signing_in(c: &Config, unanswered: bool) {
+    let mut all = UNANSWERED.lock().unwrap_or_else(|p| p.into_inner());
+    let key = sign_in_key(&c.host, &c.user);
+    if unanswered {
+        all.insert(key);
+    } else {
+        all.remove(&key);
+    }
+}
+/// Whether the last connection made for this user sent its sign-in and heard nothing back. A server
+/// can treat a wrong password like that, so it isn't the same as one that can't be reached.
+pub fn sign_in_unanswered(host: &str, user: &str) -> bool {
+    UNANSWERED.lock().unwrap_or_else(|p| p.into_inner()).contains(&sign_in_key(host, user))
+}
+
 pub(crate) struct Wire {
     stream: Stream,
     client: Client,
@@ -754,6 +777,7 @@ impl Wire {
         }
     }
     async fn open(c: &Config, password: &str, preview: bool, connected: &std::sync::atomic::AtomicBool) -> Result<(Self, Vec<String>)> {
+        signing_in(c, false);
         let address = if c.host.eq_ignore_ascii_case("localhost") {
             "127.0.0.1"
         } else {
@@ -841,7 +865,10 @@ impl Wire {
         };
         // Round 12: an OAuth account (Microsoft) signs in with its access token, SASL XOAUTH2.
         if c.xoauth2 {
-            w.xoauth2(&c.user, password).await?;
+            signing_in(c, true);
+            let signed_in = w.xoauth2(&c.user, password).await;
+            signing_in(c, matches!(signed_in, Err(Error::Offline)));
+            signed_in?;
             let caps = w.capabilities().await?;
             return Ok((w, caps));
         }
@@ -854,7 +881,10 @@ impl Wire {
         }
         let login = CommandBody::login(c.user.clone(), password.to_owned())
             .map_err(|_| Error::Authorization)?;
-        let login_reply = w.command(login).await.map_err(|e| {
+        signing_in(c, true);
+        let login_reply = w.command(login).await;
+        signing_in(c, matches!(login_reply, Err(Error::Offline)));
+        let login_reply = login_reply.map_err(|e| {
             if matches!(e, Error::Refused) {
                 Error::Authorization
             } else {
@@ -1708,6 +1738,77 @@ mod gmail_tests {
             );
 
             server.await.map_err(|e| format!("join: {e}"))?.map_err(|e| format!("server: {e}"))?;
+            Ok(())
+        })
+    }
+
+    /// A connection that goes as the password is sent isn't taken for a server that can't be
+    /// reached: some servers answer a wrong password like that.
+    #[test]
+    fn a_sign_in_that_nobody_answers_is_told_from_a_server_that_is_away()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+            let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])?.self_signed(&key)?;
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der())?)?;
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            // Each connection's end: before a word, before the sign-in, at it, or an answer to it.
+            let ends = ["at once", "before", "at it", "at once", "at it", "refused", "at it", "taken"];
+            let server = tokio::spawn(async move {
+                for end in ends {
+                    let Ok((socket, _)) = listener.accept().await else { return };
+                    if end == "at once" {
+                        continue;
+                    }
+                    let Ok(tls) = acceptor.accept(socket).await else { continue };
+                    let mut stream = BufReader::new(tls);
+                    let _hello = stream.get_mut().write_all(b"* OK ready\r\n").await;
+                    let mut line = String::new();
+                    while matches!(stream.read_line(&mut line).await, Ok(n) if n > 0) {
+                        let tag = line.split_whitespace().next().unwrap_or("*").to_owned();
+                        let login = line.to_ascii_uppercase().contains(" LOGIN ");
+                        line.clear();
+                        let reply = match (login, end) {
+                            (false, "before") | (true, "at it") => break,
+                            (false, _) => format!("* CAPABILITY IMAP4rev1\r\n{tag} OK done\r\n"),
+                            (true, "refused") => format!("{tag} NO wrong\r\n"),
+                            (true, _) => format!("{tag} OK [CAPABILITY IMAP4rev1] done\r\n"),
+                        };
+                        let _sent = stream.get_mut().write_all(reply.as_bytes()).await;
+                        let _sent = stream.get_mut().flush().await;
+                    }
+                }
+            });
+            let config = Config {
+                name: "unanswered".into(),
+                host: "127.0.0.1".into(),
+                port,
+                tls: crate::Tls::Implicit,
+                user: "Unanswered@mail.test".into(),
+                test_ca: None,
+                fixture: false,
+                xoauth2: false,
+                writes: false,
+                at: vec![],
+            };
+            for end in ends {
+                let got = Wire::connect(&config, "made-up", false).await.map(|_| ());
+                match end {
+                    "taken" => assert!(got.is_ok(), "{end}: {got:?}"),
+                    "refused" => assert!(matches!(got, Err(Error::Authorization)), "{end}: {got:?}"),
+                    _ => assert!(matches!(got, Err(Error::Offline)), "{end}: {got:?}"),
+                }
+                assert_eq!(sign_in_unanswered("127.0.0.1", "unanswered@mail.test"), end == "at it", "{end}");
+            }
+            assert!(!sign_in_unanswered("127.0.0.1", "somebody-else@mail.test"));
+            server.await?;
             Ok(())
         })
     }

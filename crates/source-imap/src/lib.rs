@@ -9,6 +9,7 @@ pub use mime::calendar_parts;
 pub mod secrets;
 pub mod smtp;
 mod wire;
+pub use wire::sign_in_unanswered;
 tokio::task_local! { pub static INVENTORY_READ: Option<std::sync::Arc<dyn s::download::Download>>; }
 tokio::task_local! { pub static HISTORY: std::sync::Arc<s::download::Progress>; }
 fn stage(name: &'static str, position: Option<(usize, usize)>) {
