@@ -1,20 +1,21 @@
-//! How long to wait after a round that failed. Where nobody answered (no network on the way, a
-//! server that is down, a dropped connection) a try costs next to nothing and the person is without
-//! mail, so the next comes soon. A server that answered and refused is asked less and less often.
+//! How long to wait after a round that failed, or a listening connection (IDLE) that went. Where
+//! nobody answered (no network on the way, a server that is down, a dropped connection) a try costs
+//! next to nothing and the person is without mail, so the next comes soon. A server that answered
+//! and refused is asked less and less often.
 use super::*;
 use std::hash::BuildHasher as _;
 
 /// The first wait where nobody answered; each one after is twice as long.
 const FIRST: Duration = Duration::from_secs(3);
 /// The longest one while somebody looks at the window, and while nobody does (then a server that
-/// is away is asked no more often than one that answers: once a minute).
+/// is away is asked hardly more often than one that answers: once a minute).
 const LONGEST_FRONT: Duration = Duration::from_secs(30);
 const LONGEST_BEHIND: Duration = Duration::from_secs(60);
 /// The window coming forward is a reason to try at once, but never sooner than this after the last
 /// try ended: going back and forth between windows asks no more of a server.
 const BETWEEN: Duration = Duration::from_secs(5);
 
-/// An account's failed tries since it last synced.
+/// An account's failed tries since it last synced, and its lost listening connections.
 #[derive(Default)]
 pub(super) struct Tries {
     /// In a row where nobody answered.
@@ -23,6 +24,9 @@ pub(super) struct Tries {
     refused: u8,
     /// When the last one ended.
     ended: Option<Instant>,
+    /// Listening connections lost one soon after another, and when the last one went.
+    lost: u8,
+    lost_at: Option<Instant>,
 }
 /// A round that failed.
 pub(super) struct Failed {
@@ -42,7 +46,8 @@ impl Tries {
     /// Counts the failure, and says how long to wait for the next try.
     pub fn failed(&mut self, f: &Failed, now: Instant) -> Duration {
         if f.first {
-            *self = Self::default();
+            self.unanswered = 0;
+            self.refused = 0;
         }
         self.ended = Some(now);
         if f.nobody {
@@ -61,6 +66,21 @@ impl Tries {
         } else {
             wait
         }
+    }
+    /// The listening connection went, and nobody hears of new mail until the next round has looked
+    /// and listens again: how long until that. `usual` is the wait without one. At once, spread
+    /// over a second by chance; where it keeps going within two minutes, later each time and then
+    /// as usual, so that a server that drops every connection is asked a few times more in all.
+    pub fn lost(&mut self, usual: Duration, chance: u64, now: Instant) -> Duration {
+        let again = self.lost_at.is_some_and(|t| now.saturating_duration_since(t) < LONGEST_BEHIND * 2);
+        self.lost = if again { self.lost.saturating_add(1) } else { 1 };
+        self.lost_at = Some(now);
+        let wait = match self.lost {
+            1 => Duration::from_millis(chance % 1000),
+            n @ 2..=6 => unanswered(n - 1, false, chance),
+            _ => usual,
+        };
+        wait.min(usual)
     }
     /// The window came forward while the next try waits until `due`: when it comes instead.
     pub fn forward(&self, due: Instant, now: Instant) -> Instant {
@@ -191,6 +211,37 @@ mod tests {
     fn a_short_poll_keeps_its_short_wait() {
         let f = Failed { poll: Duration::from_millis(20), ..gone(true, true, 0) };
         assert_eq!(Tries::default().failed(&f, Instant::now()), Duration::from_millis(40));
+    }
+    #[test]
+    fn a_lost_listener_comes_back_at_once_but_not_over_and_over() {
+        // An hour of a server that drops every listening connection after 4 s: the rounds there are.
+        let rounds = |wait: &mut dyn FnMut(Instant) -> Duration| {
+            let start = Instant::now();
+            let (mut at, mut rounds) = (Duration::ZERO, 0);
+            while at < s(3600) {
+                at += wait(start + at) + s(4);
+                rounds += 1;
+            }
+            rounds
+        };
+        for usual in [s(15), s(60)] {
+            for chance in [0, 999, 1000] {
+                let mut tries = Tries::default();
+                assert!(tries.lost(usual, chance, Instant::now()) < s(1));
+                let mut tries = Tries::default();
+                let now = rounds(&mut |at| tries.lost(usual, chance, at));
+                let before = rounds(&mut |_| usual);
+                assert!(now > before && now <= before + 6, "{now} rounds, {before} before");
+            }
+        }
+        // One that went after it had listened for a while: at once again. A round that fails
+        // meanwhile doesn't make the next loss the first.
+        let start = Instant::now();
+        let mut tries = Tries::default();
+        tries.lost(POLL, 0, start);
+        assert_eq!(tries.lost(POLL, 0, start + s(120)), Duration::ZERO);
+        tries.failed(&gone(true, true, 0), start + s(121));
+        assert_eq!(tries.lost(POLL, 0, start + s(130)), FIRST);
     }
     #[test]
     fn coming_forward_tries_now_but_not_over_and_over() {

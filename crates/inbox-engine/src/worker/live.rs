@@ -188,14 +188,17 @@ impl Worker {
             }
             // The next successful round tries IDLE again; polling covers the gap.
             // While foreground, shorten the next poll to the non-idling interval at once.
-            Err(_) => {
+            // Where the connection only went, that round comes now (reconnect.rs).
+            Err(f) => {
+                let nobody = self.nobody_answered(&a, &f);
                 let watched = self.watched(&a);
                 let gmail = self.google_clients.contains_key(&a);
                 if let Some(w) = self.accounts.get_mut(&a)
                     && w.job.is_none()
                     && w.state == SyncState::Idle
                 {
-                    let next = Instant::now() + interval(self.poll, self.foreground || watched, false, gmail);
+                    let usual = interval(self.poll, self.foreground || watched, false, gmail);
+                    let next = Instant::now() + if nobody { w.tries.lost(usual, reconnect::chance(&a), Instant::now()) } else { usual };
                     if next < w.due {
                         w.due = next;
                     }
