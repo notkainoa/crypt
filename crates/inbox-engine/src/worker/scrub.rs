@@ -1,10 +1,11 @@
 //! A slow scrub at idle: one table a quiet minute checked by SQLite (quick_check of that table
 //! and its indexes, on its own read-only connection, off the worker), every table in turn, so a
-//! damaged page nobody reads is found before something needs it. Reported as
+//! damaged page nobody reads is found before something needs it; then a day's rest. Reported as
 //! DirectoryPage.damaged, with the check marker for the next start. Not in Low Power Mode or on
 //! battery below half, where the system says so (pmset on the Mac, the platform's power state on
 //! Windows and Linux).
 use super::*;
+use std::time::SystemTime;
 
 struct Scrub {
     tables: Vec<String>,
@@ -13,9 +14,13 @@ struct Scrub {
     running: bool,
     power: Option<(Instant, bool)>,
     passes: u32,
+    /// When the last pass came to its end.
+    ended: Option<SystemTime>,
 }
-static SCRUB: std::sync::Mutex<Scrub> = std::sync::Mutex::new(Scrub { tables: vec![], at: 0, last: None, running: false, power: None, passes: 0 });
+static SCRUB: std::sync::Mutex<Scrub> = std::sync::Mutex::new(Scrub { tables: vec![], at: 0, last: None, running: false, power: None, passes: 0, ended: None });
 const EVERY: Duration = Duration::from_secs(60);
+/// From the end of a pass to the next one.
+const REST: Duration = Duration::from_secs(86_400);
 /// Messages with facts may be left without their authenticated domain; one fill at a time.
 static AUTH_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -40,6 +45,39 @@ fn power_ok(s: &mut Scrub) -> bool {
     };
     s.power = Some((Instant::now(), ok));
     ok
+}
+impl Scrub {
+    /// Every table was checked less than a day ago. By the wall clock, which goes on while the
+    /// computer sleeps (Instant stands still on the Mac and Linux: a laptop would rest for days).
+    /// A clock set back to before the pass ended means nothing is known: not resting.
+    fn resting(&self, wall: SystemTime) -> bool {
+        self.at >= self.tables.len() && self.ended.is_some_and(|t| wall.duration_since(t).is_ok_and(|e| e < REST))
+    }
+    /// The table to check now, if any: one a minute, in order, and a rest after the last. A test
+    /// (`test`) waits for neither.
+    fn next(&mut self, now: Instant, wall: SystemTime, test: bool, power: impl FnOnce(&mut Self) -> bool, tables: impl FnOnce() -> Result<Vec<String>>) -> Option<String> {
+        if !test && (self.last.is_some_and(|t| now.saturating_duration_since(t) < EVERY) || self.resting(wall)) {
+            return None;
+        }
+        self.last = Some(now);
+        if !power(self) {
+            return None;
+        }
+        if self.at >= self.tables.len() {
+            let t = tables().ok()?;
+            if !self.tables.is_empty() {
+                self.passes += 1;
+            }
+            self.tables = t;
+            self.at = 0;
+        }
+        let table = self.tables.get(self.at).cloned()?;
+        self.at += 1;
+        if self.at >= self.tables.len() {
+            self.ended = Some(wall);
+        }
+        Some(table)
+    }
 }
 impl Worker {
     /// After Ready, once a day at most: SQLite's quick check over the whole file, off the
@@ -145,30 +183,11 @@ impl Worker {
         self.auth_fill();
         let test = self.fixture && inbox_source::lab_var_os!("INBOX_TEST_SCRUB_NOW").is_some();
         let mut s = SCRUB.lock().unwrap_or_else(|p| p.into_inner());
-        if s.running || (!test && s.last.is_some_and(|t| t.elapsed() < EVERY)) || self.accounts.values().any(|w| w.job.is_some()) || crate::api::DAMAGED.load(std::sync::atomic::Ordering::Relaxed) {
+        if s.running || self.accounts.values().any(|w| w.job.is_some()) || crate::api::DAMAGED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        s.last = Some(Instant::now());
-        if !power_ok(&mut s) {
-            return;
-        }
-        if s.at >= s.tables.len() {
-            match self.store.scrub_tables() {
-                Ok(t) => {
-                    if !s.tables.is_empty() {
-                        s.passes += 1;
-                    }
-                    s.tables = t;
-                    s.at = 0;
-                }
-                Err(e) => {
-                    let _noted = Fault::from(e); // the conversion notes a full disk or damage, all that is wanted here
-                    return;
-                }
-            }
-        }
-        let Some(table) = s.tables.get(s.at).cloned() else { return };
-        s.at += 1;
+        // The conversion to a Fault notes a full disk or damage, all that is wanted of an error here.
+        let Some(table) = s.next(Instant::now(), SystemTime::now(), test, power_ok, || self.store.scrub_tables().map_err(Fault::from)) else { return };
         s.running = true;
         let dir = self.dir.clone();
         self.jobs.spawn(async move {
@@ -183,5 +202,160 @@ impl Worker {
             crate::api::note_damage();
             crate::log::ok_or_note("change not announced", self.changed(vec![], vec![], true, false, false, false));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use inbox_store::{Store, salvage::check_table};
+    use std::path::PathBuf;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    struct Profile(PathBuf);
+    impl Profile {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            Self(std::env::temp_dir().join(format!("inbox-engine-scrub-{name}-{}-{stamp}", std::process::id())))
+        }
+    }
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fresh() -> Scrub {
+        Scrub { tables: vec![], at: 0, last: None, running: false, power: None, passes: 0, ended: None }
+    }
+    /// A made-up computer: its two clocks, and what the scrub asked of it.
+    struct Desk {
+        now: Instant,
+        wall: SystemTime,
+        tables: Vec<String>,
+        plugged: bool,
+        power_asked: usize,
+    }
+    impl Desk {
+        fn new(tables: &[&str]) -> Self {
+            // Far from the clocks' beginnings, so a test may set the wall clock back.
+            Self { now: Instant::now(), wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000), tables: tables.iter().map(|t| (*t).to_owned()).collect(), plugged: true, power_asked: 0 }
+        }
+        /// Awake and quiet for this long.
+        fn pass(&mut self, d: Duration) {
+            self.now += d;
+            self.wall += d;
+        }
+        fn turn(&mut self, s: &mut Scrub, test: bool) -> Option<String> {
+            let (tables, plugged, asked) = (self.tables.clone(), self.plugged, &mut self.power_asked);
+            s.next(self.now, self.wall, test, |_| { *asked += 1; plugged }, || Ok(tables))
+        }
+        /// A turn each quiet minute: the tables checked.
+        fn quiet(&mut self, s: &mut Scrub, minutes: usize) -> Vec<String> {
+            let mut seen = vec![];
+            for _ in 0..minutes {
+                seen.extend(self.turn(s, false));
+                self.pass(MINUTE);
+            }
+            seen
+        }
+    }
+
+    #[test]
+    fn a_quiet_day_checks_each_table_once() {
+        let dir = Profile::new("day");
+        let mut store = Store::create(&dir.0, None, true).expect("create");
+        // As the worker sets a profile up, so these are the tables a real one has.
+        crate::worker::damage::setup(&store).expect("setup");
+        store.enable_projection(0).expect("projection");
+        let tables = store.scrub_tables().expect("tables");
+        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
+
+        // As it was: no pass is remembered, so the next begins at once.
+        let (mut desk, mut s, mut before) = (Desk::new(&names), fresh(), 0);
+        for _ in 0..24 * 60 {
+            s.ended = None;
+            before += desk.quiet(&mut s, 1).len();
+        }
+        let power_before = desk.power_asked;
+
+        let (mut desk, mut s) = (Desk::new(&names), fresh());
+        let checked = desk.quiet(&mut s, 24 * 60);
+        println!("24 quiet hours, {} tables: {before} checks before, {} after; power asked {power_before} times before, {} after", tables.len(), checked.len(), desk.power_asked);
+        assert_eq!(before, 24 * 60);
+        assert_eq!(checked, tables, "every table once, in order");
+        assert_eq!(desk.power_asked, tables.len(), "a rest doesn't ask about power");
+        for t in &checked {
+            assert!(check_table(&dir.0, t).expect("check"), "{t}");
+        }
+    }
+
+    #[test]
+    fn the_next_pass_begins_a_day_after_the_last_ended() {
+        let (mut desk, mut s) = (Desk::new(&["a", "b", "c"]), fresh());
+        assert_eq!(desk.quiet(&mut s, 3), ["a", "b", "c"]);
+        // The clock stands a minute after "c". A table made meanwhile is in the next pass.
+        desk.tables.push("d".into());
+        assert!(desk.quiet(&mut s, 24 * 60 - 1).is_empty());
+        assert_eq!(desk.quiet(&mut s, 24 * 60), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn an_interrupted_pass_goes_on_where_it_was() {
+        let (mut desk, mut s) = (Desk::new(&["a", "b", "c", "d"]), fresh());
+        assert_eq!(desk.quiet(&mut s, 2), ["a", "b"]);
+        // Someone at work for two days: no turns at all.
+        desk.pass(48 * HOUR);
+        assert_eq!(desk.quiet(&mut s, 1), ["c"]);
+        // On a low battery: turns, but no checks, and no place lost.
+        desk.plugged = false;
+        assert!(desk.quiet(&mut s, 30 * 60).is_empty());
+        desk.plugged = true;
+        assert_eq!(desk.quiet(&mut s, 60), ["d"]);
+    }
+
+    #[test]
+    fn neither_sleep_nor_a_changed_clock_stops_the_scrub() {
+        let ended = || {
+            let (mut desk, mut s) = (Desk::new(&["a", "b"]), fresh());
+            assert_eq!(desk.quiet(&mut s, 2), ["a", "b"]);
+            (desk, s)
+        };
+        // Asleep for a day: only the wall clock went on.
+        let (mut desk, mut s) = ended();
+        desk.wall += 24 * HOUR;
+        assert_eq!(desk.quiet(&mut s, 10), ["a", "b"]);
+        // Set back a year, to before the pass ended: checked again at once, then a day's rest.
+        let (mut desk, mut s) = ended();
+        desk.wall -= 365 * 24 * HOUR;
+        assert_eq!(desk.quiet(&mut s, 24 * 60), ["a", "b"]);
+        assert_eq!(desk.quiet(&mut s, 60), ["a", "b"]);
+        // Set back within the rest: longer by as much, never more than a day from the change.
+        let (mut desk, mut s) = ended();
+        desk.pass(20 * HOUR);
+        assert!(desk.turn(&mut s, false).is_none());
+        desk.wall -= 20 * HOUR;
+        assert!(desk.quiet(&mut s, 23 * 60).is_empty());
+        assert_eq!(desk.quiet(&mut s, 2 * 60), ["a", "b"]);
+        // Set a year ahead and, after a pass there, right again.
+        let (mut desk, mut s) = ended();
+        desk.wall += 365 * 24 * HOUR;
+        assert_eq!(desk.quiet(&mut s, 60), ["a", "b"]);
+        desk.wall -= 365 * 24 * HOUR;
+        assert_eq!(desk.quiet(&mut s, 60), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_failed_list_of_tables_is_asked_again_and_a_test_waits_for_nothing() {
+        let (mut desk, mut s) = (Desk::new(&["a", "b"]), fresh());
+        assert!(s.next(desk.now, desk.wall, false, |_| true, || Err(Fault::Storage)).is_none());
+        desk.pass(MINUTE);
+        assert_eq!(desk.quiet(&mut s, 60), ["a", "b"]);
+        // INBOX_TEST_SCRUB_NOW: no minute between, no rest.
+        let seen: Vec<String> = (0..4).filter_map(|_| desk.turn(&mut s, true)).collect();
+        assert_eq!(seen, ["a", "b", "a", "b"]);
     }
 }
