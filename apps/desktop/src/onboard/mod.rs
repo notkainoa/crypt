@@ -123,6 +123,21 @@ pub enum Stage {
     Other,
 }
 
+/// The first run's own window: the column and its margins with nothing beside it, and taller for
+/// the steps with more on them.
+pub const WINDOW: (f32, f32) = (520.0, 520.0);
+pub const TALL: (f32, f32) = (520.0, 740.0);
+
+impl Stage {
+    /// The window this step asks for.
+    pub fn window(self) -> (f32, f32) {
+        match self {
+            Stage::OwnClient | Stage::Other => TALL,
+            Stage::Welcome | Stage::GmailWhy | Stage::GmailMake | Stage::GmailUnavailable | Stage::WorkspaceAdmin | Stage::OwnBrowser | Stage::MicrosoftWhy | Stage::Browser | Stage::OutlookImapOff | Stage::WorkLater => WINDOW,
+        }
+    }
+}
+
 /// The app password's field and its check, as the Connect button and the field show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
@@ -207,6 +222,9 @@ pub struct Onboard {
     /// `none()`), or the last step's Connected still showing (`connected_at`). Kept by
     /// `onboard_tick`; a scene sets it.
     pub shown: bool,
+    /// The launch found no account on disk (`native::first_run`): the page stands from the first
+    /// frame, before the engine's directory says the same, so the app's frame never flashes first.
+    pub expected: bool,
     /// A scene's still: the tick leaves everything as the scene set it (no routing, no mirroring
     /// of the form, no fill, no hand-off).
     pub scene: bool,
@@ -273,6 +291,7 @@ impl Default for Onboard {
     fn default() -> Self {
         Onboard {
             shown: false,
+            expected: false,
             scene: false,
             stage: Stage::Welcome,
             address: String::new(),
@@ -573,7 +592,7 @@ impl App {
     /// 1. The hand-off, once the inbox has arrived (`arrived_at`): `dock_in` at DOCK_AFTER,
     ///    `arriving` off at COACH_AFTER (app.rs's coach waits for `coach_may`); wake for the next.
     /// 2. Nothing else for a scene.
-    /// 3. `shown` follows `self.mail.directory().none() || connected_at.is_some()`; turned on, the
+    /// 3. `shown` follows `expected || self.mail.directory().none() || connected_at.is_some()`; turned on, the
     ///    stage is Welcome.
     /// 4. Nothing more while not shown.
     /// 5. The intro's beats by the clock from when the page first showed (NAME_AT, LINES_AT), as
@@ -635,11 +654,20 @@ impl App {
         // the last step's Connected until the inbox arrives. An add answer and Connected keep
         // only pages already showing: a second account added from Settings later never brings
         // the first run back.
-        let shown = self.onboard.arrived_at.is_none() && (self.mail.directory().none() || (self.onboard.shown && (self.accounts.added.is_some() || self.onboard.connected_at.is_some())));
-        if shown != self.onboard.shown {
+        let ready = self.mail.directory().ready || self.fault.is_some();
+        let settled = ready && std::mem::take(&mut self.onboard.expected);
+        let shown = self.onboard.arrived_at.is_none() && (self.onboard.expected || self.mail.directory().none() || (self.onboard.shown && (self.accounts.added.is_some() || self.onboard.connected_at.is_some())));
+        // `settled`: the page a launch expected is confirmed; the keys go to its field now.
+        if shown != self.onboard.shown || settled {
             self.onboard.shown = shown;
             if shown {
                 self.onboard.stage = Stage::Welcome;
+                // The last account was removed in Settings: the first run is all there is now, so
+                // its steps take Settings' place, as they do at launch.
+                if *self.mail.overlay() == crate::mail::Overlay::Settings {
+                    self.send(crate::mail::Event::CloseOverlay, tx);
+                    self.send(crate::mail::Event::AddAccount, tx);
+                }
                 focus_page(&self.onboard, &self.accounts.form, &self.accounts, tx);
             }
             self.accounts.revision += 1;
@@ -904,7 +932,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> Option<El> {
         Stage::OutlookImapOff => outlook::imap_off(k, &v),
         Stage::WorkLater => outlook::work_later(k, &v),
     };
-    Some(kit::page(s, k, chrome, &v, card))
+    Some(kit::page(k, chrome, &v, card))
 }
 
 /// The first download's numbers for the inbox's band: every account still on its first download
@@ -931,4 +959,43 @@ pub fn backfill(s: &App) -> Option<Sync> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_step_asks_for_a_window_the_app_allows_and_its_column_fits() {
+        let min = crate::native::MIN_SIZE;
+        for stage in [
+            Stage::Welcome,
+            Stage::Other,
+            Stage::GmailWhy,
+            Stage::GmailMake,
+            Stage::GmailUnavailable,
+            Stage::WorkspaceAdmin,
+            Stage::OwnClient,
+            Stage::OwnBrowser,
+            Stage::MicrosoftWhy,
+            Stage::Browser,
+            Stage::OutlookImapOff,
+            Stage::WorkLater,
+        ] {
+            let (width, height) = stage.window();
+            // A size under the minimum would be clamped, and never match the one asked for.
+            assert!(width >= min.0 && height >= min.1, "{stage:?} asks for {width}x{height}");
+            // One width, so only the height moves between steps.
+            assert_eq!(width, WINDOW.0, "{stage:?}");
+            let chrome = Chrome { lights: 0.0, trailing: 0.0, width, height, side: 0.0 };
+            assert_eq!(kit::column_width(chrome), kit::COLUMN, "{stage:?} squeezes its column");
+        }
+    }
+
+    #[test]
+    fn the_column_starts_at_one_height_in_every_step() {
+        let top = |(width, height)| kit::page_top(Chrome { lights: 0.0, trailing: 0.0, width, height, side: 0.0 });
+        assert_eq!(top(WINDOW), top(TALL));
+        assert!(top((1400.0, 900.0)) > top(TALL), "a window made taller by hand sets it lower");
+    }
 }

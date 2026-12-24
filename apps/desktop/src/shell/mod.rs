@@ -182,11 +182,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     theme::frame::set_window_width(viewport_width);
     // The docked sidebar's room comes off the window's (sidebar::docked): what's beside it is
     // laid out as a window that much narrower.
-    let side = crate::parts::sidebar::shown_width(mail).round();
+    // The first run has the window to itself: no sidebar and no Ask beside it, whatever they were
+    // left at (both come back as they were with the inbox).
+    let alone = s.onboard.shown;
+    let docked = crate::parts::sidebar::docked(mail) && !alone;
+    let side = if alone { 0.0 } else { crate::parts::sidebar::shown_width(mail).round() };
     let avail_width = (viewport_width - side).max(0.0);
     // Trailing unified-ai-sidebar plumbing (`s.mail.unified_chat.open` & smooth slide-over glide).
     let unified_slide_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
-    let unified_visible = s.mail.unified_chat.open || unified_slide_t > 0.001;
+    let unified_visible = !alone && (s.mail.unified_chat.open || unified_slide_t > 0.001);
     let trailing_layout = trailing_sidebar_layout(avail_width, unified_visible, s.mail.unified_chat.width_pt);
     let unified_shown_w = if trailing_layout.docked { (trailing_layout.sidebar_w * unified_slide_t).round() } else { 0.0 };
     let width = if trailing_layout.docked { (avail_width - unified_shown_w).max(0.0) } else { avail_width };
@@ -238,7 +242,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         (theme::depth::outer_gutter() + (theme::frame::dot_x() - theme::frame::target() / 2.0))
             .max(if top < 20.0 { zen::window_lights_x(lights) } else { 0.0 })
     };
-    let body = if crate::parts::sidebar::docked(mail) {
+    let body = if docked {
         // What the band said of the mail, in the sidebar while the band is gone.
         let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b))).collect() } else { Vec::new() };
         // The sidebar rides the slot's end, so it comes in from the window's edge as the slot opens.
@@ -297,7 +301,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         ));
     }
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
-    crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
+    if !alone {
+        crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
+    }
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
         settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, s.settings_section, &s.settings_search, chrome.width, chrome.height, &mut layer, &s.agents);

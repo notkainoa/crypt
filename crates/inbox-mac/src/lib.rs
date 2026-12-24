@@ -68,6 +68,20 @@ pub fn resize_main_window(w: f64, h: f64) {
     let _ = (w, h);
 }
 
+/// Has AppKit keep the app's window frame under `name` from now on, starting with where the window
+/// is now (whatever was kept before is replaced, so the window doesn't move); None stops keeping
+/// it. For a window already on screen: at launch, `rune_mac::remember_frame` restores instead.
+/// Whether there was a window to keep (always, off a Mac).
+pub fn keep_frame(name: Option<&str>) -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::keep_frame(name);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        true
+    }
+}
+
 /// Window › Bring All to Front.
 pub fn bring_all_to_front() {
     #[cfg(target_os = "macos")]
@@ -571,6 +585,37 @@ mod mac {
             let win: Id = msg_send![windows, objectAtIndex: 0usize];
             let _: () = msg_send![win, setContentSize: Size { w, h }];
         }
+    }
+
+    pub(super) fn keep_frame(name: Option<&str>) -> bool {
+        // NSWindowStyleMaskResizable: the app's own window, not the menu bar item's or a panel's.
+        const RESIZABLE: usize = 1 << 3;
+        let kept = ns(name.unwrap_or_default());
+        if kept.is_null() {
+            return false;
+        }
+        // SAFETY: main thread (the app's poll); the app's live windows, whose frame autosave takes
+        // an NSString (empty: no longer saved) and saves nothing but the app's own defaults.
+        unsafe {
+            let windows: Id = msg_send![app(), windows];
+            if windows.is_null() {
+                return false;
+            }
+            let n: usize = msg_send![windows, count];
+            for i in 0..n {
+                let w: Id = msg_send![windows, objectAtIndex: i];
+                let mask: usize = msg_send![w, styleMask];
+                if mask & RESIZABLE == 0 {
+                    continue;
+                }
+                if name.is_some() {
+                    let _: () = msg_send![w, saveFrameUsingName: kept];
+                }
+                let _: bool = msg_send![w, setFrameAutosaveName: kept];
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn hide_windows() {

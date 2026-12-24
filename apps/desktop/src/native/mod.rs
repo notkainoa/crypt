@@ -79,6 +79,11 @@ const FIRST_MAX: (f64, f64) = (1680.0, 1050.0);
 /// reader stay spacious and uncramped.
 pub(crate) const MIN_SIZE: (f32, f32) = (520.0, 520.0);
 
+/// The window growing into the app's size (or drawing in to the first run's), and how long until
+/// it has surely landed and AppKit may keep its frame again.
+const GROW: rune::Spring = rune::Spring::new(0.55, 0.0);
+const GROWN_AFTER: Duration = Duration::from_millis(1500);
+
 /// How long quitting waits for the engine to finish its work, checkpoint the mail database and
 /// let the profile go before the process ends anyway.
 const STOP_WITHIN: Duration = Duration::from_millis(1500);
@@ -102,6 +107,12 @@ pub struct Native {
     title: String,
     /// AppKit keeps the window's frame (set once the window exists).
     framed: bool,
+    /// The first run's size the window is at (`onboard::Stage::window`), never kept as the app's
+    /// own; None at the app's.
+    compact: Option<(f32, f32)>,
+    /// The window is growing into the app's size: when it has landed.
+    #[cfg(not(target_arch = "wasm32"))]
+    grown_at: Option<Instant>,
     /// The menu bar has been put in a Mac app's shape.
     tidied: bool,
     /// The first click into a window that isn't key only brings it forward.
@@ -222,6 +233,7 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     rune::set_app_id(APP_ID);
     let mut mail_upgrade = MailUpgrade::None;
+    let mut compact = None;
     // A second launch hands over to the running copy and leaves before it opens a window.
     let primary = if headless {
         None
@@ -260,6 +272,7 @@ pub fn run() {
         if matches!(profile_check, inbox_api::ProfileCheck::Ready { schema } if schema < crate::mailer::SCHEMA) {
             mail_upgrade = MailUpgrade::Waiting(Instant::now());
         }
+        compact = first_run(&profile, profile_check).then_some(crate::onboard::WINDOW);
         primary
     };
     // A debug build's way to prove the reader's caught panics leave no alert and no first
@@ -270,7 +283,7 @@ pub fn run() {
     if headless {
         rune::prewarm_gpu();
     }
-    let size = if headless { FALLBACK_SIZE } else { window_size() };
+    let size = if headless { FALLBACK_SIZE } else { compact.unwrap_or_else(window_size) };
     let spec = AppSpec {
         min_size: Some(MIN_SIZE),
         scenes: scenes::all(),
@@ -375,6 +388,9 @@ pub fn run() {
         s.native.handle = Some(handle);
         s.native.headless = headless;
         s.native.mail_upgrade = mail_upgrade;
+        s.native.compact = compact;
+        s.onboard.expected = compact.is_some();
+        s.onboard.shown = compact.is_some();
         s
     });
     if std::env::var_os("INBOX_METRICS").is_some() {
@@ -406,6 +422,62 @@ fn window_size() -> (f32, f32) {
     size
 }
 
+/// Whether this launch opens on the first run: a profile not made yet, or one with no account
+/// (and no demo in its place), read from disk before the window exists so it opens at the first
+/// run's size. A guess the engine's directory confirms (`App::onboard_tick`).
+#[cfg(not(target_arch = "wasm32"))]
+fn first_run(profile: &crate::backend::Profile, check: inbox_api::ProfileCheck) -> bool {
+    match check {
+        inbox_api::ProfileCheck::Missing | inbox_api::ProfileCheck::Ready { .. } => !crate::backend::options(profile, false).demo && crate::mailer::profile_facts(&profile.path).accounts == 0,
+        inbox_api::ProfileCheck::NewerVersion { .. } | inbox_api::ProfileCheck::Unreadable => false,
+    }
+}
+
+/// The window's size follows the first run: small while its pages are up (each step's own height,
+/// its top edge staying put), then grown on a spring into the app's own size as the inbox arrives (and drawn in again when the last account goes).
+/// AppKit keeps the frame only at the app's size. A window in full screen waits until it's out.
+#[cfg(not(target_arch = "wasm32"))]
+fn fit_first_run(s: &mut App, tx: &mut Tx) {
+    let asked = s.onboard.shown.then(|| s.onboard.stage.window());
+    if asked != s.native.compact && !rune_mac::is_full_screen() {
+        let was = std::mem::replace(&mut s.native.compact, asked);
+        let size = if let Some(size) = asked {
+            if was.is_none() {
+                inbox_mac::keep_frame(None);
+                s.native.framed = false;
+                s.native.grown_at = None;
+            }
+            size
+        } else {
+            s.native.grown_at = Some(Instant::now() + GROWN_AFTER);
+            tx.wake_after(GROWN_AFTER);
+            window_size()
+        };
+        if s.mail.settings().reduce_motion {
+            tx.resize_window_instant(size);
+        } else {
+            tx.motion(GROW);
+            tx.resize_window(size);
+        }
+        if was.is_none() || asked.is_none() {
+            tx.center_window();
+        }
+    }
+    if s.native.compact.is_some() || s.native.framed {
+        return;
+    }
+    match s.native.grown_at {
+        // Opened at the app's size: back where the person left it.
+        None => s.native.framed = rune_mac::remember_frame(FRAME),
+        // Grown into it: where it landed is its place from now on.
+        Some(at) if Instant::now() >= at => {
+            s.native.framed = inbox_mac::keep_frame(Some(FRAME));
+            s.native.grown_at = None;
+        }
+        Some(_) => {}
+    }
+}
+
 /// `poll`, then the window's title, frame and menus follow the state.
 fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     #[cfg(all(crypt_release, not(debug_assertions)))]
@@ -426,9 +498,8 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 /// window's title, and (once the window exists) AppKit keeping its frame.
 pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
     if !s.native.headless {
-        if !s.native.framed {
-            s.native.framed = rune_mac::remember_frame(FRAME);
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        fit_first_run(s, tx);
         if !s.native.tidied {
             s.native.tidied = inbox_mac::tidy_menus();
         }

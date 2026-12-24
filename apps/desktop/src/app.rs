@@ -2215,7 +2215,11 @@ impl App {
         let Some(added) = &self.accounts.added else { return };
         let dir = self.mail.directory();
         let Some(a) = dir.accounts.iter().find(|a| !added.known.contains(&a.info.id) && a.info.kind != "synthetic" && (a.info.kind == "google") == added.google) else {
-            if added.since.elapsed() > Duration::from_secs(15) && !added.shown {
+            if added.shown {
+                // It was here and has been removed since: nothing is left to set up, and the
+                // first run may come back (`onboard_tick`).
+                self.accounts.added = None;
+            } else if added.since.elapsed() > Duration::from_secs(15) {
                 self.accounts.added = None;
                 self.add_over();
             }
