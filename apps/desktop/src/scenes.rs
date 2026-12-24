@@ -576,6 +576,12 @@ pub const SCENES: &[Scene] = &[
     ("add-google-waiting", |s| google(s, Status::Browser)),
     ("add-google-paste", |s| google(s, Status::Paste)),
     ("add-google-failed", |s| google(s, Status::Failed(Fault::AuthRequired))),
+    // Settings › AI from its top: the provider, its key and the models.
+    ("settings-ai", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettingsAt("ai-heading"));
+        s.step(Event::DismissNotice);
+    }),
     // Settings › OpenCode, in each state it can be in.
     ("settings-opencode", |s| {
         preset(s, PresetId::Column);
