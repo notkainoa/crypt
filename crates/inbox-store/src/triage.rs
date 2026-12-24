@@ -2243,6 +2243,11 @@ mod tests {
         .expect("legacy stored ai config deserializes");
         assert_eq!(legacy.triage_reasoning, ReasoningLevel::Auto);
         assert_eq!(legacy.chat_reasoning, ReasoningLevel::Auto);
+
+        // A saved model is the person's: newer defaults never replace it, nor does another change.
+        let mut kept = legacy;
+        kept.apply(&AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() });
+        assert_eq!((kept.triage_model.as_str(), kept.chat_model.as_str()), ("gemini-2.5-flash", "gemini-2.5-pro"));
     }
 
     #[test]

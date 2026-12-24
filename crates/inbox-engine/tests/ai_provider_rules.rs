@@ -283,3 +283,22 @@ async fn openrouter_takes_every_request() {
     )
     .await;
 }
+
+/// What a new person gets, and every model offered before the live list is loaded.
+#[tokio::test]
+async fn no_model_aplos_offers_is_gone() {
+    let mut gone = Vec::new();
+    for provider in [AiProviderId::Anthropic, AiProviderId::Gemini, AiProviderId::OpenAi, AiProviderId::OpenRouter] {
+        let (base, _log) = serve(provider).await;
+        for model in provider.default_models() {
+            if model.id == "openrouter/auto" {
+                continue;
+            }
+            let off = EffectiveReasoning::Off;
+            if let Err(e) = complete(&target(provider, &model.id, &base, off), &request(&model.id, off, false), WAIT).await {
+                gone.push(format!("{}: {e}", model.id));
+            }
+        }
+    }
+    assert!(gone.is_empty(), "\n{}", gone.join("\n"));
+}

@@ -2338,7 +2338,13 @@ const GEMINI_EXCLUDED: &[&str] = &[
     "chirp",
     "bisheng",
     "vision",
-    "image-generation",
+    "-image",
+    "nano-banana",
+    "omni",
+    "live",
+    "transcribe",
+    "decision",
+    "computer-use",
     "audio",
 ];
 
@@ -2379,6 +2385,18 @@ fn parse_gemini_models_page(
         });
     }
     Ok((out, page.next_page_token))
+}
+
+/// Moves the recommended marks to the models Aplos starts with, where the provider lists them. The
+/// guess by name before it is for lists without them.
+fn recommend_defaults(provider: AiProviderId, models: &mut [AiModelInfo]) {
+    let (triage, chat) = (provider.default_triage_model(), provider.default_chat_model());
+    if models.iter().any(|m| m.id == triage) {
+        models.iter_mut().for_each(|m| m.recommended_triage = m.id == triage);
+    }
+    if models.iter().any(|m| m.id == chat) {
+        models.iter_mut().for_each(|m| m.recommended_chat = m.id == chat);
+    }
 }
 
 fn gemini_version_tuple(id: &str) -> (u8, u32, u32) {
@@ -2496,6 +2514,7 @@ fn finalize_gemini_models(models: Vec<AiModelInfo>) -> Vec<AiModelInfo> {
     {
         unique[idx].recommended_chat = true;
     }
+    recommend_defaults(AiProviderId::Gemini, &mut unique);
     unique
 }
 
@@ -2576,6 +2595,7 @@ pub fn parse_anthropic_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderE
     {
         out[idx].recommended_chat = true;
     }
+    recommend_defaults(AiProviderId::Anthropic, &mut out);
     Ok(out)
 }
 
@@ -2659,6 +2679,7 @@ pub fn parse_openai_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderErro
     {
         out[idx].recommended_chat = true;
     }
+    recommend_defaults(AiProviderId::OpenAi, &mut out);
     Ok(out)
 }
 
@@ -2708,8 +2729,7 @@ fn openrouter_tier(id: &str) -> u8 {
     }
     if l.starts_with("anthropic/claude-")
         || l.starts_with("google/gemini-")
-        || l.starts_with("openai/gpt-5")
-        || l.starts_with("openai/gpt-4")
+        || l.strip_prefix("openai/gpt-").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
         || l.starts_with("openai/o3")
         || l.starts_with("openai/o4")
     {
@@ -2780,32 +2800,24 @@ pub fn parse_openrouter_models(body: &[u8]) -> Result<Vec<AiModelInfo>, Provider
             .then_with(|| b.created_at.cmp(&a.created_at))
             .then_with(|| a.id.cmp(&b.id))
     });
-    if let Some(idx) = out
-        .iter()
-        .position(|m| m.id == "google/gemini-2.5-flash")
-        .or_else(|| {
-            out.iter().position(|m| {
-                let l = m.id.to_ascii_lowercase();
-                (l.starts_with("google/gemini-") && l.contains("flash"))
-                    || (l.starts_with("openai/gpt-") && l.contains("mini"))
-            })
-        })
-    {
+    if let Some(idx) = out.iter().position(|m| {
+        let l = m.id.to_ascii_lowercase();
+        (l.starts_with("google/gemini-") && l.contains("flash"))
+            || (l.starts_with("openai/gpt-") && l.contains("mini"))
+    }) {
         out[idx].recommended_triage = true;
     }
     if let Some(idx) = out
         .iter()
-        .position(|m| m.id == "anthropic/claude-sonnet-4.5")
-        .or_else(|| {
-            out.iter().position(|m| {
-                let l = m.id.to_ascii_lowercase();
-                l.starts_with("anthropic/claude-sonnet") || l.starts_with("openai/gpt-5")
-            })
+        .position(|m| {
+            let l = m.id.to_ascii_lowercase();
+            l.starts_with("anthropic/claude-sonnet") || l.starts_with("openai/gpt-5")
         })
         .or_else(|| (!out.is_empty()).then_some(0))
     {
         out[idx].recommended_chat = true;
     }
+    recommend_defaults(AiProviderId::OpenRouter, &mut out);
     Ok(out)
 }
 
@@ -4013,6 +4025,52 @@ mod tests {
         let oll_high = serde_json::to_value(openai_body(AiProviderId::Ollama, &mk_req("qwen3:8b", Some(EffectiveReasoning::High)), true, false, true)).unwrap();
         assert_eq!(oll_high.get("think").and_then(|x| x.as_bool()), Some(true));
         assert!(oll_high.get("temperature").is_none());
+    }
+
+    /// Today's names on each company's list, among older ones that a guess by name would mark.
+    #[test]
+    fn live_lists_recommend_the_models_aplos_starts_with() {
+        let marked = |models: Vec<AiModelInfo>| {
+            let ids = |f: fn(&AiModelInfo) -> bool| models.iter().filter(|m| f(m)).map(|m| m.id.clone()).collect::<Vec<_>>();
+            (ids(|m| m.recommended_triage), ids(|m| m.recommended_chat))
+        };
+        let expected = |p: AiProviderId| (vec![p.default_triage_model().to_owned()], vec![p.default_chat_model().to_owned()]);
+
+        let google = [
+            "gemini-helium", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash",
+            "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-flash-lite",
+            "gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-omni-1.2-flash", "gemini-decision-2", "gemini-transcribe-1", "gemini-live-1",
+        ]
+        .map(|id| serde_json::json!({ "name": format!("models/{id}"), "supportedGenerationMethods": ["generateContent"] }));
+        let google = parse_gemini_models(serde_json::json!({ "models": google }).to_string().as_bytes()).expect("google");
+        assert_eq!(google.len(), 11, "text models only: {google:?}");
+        assert_eq!(marked(google), expected(AiProviderId::Gemini));
+
+        let anthropic = [
+            ("claude-opus-5-6", "2026-12-21T00:00:00Z"), ("claude-sonnet-5-6", "2026-12-21T00:00:00Z"), ("claude-haiku-5-5", "2026-10-07T00:00:00Z"),
+            ("claude-sonnet-5-5", "2026-09-28T00:00:00Z"), ("claude-haiku-4-5-20251001", "2025-10-01T00:00:00Z"),
+        ]
+        .map(|(id, at)| serde_json::json!({ "id": id, "created_at": at }));
+        let anthropic = parse_anthropic_models(serde_json::json!({ "data": anthropic }).to_string().as_bytes()).expect("anthropic");
+        assert_eq!(marked(anthropic), expected(AiProviderId::Anthropic));
+
+        let openai = [
+            ("gpt-6.3-astra", 1_796_996_550), ("gpt-6.2-sol", 1_794_938_371), ("gpt-6.1-terra", 1_793_038_409), ("gpt-6-luna", 1_790_100_786),
+            ("gpt-5.5", 1_777_051_893), ("gpt-5.4-mini", 1_773_748_178), ("gpt-5.4-nano", 1_773_748_187), ("gpt-4.1-mini", 1_744_651_381),
+        ]
+        .map(|(id, at)| serde_json::json!({ "id": id, "created": at }));
+        let openai = parse_openai_models(serde_json::json!({ "data": openai }).to_string().as_bytes()).expect("openai");
+        assert_eq!(marked(openai), expected(AiProviderId::OpenAi));
+
+        let openrouter = [
+            ("tencent/hy4.1-flash", 1_798_084_902), ("anthropic/claude-opus-5.6", 1_797_877_359), ("anthropic/claude-sonnet-5.6", 1_797_877_358),
+            ("google/gemini-4-hydrogen", 1_794_506_460), ("openai/gpt-6-luna", 1_790_100_786), ("anthropic/claude-haiku-5.5", 1_791_397_883),
+            ("google/gemini-3.8-flash", 1_788_362_056), ("google/gemini-3.5-flash-lite", 1_784_646_726), ("anthropic/claude-sonnet-4.5", 1_759_161_676),
+        ]
+        .map(|(id, at)| serde_json::json!({ "id": id, "created": at }));
+        let openrouter = parse_openrouter_models(serde_json::json!({ "data": openrouter }).to_string().as_bytes()).expect("openrouter");
+        assert_eq!(openrouter.last().map(|m| m.id.as_str()), Some("tencent/hy4.1-flash"), "GPT-6 is listed with the known makers");
+        assert_eq!(marked(openrouter), expected(AiProviderId::OpenRouter));
     }
 
     /// A model that can no longer stop thinking, though Aplos expects it to.

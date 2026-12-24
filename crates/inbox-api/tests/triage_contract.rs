@@ -1440,23 +1440,23 @@ fn ai_provider_model_validation_and_legacy_proposal_compat() {
     assert!(!AiProviderId::Gemini.model_matches("claude-sonnet-4-5"));
     assert!(!AiProviderId::Gemini.model_matches("google/gemini-2.5-flash"));
     assert!(AiProviderId::Gemini.model_matches("gemini-2.5-flash"));
-    assert_eq!(AiProviderId::Gemini.normalize_model("claude-sonnet-4-5", false), "gemini-2.5-flash");
-    assert_eq!(AiProviderId::Gemini.normalize_model("google/gemini-2.5-flash", true), "gemini-2.5-pro");
+    assert_eq!(AiProviderId::Gemini.normalize_model("claude-sonnet-4-5", false), "gemini-3.5-flash-lite");
+    assert_eq!(AiProviderId::Gemini.normalize_model("google/gemini-2.5-flash", true), "gemini-4-hydrogen");
 
     assert!(!AiProviderId::Anthropic.model_matches("gemini-2.5-flash"));
     assert!(!AiProviderId::Anthropic.model_matches("gpt-5"));
     assert!(AiProviderId::Anthropic.model_matches("claude-sonnet-4-5"));
-    assert_eq!(AiProviderId::Anthropic.normalize_model("gpt-5", true), "claude-sonnet-4-5");
+    assert_eq!(AiProviderId::Anthropic.normalize_model("gpt-5", true), "claude-sonnet-5-6");
 
     assert!(!AiProviderId::OpenAi.model_matches("claude-sonnet-4-5"));
     assert!(!AiProviderId::OpenAi.model_matches("gemini-2.5-flash"));
     assert!(AiProviderId::OpenAi.model_matches("gpt-5-mini"));
-    assert_eq!(AiProviderId::OpenAi.normalize_model("gemini-2.5-flash", false), "gpt-5-mini");
+    assert_eq!(AiProviderId::OpenAi.normalize_model("gemini-2.5-flash", false), "gpt-6-luna");
 
     assert!(!AiProviderId::OpenRouter.model_matches("gemini-2.5-flash"));
     assert!(!AiProviderId::OpenRouter.model_matches("claude-sonnet-4-5"));
     assert!(AiProviderId::OpenRouter.model_matches("google/gemini-2.5-flash"));
-    assert_eq!(AiProviderId::OpenRouter.normalize_model("gemini-2.5-flash", false), "google/gemini-2.5-flash");
+    assert_eq!(AiProviderId::OpenRouter.normalize_model("gemini-2.5-flash", false), "anthropic/claude-haiku-5.5");
 
     assert!(!AiProviderId::Ollama.model_matches("claude-sonnet-4-5"));
     assert!(!AiProviderId::Ollama.model_matches("gpt-5"));

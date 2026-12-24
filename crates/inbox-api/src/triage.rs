@@ -1168,10 +1168,10 @@ impl AiProviderId {
     /// The fast triage model a new configuration starts with.
     pub fn default_triage_model(self) -> &'static str {
         match self {
-            AiProviderId::Gemini => "gemini-2.5-flash",
-            AiProviderId::Anthropic => "claude-haiku-4-5",
-            AiProviderId::OpenAi => "gpt-5-mini",
-            AiProviderId::OpenRouter => "google/gemini-2.5-flash",
+            AiProviderId::Gemini => "gemini-3.5-flash-lite",
+            AiProviderId::Anthropic => "claude-haiku-5-5",
+            AiProviderId::OpenAi => "gpt-6-luna",
+            AiProviderId::OpenRouter => "anthropic/claude-haiku-5.5",
             AiProviderId::Ollama => "llama3.2",
             AiProviderId::OpenCode => "",
         }
@@ -1179,10 +1179,10 @@ impl AiProviderId {
     /// The capable chat model a new configuration starts with.
     pub fn default_chat_model(self) -> &'static str {
         match self {
-            AiProviderId::Gemini => "gemini-2.5-pro",
-            AiProviderId::Anthropic => "claude-sonnet-4-5",
-            AiProviderId::OpenAi => "gpt-5",
-            AiProviderId::OpenRouter => "anthropic/claude-sonnet-4.5",
+            AiProviderId::Gemini => "gemini-4-hydrogen",
+            AiProviderId::Anthropic => "claude-sonnet-5-6",
+            AiProviderId::OpenAi => "gpt-6.2-sol",
+            AiProviderId::OpenRouter => "anthropic/claude-sonnet-5.6",
             AiProviderId::Ollama => "llama3.2",
             AiProviderId::OpenCode => "",
         }
@@ -1198,27 +1198,27 @@ impl AiProviderId {
         };
         match self {
             AiProviderId::Gemini => vec![
-                model("gemini-2.5-flash", "Gemini 2.5 Flash", true, false),
-                model("gemini-2.5-pro", "Gemini 2.5 Pro", false, true),
-                model("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", false, false),
-                model("gemini-2.0-flash", "Gemini 2.0 Flash", false, false),
+                model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", true, false),
+                model("gemini-4-hydrogen", "Gemini 4 Hydrogen", false, true),
+                model("gemini-3.8-flash", "Gemini 3.8 Flash", false, false),
+                model("gemini-4-neon", "Gemini 4 Neon", false, false),
             ],
             AiProviderId::Anthropic => vec![
-                model("claude-haiku-4-5", "Claude Haiku 4.5", true, false),
-                model("claude-sonnet-4-5", "Claude Sonnet 4.5", false, true),
-                model("claude-opus-4-1", "Claude Opus 4.1", false, false),
+                model("claude-haiku-5-5", "Claude Haiku 5.5", true, false),
+                model("claude-sonnet-5-6", "Claude Sonnet 5.6", false, true),
+                model("claude-opus-5-6", "Claude Opus 5.6", false, false),
             ],
             AiProviderId::OpenAi => vec![
-                model("gpt-5-mini", "GPT-5 mini", true, false),
-                model("gpt-5", "GPT-5", false, true),
-                model("gpt-4.1-mini", "GPT-4.1 mini", false, false),
-                model("gpt-4.1", "GPT-4.1", false, false),
+                model("gpt-6-luna", "GPT-6 Luna", true, false),
+                model("gpt-6.2-sol", "GPT-6.2 Sol", false, true),
+                model("gpt-6.1-terra", "GPT-6.1 Terra", false, false),
             ],
             AiProviderId::OpenRouter => vec![
-                model("google/gemini-2.5-flash", "Google: Gemini 2.5 Flash", true, false),
-                model("anthropic/claude-sonnet-4.5", "Anthropic: Claude Sonnet 4.5", false, true),
-                model("openai/gpt-5-mini", "OpenAI: GPT-5 mini", false, false),
-                model("openai/gpt-5", "OpenAI: GPT-5", false, false),
+                model("anthropic/claude-haiku-5.5", "Anthropic: Claude Haiku 5.5", true, false),
+                model("anthropic/claude-sonnet-5.6", "Anthropic: Claude Sonnet 5.6", false, true),
+                model("google/gemini-3.5-flash-lite", "Google: Gemini 3.5 Flash-Lite", false, false),
+                model("openai/gpt-6-luna", "OpenAI: GPT-6 Luna", false, false),
+                model("openai/gpt-6.2-sol", "OpenAI: GPT-6.2 Sol", false, false),
                 model("openrouter/auto", "OpenRouter Auto", false, false),
             ],
             AiProviderId::Ollama => vec![
@@ -1274,7 +1274,7 @@ impl AiProviderId {
                 if model.starts_with('/') || model.ends_with('/') || model.contains("//") {
                     return false;
                 }
-                const CLOUD: &[&str] = &["claude-", "gpt-4", "gpt-5", "gemini-", "o1-", "o3-", "o4-"];
+                const CLOUD: &[&str] = &["claude-", "gpt-4", "gpt-5", "gpt-6", "gemini-", "o1-", "o3-", "o4-"];
                 !CLOUD.iter().any(|p| lower.starts_with(p))
             }
             AiProviderId::OpenCode => true,
@@ -2568,13 +2568,13 @@ mod tests {
         assert!(!AiProviderId::Gemini.model_matches("claude-sonnet-4-5"));
         assert!(!AiProviderId::Gemini.model_matches("google/gemini-2.5-flash"));
         assert!(!AiProviderId::Gemini.model_matches("gpt-5"));
-        assert_eq!(AiProviderId::Gemini.normalize_model("claude-sonnet-4-5", true), "gemini-2.5-pro");
+        assert_eq!(AiProviderId::Gemini.normalize_model("claude-sonnet-4-5", true), "gemini-4-hydrogen");
 
         assert!(AiProviderId::Anthropic.model_matches("claude-haiku-4-5"));
         assert!(!AiProviderId::Anthropic.model_matches("gemini-2.5-flash"));
         assert!(!AiProviderId::Anthropic.model_matches("gpt-5"));
         assert!(!AiProviderId::Anthropic.model_matches("anthropic/claude-sonnet-4.5"));
-        assert_eq!(AiProviderId::Anthropic.normalize_model("gpt-5", false), "claude-haiku-4-5");
+        assert_eq!(AiProviderId::Anthropic.normalize_model("gpt-5", false), "claude-haiku-5-5");
 
         assert!(AiProviderId::OpenAi.model_matches("gpt-5-mini"));
         assert!(AiProviderId::OpenAi.model_matches("o4-mini"));
@@ -2588,7 +2588,7 @@ mod tests {
         assert!(!AiProviderId::OpenRouter.model_matches("claude-sonnet-4-5"));
         assert!(!AiProviderId::OpenRouter.model_matches("/google/gemini-2.5-flash"));
         assert!(!AiProviderId::OpenRouter.model_matches("google/gemini-2.5-flash/"));
-        assert_eq!(AiProviderId::OpenRouter.normalize_model("gemini-2.5-flash", false), "google/gemini-2.5-flash");
+        assert_eq!(AiProviderId::OpenRouter.normalize_model("gemini-2.5-flash", false), "anthropic/claude-haiku-5.5");
 
         assert!(AiProviderId::Ollama.model_matches("llama3.2"));
         assert!(AiProviderId::Ollama.model_matches("qwen2.5:7b"));
@@ -2852,6 +2852,11 @@ mod tests {
             shown(AiProviderId::OpenAi, &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-6-luna", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4"]),
             ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.5"]
         );
+        for provider in AiProviderId::ALL {
+            let defaults = provider.default_models();
+            let (visible, hidden) = curated_latest_models(provider, &defaults, &[]);
+            assert_eq!(visible.len(), defaults.len(), "{provider:?} hides {hidden:?}");
+        }
     }
 
     #[test]
