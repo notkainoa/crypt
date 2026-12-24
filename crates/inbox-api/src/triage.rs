@@ -1425,37 +1425,72 @@ impl EffectiveReasoning {
     }
 }
 
-/// Returns `true` for reasoning-only models that cannot disable thinking completely
-/// (e.g., OpenAI o-series, Gemini 2.5/3 Pro, DeepSeek R1).
+/// A model id without its vendor (`google/`) and tag (`:free`), in lower case.
+fn bare_model_id(model_id: &str) -> String {
+    let last = model_id.trim().rsplit('/').next().unwrap_or("");
+    last.split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// Returns `true` for models that cannot disable thinking completely: OpenAI's o-series, Astra and
+/// Sol from 6.1, Gemini Pro, Gemini 3.7 Flash and later, Claude Opus and Sonnet from 5.5, Fable,
+/// Mythos, DeepSeek R1.
 pub fn model_requires_min_thinking(model_id: &str) -> bool {
-    let bare = model_id
-        .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if bare.is_empty() {
-        return false;
+    let bare = bare_model_id(model_id);
+    if bare.starts_with("claude-") {
+        let (family, rank) = classify_anthropic_model(&bare, None);
+        return match family.as_str() {
+            "opus" | "sonnet" => (rank.major, rank.minor) >= (5, 5),
+            family => family.starts_with("fable") || family.starts_with("mythos"),
+        };
     }
-    // OpenAI o1 / o3 / o4 reasoning-only series.
-    let is_openai_o_series = bare == "o1"
-        || bare.starts_with("o1-")
-        || bare == "o3"
-        || bare.starts_with("o3-")
-        || bare == "o4"
-        || bare.starts_with("o4-");
-    // Gemini 2.5 Pro / Gemini 3+ Pro cannot turn thinking fully off (budget=0 is rejected).
-    let is_gemini_pro_thinking = bare.starts_with("gemini-")
-        && bare.contains("pro")
-        && (bare.starts_with("gemini-2.5-")
-            || bare.starts_with("gemini-3-")
-            || bare.starts_with("gemini-3."));
-    // DeepSeek R1 always reasons.
-    let is_deepseek_r1 = bare == "deepseek-r1" || bare.starts_with("deepseek-r1-");
-    is_openai_o_series || is_gemini_pro_thinking || is_deepseek_r1
+    if bare.starts_with("gemini-") {
+        let (family, rank) = classify_gemini_model(&bare, None);
+        let version = (rank.major, rank.minor);
+        return match family.as_str() {
+            "gemini-pro" => version >= (2, 5),
+            "gemini-flash-lite" => version >= (4, 0),
+            _ => version >= (3, 7),
+        };
+    }
+    if bare.starts_with("gpt-") {
+        let (family, rank) = classify_openai_model(&bare, None);
+        return family.starts_with("gpt-astra")
+            || (family.starts_with("gpt-sol") && (rank.major, rank.minor) >= (6, 1));
+    }
+    // OpenAI o1 / o3 / o4 reasoning-only series, and DeepSeek R1.
+    ["o1", "o3", "o4", "deepseek-r1"]
+        .iter()
+        .any(|m| bare.strip_prefix(m).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
+}
+
+/// The effort that stands for "Off" on a hosted model that thinks unless it is told otherwise:
+/// `none`, or the lowest level the model accepts. `None` for a model that doesn't think on its
+/// own, or isn't known: such a request leaves the setting out.
+pub fn reasoning_off_effort(model_id: &str) -> Option<&'static str> {
+    let bare = bare_model_id(model_id);
+    if bare.starts_with("deepseek-") {
+        return None;
+    }
+    if model_requires_min_thinking(&bare) {
+        return Some("low");
+    }
+    if bare.starts_with("claude-") {
+        let (_, rank) = classify_anthropic_model(&bare, None);
+        return (rank.major >= 5).then_some("none");
+    }
+    if bare.starts_with("gemini-") {
+        let (family, rank) = classify_gemini_model(&bare, None);
+        return (rank.major >= 3 || family == "gemini-helium").then_some("minimal");
+    }
+    if bare.starts_with("gpt-") && !bare.contains("-chat") && !bare.ends_with("-pro") {
+        let (family, rank) = classify_openai_model(&bare, None);
+        return match (rank.major, rank.minor) {
+            (5, 0) => Some("minimal"),
+            (5, _) if family == "gpt-codex" => Some("low"),
+            version => (version > (5, 0)).then_some("none"),
+        };
+    }
+    None
 }
 
 /// Deterministic resolution shared by both UI and engine so `Auto` always reports and runs the
@@ -1719,19 +1754,20 @@ fn classify_gemini_model(id: &str, created_at: Option<i64>) -> (String, ModelRan
 
     let (family, rest) = if let Some(r) = lower.strip_prefix("gemini-") {
         let variant = if r.contains("flash-lite") {
-            "gemini-flash-lite"
+            "flash-lite"
         } else if r.contains("flash") {
-            "gemini-flash"
+            "flash"
         } else if r.contains("pro") {
-            "gemini-pro"
+            "pro"
         } else if r.contains("ultra") {
-            "gemini-ultra"
+            "ultra"
         } else if r.contains("nano") {
-            "gemini-nano"
+            "nano"
         } else {
-            "gemini-other"
+            // From Gemini 4 on each model has a name: `gemini-4-hydrogen`, `gemini-helium`.
+            r.split('-').find(|t| t.starts_with(|c: char| c.is_ascii_alphabetic())).unwrap_or("other")
         };
-        (variant.to_owned(), r)
+        (format!("gemini-{variant}"), r)
     } else if let Some(r) = lower.strip_prefix("gemma-") {
         ("gemma".to_owned(), r)
     } else {
@@ -1816,14 +1852,19 @@ fn classify_openai_model(id: &str, created_at: Option<i64>) -> (String, ModelRan
 
     // gpt / chatgpt series
     if lower.starts_with("gpt-") || lower.starts_with("chatgpt-") {
-        let family = if tokens.iter().any(|&t| t == "nano") {
-            "gpt-nano"
+        // From GPT-5.6 on the sizes have names: `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`.
+        let named = ["luna", "terra", "sol", "astra"].into_iter().find(|n| tokens.contains(n));
+        let family = if let Some(name) = named {
+            let pro = if tokens.contains(&"pro") { "-pro" } else { "" };
+            format!("gpt-{name}{pro}")
+        } else if tokens.iter().any(|&t| t == "nano") {
+            "gpt-nano".to_owned()
         } else if tokens.iter().any(|&t| t == "mini") {
-            "gpt-mini"
+            "gpt-mini".to_owned()
         } else if tokens.iter().any(|&t| t == "codex") {
-            "gpt-codex"
+            "gpt-codex".to_owned()
         } else {
-            "gpt-flagship"
+            "gpt-flagship".to_owned()
         };
         let mut major = 0u32;
         let mut minor = 0u32;
@@ -1852,7 +1893,7 @@ fn classify_openai_model(id: &str, created_at: Option<i64>) -> (String, ModelRan
             date_num,
             created_at: created_at.unwrap_or(0),
         };
-        return (family.to_owned(), rank);
+        return (family, rank);
     }
 
     // Fallback for any other OpenAI model: group by undating the id.
@@ -2738,6 +2779,78 @@ mod tests {
         assert_eq!(
             reasoning_resolved_label(ReasoningLevel::High, AiTaskTier::Chat, "gpt-5"),
             "High"
+        );
+    }
+
+    #[test]
+    fn off_is_sent_as_what_each_model_accepts() {
+        for (model, off) in [
+            // Can stop thinking, but thinks unless told so.
+            ("claude-haiku-5-5", Some("none")),
+            ("anthropic/claude-haiku-5.5", Some("none")),
+            ("claude-opus-5", Some("none")),
+            ("claude-sonnet-5", Some("none")),
+            ("gpt-6-luna", Some("none")),
+            ("openai/gpt-6-luna", Some("none")),
+            ("gpt-6.1-terra", Some("none")),
+            ("gpt-6-sol", Some("none")),
+            ("gpt-5.5", Some("none")),
+            // Has a level close to off.
+            ("gemini-3.5-flash-lite", Some("minimal")),
+            ("google/gemini-3.5-flash-lite", Some("minimal")),
+            ("gemini-3.6-flash", Some("minimal")),
+            ("gemini-3-flash-preview", Some("minimal")),
+            ("gemini-helium", Some("minimal")),
+            ("openai/gpt-5-mini", Some("minimal")),
+            // Always thinks.
+            ("claude-sonnet-5-6", Some("low")),
+            ("anthropic/claude-sonnet-5.6", Some("low")),
+            ("claude-sonnet-5-5", Some("low")),
+            ("claude-opus-5-6", Some("low")),
+            ("claude-fable-5-2", Some("low")),
+            ("claude-mythos-5-2", Some("low")),
+            ("gemini-3.8-flash", Some("low")),
+            ("gemini-3.7-flash", Some("low")),
+            ("gemini-4-hydrogen", Some("low")),
+            ("google/gemini-4-hydrogen", Some("low")),
+            ("gemini-4-neon", Some("low")),
+            ("gemini-3.1-pro-preview", Some("low")),
+            ("gpt-6.2-sol", Some("low")),
+            ("gpt-6.3-astra", Some("low")),
+            ("o4-mini", Some("low")),
+            // Doesn't think on its own, or isn't known.
+            ("claude-haiku-4-5-20251001", None),
+            ("claude-opus-4-8", None),
+            ("gemini-2.5-flash", None),
+            ("gpt-4.1", None),
+            ("gpt-5.2-chat", None),
+            ("openai/gpt-oss-120b", None),
+            ("deepseek/deepseek-r1", None),
+            ("mistralai/mistral-large", None),
+            ("openrouter/auto", None),
+            ("", None),
+        ] {
+            assert_eq!(reasoning_off_effort(model), off, "{model}");
+        }
+        for provider in [AiProviderId::Gemini, AiProviderId::Anthropic, AiProviderId::OpenAi, AiProviderId::OpenRouter] {
+            assert!(!model_requires_min_thinking(provider.default_triage_model()), "{provider:?} sorts without thinking");
+        }
+    }
+
+    #[test]
+    fn the_picker_shows_one_of_each_named_model() {
+        let shown = |provider: AiProviderId, ids: &[&str]| {
+            let all: Vec<AiModelInfo> = ids.iter().map(|id| AiModelInfo { id: (*id).to_owned(), ..AiModelInfo::default() }).collect();
+            let (visible, _) = curated_latest_models(provider, &all, &[]);
+            visible.into_iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(AiProviderId::Gemini, &["gemini-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]),
+            ["gemini-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+        );
+        assert_eq!(
+            shown(AiProviderId::OpenAi, &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-6-luna", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4"]),
+            ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.5"]
         );
     }
 
