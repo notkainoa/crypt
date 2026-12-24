@@ -1,6 +1,6 @@
 # Aplos Mail (Crypt Fork) — Agent Guide
 
-This repo is **Aplos Mail**, forked from Crypt (`origin` is upstream `anomalyco/crypt`; `fork` is `notkainoa/crypt`, main fork branch `aplos`). Never push fork work to `origin`.
+This repo is **Aplos Mail**, forked from Crypt (`origin` is upstream `anomalyco/crypt`; `fork` is `notkainoa/crypt`, default branch `main`). Never push fork work to `origin`. Branch from and merge into `fork/main`; upstream's `dev` was rewritten from scratch, so its fixes are ported by hand, not merged.
 
 ## Product Direction
 
@@ -30,12 +30,25 @@ CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo test -p inbox-desktop --l
 
 ### Rules for Dev Runs
 - **Profile guard (`apps/desktop/src/guard.rs`):** Dev builds refuse to open the user's real mail profile unless `INBOX_PROFILE`, `RUNE_DIRS_ROOT`, or `INBOX_REAL_PROFILE=1` is set. Default to the isolated demo profile (`./scripts/dev-relaunch.sh`). Only pass `REAL=1` if the user explicitly asks to run against their real profile.
-- **Skip release packaging:** Do not run `scripts/bundle-mac.sh` for normal UI/dev iteration.
+- **Skip upstream's release packaging:** `scripts/bundle-mac.sh`, `scripts/release-check.sh` and `.github/release` build and sign upstream's Crypt.app, not this app.
+
+## The Installed App (the user's real mail)
+
+`/Applications/Aplos Mail.app` (`me.kainoa.aplos`) is what the user reads mail in every day. Its profile, `~/Library/Application Support/me.kainoa.aplos`, is separate from both the demo profile and upstream's Crypt.app (`ly.anoma.inbox`).
+
+```sh
+./scripts/install-app.sh              # optimized build, sign, replace the installed app, reopen it if it was open
+./scripts/install-app.sh --rollback   # put the previously installed build back
+```
+
+- Try a change in the demo first (`./scripts/dev-relaunch.sh`), then run `install-app.sh` once it is tested and the user wants it in their app: it quits and reopens the app they may be using.
+- `--rollback` restores the program, not the mailbox. If a change raises the profile schema, say so before installing, because the earlier build may refuse the upgraded mailbox.
+- User-facing text says "Aplos Mail", never "Crypt" (the "Crypt" shortcut preset is the exception).
 
 ## Iteration & Git Workflow
 
 - **UI exploration & visual proof:** When a UI direction is open-ended or comparing options, use the `ui-variants` approach—render 2–3 genuinely different variants and/or capture real before/after screenshots of the running app (via `./scripts/dev-relaunch.sh` / headless capture / `cua-driver`) and present them side-by-side directly in chat using T3 Code's `html_preview` + `html_render`. Do not spin up external browser calibration servers.
-- **Verification & commits:** Run `CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo test -p inbox-desktop --lib` before committing. Split work into clean, focused commits rather than one giant commit, and push fork work to `fork` (e.g., `git push fork HEAD:aplos`).
+- **Verification & commits:** Run `CARGO_TARGET_DIR="$HOME/.cache/crypt-dev-target" cargo test -p inbox-desktop --lib` before committing. Split work into clean, focused commits rather than one giant commit, and push fork work to `fork` (e.g., `git push fork HEAD:main`).
 
 ## Desktop UI Map
 

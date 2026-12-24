@@ -56,3 +56,9 @@ opt-level = 3
 # slow CI runner the budget is about the runner, not the parser.
 [profile.dev.package.inbox-mail]
 opt-level = 2
+
+# The installed app (scripts/install-app.sh): a release build that recompiles incrementally, so a
+# small change is back in the Dock quickly.
+[profile.daily]
+inherits = "release"
+incremental = true

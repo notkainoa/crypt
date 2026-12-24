@@ -1,5 +1,7 @@
 # Packaging Crypt
 
+> **Aplos Mail is not packaged this way.** `scripts/install-app.sh` builds, signs and installs it on this Mac (see `AGENTS.md`). The rest of this page is upstream Crypt's release process, kept for reference.
+
 ## Crypt desktop releases
 
 The repository, the downloads and the application are **Crypt** (`Crypt.app`, bundle ID
