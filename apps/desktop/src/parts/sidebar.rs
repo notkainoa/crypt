@@ -1778,6 +1778,14 @@ pub fn begin_slide(mail: &Mail, now: f64) {
     SLIDE.set(Some((from, now, from)));
 }
 
+/// The sidebar comes in from nothing, where it stands open: the first run's page, which had the
+/// window to itself, has given way to the inbox.
+pub fn slide_in(mail: &Mail, now: f64) {
+    if pinned_width(mail) > 0.0 {
+        SLIDE.set(Some((0.0, now, 0.0)));
+    }
+}
+
 /// One frame of the slide: how wide the sidebar is now, eased out as the drawer comes (fast,
 /// then settling), the window laid out again around it as if it were being resized, so
 /// everything beside it (the band's tabs and search, the rows' times and marks) moves with it

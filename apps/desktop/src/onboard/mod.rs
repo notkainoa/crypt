@@ -123,10 +123,10 @@ pub enum Stage {
     Other,
 }
 
-/// The first run's own window: the column and its margins with nothing beside it, and taller for
-/// the steps with more on them.
-pub const WINDOW: (f32, f32) = (520.0, 520.0);
-pub const TALL: (f32, f32) = (520.0, 740.0);
+/// The first run's own window: the column with room at its sides for the mail streaming by
+/// (`kit::drift`), and taller for the steps with more on them.
+pub const WINDOW: (f32, f32) = (920.0, 580.0);
+pub const TALL: (f32, f32) = (920.0, 740.0);
 
 impl Stage {
     /// The window this step asks for.
@@ -801,6 +801,8 @@ impl App {
         o.connected_at = None;
         o.arriving = true;
         o.arrived_at = Some(now);
+        // The sidebar comes in with the inbox instead of standing there at once.
+        crate::parts::sidebar::slide_in(&self.mail, now);
         o.dock_in = false;
         o.help_open = false;
         self.accounts.revision += 1;

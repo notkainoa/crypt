@@ -58,7 +58,8 @@ pub fn column_width(chrome: Chrome) -> f32 {
 }
 
 /// The whole window, which is this page's alone (its own small size: `native::first_run`): one
-/// plain surface with the column on it, no sidebar, tray or controls beside it. The band is only
+/// plain surface with the column on it and the mail streaming by at its sides, no sidebar, tray or
+/// controls beside it. The band is only
 /// for dragging the window (Settings stays in the menu, ⌘,). Every step starts at one height, so
 /// the address line at their top stays put from step to step.
 pub fn page(k: &Kit, chrome: Chrome, v: &View, card: El) -> El {
@@ -74,6 +75,7 @@ pub fn page(k: &Kit, chrome: Chrome, v: &View, card: El) -> El {
         // Leaving for the inbox: the page lifts away as the window grows and the inbox rises in
         // under it, gone before the sidebar has room to come in.
         .transition(Transition::asymmetric(Transition::none(), Transition::offset(0.0, -18.0).combined(Transition::opacity())).springs(SpringPair::new(Spring::NONE, Spring::new(0.15, 0.0))))
+        .children(if v.o.intro == Intro::Bare { Vec::new() } else { drift(k, chrome, width) })
         .children((v.o.intro != Intro::Bare).then(|| col().key("onboard-room").w_full().grow(1.0).min_h(0.0).items_center().pt(top).pb(24.0).transition(Transition::none()).child(card.w(width).max_h((chrome.height - top - 24.0).max(200.0)))))
         .child(band.absolute(0.0, 0.0).transition(Transition::none()))
 }
@@ -567,4 +569,64 @@ pub fn drop_zone(k: &Kit, key: &str, client: Option<&str>) -> El {
         .pb(12.0)
         .transition(rise(4)).enter_delay(stagger(4))
         .child(row().key(format!("{key}-well")).w_full().h(84.0).center().radius(10.0).border(1.0, i.edge).child(inside))
+}
+
+/// The page's background (round 3, Ryan: "some cool animations going on in the background"):
+/// mail streaming up past the column on both sides, as rows of the list do, in the hairline's
+/// colour, flat and slow; the nearer streams a little faster and stronger. Each stream is one
+/// looping slide of two copies of its rows, so it never jumps. Reduce Motion holds it still.
+fn drift(k: &Kit, chrome: Chrome, column: f32) -> Vec<El> {
+    let i = theme::ink(k.dark);
+    let side = ((chrome.width - column) / 2.0 - 48.0).max(0.0);
+    if side < 120.0 {
+        return Vec::new();
+    }
+    const ROW: f32 = 48.0;
+    const W: f32 = 236.0;
+    // As many in every size the first run's window takes, so a step that makes it taller never
+    // makes the streams jump.
+    let rows = (chrome.height.max(super::TALL.1) / ROW).ceil() as usize + 2;
+    // Widths from a small fixed sequence, so every run draws the same streams.
+    let widths = |seed: usize, n: usize| -> (f32, f32) {
+        let a = [58.0, 84.0, 66.0, 96.0, 72.0, 52.0, 88.0, 61.0, 77.0];
+        let b = [132.0, 104.0, 150.0, 118.0, 92.0, 140.0, 124.0, 108.0, 146.0, 98.0, 136.0];
+        (a[(seed * 3 + n) % a.len()], b[(seed * 5 + n * 2) % b.len()])
+    };
+    let stream = |key: String, x: f32, seed: usize, period: f64, strength: f32| {
+        let colour = i.rule;
+        let row_ = |n: usize| {
+            let (a, b) = widths(seed, n % rows);
+            row()
+                .h(ROW)
+                .gap(10.0)
+                .center_y()
+                .child(el().size(7.0, 7.0).radius(3.5).fill(colour))
+                .child(el().w(a).h(6.0).radius(3.0).fill(colour))
+                .child(el().w(b).h(6.0).radius(3.0).fill(colour))
+        };
+        col()
+            .key(key)
+            .absolute(x, 0.0)
+            .w(W)
+            .layer_opacity(strength)
+            .a11y_hidden()
+            // A slide's travel is in the element's own size: half of it is one copy of the rows.
+            .looping(rune::LoopSpec::slide(period, [0.0, 0.0], [0.0, -0.5]).easing(rune::Easing::LINEAR))
+            .children((0..rows * 2).map(row_))
+    };
+    let left_inner = side - W + 8.0;
+    let right_inner = chrome.width - side - 8.0;
+    let mut out = vec![
+        stream("onboard-drift-l1".into(), left_inner, 1, 64.0, 1.0),
+        stream("onboard-drift-r1".into(), right_inner, 2, 58.0, 1.0),
+    ];
+    if side > W + 120.0 || left_inner > 40.0 {
+        out.push(stream("onboard-drift-l2".into(), left_inner - W - 24.0, 3, 92.0, 0.45));
+        out.push(stream("onboard-drift-r2".into(), right_inner + W + 24.0, 4, 86.0, 0.45));
+    }
+    // Rows are gone before they reach the window's own buttons in the band.
+    out.push(el().key("onboard-drift-top").absolute(0.0, 0.0).w_full().h(BAND).fill(i.page).a11y_hidden());
+    out.push(el().key("onboard-drift-fade").absolute(0.0, BAND).w_full().h(48.0).gradient(i.page, i.page.alpha(0.0)).a11y_hidden());
+    // The whole background fades in at launch, after the name has begun to arrive.
+    vec![col().key("onboard-drift").absolute(0.0, 0.0).w_full().h_full().a11y_hidden().transition(Transition::opacity().springs(SpringPair::new(Spring::new(1.2, 0.0), Spring::NONE))).enter_delay(0.3).children(out)]
 }
