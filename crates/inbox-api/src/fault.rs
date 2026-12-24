@@ -18,7 +18,7 @@ pub enum Fault {
     ServerRefused,
     #[error("The credential store is unavailable.")]
     Credentials,
-    #[error("The provider asked Crypt to retry after {0} seconds.")]
+    #[error("The provider asked Aplos Mail to retry after {0} seconds.")]
     RateLimited(u64),
     #[error("This action is unavailable for a read-only account.")]
     ReadOnly,

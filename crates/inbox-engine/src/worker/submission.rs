@@ -746,8 +746,8 @@ async fn deliver(
 /// Begins with inbox_store::submission::SEND_CHECK_TAG: the cleanup's marker.
 const CHECK_SUBJECT: &str = "[Inbox test] Account-to-account delivery";
 const CHECK_BODY: &str =
-    "This is a test message sent by Crypt to verify delivery between your configured accounts.";
-const REPLY_BODY: &str = "This is the Crypt test reply confirming the conversation.";
+    "This is a test message sent by Aplos Mail to verify delivery between your configured accounts.";
+const REPLY_BODY: &str = "This is the Aplos Mail test reply confirming the conversation.";
 impl Worker {
     /// Explicit developer diagnostic only.
     pub(super) fn begin_send_check(

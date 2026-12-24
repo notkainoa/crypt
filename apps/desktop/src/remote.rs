@@ -229,7 +229,7 @@ impl Remote {
         }
         let sent = self.worker.as_ref().is_some_and(|(send, _)| send(ask));
         if !sent {
-            self.problem = Some("Crypt couldn't ask its service.".to_owned());
+            self.problem = Some("Aplos Mail couldn't ask its service.".to_owned());
         }
     }
 
@@ -452,7 +452,7 @@ fn worker(_: &std::path::Path, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Work
     use crate::web::call;
     use serde_json::Value;
     fn as_<T: serde::de::DeserializeOwned>(r: Result<Value, String>) -> Result<T, String> {
-        r.and_then(|v| serde_json::from_value(v).map_err(|_| "Crypt's service gave an answer that couldn't be read.".to_owned()))
+        r.and_then(|v| serde_json::from_value(v).map_err(|_| "Aplos Mail's service gave an answer that couldn't be read.".to_owned()))
     }
     let (told, rx) = mpsc::channel::<Told>();
     let send = move |ask: Ask| {
@@ -484,7 +484,7 @@ fn worker(profile: &std::path::Path, wake: Arc<dyn Fn() + Send + Sync>) -> Optio
     use inbox_server::local::call;
     use serde_json::{Value, json};
     fn as_<T: serde::de::DeserializeOwned>(r: Result<Value, inbox_server::local::CallError>) -> Result<T, String> {
-        r.map_err(|e| e.to_string()).and_then(|v| serde_json::from_value(v).map_err(|_| "Crypt's service gave an answer that couldn't be read.".to_owned()))
+        r.map_err(|e| e.to_string()).and_then(|v| serde_json::from_value(v).map_err(|_| "Aplos Mail's service gave an answer that couldn't be read.".to_owned()))
     }
     fn password(r: Result<Value, inbox_server::local::CallError>) -> Result<String, String> {
         #[derive(serde::Deserialize)]

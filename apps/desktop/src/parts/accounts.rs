@@ -177,7 +177,7 @@ fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
         SyncState::Syncing { .. } if progress.added == 1 => ("Syncing, 1 message so far".to_owned(), false),
         SyncState::Syncing { .. } if progress.added > 0 => (format!("Syncing, {} messages so far", progress.added), false),
         SyncState::Syncing { .. } => ("Syncing".to_owned(), false),
-        SyncState::Retry { cause: Fault::RateLimited(_), .. } => ("The server asked Crypt to slow down".to_owned(), false),
+        SyncState::Retry { cause: Fault::RateLimited(_), .. } => ("The server asked Aplos Mail to slow down".to_owned(), false),
         // The system says there's no network: offline, without waiting for a sync to fail.
         SyncState::Idle | SyncState::Retry { cause: Fault::Offline, .. } if a.prefetch.path == inbox_api::NetworkPath::Offline || matches!(a.sync, SyncState::Retry { .. }) => match a.pending_changes {
             0 => ("Offline".to_owned(), false),
@@ -263,7 +263,7 @@ fn account_issues(mail: &Mail, a: &Account, accounts: &Accounts) -> Vec<AccountI
         let words = match cause {
             Fault::Certificate => "The server's certificate isn't trusted",
             Fault::Offline => "Offline",
-            Fault::RateLimited(_) => "The server asked Crypt to slow down",
+            Fault::RateLimited(_) => "The server asked Aplos Mail to slow down",
             other => sync_sentence(other),
         };
         issues.push(AccountIssue::Sync(words.to_owned()));
@@ -529,7 +529,7 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
                         .gap(8.0)
                         .radius(10.0)
                         .fill(k.alpha(k.c.danger.icon, if k.dark { 0.14 } else { 0.08 }))
-                        .child(text(if accounts.confirm_writing { "Removes its mail, drafts, the message you're writing and sign-in from this Crypt service. Mail at your provider stays there." } else { "Removes its mail, drafts and sign-in from this Crypt service. Mail at your provider stays there." }).font(ty::UI).color(i.text).wrap().w_full())
+                        .child(text(if accounts.confirm_writing { "Removes its mail, drafts, the message you're writing and sign-in from this Aplos Mail service. Mail at your provider stays there." } else { "Removes its mail, drafts and sign-in from this Aplos Mail service. Mail at your provider stays there." }).font(ty::UI).color(i.text).wrap().w_full())
                         .child(row().gap(6.0).center_y().justify_end().w_full().child(button::<S>(k, "cancel-remove", "Cancel", false, false, true, Action::CancelRemove)).child(button::<S>(k, "confirm-remove", "Remove", false, true, true, Action::Remove(id.clone())).label(format!("Remove {}", a.info.name)))),
                 ),
         )
@@ -896,17 +896,17 @@ fn google_sentence(f: Fault, again: bool, own: bool) -> &'static str {
         Fault::Invalid if again => "That Google account isn't this one.",
         // With the app's Google settings present (the form checks them first), the engine
         // refusing an add means Google signed in as an account that's already here (5W3).
-        Fault::Invalid => "That Google account is already in Crypt.",
+        Fault::Invalid => "That Google account is already in Aplos Mail.",
         Fault::RateLimited(_) => "Google asked to wait a moment.",
         // An organisation's block (the engine's adminPolicy, round 7): theirs, not the
         // person's refusal (6R2).
-        Fault::Provider(p) if !own && p.reason == "adminPolicy" => "Your organization doesn't allow Crypt.",
+        Fault::Provider(p) if !own && p.reason == "adminPolicy" => "Your organization doesn't allow Aplos Mail.",
         Fault::Provider(p) if !own && crate::words::client_problem(p.reason).is_some() => crate::words::GOOGLE_REFUSED,
         Fault::Provider(p) if let Some((words, _)) = crate::words::client_problem(p.reason) => words,
         // Nothing ticked in Google's page: nothing can be read (the engine's readDenied).
         Fault::Provider(p) if p.reason == "readDenied" => "Nothing was allowed on Google's page.",
-        Fault::Provider(p) if p.reason.contains("denied") || p.reason.contains("Denied") => "Crypt wasn't allowed on Google's page.",
-        Fault::Provider(p) if p.reason.contains("policy") || p.reason.contains("Policy") || p.reason.contains("org") => "Your organization doesn't allow Crypt.",
+        Fault::Provider(p) if p.reason.contains("denied") || p.reason.contains("Denied") => "Aplos Mail wasn't allowed on Google's page.",
+        Fault::Provider(p) if p.reason.contains("policy") || p.reason.contains("Policy") || p.reason.contains("org") => "Your organization doesn't allow Aplos Mail.",
         other => sentence(other),
     }
 }
@@ -1011,7 +1011,7 @@ fn writes_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
 /// typed, or keep this one.
 fn other_step<S: Host>(k: &Kit, accounts: &Accounts, signed: &str, typed: &str) -> El {
     // Already here: nothing to keep (7R4).
-    let words = if accounts.other_here { "You signed in as {signed}, which is already in Crypt." } else { "You signed in as {signed}, not {typed}." };
+    let words = if accounts.other_here { "You signed in as {signed}, which is already in Aplos Mail." } else { "You signed in as {signed}, not {typed}." };
     let body = col().key("other-account").w_full().pt(step_top(true)).child(sentence_row(k, "other-words", crate::words::fill(words, &[("signed", signed), ("typed", typed)]), false));
     let mut foot = vec![primary::<S>(k, "sign-in-again", &crate::words::fill("Sign in as {typed}", &[("typed", typed)]), true, Action::SignInAgainForTyped)];
     if !accounts.other_here && !accounts.other_reauth {

@@ -403,7 +403,7 @@ impl Link {
                 };
                 let answer = call(&profile, method, &path, body.as_ref())
                     .map_err(|e| e.to_string())
-                    .and_then(|v| serde_json::from_value::<Reply>(v).map_err(|_| "Crypt's service gave an answer that couldn't be read.".to_owned()))
+                    .and_then(|v| serde_json::from_value::<Reply>(v).map_err(|_| "Aplos Mail's service gave an answer that couldn't be read.".to_owned()))
                     .map_or_else(|_| Told::Failed, Told::Answer);
                 if told.send(answer).is_err() {
                     return;

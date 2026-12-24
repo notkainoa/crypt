@@ -440,8 +440,8 @@ fn fault_view(dark: bool, f: inbox_api::Fault, path: &std::path::Path, test_run:
         None => {
             let (what, todo) = match f {
                 // What's wrong with the folder is for the Mac it's on to say.
-                Fault::Invalid if cfg!(target_arch = "wasm32") => (concat!("The mail on ", mac!(), " couldn't be opened."), "Open Crypt there to see why."),
-                Fault::Busy => ("This mail is open in another copy of Crypt.", "Quit the other copy, then open this one again."),
+                Fault::Invalid if cfg!(target_arch = "wasm32") => (concat!("The mail on ", mac!(), " couldn't be opened."), "Open Aplos Mail there to see why."),
+                Fault::Busy => ("This mail is open in another copy of Aplos Mail.", "Quit the other copy, then open this one again."),
                 // The Mac shows this in its own window at launch and ends there (native/mod.rs);
                 // this line is for where that window isn't shown first. One wording for both.
                 Fault::Invalid if matches!(check, inbox_api::ProfileCheck::NewerVersion { .. }) => (w::NEWER_VERSION, w::NEWER_VERSION_DETAIL),
@@ -449,15 +449,15 @@ fn fault_view(dark: bool, f: inbox_api::Fault, path: &std::path::Path, test_run:
                 // on a test run: the engine opens only mail marked as a test profile there
                 // (worker.rs, the profile's fixture mark), so this is mail from a real Inbox.
                 Fault::Invalid if test_run && matches!(check, inbox_api::ProfileCheck::Ready { .. }) => (w::REAL_AS_TEST, w::REAL_AS_TEST_DETAIL),
-                Fault::Invalid if check == inbox_api::ProfileCheck::Unreadable => ("The folder below isn't mail Crypt made, so it wasn't opened or changed.", "Move it somewhere else, then open Crypt again to start fresh."),
-                Fault::Invalid => ("The folder below isn't mail Crypt made, so it can't be opened.", "Move it somewhere else, then open Crypt again to start fresh."),
+                Fault::Invalid if check == inbox_api::ProfileCheck::Unreadable => ("The folder below isn't mail Aplos Mail made, so it wasn't opened or changed.", "Move it somewhere else, then open Aplos Mail again to start fresh."),
+                Fault::Invalid => ("The folder below isn't mail Aplos Mail made, so it can't be opened.", "Move it somewhere else, then open Aplos Mail again to start fresh."),
                 // Damage seen on the way in: the engine marked the store to be checked (its
                 // check-on-open marker), and the next open repairs it.
-                Fault::Storage if path.join("check-on-open").exists() => (concat!("Crypt found a problem with the mail on ", mac!(), "."), concat!("Quit and reopen Crypt", mac!(there), " to repair it.")),
+                Fault::Storage if path.join("check-on-open").exists() => (concat!("Aplos Mail found a problem with the mail on ", mac!(), "."), concat!("Quit and reopen Aplos Mail", mac!(there), " to repair it.")),
                 // Not the disk, the folder or the file (`cannot` ruled those out).
-                Fault::Storage => (concat!("The mail on ", mac!(), " couldn't be opened."), concat!("Quit Crypt", mac!(on), " and open it again.")),
+                Fault::Storage => (concat!("The mail on ", mac!(), " couldn't be opened."), concat!("Quit Aplos Mail", mac!(on), " and open it again.")),
                 Fault::Credentials => (w::CREDENTIALS_UNAVAILABLE_TITLE, w::CREDENTIALS_UNAVAILABLE_DETAIL),
-                _ => ("Crypt couldn't start.", concat!("Quit Crypt", mac!(on), " and open it again.")),
+                _ => ("Aplos Mail couldn't start.", concat!("Quit Aplos Mail", mac!(on), " and open it again.")),
             };
             (what.into(), todo.into())
         }

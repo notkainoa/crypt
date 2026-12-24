@@ -350,7 +350,7 @@ impl Drop for Slot {
 /// What can't be written down is in force here all the same, until a restart: said, so nobody takes
 /// it for done.
 pub(crate) fn not_saved() -> Response {
-    error(StatusCode::INTERNAL_SERVER_ERROR, "Done, but not saved: Crypt's folder can't be written to.")
+    error(StatusCode::INTERNAL_SERVER_ERROR, "Done, but not saved: Aplos Mail's folder can't be written to.")
 }
 
 #[derive(Serialize)]
@@ -423,7 +423,7 @@ async fn pair(State(served): State<Arc<Served>>, method: Method, headers: Header
         Ok(_) if setup => return empty(StatusCode::FORBIDDEN),
         Ok(Principal::Device(id)) => match served.auth.kind(&id) {
             Some(SessionKind::RemoteCookie | SessionKind::Token) => now.asked_by(id),
-            Some(SessionKind::LoopbackCookie) => return error(StatusCode::FORBIDDEN, "A page opened on this computer can't add a device: use Crypt's window."),
+            Some(SessionKind::LoopbackCookie) => return error(StatusCode::FORBIDDEN, "A page opened on this computer can't add a device: use Aplos Mail's window."),
             None => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
         },
         Ok(Principal::Local | Principal::Password) => now,
@@ -493,7 +493,7 @@ async fn revoke(State(served): State<Arc<Served>>, method: Method, headers: Head
         Ok(Principal::Local | Principal::Password) => {}
         Ok(Principal::Device(asker)) if served.auth.may_sign_out(&asker, &id) => {}
         // Whether there is such a device is not said either.
-        Ok(Principal::Device(_)) => return error(StatusCode::FORBIDDEN, "Another device can be signed out in Crypt on a Mac, or after signing in with the password."),
+        Ok(Principal::Device(_)) => return error(StatusCode::FORBIDDEN, "Another device can be signed out in Aplos Mail on a Mac, or after signing in with the password."),
         Ok(Principal::Peer(_)) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
         Err(response) => return response,
     }
@@ -644,7 +644,7 @@ async fn hosts_put(State(served): State<Arc<Served>>, method: Method, headers: H
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => error(StatusCode::BAD_REQUEST, "not a host name"),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => error(StatusCode::BAD_REQUEST, "too many host names: at most 32"),
         // One taken away is gone; one added isn't there.
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Not saved: Crypt's folder can't be written to."),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Not saved: Aplos Mail's folder can't be written to."),
     }
 }
 

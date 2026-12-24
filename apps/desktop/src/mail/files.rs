@@ -740,7 +740,7 @@ pub fn quarantine(file: &Path) {
     #[cfg(target_os = "macos")]
     {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _marked = std::process::Command::new("/usr/bin/xattr").arg("-w").arg("com.apple.quarantine").arg(format!("0081;{stamp:x};Crypt;")).arg(file).status();
+        let _marked = std::process::Command::new("/usr/bin/xattr").arg("-w").arg("com.apple.quarantine").arg(format!("0081;{stamp:x};Aplos Mail;")).arg(file).status();
     }
     // Windows' equivalent: the Zone.Identifier stream, so the system checks it before it runs.
     #[cfg(target_os = "windows")]

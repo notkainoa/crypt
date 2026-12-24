@@ -252,7 +252,7 @@ mod mac {
             let button: Id = msg_send![raw, button];
             if first || count.is_some() != item.count.is_some() {
                 let symbol = if count.is_some() { "tray.full" } else { "tray" };
-                let image: Id = msg_send![class!(NSImage), imageWithSystemSymbolName: ns(symbol), accessibilityDescription: ns("Crypt")];
+                let image: Id = msg_send![class!(NSImage), imageWithSystemSymbolName: ns(symbol), accessibilityDescription: ns("Aplos Mail")];
                 if !image.is_null() {
                     let _: () = msg_send![image, setTemplate: true];
                 }

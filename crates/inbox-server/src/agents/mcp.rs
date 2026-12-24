@@ -105,7 +105,7 @@ pub(crate) async fn post(State(served): State<Arc<Served>>, method: Method, head
             StatusCode::FORBIDDEN,
             &serde_json::json!({
                 "jsonrpc": "2.0",
-                "error": {"code": -32600, "message": "Crypt's MCP server takes no requests from web pages."},
+                "error": {"code": -32600, "message": "Aplos Mail's MCP server takes no requests from web pages."},
             }),
         );
     }
@@ -343,5 +343,5 @@ fn capabilities() -> Value {
 
 /// What this server calls itself.
 fn server_info(served: &Served) -> Value {
-    serde_json::json!({"name": "inbox", "title": "Crypt", "version": &served.version})
+    serde_json::json!({"name": "inbox", "title": "Aplos Mail", "version": &served.version})
 }

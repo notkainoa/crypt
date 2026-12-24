@@ -431,7 +431,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
         // "Go to date …" before a month and year is typed: what it takes.
         // Words after it that aren't a month and year: said so (6W3), not "no match".
         let date_hint = q.to_lowercase().strip_prefix(&crate::mail::commands::DATE_VERB.trim().to_lowercase()).map(|rest| {
-            if rest.trim().is_empty() { "Type a month and year, like March 2019".to_owned() } else { "That isn't a date Crypt understands.".to_owned() }
+            if rest.trim().is_empty() { "Type a month and year, like March 2019".to_owned() } else { "That isn't a date Aplos Mail understands.".to_owned() }
         });
         // "Label as …" or "Move to …" with conversations picked in several accounts: why none
         // is offered (7W1).

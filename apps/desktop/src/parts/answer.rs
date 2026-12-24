@@ -15,7 +15,7 @@ const NOTHING: &str = "Nothing in your mail answers that.";
 /// The answer's line height (the rows' type, 14.5/20): the quiet lines are two of them.
 const LINE: f32 = 20.0;
 /// The mail couldn't be read for it.
-const FAILED: &str = "Crypt couldn't look through your mail just now. Try again in a moment.";
+const FAILED: &str = "Aplos Mail couldn't look through your mail just now. Try again in a moment.";
 
 /// The answer to the menu's words, when they were asked.
 pub fn block(k: &Kit, mail: &Mail) -> Option<El> {

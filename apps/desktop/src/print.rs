@@ -232,8 +232,8 @@ fn decode(s: &str) -> String {
 pub fn pictures_note(html: &Html, mail: &Mail, id: &str) -> String {
     match html.pictures_left_out(mail, id) {
         0 => String::new(),
-        1 => "<p class=\"note\">1 picture wasn't shown in Crypt, so it isn't printed.</p>".to_owned(),
-        n => format!("<p class=\"note\">{n} pictures weren't shown in Crypt, so they aren't printed.</p>"),
+        1 => "<p class=\"note\">1 picture wasn't shown in Aplos Mail, so it isn't printed.</p>".to_owned(),
+        n => format!("<p class=\"note\">{n} pictures weren't shown in Aplos Mail, so they aren't printed.</p>"),
     }
 }
 

@@ -211,9 +211,9 @@ pub struct Flow {
     pub url: Url,
     pub listener: Option<TcpListener>,
 }
-const PAGE_DONE: &str = "Microsoft let Crypt in. You can close this page.";
-const PAGE_OTHER: &str = "Crypt isn't waiting for this page. You can close it.";
-const PAGE_REFUSED: &str = "Microsoft didn't let Crypt in, so nothing was added. You can close this page.";
+const PAGE_DONE: &str = "Microsoft let Aplos Mail in. You can close this page.";
+const PAGE_OTHER: &str = "Aplos Mail isn't waiting for this page. You can close it.";
+const PAGE_REFUSED: &str = "Microsoft didn't let Aplos Mail in, so nothing was added. You can close this page.";
 impl Flow {
     /// `hint`: the address the person means (login_hint), so Microsoft opens on that account.
     pub async fn begin(c: &Client, paste: bool, hint: Option<&str>) -> Result<Self> {

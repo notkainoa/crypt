@@ -88,7 +88,7 @@ fn additional() -> Vec<Spec> {
         spec(
             "General",
             "feedback_draft",
-            "The feedback message for the Crypt team that Help › Send Feedback… opens, as text: to, subject and body with the version and build, the system, chip, theme, accounts by kind and their sync, and the newest warnings and errors from Crypt's log with addresses, names, subjects and tokens hidden. It sends nothing: show it to the person, who adds their words and sends it.",
+            "The feedback message for the Aplos Mail team that Help › Send Feedback… opens, as text: to, subject and body with the version and build, the system, chip, theme, accounts by kind and their sync, and the newest warnings and errors from Aplos Mail's log with addresses, names, subjects and tokens hidden. It sends nothing: show it to the person, who adds their words and sends it.",
             Tier::Read,
             false,
             empty(),
@@ -434,7 +434,7 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
                     })
                 }
                 Err(e) => return Ok(refusal(fault_words(&e))),
-                _ => return Ok(refusal("Crypt couldn't read this account.")),
+                _ => return Ok(refusal("Aplos Mail couldn't read this account.")),
             };
             Ok(match answer {
                 Some(mut value) => {
@@ -484,13 +484,13 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
                 if install { super::theme_controls::install(&folder, &arguments) } else { super::theme_controls::list(&folder, selected) }
             })
             .await;
-            Ok(answer.unwrap_or_else(|_| refusal("Crypt couldn't read its themes folder.")))
+            Ok(answer.unwrap_or_else(|_| refusal("Aplos Mail couldn't read its themes folder.")))
         }
         Action::Feedback { issue } => {
             let accounts = match ask(served, Command::Directory).await {
                 Ok(Answer::Directory(page)) => inbox_api::feedback::accounts(&page.accounts),
                 Err(e) => return Ok(refusal(fault_words(&e))),
-                _ => return Ok(refusal("Crypt couldn't read the accounts.")),
+                _ => return Ok(refusal("Aplos Mail couldn't read the accounts.")),
             };
             // The theme as the person chose it; the defaults when the desktop hasn't saved one.
             let values = agents.preferences.snapshot().await.map(|s| s["values"].clone()).unwrap_or(Value::Null);
@@ -502,7 +502,7 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
                     let p = inbox_api::feedback::prefill(&facts);
                     ok(json!({"to": p.to, "subject": p.subject, "body": p.body}))
                 }
-                Err(_) => refusal("Crypt couldn't read its log."),
+                Err(_) => refusal("Aplos Mail couldn't read its log."),
             })
         }
         Action::Engine(build) => {
@@ -528,7 +528,7 @@ async fn read_attachment(served: &Served, args: &Value) -> Result<Value, CallErr
     let file = match ask(served, cmd).await {
         Ok(Answer::Attachment(file)) => file,
         Err(fault) => return Ok(refusal(fault_words(&fault))),
-        _ => return Ok(refusal("Crypt couldn't read this attachment.")),
+        _ => return Ok(refusal("Aplos Mail couldn't read this attachment.")),
     };
     let offset = args["offset"].as_u64().unwrap_or(0);
     // The engine selected this cache file from a message part; the caller never names a path.

@@ -1,5 +1,5 @@
 //! inboxctl keychain-orphans [--remove [ACCOUNT ...]] (round 11, round 12): the keychain items of
-//! this app's service (ly.anoma.inbox.imap) and what each is for this profile: attributes only
+//! this app's service (me.kainoa.aplos.imap) and what each is for this profile: attributes only
 //! (account, created, the profile it names), never a secret.
 //! - in-use: a table of this profile names it;
 //! - orphan: it names this profile and nothing here uses it: --remove deletes these;
@@ -19,15 +19,15 @@ pub fn orphans(path: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Err
         return Err("keychain-orphans [--remove [ACCOUNT ...]]".into());
     }
     if !inbox_engine::signed_release_helper() {
-        return Err("keychain-orphans: only the released, signed inboxctl (Crypt.app/Contents/Helpers/inboxctl) runs this".into());
+        return Err("keychain-orphans: only the released, signed inboxctl (Aplos Mail.app/Contents/Helpers/inboxctl) runs this".into());
     }
     if inbox_store::plan::is_test_profile(path)? {
         return Err("keychain-orphans: a test profile has no keychain items".into());
     }
-    let real = std::env::var_os("HOME").map(|h| Path::new(&h).join("Library/Application Support/ly.anoma.inbox/profile"));
+    let real = std::env::var_os("HOME").map(|h| Path::new(&h).join("Library/Application Support/me.kainoa.aplos/profile"));
     let same = |a: &Path, b: &Path| std::fs::canonicalize(a).ok().is_some_and(|x| std::fs::canonicalize(b).ok() == Some(x));
     if !real.as_deref().is_some_and(|r| same(path, r)) {
-        return Err("keychain-orphans: only on the real profile (~/Library/Application Support/ly.anoma.inbox/profile): another profile's items would look like orphans from here".into());
+        return Err("keychain-orphans: only on the real profile (~/Library/Application Support/me.kainoa.aplos/profile): another profile's items would look like orphans from here".into());
     }
     if !crate::engine::THIS_IS_THE_PROFILE.load(std::sync::atomic::Ordering::Relaxed)
         && let Some(was) = inbox_store::plan::copy_of(path)
@@ -35,7 +35,7 @@ pub fn orphans(path: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Err
         return Err(format!("keychain-orphans: this is a copy of a profile last started from {}", was.display()).into());
     }
     // --remove: nothing else may have the profile (the app could be writing an item it names).
-    let _held = if remove { Some(inbox_store::hold_owner(path).map_err(|_| "keychain-orphans --remove: quit Crypt (and any inboxctl) first")?) } else { None };
+    let _held = if remove { Some(inbox_store::hold_owner(path).map_err(|_| "keychain-orphans --remove: quit Aplos Mail (and any inboxctl) first")?) } else { None };
     let (named, unfinished) = inbox_store::plan::credential_handles(path)?;
     let me = inbox_store::plan::profile_id(path)?;
     let items = inbox_engine::keychain_items()?;
@@ -101,7 +101,7 @@ pub fn transition(path: &Path, allow: bool) -> crate::Result<()> {
         return Err("Run the Anomaly-signed Crypt.app's bundled inboxctl.".into());
     }
     let home = std::env::home_dir().ok_or("No home directory.")?;
-    let real = home.join("Library/Application Support/ly.anoma.inbox/profile").canonicalize()?;
+    let real = home.join("Library/Application Support/me.kainoa.aplos/profile").canonicalize()?;
     if real != path.canonicalize()?
         || inbox_store::plan::is_test_profile(&real)?
         || inbox_store::plan::copy_of(&real).is_some()
@@ -112,7 +112,7 @@ pub fn transition(path: &Path, allow: bool) -> crate::Result<()> {
         return Err("Approve keychain access in person from Terminal on this Mac.".into());
     }
     let _owner = inbox_store::hold_owner(&real)
-        .map_err(|_| "Quit Crypt and stop its background service before checking mail access.")?;
+        .map_err(|_| "Quit Aplos Mail and stop its background service before checking mail access.")?;
     // Only this database's live mail handles, not every Inbox item on the machine. No
     // keychain enumeration, pending sign-ins, other profiles, device keys or network calls.
     let (mut handles, _) = inbox_store::plan::credential_handles(&real)?;

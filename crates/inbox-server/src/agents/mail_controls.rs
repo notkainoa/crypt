@@ -15,7 +15,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Mail",
             name: "snooze_conversation",
-            description: "Reminds the person later: takes a conversation out of the inbox until a time, then brings it back unread at the top. It waits in Crypt's own Snoozed by Inbox label or folder.",
+            description: "Reminds the person later: takes a conversation out of the inbox until a time, then brings it back unread at the top. It waits in Aplos Mail's own Snoozed by Inbox label or folder.",
             tier: Tier::Organize,
             confirm: false,
             schema: object(json!({
@@ -413,7 +413,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Mail",
             name: "dismiss_recommendation",
-            description: "Dismisses an adaptive triage recommendation by id and records a 90-day cooldown so Crypt does not nag twice.",
+            description: "Dismisses an adaptive triage recommendation by id and records a 90-day cooldown so Aplos Mail does not nag twice.",
             tier: Tier::Organize,
             confirm: false,
             schema: object(json!({

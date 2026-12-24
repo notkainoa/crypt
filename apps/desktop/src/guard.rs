@@ -6,7 +6,7 @@
 //! - an option this program doesn't take is an error, with a non-zero code;
 //! - with no profile given (no INBOX_PROFILE, no RUNE_DIRS_ROOT, not a headless run, which gets a
 //!   throwaway profile), only the released app (`inbox_mac::release_signed`: the bundle
-//!   `ly.anoma.inbox`, signed by either transition Developer ID team without the lab feature) opens the real profile.
+//!   `me.kainoa.aplos`, signed by either transition Developer ID team without the lab feature) opens the real profile.
 //!   The unsigned release (that bundle signed ad hoc, `inbox_mac::adhoc_release`) doesn't, and
 //!   says it isn't signed yet (on stderr, and in a window with Quit when the system opened it).
 //!   Anything else exits with one line saying to pass a profile. INBOX_REAL_PROFILE=1 is the one
@@ -28,12 +28,12 @@ const HELP: &str = "usage: inbox [options]
   --native with --script drives a real window); headless runs get a throwaway profile.
 
 The profile: INBOX_PROFILE=FOLDER names one; RUNE_DIRS_ROOT=FOLDER isolates the whole run (settings
-too). With neither, only a release build (on macOS, the Developer ID-signed Crypt.app) opens your
-real mail; an unsigned Crypt.app (signed ad hoc) doesn't. INBOX_REAL_PROFILE=1 lets another build do
+too). With neither, only a release build (on macOS, the Developer ID-signed Aplos Mail.app) opens your
+real mail; an unsigned Aplos Mail.app (signed ad hoc) doesn't. INBOX_REAL_PROFILE=1 lets another build do
 it, for a person at a terminal only.";
 
 /// Why the unsigned release (the Crypt.app bundle signed ad hoc) won't open the real profile.
-const UNSIGNED: &str = "this Crypt.app isn't signed yet, so it can't open a mail profile";
+const UNSIGNED: &str = "this Aplos Mail.app isn't signed yet, so it can't open a mail profile";
 
 fn unsigned(why: &str) -> bool {
     cfg!(target_os = "macos") && why == UNSIGNED
@@ -53,11 +53,11 @@ pub fn real_profile_allowed() -> (bool, &'static str) {
     }
     #[cfg(target_os = "macos")]
     return if !crate::mailer::LAB && inbox_mac::release_signed() {
-        (true, "this is the released, Developer ID-signed Crypt.app")
+        (true, "this is the released, Developer ID-signed Aplos Mail.app")
     } else if !crate::mailer::LAB && inbox_mac::adhoc_release().is_some() {
         (false, UNSIGNED)
     } else {
-        (false, "this isn't the released, Developer ID-signed Crypt.app")
+        (false, "this isn't the released, Developer ID-signed Aplos Mail.app")
     };
     // Off a Mac there is no bundle to check: a release build (built without `lab`) opens the real
     // profile, and a development build still doesn't.
@@ -103,7 +103,7 @@ pub fn check() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
         let (may, why) = real_profile_allowed();
-        println!("Crypt {}", crate::native::version());
+        println!("Aplos Mail {}", crate::native::version());
         println!("profile schema {} (oldest readable profile: whatever its own oldest reader says)", crate::mailer::SCHEMA);
         let refused = if unsigned(why) { "won't open it" } else { "won't open it without INBOX_PROFILE, RUNE_DIRS_ROOT or a headless option" };
         println!("real profile: {} ({why})", if may { "may open it" } else { refused });
@@ -181,7 +181,7 @@ pub fn check() {
             eprintln!("inbox: {why}. Nothing was opened.");
             #[cfg(target_os = "macos")]
             if !serving(&args) && opened_by_the_system() {
-                let _quit = inbox_mac::ask("This copy of Crypt isn't signed yet, so it can't open your mail.", "", &["Quit"]);
+                let _quit = inbox_mac::ask("This copy of Aplos Mail isn't signed yet, so it can't open your mail.", "", &["Quit"]);
             }
             std::process::exit(NOT_ALLOWED);
         }

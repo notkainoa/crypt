@@ -48,9 +48,9 @@ pub fn install(version: String) {
             let draft = if kept { "" } else { " The message you were writing couldn't be saved." };
             let detail = format!("Your mail is safe.{draft} {report} You can report it on GitHub: the issue opens in your browser for you to check and submit.");
             #[cfg(target_os = "macos")]
-            let chosen = inbox_mac::ask("Crypt ran into a problem and has to close.", &detail, &["Close", "Report an Issue…"]);
+            let chosen = inbox_mac::ask("Aplos Mail ran into a problem and has to close.", &detail, &["Close", "Report an Issue…"]);
             #[cfg(not(target_os = "macos"))]
-            let chosen = inbox_platform::ask("Crypt ran into a problem and has to close.", &detail, &["Close", "Report an Issue…"]);
+            let chosen = inbox_platform::ask("Aplos Mail ran into a problem and has to close.", &detail, &["Close", "Report an Issue…"]);
             if chosen == Some(1) {
                 report_on_github(&version);
             }
@@ -109,7 +109,7 @@ fn caught_report(version: &str, thread: &str, place: &str, what: &str) {
             return;
         }
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let _written = writeln!(f, "Crypt {version}: caught on thread {thread} at {place}, the app went on:\n{what}\n\n{backtrace}\n");
+        let _written = writeln!(f, "Aplos Mail {version}: caught on thread {thread} at {place}, the app went on:\n{what}\n\n{backtrace}\n");
     }
 }
 
@@ -136,9 +136,9 @@ fn write(version: &str, thread: &str, place: &str, what: &str) -> (Option<PathBu
         let os = inbox_platform::os_version();
         // A full disk: a report that couldn't be written whole isn't offered as one.
         #[cfg(target_os = "macos")]
-        let written = writeln!(f, "Crypt {version}, macOS {os}\n\nPanicked on thread {thread} at {place}:\n{what}\n\n{backtrace}").and_then(|()| f.sync_all());
+        let written = writeln!(f, "Aplos Mail {version}, macOS {os}\n\nPanicked on thread {thread} at {place}:\n{what}\n\n{backtrace}").and_then(|()| f.sync_all());
         #[cfg(not(target_os = "macos"))]
-        let written = writeln!(f, "Crypt {version}, {os}\n\nPanicked on thread {thread} at {place}:\n{what}\n\n{backtrace}").and_then(|()| f.sync_all());
+        let written = writeln!(f, "Aplos Mail {version}, {os}\n\nPanicked on thread {thread} at {place}:\n{what}\n\n{backtrace}").and_then(|()| f.sync_all());
         if written.is_err() {
             let _removed = std::fs::remove_file(&path);
             *report = None;

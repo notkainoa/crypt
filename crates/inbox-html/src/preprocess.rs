@@ -2211,7 +2211,7 @@ fn export_header(h: &ExportHeader, blocked: bool) -> String {
     }
     s.push_str("</table>");
     if blocked {
-        s.push_str("<div style=\"color:#6e6e73;margin-top:10px\">Remote pictures are blocked, as they were in Crypt. Choose Show there to see them here.</div>");
+        s.push_str("<div style=\"color:#6e6e73;margin-top:10px\">Remote pictures are blocked, as they were in Aplos Mail. Choose Show there to see them here.</div>");
     }
     s.push_str("</div>\n");
     s

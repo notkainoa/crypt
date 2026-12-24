@@ -11,9 +11,9 @@ In the `themes` folder beside your mail profile:
 
 | System | Folder |
 |---|---|
-| macOS | `~/Library/Application Support/ly.anoma.inbox/themes` |
-| Windows | `%APPDATA%\ly.anoma.inbox\themes` |
-| Linux | `$XDG_DATA_HOME/ly.anoma.inbox/themes` (usually `~/.local/share/ly.anoma.inbox/themes`) |
+| macOS | `~/Library/Application Support/me.kainoa.aplos/themes` |
+| Windows | `%APPDATA%\me.kainoa.aplos\themes` |
+| Linux | `$XDG_DATA_HOME/me.kainoa.aplos/themes` (usually `~/.local/share/me.kainoa.aplos/themes`) |
 
 Settings › Appearance has **Open themes folder** (it makes the folder if it isn't there yet) and
 **Copy Slate as a new theme**, which writes `my-theme.json` with a few tokens to start from,

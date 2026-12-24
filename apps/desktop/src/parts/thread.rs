@@ -379,7 +379,7 @@ pub(crate) fn kind(mime: &str, name: &str) -> (String, &'static Icon) {
         // A calendar file listed as a file is one only attached (an invitation shows as its block).
         "text/calendar" | "application/ics" => Some("Calendar file"),
         // Outlook's wrapper (winmail.dat): said plainly, never as noise ("DAT").
-        _ if crate::mail::files::outlook_wrapper(name, &m) => Some("Outlook attachment Crypt can't open"),
+        _ if crate::mail::files::outlook_wrapper(name, &m) => Some("Outlook attachment Aplos Mail can't open"),
         "application/zip" | "application/x-zip-compressed" => Some("ZIP archive"),
         _ if m.contains("wordprocessingml") || m == "application/msword" => Some("Word document"),
         _ if m.contains("spreadsheetml") || m == "application/vnd.ms-excel" => Some("Spreadsheet"),
@@ -1332,7 +1332,7 @@ fn not_here<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: R
         // The composing agent's one wording for the state (words::not_downloaded).
         _ if mail.server_unreachable(&key.account) => crate::words::not_downloaded(false, true, mail.directory().account(&key.account).map_or("the server", crate::words::server_of)),
         _ if trouble == Some(crate::mail::Trouble::Server) => "This account can't sync right now; it downloads when it can.".to_owned(),
-        _ if trouble == Some(crate::mail::Trouble::Paused) => "The server asked Crypt to wait; it downloads when it can.".to_owned(),
+        _ if trouble == Some(crate::mail::Trouble::Paused) => "The server asked Aplos Mail to wait; it downloads when it can.".to_owned(),
         _ if offline => crate::words::not_downloaded(true, false, ""),
         None => "Not downloaded yet.".to_owned(),
         // Tried and refused (the engine couldn't ask for it): the start, and that it failed.
@@ -2768,7 +2768,7 @@ fn details(k: &Kit, mail: &Mail, m: &ReaderMessage, pad: f32) -> El {
     }
     // Signed (an S/MIME or OpenPGP signature part): said, never "verified": Inbox doesn't check it.
     if let Some(kind) = h.attachments.iter().find_map(|f| files::signature_part(&f.name, &f.mime)) {
-        c = c.child(line("Signed", format!("{kind} · not checked by Crypt")));
+        c = c.child(line("Signed", format!("{kind} · not checked by Aplos Mail")));
     }
     if let Some(subject) = mail.reader().page.as_ref().map(|p| p.title.clone()).filter(|t| !t.trim().is_empty()) {
         c = c.child(line("Subject", subject));
@@ -3363,8 +3363,8 @@ fn problem_line<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> 
         "unreadableHeader" => "Its sender and subject couldn't be read; the rest is shown as it came.".to_owned(),
         "unreadableStructure" => "Its layout couldn't be read, so its first part is shown as plain text.".to_owned(),
         "unreadableMessage" => "This message couldn't be read; only that it arrived is known.".to_owned(),
-        "encrypted" if files => "This message is encrypted, and Crypt can't open it. Save the encrypted file below to open it in an app that has the key.".to_owned(),
-        "encrypted" => "This message is encrypted, and Crypt can't open it. File › Save Original… keeps it, to open in an app that has the key.".to_owned(),
+        "encrypted" if files => "This message is encrypted, and Aplos Mail can't open it. Save the encrypted file below to open it in an app that has the key.".to_owned(),
+        "encrypted" => "This message is encrypted, and Aplos Mail can't open it. File › Save Original… keeps it, to open in an app that has the key.".to_owned(),
         _ => return None,
     };
     let mut r = row().key("problem").w_full().gap(6.0).center_y().flex_wrap().role("note").label(said.clone()).child(text(said).font(ty::UI).color(i.muted).wrap().shrink().a11y_hidden());
@@ -4729,7 +4729,7 @@ fn link_hint<S: Host>(k: &Kit, html: &Html) -> Option<El> {
     let bar = move |e: El| bar(e).key("link-hint").min_h(24.0).px(8.0).py(3.0).gap(6.0).center_y().radius(6.0).fill(i.raised).border(1.0, i.edge);
     if refused {
         let scheme = url.split(':').next().unwrap_or("").to_owned();
-        let said = format!("Crypt opens web and mail links only; this is a “{scheme}:” link.");
+        let said = format!("Aplos Mail opens web and mail links only; this is a “{scheme}:” link.");
         return Some(bar(row()).role("status").label(said.clone()).child(text(said).font(ty::META).color(i.muted).truncate()));
     }
     let (host, path) = match &check {

@@ -21,8 +21,8 @@ use std::{
 use tokio::sync::{Mutex, watch};
 
 const LIMIT: usize = 512 * 1024;
-const UNREADABLE: &str = "Crypt couldn't read its saved desktop preferences.";
-const UNSAVED: &str = "Crypt couldn't save its desktop preferences.";
+const UNREADABLE: &str = "Aplos Mail couldn't read its saved desktop preferences.";
+const UNSAVED: &str = "Aplos Mail couldn't save its desktop preferences.";
 const NO_THEME: &str = "No theme with that id; list_themes lists them.";
 
 #[derive(Clone, Default, Serialize, Deserialize)]

@@ -228,7 +228,7 @@ pub fn problem_words(p: &inbox_api::GoogleClientProblem) -> &'static str {
     match p {
         P::MalformedId => "That isn't a Google client ID. It ends in .apps.googleusercontent.com.",
         P::WrongType { .. } => "That's a Web application client. Make a Desktop app client.",
-        P::RedirectNotAllowed => "This client doesn't let Crypt sign in. Make a Desktop app client.",
+        P::RedirectNotAllowed => "This client doesn't let Aplos Mail sign in. Make a Desktop app client.",
         P::NotFound => "Google doesn't know this client ID. Check that it's copied whole.",
         P::Deleted => "This client was deleted in Google Cloud.",
         P::Disabled => "This client is turned off in Google Cloud.",

@@ -25,11 +25,11 @@ pub(super) fn load(folder: &Path, id: &str) -> Result<ThemeFile, String> {
 }
 
 fn read_file(path: &Path) -> Result<ThemeFile, String> {
-    let size = std::fs::metadata(path).map_err(|_| "Crypt couldn't read it.".to_owned())?.len();
+    let size = std::fs::metadata(path).map_err(|_| "Aplos Mail couldn't read it.".to_owned())?.len();
     if size > FILE_LIMIT {
         return Err(format!("larger than {} KB.", FILE_LIMIT / 1024));
     }
-    let text = std::fs::read_to_string(path).map_err(|_| "Crypt couldn't read it as UTF-8 text.".to_owned())?;
+    let text = std::fs::read_to_string(path).map_err(|_| "Aplos Mail couldn't read it as UTF-8 text.".to_owned())?;
     themes::read(&text, |s| serde_json::from_str::<Raw>(s).map_err(|e| e.to_string()))
 }
 
@@ -87,7 +87,7 @@ pub(super) fn install(folder: &Path, arguments: &Value) -> Value {
         Ok(checked) => checked,
         Err(why) => return refusal(format!("The theme isn't valid: {why} Nothing was written.")),
     };
-    let Ok(mut bytes) = serde_json::to_vec_pretty(theme) else { return refusal("Crypt couldn't write the theme.") };
+    let Ok(mut bytes) = serde_json::to_vec_pretty(theme) else { return refusal("Aplos Mail couldn't write the theme.") };
     bytes.push(b'\n');
     if bytes.len() as u64 > FILE_LIMIT {
         return refusal(format!("The theme is larger than {} KB. Nothing was written.", FILE_LIMIT / 1024));
@@ -102,7 +102,7 @@ pub(super) fn install(folder: &Path, arguments: &Value) -> Value {
         return refusal(format!("The themes folder already holds {MAX_FILES} themes; remove one first. Nothing was written."));
     }
     if save(folder, &dest, &bytes).is_err() {
-        return refusal("Crypt couldn't save the theme in its themes folder.");
+        return refusal("Aplos Mail couldn't save the theme in its themes folder.");
     }
     ok(json!({"id": id, "name": checked.name, "file": file}))
 }

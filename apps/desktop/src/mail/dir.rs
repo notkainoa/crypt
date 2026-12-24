@@ -709,12 +709,12 @@ pub fn kind_name(kind: &str) -> &'static str {
 /// name the app and "the provider").
 fn provider_sentence(kind: FailureKind) -> &'static str {
     match kind {
-        FailureKind::RateLimited => "The server asked Crypt to slow down. Trying again shortly.",
+        FailureKind::RateLimited => "The server asked Aplos Mail to slow down. Trying again shortly.",
         FailureKind::Permission => "The server doesn't allow this.",
         FailureKind::NotFound => "This mail is no longer on the server.",
         FailureKind::InvalidRequest => "The server turned this down. Try again later.",
         FailureKind::Refused => "The server refused. Try again in a moment.",
-        FailureKind::Unavailable => "The server is unavailable for now. Crypt tries again by itself.",
+        FailureKind::Unavailable => "The server is unavailable for now. Aplos Mail tries again by itself.",
         FailureKind::InvalidResponse => "The server's answer couldn't be read.",
         FailureKind::Limit => "This message is too large to show.",
     }
@@ -729,20 +729,20 @@ pub fn sync_sentence(f: Fault) -> &'static str {
 
 pub fn sentence(f: Fault) -> &'static str {
     match f {
-        Fault::Offline => "The server can't be reached. Crypt tries again when it can.",
+        Fault::Offline => "The server can't be reached. Aplos Mail tries again when it can.",
         Fault::AuthRequired => "The account needs to be signed in again.",
         Fault::Certificate => "The server's certificate isn't trusted.",
         Fault::ServerRefused => "The server refused. Try again in a moment.",
         Fault::Provider(p) if p.reason == "noSecretService" => p.sentence(),
         Fault::Provider(p) => provider_sentence(p.kind),
-        Fault::Credentials => concat!("Crypt couldn't open ", mac!(keychain), ". Unlock it, then try again."),
+        Fault::Credentials => concat!("Aplos Mail couldn't open ", mac!(keychain), ". Unlock it, then try again."),
         Fault::ReadOnly => crate::words::READ_ONLY,
         Fault::Stale => "The mailbox changed. Try again.",
-        Fault::Invalid => "Crypt can't do that here.",
-        Fault::Storage => concat!("The mail on ", mac!(), " couldn't be updated. Quit and reopen Crypt", mac!(there), "."),
-        Fault::Busy => "Another copy of Crypt has this mail open. Quit it, then try again.",
-        Fault::RateLimited(_) => "The server asked Crypt to slow down. Trying again shortly.",
-        Fault::Full | Fault::Closed => "Crypt is busy. Try again in a moment.",
+        Fault::Invalid => "Aplos Mail can't do that here.",
+        Fault::Storage => concat!("The mail on ", mac!(), " couldn't be updated. Quit and reopen Aplos Mail", mac!(there), "."),
+        Fault::Busy => "Another copy of Aplos Mail has this mail open. Quit it, then try again.",
+        Fault::RateLimited(_) => "The server asked Aplos Mail to slow down. Trying again shortly.",
+        Fault::Full | Fault::Closed => "Aplos Mail is busy. Try again in a moment.",
     }
 }
 

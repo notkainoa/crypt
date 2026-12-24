@@ -61,13 +61,13 @@ impl ProviderFailure {
             return "No Secret Service is available; run inboxctl --profile PATH credentials file on the server to store passwords in private files.";
         }
         match self.kind {
-            FailureKind::RateLimited => "The provider asked Crypt to slow down.",
+            FailureKind::RateLimited => "The provider asked Aplos Mail to slow down.",
             FailureKind::Permission => "The provider denied permission for this mail request.",
             FailureKind::NotFound => "The requested mail is no longer available.",
             FailureKind::InvalidRequest => "The provider rejected a mail request as invalid.",
             FailureKind::Unavailable => "The mail provider is temporarily unavailable.",
             FailureKind::Refused => "The mail provider refused this request.",
-            FailureKind::InvalidResponse => "Crypt could not interpret the mail response.",
+            FailureKind::InvalidResponse => "Aplos Mail could not interpret the mail response.",
             FailureKind::Limit => "The message exceeds the reader's size or nesting limit.",
         }
     }

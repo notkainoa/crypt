@@ -5,7 +5,7 @@
 use inbox_store::plan::{Plan, PlanGoogle};
 use std::path::Path;
 
-const SERVICE: &str = "ly.anoma.inbox.imap";
+const SERVICE: &str = "me.kainoa.aplos.imap";
 
 /// GOOGLE_CLIENT_ID's value, read from the file (None: unreadable or no such line).
 fn file_client_id(path: &str) -> Option<String> {

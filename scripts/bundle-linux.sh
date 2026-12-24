@@ -159,19 +159,19 @@ done
 for icon in 192 512; do
     [ -f "$root/apps/desktop/assets/Inbox-$icon.png" ] || die "Missing icon: apps/desktop/assets/Inbox-$icon.png"
 done
-desktop="$stage/ly.anoma.inbox.desktop"
+desktop="$stage/me.kainoa.aplos.desktop"
 cat > "$desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Crypt
 Exec=inbox %u
-Icon=ly.anoma.inbox
+Icon=me.kainoa.aplos
 Categories=Network;Email;
 MimeType=x-scheme-handler/mailto;x-scheme-handler/inbox;
-StartupWMClass=ly.anoma.inbox
+StartupWMClass=me.kainoa.aplos
 StartupNotify=true
 EOF
-desktop_deb="$stage/ly.anoma.inbox.deb.desktop"
+desktop_deb="$stage/me.kainoa.aplos.deb.desktop"
 sed 's|^Exec=inbox |Exec=/usr/bin/inbox |' "$desktop" > "$desktop_deb"
 if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$desktop_deb" "$desktop"
@@ -192,9 +192,9 @@ install -d -m 755 "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/applications" \
     "$pkg/usr/share/icons/hicolor/512x512/apps" "$pkg/usr/share/icons/hicolor/192x192/apps"
 install -m 755 "$gui" "$pkg/usr/bin/inbox"
 install -m 755 "$cli" "$pkg/usr/bin/inboxctl"
-install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$pkg/usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png"
-install -m 644 "$root/apps/desktop/assets/Inbox-192.png" "$pkg/usr/share/icons/hicolor/192x192/apps/ly.anoma.inbox.png"
-install -m 644 "$desktop_deb" "$pkg/usr/share/applications/ly.anoma.inbox.desktop"
+install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$pkg/usr/share/icons/hicolor/512x512/apps/me.kainoa.aplos.png"
+install -m 644 "$root/apps/desktop/assets/Inbox-192.png" "$pkg/usr/share/icons/hicolor/192x192/apps/me.kainoa.aplos.png"
+install -m 644 "$desktop_deb" "$pkg/usr/share/applications/me.kainoa.aplos.desktop"
 mkdir -p "$pkg/usr/share/crypt"
 cp -R "$web" "$pkg/usr/share/crypt/web"
 cat > "$pkg/DEBIAN/control" <<EOF
@@ -216,7 +216,7 @@ fi
 EOF
 cat > "$pkg/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
-# Best effort, as on install. Nothing here touches ~/.local/share/ly.anoma.inbox: that folder is
+# Best effort, as on install. Nothing here touches ~/.local/share/me.kainoa.aplos: that folder is
 # the person's mail, and removing this package never deletes it.
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true
@@ -230,11 +230,11 @@ appdir="$stage/Inbox.AppDir"
 install -d -m 755 "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/512x512/apps"
 install -m 755 "$gui" "$appdir/usr/bin/inbox"
 install -m 755 "$cli" "$appdir/usr/bin/inboxctl"
-install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$appdir/ly.anoma.inbox.png"
-ln -s ly.anoma.inbox.png "$appdir/.DirIcon"
-install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$appdir/usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png"
-install -m 644 "$desktop" "$appdir/ly.anoma.inbox.desktop"
-install -m 644 "$desktop" "$appdir/usr/share/applications/ly.anoma.inbox.desktop"
+install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$appdir/me.kainoa.aplos.png"
+ln -s me.kainoa.aplos.png "$appdir/.DirIcon"
+install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$appdir/usr/share/icons/hicolor/512x512/apps/me.kainoa.aplos.png"
+install -m 644 "$desktop" "$appdir/me.kainoa.aplos.desktop"
+install -m 644 "$desktop" "$appdir/usr/share/applications/me.kainoa.aplos.desktop"
 mkdir -p "$appdir/usr/share/crypt"
 cp -al "$pkg/usr/share/crypt/web" "$appdir/usr/share/crypt/web"
 cat > "$appdir/AppRun" <<'EOF'
@@ -531,8 +531,8 @@ sha256sum "$deb" "$appimage"
 
 archive="$target/dist/Inbox-${version}-${arch}.tar.gz"
 tar -czf "$archive" -C "$appdir" --transform='s,^,inbox/,' \
-    usr/bin/{inbox,inboxctl} usr/share/applications/ly.anoma.inbox.desktop \
-    usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png usr/share/crypt/web
+    usr/bin/{inbox,inboxctl} usr/share/applications/me.kainoa.aplos.desktop \
+    usr/share/icons/hicolor/512x512/apps/me.kainoa.aplos.png usr/share/crypt/web
 sha256sum "$archive"
 
 if command -v rpmbuild >/dev/null; then
@@ -554,8 +554,8 @@ cp -a "%{inbox_pkg}/usr" "%{buildroot}/"
 %files
 /usr/bin/inbox
 /usr/bin/inboxctl
-/usr/share/applications/ly.anoma.inbox.desktop
-/usr/share/icons/hicolor/*/apps/ly.anoma.inbox.png
+/usr/share/applications/me.kainoa.aplos.desktop
+/usr/share/icons/hicolor/*/apps/me.kainoa.aplos.png
 /usr/share/crypt
 EOF
     rpmbuild -bb --define "_topdir $stage/rpmbuild" --define "_rpmdir $target/dist" \

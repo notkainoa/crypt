@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 const KEY: &str = "6f1d9c52-0b7e-4a83-9d4f-27c0e5a1b836";
 /// The keychain service of this app's key: its own, not the accounts' passwords' (an earlier build
 /// kept it there, and keychain-orphans lists that service).
-const KEY_SERVICE: &str = "ly.anoma.inbox.device";
+const KEY_SERVICE: &str = "me.kainoa.aplos.device";
 /// A server's copy is in step when it is this close behind.
 const IN_STEP_MS: i64 = 5_000;
 /// Between one address being tried and the next.

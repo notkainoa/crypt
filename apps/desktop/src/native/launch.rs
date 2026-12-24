@@ -108,7 +108,7 @@ fn forced() -> Option<Cannot> {
     }
     match inbox_api::lab_var!("INBOX_TEST_CANNOT").ok()?.as_str() {
         "full" => Some(Cannot::DiskFull),
-        "unwritable" => Some(Cannot::NotWritable(PathBuf::from("/Users/you/Library/Application Support/ly.anoma.inbox/data/ly.anoma.inbox/profile"))),
+        "unwritable" => Some(Cannot::NotWritable(PathBuf::from("/Users/you/Library/Application Support/me.kainoa.aplos/data/me.kainoa.aplos/profile"))),
         "damaged" => Some(Cannot::Damaged),
         _ => None,
     }
@@ -244,7 +244,7 @@ fn damaged(s: &mut App, dir: &Path, file: &Path) {
             Some(0) => {
                 let aside = aside(dir);
                 let confirm = format!(
-                    "Crypt moves its damaged folder to {} and keeps it there; nothing is deleted. Then it opens with no accounts: add yours again and their mail downloads again.\n\nDrafts and messages waiting to send that were only on {} stay in that folder; they won't be in Crypt.",
+                    "Aplos Mail moves its damaged folder to {} and keeps it there; nothing is deleted. Then it opens with no accounts: add yours again and their mail downloads again.\n\nDrafts and messages waiting to send that were only on {} stay in that folder; they won't be in Aplos Mail.",
                     aside.display(),
                     w::THIS_COMPUTER
                 );
@@ -260,7 +260,7 @@ fn damaged(s: &mut App, dir: &Path, file: &Path) {
                     }
                     Err(e) => {
                         log(&format!("couldn't set the damaged folder aside: {e}"));
-                        let why = format!("Crypt couldn't move {} ({e}). Nothing was changed. Move it somewhere else yourself, then open Crypt again.", dir.display());
+                        let why = format!("Aplos Mail couldn't move {} ({e}). Nothing was changed. Move it somewhere else yourself, then open Aplos Mail again.", dir.display());
                         ask_dialog(w::CANNOT_OPEN, &why, &["Quit"]);
                     }
                 }

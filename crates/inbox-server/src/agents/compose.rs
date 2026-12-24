@@ -152,9 +152,9 @@ pub(super) fn local_path(path: &str, profile: &Path, directory: bool) -> Result<
             })
         })
     });
-    if !allowed || resolved.starts_with(profile.canonicalize().map_err(|_| refusal("Cannot resolve the Crypt profile."))?) {
+    if !allowed || resolved.starts_with(profile.canonicalize().map_err(|_| refusal("Cannot resolve the Aplos Mail profile."))?) {
         return Err(refusal(
-            "Choose a file or folder outside system, configuration and Crypt profile directories.",
+            "Choose a file or folder outside system, configuration and Aplos Mail profile directories.",
         ));
     }
     if directory {

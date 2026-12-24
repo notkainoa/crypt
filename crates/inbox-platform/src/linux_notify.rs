@@ -18,8 +18,8 @@ use crate::{NotifyClick, NotifyMessage, NotifyPermission};
 
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
-const APP_NAME: &str = "Crypt";
-const APP_ICON: &str = "ly.anoma.inbox";
+const APP_NAME: &str = "Aplos Mail";
+const APP_ICON: &str = "me.kainoa.aplos";
 /// How long `post` waits for the worker's answer before reporting failure.
 const REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 

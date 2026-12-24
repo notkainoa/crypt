@@ -588,11 +588,11 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, feed: Option<(Vec
     if more > 0 {
         let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
         #[cfg(target_os = "macos")]
-        out.push((None, SUMMARY.to_owned(), mac_notify::Notification::new(SUMMARY, "Crypt").body(words)));
+        out.push((None, SUMMARY.to_owned(), mac_notify::Notification::new(SUMMARY, "Aplos Mail").body(words)));
         #[cfg(target_os = "linux")]
-        out.push((None, SUMMARY.to_owned(), inbox_platform::NotifyMessage { id: SUMMARY.to_owned(), title: "Crypt".to_owned(), body: words, ..Default::default() }));
+        out.push((None, SUMMARY.to_owned(), inbox_platform::NotifyMessage { id: SUMMARY.to_owned(), title: "Aplos Mail".to_owned(), body: words, ..Default::default() }));
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        out.push((None, SUMMARY.to_owned(), rune_mac::notify::Notification::new(SUMMARY, "Crypt").body(words)));
+        out.push((None, SUMMARY.to_owned(), rune_mac::notify::Notification::new(SUMMARY, "Aplos Mail").body(words)));
     }
     for (target, id, n) in out {
         #[cfg(target_os = "macos")]

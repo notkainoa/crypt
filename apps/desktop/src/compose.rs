@@ -1232,7 +1232,7 @@ fn failure_words(f: Option<&inbox_api::SendFailure>) -> String {
         Some(F::SignInNeeded) => "Sign in to this account again in Settings › Accounts, then send it again.".to_owned(),
         Some(F::SenderNotAllowed) => crate::words::SENDER_REFUSED.to_owned(),
         Some(F::SubmissionDisabled) => "The server refused the message because the organization disabled SMTP for this mailbox.".to_owned(),
-        Some(F::RateLimited { retry_after }) => crate::words::plural(retry_after.map_or(1, |s| s.div_ceil(60).max(1) as usize), "The server asked Crypt to wait before sending more. Try again in a minute.", "The server asked Crypt to wait before sending more. Try again in {n} minutes."),
+        Some(F::RateLimited { retry_after }) => crate::words::plural(retry_after.map_or(1, |s| s.div_ceil(60).max(1) as usize), "The server asked Aplos Mail to wait before sending more. Try again in a minute.", "The server asked Aplos Mail to wait before sending more. Try again in {n} minutes."),
         Some(F::ServerSaidNo { text, .. }) if !text.trim().is_empty() => {
             // Its words, without the reply code ahead of them ("550 5.7.1").
             let words: Vec<&str> = text.split_whitespace().skip_while(|w| w.trim_end_matches('-').chars().all(|c| c.is_ascii_digit() || c == '.')).collect();

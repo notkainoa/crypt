@@ -141,11 +141,11 @@ fn answered(carried: &Carried, text: &str, message: &Value, id: Option<&Value>) 
         Ok(answer) => answer,
         Err(Absent::Unavailable) => id.map(|id| serde_json::json!({
             "jsonrpc":"2.0","id":id,"error":{"code":-31000,
-            "message":"Crypt is restarting or unavailable. Retry in 3 seconds.",
+            "message":"Aplos Mail is restarting or unavailable. Retry in 3 seconds.",
             "data":{"reason":"service_unavailable","retry_after_seconds":3}}
         })),
-        Err(Absent::NotRunning) => failed(id, -31002, "Crypt disconnected before answering. Check the result before repeating a change."),
-        Err(Absent::Refused(status)) => failed(id, -31001, &format!("Crypt's service refused this ({status}).")),
+        Err(Absent::NotRunning) => failed(id, -31002, "Aplos Mail disconnected before answering. Check the result before repeating a change."),
+        Err(Absent::Refused(status)) => failed(id, -31001, &format!("Aplos Mail's service refused this ({status}).")),
     };
     if let Some(answer) = answer {
         write(carried, &answer);

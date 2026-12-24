@@ -33,12 +33,12 @@ const ACTIONS: usize = 30;
 const CONVERSATIONS: usize = 50;
 /// What an OpenCode action says when it can't run, and what a read that failed says.
 const CONNECT: &str = "Connect OpenCode in Settings › OpenCode first.";
-const UNREAD: &str = "Crypt couldn't read that conversation.";
+const UNREAD: &str = "Aplos Mail couldn't read that conversation.";
 /// What a copy answers, and what an actions.json that isn't one says.
 const COPIED: &str = "Copied as Markdown.";
 const SHAPE: &str = r#"actions.json is a list of actions: {"actions":[…]}."#;
 /// What an action's id may be, as one sentence for a file that gives another.
-const ID: &str = r#"An action's id is 3 to 64 characters of a–z, 0–9, "." and "-", with a "." in it; ids starting with "inbox." are Crypt's own."#;
+const ID: &str = r#"An action's id is 3 to 64 characters of a–z, 0–9, "." and "-", with a "." in it; ids starting with "inbox." are Aplos Mail's own."#;
 
 /// One action, as actions.json writes it and as the app has it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,7 +188,7 @@ pub(crate) async fn run_route(State(served): State<Arc<Served>>, method: Method,
         return crate::http::json(StatusCode::OK, &Ran { ok: false, result: CONNECT.to_owned(), copy: None });
     }
     // The same reader the agents' own read_conversation tool goes through: one answer for both.
-    let caller = Caller { client: "inbox".into(), row: "inbox".into(), name: "Crypt".into(), scope: inbox_core::scope::Scope::default() };
+    let caller = Caller { client: "inbox".into(), row: "inbox".into(), name: "Aplos Mail".into(), scope: inbox_core::scope::Scope::default() };
     let mut conversations = Vec::new();
     for conversation in &pressed.conversations {
         let answer = match tool_call(&served, &agents, &caller, "read_conversation", json!({ "conversation": conversation, "max_chars": 20000 })).await {
@@ -232,14 +232,14 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "list_actions",
             "title": "List actions",
-            "description": "The buttons the person has in Crypt's ⌘K, conversation menus and reader, built-in ones first.",
+            "description": "The buttons the person has in Aplos Mail's ⌘K, conversation menus and reader, built-in ones first.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "set_actions",
             "title": "Set actions",
-            "description": r#"Replaces the person's own actions; Crypt's built-in ones stay. Each shows where "show" says and runs only when the person presses it. An action can run a command on this Mac, which is why it needs the person's permission."#,
+            "description": r#"Replaces the person's own actions; Aplos Mail's built-in ones stay. Each shows where "show" says and runs only when the person presses it. An action can run a command on this Mac, which is why it needs the person's permission."#,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -272,7 +272,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
 /// are held to the same rules.
 async fn set_actions(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     if !agents.clients.allows(&caller.client, Tier::Manage) {
-        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Crypt › Settings › Agents.", caller.name)));
+        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents.", caller.name)));
     }
     if arguments.get("actions").is_none() {
         return Err(CallError::Invalid("actions is needed.".into()));
@@ -356,7 +356,7 @@ fn builtin() -> Vec<Action> {
             target: Scope::Selection,
             effect: Effect::Read,
             show: everywhere(),
-            run: Run::Target(Target::Opencode(OpenCodeTarget { session: "new".to_owned(), prompt: Some("The person sent you this from Crypt.".to_owned()) })),
+            run: Run::Target(Target::Opencode(OpenCodeTarget { session: "new".to_owned(), prompt: Some("The person sent you this from Aplos Mail.".to_owned()) })),
             key: None,
             // Under the pointer once OpenCode is connected (it's offered only then).
             hover: true,
@@ -551,7 +551,7 @@ fn parse(value: &Value) -> Result<Vec<Action>, String> {
             Effect::Submit => Some("submit"),
         };
         if let Some(effect) = unsupported {
-            return Err(format!("{place}: Crypt runs actions that read or change what can be put back; this one is {effect}."));
+            return Err(format!("{place}: Aplos Mail runs actions that read or change what can be put back; this one is {effect}."));
         }
         if let Run::Target(target) = &action.run
             && let Err(why) = check(target)
@@ -570,7 +570,7 @@ fn parse(value: &Value) -> Result<Vec<Action>, String> {
         if let Some(text) = action.key.take() {
             let key = key_of(&text).map_err(|why| format!("{place}: {why}"))?;
             if let Some(what) = reserved(&key) {
-                return Err(format!("{place}: {} is Crypt's own key for {what}.", shown(&key)));
+                return Err(format!("{place}: {} is Aplos Mail's own key for {what}.", shown(&key)));
             }
             if let Some(other) = actions.iter().find(|had| had.key.as_deref() == Some(key.as_str())) {
                 return Err(format!("{place}: {} is already the key for {:?}.", shown(&key), other.name));
@@ -605,13 +605,13 @@ fn action_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "id": { "type": "string", "minLength": 3, "maxLength": 64, "description": r#"a–z, 0–9, "." and "-", with a "." in it; not starting with "inbox.", which are Crypt's own."# },
+            "id": { "type": "string", "minLength": 3, "maxLength": 64, "description": r#"a–z, 0–9, "." and "-", with a "." in it; not starting with "inbox.", which are Aplos Mail's own."# },
             "version": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 1, "description": "A whole number from 1; 1 when left out." },
             "name": { "type": "string", "minLength": 1, "maxLength": 60, "description": "What the button says." },
             "target": { "type": "string", "enum": ["entry", "selection"], "description": r#""entry": one conversation; "selection": one or more."# },
-            "effect": { "type": "string", "enum": ["read", "desired_set", "irreversible", "submit"], "description": r#""read" changes nothing; "desired_set" changes mail, which undo takes back. Crypt runs only these two from a file."# },
+            "effect": { "type": "string", "enum": ["read", "desired_set", "irreversible", "submit"], "description": r#""read" changes nothing; "desired_set" changes mail, which undo takes back. Aplos Mail runs only these two from a file."# },
             "show": { "type": "array", "minItems": 1, "default": ["menu", "row", "reader"], "description": r#""menu" is ⌘K, "row" a conversation's right-click menu, "reader" the open conversation's More; all three when left out."#, "items": { "type": "string", "enum": ["menu", "row", "reader"] } },
-            "key": { "type": "string", "description": r#"A key that runs it on the row under the pointer, or the picks: a letter or digit, alone, with "shift+" or "cmd+shift+". Crypt's own keys are refused."# },
+            "key": { "type": "string", "description": r#"A key that runs it on the row under the pointer, or the picks: a letter or digit, alone, with "shift+" or "cmd+shift+". Aplos Mail's own keys are refused."# },
             "hover": { "type": "boolean", "default": false, "description": "A button under the pointer beside Done and Remind me; the first two declared show, the rest stay in the menus." },
             "label": { "type": "string", "minLength": 1, "maxLength": 14, "description": "What that button says, when the name is longer than 14 characters." },
             "run": {

@@ -144,7 +144,7 @@ pub fn login_page(failed: bool) -> Response {
     };
     let username = escape(crate::USERNAME);
     page(&format!(
-        r#"<h1>Crypt</h1>
+        r#"<h1>Aplos Mail</h1>
 {failed}<form method="post" action="/auth/login">
   <div class="field">
     <label for="username">Username</label>
@@ -179,7 +179,7 @@ pub fn connect_page(code: &str, spent: bool) -> Response {
 pub fn setup_page(invalid: bool) -> Response {
     let message = if invalid { "<p>Use 16–256 bytes with no control characters.</p>" } else { "" };
     page(&format!(r#"<h1>You’re signed in</h1>
-<p><a href="/">Continue to Crypt</a> to keep your current password. You can return to this page later.</p>
+<p><a href="/">Continue to Aplos Mail</a> to keep your current password. You can return to this page later.</p>
 {message}<form method="post">
 <label for="password">New password for inbox (at least 16 characters)</label>
 <input type="password" name="password" id="password" autocomplete="new-password" minlength="16" required>
@@ -191,8 +191,8 @@ pub fn setup_page(invalid: bool) -> Response {
 /// What every page becomes when this build has no web app.
 pub fn missing_page() -> Response {
     page(
-        r#"<h1>Crypt</h1>
-<p>The web app isn't included in this copy of Crypt.</p>"#,
+        r#"<h1>Aplos Mail</h1>
+<p>The web app isn't included in this copy of Aplos Mail.</p>"#,
     )
 }
 
@@ -204,7 +204,7 @@ fn page(content: &str) -> Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Crypt</title>
+<title>Aplos Mail</title>
 <style>
 {STYLE}</style>
 </head>

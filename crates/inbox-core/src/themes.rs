@@ -21,9 +21,9 @@ pub const MAX_FILES: usize = 64;
 /// The longest a theme's name may be.
 pub const NAME_LIMIT: usize = 40;
 
-/// The themes folder for a profile: beside it (`~/Library/Application Support/ly.anoma.inbox/themes`
-/// for the usual profile on macOS, `%APPDATA%\ly.anoma.inbox\themes` on Windows,
-/// `$XDG_DATA_HOME/ly.anoma.inbox/themes` on Linux).
+/// The themes folder for a profile: beside it (`~/Library/Application Support/me.kainoa.aplos/themes`
+/// for the usual profile on macOS, `%APPDATA%\me.kainoa.aplos\themes` on Windows,
+/// `$XDG_DATA_HOME/me.kainoa.aplos/themes` on Linux).
 pub fn folder(profile: &Path) -> PathBuf {
     profile.parent().map_or_else(|| profile.join("themes"), |p| p.join("themes"))
 }
@@ -356,7 +356,7 @@ pub fn built_in_ids() -> String {
 pub fn starter(name: &str) -> String {
     let name = name.replace(['\\', '"'], "");
     format!(
-        r##"// A Crypt theme. It extends OpenCode: set only the tokens you want to change, in light and dark.
+        r##"// A Aplos Mail theme. It extends OpenCode: set only the tokens you want to change, in light and dark.
 // Colours are #rrggbb, #rrggbbaa or oklch(L C H). Every token is listed in docs/themes.md.
 // Saving this file changes Crypt at once; pick the theme in Settings > Appearance.
 {{

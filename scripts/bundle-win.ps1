@@ -205,7 +205,7 @@ try {
     $build = Invoke-Program 'rustc' @('--edition', '2024', '-O', (Join-Path $PSScriptRoot 'win-installer.rs'), '-o', $setup) @{
         INBOX_PAYLOAD_ZIP = $zip
         INBOX_VERSION = $version
-        INBOX_APP_ID = 'ly.anoma.inbox'
+        INBOX_APP_ID = 'me.kainoa.aplos'
     }
     if ($build.ExitCode -ne 0) { throw "rustc failed for scripts/win-installer.rs: $($build.Output.Trim())" }
     $setup = Join-Path $dist "Inbox-$version-windows-x64-setup.exe"

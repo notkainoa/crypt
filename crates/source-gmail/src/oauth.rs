@@ -726,11 +726,11 @@ impl Flow {
     }
 }
 
-const PAGE_DONE: &str = "Google let Crypt in. You can close this page.";
-const PAGE_REFUSED: &str = "Crypt wasn't allowed, so nothing was added. You can close this page.";
-const PAGE_BLOCKED: &str = "Your organization doesn't allow Crypt, so nothing was added. You can close this page.";
-const PAGE_CLOSED: &str = "Signing in was stopped in Crypt. You can close this page.";
-const PAGE_OTHER: &str = "Crypt isn't waiting for this page. You can close it.";
+const PAGE_DONE: &str = "Google let Aplos Mail in. You can close this page.";
+const PAGE_REFUSED: &str = "Aplos Mail wasn't allowed, so nothing was added. You can close this page.";
+const PAGE_BLOCKED: &str = "Your organization doesn't allow Aplos Mail, so nothing was added. You can close this page.";
+const PAGE_CLOSED: &str = "Signing in was stopped in Aplos Mail. You can close this page.";
+const PAGE_OTHER: &str = "Aplos Mail isn't waiting for this page. You can close it.";
 /// Receive the redirect on a native client's loopback when the engine is on another machine.
 /// The engine still owns the verifier, validates the redirect and exchanges the code.
 pub async fn client_callback(listener: std::net::TcpListener, redirect: Url, state: Zeroizing<String>) -> Result<Zeroizing<String>> {
@@ -744,7 +744,7 @@ pub async fn client_callback(listener: std::net::TcpListener, redirect: Url, sta
             u.set_query(None);
             matches && u == redirect
         });
-        respond_text(&mut socket, if valid { "Return to Crypt to finish signing in." } else { PAGE_OTHER }, !valid).await;
+        respond_text(&mut socket, if valid { "Return to Aplos Mail to finish signing in." } else { PAGE_OTHER }, !valid).await;
         if valid { return request; }
     }
 }

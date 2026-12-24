@@ -486,7 +486,7 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     let mut out = vec![
         // Crypt (the app menu). Rune puts these right after About, which winit made and
         // `inbox_mac::tidy_menus` hides in favour of this one.
-        Item::new(AppMenu, "about", "About Crypt", about),
+        Item::new(AppMenu, "about", "About Aplos Mail", about),
     ];
     // A build that updates itself: Check for Updates…, or Restart to Update once one is ready.
     match super::update_state(s) {
@@ -501,7 +501,7 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
         // ⌘Q through the window like any key, so what was typed just before is in its field when
         // the draft is saved; then the app quits. AppKit's own Quit (hidden, `tidy_menus`) stays
         // for the Dock, logout and shutdown.
-        Item::new(AppMenu, "quit", "Quit Crypt", quit).key("mod+q").after("terminate:"),
+        Item::new(AppMenu, "quit", "Quit Aplos Mail", quit).key("mod+q").after("terminate:"),
         // File
         Item::new(Menu("File"), "new-message", "New Message", new_message_item).key("mod+n").on(new_message),
         // The composer's own Attach (its button, ⇧⌘A), only while a message is being written.
@@ -643,7 +643,7 @@ fn about(s: &mut App, _: &mut Tx) {
     }
     // "Version 0.1.0 Beta (1234)": the whole line as the application version (`about_version`),
     // and an empty build version so AppKit adds no parentheses of its own.
-    inbox_mac::about("Crypt", &super::about_version(), "");
+    inbox_mac::about("Aplos Mail", &super::about_version(), "");
 }
 
 /// "Undo Archive": what Z takes back next, by its notice's words; "Undo" in a text field.
@@ -949,7 +949,7 @@ fn dump(items: &[Item], shown: &[Shown], last: &[Shown]) {
     let mut out = String::new();
     for (item, seen) in items.iter().zip(shown) {
         let menu = match item.place {
-            Place::App => "Crypt",
+            Place::App => "Aplos Mail",
             Place::Menu(name) => name,
             Place::Dock => "Dock",
         };

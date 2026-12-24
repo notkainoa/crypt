@@ -126,7 +126,7 @@ pub fn shown() {
 /// A call to the service with this browser's session; what it answered (null for nothing), or why
 /// not.
 pub async fn call(method: &str, path: &str) -> Result<serde_json::Value, String> {
-    let unreached = || "Crypt can't reach your Mac.".to_owned();
+    let unreached = || "Aplos Mail can't reach your Mac.".to_owned();
     match answer(method, path).await.ok_or_else(unreached)? {
         (200..=299, said) => Ok(said),
         (401, _) => {
@@ -134,7 +134,7 @@ pub async fn call(method: &str, path: &str) -> Result<serde_json::Value, String>
             Err(String::new())
         }
         // The service's own sentence, where it has one.
-        (n, said) => Err(said["error"].as_str().filter(|s| s.contains(' ')).map_or_else(|| format!("Crypt's service refused that ({n})."), str::to_owned)),
+        (n, said) => Err(said["error"].as_str().filter(|s| s.contains(' ')).map_or_else(|| format!("Aplos Mail's service refused that ({n})."), str::to_owned)),
     }
 }
 

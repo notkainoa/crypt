@@ -1239,7 +1239,7 @@ mod tests {
             same_org: false,
             from_address: "rep@outbound.example".into(),
             headers: "X-Apollo-Sequence-Id: seq_123".into(),
-            subject: "Quick question about Crypt".into(),
+            subject: "Quick question about Aplos Mail".into(),
             text: "Hello, wanted to reach out.".into(),
             has_tracking_pixel: false,
         }));
@@ -1284,7 +1284,7 @@ mod tests {
             same_org: false,
             from_address: "friend@example.org".into(),
             headers: String::new(),
-            subject: "Loved Crypt!".into(),
+            subject: "Loved Aplos Mail!".into(),
             text: "Just tried the beta and wanted to say thanks.".into(),
             has_tracking_pixel: false,
         }));

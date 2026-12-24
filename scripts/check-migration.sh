@@ -5,7 +5,7 @@
 #   scripts/check-migration.sh --install-plan PROFILE_DIR [INBOX_APP]
 #
 # PROFILE_DIR is a profile folder (the one holding inbox.sqlite), e.g.
-# "~/Library/Application Support/ly.anoma.inbox/profile". The second argument is the build to
+# "~/Library/Application Support/me.kainoa.aplos/profile". The second argument is the build to
 # try: a Crypt.app (its Contents/Helpers/inboxctl is used) or an inboxctl binary.
 #
 # The profile given is never touched: the script refuses while anything has it open, copies its
@@ -239,7 +239,7 @@ if [ "$plan" = yes ]; then
     echo "# Nothing below has been run. Copy and run each block yourself, in order."
     echo
     echo "# 1. Quit Crypt and make sure nothing holds the profile (no output from lsof):"
-    echo "osascript -e 'quit app id \"ly.anoma.inbox\"'"
+    echo "osascript -e 'quit app id \"me.kainoa.aplos\"'"
     echo "lsof -- $(sq "$db") $(sq "$src/owner.lock")"
     echo
     echo "# 2. Back the profile up, whole, beside it (the mail, drafts and the write-ahead log):"
@@ -251,7 +251,7 @@ if [ "$plan" = yes ]; then
     echo
     echo "# To go back to the build you had (only if you need to): quit Crypt, set the opened"
     echo "# profile aside (it's kept, never deleted), put the backup in its place, open the older build."
-    echo "osascript -e 'quit app id \"ly.anoma.inbox\"'"
+    echo "osascript -e 'quit app id \"me.kainoa.aplos\"'"
     echo "mv $(sq "$src") $(sq "$data/profile-after-$stamp")"
     echo "ditto $(sq "$backup") $(sq "$src")"
     echo "# Mail that arrived after the backup is fetched again from the server. Drafts written"

@@ -54,7 +54,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "add_account",
             "title": "Add an account",
-            "description": "Starts adding a Google or Microsoft account, as Crypt's own Add account does. It answers the sign-in link at once: give it to the person to open in a browser on this Mac and sign in, then call sign_in_status with the request. New Gmail and Google Workspace accounts are added with an app password: for google it answers that route (add_imap_account with Gmail's servers) instead of a link, unless Google sign-in is switched on for new accounts or name is an account already signed in with Google (signed in again). It only works when the person allowed changing the setup for this agent.",
+            "description": "Starts adding a Google or Microsoft account, as Aplos Mail's own Add account does. It answers the sign-in link at once: give it to the person to open in a browser on this Mac and sign in, then call sign_in_status with the request. New Gmail and Google Workspace accounts are added with an app password: for google it answers that route (add_imap_account with Gmail's servers) instead of a link, unless Google sign-in is switched on for new accounts or name is an account already signed in with Google (signed in again). It only works when the person allowed changing the setup for this agent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -67,7 +67,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 80,
-                        "description": "The account's name in Crypt; Google or Microsoft when left out."
+                        "description": "The account's name in Aplos Mail; Google or Microsoft when left out."
                     },
                     "client": {
                         "type": "string",
@@ -90,7 +90,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "sign_in_status",
             "title": "Sign-in status",
-            "description": "How a sign-in add_account started is going: still waiting for the person to finish in the browser, added (with the account's name in Crypt), or failed and why.",
+            "description": "How a sign-in add_account started is going: still waiting for the person to finish in the browser, added (with the account's name in Aplos Mail), or failed and why.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -119,7 +119,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
 /// Starts one account's sign-in, and answers its link at once.
 async fn add_account(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     if !agents.clients.allows(&caller.client, Tier::Manage) {
-        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Crypt › Settings › Agents.", caller.name)));
+        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents.", caller.name)));
     }
     let args = object(arguments)?;
     // The kind's word in answers, and the account's name when the caller gives none.
@@ -202,7 +202,7 @@ async fn signed_in_with_google(served: &Served, name: &str) -> Result<bool, Faul
 fn app_password_route() -> Value {
     json!({
         "state": "use_app_password",
-        "why": "Google sign-in is off for new accounts in Crypt: Gmail and Google Workspace are added with IMAP and an app password.",
+        "why": "Google sign-in is off for new accounts in Aplos Mail: Gmail and Google Workspace are added with IMAP and an app password.",
         "app_password_page": inbox_api::GOOGLE_APP_PASSWORDS,
         "needs": "2-Step Verification on the Google account. At work or school the admin may have turned app passwords off: the person asks them to allow app passwords and IMAP for the account.",
         "next": "Ask the person to make an app password on that page, then call add_imap_account with host imap.gmail.com, port 993, tls Implicit, user the full address, that app password, and smtp {host smtp.gmail.com, port 465, tls Implicit}.",
@@ -227,14 +227,14 @@ pub(super) async fn begin(served: &Served, command: Command, kind: &'static str,
         // A reply before any link is the engine refusing the add.
         Ok(Some(Frame::Answer(result))) => {
             let why = match answered(&result) {
-                Ok(_) => "Crypt didn't start the sign-in. Try again.".to_owned(),
+                Ok(_) => "Aplos Mail didn't start the sign-in. Try again.".to_owned(),
                 Err(fault) => fault_words(&fault),
             };
             remember(request, SignIn::Failed { why: why.clone() });
             return Ok(refusal(why));
         }
         // The connection closed, or nothing came at all.
-        Ok(None) | Err(_) => return Ok(refusal("Crypt didn't start the sign-in. Try again.")),
+        Ok(None) | Err(_) => return Ok(refusal("Aplos Mail didn't start the sign-in. Try again.")),
     };
     remember(request, SignIn::Waiting { kind, name: account.clone() });
     tokio::spawn(follow(connection, request, account));

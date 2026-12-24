@@ -77,7 +77,7 @@ pub fn problems(q: &str, labels: &[String]) -> Problems {
             continue;
         }
         if left_out(&q[t.range.clone()]) {
-            out.push((t.range.clone(), format!("Crypt can't leave words out yet: “{}” isn't searched.", &q[t.range.clone()])));
+            out.push((t.range.clone(), format!("Aplos Mail can't leave words out yet: “{}” isn't searched.", &q[t.range.clone()])));
             continue;
         }
         let Some(op) = &t.op else { continue };

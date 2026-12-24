@@ -137,7 +137,7 @@ pub(super) async fn html(served: &Served, key: &Key, id: &str) -> Result<Option<
             .map(String::from_utf8)
             .transpose()
             .map_err(|_| refusal("The message HTML could not be decoded.")),
-        _ => Err(refusal("Crypt could not read the message HTML.")),
+        _ => Err(refusal("Aplos Mail could not read the message HTML.")),
     }
 }
 

@@ -470,7 +470,7 @@ fn run(args: &[&str]) -> Result<()> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--version"] {
-        println!("Crypt {}", inbox_platform::build_version(env!("CARGO_PKG_VERSION")));
+        println!("Aplos Mail {}", inbox_platform::build_version(env!("CARGO_PKG_VERSION")));
         return ExitCode::SUCCESS;
     }
     if matches!(args.as_slice(),[arg] if arg=="--help"||arg=="-h") {
@@ -490,10 +490,10 @@ fn main() -> ExitCode {
                 if let ["--profile", path, ..] = args.iter().map(String::as_str).collect::<Vec<_>>().as_slice()
                     && let Some(pid) = service::owner(Path::new(path))
                 {
-                    eprintln!("inboxctl: Crypt's service has this profile open (process {pid}). Stop it with \"inboxctl --profile PATH service stop\" (and quit Crypt, which starts it again), then run this again. Nothing was done.");
+                    eprintln!("inboxctl: Aplos Mail's service has this profile open (process {pid}). Stop it with \"inboxctl --profile PATH service stop\" (and quit Aplos Mail, which starts it again), then run this again. Nothing was done.");
                     return ExitCode::from(75);
                 }
-                eprintln!("inboxctl: Crypt (or another inboxctl) has this profile open. Quit Crypt (⌘Q), then run this again. Nothing was done.");
+                eprintln!("inboxctl: Aplos Mail (or another inboxctl) has this profile open. Quit Aplos Mail (⌘Q), then run this again. Nothing was done.");
                 return ExitCode::from(75);
             }
             eprintln!("inboxctl: {e}");

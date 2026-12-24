@@ -509,7 +509,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
 
 /// What a caller that may not change the setup is told.
 fn not_allowed(caller: &Caller) -> Value {
-    refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Crypt › Settings › Agents.", caller.name))
+    refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents.", caller.name))
 }
 
 /// Writes the profile's hooks, keeping the URLs the person allowed, and tells the hub whether any
@@ -636,7 +636,7 @@ async fn test_hook(served: &Served, agents: &Agents, caller: &Caller, arguments:
         },
     };
     if matches!(hook.run, Target::Opencode(_)) && !matches!(ask(served, Command::OpenCodeStatus).await, Ok(Answer::OpenCode(status)) if status.on) {
-        return Ok(refusal("This hook sends to OpenCode, which isn't connected: the person connects it in Crypt › Settings › OpenCode."));
+        return Ok(refusal("This hook sends to OpenCode, which isn't connected: the person connects it in Aplos Mail › Settings › OpenCode."));
     }
     let now = now();
     let mut firing = sample(hook, event, agents.hooks.id("test", now), now);
@@ -672,7 +672,7 @@ fn sample(hook: &Hook, event: EventKind, id: String, now: i64) -> Firing {
     firing.message = if matches!(event, EventKind::Arrived | EventKind::Sent | EventKind::Replied) { "sample-message".to_owned() } else { String::new() };
     firing.from = "Ada Example".to_owned();
     firing.address = Some("ada@example.com".to_owned());
-    firing.subject = "Sample event from Crypt's test_hook".to_owned();
+    firing.subject = "Sample event from Aplos Mail's test_hook".to_owned();
     firing.preview = "This is a synthetic event. No mail was touched.".to_owned();
     firing.unread = matches!(event, EventKind::Arrived);
     firing.split = Some(hook.when.split.clone().unwrap_or_else(|| "important".to_owned()));
@@ -1490,15 +1490,15 @@ fn payload(firing: &Firing) -> Value {
 /// What happened, as an OpenCode session is told it.
 fn happened(firing: &Firing) -> String {
     match firing.event {
-        EventKind::Arrived => "New mail in Crypt".to_owned(),
-        EventKind::Opened => "A conversation was opened in Crypt".to_owned(),
-        EventKind::Archived => "A conversation was marked done in Crypt".to_owned(),
-        EventKind::Deleted => "A conversation was moved to Trash in Crypt".to_owned(),
-        EventKind::Replied => "A reply was sent from Crypt".to_owned(),
-        EventKind::Sent => "A message was sent from Crypt".to_owned(),
-        EventKind::Starred => "A conversation was starred in Crypt".to_owned(),
-        EventKind::Labeled => format!("A conversation was labeled {:?} in Crypt", firing.label.as_deref().unwrap_or_default()),
-        EventKind::Snoozed => format!("A conversation was snoozed in Crypt until {}", firing.until_ms.map(iso).unwrap_or_default()),
+        EventKind::Arrived => "New mail in Aplos Mail".to_owned(),
+        EventKind::Opened => "A conversation was opened in Aplos Mail".to_owned(),
+        EventKind::Archived => "A conversation was marked done in Aplos Mail".to_owned(),
+        EventKind::Deleted => "A conversation was moved to Trash in Aplos Mail".to_owned(),
+        EventKind::Replied => "A reply was sent from Aplos Mail".to_owned(),
+        EventKind::Sent => "A message was sent from Aplos Mail".to_owned(),
+        EventKind::Starred => "A conversation was starred in Aplos Mail".to_owned(),
+        EventKind::Labeled => format!("A conversation was labeled {:?} in Aplos Mail", firing.label.as_deref().unwrap_or_default()),
+        EventKind::Snoozed => format!("A conversation was snoozed in Aplos Mail until {}", firing.until_ms.map(iso).unwrap_or_default()),
     }
 }
 
@@ -1510,7 +1510,7 @@ fn told(hook: &Hook, firing: &Firing) -> String {
     };
     let test = if firing.test { " (a test event from test_hook: no mail was touched)" } else { "" };
     let mail = format!(
-        "{}{test}, from {from}: \"{}\"\n{}\n\nConversation {}. Read it with Crypt's read_conversation tool.",
+        "{}{test}, from {from}: \"{}\"\n{}\n\nConversation {}. Read it with Aplos Mail's read_conversation tool.",
         happened(firing),
         firing.subject,
         firing.preview,

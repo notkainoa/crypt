@@ -1,8 +1,8 @@
 //! A per-user installer for Inbox's portable Windows build. scripts/bundle-win.ps1 compiles it
 //! with rustc into setup.exe, the portable zip embedded, and it needs no administrator: the
 //! program goes under %LOCALAPPDATA%\Programs\Inbox and every registry key it writes is under
-//! HKCU. It never touches the person's mail in %APPDATA%\ly.anoma.inbox or logs in
-//! %LOCALAPPDATA%\ly.anoma.inbox.
+//! HKCU. It never touches the person's mail in %APPDATA%\me.kainoa.aplos or logs in
+//! %LOCALAPPDATA%\me.kainoa.aplos.
 //!
 //!   setup.exe [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu] [--no-start]
 //!   setup.exe --uninstall [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu]
@@ -14,7 +14,7 @@
 //! It also runs Inbox's background service (`inbox.exe --serve`, no window) from now on: started
 //! now and at every sign-in (the Run key's "Inbox service" value). Running it again upgrades: the
 //! service is stopped as the app stops it (`inboxctl service stop` for the default profile,
-//! %APPDATA%\ly.anoma.inbox\profile), the files replaced, the service started again. --no-start
+//! %APPDATA%\me.kainoa.aplos\profile), the files replaced, the service started again. --no-start
 //! registers it without starting it (a check that must not open a profile). The app window is
 //! closed gracefully before its executable is replaced or removed.
 
@@ -219,7 +219,7 @@ fn roaming_app_data() -> Result<PathBuf> {
         .ok_or_else(|| "APPDATA is not set".to_owned())
 }
 
-/// The profile the background service opens: %APPDATA%\ly.anoma.inbox\profile.
+/// The profile the background service opens: %APPDATA%\me.kainoa.aplos\profile.
 fn default_profile() -> Result<PathBuf> {
     Ok(roaming_app_data()?.join(APP_ID).join("profile"))
 }

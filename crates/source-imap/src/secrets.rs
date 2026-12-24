@@ -23,7 +23,7 @@ mod linux_files;
 #[cfg(target_os = "linux")]
 pub use linux_files::{enable as enable_file_credentials, has_secret_service};
 
-pub const SERVICE: &str = "ly.anoma.inbox.imap";
+pub const SERVICE: &str = "me.kainoa.aplos.imap";
 /// What this process may do with the credential store (round 11): every inboxctl command
 /// declares it, and the engine lowers it for a copy of a profile. Test profiles' private files
 /// aren't the credential store and aren't governed by it.
@@ -673,9 +673,13 @@ fn unlink(path: &Path) -> Result<()> {
     }
 }
 /// The shared mail DR, further restricted to the helper's own identifier.
-pub const HELPER_REQUIREMENT: &str = concat!(
-    "identifier \"ly.anoma.inbox.inboxctl\" and (", include_str!("../../../.github/release/macos-mail.req"), ")"
-);
+/// None unless scripts/install-app.sh compiled this build (APLOS_TEAM_ID).
+#[cfg(target_os = "macos")]
+fn helper_requirement() -> Option<String> {
+    let team = option_env!("APLOS_TEAM_ID").filter(|t| t.len() == 10 && t.bytes().all(|b| b.is_ascii_alphanumeric()))?;
+    let mail = include_str!("../../../scripts/aplos-mail.req").trim().replace("@TEAM@", team);
+    Some(format!("identifier \"me.kainoa.aplos.inboxctl\" and ({mail})"))
+}
 /// Whether this program is the released, signed inboxctl helper (checked by the system against
 /// the running code; false for a debug, ad-hoc or unsigned build).
 pub fn signed_release_helper() -> bool {
@@ -692,7 +696,7 @@ pub fn signed_release_helper() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        helper_matches(HELPER_REQUIREMENT)
+        helper_requirement().is_some_and(|r| helper_matches(&r))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -710,7 +714,7 @@ fn helper_matches(requirement: &str) -> bool {
 /// Old-team code already has access and cannot prove that the new helper does.
 #[cfg(all(target_os = "macos", not(debug_assertions), not(feature = "lab")))]
 pub fn signed_transition_helper() -> bool {
-    helper_matches(&format!(r#"({HELPER_REQUIREMENT}) and certificate leaf[subject.OU] = "5NZ4Q7NXJ4""#))
+    helper_requirement().is_some_and(|r| helper_matches(&format!(r#"({r}) and certificate leaf[subject.OU] = "5NZ4Q7NXJ4""#)))
 }
 
 #[cfg(all(target_os = "macos", not(debug_assertions), not(feature = "lab")))]
@@ -750,7 +754,7 @@ pub fn transition_mail_item(profile: &Path, handle: &str, allow: bool) -> Result
 /// One item's account, created date and comment (round 12: the comment names its profile).
 pub type KeychainItem = (String, Option<String>, Option<String>);
 /// Round 12: what an item's comment says when it names the profile that wrote it.
-pub const TAG_PREFIX: &str = "ly.anoma.inbox profile ";
+pub const TAG_PREFIX: &str = "me.kainoa.aplos profile ";
 static PROFILE_TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The profile this process works for (its own id, from the store): the tag of every item it
 /// writes from now on.

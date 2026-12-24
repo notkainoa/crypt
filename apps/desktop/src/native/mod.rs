@@ -200,7 +200,7 @@ pub fn run() {
         poll: Some(poll),
         on_key: Some(app::on_key),
         families: ("Inter", "IBM Plex Mono"),
-        ..AppSpec::new("Crypt", FALLBACK_SIZE, app::init, shell::view)
+        ..AppSpec::new("Aplos Mail", FALLBACK_SIZE, app::init, shell::view)
     };
     let app = rune::App::new(spec)
         .font_url(crate::web::SANS)
@@ -234,12 +234,12 @@ pub fn run() {
         // Start Metal/GPU prewarming immediately on its background thread so it overlaps with
         // SQLite schema check, crash hook install, and screen-size queries.
         rune::prewarm_gpu();
-        inbox_mac::set_process_name("Crypt");
+        inbox_mac::set_process_name("Aplos Mail");
         // Windows: the installer registered the app's identity (its AppUserModelID, and the
         // `inbox` scheme a toast's click opens); adopting it writes nothing.
         #[cfg(target_os = "windows")]
         {
-            let mut id = rune_mac::notify::Identity::new(APP_ID, "Crypt");
+            let mut id = rune_mac::notify::Identity::new(APP_ID, "Aplos Mail");
             if inbox_platform::has_url_scheme_registered("inbox") {
                 id = id.activation("inbox");
             }
@@ -279,7 +279,7 @@ pub fn run() {
         on_key: Some(app::on_key),
         // The platform's own UI face (SF on macOS, Segoe UI on Windows), Inter where it has none.
         families: ("System Font, Inter", "ui-monospace, Inter"),
-        ..AppSpec::new("Crypt", size, app::init, shell::view)
+        ..AppSpec::new("Aplos Mail", size, app::init, shell::view)
     };
     // Every layout draws its own 52 point band: macOS keeps its traffic lights in it, Windows
     // gets Rune's caption buttons at its end, Linux keeps the native frame.
@@ -455,7 +455,7 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
     s.native.settings_seen = settings;
     let title = menu::title(s);
     if title != s.native.title {
-        tx.set_title(if cfg!(any(windows, target_os = "linux")) { format!("Crypt — {title}") } else { title.clone() });
+        tx.set_title(if cfg!(any(windows, target_os = "linux")) { format!("Aplos Mail — {title}") } else { title.clone() });
         s.native.title = title;
     }
     s.native.typing = app::typing(tx);
@@ -753,7 +753,7 @@ fn about_version() -> String {
 pub(crate) fn name_and_version() -> String {
     let line = about_version();
     let short = line.split(" (").next().unwrap_or(&line).split(" · ").next().unwrap_or(&line);
-    format!("Crypt {short}")
+    format!("Aplos Mail {short}")
 }
 
 /// Help › Send Feedback… and ⌘K's: a new message to the team (inbox_api::feedback::TO), its
@@ -787,7 +787,7 @@ pub(crate) fn feedback(s: &mut App, tx: &mut Tx) {
         }
     }
     // The address on the clipboard and the notice saying so, as an action's answer does.
-    let words = format!("{} is copied. Add an account to write from Crypt, or paste it into any mail app.", message.to);
+    let words = format!("{} is copied. Add an account to write from Aplos Mail, or paste it into any mail app.", message.to);
     s.agents_ran(crate::agents::Ran { ok: true, result: words, copy: Some(message.to) }, Some(tx));
 }
 

@@ -105,11 +105,22 @@ pub fn saved_frame_shows(name: &str) -> Option<bool> {
     }
 }
 
-/// Both mail binaries embed the common keychain DR. The app's launch check also
-/// requires the GUI identifier; the CLI and the network monitor cannot stand in for it.
-const APP_REQUIREMENT: &str = concat!("identifier \"ly.anoma.inbox\" and (", include_str!("../../../.github/release/macos-mail.req"), ")");
+/// What the installed Aplos Mail.app is signed as: this app's identifier, and the Developer ID
+/// team scripts/install-app.sh found on this Mac when it compiled the build (APLOS_TEAM_ID, never
+/// in the repository). None for every other build, which therefore never opens the real profile.
+/// Both mail binaries embed the common keychain DR; the app's launch check also requires the GUI
+/// identifier, so the CLI and the network monitor cannot stand in for it.
+fn app_requirement() -> Option<String> {
+    let team = option_env!("APLOS_TEAM_ID").filter(|t| t.len() == 10 && t.bytes().all(|b| b.is_ascii_alphanumeric()))?;
+    let mail = include_str!("../../../scripts/aplos-mail.req").trim().replace("@TEAM@", team);
+    Some(format!("identifier \"{APP_ID}\" and ({mail})"))
+}
 
-/// A distributed update always requires the Anomaly signer, even during the keychain transition.
+/// The bundle identifier of the installed app.
+const APP_ID: &str = "me.kainoa.aplos";
+
+/// Upstream Crypt's own updates require its identifier and signer. Aplos Mail has neither, so the
+/// updater stays off here and can never replace this app with Crypt.
 pub const DISTRIBUTION_REQUIREMENT: &str = concat!(
     "identifier \"ly.anoma.inbox\" and certificate leaf[subject.OU] = \"5NZ4Q7NXJ4\" and (",
     include_str!("../../../.github/release/macos-mail.req"), ")"
@@ -122,7 +133,7 @@ fn signed_app(requirement: &str) -> bool {
     { let _ = requirement; false }
 }
 
-pub fn release_signed() -> bool { signed_app(APP_REQUIREMENT) }
+pub fn release_signed() -> bool { app_requirement().is_some_and(|r| signed_app(&r)) }
 
 pub fn distribution_signed() -> bool { signed_app(DISTRIBUTION_REQUIREMENT) }
 
@@ -136,8 +147,8 @@ pub struct AdHoc {
 }
 
 /// The unsigned release: a release build running as the main executable of the bundle
-/// `ly.anoma.inbox`, signed ad hoc (no certificate, so no team and no Developer ID) under the
-/// identifier `ly.anoma.inbox`, its signature valid. None off macOS, in a debug build, outside the
+/// `me.kainoa.aplos`, signed ad hoc (no certificate, so no team and no Developer ID) under the
+/// identifier `me.kainoa.aplos`, its signature valid. None off macOS, in a debug build, outside the
 /// bundle and for every other signature, the Developer ID one included.
 pub fn adhoc_release() -> Option<AdHoc> {
     #[cfg(target_os = "macos")]
@@ -981,7 +992,7 @@ mod mac {
             }
             let id_utf8: *const c_char = msg_send![id, UTF8String];
             let path_utf8: *const c_char = msg_send![path, UTF8String];
-            !id_utf8.is_null() && !path_utf8.is_null() && CStr::from_ptr(id_utf8).to_bytes() == b"ly.anoma.inbox" && CStr::from_ptr(path_utf8).to_string_lossy().ends_with(".app")
+            !id_utf8.is_null() && !path_utf8.is_null() && CStr::from_ptr(id_utf8).to_bytes() == super::APP_ID.as_bytes() && CStr::from_ptr(path_utf8).to_string_lossy().ends_with(".app")
         }
     }
 
@@ -1012,7 +1023,7 @@ mod mac {
     }
 
     /// The process's own signature when it is valid, ad hoc, has no team and is identified
-    /// ly.anoma.inbox: its code directory hash and the main bundle's folder.
+    /// me.kainoa.aplos: its code directory hash and the main bundle's folder.
     pub(super) fn adhoc() -> Option<super::AdHoc> {
         // SAFETY: the Security framework's documented calls. The code and its information
         // dictionary are released before returning; the dictionary is toll-free bridged to
@@ -1038,7 +1049,7 @@ mod mac {
             };
             let team: Id = msg_send![info, objectForKey: kSecCodeInfoTeamIdentifier as Id];
             let id: Id = msg_send![info, objectForKey: kSecCodeInfoIdentifier as Id];
-            let identified = text(id) == "ly.anoma.inbox";
+            let identified = text(id) == super::APP_ID;
             let unique: Id = msg_send![info, objectForKey: kSecCodeInfoUnique as Id];
             let mut cdhash = String::new();
             if !unique.is_null() {

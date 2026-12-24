@@ -106,7 +106,7 @@ fn confirm(id: &str, tier: &str) -> Result<()> {
 /// The question, answered by typing the client's name at a terminal.
 fn confirm_words(id: &str, question: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        return Err("allowing an agent is yours to do: run this yourself in Terminal (it asks you to confirm), or use Crypt › Settings › Agents. Nothing was changed.".into());
+        return Err("allowing an agent is yours to do: run this yourself in Terminal (it asks you to confirm), or use Aplos Mail › Settings › Agents. Nothing was changed.".into());
     }
     eprint!("{question} Type {id} to confirm: ");
     std::io::stderr().flush()?;
@@ -294,7 +294,7 @@ fn call_tool(profile: &Path, name: &str, arguments: Option<&str>, catalog: &[Val
         std::io::BufReader::new(stdout).read_line(&mut line)?;
     }
     let _status = child.wait()?;
-    let answer: Value = serde_json::from_str(&line).map_err(|_| "no answer from Crypt's service")?;
+    let answer: Value = serde_json::from_str(&line).map_err(|_| "no answer from Aplos Mail's service")?;
     if let Some(error) = answer.get("error") {
         return Err(error.get("message").and_then(Value::as_str).unwrap_or("refused").to_owned().into());
     }

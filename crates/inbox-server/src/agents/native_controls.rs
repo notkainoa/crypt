@@ -38,13 +38,13 @@ pub(super) fn commands() -> Vec<Spec> {
         command(
             "General",
             "request_default_mail_app",
-            "Ask the operating system to use Crypt for email links. The person confirms any system dialog.",
+            "Ask the operating system to use Aplos Mail for email links. The person confirms any system dialog.",
             Tier::Manage,
             false,
             empty(),
         ),
-        command("Mail", "latest_sign_in", "Ask the person in the open Crypt window to share the newest unexpired sign-in shown in the strip. Returns the code and/or destination only after approval for this request.", Tier::Manage, false, empty()),
-        command("Appearance", "reset_appearance", "Restore Crypt's appearance defaults in the open desktop.", Tier::Manage, true, empty()),
+        command("Mail", "latest_sign_in", "Ask the person in the open Aplos Mail window to share the newest unexpired sign-in shown in the strip. Returns the code and/or destination only after approval for this request.", Tier::Manage, false, empty()),
+        command("Appearance", "reset_appearance", "Restore Aplos Mail's appearance defaults in the open desktop.", Tier::Manage, true, empty()),
         command("Views", "current_view", "Read the live desktop mailbox, selected split, open conversation, search, cursor and picked rows. Call this first for ‘here’, ‘this inbox’ or ‘get me to zero’.", Tier::Read, false, empty()),
         command("Views", "current_mailbox", "Read the open desktop's mailbox scope.", Tier::Read, false, empty()),
         command(

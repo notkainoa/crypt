@@ -298,7 +298,7 @@ mod mac {
                 posts.into_iter().map(|(key, _, id, title, body, signin)| (Some(key), id, title, body, signin)).collect();
             if more > 0 {
                 let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
-                out.push((None, SUMMARY.to_owned(), "Crypt".to_owned(), words, None));
+                out.push((None, SUMMARY.to_owned(), "Aplos Mail".to_owned(), words, None));
             }
             for (key, id, title, body, signin) in out {
                 let posted = if self.log.on() {

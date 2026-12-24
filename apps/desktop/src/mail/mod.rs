@@ -13615,7 +13615,7 @@ impl Mail {
             "elsewhere" => self.show_notice_for(NoticeKind::Elsewhere, "“Receipts” was deleted elsewhere".to_owned(), None, UndoRef::None, NOTICE_SECS * 2.0, now, &mut fx),
             "late-refusal" => self.show_late_notice(NoticeKind::Failed, "Couldn't mark it done. The server didn't accept it.".to_owned(), None, now, &mut fx),
             "download" => self.show_notice_for(NoticeKind::Info, "Downloading older mail: about 2 hours left. Everything new arrives as usual.".to_owned(), None, UndoRef::None, 8.0, now, &mut fx),
-            "already" => fx.extend(self.compose_own_notice(NoticeKind::Info, "debug@example.com is already in Crypt.".to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
+            "already" => fx.extend(self.compose_own_notice(NoticeKind::Info, "debug@example.com is already in Aplos Mail.".to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
             "send-failed" => fx.extend(self.compose_late_notice(NoticeKind::Failed, "Couldn't send".to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
             "hold" => fx.extend(self.compose_notice(NoticeKind::Sent, "Sending".to_owned(), Some("Debug hold".to_owned()), UndoRef::Send(900_001), crate::compose::HOLD_SECS, now)),
             "saved" => fx.extend(self.compose_notice(NoticeKind::Sent, "Draft saved".to_owned(), None, UndoRef::None, 3.0, now)),

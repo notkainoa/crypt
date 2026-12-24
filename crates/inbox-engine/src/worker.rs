@@ -1736,7 +1736,7 @@ impl Worker {
             Command::DiscoverAccount { address } => {
                 let mut fits = self.client_fits(&address);
                 if public && crate::google_built_in() {
-                    let client = GoogleClient { id: crate::api::GOOGLE_BUILT_IN.to_owned(), name: "Crypt".into(),
+                    let client = GoogleClient { id: crate::api::GOOGLE_BUILT_IN.to_owned(), name: "Aplos Mail".into(),
                         client_hint: String::new(), project: String::new(), client_id: None, internal: false,
                         domain: None, added_ms: 0, accounts: vec![] };
                     fits.insert(0, ClientFit { client, internal: false });

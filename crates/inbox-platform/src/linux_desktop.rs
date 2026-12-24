@@ -16,7 +16,7 @@ use std::time::Duration;
 use crate::LoginState;
 
 /// The app's desktop file, as the installer names it and as the launcher knows it.
-const DESKTOP_FILE: &str = "ly.anoma.inbox.desktop";
+const DESKTOP_FILE: &str = "me.kainoa.aplos.desktop";
 
 /// Where the app's autostart entry lives: under `RUNE_DIRS_ROOT` for an isolated run, else in
 /// `XDG_CONFIG_HOME`, else in `~/.config`. None when there is no home to keep it in.
@@ -75,10 +75,10 @@ pub(crate) fn set_login_item(on: bool) -> Result<LoginState, String> {
     let entry = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=Crypt\n\
+         Name=Aplos Mail\n\
          Comment=Email client\n\
          Exec={}\n\
-         Icon=ly.anoma.inbox\n\
+         Icon=me.kainoa.aplos\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n",
         exec_value(&exec)

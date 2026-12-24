@@ -17,12 +17,12 @@ const WAIT: Duration = Duration::from_secs(15);
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CallError {
     /// No registration, or nothing answered at its address.
-    #[error("Crypt's service isn't running.")]
+    #[error("Aplos Mail's service isn't running.")]
     NotRunning,
     /// The service's own reason, else the status.
     #[error("{0}")]
     Refused(String),
-    #[error("Crypt's service gave an answer that couldn't be read.")]
+    #[error("Aplos Mail's service gave an answer that couldn't be read.")]
     Malformed,
 }
 
@@ -35,7 +35,7 @@ pub fn call(profile: &Path, method: &str, path: &str, body: Option<&Value>) -> R
     if (200..300).contains(&status) {
         return if value.is_null() && !answer.is_empty() && answer != b"null" { Err(CallError::Malformed) } else { Ok(value) };
     }
-    let why = ["error", "message", "reason"].iter().find_map(|k| value.get(k).and_then(Value::as_str)).map_or_else(|| format!("Crypt's service refused ({status})."), str::to_owned);
+    let why = ["error", "message", "reason"].iter().find_map(|k| value.get(k).and_then(Value::as_str)).map_or_else(|| format!("Aplos Mail's service refused ({status})."), str::to_owned);
     Err(CallError::Refused(why))
 }
 

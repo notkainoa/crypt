@@ -38,12 +38,12 @@ const PAGES: usize = 100;
 const OWNED: usize = 512;
 /// What a limited client is told of a conversation it may not see, and of one that isn't there.
 fn none(caller: &Caller) -> Value {
-    refusal(format!("No conversation with that id is available to {}. Its access to mail is limited in Crypt › Settings › Agents.", caller.name))
+    refusal(format!("No conversation with that id is available to {}. Its access to mail is limited in Aplos Mail › Settings › Agents.", caller.name))
 }
 
 /// What a limited client is told of a tool it may not use.
 fn limited(caller: &Caller, name: &str) -> Value {
-    refusal(format!("{name} isn't available to {} while its access to mail is limited. The person can change that in Crypt › Settings › Agents.", caller.name))
+    refusal(format!("{name} isn't available to {} while its access to mail is limited. The person can change that in Aplos Mail › Settings › Agents.", caller.name))
 }
 
 /// How a tool is held to a scope.
@@ -168,7 +168,7 @@ impl<'a> Guard<'a> {
     /// For each conversation, whether the client may see it. Err is the refusal when that can't be
     /// worked out: nothing is answered then.
     pub(crate) async fn visible(&self, keys: &[Key]) -> Result<Vec<bool>, Value> {
-        let unsure = || refusal("Crypt couldn't apply this agent's limits just now, so nothing was answered. Try again.");
+        let unsure = || refusal("Aplos Mail couldn't apply this agent's limits just now, so nothing was answered. Try again.");
         let mut seen: Vec<bool> = keys.iter().map(|key| self.scope.allows_account(&key.account)).collect();
         if self.scope.is_open() || !seen.contains(&true) {
             return Ok(seen);
@@ -316,7 +316,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
         }
         Policy::Rows => {
             if !account_ok(&arguments) {
-                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Crypt › Settings › Agents.", caller.name)));
+                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › Agents.", caller.name)));
             }
             // A provider search names every account it asked: a limited client searches here.
             if matches!(name, "search_mail" | "search_messages") {
@@ -364,7 +364,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
                 return Ok(refusal(format!("Name one of the accounts {} may use (see list_mailboxes).", caller.name)));
             }
             if !account_ok(&arguments) {
-                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Crypt › Settings › Agents.", caller.name)));
+                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › Agents.", caller.name)));
             }
             let mut result = tools::dispatch(served, agents, caller, name, arguments).await?;
             if name == "account_state" {
@@ -396,7 +396,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
                 return Ok(refusal(format!("Name the account to write in: one {} may use (see list_mailboxes).", caller.name)));
             }
             if !account_ok(&arguments) {
-                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Crypt › Settings › Agents.", caller.name)));
+                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › Agents.", caller.name)));
             }
             let result = tools::dispatch(served, agents, caller, name, arguments).await?;
             remember(agents, caller, &result);
@@ -578,7 +578,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "set_agent_scope",
             "title": "Limit an agent's access",
-            "description": "Limits what mail an agent may see and change. A field left out stays as it is. Through this tool access can only be narrowed (fewer accounts or splits, more hidden senders or searches): widening it is the person's, in Crypt › Settings › Agents or with inboxctl agents scope at a terminal.",
+            "description": "Limits what mail an agent may see and change. A field left out stays as it is. Through this tool access can only be narrowed (fewer accounts or splits, more hidden senders or searches): widening it is the person's, in Aplos Mail › Settings › Agents or with inboxctl agents scope at a terminal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -676,7 +676,7 @@ async fn set(served: &Served, agents: &Agents, caller: &Caller, arguments: &Valu
     };
     // No agent widens access, its own or another's: that is the person's alone.
     if !wanted.narrows(&client.scope) {
-        return Ok(refusal("That would widen this agent's access. An agent can only narrow access; the person widens it in Crypt › Settings › Agents, or with inboxctl agents scope at a terminal. Nothing was changed."));
+        return Ok(refusal("That would widen this agent's access. An agent can only narrow access; the person widens it in Aplos Mail › Settings › Agents, or with inboxctl agents scope at a terminal. Nothing was changed."));
     }
     if let Err(why) = known(served, agents, &wanted).await {
         return Ok(refusal(why));
@@ -692,7 +692,7 @@ pub(crate) async fn known(served: &Served, agents: &Agents, scope: &Scope) -> Re
     if let Some(accounts) = &scope.allowed_accounts {
         let page = match ask(served, Command::Directory).await {
             Ok(Answer::Directory(page)) => page,
-            Ok(_) => return Err("Crypt couldn't read the accounts.".to_owned()),
+            Ok(_) => return Err("Aplos Mail couldn't read the accounts.".to_owned()),
             Err(fault) => return Err(fault_words(&fault)),
         };
         if let Some(unknown) = accounts.iter().find(|id| !page.accounts.iter().any(|account| &account.info.id == *id)) {

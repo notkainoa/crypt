@@ -575,7 +575,7 @@ pub fn inboxctl(exe: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
 }
 
 /// Said when the service can't be asked at all.
-const COULDNT_ASK: &str = "Crypt couldn't ask its service.";
+const COULDNT_ASK: &str = "Aplos Mail couldn't ask its service.";
 
 /// A path as one word for a shell: single-quoted, a quote in it closed and escaped.
 fn quoted(p: &Path) -> String {
@@ -616,7 +616,7 @@ fn worker(profile: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Worker> {
     use inbox_server::local::call;
     use serde_json::{Value, json};
     fn as_<T: serde::de::DeserializeOwned>(r: Result<Value, inbox_server::local::CallError>) -> Result<T, String> {
-        r.map_err(|e| e.to_string()).and_then(|v| serde_json::from_value(v).map_err(|_| "Crypt's service gave an answer that couldn't be read.".to_owned()))
+        r.map_err(|e| e.to_string()).and_then(|v| serde_json::from_value(v).map_err(|_| "Aplos Mail's service gave an answer that couldn't be read.".to_owned()))
     }
     let (tx, asks) = mpsc::channel::<Ask>();
     let (told, rx) = mpsc::channel::<Told>();

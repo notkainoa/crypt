@@ -89,7 +89,7 @@ impl Worker {
             None => "unknown (no SMTP settings)",
             Some(SentFiling::Observe) => "unknown (not observed on a sent message yet)",
             Some(SentFiling::Provider) => "yes",
-            Some(SentFiling::Append) => "no (Crypt files a copy)",
+            Some(SentFiling::Append) => "no (Aplos Mail files a copy)",
         };
         let sent = vec![("sent.server_files".into(), files.into())];
         let (dir, fixture) = (self.dir.clone(), self.fixture);

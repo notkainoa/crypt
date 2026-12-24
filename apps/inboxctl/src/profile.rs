@@ -25,7 +25,7 @@ pub fn own() -> Result<PathBuf> {
             .filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share"));
         data
     };
-    let path = data.join("ly.anoma.inbox/profile");
+    let path = data.join("me.kainoa.aplos/profile");
     if path.components().any(|c| c == Component::ParentDir) { return Err("unsafe profile path".into()); }
     for parent in path.ancestors() {
         let m = match std::fs::symlink_metadata(parent) {

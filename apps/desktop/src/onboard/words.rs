@@ -4,12 +4,12 @@
 
 // The welcome.
 
-pub const NAME: &str = "Crypt";
+pub const NAME: &str = "Aplos Mail";
 /// What Crypt is, in one line.
 pub const WHAT: &str = "A mail app that keeps your mail on this Mac.";
 /// Local-first: the engine on this Mac talks to the provider's own servers (IMAP, SMTP, Gmail's
 /// API, Microsoft's sign-in); there's no Crypt account (crate::words::FIRST_WORDS).
-pub const HOW: &str = "It connects to your mail provider directly. There's no Crypt account, and no Crypt server in between.";
+pub const HOW: &str = "It connects to your mail provider directly. There's no Aplos Mail account, and no Aplos Mail server in between.";
 pub const ADDRESS: &str = "Email address";
 pub const CONTINUE: &str = "Continue";
 /// Offered only where the demo can be started (scenes: a release build can't open the demo from
@@ -22,7 +22,7 @@ pub const PRIVACY: &str = "Privacy";
 pub const GMAIL_SEEN: &str = "Gmail connects with an app password you make at Google.";
 pub const WORKSPACE_SEEN: &str = "Google Workspace connects with an app password.";
 /// Microsoft's consent (crate::words::provider_asks, shorter).
-pub const OUTLOOK_SEEN: &str = "Microsoft will ask you to sign in and allow Crypt.";
+pub const OUTLOOK_SEEN: &str = "Microsoft will ask you to sign in and allow Aplos Mail.";
 /// crate::words::MS_NOT_READY_SHORT and MS_WORK_SHORT, shortened to the line's room.
 pub const OUTLOOK_NOT_YET: &str = "This beta can't sign in to Outlook or Hotmail yet.";
 /// This build adds personal Microsoft accounts only (tenant "consumers": source-gmail microsoft.rs's
@@ -50,10 +50,10 @@ pub const WORKSPACE_NEEDS: &str = "You'll need 2‑Step Verification turned on, 
 /// in with app passwords"). The code Google shows is 16 letters, so "characters". "Secure": it
 /// isn't the Google password, it's kept in the macOS keychain (inbox-store plan.rs) and it goes
 /// to Gmail only over TLS (imap.gmail.com:993, smtp.gmail.com:465, inbox_api::providers "gmail").
-pub const WHY_LEAD: &str = "An app password is a secure, long-term way to connect: a 16‑character code Google makes for Crypt.";
+pub const WHY_LEAD: &str = "An app password is a secure, long-term way to connect: a 16‑character code Google makes for Aplos Mail.";
 /// Gmail by an app password is IMAP and SMTP from this Mac to Google's servers (accounts.rs
 /// from_engine, the "gmail" record); IMAP is the Internet's standard mail access protocol (RFC 9051).
-pub const WHY_BODY: &str = "Crypt uses it to connect this Mac straight to Gmail over IMAP, the standard mail protocol, with no server in between. It stays in this Mac's keychain, and you can remove it at Google any time.";
+pub const WHY_BODY: &str = "Aplos Mail uses it to connect this Mac straight to Gmail over IMAP, the standard mail protocol, with no server in between. It stays in this Mac's keychain, and you can remove it at Google any time.";
 /// The why step's button: on to making one.
 pub const MAKE_ONE: &str = "Make an app password";
 /// Its other choice (round 3, Ryan): a Google OAuth client of the person's own, as Settings'
@@ -65,7 +65,7 @@ pub const OWN_CHOICE: &str = "Bring your own client and secret";
 pub const OWN_TITLE: &str = "Use your own Google client";
 /// Crypt signs Gmail in with a person's own Desktop app client (crate::clients, GoogleInput with
 /// its configuration; the engine's PKCE loopback flow).
-pub const OWN_LEAD: &str = "Crypt can sign in with an OAuth client from your own Google Cloud project. In Google Cloud:";
+pub const OWN_LEAD: &str = "Aplos Mail can sign in with an OAuth client from your own Google Cloud project. In Google Cloud:";
 /// Google Workspace guides, "Create access credentials" (OAuth client ID, application type Desktop
 /// app) and "Configure the OAuth consent screen" (Google Auth platform: Branding, Audience, Data
 /// Access; user type Internal or External; test users); the Gmail API's library page; Crypt's
@@ -87,7 +87,7 @@ pub const CHOOSE_FILE: &str = "Choose file…";
 pub const CLIENT_ADDED: &str = "Client added";
 /// Google shows apps it hasn't verified a warning first (Google for Developers, "Choose Gmail
 /// API scopes"); the person's own client is one.
-pub const OWN_BROWSER: &str = "Google warns that it hasn't verified the app. It's your own client, so choose Continue. Crypt finishes by itself when you're back.";
+pub const OWN_BROWSER: &str = "Google warns that it hasn't verified the app. It's your own client, so choose Continue. Aplos Mail finishes by itself when you're back.";
 
 // Making it at Google, and pasting it here.
 
@@ -95,7 +95,7 @@ pub const MAKE_TITLE: &str = "Make the app password";
 /// Round 2: the steps, the first of them the link to Google's page (myaccount.google.com/apppasswords,
 /// inbox_api::GOOGLE_APP_PASSWORDS), whose page asks for an app name and has a Create button.
 pub const MAKE_LINK: &str = "Open Google's app-password page";
-pub const MAKE_REST: [&str; 2] = ["Sign in if Google asks, name it Crypt, then choose Create.", "Copy the 16‑character code and paste it below."];
+pub const MAKE_REST: [&str; 2] = ["Sign in if Google asks, name it Aplos Mail, then choose Create.", "Copy the 16‑character code and paste it below."];
 /// One line, as the hint it takes the place of (nothing moves).
 pub const REFUSED_LINE: &str = "Gmail didn't accept that code. Make a new one and paste it.";
 /// The Connect button, as it tries the code with Gmail's servers and once they took it.
@@ -142,7 +142,7 @@ pub const ADMIN_ASK: &str = "If Google's page says app passwords aren't availabl
 
 pub const BROWSER_TITLE: &str = "Finish in your browser";
 /// crate::words::waiting_for, Microsoft's.
-pub const BROWSER_MICROSOFT: &str = "Sign in to Microsoft and allow Crypt. Crypt finishes by itself when you're back.";
+pub const BROWSER_MICROSOFT: &str = "Sign in to Microsoft and allow Aplos Mail. Aplos Mail finishes by itself when you're back.";
 pub const OPEN_AGAIN: &str = "Open again";
 pub const CANCEL: &str = "Cancel";
 
@@ -153,7 +153,7 @@ pub const MS_TITLE: &str = "Sign in with Microsoft";
 /// PKCE flow with a loopback redirect, source-gmail microsoft.rs), asking for IMAP.AccessAsUser.All
 /// and SMTP.Send (read and organize, send), as crate::words::provider_asks says.
 pub const MS_OPENS: &str = "This opens Microsoft's sign-in in your browser.";
-pub const MS_DO: [&str; 3] = ["Sign in to your Microsoft account.", "Allow Crypt to read, organize and send your mail.", "Come back here. Crypt finishes by itself."];
+pub const MS_DO: [&str; 3] = ["Sign in to your Microsoft account.", "Allow Aplos Mail to read, organize and send your mail.", "Come back here. Aplos Mail finishes by itself."];
 
 // Outlook.com turned the connection down: IMAP off.
 
@@ -173,7 +173,7 @@ pub const TRY_AGAIN: &str = "Try again";
 // later".
 
 pub const WORK_LATER_TITLE: &str = "Work and school accounts are coming later";
-pub const WORK_LATER: &str = "Crypt can add personal Outlook.com, Hotmail and Live addresses now. Microsoft 365 accounts from work or school aren't supported yet.";
+pub const WORK_LATER: &str = "Aplos Mail can add personal Outlook.com, Hotmail and Live addresses now. Microsoft 365 accounts from work or school aren't supported yet.";
 pub const WORK_LATER_OTHER: &str = "You can add another address, like a personal Gmail or Outlook.com one.";
 
 // A browser that can't hand the sign-in back (the form's Paste): crate::words::PASTE_LINE.

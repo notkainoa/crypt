@@ -65,7 +65,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "write_draft",
             "title": "Write a draft",
-            "description": "Writes a draft: a new message, or a reply, reply all or forward to one message. It appears in Drafts in Crypt, where the person can read and send it; send_draft sends it when the person allowed sending for this agent.",
+            "description": "Writes a draft: a new message, or a reply, reply all or forward to one message. It appears in Drafts in Aplos Mail, where the person can read and send it; send_draft sends it when the person allowed sending for this agent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -73,7 +73,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "cc": {"type": "array", "items": {"type": "string"}, "maxItems": 100, "description": "The Cc addresses."},
                     "bcc": {"type": "array", "items": {"type": "string"}, "maxItems": 100, "description": "The Bcc addresses."},
                     "subject": {"type": "string", "maxLength": 2048, "description": "The subject line."},
-                    "body": {"type": "string", "maxLength": 200000, "description": "The words of the message, as plain text. A reply's quoted original is added by Crypt."},
+                    "body": {"type": "string", "maxLength": 200000, "description": "The words of the message, as plain text. A reply's quoted original is added by Aplos Mail."},
                     "reply_to": {"type": "string", "minLength": 1, "description": "A message id from read_conversation to reply to, reply all to or forward."},
                     "mode": {"type": "string", "enum": ["reply", "reply_all", "forward"], "description": "Only with reply_to; reply by default."},
                     "account": {"type": "string", "minLength": 1, "description": "The account to write in; by default the reply's own account, else an account that can send."},
@@ -416,7 +416,7 @@ pub(super) async fn write_draft(served: &Served, arguments: &Value) -> Result<Va
 /// once and never again: a send that fails may still have frozen the message.
 async fn send_draft(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     if !agents.clients.allows(&caller.client, Tier::Send) {
-        return Ok(refusal(format!("Sending is off for {} on this Mac. The person can allow it in Crypt › Settings › Agents. The draft is saved in Drafts.", caller.name)));
+        return Ok(refusal(format!("Sending is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents. The draft is saved in Drafts.", caller.name)));
     }
     let args = object(arguments)?;
     let id = text(args, "draft")?.ok_or_else(|| CallError::Invalid("draft is needed.".into()))?;

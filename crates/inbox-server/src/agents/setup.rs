@@ -22,15 +22,15 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "status",
-            "title": "Crypt status",
-            "description": "What Crypt has set up on this Mac, how each account's mail is doing, OpenCode, the other Macs, and what this agent may do.",
+            "title": "Aplos Mail status",
+            "description": "What Aplos Mail has set up on this Mac, how each account's mail is doing, OpenCode, the other Macs, and what this agent may do.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "run_command",
-            "title": "Run a Crypt command",
-            "description": "Runs any command Crypt's app sends to its engine, in the shape docs/api.md \"Commands\" describes: a unit variant is a string such as \"Directory\", any other an object with one key such as {\"SetDefaultFrom\":{\"account\":\"work\",\"address\":null}}. Reading and organizing always work, sending and changing the setup only when the person allowed them for this agent; prefer the specific tools when one fits.",
+            "title": "Run a Aplos Mail command",
+            "description": "Runs any command Aplos Mail's app sends to its engine, in the shape docs/api.md \"Commands\" describes: a unit variant is a string such as \"Directory\", any other an object with one key such as {\"SetDefaultFrom\":{\"account\":\"work\",\"address\":null}}. Reading and organizing always work, sending and changing the setup only when the person allowed them for this agent; prefer the specific tools when one fits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -47,8 +47,8 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "service",
-            "title": "Use Crypt's service",
-            "description": "Calls the service's own routes, the ones Crypt › Settings uses: this Mac and the other Macs (GET /api/mesh, DELETE /api/mesh/servers/{id} to remove one), remote access (GET and PUT /api/remote), and devices (GET /api/devices, device pairing is owner-only). Reading always works; changes need the person to allow this agent to change the setup, and a pairing code between two Macs is always confirmed by the person on both.",
+            "title": "Use Aplos Mail's service",
+            "description": "Calls the service's own routes, the ones Aplos Mail › Settings uses: this Mac and the other Macs (GET /api/mesh, DELETE /api/mesh/servers/{id} to remove one), remote access (GET and PUT /api/remote), and devices (GET /api/devices, device pairing is owner-only). Reading always works; changes need the person to allow this agent to change the setup, and a pairing code between two Macs is always confirmed by the person on both.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -80,7 +80,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
 async fn status(served: &Served, agents: &Agents, caller: &Caller) -> Result<Value, CallError> {
     let page = match ask(served, Command::Directory).await {
         Ok(Answer::Directory(page)) => page,
-        Ok(_) => return Ok(refusal("Crypt couldn't read the mailboxes.")),
+        Ok(_) => return Ok(refusal("Aplos Mail couldn't read the mailboxes.")),
         Err(fault) => return Ok(refusal(fault_words(&fault))),
     };
     let accounts = page.accounts.iter().map(account_row).collect::<Vec<_>>();
@@ -143,7 +143,7 @@ pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Calle
         return Ok(refusal("AI keys and AI settings are changed in the person's own app."));
     }
     if matches!(command, Command::ConnectOpenCode { address: Some(_), .. } | Command::ConnectOpenCode { password: Some(_), .. }) {
-        return Ok(refusal("Connect the local OpenCode registration, or set another server in Crypt."));
+        return Ok(refusal("Connect the local OpenCode registration, or set another server in Aplos Mail."));
     }
     if command.local_only() && !matches!(command, Command::OpenCodeStatus | Command::DisconnectOpenCode | Command::SetOpenCodeModel {..} | Command::ConnectOpenCode { .. }) {
         return Ok(refusal("This command requires the person's local app."));
@@ -158,7 +158,7 @@ pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Calle
 /// Preserve the named engine controls' envelope, redaction and response-size limit.
 pub(super) fn engine_answer(answer: &Answer) -> Value {
     let Ok(mut answer) = serde_json::to_value(answer) else {
-        return refusal("Crypt couldn't read that command's answer.");
+        return refusal("Aplos Mail couldn't read that command's answer.");
     };
     scrub(&mut answer);
     // One answer has to fit in a model's context: past this, asking for less is the way.
@@ -174,7 +174,7 @@ pub(super) async fn service(served: &Served, agents: &Agents, caller: &Caller, a
     let method = arguments["method"].as_str().unwrap_or_default();
     let path = arguments["path"].as_str().unwrap_or_default();
     let Some(tier) = route_tier(method, path) else {
-        return Ok(refusal("Crypt doesn't let agents use that."));
+        return Ok(refusal("Aplos Mail doesn't let agents use that."));
     };
     if tier == Tier::Manage && !agents.clients.allows(&caller.client, Tier::Manage) {
         return Ok(denied(caller, tier));
@@ -183,10 +183,10 @@ pub(super) async fn service(served: &Served, agents: &Agents, caller: &Caller, a
         return Ok(refusal("Set confirm to true to change this setting. Nothing was changed."));
     }
     let Some(registration) = registration::read(&agents.profile) else {
-        return Ok(refusal("Crypt's service can't be found."));
+        return Ok(refusal("Aplos Mail's service can't be found."));
     };
     let Some(client) = client() else {
-        return Ok(refusal("Crypt's service didn't answer."));
+        return Ok(refusal("Aplos Mail's service didn't answer."));
     };
     let verb = match method {
         "GET" => reqwest::Method::GET,
@@ -204,12 +204,12 @@ pub(super) async fn service(served: &Served, agents: &Agents, caller: &Caller, a
     }
     let answer = match request.send().await {
         Ok(answer) => answer,
-        Err(_) => return Ok(refusal("Crypt's service didn't answer.")),
+        Err(_) => return Ok(refusal("Aplos Mail's service didn't answer.")),
     };
     let status = answer.status().as_u16();
     let body = match answer.bytes().await {
         Ok(body) => body,
-        Err(_) => return Ok(refusal("Crypt's service didn't answer.")),
+        Err(_) => return Ok(refusal("Aplos Mail's service didn't answer.")),
     };
     let value = if body.is_empty() { Value::Null } else { serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null) };
     if (200..300).contains(&status) {
@@ -233,8 +233,8 @@ pub(super) async fn service(served: &Served, agents: &Agents, caller: &Caller, a
         return Ok(ok(json!({ "status": status, "answer": value })));
     }
     match value.get("error").and_then(Value::as_str) {
-        Some(word) => Ok(refusal(format!("Crypt's service refused that ({status}): {word}."))),
-        None => Ok(refusal(format!("Crypt's service refused that ({status})."))),
+        Some(word) => Ok(refusal(format!("Aplos Mail's service refused that ({status}): {word}."))),
+        None => Ok(refusal(format!("Aplos Mail's service refused that ({status})."))),
     }
 }
 
@@ -270,8 +270,8 @@ fn state_word(account: &Account) -> &'static str {
         TroubleKind::Offline => "offline",
         TroubleKind::SignIn => "needs to be signed in again",
         TroubleKind::Certificate => "the server's certificate isn't trusted",
-        TroubleKind::ServerRefusing => "the server refused Crypt",
-        TroubleKind::RateLimited => "the server asked Crypt to slow down",
+        TroubleKind::ServerRefusing => "the server refused Aplos Mail",
+        TroubleKind::RateLimited => "the server asked Aplos Mail to slow down",
         TroubleKind::Unavailable => "the server is unavailable",
         TroubleKind::Storage => "mail couldn't be saved on this Mac",
         TroubleKind::Other => "not syncing",
@@ -321,7 +321,7 @@ fn mac_row(server: &ServerView, this: &str) -> Value {
 /// The refusal for a tier this caller doesn't have: sending, or the setup.
 pub(super) fn denied(caller: &Caller, tier: Tier) -> Value {
     let what = if tier == Tier::Send { "Sending" } else { "Changing the setup" };
-    refusal(format!("{what} is off for {} on this Mac. The person can allow it in Crypt › Settings › Agents.", caller.name))
+    refusal(format!("{what} is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents.", caller.name))
 }
 
 /// The client the service's own routes are asked with, made once.

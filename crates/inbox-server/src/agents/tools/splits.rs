@@ -34,7 +34,7 @@ pub(super) async fn counts(
     Ok(
         match inspect(served, agents, &mailbox, SplitRead::Counts).await {
             Ok(Answer::SplitCounts(counts)) => ok(json!({"mailbox":mailbox, "splits":counts})),
-            Ok(_) => refusal("Crypt couldn't count the inbox splits."),
+            Ok(_) => refusal("Aplos Mail couldn't count the inbox splits."),
             Err(answer) => answer,
         },
     )
@@ -52,7 +52,7 @@ async fn triage(served: &Served, rows: &mut [Value], keys: &[Key]) -> Result<(),
     if keys.is_empty() { return Ok(()); }
     let facts = match ask(served, Command::ConversationTriage { keys: keys.to_vec() }).await {
         Ok(Answer::ConversationTriage(facts)) => facts,
-        Ok(_) => return Err(refusal("Crypt couldn't read conversation triage.")),
+        Ok(_) => return Err(refusal("Aplos Mail couldn't read conversation triage.")),
         Err(fault) => return Err(refusal(fault_words(&fault))),
     };
     for (row, facts) in rows.iter_mut().zip(facts) {
@@ -79,7 +79,7 @@ pub(super) async fn label(
             annotate(rows, &keys, &members);
             Ok(())
         }
-        _ => Err(refusal("Crypt couldn't read split membership.")),
+        _ => Err(refusal("Aplos Mail couldn't read split membership.")),
     }
 }
 
@@ -136,7 +136,7 @@ pub(super) async fn page(
             when(&mut out, "next", next.is_some(), json!(next));
             ok(out)
         }
-        Ok(_) => refusal("Crypt couldn't list this split."),
+        Ok(_) => refusal("Aplos Mail couldn't list this split."),
         Err(answer) => answer,
     })
 }

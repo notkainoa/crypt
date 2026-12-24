@@ -119,7 +119,7 @@ fn mail_app(links: &inbox_mac::MailLinks) -> String {
     use inbox_mac::MailLinks;
     match links {
         MailLinks::Unknown => "unknown".to_owned(),
-        MailLinks::Inbox => "Crypt".to_owned(),
+        MailLinks::Inbox => "Aplos Mail".to_owned(),
         MailLinks::Other(app) => app.clone(),
     }
 }

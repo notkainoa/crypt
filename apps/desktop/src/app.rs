@@ -46,7 +46,7 @@ mod snippets;
 /// Autopilot rules' asks and answers (app/rules.rs).
 mod rules;
 
-pub const APP_ID: &str = "ly.anoma.inbox";
+pub const APP_ID: &str = "me.kainoa.aplos";
 
 /// How long one poll spends draining the engine before it leaves the rest for the next frame.
 const DRAIN: Duration = Duration::from_millis(2);
@@ -2114,7 +2114,7 @@ impl App {
                         let found = self.accounts.clients.list.iter().find(|x| x.name == name).map(|x| x.id.clone());
                         match found {
                             Some(c) => go_on(self, c),
-                            None => self.accounts.form.status = Status::Incomplete(Field::ClientId, "This client is already in Crypt."),
+                            None => self.accounts.form.status = Status::Incomplete(Field::ClientId, "This client is already in Aplos Mail."),
                         }
                     }
                     Ok(Answer::GoogleClientChecked(check)) => {
@@ -2557,7 +2557,7 @@ impl App {
             if let Some(scope) = inbox {
                 fx.extend(self.mail.step(Event::SetScope(scope), now));
             }
-            fx.extend(self.mail.compose_own_notice(NoticeKind::Info, format!("{address} is already in Crypt."), None, UndoRef::None, crate::mail::NOTICE_SECS, now));
+            fx.extend(self.mail.compose_own_notice(NoticeKind::Info, format!("{address} is already in Aplos Mail."), None, UndoRef::None, crate::mail::NOTICE_SECS, now));
             self.accounts.form.address.text.clear();
             self.run(fx, None);
             return;

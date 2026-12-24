@@ -52,7 +52,7 @@ pub struct Prefill {
 /// "Crypt feedback · 0.1.0 (1933)": the version and build, without the commit.
 pub fn subject(version: &str) -> String {
     let short = version.split(" · ").next().unwrap_or(version).trim();
-    if short.is_empty() { "Crypt feedback".to_owned() } else { format!("Crypt feedback · {short}") }
+    if short.is_empty() { "Aplos Mail feedback".to_owned() } else { format!("Aplos Mail feedback · {short}") }
 }
 
 /// The whole message. The body is the facts, one to a line, the log's summary, then a blank line
@@ -87,8 +87,8 @@ pub fn issue_body(facts: &Facts, log: &[String], left_out: usize) -> String {
     let facts = block(facts, log, left_out).replace("```", "'''");
     format!(
         "### What happened\n\n\n### What you expected\n\n\n### Steps to reproduce\n1. \n2. \n\n\
-         Before you submit, open **Crypt diagnostics** below and check it for anything private. Crypt hides addresses, names, subjects and tokens, but read it once.\n\n\
-         <details>\n<summary>Crypt diagnostics</summary>\n\n```text\n{facts}```\n\n</details>\n"
+         Before you submit, open **Aplos Mail diagnostics** below and check it for anything private. Aplos Mail hides addresses, names, subjects and tokens, but read it once.\n\n\
+         <details>\n<summary>Aplos Mail diagnostics</summary>\n\n```text\n{facts}```\n\n</details>\n"
     )
 }
 
@@ -96,7 +96,7 @@ pub fn issue_body(facts: &Facts, log: &[String], left_out: usize) -> String {
 /// a line break. `left_out`: older lines dropped to fit a link, said after them.
 fn block(facts: &Facts, log: &[String], left_out: usize) -> String {
     let mut body = String::new();
-    body.push_str(&format!("Crypt {}\n", facts.version));
+    body.push_str(&format!("Aplos Mail {}\n", facts.version));
     let machine = [facts.system.as_str(), facts.chip.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     if !machine.is_empty() {
         body.push_str(&format!("{machine}\n"));

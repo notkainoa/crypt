@@ -55,19 +55,19 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Accounts",
             name: "rename_account",
-            description: "Changes an account's name in Crypt. Its id, addresses, mail and sign-in stay as they are.",
+            description: "Changes an account's name in Aplos Mail. Its id, addresses, mail and sign-in stay as they are.",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
                 "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT },
-                "name": { "type": "string", "minLength": 1, "maxLength": 256, "description": "The account's new name in Crypt." }
+                "name": { "type": "string", "minLength": 1, "maxLength": 256, "description": "The account's new name in Aplos Mail." }
             }), &["account", "name"]),
             action: Action::Engine(|a| json!({ "RenameAccount": { "account": a["account"], "name": a["name"] } })),
         },
         Spec {
             group: "Accounts",
             name: "remove_account",
-            description: "Removes an account from Crypt, with its sign-in and the mail kept on this Mac. The mail on its server is not changed.",
+            description: "Removes an account from Aplos Mail, with its sign-in and the mail kept on this Mac. The mail on its server is not changed.",
             tier: Tier::Manage,
             confirm: true,
             schema: object(json!({
@@ -89,7 +89,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Accounts",
             name: "allow_account_writes",
-            description: "Lets Crypt change mail on an IMAP or Microsoft account's server: mark, star, file and trash. archive and trash name the folders those actions use when the server names none; without them those two actions are refused. The folder ids come from list_accounts.",
+            description: "Lets Aplos Mail change mail on an IMAP or Microsoft account's server: mark, star, file and trash. archive and trash name the folders those actions use when the server names none; without them those two actions are refused. The folder ids come from list_accounts.",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
@@ -106,12 +106,12 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Accounts",
             name: "set_imap_password",
-            description: "Replaces an IMAP account's kept password: Crypt signs in with the new one and keeps it only if that works. A Google account is signed in again with add_account.",
+            description: "Replaces an IMAP account's kept password: Aplos Mail signs in with the new one and keeps it only if that works. A Google account is signed in again with add_account.",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
                 "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT },
-                "password": { "type": "string", "minLength": 1, "maxLength": 4096, "writeOnly": true, "description": "The account's new password; it goes only to Crypt's own credential store." }
+                "password": { "type": "string", "minLength": 1, "maxLength": 4096, "writeOnly": true, "description": "The account's new password; it goes only to Aplos Mail's own credential store." }
             }), &["account", "password"]),
             action: Action::Engine(|a| json!({ "SetImapPassword": { "account": a["account"], "password": a["password"] } })),
         },
@@ -122,12 +122,12 @@ pub(super) fn commands() -> Vec<Spec> {
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
-                "name": { "type": "string", "minLength": 1, "maxLength": 256, "description": "The account's name in Crypt." },
+                "name": { "type": "string", "minLength": 1, "maxLength": 256, "description": "The account's name in Aplos Mail." },
                 "host": { "type": "string", "minLength": 1, "maxLength": 255, "description": "The incoming IMAP server." },
                 "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
                 "tls": { "type": "string", "enum": ["Implicit", "Starttls"] },
                 "user": { "type": "string", "minLength": 1, "maxLength": 320, "description": "The sign-in name." },
-                "password": { "type": "string", "minLength": 1, "maxLength": 4096, "writeOnly": true, "description": "The account's password; it goes only to Crypt's own credential store." },
+                "password": { "type": "string", "minLength": 1, "maxLength": 4096, "writeOnly": true, "description": "The account's password; it goes only to Aplos Mail's own credential store." },
                 "receive_only": { "type": "boolean", "description": "Read mail and never send." },
                 "smtp": {
                     "type": "object",
@@ -138,7 +138,7 @@ pub(super) fn commands() -> Vec<Spec> {
                     },
                     "required": ["host", "port", "tls"],
                     "additionalProperties": false,
-                    "description": "The outgoing server, when it isn't the one Crypt finds."
+                    "description": "The outgoing server, when it isn't the one Aplos Mail finds."
                 },
                 "identity": {
                     "type": "object",
@@ -165,13 +165,13 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Google clients",
             name: "add_google_client",
-            description: "Adds a Google OAuth client from its client ID and secret, checking it with Google first and keeping the secret in Crypt's own credential store. domain is an internal client's organisation.",
+            description: "Adds a Google OAuth client from its client ID and secret, checking it with Google first and keeping the secret in Aplos Mail's own credential store. domain is an internal client's organisation.",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
-                "name": { "type": "string", "minLength": 1, "maxLength": 100, "description": "The client's name in Crypt." },
+                "name": { "type": "string", "minLength": 1, "maxLength": 100, "description": "The client's name in Aplos Mail." },
                 "client_id": { "type": "string", "minLength": 1, "maxLength": 512, "description": "The OAuth client ID from Google Cloud." },
-                "secret": { "type": "string", "minLength": 1, "maxLength": 512, "writeOnly": true, "description": "The OAuth client secret; it goes only to Crypt's own credential store." },
+                "secret": { "type": "string", "minLength": 1, "maxLength": 512, "writeOnly": true, "description": "The OAuth client secret; it goes only to Aplos Mail's own credential store." },
                 "domain": { "type": ["string", "null"], "maxLength": 255, "description": "An internal client's organisation, such as example.com." }
             }), &["name", "client_id", "secret"]),
             action: Action::Engine(add_google_client),
@@ -184,7 +184,7 @@ pub(super) fn commands() -> Vec<Spec> {
             confirm: false,
             schema: object(json!({
                 "client": { "type": "string", "minLength": 1, "maxLength": 200, "description": "The client's id or name from list_google_clients." },
-                "name": { "type": "string", "minLength": 1, "maxLength": 100, "description": "The client's new name in Crypt." }
+                "name": { "type": "string", "minLength": 1, "maxLength": 100, "description": "The client's new name in Aplos Mail." }
             }), &["client", "name"]),
             action: Action::Engine(|a| json!({ "RenameGoogleClient": { "client": a["client"], "name": a["name"] } })),
         },
@@ -202,7 +202,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Google clients",
             name: "adopt_google_clients",
-            description: "Adopts every Google client a configuration file still names as a named client now, as Crypt does at start. Each account's client_adoption then says how it went.",
+            description: "Adopts every Google client a configuration file still names as a named client now, as Aplos Mail does at start. Each account's client_adoption then says how it went.",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({}), &[]),
@@ -283,7 +283,7 @@ pub(super) async fn add_imap(served: &crate::http::Served, args: &Value) -> Valu
         match super::ask(served, Command::Discover { address: address.to_owned() }).await {
             Ok(Answer::Discovered(d)) => Some(d),
             Err(fault) => return refusal(fault_words(&fault)),
-            _ => return refusal("Crypt couldn't read the discovered settings."),
+            _ => return refusal("Aplos Mail couldn't read the discovered settings."),
         }
     } else { None };
     let (account, used) = match request.resolve(found) {
@@ -293,7 +293,7 @@ pub(super) async fn add_imap(served: &crate::http::Served, args: &Value) -> Valu
     match super::ask(served, Command::Add(account)).await {
         Ok(Answer::Connected) => ok(used),
         Err(fault) => refusal(fault_words(&fault)),
-        _ => refusal("Crypt couldn't confirm the account was added."),
+        _ => refusal("Aplos Mail couldn't confirm the account was added."),
     }
 }
 

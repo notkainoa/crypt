@@ -91,10 +91,10 @@ pub fn trouble(t: &Trouble, clock: &LocalClock, server: &str) -> String {
         (TroubleKind::Offline, true) => "Offline since {since} · trying again at {time}",
         (TroubleKind::SignIn, _) => "Needs to be signed in again",
         (TroubleKind::Certificate, _) => "The server's certificate isn't trusted",
-        (TroubleKind::ServerRefusing, false) => "The server has refused Crypt since {since}",
-        (TroubleKind::ServerRefusing, true) => "The server has refused Crypt since {since} · trying again at {time}",
-        (TroubleKind::RateLimited, false) => "The server asked Crypt to slow down",
-        (TroubleKind::RateLimited, true) => "The server asked Crypt to slow down · trying again at {time}",
+        (TroubleKind::ServerRefusing, false) => "The server has refused Aplos Mail since {since}",
+        (TroubleKind::ServerRefusing, true) => "The server has refused Aplos Mail since {since} · trying again at {time}",
+        (TroubleKind::RateLimited, false) => "The server asked Aplos Mail to slow down",
+        (TroubleKind::RateLimited, true) => "The server asked Aplos Mail to slow down · trying again at {time}",
         (TroubleKind::Unavailable, false) => "The server has been unavailable since {since}",
         (TroubleKind::Unavailable, true) => "The server has been unavailable since {since} · trying again at {time}",
         (TroubleKind::Storage, _) => concat!("Mail couldn't be saved on ", mac!()),
@@ -126,8 +126,8 @@ pub fn not_downloaded(offline: bool, unreachable: bool, server: &str) -> String 
 pub fn newer_version_detail(by: Option<&str>) -> String {
     let version = by.and_then(|b| b.split_whitespace().next()).filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()));
     match version {
-        Some(v) => fill("It was last opened by Crypt {version}. Update Crypt to open it. Nothing in this mail was changed.", &[("version", v)]),
-        None => "A later version of Crypt opened this mail. Update Crypt to open it. Nothing in this mail was changed.".to_owned(),
+        Some(v) => fill("It was last opened by Aplos Mail {version}. Update Aplos Mail to open it. Nothing in this mail was changed.", &[("version", v)]),
+        None => "A later version of Aplos Mail opened this mail. Update Aplos Mail to open it. Nothing in this mail was changed.".to_owned(),
     }
 }
 
@@ -176,8 +176,8 @@ pub fn waiting(reason: &str, next_try_ms: Option<i64>, clock: &LocalClock) -> St
         ("storage", _) => concat!("Couldn't send · there's no space left on ", mac!(), " to keep it"),
         ("serverRefusing", false) => "Waiting to send · the server refused it",
         ("serverRefusing", true) => "Waiting to send · the server refused it · trying again {time}",
-        ("rateLimited", false) => "Waiting to send · the server asked Crypt to slow down",
-        ("rateLimited", true) => "Waiting to send · the server asked Crypt to slow down · trying again {time}",
+        ("rateLimited", false) => "Waiting to send · the server asked Aplos Mail to slow down",
+        ("rateLimited", true) => "Waiting to send · the server asked Aplos Mail to slow down · trying again {time}",
         ("unavailable", false) => "Waiting to send · the server isn't answering",
         ("unavailable", true) => "Waiting to send · the server isn't answering · trying again {time}",
         // Nothing sends it by itself (automatic sending is off); Try now beside it does.
@@ -211,19 +211,19 @@ pub fn waiting_acts(reason: &str) -> bool {
 /// `attachmentsNotReady`: a copy is still being taken or fetched.
 pub const FILE_NOT_READY: &str = "A file is still being attached. Send again when it's listed.";
 /// `attachmentDamaged`: Inbox's copy no longer matches what was attached.
-pub const FILE_COPY_DAMAGED: &str = concat!("Crypt's copy of one of its files was damaged on ", mac!(), ". Remove that file and attach it again.");
+pub const FILE_COPY_DAMAGED: &str = concat!("Aplos Mail's copy of one of its files was damaged on ", mac!(), ". Remove that file and attach it again.");
 /// `attachmentMissing`: Inbox's copy is gone or cut short.
-pub const FILE_COPY_MISSING: &str = concat!("Crypt's copy of one of its files is missing from ", mac!(), ". Remove that file and attach it again.");
+pub const FILE_COPY_MISSING: &str = concat!("Aplos Mail's copy of one of its files is missing from ", mac!(), ". Remove that file and attach it again.");
 
 /// A profile a newer version of the app has opened (the Mac's window at launch, and the in-app
 /// line where no window is shown first): said one way.
-pub const NEWER_VERSION: &str = "This mail was last opened by a newer version of Crypt.";
-pub const NEWER_VERSION_DETAIL: &str = "Update Crypt to open it. Nothing in this mail was changed.";
+pub const NEWER_VERSION: &str = "This mail was last opened by a newer version of Aplos Mail.";
+pub const NEWER_VERSION_DETAIL: &str = "Update Aplos Mail to open it. Nothing in this mail was changed.";
 
 /// A run on a test profile (INBOX_PROFILE, RUNE_DIRS_ROOT) given mail Inbox made for real use:
 /// the engine opens only test mail there (its test-profile mark), so it refused it.
-pub const REAL_AS_TEST: &str = "This is mail from a real Crypt, so it can't be opened as a test profile.";
-pub const REAL_AS_TEST_DETAIL: &str = "Open Crypt with a test profile instead.";
+pub const REAL_AS_TEST: &str = "This is mail from a real Aplos Mail, so it can't be opened as a test profile.";
+pub const REAL_AS_TEST_DETAIL: &str = "Open Aplos Mail with a test profile instead.";
 
 /// Where a draft's words are kept, said quietly by the composer and when it closes: on this Mac
 /// until the account's server has them, then just saved (6W9). Offline it stays on this Mac.
@@ -252,15 +252,15 @@ pub fn draft_row_mark(only_here: bool, date: &str) -> String {
 
 /// Why the mail couldn't be opened at launch, by what is true (native/launch.rs decides; the
 /// Mac's window says these, and the in-app view may too).
-pub const CANNOT_OPEN: &str = "Crypt can't open your mail.";
+pub const CANNOT_OPEN: &str = "Aplos Mail can't open your mail.";
 #[cfg(target_os = "macos")]
 pub const DISK_FULL_TITLE: &str = "Your Mac's disk is full.";
 #[cfg(not(target_os = "macos"))]
 pub const DISK_FULL_TITLE: &str = "Your disk is full.";
-pub const NOT_WRITABLE_TITLE: &str = "Crypt can't save to its folder.";
+pub const NOT_WRITABLE_TITLE: &str = "Aplos Mail can't save to its folder.";
 pub const CHECKING_MAIL: &str = "Checking your mail…";
 pub const UPDATING_MAIL: &str = "Updating your mail…";
-pub const CHECKING_MAIL_DETAIL: &str = concat!("Crypt found a problem with the mail on ", mac!(), " and is checking it. Your mail is safe with your accounts.");
+pub const CHECKING_MAIL_DETAIL: &str = concat!("Aplos Mail found a problem with the mail on ", mac!(), " and is checking it. Your mail is safe with your accounts.");
 pub const START_AGAIN: &str = "Start Again";
 
 /// A Google account whose owner left the change permission unticked (the engine's
@@ -381,34 +381,34 @@ pub fn identity_check_failed(why: Option<&str>) -> &'static str {
 }
 /// Account.client_adoption held as keychainWouldAsk (the Mac agent's sentence): the account's
 /// saved sign-in needs macOS to ask once; Try again lets it (AdoptClientNow).
-pub const ADOPT_WOULD_ASK: &str = "Crypt couldn't use its saved sign-in without asking you.";
-pub const ADOPT_STILL: &str = "Crypt still couldn't use its saved sign-in. Try again and choose Allow when your Mac asks.";
+pub const ADOPT_WOULD_ASK: &str = "Aplos Mail couldn't use its saved sign-in without asking you.";
+pub const ADOPT_STILL: &str = "Aplos Mail still couldn't use its saved sign-in. Try again and choose Allow when your Mac asks.";
 /// A client's name refused (7W5, 7R3): the engine keeps names unique, nonblank, up to 100.
 pub const CLIENT_NAME_EMPTY: &str = "A client needs a name.";
 pub const CLIENT_NAME_LONG: &str = "A client's name can be up to 100 characters.";
 pub const CLIENT_NAME_TAKEN: &str = "Another client already has this name.";
-pub const CLIENT_NAME_REFUSED: &str = "Crypt couldn't use that name. Try another.";
+pub const CLIENT_NAME_REFUSED: &str = "Aplos Mail couldn't use that name. Try another.";
 /// Adding an account, the client's name (made from the address) refused: Continue again makes
 /// another.
-pub const CLIENT_SAVE_REFUSED: &str = "Crypt couldn't keep this client. Try again.";
+pub const CLIENT_SAVE_REFUSED: &str = "Aplos Mail couldn't keep this client. Try again.";
 /// An account that can't send from Inbox yet (IMAP: its outgoing server isn't set up).
 pub const NO_SMTP: &str = "This account has no outgoing mail server.";
 
-pub const READ_ONLY: &str = "Crypt can read this account's mail but not change it.";
+pub const READ_ONLY: &str = "Aplos Mail can read this account's mail but not change it.";
 /// Letting Inbox change an IMAP or Microsoft account's mail on its server (ConfigureImapWrites).
 pub const WRITES_WHAT: &str = "What you archive, delete, star, mark read and move here changes on this account's server too.";
-pub const WRITES_ON: &str = "Crypt can change this account's mail now.";
+pub const WRITES_ON: &str = "Aplos Mail can change this account's mail now.";
 /// Allowed, but the server can't move mail between folders (no IMAP MOVE).
-pub const WRITES_NO_MOVE: &str = "Crypt can star and mark this account's mail read now. This server can't move mail between folders, so archiving, deleting and moving stay with your other mail app.";
-pub const NO_MOVE_SERVER: &str = "This server can't move mail between folders, so Crypt can't archive, delete or move this account's mail.";
+pub const WRITES_NO_MOVE: &str = "Aplos Mail can star and mark this account's mail read now. This server can't move mail between folders, so archiving, deleting and moving stay with your other mail app.";
+pub const NO_MOVE_SERVER: &str = "This server can't move mail between folders, so Aplos Mail can't archive, delete or move this account's mail.";
 /// Changes allowed, but the server names no Archive folder: archiving waits for the person's choice.
 pub const NO_FOLDER_TO_CHOOSE: &str = "This server has no folder of yours to use. Make one in your other mail app, then choose it here.";
 pub const CHOOSE_FOLDER: &str = "Choose a folder…";
-pub const NO_TRASH_FOLDER: &str = "Crypt doesn't know which folder is this account's Trash yet.";
-pub const NO_ARCHIVE_FOLDER: &str = "Crypt doesn't know which folder is this account's Archive yet.";
+pub const NO_TRASH_FOLDER: &str = "Aplos Mail doesn't know which folder is this account's Trash yet.";
+pub const NO_ARCHIVE_FOLDER: &str = "Aplos Mail doesn't know which folder is this account's Archive yet.";
 /// Google refused the account's refresh because its access ended (revoked, expired, a password
 /// change): the engine's grantEnded.
-pub const GRANT_ENDED: &str = "Google ended Crypt's access to this account, so it needs to be signed in again.";
+pub const GRANT_ENDED: &str = "Google ended Aplos Mail's access to this account, so it needs to be signed in again.";
 /// Settings' addresses: the one new mail starts from (SetDefaultFrom).
 pub const MAKE_DEFAULT: &str = "Use for new mail";
 /// The server names no Archive or Trash folder: the person chooses one, once.
@@ -421,20 +421,20 @@ pub const ALLOW_CHANGES: &str = "Allow changes…";
 pub fn disk_full_detail(free: Option<&str>) -> String {
     let left = free.map(|f| fill(" (there's {free} free)", &[("free", f)])).unwrap_or_default();
     #[cfg(target_os = "windows")]
-    let detail = "Crypt needs some free space to open your mail{left}. Nothing was changed.\n\nEmpty the Recycle Bin or remove files you don't need, then open Crypt again.";
+    let detail = "Aplos Mail needs some free space to open your mail{left}. Nothing was changed.\n\nEmpty the Recycle Bin or remove files you don't need, then open Aplos Mail again.";
     #[cfg(not(target_os = "windows"))]
-    let detail = "Crypt needs some free space to open your mail{left}. Nothing was changed.\n\nEmpty the Trash or remove files you don't need, then open Crypt again.";
+    let detail = "Aplos Mail needs some free space to open your mail{left}. Nothing was changed.\n\nEmpty the Trash or remove files you don't need, then open Aplos Mail again.";
     fill(detail, &[("left", &left)])
 }
 
 /// Under NOT_WRITABLE_TITLE: which folder or file, and how to give Inbox back its access.
 pub fn not_writable_detail(at: &str) -> String {
     #[cfg(target_os = "macos")]
-    let detail = "macOS isn't letting Crypt write to {at}. Nothing was changed.\n\nIn the Finder, select it, choose File › Get Info, and under Sharing & Permissions give yourself Read & Write. Then open Crypt again.";
+    let detail = "macOS isn't letting Aplos Mail write to {at}. Nothing was changed.\n\nIn the Finder, select it, choose File › Get Info, and under Sharing & Permissions give yourself Read & Write. Then open Aplos Mail again.";
     #[cfg(target_os = "windows")]
-    let detail = "Windows isn't letting Crypt write to {at}. Nothing was changed.\n\nCheck the folder's permissions in File Explorer, then open Crypt again.";
+    let detail = "Windows isn't letting Aplos Mail write to {at}. Nothing was changed.\n\nCheck the folder's permissions in File Explorer, then open Aplos Mail again.";
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let detail = "The system isn't letting Crypt write to {at}. Nothing was changed.\n\nCheck that your user owns and can write to it, then open Crypt again.";
+    let detail = "The system isn't letting Aplos Mail write to {at}. Nothing was changed.\n\nCheck that your user owns and can write to it, then open Aplos Mail again.";
     fill(detail, &[("at", at)])
 }
 
@@ -448,9 +448,9 @@ pub fn damaged_detail(file: &str) -> String {
     fill(detail, &[("file", file)])
 }
 #[cfg(target_os = "macos")]
-pub const START_AGAIN_DETAIL: &str = "Start Again sets the damaged copy aside and opens Crypt empty: add your accounts and their mail downloads again. Drafts and messages waiting to send that were only on this Mac stay in the copy set aside.";
+pub const START_AGAIN_DETAIL: &str = "Start Again sets the damaged copy aside and opens Aplos Mail empty: add your accounts and their mail downloads again. Drafts and messages waiting to send that were only on this Mac stay in the copy set aside.";
 #[cfg(not(target_os = "macos"))]
-pub const START_AGAIN_DETAIL: &str = "Start Again sets the damaged copy aside and opens Crypt empty: add your accounts and their mail downloads again. Drafts and messages waiting to send that were only on this computer stay in the copy set aside.";
+pub const START_AGAIN_DETAIL: &str = "Start Again sets the damaged copy aside and opens Aplos Mail empty: add your accounts and their mail downloads again. Drafts and messages waiting to send that were only on this computer stay in the copy set aside.";
 
 // The system's own words for what Inbox asks it to do: its badge, its file browser and the
 // keychain that keeps its sign-ins.
@@ -473,19 +473,19 @@ pub const SHOW_IN_FILES: &str = "Show in Files";
 
 /// A fault view's words when the keychain can't be reached, and what to do about it.
 #[cfg(target_os = "macos")]
-pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Crypt couldn't reach the keychain.";
+pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Aplos Mail couldn't reach the keychain.";
 #[cfg(target_arch = "wasm32")]
-pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Crypt couldn't reach your Mac's keychain.";
+pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Aplos Mail couldn't reach your Mac's keychain.";
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Crypt couldn't reach Windows Credential Manager.";
+pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Aplos Mail couldn't reach Windows Credential Manager.";
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "windows"))))]
-pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Crypt couldn't reach a system keyring.";
+pub const CREDENTIALS_UNAVAILABLE_TITLE: &str = "Aplos Mail couldn't reach a system keyring.";
 #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
-pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "Unlock it, or allow Crypt to use it, then open Crypt again.";
+pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "Unlock it, or allow Aplos Mail to use it, then open Aplos Mail again.";
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "Sign in to your Windows account or check Credential Manager, then open Crypt again.";
+pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "Sign in to your Windows account or check Credential Manager, then open Aplos Mail again.";
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "windows"))))]
-pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "No Secret Service keyring is running (such as GNOME Keyring or KWallet). Start and unlock one, then open Crypt again.";
+pub const CREDENTIALS_UNAVAILABLE_DETAIL: &str = "No Secret Service keyring is running (such as GNOME Keyring or KWallet). Start and unlock one, then open Aplos Mail again.";
 
 // The composer's keys: the keycaps its buttons show, the same keys in a sentence, and the words a
 // screen reader says instead.
@@ -572,7 +572,7 @@ pub fn no_such_mailbox(folders: bool, name: &str) -> String {
 }
 /// A time typed for a reminder or send later that can't be read, or that has passed.
 pub fn not_a_time(typed: &str) -> String {
-    fill("“{typed}” isn't a time ahead that Crypt can read.", &[("typed", typed)])
+    fill("“{typed}” isn't a time ahead that Aplos Mail can read.", &[("typed", typed)])
 }
 pub const SENDING_DONE: &str = "Sending, marked done";
 /// A message's notice as it goes (W5): in its hold, when it goes ("Sends in 8 s", with Undo);
@@ -784,7 +784,7 @@ pub fn delete_label_question(name: &str, impact: Option<(usize, usize, usize)>) 
 /// Said in the sidebar's foot while damage to the mail on this Mac waits for a restart to repair it.
 // Adding an account: each step's one sentence, its button and its links.
 /// The address step's first line for a new person: where their mail and sign-ins stay.
-pub const FIRST_WORDS: &str = "Your mail and sign-ins stay on this Mac; there's no Crypt account.";
+pub const FIRST_WORDS: &str = "Your mail and sign-ins stay on this Mac; there's no Aplos Mail account.";
 /// The address step's link to Crypt's privacy page.
 pub const PRIVACY: &str = "Privacy";
 /// Crypt's privacy page.
@@ -801,10 +801,10 @@ pub const MAKE_APP_PASSWORD: &str = "Make an app password";
 pub const SERVER_SETTINGS: &str = "Server settings";
 /// What the sign-in page will ask for, before it opens.
 pub fn provider_asks(provider: &str) -> String {
-    fill("{provider} will ask to let Crypt read, organize and send your mail.", &[("provider", provider)])
+    fill("{provider} will ask to let Aplos Mail read, organize and send your mail.", &[("provider", provider)])
 }
 /// Google's warning before its sign-in, said before the browser opens.
-pub const GOOGLE_WARNS: &str = "Google is still reviewing Crypt, so its page will warn you first.";
+pub const GOOGLE_WARNS: &str = "Google is still reviewing Aplos Mail, so its page will warn you first.";
 /// The add-your-mail sheet's line once it knows whose mail an address is: what that provider's
 /// way in asks of the person, in one sentence (`name`: what it's called here).
 pub fn provider_help(p: &inbox_api::providers::Provider, name: &str) -> String {
@@ -817,7 +817,7 @@ pub fn provider_help(p: &inbox_api::providers::Provider, name: &str) -> String {
         Kind::Bridge => p.note.map_or_else(|| fill("{name} can't be added with a password.", &[("name", name)]), str::to_owned),
         // On one line: the provider's own words follow on Continue, where they can wrap.
         // Its record's own words follow under the button where it has them: this line only says so.
-        Kind::Unsupported if p.note.is_some() => fill("Crypt can't add {name} addresses.", &[("name", name)]),
+        Kind::Unsupported if p.note.is_some() => fill("Aplos Mail can't add {name} addresses.", &[("name", name)]),
         Kind::Unsupported => fill(NO_IMAP, &[("name", name)]),
         Kind::Imap if p.enable_imap.is_some() && p.password == Password::AppPassword => fill("{name} needs IMAP turned on first, then an app password.", &[("name", name)]),
         Kind::Imap if p.enable_imap.is_some() => fill("{name} needs IMAP turned on in its settings first.", &[("name", name)]),
@@ -852,12 +852,12 @@ pub fn continue_with(provider: &str) -> String {
 pub fn sign_in_with(provider: &str) -> String {
     fill("Sign in with {provider}", &[("provider", provider)])
 }
-pub const MODIFY_ASKS: &str = "Google will ask to let Crypt organize and send your mail.";
+pub const MODIFY_ASKS: &str = "Google will ask to let Aplos Mail organize and send your mail.";
 pub const WAITING_FOR_BROWSER: &str = "Finish signing in in your browser.";
 /// The line while the sign-in waits in the browser: what's left there, Google's warning included.
 pub fn waiting_for(provider: &str, warns: bool) -> String {
     if warns {
-        "Finish in your browser: on Google's warning, choose Advanced, then Go to Crypt.".to_owned()
+        "Finish in your browser: on Google's warning, choose Advanced, then Go to Aplos Mail.".to_owned()
     } else {
         fill("Finish signing in to {provider} in your browser.", &[("provider", provider)])
     }
@@ -870,10 +870,10 @@ pub const OPEN_AGAIN: &str = "Open again";
 pub const APP_PASSWORD: &str = "Use an app password, not your usual password.";
 pub const APP_PASSWORD_TWO_STEP: &str = "With two-step sign-in on, use an app password, not your usual password.";
 /// Gmail and Google Workspace by an app password: why, in one sentence.
-pub const APP_PASSWORD_GMAIL: &str = "Google doesn't let mail apps use your Google password, so Crypt uses an app password you make for it.";
+pub const APP_PASSWORD_GMAIL: &str = "Google doesn't let mail apps use your Google password, so Aplos Mail uses an app password you make for it.";
 /// Under Google's link: what to name it there, and what to bring back (16 letters, shown in four
 /// groups; the spaces are left out as it's used).
-pub const GOOGLE_NAME_IT: &str = "Name it Crypt, then paste the 16 letters here.";
+pub const GOOGLE_NAME_IT: &str = "Name it Aplos Mail, then paste the 16 letters here.";
 /// Google's line once its page has been opened from here (it may have been closed since).
 pub const GOOGLE_OPENED: &str = "Make one at Google, then paste it here.";
 /// The app password field's hint for VoiceOver: where the link to make one is.
@@ -905,7 +905,7 @@ pub const GET_BRIDGE: &str = "Get Proton Mail Bridge";
 /// Proton Mail Bridge's page.
 pub const BRIDGE_URL: &str = "https://proton.me/mail/bridge";
 /// A provider with no IMAP at all.
-pub const NO_IMAP: &str = "{name} has no IMAP, so Crypt can't add it.";
+pub const NO_IMAP: &str = "{name} has no IMAP, so Aplos Mail can't add it.";
 /// A provider that keeps IMAP off until it's turned on: the password step's first sentence, and
 /// its link to the provider's page.
 pub const ENABLE_IMAP_FIRST: &str = "First, turn on IMAP in your {name} settings.";
@@ -916,7 +916,7 @@ pub const OUTGOING_REFUSED: &str = "{server} didn't accept this username and pas
 pub const PASSWORD_REFUSED: &str = "That password wasn't accepted.";
 /// The same where the provider takes an app password: the usual one is the likely mistake.
 pub const PASSWORD_REFUSED_APP: &str = "That password wasn't accepted: it takes an app password, not your usual one.";
-pub const GOOGLE_REFUSED: &str = "Google isn't letting Crypt sign in.";
+pub const GOOGLE_REFUSED: &str = "Google isn't letting Aplos Mail sign in.";
 // Google sign-in with a client of the person's own.
 pub const CLIENT_NEEDED: &str = "In Google Cloud, turn on the Gmail API and create a Desktop app client, then drop its file here or paste it below.";
 pub const CLIENT_FILE: &str = "Choose its file…";
@@ -934,15 +934,15 @@ pub const COACH_COMMANDS: &str = "⌘K finds any command by its name.";
 pub const COACH_END: &str = "That's the basics. ? shows every key.";
 pub const COACH_SKIP: &str = "Hide tips";
 /// The coach's last card, once, where another app opens email links.
-pub const COACH_LINKS: &str = "Email links can open in Crypt.";
-pub const COACH_USE_CRYPT: &str = "Use Crypt";
+pub const COACH_LINKS: &str = "Email links can open in Aplos Mail.";
+pub const COACH_USE_CRYPT: &str = "Use Aplos Mail";
 pub const COACH_NOT_NOW: &str = "Not now";
 /// The coach's bar, for VoiceOver.
 pub const COACH_LABEL: &str = "Keys to start with";
 /// A personal Microsoft address on a build with no registration of its own: no sign-in yet.
-pub const MS_NOT_READY: &str = "Crypt can't sign in to Outlook.com, Hotmail or Live addresses yet in this beta.";
+pub const MS_NOT_READY: &str = "Aplos Mail can't sign in to Outlook.com, Hotmail or Live addresses yet in this beta.";
 /// The address step's line for those two, before Continue (it fits the line's one row).
-pub const MS_NOT_READY_SHORT: &str = "Crypt can't sign in to Outlook or Hotmail yet in this beta.";
+pub const MS_NOT_READY_SHORT: &str = "Aplos Mail can't sign in to Outlook or Hotmail yet in this beta.";
 pub const MS_WORK_SHORT: &str = "Work Microsoft accounts need an app registration from IT.";
 /// The address step's button for an address no step can add (no IMAP, or a personal Microsoft
 /// address this build can't sign in): the field cleared for another address.
@@ -969,9 +969,9 @@ pub fn ms_problem(reason: &str) -> Option<(&'static str, &'static [MsNext])> {
         "msWrongAccountType" => ("This registration needs to support accounts in any directory and personal accounts.", &[Entra]),
         "msRedirectNotRegistered" => ("This registration needs http://localhost as a mobile and desktop redirect.", &[Entra]),
         "msNotPublicClient" => ("This registration needs “Allow public client flows” turned on.", &[Entra]),
-        "msDeclined" => ("Crypt wasn't allowed on Microsoft's page.", &[]),
+        "msDeclined" => ("Aplos Mail wasn't allowed on Microsoft's page.", &[]),
         "msImapRefused" => ("Your administrator has to turn on other mail apps for this mailbox.", &[]),
-        "msNoBuiltInClient" => ("Crypt can't sign in to Microsoft by itself yet.", &[]),
+        "msNoBuiltInClient" => ("Aplos Mail can't sign in to Microsoft by itself yet.", &[]),
         "msClientInvalid" => ("Microsoft doesn't know this application ID.", &[Entra]),
         "msNoAddress" | "msNoRefreshToken" | "msRefused" => ("Microsoft's answer couldn't be read.", &[]),
         _ => return None,
@@ -1009,7 +1009,7 @@ pub fn client_problem(reason: &str) -> Option<(&'static str, &'static [ClientNex
         "clientDisabled" => ("This client is turned off in Google Cloud.", &[]),
         "clientNotFound" => ("Google doesn't know this client anymore.", &[]),
         "clientInvalid" => ("Google doesn't take this client's secret anymore.", &[]),
-        "clientRemoved" => ("This account's client isn't in Crypt anymore.", &[]),
+        "clientRemoved" => ("This account's client isn't in Aplos Mail anymore.", &[]),
         _ => return None,
     })
 }
@@ -1018,7 +1018,7 @@ pub const DOWNLOADING_ANYWAY: &str = "Downloading older mail on this connection.
 /// A failed sign-in's fault code (the engine's Fault::code()) as the first run says it.
 pub fn sign_in_fault(code: &str) -> Option<&'static str> {
     Some(match code {
-        "consentDenied" => "Crypt wasn't allowed on Google's page.",
+        "consentDenied" => "Aplos Mail wasn't allowed on Google's page.",
         "readDenied" => "Nothing was allowed on Google's page.",
         "offline" => concat!(mac!(This), " was offline."),
                 "invalidResponse" => "Google's answer couldn't be read.",
@@ -1026,15 +1026,15 @@ pub fn sign_in_fault(code: &str) -> Option<&'static str> {
     })
 }
 
-pub const STORE_REPAIRING: &str = concat!("Crypt is repairing the mail on ", mac!(), ". Your mail is back in a moment.");
-pub const STORE_REFUSED: &str = concat!("Crypt couldn't repair the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to try again.");
+pub const STORE_REPAIRING: &str = concat!("Aplos Mail is repairing the mail on ", mac!(), ". Your mail is back in a moment.");
+pub const STORE_REFUSED: &str = concat!("Aplos Mail couldn't repair the mail on ", mac!(), ". Quit and reopen Aplos Mail", mac!(there), " to try again.");
 pub const SIGN_IN_UNFINISHED: &str = "Signing in didn't finish.";
-pub const STORE_UNREADABLE: &str = concat!("Crypt can't read the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to repair it.");
-pub const STORE_DAMAGED: &str = concat!("Crypt found a problem with the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to repair it.");
+pub const STORE_UNREADABLE: &str = concat!("Aplos Mail can't read the mail on ", mac!(), ". Quit and reopen Aplos Mail", mac!(there), " to repair it.");
+pub const STORE_DAMAGED: &str = concat!("Aplos Mail found a problem with the mail on ", mac!(), ". Quit and reopen Aplos Mail", mac!(there), " to repair it.");
 
 
 /// The quiet foot line while mail lost to a repair downloads again.
-pub const STORE_REDOWNLOADING: &str = concat!("Crypt repaired the mail on ", mac!(), " and is downloading some of it again.");
+pub const STORE_REDOWNLOADING: &str = concat!("Aplos Mail repaired the mail on ", mac!(), " and is downloading some of it again.");
 
 /// The notice after a repair that couldn't keep something of the person's: what, by the
 /// tables the engine names. None when only Inbox's own bookkeeping was lost (nothing the
@@ -1060,7 +1060,7 @@ pub fn repair_lost<'a>(tables: impl Iterator<Item = &'a str>, resync: bool) -> O
     if what.is_empty() {
         return None;
     }
-    let template = if resync { concat!("Crypt repaired the mail on ", mac!(), " but couldn't recover {what}. Some mail is downloading again.") } else { concat!("Crypt repaired the mail on ", mac!(), " but couldn't recover {what}.") };
+    let template = if resync { concat!("Aplos Mail repaired the mail on ", mac!(), " but couldn't recover {what}. Some mail is downloading again.") } else { concat!("Aplos Mail repaired the mail on ", mac!(), " but couldn't recover {what}.") };
     Some(fill(template, &[("what", &list_or(&what))]))
 }
 
@@ -1137,7 +1137,7 @@ pub fn bulk_partly(did: &str, verb: &str, done: usize, missed: usize, names: &[S
 
 pub const RECONNECTING: &str = "Reconnecting…";
 pub const CONNECTING: &str = "Opening your mail…";
-pub const SERVICE_REFUSED: &str = concat!("Crypt can't reach its mail. Quit Crypt", mac!(on), " and open it again.");
+pub const SERVICE_REFUSED: &str = concat!("Aplos Mail can't reach its mail. Quit Aplos Mail", mac!(on), " and open it again.");
 pub const REMOTE_ACCESS: &str = "Remote access";
 pub const REMOTE_FACT: &str = "Anyone with the password or a connected device can read and send your mail.";
 /// Remote access's first time, `seconds` in, with what it met if it's trying again.
@@ -1149,20 +1149,20 @@ pub fn connecting(trouble: Option<&str>) -> String {
     trouble.map_or_else(|| "Connecting…".to_owned(), |t| format!("Connecting… {}", keeps_trying(t)))
 }
 fn keeps_trying(trouble: &str) -> String {
-    format!("{}. Crypt keeps trying.", trouble.trim().trim_end_matches('.'))
+    format!("{}. Aplos Mail keeps trying.", trouble.trim().trim_end_matches('.'))
 }
 /// A link made with no address another device could open.
 #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
 pub const LINK_HERE_ONLY: &str = "This link works on this Mac only. With Remote access on, a new link works on other devices.";
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub const LINK_HERE_ONLY: &str = "This link works on this computer only. With Remote access on, a new link works on other devices.";
-pub const KEEP_RUNNING: &str = "Keep running after quitting Crypt";
+pub const KEEP_RUNNING: &str = "Keep running after quitting Aplos Mail";
 pub const THIS_BROWSER: &str = "This browser";
 pub const SIGN_OUT: &str = "Sign out";
 /// Signing out needs the service: this browser is still signed in.
-pub const SIGN_OUT_FAILED: &str = "Crypt can't reach your Mac, so this browser is still signed in. Try again when it can.";
+pub const SIGN_OUT_FAILED: &str = "Aplos Mail can't reach your Mac, so this browser is still signed in. Try again when it can.";
 /// The service is another version than the page, and the page couldn't get its own by itself.
-pub const UPDATED: &str = "Crypt was updated. Reload the page.";
+pub const UPDATED: &str = "Aplos Mail was updated. Reload the page.";
 pub const CONNECT_DEVICE: &str = "Connect a device";
 pub const MAKE_LINK: &str = "Make link";
 pub const MAKING_LINK: &str = "Making link…";
@@ -1175,11 +1175,11 @@ pub const NEW_PASSWORD_ASK: &str = "Every device is signed out.";
 /// The service couldn't be started: what that means, and whether the disk is full.
 pub fn service_failed(why: &str) -> String {
     let start = if why.contains("No space left on device") || why.contains("os error 28") {
-        concat!("Crypt's background service couldn't start: there's no space left on ", mac!())
+        concat!("Aplos Mail's background service couldn't start: there's no space left on ", mac!())
     } else {
-        "Crypt's background service couldn't start"
+        "Aplos Mail's background service couldn't start"
     };
-    fill("{start}. Your mail is open in this window; it stops when you quit, and other devices can't reach it. Quit and open Crypt to try again.", &[("start", start)])
+    fill("{start}. Your mail is open in this window; it stops when you quit, and other devices can't reach it. Quit and open Aplos Mail to try again.", &[("start", start)])
 }
 
 /// Why remote access isn't on, with the service's reason when it gave one.
@@ -1214,9 +1214,9 @@ pub const ADD_A_MAC_HOW: &str = "On the other Mac, open Settings › Servers ›
 pub const INVITATION_EXPIRED: &str = "This invitation has expired.";
 pub const JOIN_A_MAC: &str = "Join another Mac";
 pub const INVITATION_FIELD: &str = "Invitation from your other Mac";
-pub const NOT_AN_INVITATION: &str = "That isn't an invitation from Crypt.";
+pub const NOT_AN_INVITATION: &str = "That isn't an invitation from Aplos Mail.";
 pub const INVITATION_REFUSED: &str = "That invitation doesn't work anymore. Make a new one on your other Mac.";
-pub const NEEDS_UPDATE: &str = "Needs Crypt updated on this Mac to sync.";
+pub const NEEDS_UPDATE: &str = "Needs Aplos Mail updated on this Mac to sync.";
 pub const CONNECT: &str = "Connect";
 pub const PAIRING_HERE: &str = "Check that {mac} shows this code.";
 pub const PAIRING_THERE: &str = "{mac} wants to connect. Check that it shows this code.";
@@ -1227,8 +1227,8 @@ pub const SIGN_IN: &str = "Sign in";
 pub const NOT_NOW: &str = "Not now";
 pub const YOUR_TAILNET: &str = "Your tailnet";
 pub const LOCAL_NETWORK: &str = "Local network";
-pub const SERVICE_ASK_FAILED: &str = "Crypt couldn't ask its service.";
-pub const SERVICE_UNREAD: &str = "Crypt's service gave an answer that couldn't be read.";
+pub const SERVICE_ASK_FAILED: &str = "Aplos Mail couldn't ask its service.";
+pub const SERVICE_UNREAD: &str = "Aplos Mail's service gave an answer that couldn't be read.";
 
 /// Where this Mac can be reached by the others.
 pub fn reachable(tailnet: bool, lan: bool) -> &'static str {
@@ -1279,7 +1279,7 @@ pub fn connected_by(mac: &str, seen: &str) -> String {
 }
 /// This app, among the devices.
 pub fn inbox_on(mac: &str) -> String {
-    fill("Crypt on {mac}", &[("mac", mac)])
+    fill("Aplos Mail on {mac}", &[("mac", mac)])
 }
 /// A message another Mac is holding: it goes from there.
 /// A message handed to the Mac that fetches its account, which sends it.
@@ -1308,17 +1308,17 @@ pub fn refused(word: &str) -> String {
         "expired" => "That invitation has run out. Make a new one on your other Mac.",
         "used" => "That invitation was used already. Make a new one on your other Mac.",
         "declined" | "busy" => "Your other Mac didn't connect.",
-        "unreachable" => "Your other Mac can't be reached. Check that it's on, with Crypt open.",
-        "answer" => "Your other Mac gave an answer Crypt couldn't use. Update Crypt on both Macs, then try again.",
+        "unreachable" => "Your other Mac can't be reached. Check that it's on, with Aplos Mail open.",
+        "answer" => "Your other Mac gave an answer Aplos Mail couldn't use. Update Aplos Mail on both Macs, then try again.",
         "already" => "This Mac is already with that Mac.",
         "in_another" => "This Mac is already with other Macs. Remove them here to join this one.",
         "problem" => "An account here is in the way. Look at the accounts again, then join.",
         "unsent_work" => "An account here has drafts, unsent mail or changes. Send or discard them first.",
         "not_reachable" => "Your other Macs can't reach this Mac. Turn on your tailnet under Change.",
-        "not_saved" => concat!("Crypt couldn't save this on ", mac!(), ". Nothing was changed."),
+        "not_saved" => concat!("Aplos Mail couldn't save this on ", mac!(), ". Nothing was changed."),
         "other_computer" | "unreadable" => THIS_MAC_AGAIN,
         "copied" => "This is a copy of another Mac's mail, so it can't be with your other Macs.",
-        _ => "Crypt's service couldn't do that. Try again.",
+        _ => "Aplos Mail's service couldn't do that. Try again.",
     }
     .to_owned()
 }
@@ -1539,8 +1539,8 @@ pub const TO_ZEN: &str = "Switch to Zen view";
 pub const NOTHING_CHOSEN: &str = "No conversation selected";
 pub const CHECK_FOR_UPDATES: &str = "Check for updates";
 pub const CHECKING_FOR_UPDATES: &str = "Checking for updates…";
-pub const UP_TO_DATE: &str = "Crypt is up to date.";
-pub const UPDATE_READY: &str = "A new version of Crypt is ready.";
+pub const UP_TO_DATE: &str = "Aplos Mail is up to date.";
+pub const UPDATE_READY: &str = "A new version of Aplos Mail is ready.";
 pub const RESTART_TO_UPDATE: &str = "Restart to update";
 /// Help's item and ⌘K's: a new message to the team.
 pub const SEND_FEEDBACK: &str = "Send feedback";

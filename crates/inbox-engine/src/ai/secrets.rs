@@ -1,6 +1,6 @@
 //! OS Keychain and environment variable resolution for AI provider API keys.
 //!
-//! Keys are stored under the dedicated service `AI_SERVICE` (`"ly.anoma.inbox.ai"`) so they
+//! Keys are stored under the dedicated service `AI_SERVICE` (`"me.kainoa.aplos.ai"`) so they
 //! never collide with mail account credentials or `inboxctl keychain-orphans`. Every handle is a
 //! strict 36-character lowercase UUIDv4 as required by `source_imap::secrets`.
 //!
@@ -14,7 +14,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 /// Dedicated OS keychain service for Aplos AI provider keys (separate from mail credentials).
-pub const AI_SERVICE: &str = "ly.anoma.inbox.ai";
+pub const AI_SERVICE: &str = "me.kainoa.aplos.ai";
 
 /// Maximum accepted API key length (matches `source_imap::secrets` fixture limit).
 pub const MAX_KEY_BYTES: usize = 4096;

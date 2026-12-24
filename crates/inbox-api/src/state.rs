@@ -35,7 +35,7 @@ pub fn clear_damage() {
 /// What a store failure says: the full disk by name when that is what it was.
 pub(crate) fn storage_words() -> &'static str {
     if DISK_FULL.load(Relaxed) {
-        "The disk is full: Crypt can't save mail until some space is freed."
+        "The disk is full: Aplos Mail can't save mail until some space is freed."
     } else {
         "The local database could not complete the request."
     }

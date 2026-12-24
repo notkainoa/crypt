@@ -167,7 +167,7 @@ pub(crate) fn start_sleep_monitor(tx: impl Fn(bool) + Send + Sync + 'static) -> 
 /// logind's `sleep` delay inhibitor, which holds the suspend until the descriptor is closed. None
 /// when logind isn't there, or won't grant one.
 async fn take_inhibit(proxy: &Proxy<'_>) -> Option<OwnedFd> {
-    proxy.call("Inhibit", &("sleep", "Crypt", "Releasing mail leadership before sleep", "delay")).await.ok()
+    proxy.call("Inhibit", &("sleep", "Aplos Mail", "Releasing mail leadership before sleep", "delay")).await.ok()
 }
 
 /// Follows logind's `PrepareForSleep`, handing the engine `true` before the machine sleeps and

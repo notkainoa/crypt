@@ -194,9 +194,9 @@ pub(super) fn quick_compose(s: &mut App, tx: &mut Tx) {
 fn model(st: &Status) -> (Option<u32>, String, Vec<inbox_mac::StatusLine>) {
     let count = st.count.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
     let tip = match count {
-        None => "Crypt".to_owned(),
-        Some(0) => "Crypt · nothing unread in Important".to_owned(),
-        Some(n) => format!("Crypt · {n} unread in Important"),
+        None => "Aplos Mail".to_owned(),
+        Some(0) => "Aplos Mail · nothing unread in Important".to_owned(),
+        Some(n) => format!("Aplos Mail · {n} unread in Important"),
     };
     let mut menu = Vec::new();
     match count {
@@ -218,7 +218,7 @@ fn model(st: &Status) -> (Option<u32>, String, Vec<inbox_mac::StatusLine>) {
         title: "New Message".to_owned(),
         key: Some(inbox_mac::StatusKey { key: 'n', control: true, option: true, command: true, shift: false }),
     });
-    menu.push(inbox_mac::StatusLine::Pick { id: "open".to_owned(), title: "Open Crypt".to_owned(), key: None });
+    menu.push(inbox_mac::StatusLine::Pick { id: "open".to_owned(), title: "Open Aplos Mail".to_owned(), key: None });
     (count, tip, menu)
 }
 
@@ -242,7 +242,7 @@ fn tray(s: &mut App, tip: &str, menu: &[inbox_mac::StatusLine]) {
         tray.set_tooltip(tip);
         return;
     }
-    let spec = rune::TraySpec::new(crate::app::APP_ID, "Crypt", icon()).tooltip(tip).menu(items);
+    let spec = rune::TraySpec::new(crate::app::APP_ID, "Aplos Mail", icon()).tooltip(tip).menu(items);
     match rune::Tray::new(spec, tray_event) {
         Ok(tray) => s.native.status.tray = Some(tray),
         Err(error) => {

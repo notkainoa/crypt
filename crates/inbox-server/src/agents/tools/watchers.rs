@@ -32,7 +32,7 @@ pub(super) async fn events(served: &Served, args: &Value) -> Result<Value, CallE
             cursor,
             has_more,
         }) => ok(json!({ "cursor":cursor,"events":events,"has_more":has_more })),
-        Ok(_) => refusal("Crypt couldn't read the event feed."),
+        Ok(_) => refusal("Aplos Mail couldn't read the event feed."),
         Err(f) => refusal(fault_words(&f)),
     })
 }
@@ -116,7 +116,7 @@ pub(super) async fn search(
             total,
             rows,
         }) => (messages, indexing, total, rows),
-        Ok(_) => return Ok(refusal("Crypt couldn't read the matching messages.")),
+        Ok(_) => return Ok(refusal("Aplos Mail couldn't read the matching messages.")),
         Err(f) => return Ok(refusal(fault_words(&f))),
     };
     let has_more = hits.len() > limit;

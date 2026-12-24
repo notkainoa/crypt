@@ -148,7 +148,7 @@ fn write(s: &mut App, key: Key, message: Option<String>, to: PathBuf, single: bo
     let dir = match private_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            alert("Crypt couldn't save the original.", &e.to_string());
+            alert("Aplos Mail couldn't save the original.", &e.to_string());
             return;
         }
     };
@@ -156,7 +156,7 @@ fn write(s: &mut App, key: Key, message: Option<String>, to: PathBuf, single: bo
         Some(id) => s.native.export = Some(Export { id, dir, to, single }),
         None => {
             let _removed = std::fs::remove_dir_all(&dir);
-            alert("Crypt couldn't save the original.", "Crypt is busy. Try again in a moment.");
+            alert("Aplos Mail couldn't save the original.", "Aplos Mail is busy. Try again in a moment.");
         }
     }
 }
@@ -179,7 +179,7 @@ pub(super) fn answer(s: &mut App, id: u64, result: &Result<Answer, Fault>) -> bo
                 eprintln!("inbox: saved {n} original message(s)");
             }
         }
-        Err(why) => alert("Crypt couldn't save the original.", &why),
+        Err(why) => alert("Aplos Mail couldn't save the original.", &why),
     }
     true
 }

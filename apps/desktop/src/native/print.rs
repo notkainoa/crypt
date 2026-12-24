@@ -69,7 +69,7 @@ pub(super) fn tend(s: &mut App, tx: &mut Tx) {
         Step::Failed(why) => {
             s.native.printing = None;
             s.native.menu = super::menu::Bar::default();
-            inbox_mac::alert("Crypt couldn't print this conversation.", &why);
+            inbox_mac::alert("Aplos Mail couldn't print this conversation.", &why);
         }
     }
 }
