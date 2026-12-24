@@ -1879,7 +1879,7 @@ fn files_list<S: Host>(k: &Kit, mail: &Mail, c: &Composer, d: &crate::compose::D
             (Source::Forwarded { .. }, _) => format!("From the saved draft · {meta}"),
             _ => meta,
         };
-        let thumb = (a.is_picture() && now != FileNow::Gone).then(|| a.path()).flatten().and_then(|p| mail.files().thumb(p, &a.mime, a.bytes));
+        let thumb = (a.is_picture() && now != FileNow::Gone).then(|| a.path()).flatten().and_then(|p| mail.files().photo(p, &a.mime, a.bytes, [THUMB, THUMB]));
         let mark = match thumb {
             Some((px, [w, h])) => {
                 let s = (THUMB / w).max(THUMB / h);

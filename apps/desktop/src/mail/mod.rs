@@ -12,6 +12,7 @@ pub mod commands;
 pub mod dir;
 pub mod machine;
 pub mod files;
+mod pictures;
 pub mod invite;
 pub mod quote;
 pub mod shield;

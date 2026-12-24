@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use inbox_api::{Answer, Fault, Key, TransferProgress, TransferStage};
 
+use super::pictures::{Name, Pictures};
+
 /// One part of one message.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Part {
@@ -110,11 +112,10 @@ pub struct Files {
     /// Messages showing every one of a long list of files.
     all: HashSet<String>,
     images: Option<rune::ImageCache>,
-    thumbs: RefCell<HashMap<PathBuf, rune::Image>>,
-    /// Photos decoded at the reading column's size (try/conversation-flow's grid and carousel).
-    photos: RefCell<HashMap<PathBuf, rune::Image>>,
-    /// Inline `cid:` images decoded from memory for the prose reader.
-    inline_imgs: RefCell<HashMap<String, rune::Image>>,
+    /// Fetched images, and inline `cid:` ones for the prose reader, at the size they're drawn.
+    pictures: RefCell<Pictures>,
+    /// Inline `cid:` drawings (SVG), which Rune makes at the size it's told.
+    drawings: RefCell<HashMap<String, rune::Image>>,
 }
 
 /// A message with more files than this shows the first `FEW` and a row for the rest.
@@ -124,8 +125,10 @@ pub const FEW: usize = 4;
 const THUMB_MAX: u64 = 24 * 1024 * 1024;
 
 impl Files {
-    pub fn set_images(&mut self, images: rune::ImageCache) {
-        self.images = Some(images);
+    /// Where pictures decode, `waker` waking the window as each lands.
+    pub fn set_images(&mut self, waker: rune::Waker) {
+        self.images = Some(rune::ImageCache::new(waker.clone()));
+        self.pictures.get_mut().set_images(rune::ImageCache::new(waker.clone()), waker);
     }
     /// Whether any part of message `message` is being fetched for the person.
     pub fn busy_any(&self, message: &str) -> bool {
@@ -259,70 +262,47 @@ impl Files {
             }
         }
     }
-    /// How many decoded pictures are ready: it changes when one finishes decoding, so a view that
-    /// keeps its rows (the attachment browser's) knows to draw them again.
+    /// Moves when a picture finishes decoding, so a view that keeps its rows (the attachment
+    /// browser's, the reader's page) knows to draw them again.
     pub fn pictures_ready(&self) -> usize {
-        self.thumbs.borrow().values().filter(|i| i.is_ready()).count()
+        self.pictures.borrow_mut().revision() + self.drawings.borrow().values().filter(|i| i.is_ready()).count()
     }
-    /// A fetched photo decoded large enough to fill the reading column (`PHOTO_PT`), and its size
-    /// in pixels; the same limits as `thumb`.
-    pub fn photo(&self, path: &Path, mime: &str, bytes: u64) -> Option<(rune::Pixels, [f32; 2])> {
+    /// Whether a picture finished decoding since this was last asked: it needs a frame.
+    pub fn picture_landed(&self) -> bool {
+        self.pictures.borrow_mut().landed()
+    }
+    /// The screen's pixels to a point, which pictures are kept for.
+    pub fn set_scale(&self, scale: f32) {
+        self.pictures.borrow_mut().set_scale(scale);
+    }
+    /// The picture of a fetched image, once decoded, large enough to fill `room` (points; 0 for a
+    /// side that follows from the other), and the image's own size in pixels, which is larger than
+    /// what's kept of it (mail/pictures.rs).
+    pub fn photo(&self, path: &Path, mime: &str, bytes: u64, room: [f32; 2]) -> Option<(rune::Pixels, [f32; 2])> {
         let m = mime.to_ascii_lowercase();
         if !matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp") || bytes > THUMB_MAX || bytes == 0 {
             return None;
         }
-        let images = self.images.as_ref()?;
-        let mut photos = self.photos.borrow_mut();
-        if photos.len() >= THUMBS_KEPT && !photos.contains_key(path) {
-            photos.clear();
-        }
-        let img = photos.entry(path.to_owned()).or_insert_with(|| images.file(path, PHOTO_PT, 2.0));
-        if !img.is_ready() {
-            return None;
-        }
-        let [w, h] = img.size()?;
-        (w > 0 && h > 0).then(|| (img.pixels().clone(), [w as f32, h as f32]))
+        self.pictures.borrow_mut().ask(Name::File(path.to_owned()), None, room)
     }
-    /// An inline `cid:` image decoded from in-memory bytes, and its natural size in pixels.
-    pub fn inline_image(&self, key: &str, mime: &str, bytes: &[u8]) -> Option<(rune::Pixels, [f32; 2])> {
+    /// An inline `cid:` image decoded from in-memory bytes, as `photo` gives a file's.
+    pub fn inline_image(&self, key: &str, mime: &str, bytes: &[u8], room: [f32; 2]) -> Option<(rune::Pixels, [f32; 2])> {
         if bytes.is_empty() || bytes.len() as u64 > THUMB_MAX {
             return None;
         }
         let m = mime.to_ascii_lowercase();
-        let svg = m.starts_with("image/svg");
-        if !svg && !matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp") {
-            return None;
+        if !m.starts_with("image/svg") {
+            if !matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp") {
+                return None;
+            }
+            return self.pictures.borrow_mut().ask(Name::Inline(key.to_owned()), Some(bytes), room);
         }
         let images = self.images.as_ref()?;
-        let mut cache = self.inline_imgs.borrow_mut();
-        if cache.len() >= THUMBS_KEPT && !cache.contains_key(key) {
-            cache.clear();
+        let mut drawings = self.drawings.borrow_mut();
+        if drawings.len() >= DRAWINGS_KEPT && !drawings.contains_key(key) {
+            drawings.clear();
         }
-        let img = cache.entry(key.to_owned()).or_insert_with(|| if svg { images.svg(bytes.to_vec(), 240.0, 2.0) } else { images.load(bytes.to_vec()) });
-        if !img.is_ready() {
-            return None;
-        }
-        let [w, h] = img.size()?;
-        (w > 0 && h > 0).then(|| (img.pixels().clone(), [w as f32, h as f32]))
-    }
-    /// How many large photos and inline prose images are decoded: the reader draws again when one lands.
-    pub fn photos_ready(&self) -> usize {
-        self.photos.borrow().values().filter(|i| i.is_ready()).count()
-            + self.inline_imgs.borrow().values().filter(|i| i.is_ready()).count()
-    }
-    /// The picture of a fetched image, once decoded (at `PREVIEW_PT`, large enough to recognise
-    /// in a file's preview), and its size in pixels. At most `THUMBS_KEPT` are kept decoded.
-    pub fn thumb(&self, path: &Path, mime: &str, bytes: u64) -> Option<(rune::Pixels, [f32; 2])> {
-        let m = mime.to_ascii_lowercase();
-        if !matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp") || bytes > THUMB_MAX || bytes == 0 {
-            return None;
-        }
-        let images = self.images.as_ref()?;
-        let mut thumbs = self.thumbs.borrow_mut();
-        if thumbs.len() >= THUMBS_KEPT && !thumbs.contains_key(path) {
-            thumbs.clear();
-        }
-        let img = thumbs.entry(path.to_owned()).or_insert_with(|| images.file(path, PREVIEW_PT, 2.0));
+        let img = drawings.entry(key.to_owned()).or_insert_with(|| images.svg(bytes.to_vec(), 240.0, 2.0));
         if !img.is_ready() {
             return None;
         }
@@ -480,9 +460,8 @@ pub fn signature_part(name: &str, mime: &str) -> Option<&'static str> {
     }
 }
 
-/// The size a fetched picture is decoded at for its preview (points, at 2x).
-pub const PREVIEW_PT: f32 = 120.0;
-/// A photo in the reading column's grid or carousel is decoded this large (points).
+/// A drawing sent as a picture is made this large (points, at 2x): Rune reads it, and only
+/// drawings go by a size.
 pub const PHOTO_PT: f32 = 680.0;
 /// Photos from people are fetched by themselves (the variations) up to this size each.
 pub const PHOTO_MAX: u64 = 16 * 1024 * 1024;
@@ -517,8 +496,8 @@ fn shortcut_inner(name: &str, mime: &str) -> bool {
         ["application/x-url", "text/x-url", "application/internet-shortcut", "application/x-mswinurl", "wwwserver/redirection"].iter().any(|w| t.starts_with(w))
     }
 }
-/// Decoded previews kept at once (each about 230 KB at 2x); past it they decode again as shown.
-const THUMBS_KEPT: usize = 48;
+/// Inline drawings kept at once; past it they're made again as shown.
+const DRAWINGS_KEPT: usize = 48;
 
 /// Forwarded messages and invitations up to this size are fetched as their message shows, so
 /// the engine can say what they are (`FileInfo.calendar`, `FileInfo.message`).

@@ -1,0 +1,880 @@
+//! Pictures of files and inline parts, kept at the size they're drawn and not at the camera's.
+//!
+//! Rune decodes a photo whole and keeps every pixel of it with its smaller copies: 64 MB for
+//! 12 megapixels, for a tile of 112 points. Here a photo is decoded on a thread of its own, halved
+//! until one more halving would be smaller than it's drawn, and only that reaches Rune. Rune draws
+//! the smallest of its halvings that covers the place, and `halve` makes the same ones, so what's
+//! on screen is what it was. Callers get the photo's own size in pixels, whatever is kept.
+//!
+//! Few are decoded at once (each needs its full size for a moment), what was asked for last goes
+//! first, and what nobody asks for anymore is dropped before it's begun. Past `KEPT`, the ones
+//! that left the screen longest ago go; one on screen never does.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use desk::Desk;
+
+/// What pictures may hold together, in bytes, before those off screen are let go.
+#[cfg(not(target_arch = "wasm32"))]
+const KEPT: usize = 64 << 20;
+/// In a browser: how many (each costs one). An address there may answer only once, so a picture
+/// isn't let go for its size.
+#[cfg(target_arch = "wasm32")]
+const KEPT: usize = 48;
+/// A picture landing draws the pictures on screen again, and each is asked for again. One not
+/// asked for while this many landed isn't on screen (one frame can see more than one land).
+const AWAY: usize = 4;
+/// A drawn size is rounded in points and again in pixels: room for both.
+const ROUNDING: f32 = 3.0;
+
+/// Which picture: a file on this computer, or a part held in memory under a key of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Name {
+    File(PathBuf),
+    Inline(String),
+}
+
+/// A decoded picture, or that there's none to be had (`image` None).
+struct Shown {
+    image: Option<rune::Image>,
+    /// The picture's own size, upright, in pixels.
+    natural: [u32; 2],
+    /// The size it's kept at.
+    kept: [u32; 2],
+    cost: usize,
+}
+
+impl Shown {
+    fn nothing() -> Shown {
+        Shown { image: None, natural: [0, 0], kept: [0, 0], cost: 0 }
+    }
+    /// Whether it's kept large enough to cover `room`.
+    fn covers(&self, room: [u32; 2]) -> bool {
+        let need = if self.image.is_some() { drawn(self.natural, room) } else { [0, 0] };
+        self.kept[0] >= need[0] && self.kept[1] >= need[1]
+    }
+}
+
+#[derive(Default)]
+struct Entry {
+    shown: Option<Shown>,
+    /// Being decoded, by the job's ID (a larger copy, when `shown` has a smaller one).
+    asked: Option<u64>,
+    /// `Pictures::rev` when it was last asked for.
+    seen: usize,
+}
+
+/// One picture to decode.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct Job {
+    name: Name,
+    /// An inline part's bytes; a file's are read when its turn comes.
+    bytes: Option<Vec<u8>>,
+    /// What it has to cover, in the screen's pixels.
+    room: [u32; 2],
+    seen: usize,
+    id: u64,
+}
+
+#[derive(Default)]
+pub struct Pictures {
+    desk: Option<Desk>,
+    entries: HashMap<Name, Entry>,
+    /// Screen pixels to a point.
+    scale: f32,
+    /// Moves when a picture lands or the scale changes.
+    rev: usize,
+    told: usize,
+    serial: u64,
+}
+
+impl Pictures {
+    /// Where pictures decode; `wake` asks for the frame that draws one.
+    pub fn set_images(&mut self, images: rune::ImageCache, wake: rune::Waker) {
+        self.desk = Some(Desk::new(images, wake));
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        if self.scale != scale {
+            self.scale = scale;
+            // The frame that found this out draws it: `landed` needn't ask for another.
+            self.rev += 1;
+            self.told += 1;
+        }
+    }
+
+    /// Moves when a picture lands, so what's drawn from them is drawn again.
+    pub fn revision(&mut self) -> usize {
+        self.settle();
+        self.rev
+    }
+
+    /// Whether one landed since this was last asked.
+    pub fn landed(&mut self) -> bool {
+        let rev = self.revision();
+        std::mem::replace(&mut self.told, rev) != rev
+    }
+
+    /// The picture `name`, large enough to fill `room` (points; 0 for a side that follows from
+    /// the other), and its own size in pixels. None until it's decoded, or when it can't be. One
+    /// that's kept too small for `room` is shown until the larger copy is here.
+    pub fn ask(&mut self, name: Name, bytes: Option<&[u8]>, room: [f32; 2]) -> Option<(rune::Pixels, [f32; 2])> {
+        let (scale, rev) = (self.scale.max(1.0), self.rev);
+        let room = room.map(|points| (points * scale).ceil().max(0.0) as u32);
+        let desk = self.desk.as_mut()?;
+        let entry = self.entries.entry(name.clone()).or_default();
+        entry.seen = rev;
+        if !entry.shown.as_ref().is_some_and(|s| s.covers(room)) {
+            match entry.asked {
+                Some(id) => desk.touch(id, room, rev),
+                None => {
+                    self.serial += 1;
+                    entry.asked = Some(self.serial);
+                    desk.push(Job { name, bytes: bytes.map(<[u8]>::to_vec), room, seen: rev, id: self.serial });
+                }
+            }
+        }
+        let shown = entry.shown.as_ref()?;
+        let image = shown.image.as_ref()?;
+        Some((image.pixels().clone(), shown.natural.map(|n| n as f32)))
+    }
+
+    /// Takes in what was decoded, then drops what left the screen.
+    fn settle(&mut self) {
+        let Some(desk) = self.desk.as_mut() else { return };
+        let done = desk.done();
+        if done.is_empty() {
+            return;
+        }
+        self.rev += 1;
+        for (name, id, new) in done {
+            let Some(entry) = self.entries.get_mut(&name).filter(|e| e.asked == Some(id)) else { continue };
+            entry.asked = None;
+            if new.image.is_none()
+                && let Some(old) = entry.shown.as_mut()
+            {
+                // The larger copy can't be had (its file is gone): the one here stays, and isn't
+                // asked for again.
+                old.kept = old.natural;
+            } else {
+                entry.shown = Some(new);
+            }
+        }
+        for (name, id) in desk.drop_away(self.rev) {
+            if let Some(entry) = self.entries.get_mut(&name).filter(|e| e.asked == Some(id)) {
+                entry.asked = None;
+            }
+        }
+        self.entries.retain(|_, e| e.asked.is_some() || e.shown.is_some());
+        self.let_go();
+    }
+
+    fn cost(&self) -> usize {
+        self.entries.values().filter_map(|e| e.shown.as_ref()).map(|s| s.cost).sum()
+    }
+
+    fn let_go(&mut self) {
+        let mut over = self.cost().saturating_sub(KEPT);
+        if over == 0 {
+            return;
+        }
+        let rev = self.rev;
+        let mut gone: Vec<(usize, Name, usize)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.asked.is_none() && away(e.seen, rev))
+            .map(|(name, e)| (e.seen, name.clone(), e.shown.as_ref().map_or(0, |s| s.cost)))
+            .collect();
+        gone.sort_by_key(|(seen, ..)| *seen);
+        for (_, name, cost) in gone {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(cost);
+            self.entries.remove(&name);
+        }
+    }
+}
+
+fn away(seen: usize, rev: usize) -> bool {
+    seen + AWAY <= rev
+}
+
+/// The pixels a picture of `natural` size takes to cover `room`: never more than it has.
+fn drawn(natural: [u32; 2], room: [u32; 2]) -> [u32; 2] {
+    let by = (room[0] as f32 / natural[0] as f32).max(room[1] as f32 / natural[1] as f32);
+    natural.map(|n| ((n as f32 * by).ceil() + ROUNDING).min(n as f32) as u32)
+}
+
+/// In a browser its own codecs decode, and Rune keeps what they give.
+#[cfg(target_arch = "wasm32")]
+mod desk {
+    use super::{Job, Name, Shown};
+
+    pub struct Desk {
+        images: rune::ImageCache,
+        loading: Vec<(Name, u64, rune::Image)>,
+    }
+
+    impl Desk {
+        /// (The cache wakes the page itself once a picture is ready.)
+        pub fn new(images: rune::ImageCache, _wake: rune::Waker) -> Desk {
+            Desk { images, loading: Vec::new() }
+        }
+        pub fn push(&mut self, job: Job) {
+            let image = match &job.name {
+                Name::File(path) => self.images.file(path, crate::mail::files::PHOTO_PT, 2.0),
+                Name::Inline(_) => self.images.load(job.bytes.unwrap_or_default()),
+            };
+            self.loading.push((job.name, job.id, image));
+        }
+        pub fn touch(&mut self, _id: u64, _room: [u32; 2], _seen: usize) {}
+        pub fn drop_away(&mut self, _rev: usize) -> Vec<(Name, u64)> {
+            Vec::new()
+        }
+        pub fn done(&mut self) -> Vec<(Name, u64, Shown)> {
+            let (ready, loading) = std::mem::take(&mut self.loading).into_iter().partition(|(_, _, i): &(Name, u64, rune::Image)| i.is_ready());
+            self.loading = loading;
+            let ready: Vec<(Name, u64, rune::Image)> = ready;
+            ready
+                .into_iter()
+                .map(|(name, id, image)| {
+                    let shown = match image.size() {
+                        Some(size) => Shown { image: Some(image), natural: size, kept: size, cost: 1 },
+                        None => Shown { cost: 1, ..Shown::nothing() },
+                    };
+                    (name, id, shown)
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod desk {
+    use std::cmp::Reverse;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use super::shrink::{self, Shrunk};
+    use super::{Job, Name, Shown, away};
+
+    /// How many decode at once: each holds its photo whole meanwhile.
+    const AT_ONCE: usize = 2;
+    /// What any picture is counted as beside its pixels, so failed and tiny ones go in time too.
+    const LEAST: usize = 4096;
+
+    /// The pictures waiting to be decoded, and the threads that do it while there are any.
+    pub struct Desk(Arc<Shared>);
+
+    struct Shared {
+        images: rune::ImageCache,
+        wake: rune::Waker,
+        threads: usize,
+        state: Mutex<State>,
+    }
+
+    #[derive(Default)]
+    struct State {
+        waiting: Vec<Job>,
+        working: usize,
+        done: Vec<(Name, u64, Shown)>,
+    }
+
+    impl State {
+        /// What was asked for last goes first; of those, in the order they're on the page.
+        fn next(&mut self) -> Option<Job> {
+            let at = (0..self.waiting.len()).max_by_key(|&n| (self.waiting[n].seen, Reverse(self.waiting[n].id)))?;
+            Some(self.waiting.swap_remove(at))
+        }
+    }
+
+    impl Desk {
+        pub fn new(images: rune::ImageCache, wake: rune::Waker) -> Desk {
+            Desk::with_threads(images, wake, AT_ONCE)
+        }
+        fn with_threads(images: rune::ImageCache, wake: rune::Waker, threads: usize) -> Desk {
+            Desk(Arc::new(Shared { images, wake, threads, state: Mutex::default() }))
+        }
+        /// One that decodes only when told to (`work`).
+        #[cfg(test)]
+        pub fn by_hand() -> Desk {
+            Desk::with_threads(rune::ImageCache::new(Arc::new(|| {})), Arc::new(|| {}), 0)
+        }
+        /// Decodes one picture here; false when none waits.
+        #[cfg(test)]
+        pub fn work(&self) -> bool {
+            self.0.work()
+        }
+        #[cfg(test)]
+        pub fn waiting(&self) -> Vec<Name> {
+            self.0.state().waiting.iter().map(|j| j.name.clone()).collect()
+        }
+
+        pub fn push(&mut self, job: Job) {
+            let mut state = self.0.state();
+            state.waiting.push(job);
+            if state.working >= self.0.threads {
+                return;
+            }
+            state.working += 1;
+            drop(state);
+            let shared = self.0.clone();
+            let started = std::thread::Builder::new().name("inbox-pictures".into()).spawn(move || while shared.work() {});
+            if started.is_err() {
+                self.0.state().working -= 1;
+            }
+        }
+        /// The one waiting as `id` was asked for again, maybe larger. (One being decoded is asked
+        /// for again once it lands too small.)
+        pub fn touch(&mut self, id: u64, room: [u32; 2], seen: usize) {
+            if let Some(job) = self.0.state().waiting.iter_mut().find(|j| j.id == id) {
+                job.seen = seen;
+                job.room = [job.room[0].max(room[0]), job.room[1].max(room[1])];
+            }
+        }
+        /// Drops those that left the screen before their turn came.
+        pub fn drop_away(&mut self, rev: usize) -> Vec<(Name, u64)> {
+            let mut gone = Vec::new();
+            self.0.state().waiting.retain(|j| {
+                let off = away(j.seen, rev);
+                if off {
+                    gone.push((j.name.clone(), j.id));
+                }
+                !off
+            });
+            gone
+        }
+        pub fn done(&mut self) -> Vec<(Name, u64, Shown)> {
+            std::mem::take(&mut self.0.state().done)
+        }
+    }
+
+    impl Shared {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Decodes the next one; false when none waits, and the thread is done.
+        fn work(&self) -> bool {
+            let next = {
+                let mut state = self.state();
+                let next = state.next();
+                if next.is_none() {
+                    state.working = state.working.saturating_sub(1);
+                }
+                next
+            };
+            let Some(job) = next else { return false };
+            let (name, id) = (job.name.clone(), job.id);
+            // A file a sender made can trip a codec: that picture fails, the app goes on.
+            let mut shown = crate::mail::shield::quietly("pictures", || self.decode(job)).unwrap_or_else(Shown::nothing);
+            shown.cost += LEAST;
+            self.state().done.push((name, id, shown));
+            (self.wake)();
+            true
+        }
+
+        fn decode(&self, job: Job) -> Shown {
+            let bytes = match (job.bytes, &job.name) {
+                (Some(bytes), _) => bytes,
+                (None, Name::File(path)) => match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Shown::nothing(),
+                },
+                (None, Name::Inline(_)) => return Shown::nothing(),
+            };
+            match shrink::shrink(&bytes, job.room) {
+                Shrunk::Small { natural, size: [w, h], rgba } => {
+                    drop(bytes);
+                    let image = self.images.rgba(w, h, rgba);
+                    let Ok(kept) = image.wait() else { return Shown::nothing() };
+                    Shown { image: Some(image), natural, kept, cost: levels(kept) }
+                }
+                // An animation, or a kind left to Rune: decoded by it, and kept whole as ever.
+                Shrunk::Whole => {
+                    let length = bytes.len();
+                    let image = match &job.name {
+                        Name::File(path) => {
+                            drop(bytes);
+                            self.images.file(path, crate::mail::files::PHOTO_PT, 2.0)
+                        }
+                        Name::Inline(_) => self.images.load(bytes),
+                    };
+                    let Ok(size) = image.wait() else { return Shown::nothing() };
+                    // How many frames it has isn't said: guessed from its length, up to the most
+                    // Rune gives an animation.
+                    let cost = levels(size).saturating_add(length.saturating_mul(24)).min(256 << 20);
+                    Shown { image: Some(image), natural: size, kept: size, cost }
+                }
+                Shrunk::Broken => Shown::nothing(),
+            }
+        }
+    }
+
+    /// The bytes Rune holds for a picture: its pixels and its halvings.
+    fn levels([w, h]: [u32; 2]) -> usize {
+        w as usize * h as usize * 16 / 3
+    }
+}
+
+/// Decoding and halving, as Rune does both (`rune::image`): the same limits, the same turning
+/// upright, the same halvings to the byte.
+#[cfg(not(target_arch = "wasm32"))]
+mod shrink {
+    use std::io::Cursor;
+    use std::sync::LazyLock;
+
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+
+    use super::drawn;
+
+    pub enum Shrunk {
+        /// Straight-alpha RGBA at `size`, of a picture of `natural` size.
+        Small { natural: [u32; 2], size: [u32; 2], rgba: Vec<u8> },
+        /// Not for here: an animation, or a format only Rune reads.
+        Whole,
+        Broken,
+    }
+
+    pub fn shrink(bytes: &[u8], room: [u32; 2]) -> Shrunk {
+        let still = match image::guess_format(bytes) {
+            Ok(ImageFormat::Jpeg | ImageFormat::Bmp) => true,
+            Ok(ImageFormat::Png) => !image::codecs::png::PngDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.is_apng().unwrap_or(false)),
+            Ok(ImageFormat::WebP) => !image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.has_animation()),
+            _ => false,
+        };
+        if !still {
+            return Shrunk::Whole;
+        }
+        let Ok(picture) = upright(bytes) else { return Shrunk::Broken };
+        let natural = [picture.width(), picture.height()];
+        if natural.contains(&0) {
+            return Shrunk::Broken;
+        }
+        let times = halvings(natural, room);
+        // A photo is halved from its three channels: a fourth would cost another copy of it.
+        let (mut pixels, mut channels) = match picture {
+            DynamicImage::ImageRgb8(rgb) if times > 0 => (rgb.into_raw(), 3),
+            other => (other.into_rgba8().into_raw(), 4),
+        };
+        let mut size = natural;
+        for n in 0..times {
+            pixels = if channels == 3 { halve::<3>(&pixels, size, true) } else { halve::<4>(&pixels, size, n == 0) };
+            channels = 4;
+            size = half(size);
+        }
+        if times > 0 {
+            straighten(&mut pixels);
+        }
+        Shrunk::Small { natural, size, rgba: pixels }
+    }
+
+    /// A still picture as it's meant to be seen.
+    fn upright(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
+        let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        reader.limits(limits.clone());
+        let mut decoder = reader.into_decoder()?;
+        limits.reserve(decoder.total_bytes())?;
+        decoder.set_limits(limits)?;
+        let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut picture = DynamicImage::from_decoder(decoder)?;
+        picture.apply_orientation(turn);
+        Ok(picture)
+    }
+
+    fn half(size: [u32; 2]) -> [u32; 2] {
+        size.map(|n| (n / 2).max(1))
+    }
+
+    /// How often a picture can be halved and still cover `room`.
+    pub fn halvings(natural: [u32; 2], room: [u32; 2]) -> usize {
+        let need = drawn(natural, room);
+        let (mut size, mut times) = (natural, 0);
+        loop {
+            let next = half(size);
+            if next == size || next[0] < need[0] || next[1] < need[1] {
+                return times;
+            }
+            (size, times) = (next, times + 1);
+        }
+    }
+
+    fn add(sum: &mut [f32; 4], pixel: [f32; 4], part: f32) {
+        for (sum, light) in sum.iter_mut().zip(pixel) {
+            *sum += light * part;
+        }
+    }
+
+    /// `pixels` (`N` channels) at half `size`, averaged in linear light by area, as RGBA with
+    /// colour times alpha. `straight`: the source's colour isn't times its alpha yet.
+    pub fn halve<const N: usize>(pixels: &[u8], [w, h]: [u32; 2], straight: bool) -> Vec<u8> {
+        let light = &*LIGHT;
+        let read = |at: usize| -> [f32; 4] {
+            let p = &pixels[at * N..at * N + N];
+            let a = if N == 4 { f32::from(p[3]) / 255.0 } else { 1.0 };
+            let by = if straight { a } else { 1.0 };
+            [light.of[usize::from(p[0])] * by, light.of[usize::from(p[1])] * by, light.of[usize::from(p[2])] * by, a]
+        };
+        let [nw, nh] = half([w, h]);
+        let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
+        let mut write = |sum: [f32; 4], area: f32| {
+            let [r, g, b, a] = sum.map(|v| v / area);
+            let a = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.extend_from_slice(&[light.byte(r, a), light.byte(g, a), light.byte(b, a), a]);
+        };
+        if w % 2 == 0 && h % 2 == 0 {
+            let w = w as usize;
+            for y in 0..nh as usize {
+                for x in 0..nw as usize {
+                    let at = 2 * y * w + 2 * x;
+                    let mut sum = [0.0; 4];
+                    for p in [at, at + 1, at + w, at + w + 1].map(&read) {
+                        add(&mut sum, p, 1.0);
+                    }
+                    write(sum, 4.0);
+                }
+            }
+            return out;
+        }
+        // An odd side: each new pixel covers a little more than two, the last row and column too.
+        for y in 0..nh {
+            let (y0, y1) = (y as f32 * h as f32 / nh as f32, (y + 1) as f32 * h as f32 / nh as f32);
+            for x in 0..nw {
+                let (x0, x1) = (x as f32 * w as f32 / nw as f32, (x + 1) as f32 * w as f32 / nw as f32);
+                let mut sum = [0.0; 4];
+                for sy in y0.floor() as u32..(y1.ceil() as u32).min(h) {
+                    for sx in x0.floor() as u32..(x1.ceil() as u32).min(w) {
+                        let part = ((sx + 1) as f32).min(x1) - (sx as f32).max(x0);
+                        let part = part * (((sy + 1) as f32).min(y1) - (sy as f32).max(y0));
+                        let p = read(sy as usize * w as usize + sx as usize);
+                        add(&mut sum, p, part);
+                    }
+                }
+                write(sum, (x1 - x0) * (y1 - y0));
+            }
+        }
+        out
+    }
+
+    /// Colour times alpha back to plain colour, as `ImageCache::rgba` takes it. Rune multiplies
+    /// again and gets the same bytes (the tests go through every one).
+    pub fn straighten(pixels: &mut [u8]) {
+        let light = &*LIGHT;
+        for p in pixels.chunks_exact_mut(4) {
+            if p[3] == 0 || p[3] == 255 {
+                continue;
+            }
+            let a = f32::from(p[3]) / 255.0;
+            for c in &mut p[..3] {
+                *c = light.byte(light.of[usize::from(*c)] / a, 255);
+            }
+        }
+    }
+
+    const STEPS: usize = 4096;
+
+    /// The sRGB curve both ways, without a power for each pixel.
+    pub struct Light {
+        /// The linear light of each byte.
+        pub of: [f32; 256],
+        /// The light from which a byte rounds up to the next one.
+        up: [f32; 256],
+        /// The byte at the low edge of each step of light; `up` settles the rest.
+        coarse: [u8; STEPS + 1],
+    }
+
+    pub static LIGHT: LazyLock<Light> = LazyLock::new(|| {
+        let mut up: [f32; 256] = std::array::from_fn(|n| rune::color::srgb_decode((n as f32 + 0.5) / 255.0));
+        up[255] = f32::INFINITY;
+        Light {
+            of: std::array::from_fn(|n| rune::color::srgb_decode(n as f32 / 255.0)),
+            coarse: std::array::from_fn(|n| up.partition_point(|&t| t <= n as f32 / STEPS as f32) as u8),
+            up,
+        }
+    });
+
+    impl Light {
+        /// The byte for light `v`, at most what alpha `a` lets through.
+        pub fn byte(&self, v: f32, a: u8) -> u8 {
+            let v = v.clamp(0.0, f32::from(a) / 255.0);
+            let n = self.coarse[(v * STEPS as f32) as usize];
+            n + u8::from(v >= self.up[usize::from(n)])
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::io::Cursor;
+
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+
+    use super::shrink::{LIGHT, Shrunk, halve, halvings, shrink, straighten};
+    use super::*;
+
+    fn encoded(picture: DynamicImage, as_a: ImageFormat) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        picture.write_to(&mut out, as_a).unwrap();
+        out.into_inner()
+    }
+
+    fn photo(w: u32, h: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| Rgb([(x * 7 + y) as u8, (y * 5) as u8, (x ^ y) as u8])))
+    }
+
+    /// A page's pictures, decoded only when `work` says so.
+    fn by_hand() -> Pictures {
+        Pictures { desk: Some(Desk::by_hand()), scale: 1.0, ..Pictures::default() }
+    }
+
+    fn inline(p: &mut Pictures, n: usize, bytes: &[u8], room: [f32; 2]) -> Option<([u32; 2], [f32; 2])> {
+        let (px, natural) = p.ask(Name::Inline(n.to_string()), Some(bytes), room)?;
+        let (w, h) = px.size();
+        Some(([w, h], natural))
+    }
+
+    fn work(p: &Pictures) -> bool {
+        p.desk.as_ref().unwrap().work()
+    }
+
+    /// Rune's pick (`ImageAtlas::place_at`): its smallest halving that covers what's drawn.
+    fn runes_pick(natural: [u32; 2], drawn: [f32; 2]) -> [u32; 2] {
+        let mut size = natural;
+        loop {
+            let next = size.map(|n| (n / 2).max(1));
+            if next == size || (0..2).any(|c| (next[c] as f32) < drawn[c].clamp(1.0, natural[c] as f32)) {
+                return size;
+            }
+            size = next;
+        }
+    }
+
+    #[test]
+    fn a_large_photo_is_kept_as_it_is_drawn_and_says_its_own_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.bin");
+        std::fs::write(&path, encoded(photo(1600, 1200), ImageFormat::Jpeg)).unwrap();
+        // As before: Rune is asked for 120 points, and keeps all of it.
+        let whole = rune::ImageCache::new(std::sync::Arc::new(|| {})).file(&path, 120.0, 2.0);
+        assert_eq!(whole.wait().unwrap(), [1600, 1200]);
+
+        let mut p = by_hand();
+        assert!(p.ask(Name::File(path.clone()), None, [112.0, 84.0]).is_none(), "nothing until it's decoded");
+        assert!(work(&p) && p.landed() && !p.landed());
+        let (px, natural) = p.ask(Name::File(path), None, [112.0, 84.0]).unwrap();
+        assert_eq!(px.size(), (200, 150));
+        assert_eq!(natural, [1600.0, 1200.0]);
+        assert!(p.cost() < 200 * 150 * 6 + 8192, "{} bytes", p.cost());
+    }
+
+    #[test]
+    fn rune_draws_the_same_halving_from_what_is_kept() {
+        for natural in [[4000u32, 3000], [3000, 4000], [4031, 3023], [8192, 300], [90, 8000], [113, 85], [64, 64], [7, 1], [1, 1]] {
+            for points in [[28.0f32, 28.0], [72.0, 72.0], [112.0, 84.0], [221.0, 166.0], [338.0, 253.0], [640.0, 460.0]] {
+                for scale in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
+                    let [w, h] = natural.map(|n| n as f32);
+                    let by = (points[0] / w).max(points[1] / h);
+                    let drawn = [(w * by).round() * scale, (h * by).round() * scale];
+                    let room = points.map(|n| (n * scale).ceil() as u32);
+                    let kept = (0..halvings(natural, room)).fold(natural, |s, _| s.map(|n| (n / 2).max(1)));
+                    assert_eq!(runes_pick(kept, drawn), runes_pick(natural, drawn), "{natural:?} in {points:?} at {scale}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn halving_gives_runes_own_numbers() {
+        // The cases Rune's tests hold its halvings to (`mips_filter_linear_premultiplied…`).
+        let d = halve::<4>(&[255, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 255], [3, 1], true);
+        assert_eq!((d[1], d[3]), (0, 170), "a see-through green leaves no fringe");
+        assert!(d[0].abs_diff(213) <= 1);
+        assert_eq!(halve::<4>(&[0, 0, 0, 255, 255, 255, 255, 255], [2, 1], true), [188, 188, 188, 255]);
+        assert_eq!(halve::<4>(&[255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0], [3, 1], true), [0, 0, 0, 0]);
+        // Three channels are four with nothing see-through.
+        for (w, h) in [(8, 6), (9, 5), (1, 7)] {
+            let three = photo(w, h);
+            let four = three.to_rgba8().into_raw();
+            assert_eq!(halve::<3>(&three.to_rgb8().into_raw(), [w, h], true), halve::<4>(&four, [w, h], true));
+        }
+    }
+
+    #[test]
+    fn see_through_colour_comes_back_to_the_byte() {
+        for a in 1..=254u8 {
+            for c in 0..=LIGHT.byte(1.0, a) {
+                let mut p = [c, 0, c, a];
+                straighten(&mut p);
+                // What Rune does with it.
+                let again = LIGHT.byte(LIGHT.of[usize::from(p[0])] * (f32::from(a) / 255.0), a);
+                assert_eq!((again, p[1], p[3]), (c, 0, a));
+            }
+        }
+    }
+
+    #[test]
+    fn a_see_through_picture_stays_see_through() {
+        let logo = RgbaImage::from_fn(400, 400, |x, _| if x < 200 { Rgba([200, 30, 30, 255]) } else { Rgba([0, 0, 0, 0]) });
+        let Shrunk::Small { natural, size: [w, h], rgba } = shrink(&encoded(DynamicImage::ImageRgba8(logo), ImageFormat::Png), [90, 90]) else { panic!("a still") };
+        assert_eq!((natural, w, h), ([400, 400], 100, 100));
+        assert_eq!((&rgba[..4], &rgba[99 * 4..400]), (&[200, 30, 30, 255][..], &[0, 0, 0, 0][..]));
+    }
+
+    #[test]
+    fn a_photo_is_turned_by_its_exif_as_rune_turns_it() {
+        // Red on the left as the camera saw it; orientation 6 puts it on top.
+        let jpeg = encoded(DynamicImage::ImageRgb8(RgbImage::from_fn(640, 320, |x, _| if x < 320 { Rgb([255, 0, 0]) } else { Rgb([0, 0, 255]) })), ImageFormat::Jpeg);
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let mut turned = jpeg[..2].to_vec();
+        turned.extend_from_slice(&[0xff, 0xe1]);
+        turned.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+        turned.extend_from_slice(&exif);
+        turned.extend_from_slice(&jpeg[2..]);
+        let whole = rune::ImageCache::new(std::sync::Arc::new(|| {})).load(turned.clone());
+        let Shrunk::Small { natural, size: [w, h], rgba } = shrink(&turned, [70, 140]) else { panic!("a still") };
+        assert_eq!(natural, whole.wait().unwrap());
+        assert_eq!((natural, w, h), ([320, 640], 80, 160));
+        let at = |x: u32, y: u32| &rgba[((y * w + x) * 4) as usize..][..3];
+        assert!(at(40, 20)[0] > 200 && at(40, 20)[2] < 60, "{:?}", at(40, 20));
+        assert!(at(40, 140)[2] > 200 && at(40, 140)[0] < 60, "{:?}", at(40, 140));
+    }
+
+    #[test]
+    fn what_cannot_be_shrunk_is_left_as_it_was() {
+        // Smaller than its place: never enlarged.
+        let mut p = by_hand();
+        let small = encoded(photo(60, 40), ImageFormat::Png);
+        inline(&mut p, 0, &small, [300.0, 200.0]);
+        work(&p);
+        p.landed();
+        assert_eq!(inline(&mut p, 0, &small, [300.0, 200.0]), Some(([60, 40], [60.0, 40.0])));
+        // An animation goes to Rune whole.
+        let mut gif = Vec::new();
+        {
+            let mut to = image::codecs::gif::GifEncoder::new(&mut gif);
+            for shade in [0, 250] {
+                to.encode_frame(image::Frame::new(RgbaImage::from_pixel(300, 200, Rgba([shade, 0, 0, 255])))).unwrap();
+            }
+        }
+        assert!(matches!(shrink(&gif, [20, 20]), Shrunk::Whole));
+        inline(&mut p, 1, &gif, [20.0, 20.0]);
+        work(&p);
+        p.landed();
+        assert_eq!(inline(&mut p, 1, &gif, [20.0, 20.0]), Some(([300, 200], [300.0, 200.0])));
+    }
+
+    #[test]
+    fn a_broken_or_absurd_picture_shows_nothing_and_is_not_tried_again() {
+        let mut p = by_hand();
+        let whole = encoded(photo(300, 200), ImageFormat::Png);
+        let absurd = encoded(photo(8200, 1), ImageFormat::Png);
+        for (n, bytes) in [b"not a picture".to_vec(), whole[..60].to_vec(), absurd].iter().enumerate() {
+            assert_eq!(inline(&mut p, n, bytes, [50.0, 50.0]), None);
+            assert!(work(&p) && p.landed());
+            assert_eq!(inline(&mut p, n, bytes, [50.0, 50.0]), None);
+            assert!(!work(&p), "picture {n} is tried once");
+        }
+    }
+
+    #[test]
+    fn a_larger_place_keeps_the_picture_until_the_larger_copy_is_here() {
+        let mut p = by_hand();
+        let bytes = encoded(photo(800, 600), ImageFormat::Png);
+        inline(&mut p, 0, &bytes, [90.0, 60.0]);
+        // Asked for larger while it waits: decoded once, for the larger place.
+        inline(&mut p, 0, &bytes, [180.0, 120.0]);
+        assert_eq!(p.desk.as_ref().unwrap().waiting().len(), 1);
+        work(&p);
+        p.landed();
+        assert_eq!(inline(&mut p, 0, &bytes, [90.0, 60.0]).unwrap().0, [200, 150]);
+        assert_eq!(inline(&mut p, 0, &bytes, [390.0, 250.0]).unwrap(), ([200, 150], [800.0, 600.0]));
+        work(&p);
+        p.landed();
+        assert_eq!(inline(&mut p, 0, &bytes, [390.0, 250.0]).unwrap(), ([400, 300], [800.0, 600.0]));
+        // A smaller place is served by it.
+        inline(&mut p, 0, &bytes, [90.0, 60.0]);
+        assert!(!work(&p));
+        // The screen's scale counts.
+        p.set_scale(2.0);
+        inline(&mut p, 0, &bytes, [390.0, 250.0]);
+        assert!(work(&p));
+    }
+
+    #[test]
+    fn what_was_asked_for_last_goes_first_and_what_scrolled_away_is_dropped() {
+        let mut p = by_hand();
+        let bytes = encoded(photo(40, 30), ImageFormat::Png);
+        for n in 0..20 {
+            inline(&mut p, n, &bytes, [10.0, 10.0]);
+        }
+        let mut decoded = 0;
+        // Scrolled on: only the last eight are on screen in each frame from here.
+        while work(&p) {
+            decoded += 1;
+            p.landed();
+            for n in 12..20 {
+                inline(&mut p, n, &bytes, [10.0, 10.0]);
+            }
+        }
+        // The first was begun before the scroll; the other eleven were never begun.
+        assert_eq!(decoded, 9);
+        assert!((12..20).all(|n| inline(&mut p, n, &bytes, [10.0, 10.0]).is_some()));
+        // Scrolled back to: asked for anew.
+        assert_eq!(inline(&mut p, 5, &bytes, [10.0, 10.0]), None);
+        assert!(work(&p));
+    }
+
+    #[test]
+    fn what_is_on_screen_stays_however_large_and_the_rest_goes_past_the_limit() {
+        let mut p = by_hand();
+        let bytes = encoded(photo(40, 30), ImageFormat::Png);
+        let mut decoded = 0;
+        // Each of thirty stands for a fifth of the limit, all on screen at once.
+        for _ in 0..200 {
+            for n in 0..30 {
+                inline(&mut p, n, &bytes, [10.0, 10.0]);
+            }
+            decoded += usize::from(work(&p));
+            p.landed();
+            for e in p.entries.values_mut() {
+                if let Some(s) = e.shown.as_mut() {
+                    s.cost = KEPT / 5;
+                }
+            }
+        }
+        assert_eq!((decoded, p.entries.len()), (30, 30), "none is let go and decoded over and over");
+        // Another page: what's kept comes down to the limit.
+        for _ in 0..10 {
+            for n in 100..110 {
+                inline(&mut p, n, &bytes, [10.0, 10.0]);
+            }
+            work(&p);
+            p.landed();
+        }
+        assert!(p.cost() <= KEPT, "{} bytes", p.cost());
+        assert!((100..110).all(|n| p.entries.contains_key(&Name::Inline(n.to_string()))));
+    }
+
+    #[test]
+    fn the_threads_decode_and_wake_the_window() {
+        let (told, wakes) = std::sync::mpsc::channel();
+        let mut p = Pictures::default();
+        p.set_images(rune::ImageCache::new(std::sync::Arc::new(|| {})), std::sync::Arc::new(move || told.send(()).unwrap_or_default()));
+        let bytes = encoded(photo(320, 240), ImageFormat::Png);
+        for n in 0..5 {
+            inline(&mut p, n, &bytes, [40.0, 30.0]);
+        }
+        for _ in 0..5 {
+            wakes.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        }
+        assert!(p.landed());
+        assert!((0..5).all(|n| inline(&mut p, n, &bytes, [40.0, 30.0]) == Some(([80, 60], [320.0, 240.0]))));
+    }
+}

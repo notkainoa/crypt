@@ -43,6 +43,8 @@ rustls-platform-verifier = "=0.7.1"
 # Links read as a browser reads them (the same parse the remote images' client uses).
 url = "=2.5.9"
 tokio = { version = "=1.54.1", features = ["rt", "sync", "time"] }
+# Attached photos, made smaller before Rune keeps them (mail/pictures.rs): the decoders Rune has.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 # A pairing link as a QR code (Settings › Remote access).
 qrcode = { version = "=0.14.1", default-features = false }
 # Drafts kept in the profile until the engine keeps them (compose::Outbox).
@@ -60,7 +62,6 @@ tempfile = "=3.27.0"
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
 x11rb = "0.13"
 
 [features]
