@@ -393,19 +393,11 @@ impl Store {
         // An IMAP message's folder is its key's prefix (folder:uidvalidity:uid).
         let folder = |e: &str| e.rsplitn(3, ':').nth(2).map(str::to_owned);
         let first_folder = folder(&first.entry);
-        let sig = |j: &Job| {
-            let mut v: Vec<(String, bool)> = j.patches.iter().map(|(f, _, d)| (f.clone(), *d)).collect();
-            v.sort();
-            v
-        };
-        let want = sig(&first);
-        let ids: Vec<i64> = self.db.prepare("SELECT j.j FROM write_job j JOIN write_group g ON g.id=j.op WHERE g.a=?1 AND j.verb=?2 AND j.state IN ('queued','uncertain') AND NOT EXISTS(SELECT 1 FROM write_job k JOIN write_group h ON h.id=k.op WHERE h.a=g.a AND k.entry=j.entry AND k.j<j.j AND k.state IN ('uncertain','sending','waiting','queued','handed')) ORDER BY j.j LIMIT ?3")?
-            .query_map(params![a, first.verb, (max * 4) as i64], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let want = wanted(&first);
         let mut out = vec![];
-        for id in ids {
+        for id in self.ready_jobs(a, &first.verb, max * 4)? {
             let j = self.job(id)?;
-            if sig(&j) == want && j.inverse.is_some() == first.inverse.is_some() && j.witness.is_none() && (google || folder(&j.entry) == first_folder) && j.verb == first.verb {
+            if wanted(&j) == want && j.inverse.is_some() == first.inverse.is_some() && j.witness.is_none() && (google || folder(&j.entry) == first_folder) && j.verb == first.verb {
                 out.push(j);
                 if out.len() >= max {
                     break;
@@ -413,6 +405,67 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    /// The account's jobs of one kind that nothing earlier for the same message holds up.
+    fn ready_jobs(&self, a: &str, verb: &str, max: usize) -> Result<Vec<i64>> {
+        Ok(self.db.prepare("SELECT j.j FROM write_job j JOIN write_group g ON g.id=j.op WHERE g.a=?1 AND j.verb=?2 AND j.state IN ('queued','uncertain') AND NOT EXISTS(SELECT 1 FROM write_job k JOIN write_group h ON h.id=k.op WHERE h.a=g.a AND k.entry=j.entry AND k.j<j.j AND k.state IN ('uncertain','sending','waiting','queued','handed')) ORDER BY j.j LIMIT ?3")?
+            .query_map(params![a, verb, max as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    /// Gmail over IMAP: the next job and the later ones that ask for the same, to be made of all
+    /// their messages at once, each with where its message was last seen ("folder:uidvalidity:uid").
+    /// All are in one mailbox: All Mail for labels, which keeps a message's number whatever its
+    /// labels. Trash and Spam are no such labels (a message leaves All Mail for them, and gets
+    /// another number), so what puts mail there or takes it out isn't in a set, and nor are the
+    /// jobs in `alone`. Empty: the next job goes by itself. None: not such an account.
+    pub fn next_set(&self, a: &str, max: usize, alone: &std::collections::BTreeSet<i64>) -> Result<Option<Vec<(Job, String)>>> {
+        let gmail = self.db.query_row("SELECT instr(' '||upper(server_caps)||' ',' X-GM-EXT-1 ')>0 FROM imap_accounts WHERE a=?1", [a], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false);
+        if !gmail {
+            return Ok(None);
+        }
+        let mut out = vec![];
+        let Some(first) = self.next_write(a, 0)?.filter(|j| !alone.contains(&j.id) && matches!(j.verb.as_str(), "flag" | "labels")) else { return Ok(Some(out)) };
+        let away: Vec<String> = self.db.prepare("SELECT 'box:'||id FROM collections WHERE a=?1 AND role IN ('trash','junk')")?.query_map([a], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if first.patches.iter().any(|(f, _, _)| away.contains(f)) {
+            return Ok(Some(out));
+        }
+        let Some((folder, _)) = self.last_seen(a, &first)? else { return Ok(Some(out)) };
+        let want = wanted(&first);
+        for id in self.ready_jobs(a, &first.verb, max * 4)? {
+            if alone.contains(&id) {
+                continue;
+            }
+            let j = self.job(id)?;
+            if wanted(&j) != want || j.inverse.is_some() != first.inverse.is_some() {
+                continue;
+            }
+            if let Some((_, location)) = self.last_seen(a, &j)?.filter(|(f, _)| *f == folder) {
+                out.push((j, location));
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+    /// The mailbox and number to reach a Gmail job's message by: All Mail's, and for a read mark or
+    /// a star, which are the message's own wherever it is reached, else Trash's, Spam's or any.
+    fn last_seen(&self, a: &str, j: &Job) -> Result<Option<(String, String)>> {
+        let found: Option<(String, String, String)> = self
+            .db
+            .prepare_cached("SELECT l.folder,l.location,c.role FROM imap_location l INDEXED BY imap_location_entry JOIN collections c ON (c.a,c.id)=(l.a,l.folder) WHERE l.a=?1 AND l.entry=?2 ORDER BY CASE c.role WHEN 'archive' THEN 0 WHEN 'trash' THEN 1 WHEN 'junk' THEN 1 ELSE 2 END,l.folder,l.location LIMIT 1")?
+            .query_row([a, &j.entry], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        Ok(found.filter(|(_, _, role)| j.verb == "flag" || role == "archive").map(|(folder, location, _)| (folder, location)))
+    }
+    /// Jobs claimed and not settled go back into the outbox, each in the state given.
+    pub fn put_back(&mut self, jobs: &[(i64, &str)]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for (j, state) in jobs {
+            tx.execute("UPDATE write_job SET state=?2 WHERE j=?1 AND state='sending'", params![j, state])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
     /// Witnesses for a batch's moves, kept before anything moves (recover_move reads them).
     pub fn set_witnesses(&mut self, w: &[(i64, String)]) -> Result<()> {
@@ -903,6 +956,12 @@ fn insert(
     }
     Ok(j)
 }
+/// What a job asks for, to group those that ask for the same.
+fn wanted(j: &Job) -> Vec<(String, bool)> {
+    let mut v: Vec<(String, bool)> = j.patches.iter().map(|(f, _, d)| (f.clone(), *d)).collect();
+    v.sort();
+    v
+}
 /// What queue_into made: jobs, and why a message was left out because the action isn't one for
 /// where it is (None: none was).
 struct Queued {
@@ -1256,3 +1315,6 @@ pub(crate) fn rebind(tx: &Transaction, a: &str, old: &str, new: &str) -> Result<
     tx.execute("UPDATE write_job SET entry=?3 WHERE op IN (SELECT id FROM write_group WHERE a=?1) AND entry=?2",[a,old,new])?;
     Ok(())
 }
+
+#[cfg(test)]
+mod sets_tests;

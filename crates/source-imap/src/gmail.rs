@@ -37,7 +37,7 @@ impl Imap {
     pub(super) fn gmail_entry(&self, m: &wire::GmailMessage) -> String {
         format!("{}:gm:{}", self.account, m.message)
     }
-    fn gmail_boxes(&self, m: &wire::GmailMessage, selected: &str) -> Vec<String> {
+    pub(super) fn gmail_boxes(&self, m: &wire::GmailMessage, selected: &str) -> Vec<String> {
         let mut boxes = BTreeSet::new();
         let mut archived = true;
         let mut archive = None;

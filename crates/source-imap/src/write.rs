@@ -5,7 +5,7 @@ use imap_next::imap_types::{
     flag::{Flag, FlagPerm, StoreResponse, StoreType},
     response::Code,
 };
-fn generation(r: &wire::Reply) -> Result<u32> {
+pub(super) fn generation(r: &wire::Reply) -> Result<u32> {
     r.codes
         .iter()
         .find_map(|c| {
@@ -17,15 +17,15 @@ fn generation(r: &wire::Reply) -> Result<u32> {
         })
         .ok_or(Error::Protocol)
 }
-fn writable(r: &wire::Reply) -> bool {
+pub(super) fn writable(r: &wire::Reply) -> bool {
     r.codes.contains(&Code::ReadWrite)
         && !r.codes.contains(&Code::ReadOnly)
         && !r.codes.contains(&Code::UidNotSticky)
 }
-fn permanent(r: &wire::Reply, flag: &Flag<'_>) -> bool {
+pub(super) fn permanent(r: &wire::Reply, flag: &Flag<'_>) -> bool {
     r.codes.iter().any(|c|matches!(c,Code::PermanentFlags(f) if f.iter().any(|p|matches!(p,FlagPerm::Flag(v) if v==flag))))
 }
-async fn select(w: &mut wire::Wire, f: &Folder) -> Result<wire::Reply> {
+pub(super) async fn select(w: &mut wire::Wire, f: &Folder) -> Result<wire::Reply> {
     w.command(CommandBody::select(f.name.clone()).map_err(|_| Error::Protocol)?)
         .await
 }
@@ -507,7 +507,7 @@ impl Imap {
                         StoreResponse::Silent, vec![flag.clone()], true).map_err(|_| Error::Protocol)?).await?;
                     break;
                 }
-                st.wire.gmail_store(u,add,labels).await?;
+                st.wire.gmail_store(&[u],add,labels).await?;
             }
             targets.push(s::TargetResult { key: t.key.clone(), outcome: s::Outcome::Changed,replacement:None });
         }

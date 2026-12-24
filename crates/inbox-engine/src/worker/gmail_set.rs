@@ -1,0 +1,179 @@
+//! Gmail over IMAP (an app password): many queued label, read and star changes that ask for the
+//! same are made of all their messages at once, with one sign-in and a few commands, not each by
+//! itself. Only messages that are where and as the change expects them are in it. Every other one
+//! goes the old way (mail::perform), which looks it up wherever it is, and ends as it always did.
+//! Mail put into Trash or Spam or taken out of them always goes that way (Store::next_set).
+use super::*;
+use inbox_store::outbox::Job;
+
+/// The most changes sent over one connection (s::SET_PART of them in a command).
+const MOST: usize = 1000;
+/// So many sets in a row cut short, and the messages the next one would begin with go one at a time.
+const TRIES: u8 = 3;
+
+/// What this run of the engine has found of sets on one account.
+#[derive(Default)]
+pub(super) struct Sets {
+    /// Jobs that go by themselves.
+    alone: BTreeSet<i64>,
+    /// Sets cut short since the last that wasn't.
+    cut: u8,
+    /// The server has no sets to offer (All Mail can't be written to, say).
+    off: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Settled(&'static str),
+    /// Into the outbox again: "uncertain" once it may have been made.
+    Again { state: &'static str, alone: bool },
+}
+/// What becomes of a job, in the states mail::perform gives for the same findings. `cut`: the set
+/// was cut short, so what it didn't get to is no fault of the message.
+fn next(j: &Job, outcome: s::SetOutcome, refused: bool, cut: bool) -> Next {
+    use s::SetOutcome::*;
+    let tried = j.state == "uncertain";
+    let before = if tried { "uncertain" } else { "queued" };
+    match outcome {
+        Changed => Next::Settled("applied"),
+        // Tried before and the answer lost: as wanted is this change made.
+        Already => Next::Settled(if tried { "applied" } else { "satisfied" }),
+        // Its undo came while it was in doubt, and it was never made.
+        Before => Next::Settled("canceled"),
+        // An undo takes back only what is still as the action left it.
+        Partly if j.inverse.is_some() => Next::Settled("conflict"),
+        Partly | Elsewhere => Next::Again { state: before, alone: true },
+        Untouched => Next::Again { state: before, alone: !cut },
+        Unsure => Next::Again { state: "uncertain", alone: refused || !cut },
+    }
+}
+/// The server's own answer, which asking again won't alter (as mail::finish_mail takes them).
+fn for_good(f: &Fault) -> bool {
+    matches!(f, Fault::Stale | Fault::Invalid | Fault::ServerRefused)
+        || matches!(f, Fault::Provider(p) if matches!(p.kind, s::FailureKind::Permission | s::FailureKind::InvalidRequest | s::FailureKind::Refused))
+}
+/// Claim what next_set found: the change they all ask for, the jobs, and their messages.
+fn take(store: &mut Store, found: Vec<(Job, String)>) -> Result<(s::BoundOperation, Vec<Job>, Vec<s::SetMember>)> {
+    let (jobs, mut places): (Vec<Job>, BTreeMap<i64, String>) = found.into_iter().map(|(j, at)| { let id = j.id; (j, (id, at)) }).unzip();
+    let first = jobs.first().ok_or(Fault::Invalid)?;
+    let op = mail::bound(first, &first.patches)?;
+    let jobs = store.claim_batch(&jobs)?;
+    let members = jobs
+        .iter()
+        .map(|j| s::SetMember { key: j.entry.clone(), location: places.remove(&j.id).unwrap_or_default(), look: j.state == "uncertain" && j.undo_requested })
+        .collect();
+    Ok((op, jobs, members))
+}
+/// Keep what a set came to. Every job is settled or back in the outbox afterwards. The
+/// conversations that were settled, and what cut the set short.
+fn settle(store: &mut Store, sets: &mut Sets, jobs: Vec<Job>, result: Result<s::SetReport>) -> Result<(BTreeSet<String>, Option<Fault>)> {
+    // An error: nothing was sent.
+    let (mut outcomes, refused, failed, began) = match result {
+        Ok(r) => (r.members, r.refused, r.failed.map(Fault::from), true),
+        Err(f) if for_good(&f) => {
+            sets.off |= f == Fault::Invalid;
+            (vec![s::SetOutcome::Untouched; jobs.len()], true, None, false)
+        }
+        Err(f) => (vec![s::SetOutcome::Untouched; jobs.len()], false, Some(f), false),
+    };
+    outcomes.resize(jobs.len(), s::SetOutcome::Unsure);
+    let mut settled: BTreeMap<&'static str, Vec<Job>> = BTreeMap::new();
+    let mut back = vec![];
+    let mut left = vec![];
+    for (j, outcome) in jobs.into_iter().zip(outcomes) {
+        match next(&j, outcome, refused, failed.is_some()) {
+            Next::Settled(state) => settled.entry(state).or_default().push(j),
+            Next::Again { state, alone } => {
+                back.push((j.id, state));
+                if alone {
+                    sets.alone.insert(j.id);
+                } else {
+                    left.push(j.id);
+                }
+            }
+        }
+    }
+    if failed.is_none() {
+        sets.cut = 0;
+    } else if began {
+        sets.cut += 1;
+        if sets.cut >= TRIES {
+            sets.cut = 0;
+            sets.alone.extend(left.into_iter().take(s::SET_PART));
+        }
+    }
+    store.put_back(&back)?;
+    let mut threads = BTreeSet::new();
+    for (state, jobs) in settled {
+        store.finish_batch(&jobs, state, None)?;
+        threads.extend(jobs.into_iter().map(|j| j.thread));
+    }
+    Ok((threads, failed))
+}
+
+impl Worker {
+    /// Some(false): the account's next change goes by itself. None: not a Gmail account over IMAP.
+    pub(super) fn start_gmail_set(&mut self, a: &str, req: Option<u64>, limit: Option<usize>) -> Result<Option<bool>> {
+        let sets = &self.accounts.get(a).ok_or(Fault::Invalid)?.sets;
+        let Some(found) = self.store.next_set(a, MOST, &sets.alone)? else { return Ok(None) };
+        if sets.off || found.len() < 2 {
+            return Ok(Some(false));
+        }
+        let remote = self.remote(a)?;
+        let (op, jobs, members) = take(&mut self.store, found)?;
+        if jobs.is_empty() {
+            return Ok(Some(false));
+        }
+        if self.fixture && inbox_source::lab_var_os!("INBOX_TEST_TIMING").is_some() {
+            eprintln!("timing gmail_set verb={} jobs={}", jobs[0].verb, jobs.len());
+        }
+        // What it read before this write must not be taken as after it.
+        self.drop_head(a);
+        let dir = self.dir.clone();
+        self.epoch += 1;
+        let epoch = self.epoch;
+        let w = self.accounts.get_mut(a).ok_or(Fault::Invalid)?;
+        w.run = epoch;
+        w.deep = false;
+        w.writing = true;
+        w.request = req;
+        w.limit = limit;
+        w.state = SyncState::Syncing { pages: 0 };
+        let a1 = a.to_owned();
+        w.job = Some(self.jobs.spawn(async move {
+            let result = Lane::new(Priority::Interactive)
+                .run(async {
+                    let (src, _, _) = remote.open_source(&dir, false).await?;
+                    src.apply_alike(op, members).await.map_err(Fault::from)
+                })
+                .await;
+            Done::GmailSet { a: a1, epoch, jobs, result }
+        }));
+        self.notify_account(a);
+        Ok(Some(true))
+    }
+    pub(super) fn finish_gmail_set(&mut self, a: String, epoch: u64, jobs: Vec<Job>, result: Result<s::SetReport>) {
+        let Some(w) = self.accounts.get_mut(&a).filter(|w| w.run == epoch) else { return };
+        w.writing = false;
+        w.job = None;
+        let (req, limit) = (w.request, w.limit);
+        let kept = settle(&mut self.store, &mut w.sets, jobs, result);
+        let r = (|| -> Result<()> {
+            let (threads, failed) = match kept {
+                Ok(v) => v,
+                Err(f) => {
+                    self.store.interrupt_writes(&a)?;
+                    return Err(f);
+                }
+            };
+            let threads = threads.iter().map(|t| Key::new(&a, t)).collect();
+            self.changed(vec![a.clone()], threads, true, true, true, false)?;
+            failed.map_or(Ok(()), Err)
+        })();
+        if let Err(f) = r.and_then(|()| self.start_sync(&a, req, limit)) {
+            self.sync_end(&a, Err(f))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

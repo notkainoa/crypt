@@ -25,6 +25,7 @@ mod submission;
 mod outfiles;
 mod labels;
 mod batch;
+mod gmail_set;
 mod scrub;
 mod later;
 mod unreadable;
@@ -146,6 +147,8 @@ pub(super) enum Push {
 struct Watch {
     cooldown: Arc<std::sync::Mutex<pacing::Cooldown>>,
     writing: bool,
+    /// Gmail over IMAP: what can't be changed as part of a set.
+    sets: gmail_set::Sets,
     run: u64,
     limit: Option<usize>,
     next_head: Instant,
@@ -261,6 +264,13 @@ enum Done {
         a: String,
         epoch: u64,
         result: Result<Vec<(inbox_store::outbox::Job, &'static str, Option<String>)>>,
+    },
+    /// Many label, read or star changes sent to Gmail over IMAP as one set (or none sent).
+    GmailSet {
+        a: String,
+        epoch: u64,
+        jobs: Vec<inbox_store::outbox::Job>,
+        result: Result<s::SetReport>,
     },
     /// AdoptClientNow's sign-in read, prompts allowed (round 11).
     AdoptPrompted {
@@ -1078,6 +1088,7 @@ impl Worker {
             Watch {
                 cooldown: Default::default(),
                 writing: false,
+                sets: Default::default(),
                 epoch: self.epoch,
                 run: self.epoch,
                 limit: None,
@@ -4687,6 +4698,7 @@ impl Worker {
             Done::LaunchChecked => {}
             Done::Scrubbed { ok } => self.finish_scrub(ok),
             Done::ImapBatch { a, epoch, result } => self.finish_imap_batch(a, epoch, result),
+            Done::GmailSet { a, epoch, jobs, result } => self.finish_gmail_set(a, epoch, jobs, result),
             Done::AuthFill { a, result } => {
                 let result = if self.fetches(&a) { result } else { Err(Fault::Stale) };
                 self.finish_auth_fill(a, result)

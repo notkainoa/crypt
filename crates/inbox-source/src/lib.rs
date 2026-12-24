@@ -752,6 +752,42 @@ pub struct TargetResult {
 pub struct ApplyReport {
     pub targets: Vec<TargetResult>,
 }
+/// The most messages named in one command of a set (`Source::apply_alike`): the line stays well
+/// under the 8,000 bytes any IMAP server takes, and a lost answer leaves this many in doubt.
+pub const SET_PART: usize = 250;
+/// One of many messages to change alike, and where it was last seen (its number there).
+#[derive(Clone, Debug)]
+pub struct SetMember {
+    pub key: String,
+    pub location: String,
+    /// Only say how it stands: nothing is sent for it.
+    pub look: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOutcome {
+    /// Changed, and seen as wanted afterwards.
+    Changed,
+    /// As wanted before anything was sent.
+    Already,
+    /// `look`: in no part as wanted. Nothing was sent.
+    Before,
+    /// As wanted in part only. Nothing was sent.
+    Partly,
+    /// The message doesn't have that number (any more). Nothing was sent.
+    Elsewhere,
+    /// Not come to. Nothing was sent.
+    Untouched,
+    /// Sent, and not seen as wanted afterwards: it may have been changed or not.
+    Unsure,
+}
+pub struct SetReport {
+    /// One for each message asked about, in their order.
+    pub members: Vec<SetOutcome>,
+    /// The server won't take (one of) these changes for a set.
+    pub refused: bool,
+    /// What ended it early.
+    pub failed: Option<SourceError>,
+}
 pub struct ProbeRequest {
     pub targets: Vec<Target>,
     pub operation: Option<String>,
@@ -932,6 +968,12 @@ pub trait Source: Send + Sync {
     }
     /// Apply a desired action to an exact set of already-bound targets.
     fn apply(&self, operation: BoundOperation) -> Call<'_, ApplyReport>;
+    /// The same change (`operation`, whose own targets aren't read) to many messages of one
+    /// mailbox at once, each checked by the provider's own ID before and after. A message that
+    /// isn't as expected is left alone and said so. An error: nothing was sent for any.
+    fn apply_alike(&self, _operation: BoundOperation, _members: Vec<SetMember>) -> Call<'_, SetReport> {
+        Box::pin(async { Err(SourceError::Unsupported) })
+    }
     fn probe(&self, _: ProbeRequest) -> Call<'_, Evidence> {
         Box::pin(async { Err(SourceError::Unsupported) })
     }

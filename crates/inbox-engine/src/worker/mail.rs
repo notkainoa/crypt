@@ -4,7 +4,7 @@ use super::*;
 use inbox_store::outbox::Job;
 
 pub(super) struct Settlement {
-    state: &'static str,
+    pub(super) state: &'static str,
     replacement: Option<String>,
 }
 impl Settlement {
@@ -111,7 +111,7 @@ pub(super) fn bound(j: &Job, fields: &[(String, bool, bool)]) -> Result<s::Bound
         }],
     })
 }
-async fn perform(
+pub(super) async fn perform(
     src: &dyn Source,
     j: &Job,
     epoch: u64,
