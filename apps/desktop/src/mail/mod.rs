@@ -28,6 +28,8 @@ pub mod know;
 pub mod natural;
 mod chips;
 mod snippets;
+#[cfg(test)]
+mod outdated_tests;
 pub mod rules;
 pub mod splits;
 pub mod splitview;
@@ -2320,6 +2322,10 @@ struct Ahead {
     asking_body: Vec<(Key, String)>,
     /// The next conversation whose missing text was last asked for (once per time it's next).
     hydrated_next: Option<Key>,
+    /// Conversations that changed while their page was on its way, the longest waiting first: that
+    /// page may be from before the change, so it isn't kept, and they're asked for again after the
+    /// others (one that changes at every read never holds them up).
+    outdated: Vec<Key>,
 }
 
 /// Pages kept read ahead or recently shown (a page and its HTML bodies: going back to one of
@@ -2335,6 +2341,16 @@ const HTML_AHEAD_EACH: usize = 4;
 const AHEAD_BODIES_MAX: usize = 96;
 
 impl Ahead {
+    /// This conversation changed while its page was on its way. (Only those still to be read ahead
+    /// stay listed.)
+    fn outdate(&mut self, key: Key) {
+        self.outdated.retain(|k| *k != key && self.order.contains(k));
+        self.outdated.push(key);
+    }
+    /// How long a conversation waits for its turn: 0 for any but an outdated one.
+    fn turn(&self, key: &Key) -> usize {
+        self.outdated.iter().position(|k| k == key).map_or(0, |i| i + 1)
+    }
     fn forget(&mut self, key: &Key) {
         // Drop the stale page metadata (flags/messages may have changed), but keep immutable
         // HTML bodies bounded in self.bodies so re-opening after mark-read skips re-decoding.
@@ -6349,8 +6365,9 @@ impl Mail {
         // Reading ahead waits for the reader's own requests and any tab/place navigation: one page and two bodies at a time.
         if !self.reader_busy && self.want_reader.is_none() && self.reader.want_body.is_empty() && self.reader.asking_body.is_empty() && !matches!(self.load, Some(Load { kind: LoadKind::Replace, .. })) {
             if self.ahead.asking.is_none()
-                && let Some(key) = self.launch_read.clone().filter(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(k)).or_else(|| self.ahead.order.iter().find(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(*k)).cloned())
+                && let Some(key) = self.launch_read.clone().filter(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(k)).or_else(|| self.ahead.order.iter().filter(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(*k)).min_by_key(|k| self.ahead.turn(k)).cloned())
             {
+                self.ahead.outdated.retain(|k| *k != key);
                 self.ahead.asking = Some(key.clone());
                 out.push(Req::Ahead { key });
             }
@@ -6736,9 +6753,13 @@ impl Mail {
         {
             self.want_reader.get_or_insert((key, false, None));
         }
-        // A page read ahead that changed is read again when it's next wanted.
+        // A page read ahead that changed is read again when it's next wanted, one on its way too.
         if c.reader {
-            let gone: Vec<Key> = self.ahead.pages.iter().map(|p| p.key.clone()).filter(|k| c.whole_account && c.accounts.contains(&k.account) || c.threads.contains(k) || c.accounts.is_empty() && c.threads.is_empty()).collect();
+            let changed = |k: &Key| c.whole_account && c.accounts.contains(&k.account) || c.threads.contains(k) || c.accounts.is_empty() && c.threads.is_empty();
+            if let Some(k) = self.ahead.asking.clone().filter(changed) {
+                self.ahead.outdate(k);
+            }
+            let gone: Vec<Key> = self.ahead.pages.iter().map(|p| p.key.clone()).filter(changed).collect();
             for k in gone {
                 self.ahead.forget(&k);
             }
@@ -7692,6 +7713,7 @@ impl Mail {
                 if let Ok(Answer::Reader(page)) = result
                     && page.next.is_none()
                     && page.start.is_none()
+                    && !self.ahead.outdated.contains(&key)
                     && self.reader.key.as_ref() != Some(&key)
                 {
                     let wants: Vec<(Key, String)> = opens_in_full(&page)
