@@ -15,6 +15,8 @@ fn stage(name: &'static str, position: Option<(usize, usize)>) {
     let _observed = HISTORY.try_with(|p| p.stage(name, position));
 }
 mod write;
+#[cfg(test)]
+mod first_download_tests;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use imap_next::imap_types::{
     fetch::{MessageDataItem as Item, Section},
@@ -145,6 +147,13 @@ fn has_header(items: &[Item<'_>]) -> bool {
     items.iter().any(|i| matches!(i, Item::BodyExt { section: Some(Section::Header(None)), origin: None | Some(0), data } if data.0.is_some()))
 }
 const METADATA: &str = "UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER]<0.262145>";
+/// The same with the header lines that are read, and no others: for a mail with 4 KB of others, a
+/// sixth of the bytes.
+fn short_metadata() -> String {
+    format!("UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS ({})]<0.262145>", mime::HEADERS.join(" "))
+}
+/// So many short answers in a row that were no use, and this session asks for whole headers only.
+const SHORT_TRIES: u8 = 3;
 struct Plan {
     incomplete: Option<s::ProviderFailure>,
     stream: String,
@@ -191,6 +200,10 @@ struct State {
     /// Number of headers in this plan, including ones not yet committed.
     planned_headers: usize,
     gmail_seen: std::collections::HashSet<u64>,
+    /// This server's short headers gave the same record as its whole ones (`fetch_short`).
+    short_proven: bool,
+    /// How many short answers in a row were no use.
+    short_failed: u8,
 }
 pub struct Imap {
     writes: bool,
@@ -306,7 +319,7 @@ impl Imap {
             qresync,
             known: by_folder,
             gmail_locations,
-            state: Mutex::new(State { wire, plan: None, recent: None, flag_scope: None, flag_uids: vec![], observed_totals: BTreeMap::new(), planned_headers: 0, gmail_seen }),
+            state: Mutex::new(State { wire, plan: None, recent: None, flag_scope: None, flag_uids: vec![], observed_totals: BTreeMap::new(), planned_headers: 0, gmail_seen, short_proven: false, short_failed: 0 }),
             cfg: c.clone(),
             pw: zeroize::Zeroizing::new(pw.to_owned()),
             preview,
@@ -1013,12 +1026,70 @@ impl Imap {
         let after = if end == state.flag_uids.len() { state.flag_scope = None; state.flag_uids.clear(); u32::MAX } else { batch[batch.len()-1] };
         Ok(Some(s::ChangePage { changes, end: s::PageEnd::Window(Cursor { after, ..cursor }.token()) }))
     }
+    /// Whether these can be asked for with the lines in `mime::HEADERS` alone: older mail only (what
+    /// somebody waits for comes as it always did), and never from Gmail, where who sent a mail is
+    /// judged by every line above the handover, unknown ones too.
+    fn short_headers(&self, state: &State, uids: &[u32]) -> bool {
+        let older = INVENTORY_READ.try_with(Option::is_some).unwrap_or(false);
+        let google = self.gmail() || s::domain::registrable(&self.host).is_some_and(|d| matches!(d.as_str(), "gmail.com" | "googlemail.com" | "google.com"));
+        older && !google && uids.len() > 1 && state.short_failed < SHORT_TRIES
+    }
+    /// A mail's record, where its answer is whole and nothing about it is odd.
+    fn plain_record(&self, stream: &str, generation: u32, uids: &[u32], data: &Data<'_>) -> Option<(u32, Vec<s::Change>)> {
+        let Data::Fetch { items, .. } = data else { return None };
+        let items = items.as_ref();
+        let (uid, _, _) = mime::flags(items)?;
+        if !uids.contains(&uid) || !items.iter().any(|i| matches!(i, Item::BodyStructure(_))) || !(has_header(items) || mime::has_short_header(items)) {
+            return None;
+        }
+        let changes = mime::header(self.authserv.as_deref(), &self.account, stream, generation, items).ok()?;
+        let odd = changes.iter().any(|c| matches!(c, s::Change::Problem { reason, .. } if reason != "encrypted"));
+        (!odd).then_some((uid, changes))
+    }
+    /// These mails by their short headers, all in one question. Whatever is missing or odd is left
+    /// out, and `fetch_headers` asks for it whole, a few at a time. The first time, one mail is read
+    /// both ways: a server that leaves lines out isn't asked like this again.
+    async fn fetch_short(&self, state: &mut State, stream: &str, generation: u32, uids: &[u32]) -> Result<BTreeMap<u32, Vec<s::Change>>> {
+        let mut fetched: BTreeMap<u32, Vec<s::Change>> = BTreeMap::new();
+        let proof = |uid: &u32| format!("UID FETCH {uid} ({METADATA})");
+        for query in [Some(format!("UID FETCH {} ({})", uid_set(uids), short_metadata())), None] {
+            let whole = query.is_none();
+            let Some(query) = query.or_else(|| fetched.keys().next().filter(|_| !state.short_proven).map(proof)) else { break };
+            match state.wire.inventory(&query).await {
+                Ok(reply) => {
+                    let mut records = reply.data.iter().filter_map(|d| self.plain_record(stream, generation, uids, d));
+                    if !whole {
+                        fetched.extend(records);
+                    } else if records.next().is_some_and(|(uid, record)| fetched.get(&uid).is_some_and(|short| format!("{short:?}") == format!("{record:?}"))) {
+                        state.short_proven = true;
+                    } else {
+                        state.short_failed = SHORT_TRIES;
+                        return Ok(BTreeMap::new());
+                    }
+                }
+                // Every answer was read to its end: the connection is as good as before.
+                Err(Error::Refused) => {
+                    state.short_failed = SHORT_TRIES;
+                    return Ok(BTreeMap::new());
+                }
+                Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Offline) => {
+                    state.short_failed += 1;
+                    self.reconnect(state, &self.folders[stream].name, generation).await?;
+                    return Ok(BTreeMap::new());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        state.short_failed = if fetched.len() * 2 < uids.len() { state.short_failed + 1 } else { 0 };
+        Ok(fetched)
+    }
     // A missing payload can be an unsolicited FLAGS update (even for a requested UID).
     // Only a header response identifies the requested data. Keep successful siblings.
     async fn fetch_headers(&self, state: &mut State, stream: &str, generation: u32, uids: &[u32]) -> Result<BTreeMap<u32, Vec<s::Change>>> {
         let folder = &self.folders[stream].name;
-        let mut fetched = BTreeMap::new();
-        for window in uids.chunks(8) {
+        let mut fetched = if self.short_headers(state, uids) { self.fetch_short(state, stream, generation, uids).await? } else { BTreeMap::new() };
+        let left: Vec<u32> = uids.iter().copied().filter(|u| !fetched.contains_key(u)).collect();
+        for window in left.chunks(8) {
             let mut pending = vec![window.to_vec()];
             while let Some(batch) = pending.pop() {
                 let query = format!("UID FETCH {} ({METADATA})", uid_set(&batch));
@@ -1244,8 +1315,16 @@ impl Imap {
             && self.known.get(&r.stream).is_none_or(|known| known.keys().all(|k| self.gmail_locations.contains_key(k))) {
             return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete("gmail-labels".into()) });
         }
-        stage("IMAP EXAMINE", None);
-        let (generation, exists, modseq) = state.wire.examine_state(&folder.name).await.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?;
+        // While a plan is worked through, the folder stays open on this connection and its UIDVALIDITY
+        // can't change (RFC 3501 2.3.1.1): it isn't opened again for every window.
+        let open = state.plan.as_ref().filter(|p| !self.gmail() && !r.new_only && p.stream == r.stream).and_then(|_| state.wire.opened(&folder.name));
+        let (generation, exists, modseq) = match open {
+            Some(at) => at,
+            None => {
+                stage("IMAP EXAMINE", None);
+                state.wire.examine_state(&folder.name).await.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?
+            }
+        };
         if self.gmail() && let (Some(m), Some(checkpoint)) = (modseq, r.progress.checkpoint.as_deref())
             && r.progress.continuation.is_none() && checkpoint.split(':').count() == 3
             && checkpoint.split(':').next().and_then(|v| v.parse::<u32>().ok()) == Some(generation)

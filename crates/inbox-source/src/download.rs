@@ -89,6 +89,9 @@ impl Drop for Waiting<'_> {
 
 pub const RECENT_MS: i64 = 21 * 86_400_000;
 pub const WINDOW: usize = 8;
+/// What a window of older IMAP mail grows to while the server answers evenly and storing is quick.
+/// With the header lines that are read and no others, 64 are about 50 KB; 8 whole headers were 40.
+pub const WINDOW_MOST: usize = 64;
 pub const WINDOW_PAUSE: Duration = Duration::from_millis(80);
 /// Shared by all accounts: about 1 Mbit/s at most on old metadata. Idle credit never accrues.
 pub const BYTES_PER_SECOND: usize = 128 * 1024;

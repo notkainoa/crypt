@@ -236,7 +236,11 @@ pub(crate) struct Wire {
     client: Client,
     reply_items: usize,
     _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The folder open on this connection, as its EXAMINE said (`examine_state`).
+    open: Option<(String, Opened)>,
 }
+/// A folder's UIDVALIDITY, EXISTS and HIGHESTMODSEQ.
+type Opened = (u32, u32, Option<u64>);
 fn options(discard: bool, preview: bool) -> Options {
     let mut o = Options::default();
     o.max_response_size = if preview { 16 * 1024 } else { 9 * 1024 * 1024 };
@@ -771,6 +775,7 @@ impl Wire {
             let mut clear = Wire {
                 stream: Stream::insecure(tcp),
                 _slot: None,
+                open: None,
                 reply_items: if preview { 128 } else { 100_000 },
                 client: Client::new(options(false, preview)),
             };
@@ -831,6 +836,7 @@ impl Wire {
         let mut w = Wire {
             stream: Stream::tls(secure.into()),
             _slot: None,
+            open: None,
             reply_items: if preview { 128 } else { 100_000 },
             client: Client::new(options(upgrade, preview)),
         };
@@ -921,7 +927,7 @@ impl Wire {
     }
     /// EXAMINE, with UIDNEXT and HIGHESTMODSEQ when the server says them (HIGHESTMODSEQ: once
     /// CONDSTORE is enabled on the connection).
-    pub async fn examine_state(&mut self, name: &str) -> Result<(u32, u32, Option<u64>)> {
+    pub async fn examine_state(&mut self, name: &str) -> Result<Opened> {
         let r = self
             .command(CommandBody::examine(name.to_owned()).map_err(|_| Error::Protocol)?)
             .await?;
@@ -938,8 +944,14 @@ impl Wire {
             Data::Exists(n) => Some(*n),
             _ => None,
         });
-        Ok((generation.ok_or_else(|| Error::Provider(crate::reply_problem("IMAP EXAMINE", "UIDVALIDITY")))?,
-            exists.ok_or_else(|| Error::Provider(crate::reply_problem("IMAP EXAMINE", "EXISTS")))?, modseq))
+        let stand = (generation.ok_or_else(|| Error::Provider(crate::reply_problem("IMAP EXAMINE", "UIDVALIDITY")))?,
+            exists.ok_or_else(|| Error::Provider(crate::reply_problem("IMAP EXAMINE", "EXISTS")))?, modseq);
+        self.open = Some((name.to_owned(), stand));
+        Ok(stand)
+    }
+    /// What `examine_state` said of this folder, while it is still the one open here.
+    pub fn opened(&self, name: &str) -> Option<Opened> {
+        self.open.as_ref().filter(|(open, _)| open == name).map(|(_, stand)| *stand)
     }
     /// STATUS UNSEEN is a count; EXAMINE's UNSEEN code is the first unread position.
     pub async fn unseen_count(&mut self, name: &str) -> Result<Option<u32>> {
@@ -1198,6 +1210,9 @@ impl Wire {
         let download = sync.as_ref().and_then(Option::as_ref);
         if let Some(d) = download { d.wait(0).await; }
         if let Some(body) = body {
+            if matches!(body, CommandBody::Select { .. } | CommandBody::Examine { .. }) {
+                self.open = None;
+            }
             self.client.enqueue_command(Command::new("G", body).map_err(|_| Error::Protocol)?);
         }
         let work = async {
@@ -1550,6 +1565,7 @@ mod gmail_tests {
                 client: Client::new(options(true, false)),
                 reply_items: 100_000,
                 _slot: None,
+                open: None,
             };
 
             assert_eq!(w.inventory("UID SEARCH UID 144350").await?.uids()?, Vec::<u32>::new());

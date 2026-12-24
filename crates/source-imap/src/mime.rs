@@ -219,6 +219,48 @@ pub fn flags(items: &[Item<'_>]) -> Option<(u32, bool, bool)> {
         f.contains(&FlagFetch::Flag(Flag::Flagged)),
     ))
 }
+/// Every header line that `header` reads, itself or through inbox-source and the parser: the download
+/// of older mail asks for these and no others. A line that isn't here is not there for most of a
+/// person's mail, and nothing says so. `first_download_tests` fails when one is read and not listed.
+pub(super) const HEADERS: [&str; 23] = [
+    "Date",
+    "From",
+    "To",
+    "Cc",
+    "Bcc",
+    "Reply-To",
+    "Subject",
+    "Message-ID",
+    "In-Reply-To",
+    "References",
+    "Content-Type",
+    // Which of the person's addresses it came to (s::delivery_order).
+    "Delivered-To",
+    "X-Forwarded-For",
+    "X-Forwarded-To",
+    "X-Original-To",
+    // How it was sent (s::Signals).
+    "List-Id",
+    "List-Unsubscribe",
+    "List-Unsubscribe-Post",
+    "Precedence",
+    "Auto-Submitted",
+    "X-Auto-Response-Suppress",
+    "Feedback-ID",
+    // Who vouches for the sender (s::domain::authenticated).
+    "Authentication-Results",
+];
+/// Whether the answer to a request for `HEADERS` can be relied on: it has the three lines nearly every
+/// mail has. Without one, the mail may lack it or spell it oddly, or the server may not give single lines.
+pub(super) fn has_short_header(items: &[Item<'_>]) -> bool {
+    items.iter().any(|i| match i {
+        Item::BodyExt { section: Some(Section::HeaderFields(None, _)), origin: None | Some(0), data } => data.0.as_ref().is_some_and(|raw| {
+            let fields = s::header_fields(raw.as_ref());
+            ["From", "Date", "Subject"].iter().all(|name| fields.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+        }),
+        _ => false,
+    })
+}
 /// `authserv`: the server's registrable domain; its own Authentication-Results (an authserv-id
 /// under it, at the top) say which domain authenticated the message.
 pub fn header(
@@ -235,7 +277,7 @@ pub fn header(
         .iter()
         .find_map(|x| match x {
             Item::BodyExt {
-                section: Some(Section::Header(None)),
+                section: Some(Section::Header(None) | Section::HeaderFields(None, _)),
                 data,
                 ..
             } => data.0.as_ref().map(AsRef::as_ref),

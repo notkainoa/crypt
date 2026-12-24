@@ -3789,6 +3789,7 @@ impl Worker {
                         };
                         let (tx, rx) = oneshot::channel();
                         pace.progress.stage("commit", None);
+                        let given = Instant::now();
                         send.send(Push::Page {
                             a: a1.clone(),
                             epoch,
@@ -3800,6 +3801,7 @@ impl Worker {
                         .await
                         .map_err(|_| Fault::Closed)?;
                         rx.await.map_err(|_| Fault::Closed)??;
+                        if background && !gmail && !gmail_imap { pace.stored(given.elapsed()); }
                         if new_only && !done {
                             meta.paused.write().unwrap_or_else(|p| p.into_inner()).insert(a1.clone());
                             paused = true;
