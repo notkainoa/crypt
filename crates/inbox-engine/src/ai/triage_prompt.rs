@@ -753,6 +753,14 @@ fn run_recursive<'a>(
                 }
                 return;
             }
+            // Asking again can't help: keep the rules' answer.
+            Err(ProviderError::ModelGone(provider)) => {
+                crate::log::note("AI model not found", format!("{provider} {}", target.model));
+                for item in slice {
+                    outcomes.push(fallback_outcome(item, false));
+                }
+                return;
+            }
             Err(_) => {
                 for item in slice {
                     outcomes.push(fallback_outcome(item, true));
@@ -1464,6 +1472,168 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// `spawn_triage_mock` that gives every request the same answer and counts them.
+    async fn spawn_counting_mock(
+        status: &'static str,
+        body: String,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Read the whole request: closing on unread bytes can reset the connection.
+                let mut req = Vec::new();
+                let mut buf = vec![0u8; 32_768];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let whole = text.split_once("\r\n\r\n").is_some_and(|(head, _)| {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        req.len() >= head.len() + 4 + len
+                    });
+                    if n == 0 || whole {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _w = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// Ask about four mails, and again while any of them is to be tried later: three times at
+    /// most, as the worker does (`MAX_THREAD_FAILURES`). Answers the requests made and the last
+    /// result.
+    async fn requests_for_four_mails(
+        provider: inbox_api::AiProviderId,
+        model: &str,
+        status: &'static str,
+        body: impl Into<String>,
+    ) -> (usize, TriageBatchResult) {
+        let (base_url, hits) = spawn_counting_mock(status, body.into()).await;
+        let target = ProviderTarget {
+            provider,
+            model: model.into(),
+            base_url,
+            api_key: Some(zeroize::Zeroizing::new("sk-test".into())),
+            reasoning: inbox_api::EffectiveReasoning::Off,
+        };
+        let mut tries = 0;
+        loop {
+            let mails = (1..=4)
+                .map(|n| {
+                    let mut item = sample_item(
+                        &format!("Checklist {n}"),
+                        "Could you review the launch checklist before Friday?",
+                        "People",
+                        false,
+                    );
+                    item.snapshot.conversation = format!("c{n}");
+                    item
+                })
+                .collect();
+            let res = run_triage_batch(&target, mails, 1_797_552_000_000).await;
+            assert_eq!(res.items.len(), 4);
+            tries += 1;
+            if tries == 3 || !res.items.iter().any(|i| i.defer_transient) {
+                return (hits.load(std::sync::atomic::Ordering::Relaxed), res);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_parameter_is_not_taken_for_mail_that_is_too_long() {
+        use inbox_api::AiProviderId::OpenAi;
+        let (requests, _) = requests_for_four_mails(
+            OpenAi,
+            "gpt-5-mini",
+            "400 Bad Request",
+            r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}"#,
+        )
+        .await;
+        assert_eq!(requests, 3, "one request a try, never split");
+
+        // Mail that really is too long is still halved, then shortened: 1 + 2 + 4 + 4.
+        let (requests, res) = requests_for_four_mails(
+            OpenAi,
+            "gpt-5-mini",
+            "400 Bad Request",
+            r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, your messages resulted in 9001 tokens. Please reduce the length of the messages.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#,
+        )
+        .await;
+        assert_eq!(requests, 11);
+        assert!(res.items.iter().all(|i| !i.defer_transient));
+    }
+
+    #[tokio::test]
+    async fn a_model_the_provider_says_is_gone_is_asked_once() {
+        use inbox_api::AiProviderId::{Anthropic, Gemini, Ollama, OpenAi};
+        for (provider, model, body) in [
+            (OpenAi, "gone-openai-1", r#"{"error":{"message":"The model `gone-openai-1` does not exist or you do not have access to it.","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#),
+            (Anthropic, "gone-anthropic-1", r#"{"type":"error","error":{"type":"not_found_error","message":"model: gone-anthropic-1"}}"#),
+            (Gemini, "gone-gemini-1", r#"{"error":{"code":404,"message":"models/gone-gemini-1 is not found for API version v1beta, or is not supported for generateContent.","status":"NOT_FOUND"}}"#),
+            (Ollama, "gone-ollama:1b", r#"{"error":{"message":"model \"gone-ollama:1b\" not found, try pulling it first","type":"api_error","param":null,"code":null}}"#),
+            (Ollama, "gone-ollama:2b", r#"{"error":"model 'gone-ollama:2b' not found"}"#),
+        ] {
+            let (requests, res) = requests_for_four_mails(provider, model, "404 Not Found", body).await;
+            assert_eq!(requests, 1, "{model}");
+            assert!(res.auth_error.is_none(), "sorting is not paused");
+            for item in &res.items {
+                assert!(!item.defer_transient);
+                assert_eq!(item.record.model, None, "the rules' answer is kept");
+            }
+            let lines: Vec<String> = crate::log::recent_log()
+                .into_iter()
+                .filter(|l| l.detail.contains(model))
+                .map(|l| l.detail)
+                .collect();
+            assert_eq!(lines, [format!("{} {model}", provider.label())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_404_is_still_tried_again() {
+        use inbox_api::AiProviderId::{Anthropic, Gemini, Ollama, OpenAi, OpenRouter};
+        for (provider, model, status, body) in [
+            // A mistyped address, a proxy, a server that is starting.
+            (OpenAi, "gpt-5", "404 Not Found", "<html><body>gpt-5 model_not_found</body></html>"),
+            (OpenAi, "gpt-5", "404 Not Found", ""),
+            (OpenAi, "gpt-5", "404 Not Found", r#"{"detail":"Not Found"}"#),
+            (Ollama, "llama3.2", "404 Not Found", "404 page not found"),
+            // The provider's own code or words, without the name.
+            (OpenAi, "gpt-5", "404 Not Found", r#"{"error":{"message":"Not found","code":"model_not_found"}}"#),
+            (Anthropic, "claude-x", "404 Not Found", r#"{"type":"error","error":{"type":"not_found_error","message":"Not Found"}}"#),
+            (Gemini, "gemini-x", "404 Not Found", r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#),
+            // The name, without the provider's own code or words.
+            (OpenAi, "gpt-5", "404 Not Found", r#"{"error":{"message":"No route for gpt-5"}}"#),
+            (Ollama, "llama3.2", "404 Not Found", r#"{"error":"no upstream for llama3.2"}"#),
+            // Another model's name.
+            (OpenAi, "gpt-5", "404 Not Found", r#"{"error":{"message":"The model `gpt-5-mini` does not exist","code":"model_not_found"}}"#),
+            (Gemini, "gemini-x", "404 Not Found", r#"{"error":{"message":"models/gemini-x.5 is not found for API version v1beta","status":"NOT_FOUND"}}"#),
+            // OpenRouter's 404 also covers privacy and routing settings.
+            (OpenRouter, "maker/m1", "404 Not Found", r#"{"error":{"message":"No endpoints found for maker/m1.","code":404}}"#),
+            (OpenRouter, "maker/m1", "400 Bad Request", r#"{"error":{"message":"maker/m1 is not a valid model ID","code":400}}"#),
+        ] {
+            let (requests, res) = requests_for_four_mails(provider, model, status, body).await;
+            assert_eq!(requests, 3, "{provider:?} {body}");
+            assert!(res.items.iter().all(|i| i.defer_transient), "{provider:?} {body}");
+        }
     }
 
     #[tokio::test]

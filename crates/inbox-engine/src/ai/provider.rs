@@ -164,6 +164,9 @@ pub enum ProviderError {
     ContextTooLong(String),
     #[error("{message}")]
     Http { status: u16, message: String },
+    /// The provider itself said it has no such model (`says_model_is_gone`). Holds its label.
+    #[error("Model or endpoint not found on {0} (404). Try refreshing models.")]
+    ModelGone(&'static str),
     #[error("{0}")]
     Network(String),
     #[error("Malformed provider response: {0}")]
@@ -180,9 +183,11 @@ impl ProviderError {
             Self::Auth(_) => "auth",
             Self::RateLimited { .. } => "rateLimited",
             Self::Network(_) => "offline",
-            Self::InvalidUrl(_) | Self::ContextTooLong(_) | Self::Http { .. } | Self::Malformed(_) => {
-                "provider"
-            }
+            Self::InvalidUrl(_)
+            | Self::ContextTooLong(_)
+            | Self::Http { .. }
+            | Self::ModelGone(_)
+            | Self::Malformed(_) => "provider",
             Self::Cancelled => "cancelled",
         }
     }
@@ -766,11 +771,13 @@ pub(crate) fn classify_http_error(
         } else {
             snippet
         }),
-        400 if lower.contains("context")
-            || lower.contains("token")
-            || lower.contains("too long")
-            || lower.contains("too large")
-            || lower.contains("maximum") =>
+        // "Unsupported parameter: 'max_tokens'" is about the request, not about its size.
+        400 if !lower.contains("unsupported parameter")
+            && (lower.contains("context")
+                || lower.contains("token")
+                || lower.contains("too long")
+                || lower.contains("too large")
+                || lower.contains("maximum")) =>
         {
             ProviderError::ContextTooLong(snippet)
         }
@@ -783,6 +790,60 @@ pub(crate) fn classify_http_error(
             },
         },
     }
+}
+
+/// Whether a 404 is the provider's own word that it has no model called `model`, so that asking
+/// again can't help. It takes a JSON body, that exact name, and the provider's own code or phrase:
+/// a mistyped address or a proxy answers 404 too. OpenRouter is left out, because its 404 also
+/// covers privacy and routing settings.
+fn says_model_is_gone(
+    provider: AiProviderId,
+    status: reqwest::StatusCode,
+    body: &[u8],
+    model: &str,
+) -> bool {
+    if status != reqwest::StatusCode::NOT_FOUND || model.is_empty() {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let text = |at: &str| v.pointer(at).and_then(|x| x.as_str()).unwrap_or_default();
+    let message = text("/error/message");
+    match provider {
+        AiProviderId::OpenAi => {
+            text("/error/code") == "model_not_found" && names_model(message, model)
+        }
+        AiProviderId::Anthropic => {
+            text("/error/type") == "not_found_error" && names_model(message, model)
+        }
+        AiProviderId::Gemini => {
+            text("/error/status") == "NOT_FOUND" && names_model(message, &format!("models/{model}"))
+        }
+        // The body's shape differs by version, the sentence doesn't.
+        AiProviderId::Ollama => [message, text("/error")].iter().any(|m| {
+            ['\'', '"', '`']
+                .iter()
+                .any(|q| m.contains(&format!("model {q}{model}{q} not found")))
+        }),
+        AiProviderId::OpenRouter | AiProviderId::OpenCode => false,
+    }
+}
+
+/// Whether `text` has `name` as a whole model name, not as part of a longer one (`gpt-5` in
+/// `gpt-5-mini`).
+fn names_model(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '/');
+    text.match_indices(name).any(|(at, _)| {
+        let mut after = text[at + name.len()..].chars();
+        let longer = match after.next() {
+            // A full stop ends the sentence, or goes on with a version.
+            Some('.') => after.next().is_some_and(part),
+            Some(c) => part(c),
+            None => false,
+        };
+        !longer && !text[..at].ends_with(|c: char| part(c) || c == '.')
+    })
 }
 
 fn extract_error_message(raw: &str) -> Option<String> {
@@ -1063,6 +1124,9 @@ async fn complete_gemini(
     let retry_after = parse_retry_after(&resp);
     let bytes = read_bounded(resp).await?;
     if !status.is_success() {
+        if says_model_is_gone(target.provider, status, &bytes, &req.model) {
+            return Err(ProviderError::ModelGone(target.provider.label()));
+        }
         return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
     }
     let parsed: GeminiResponse =
@@ -1406,6 +1470,9 @@ async fn complete_anthropic(
             if let Some(next_mode) = anthropic_fallback_mode(mode, status, &bytes) {
                 mode = next_mode;
                 continue;
+            }
+            if says_model_is_gone(target.provider, status, &bytes, &req.model) {
+                return Err(ProviderError::ModelGone(target.provider.label()));
             }
             return Err(classify_http_error(target.provider, status, retry_after, &bytes, Some(key)));
         }
@@ -1766,6 +1833,9 @@ async fn complete_openai_compat(
                 with_json = false;
                 allow_ollama_think = false;
                 continue;
+            }
+            if says_model_is_gone(target.provider, status, &bytes, &req.model) {
+                return Err(ProviderError::ModelGone(target.provider.label()));
             }
             return Err(classify_http_error(target.provider, status, retry_after, &bytes, active_key));
         }
@@ -3788,6 +3858,8 @@ mod tests {
         );
         assert!(e404.to_string().contains("Model or endpoint not found on Google Gemini (404)"));
         assert!(!e404.to_string().contains("<html>"));
+        // Known to be the model or not, the person reads the same sentence.
+        assert_eq!(ProviderError::ModelGone(AiProviderId::Gemini.label()).to_string(), e404.to_string());
 
         let e429 = classify_http_error(
             AiProviderId::OpenAi,
@@ -3813,6 +3885,31 @@ mod tests {
             err.to_string().contains("Make sure Ollama is running"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn a_400_is_about_size_only_when_it_says_so() {
+        let too_long = |message: &str| {
+            let body = serde_json::json!({ "error": { "message": message } }).to_string();
+            classify_http_error(
+                AiProviderId::OpenAi,
+                reqwest::StatusCode::BAD_REQUEST,
+                None,
+                body.as_bytes(),
+                None,
+            )
+            .is_splittable()
+        };
+        for message in [
+            "This model's maximum context length is 8192 tokens. However, your messages resulted in 9001 tokens. Please reduce the length of the messages.",
+            "max_tokens is too large: 100000. This model supports at most 16384 completion tokens, whereas you provided 100000.",
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+            "input length exceeds the context length",
+        ] {
+            assert!(too_long(message), "{message}");
+        }
+        assert!(!too_long("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."));
     }
 
     #[test]
