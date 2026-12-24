@@ -352,11 +352,15 @@ fn own_addresses(tx: &Transaction<'_>, a: &str) -> Result<Vec<String>> {
     Ok(v.into_iter().map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).collect())
 }
 
+/// `participants`' statement. CROSS JOIN keeps SQLite to this order: it has no statistics here, and
+/// left to itself it starts from every recipient the account holds, for each message stored.
+const PARTICIPANTS: &str = "SELECT endpoint FROM entries WHERE a=?1 AND conversation=?2 AND endpoint IS NOT NULL UNION SELECT r.endpoint FROM entries e CROSS JOIN recipients r ON (r.a,r.entry)=(e.a,e.id) WHERE e.a=?1 AND e.conversation=?2 AND r.endpoint IS NOT NULL";
+
 /// Who a message set is made of: its entries' senders and their recipients, the person's own
 /// addresses left out, every address trimmed and lowercased.
 fn participants(tx: &Transaction<'_>, a: &str, conversation: &str, own: &[String]) -> Result<BTreeSet<String>> {
     Ok(tx
-        .prepare("SELECT endpoint FROM entries WHERE a=?1 AND conversation=?2 AND endpoint IS NOT NULL UNION SELECT r.endpoint FROM recipients r JOIN entries e ON (e.a,e.id)=(r.a,r.entry) WHERE e.a=?1 AND e.conversation=?2 AND r.endpoint IS NOT NULL")?
+        .prepare(PARTICIPANTS)?
         .query_map([a, conversation], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<String>>>()?
         .into_iter()
@@ -420,8 +424,8 @@ pub(super) fn link(
                 // here, not narrowed in SQL: SQLite's lower() folds ASCII only and cannot collapse
                 // white space, so an instr() filter drops titles thread_subject makes equal. Only
                 // the newest 20 equal titles are asked for their people, as the old LIMIT 20 did:
-                // each ask reads every recipient of the account, and a ticket system's thousand
-                // "Re: Support request" conversations would otherwise pay that a thousand times.
+                // each ask reads a whole conversation's senders and recipients, and a ticket system's
+                // thousand "Re: Support request" conversations would otherwise all be read.
                 let mut asked = 0;
                 let mut stmt = tx.prepare("SELECT id,title FROM conversations INDEXED BY by_date WHERE a=?1 AND last_ms BETWEEN ?2 AND ?3 ORDER BY last_ms DESC")?;
                 let rows = stmt.query_map(params![a, date - 30 * DAY_MS, date + DAY_MS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -641,5 +645,183 @@ impl Store {
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus;
+    use std::path::PathBuf;
+
+    struct Profile(PathBuf);
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Two IMAP accounts, "a" and "b", with no mail.
+    fn setup(name: &str) -> (Profile, Store) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = Profile(
+            std::env::temp_dir().join(format!("inbox-imap-{name}-{}-{stamp}", std::process::id())),
+        );
+        let st = Store::create(&dir.0, None, true).expect("create");
+        for a in ["a", "b"] {
+            st.db.execute("INSERT INTO accounts VALUES(?1,?1,'imap','Me','Me@Home.example',180,'folders',0)", [a]).expect("account");
+        }
+        (dir, st)
+    }
+
+    fn message(
+        tx: &Transaction<'_>,
+        a: &str,
+        conversation: &str,
+        id: &str,
+        from: Option<&str>,
+        to: &[(&str, &str)],
+    ) {
+        tx.execute(
+            "INSERT INTO conversations VALUES(?1,?2,'Lunch',1,'',0) ON CONFLICT DO NOTHING",
+            [a, conversation],
+        )
+        .expect("conversation");
+        tx.execute(
+            "INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) VALUES(?1,?2,?3,'',?4,1,'',0,0)",
+            params![a, id, conversation, from],
+        )
+        .expect("entry");
+        for (i, (role, address)) in to.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO recipients VALUES(?1,?2,?3,?4,'',?5)",
+                params![a, id, role, i, address],
+            )
+            .expect("recipient");
+        }
+    }
+
+    #[test]
+    fn the_people_of_a_conversation_cost_the_same_however_much_mail_is_held() {
+        let (_dir, mut st) = setup("cost");
+        let tx = st.db.transaction().expect("transaction");
+        // What SQLite does for one lookup, counted in its own steps, so no clock is involved.
+        let steps = |tx: &Transaction<'_>| {
+            let mut q = tx.prepare(PARTICIPANTS).expect("prepare");
+            let people = q
+                .query_map(["a", "c"], |r| r.get::<_, String>(0))
+                .expect("query")
+                .count();
+            assert_eq!(people, 3);
+            q.get_status(StatementStatus::VmStep)
+        };
+        message(
+            &tx,
+            "a",
+            "c",
+            "m",
+            Some("ana@x.example"),
+            &[("to", "bo@x.example"), ("cc", "cy@x.example")],
+        );
+        let alone = steps(&tx);
+        for i in 0..500 {
+            let to = [
+                ("to", "dee@x.example"),
+                ("to", "eli@x.example"),
+                ("cc", "fay@x.example"),
+            ];
+            message(
+                &tx,
+                "a",
+                &format!("other{i}"),
+                &format!("other{i}"),
+                Some("news@x.example"),
+                &to,
+            );
+        }
+        let among = steps(&tx);
+        assert!(
+            among <= alone * 2,
+            "{alone} steps alone, {among} beside 500 unrelated messages"
+        );
+    }
+
+    #[test]
+    fn the_people_of_a_conversation_are_its_senders_and_recipients_without_the_person() {
+        let (_dir, mut st) = setup("people");
+        let tx = st.db.transaction().expect("transaction");
+        message(&tx, "a", "sender", "m1", Some("Ana@X.example"), &[]);
+        message(
+            &tx,
+            "a",
+            "all",
+            "m2",
+            Some("ana@x.example"),
+            &[
+                ("to", " BO@x.example "),
+                ("to", "me@home.EXAMPLE"),
+                ("cc", "Cy@x.example"),
+                ("bcc", "dee@x.example"),
+            ],
+        );
+        message(
+            &tx,
+            "a",
+            "all",
+            "m3",
+            Some("ME@home.example"),
+            &[("to", "ana@X.example"), ("to", "eli@x.example")],
+        );
+        message(
+            &tx,
+            "a",
+            "nobody",
+            "m4",
+            None,
+            &[("to", "me@home.example"), ("cc", " ")],
+        );
+        // The other account holds the same ids, with other people.
+        message(
+            &tx,
+            "b",
+            "sender",
+            "m1",
+            Some("zoe@y.example"),
+            &[("to", "yan@y.example")],
+        );
+        message(
+            &tx,
+            "b",
+            "all",
+            "m2",
+            Some("zoe@y.example"),
+            &[("bcc", "xiu@y.example")],
+        );
+
+        let people = |a: &str, conversation: &str| {
+            let own = own_addresses(&tx, a).expect("own");
+            participants(&tx, a, conversation, &own)
+                .expect("people")
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(people("a", "sender"), ["ana@x.example"]);
+        assert_eq!(
+            people("a", "all"),
+            [
+                "ana@x.example",
+                "bo@x.example",
+                "cy@x.example",
+                "dee@x.example",
+                "eli@x.example"
+            ]
+        );
+        assert!(people("a", "nobody").is_empty());
+        assert!(people("a", "missing").is_empty());
+        assert_eq!(people("b", "sender"), ["yan@y.example", "zoe@y.example"]);
+        assert_eq!(people("b", "all"), ["xiu@y.example", "zoe@y.example"]);
     }
 }
