@@ -711,7 +711,7 @@ pub(crate) fn log_panics() {
 }
 
 pub(crate) fn version() -> String {
-    inbox_platform::build_version(env!("CARGO_PKG_VERSION"))
+    inbox_platform::build_version(env!("CARGO_PKG_VERSION"), env!("INBOX_STAMP_BUILD"), env!("INBOX_STAMP_COMMIT"))
 }
 
 /// Where updating stands: the app menu's item, the window's line and Settings say it.
