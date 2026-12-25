@@ -242,7 +242,7 @@ fn invitation<S: Host>(k: &Kit, servers: &Servers) -> El {
             .gap(8.0)
             .child(text(w::ADD_A_MAC_HOW).font(ty::UI).color(i.muted).wrap().w_full())
             .child(text(v.text.clone()).key("invitation-text").font(ty::UI).color(i.text).wrap_anywhere().w_full().selectable(true))
-            .child(row().gap(12.0).center_y().child(button::<S>(k, "invitation-copy", if servers.copied { "Copied" } else { "Copy" }, true, false, true, Act::CopyInvite)).child(text(w::time_left(v.left())).key("invitation-left").font(ty::UI).color(i.muted))),
+            .child(row().gap(12.0).center_y().child(button::<S>(k, "invitation-copy", if servers.copied { "Copied" } else { "Copy" }, true, false, true, Act::CopyInvite).label(if servers.copied { "Copied" } else { "Copy the invitation" })).child(text(w::time_left(v.left())).key("invitation-left").font(ty::UI).color(i.muted))),
     );
     c
 }

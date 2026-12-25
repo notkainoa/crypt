@@ -25,7 +25,7 @@ use crate::host::Host;
 use crate::icons;
 use crate::mail::ai_state::AiReq;
 use crate::mail::unified_chat::{
-    DEFAULT_WIDTH_PT, EscOutcome, KEY_ASK_ROW, KEY_SEARCH_ROW, KEY_SHOW_ALL_ROW, QueryIntent, SidebarMode, SubmitMode, UnifiedSidebarState,
+    DEFAULT_WIDTH_PT, EscOutcome, KEY_ASK_ROW, KEY_SEARCH_ROW, SidebarMode, SubmitMode, UnifiedSidebarState,
     classify_query, default_row_key, email_row_key, sanitize_streaming_text,
 };
 use crate::mail::{Event, Item, Mail};
@@ -158,6 +158,18 @@ pub trait UnifiedHost: Host {
     /// Called immediately after the unified Ask sidebar closes (`×`, `Esc`, etc.) so the host can
     /// restore a transiently tucked docked left sidebar on narrow windows.
     fn unified_closed(&mut self, _tx: &mut Tx) {}
+    /// Whether a command found in the box is still for the mail it was found for. Said where it isn't.
+    fn unified_meant(&mut self, _event: &Event, _tx: &mut Tx) -> bool {
+        true
+    }
+    /// Runs a command found in the box, with what the command menu checks before it runs one.
+    fn unified_run(&mut self, event: Event, tx: &mut Tx) {
+        self.send(event, tx);
+    }
+    /// Gives the keys back to the mail: the open conversation, else the list.
+    fn unified_focus_mail(&mut self, tx: &mut Tx) {
+        tx.focus(crate::parts::list::KEY, false);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -344,7 +356,8 @@ fn submit_chat_prompt<S: UnifiedHost>(s: &mut S, prompt: String, tx: &mut Tx) {
         return;
     }
     let open = s.mail().shown_key().cloned();
-    // Always give the AI agent access to all mail while silently including current open thread context.
+    // Beside an open conversation the question is about that one, and it alone is read, unless the
+    // words ask for more mail (the engine's `only_conversation`); with none open, about all mail.
     let open_linked_search = should_open_linked_search(s.unified());
     {
         let st = s.unified_mut();
@@ -388,13 +401,57 @@ fn recent_search_item_from_hit(hit: &SearchHit, now_ms: i64) -> RecentSearchItem
     }
 }
 
-fn execute_search_submit<S: UnifiedHost>(
-    s: &mut S,
-    mode: SubmitMode,
-    matched_cmds: &[MatchedCommand],
-    mail_hits: &[SearchHit],
-    tx: &mut Tx,
-) {
+/// Whether "Ask …" stands among the rows: not beside "Set up AI to draft replies", which leads to the
+/// same place and says so.
+fn asks_too(matched: &[MatchedCommand]) -> bool {
+    !matched.iter().any(|m| m.command.label == crate::words::SET_UP_DRAFTS)
+}
+
+/// The rows the box has for its words, and the highlighted one. Drawn from it, and Return runs its
+/// highlighted row: made again for the words as they are then, never the ones of the last frame.
+struct Listed {
+    commands: Vec<MatchedCommand>,
+    hits: Vec<SearchHit>,
+    total: usize,
+    keys: Vec<String>,
+    active: Option<String>,
+}
+
+fn listed(mail: &Mail, state: &UnifiedSidebarState) -> Listed {
+    let q = state.query.trim();
+    let mut out = Listed { commands: Vec::new(), hits: Vec::new(), total: 0, keys: Vec::new(), active: None };
+    if q.is_empty() || state.mode != SidebarMode::SearchAndCommands {
+        return out;
+    }
+    let commands_only = q.starts_with('>');
+    out.commands = commands::match_commands(mail, q, if commands_only { COMMANDS_ONLY_LIMIT } else { HYBRID_CMD_LIMIT });
+    let answered = mail.ai.search.as_ref().filter(|(sq, _)| sq == q);
+    if !commands_only {
+        if let Some((_, page)) = answered {
+            (out.hits, out.total) = (page.hits.clone(), page.total);
+        }
+        out.keys.push(KEY_SEARCH_ROW.to_owned());
+        if asks_too(&out.commands) {
+            out.keys.push(KEY_ASK_ROW.to_owned());
+        }
+    }
+    out.keys.extend(out.commands.iter().map(|m| m.row_key.clone()));
+    out.keys.extend(out.hits.iter().map(|h| email_row_key(&h.row.key)));
+    let strong = out.commands.first().is_some_and(MatchedCommand::is_strong);
+    let top = out.commands.first().map(|m| m.row_key.clone());
+    let shown = |k: &String| out.keys.contains(k);
+    out.active = state
+        .active_row_key
+        .clone()
+        .filter(shown)
+        .or_else(|| default_row_key(classify_query(q, strong, out.hits.is_empty() && answered.is_some()), top.as_deref()).filter(shown))
+        .or(top);
+    out
+}
+
+/// Return in the box, or with its keys (`mode`): the highlighted row and nothing else. With none
+/// highlighted it does nothing.
+fn execute_search_submit<S: UnifiedHost>(s: &mut S, mode: SubmitMode, tx: &mut Tx) {
     let query = s.unified().query.trim().to_owned();
     if query.is_empty() {
         return;
@@ -417,29 +474,16 @@ fn execute_search_submit<S: UnifiedHost>(
         }
         SubmitMode::Default => {}
     }
-
-    let has_strong = matched_cmds.first().is_some_and(MatchedCommand::is_strong);
-    let zero_hits = mail_hits.is_empty() && s.mail().ai.search.as_ref().is_some_and(|(q, _)| q == &query);
-    let top_cmd_key = matched_cmds.first().map(|m| m.row_key.as_str());
-    let target_key = s
-        .unified()
-        .active_row_key
-        .clone()
-        .or_else(|| default_row_key(classify_query(&query, has_strong, zero_hits), top_cmd_key));
-
-    let Some(key) = target_key else { return };
-
+    let now = listed(s.mail(), s.unified());
+    let Some(key) = now.active else { return };
     if key == KEY_ASK_ROW {
-        let clean = query.trim_start_matches('>').trim().to_owned();
-        if !clean.is_empty() {
-            submit_chat_prompt(s, clean, tx);
-        }
-    } else if key == KEY_SEARCH_ROW || key == KEY_SHOW_ALL_ROW {
+        submit_chat_prompt(s, query, tx);
+    } else if key == KEY_SEARCH_ROW {
         s.unified_mut().record_search(&query);
         s.send(Event::FindWith(query), tx);
-    } else if let Some(cmd) = matched_cmds.iter().find(|m| m.row_key == key) {
-        s.send(cmd.command.event.clone(), tx);
-    } else if let Some(hit) = mail_hits.iter().find(|h| email_row_key(&h.row.key) == key) {
+    } else if let Some(cmd) = now.commands.into_iter().find(|m| m.row_key == key) {
+        run_command(s, cmd.command.event, tx);
+    } else if let Some(hit) = now.hits.iter().find(|h| email_row_key(&h.row.key) == key) {
         let now_ms = s.mail().clock().now_ms;
         s.unified_mut().record_search(&query);
         s.unified_ask(AiReq::RecordRecentSearch(recent_search_item_from_hit(hit, now_ms)), tx);
@@ -447,21 +491,6 @@ fn execute_search_submit<S: UnifiedHost>(
             s.send(Event::SplitShow(hit.row.key.clone()), tx);
         } else {
             s.send(Event::Activate(Item::Thread(hit.row.key.clone())), tx);
-        }
-    } else {
-        // Fallback: re-apply deterministic default, never execute an arbitrary index.
-        let intent = classify_query(&query, has_strong, zero_hits);
-        match intent {
-            QueryIntent::AskAi => submit_chat_prompt(s, query, tx),
-            QueryIntent::CommandsOnly | QueryIntent::CommandMatch => {
-                if let Some(cmd) = matched_cmds.first() {
-                    s.send(cmd.command.event.clone(), tx);
-                }
-            }
-            _ => {
-                s.unified_mut().record_search(&query);
-                s.send(Event::FindWith(query), tx);
-            }
         }
     }
 }
@@ -504,19 +533,21 @@ fn dispatch_escape<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
                 s.unified_ask(AiReq::ChatCancel { run_id }, tx);
             }
         }
+        // Cleared, and still where the keys go: a new edit has no focus, and the next letters
+        // would be the mailbox's commands.
         EscOutcome::ClearDraft => {
             *s.unified_chat_edit() = TextEdit::new("");
+            s.unified_chat_edit().focused = true;
         }
         EscOutcome::ClearQuery => {
             *s.unified_search_edit() = TextEdit::new("");
+            s.unified_search_edit().focused = true;
         }
-        EscOutcome::ReturnFocusToMail => {
-            tx.focus(crate::parts::list::KEY, false);
-        }
+        EscOutcome::ReturnFocusToMail => s.unified_focus_mail(tx),
         EscOutcome::CloseSidebar => {
             begin_slide(false, tx.clock());
             s.unified_closed(tx);
-            tx.focus(crate::parts::list::KEY, false);
+            s.unified_focus_mail(tx);
         }
     }
 }
@@ -544,7 +575,34 @@ fn close_sidebar<S: UnifiedHost>(s: &mut S, tx: &mut Tx) {
     st.history_open = false;
     st.rev += 1;
     s.unified_closed(tx);
-    tx.focus(crate::parts::list::KEY, false);
+    s.unified_focus_mail(tx);
+}
+
+/// Runs a command found here. One that goes somewhere takes the keys with it: they are that place's
+/// from then on, and the words that found it have done their work. (Left here, E in Cleanup would
+/// be a letter typed, and Return would run what is found now: "Close Cleanup".) One that writes closes
+/// the box: the message needs the room, and what's typed next is the message's.
+fn run_command<S: UnifiedHost>(s: &mut S, event: Event, tx: &mut Tx) {
+    use crate::mail::{clean, reading, screen, suggest};
+    if !s.unified_meant(&event, tx) {
+        return;
+    }
+    let goes = matches!(
+        event,
+        Event::SetScope(_) | Event::SwitcherPick(_) | Event::SetTab(_) | Event::Clean(clean::Act::Open) | Event::Suggest(suggest::Act::Open) | Event::Screen(screen::Act::Open) | Event::Reading(reading::Act::Open)
+    );
+    let writes = matches!(event, Event::Compose(_) | Event::Write(_));
+    if goes || writes {
+        *s.unified_search_edit() = TextEdit::new("");
+        s.unified_mut().set_query(String::new(), false, false, None);
+    }
+    if writes {
+        close_sidebar(s, tx);
+    }
+    s.unified_run(event, tx);
+    if goes {
+        s.unified_focus_mail(tx);
+    }
 }
 
 fn header_icon_btn<S: UnifiedHost>(
@@ -757,15 +815,12 @@ fn search_header<S: UnifiedHost>(
     k: &Kit,
     state: &UnifiedSidebarState,
     search_edit: &TextEdit,
-    matched_cmds: Vec<MatchedCommand>,
-    mail_hits: Vec<SearchHit>,
     visible_keys: Vec<String>,
+    active_key: Option<&str>,
     head_h: f32,
 ) -> El {
     let i = theme::ink(k.dark);
     let has_query = !state.query.is_empty();
-    let cmds_for_key = matched_cmds;
-    let hits_for_key = mail_hits;
     let keys_for_nav = visible_keys;
 
     let input = rune::text_input(search_edit, ty::CONTROL)
@@ -777,6 +832,7 @@ fn search_header<S: UnifiedHost>(
         .placeholder("Ask", i.faint)
         .caret(i.text, k.selection())
         .label("Ask or search mail")
+        .active_descendant(active_key.unwrap_or(""))
         .on_edit(|s: &mut S| s.unified_search_edit())
         .on_input_change(|s: &mut S, tx: &mut Tx| {
             let text = s.unified_search_edit().text.clone();
@@ -785,6 +841,8 @@ fn search_header<S: UnifiedHost>(
             let has_strong = cmds.first().is_some_and(MatchedCommand::is_strong);
             let top_key = cmds.first().map(|m| m.row_key.clone());
             s.unified_mut().set_query(text, has_strong, false, top_key.as_deref());
+            let at = s.mail().cursor_target();
+            s.unified_mut().aim(at);
             if !trimmed.is_empty() && !trimmed.starts_with('>') {
                 s.unified_ask(
                     AiReq::UnifiedSearch {
@@ -815,7 +873,7 @@ fn search_header<S: UnifiedHost>(
                     } else {
                         SubmitMode::Default
                     };
-                    execute_search_submit(s, submit_mode, &cmds_for_key, &hits_for_key, tx);
+                    execute_search_submit(s, submit_mode, tx);
                     true
                 }
                 RuneKey::Down => {
@@ -973,6 +1031,7 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
                 t
             });
 
+            let delete_said = format!("Delete chat: {title}");
             let line1 = row()
                 .w_full()
                 .pr(if !touch && time_el.is_none() { 26.0 } else { 0.0 })
@@ -1027,11 +1086,13 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
                     row()
                         .key(format!("unified-session-del-{safe_id}"))
                         .role("button")
-                        .label("Delete chat")
+                        .label(delete_said)
                         .help("Delete chat")
                         .size(22.0, 22.0)
                         .center()
                         .radius(5.0)
+                        .focusable(true)
+                        .focus_ring(2.0, 1.0, i.accent)
                         .hover(i.pressed)
                         .cursor(rune::Cursor::Pointer)
                         .child(icon(&icons::CLOSE, 11.0).color(i.faint).group_color(i.text).a11y_hidden())
@@ -1115,6 +1176,8 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
                 single_line_snippet(&item.preview)
             };
             let when = short_timestamp(mail, item.touched_ms);
+            let warned = mail.summary(&item.thread_key).filter(|s| s.warning.is_some());
+            let subtitle = warned.and_then(|s| s.warning.as_ref()).map_or(subtitle, |w| format!("Warning: {w}"));
             let a11y_label = match (subtitle.is_empty(), when.is_empty()) {
                 (true, true) => sender.clone(),
                 (false, true) => format!("{sender}, {subtitle}"),
@@ -1141,7 +1204,7 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
                 )
                 .children((!when.is_empty()).then(|| text(when).font(ty::META).color(i.faint).a11y_hidden()));
 
-            let line2 = (!subtitle.is_empty()).then(|| {
+            let line2 = warned.and_then(|s| crate::parts::impostor::on_row(k, s)).or_else(|| (!subtitle.is_empty()).then(|| {
                 text(subtitle)
                     .font(ty::UI)
                     .color(i.muted)
@@ -1149,7 +1212,7 @@ fn starter_body<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarStat
                     .w_full()
                     .min_w(0.0)
                     .a11y_hidden()
-            });
+            }));
 
             let item_row = row()
                 .key(format!("unified-last-searched-{idx}-{safe_key}"))
@@ -1250,7 +1313,7 @@ fn hybrid_body<S: UnifiedHost>(
                     .a11y_hidden(),
             )
             .children(count_hint)
-            .children((!theme::frame::touch()).then(|| keycap::chip(k, "⇧↵")))
+            .children((!theme::frame::touch()).then(|| keycap::chip(k, &crate::keys::here("⇧↵"))))
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 s.unified_mut().record_search(&q_for_search);
                 s.send(Event::FindWith(q_for_search.clone()), tx);
@@ -1260,7 +1323,7 @@ fn hybrid_body<S: UnifiedHost>(
         }
         out = out.child(k.interactive(search_row));
 
-        // Ask AI trigger row (always visible with ⌘↵ keycap)
+        // Ask AI trigger row, with its ⌘↵ keycap.
         let ask_active = active_key == Some(KEY_ASK_ROW);
         let q_for_ask = q.to_owned();
         let mut ask_row = row()
@@ -1292,12 +1355,14 @@ fn hybrid_body<S: UnifiedHost>(
                     .min_w(0.0)
                     .a11y_hidden(),
             )
-            .children((!theme::frame::touch()).then(|| keycap::chip(k, "⌘↵")))
+            .children((!theme::frame::touch()).then(|| keycap::chip(k, &crate::keys::here("⌘↵"))))
             .on_press_tx(move |s: &mut S, tx: &mut Tx| submit_chat_prompt(s, q_for_ask.clone(), tx));
         if ask_active {
             ask_row = theme::craft::lift(ask_row, k.dark, i.cursor);
         }
-        out = out.child(k.interactive(ask_row));
+        if asks_too(matched_cmds) {
+            out = out.child(k.interactive(ask_row));
+        }
     }
 
     // Matching Commands section
@@ -1351,7 +1416,7 @@ fn hybrid_body<S: UnifiedHost>(
                         .a11y_hidden(),
                 )
                 .children(caps_el)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(ev.clone(), tx));
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| run_command(s, ev.clone(), tx));
             if active {
                 cmd_row = theme::craft::lift(cmd_row, k.dark, i.cursor);
             }
@@ -1417,10 +1482,14 @@ fn hybrid_body<S: UnifiedHost>(
                         let hit_for_recent = hit.clone();
                         let q_rec = q_owned.clone();
 
+                        // The warning stands here as on the mail's row in any list, in place of its words.
+                        let warning = crate::parts::impostor::on_row(&kit, &hit.row);
+                        let spoken = hit.row.warning.as_ref().map(|w| format!("Warning: {w}, ")).unwrap_or_default();
+
                         let mut mail_row = col()
                             .key(rk)
                             .role("option")
-                            .label(format!("{sender}, {subject}, {date}"))
+                            .label(format!("{spoken}{sender}, {subject}, {date}"))
                             .w_full()
                             .px(10.0)
                             .py(8.0)
@@ -1456,7 +1525,7 @@ fn hybrid_body<S: UnifiedHost>(
                                     .w_full()
                                     .a11y_hidden(),
                             )
-                            .children((!snippet.trim().is_empty()).then(|| {
+                            .children((warning.is_none() && !snippet.trim().is_empty()).then(|| {
                                 text(snippet)
                                     .font(ty::META)
                                     .color(ink.muted)
@@ -1464,6 +1533,7 @@ fn hybrid_body<S: UnifiedHost>(
                                     .w_full()
                                     .a11y_hidden()
                             }))
+                            .children(warning)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                 let now_ms = s.mail().clock().now_ms;
                                 s.unified_mut().record_search(&q_rec);
@@ -1503,11 +1573,12 @@ fn hybrid_body<S: UnifiedHost>(
             out = out.child(
                 row()
                     .key("unified-no-hits")
+                    .role("status")
                     .w_full()
                     .px(10.0)
                     .py(12.0)
                     .child(
-                        text(format!("No mail matches “{q}”. Press ⌘↵ to ask AI instead."))
+                        text(if mail.writes_with_ai() { crate::keys::here(&format!("No mail matches “{q}”. Press ⌘↵ to ask AI instead.")) } else { format!("No mail matches “{q}”.") })
                             .font(ty::META)
                             .color(i.muted)
                             .wrap()
@@ -1637,6 +1708,7 @@ pub fn history_popover<S: UnifiedHost>(
                 .key(format!("unified-history-item-{safe_id}"))
                 .role("button")
                 .label(a11y_label)
+                .checked(is_active)
                 .w_full()
                 .px(10.0)
                 .py(8.0)
@@ -1849,7 +1921,7 @@ fn proposal_card<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, proposal:
 
     if proposal.tainted && !proposal.executed {
         card = card.child(
-            text("Suggested from email content — confirm before running.")
+            text("An email suggested this. Check it before you say yes.")
                 .font(ty::KEY)
                 .color(k.c.danger.fg)
                 .wrap()
@@ -1914,7 +1986,6 @@ fn proposal_card<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, proposal:
             .cursor(rune::Cursor::Pointer)
             .child(text("Confirm").font(ty::META).color(i.on_primary).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                s.unified_mut().mark_proposal_executed(&prop_exec.id);
                 s.unified_execute_proposal(prop_exec.clone(), tx);
             });
         card = card.child(
@@ -1972,10 +2043,10 @@ fn chat_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarSt
             }
             match msg.status {
                 AiChatMessageStatus::Cancelled => {
-                    turn = turn.child(text("Stopped").font(ty::KEY).color(i.faint));
+                    turn = turn.child(text("Stopped").role("status").font(ty::KEY).color(i.faint));
                 }
                 AiChatMessageStatus::Failed => {
-                    turn = turn.child(text("Incomplete — provider error").font(ty::KEY).color(k.c.danger.fg));
+                    turn = turn.child(text("Incomplete — provider error").role("alert").font(ty::KEY).color(k.c.danger.fg));
                 }
                 _ => {}
             }
@@ -1998,6 +2069,7 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
             .key("unified-stream-step")
             .role("button")
             .label(step.to_owned())
+            .expanded(state.steps_expanded)
             .w_full()
             .min_w(0.0)
             .h(26.0)
@@ -2006,6 +2078,8 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
             .center_y()
             .radius(7.0)
             .fill(i.chip)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
             .hover(i.hover)
             .cursor(rune::Cursor::Pointer)
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent).a11y_hidden())
@@ -2029,10 +2103,13 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
             .key("unified-steps-summary")
             .role("button")
             .label(label.clone())
+            .expanded(state.steps_expanded)
             .h(22.0)
             .px(6.0)
             .center_y()
             .radius(5.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
             .hover(i.hover)
             .cursor(rune::Cursor::Pointer)
             .child(text(label).font(ty::KEY).color(i.faint).a11y_hidden())
@@ -2083,7 +2160,7 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
             .radius(9.0)
             .fill(i.page)
             .border(1.0, i.rule)
-            .child(text(err_text).font(ty::META).color(if not_configured { i.muted } else { k.c.danger.fg }).wrap().w_full());
+            .child(text(err_text).role(if not_configured { "status" } else { "alert" }).font(ty::META).color(if not_configured { i.muted } else { k.c.danger.fg }).wrap().w_full());
         if not_configured {
             let open_settings = row()
                 .key("unified-open-ai-settings")
@@ -2273,52 +2350,18 @@ pub fn view<S: UnifiedHost>(
     chat_edit: &TextEdit,
     width_pt: f32,
     head_h: f32,
+    // What Windows' caption buttons take of the panel's top; nothing elsewhere.
+    caption_h: f32,
 ) -> El {
     let i = theme::ink(k.dark);
     let tray_bg = i.canvas;
     let q = state.query.trim();
-    let commands_only = q.starts_with('>');
-    let cmd_limit = if commands_only { COMMANDS_ONLY_LIMIT } else { HYBRID_CMD_LIMIT };
-    let matched_cmds = if state.mode == SidebarMode::SearchAndCommands && !q.is_empty() {
-        commands::match_commands(mail, q, cmd_limit)
-    } else {
-        Vec::new()
-    };
-    let (mail_hits, total_hits): (Vec<SearchHit>, usize) = if state.mode == SidebarMode::SearchAndCommands && !q.is_empty() && !commands_only {
-        match mail.ai.search.as_ref() {
-            Some((sq, page)) if sq == q => (page.hits.clone(), page.total),
-            _ => (Vec::new(), 0),
-        }
-    } else {
-        (Vec::new(), 0)
-    };
-
-    let mut visible_keys: Vec<String> = Vec::new();
-    if !q.is_empty() {
-        if !commands_only {
-            visible_keys.push(KEY_SEARCH_ROW.to_owned());
-            visible_keys.push(KEY_ASK_ROW.to_owned());
-        }
-        for m in &matched_cmds {
-            visible_keys.push(m.row_key.clone());
-        }
-        for hit in &mail_hits {
-            visible_keys.push(email_row_key(&hit.row.key));
-        }
-    }
-
-    let has_strong = matched_cmds.first().is_some_and(MatchedCommand::is_strong);
-    let zero_hits = mail_hits.is_empty() && mail.ai.search.as_ref().is_some_and(|(sq, _)| sq == q);
-    let top_cmd_key = matched_cmds.first().map(|m| m.row_key.as_str());
-    let active_key: Option<String> = state
-        .active_row_key
-        .clone()
-        .filter(|k| visible_keys.iter().any(|v| v == k))
-        .or_else(|| default_row_key(classify_query(q, has_strong, zero_hits), top_cmd_key));
+    let Listed { commands: matched_cmds, hits: mail_hits, total: total_hits, keys: visible_keys, active: active_key } = listed(mail, state);
 
     let inner = match state.mode {
         SidebarMode::SearchAndCommands => {
-            let header = search_header::<S>(k, state, search_edit, matched_cmds.clone(), mail_hits.clone(), visible_keys, head_h);
+            let active_for_input = if q.is_empty() { None } else { active_key.as_deref() };
+            let header = search_header::<S>(k, state, search_edit, visible_keys, active_for_input, head_h);
             let scroll_body = if q.is_empty() {
                 starter_body::<S>(k, mail, state)
             } else {
@@ -2404,7 +2447,11 @@ pub fn view<S: UnifiedHost>(
     if depth::flush_canvas() && (!k.dark || theme::look().contrast) {
         surface = surface.border_sides([0.0, 0.0, 0.0, 1.0], i.tray_edge);
     }
-    let surface = surface.child(col().w_full().h_full().min_h(0.0).fill(tray_bg).child(inner));
+    // Under Windows' caption buttons the panel starts below them, whole: beside them its field had
+    // half its width, and its Close stood against the window's own.
+    let strip = (caption_h > 0.0).then(|| el().key("unified-caption").w_full().h(caption_h).window_drag().a11y_hidden());
+    let inner = if strip.is_some() { col().key("unified-below-caption").w_full().grow(1.0).min_h(0.0).child(inner) } else { inner };
+    let surface = surface.child(col().w_full().h_full().min_h(0.0).fill(tray_bg).children(strip).child(inner));
 
     // Left-edge drag resize handle positioned cleanly over the seam (`-4..+4pt`) so the
     // sidebar fits its exact `width_pt` slot without clipping 8pt off the right edge.
@@ -2478,6 +2525,25 @@ mod tests {
         let h2 = sender_hue("billing@stratus.example");
         assert_eq!(h1, h2);
         assert!((0.0..360.0).contains(&h1));
+    }
+
+    /// Return runs the highlighted row, so that's always one of those drawn, whatever was highlighted for
+    /// the words before: also Ask AI where it isn't offered, and none where there are none.
+    #[test]
+    fn what_is_highlighted_is_always_listed() {
+        let mut host = TestUnifiedHost::new();
+        for q in ["settings", "draft reply", ">settings", ">zzzz", "who wrote to me?", "zzzz"] {
+            for was in [None, Some(KEY_ASK_ROW), Some(KEY_SEARCH_ROW), Some("cmd-gone")] {
+                host.unified.query = q.to_owned();
+                host.unified.active_row_key = was.map(str::to_owned);
+                let now = listed(&host.mail, &host.unified);
+                assert_eq!(now.active.is_none(), now.keys.is_empty(), "{q}, {was:?}");
+                assert!(now.active.iter().all(|a| now.keys.contains(a)), "{q}, {was:?}: {:?}", now.active);
+                if q == ">zzzz" {
+                    assert_eq!(now.active, None);
+                }
+            }
+        }
     }
 
     struct TestUnifiedHost {
@@ -2628,6 +2694,34 @@ mod tests {
         rt.frame(0.0);
     }
 
+    fn escape_trigger_view(_s: &TestUnifiedHost, _cx: &mut rune::Cx<TestUnifiedHost>) -> El {
+        el().key("escape-trigger").size(100.0, 40.0).on_press_tx(|s: &mut TestUnifiedHost, tx: &mut Tx| dispatch_escape(s, tx))
+    }
+
+    /// Without the focus, the next letters typed are the mailbox's commands: "elena" marked a
+    /// conversation done.
+    #[test]
+    fn escape_that_clears_a_field_leaves_the_keys_in_it() {
+        for mode in [SidebarMode::SearchAndCommands, SidebarMode::AiChat] {
+            let mut host = TestUnifiedHost::new();
+            host.unified.mode = mode;
+            host.unified.query = "zz".to_owned();
+            host.unified.chat_draft = "zz".to_owned();
+            for edit in [&mut host.search_edit, &mut host.chat_edit] {
+                *edit = TextEdit::new("zz");
+                edit.focused = true;
+            }
+            let mut rt = rune::Runtime::new(host, escape_trigger_view, (200.0, 100.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.pointer_down(20.0, 20.0);
+            rt.pointer_up(20.0, 20.0);
+            rt.frame(0.0);
+            let edit = if mode == SidebarMode::AiChat { &rt.state.chat_edit } else { &rt.state.search_edit };
+            assert_eq!(edit.text, "", "{mode:?}");
+            assert!(edit.focused, "{mode:?} lost the keys to the mailbox");
+        }
+    }
+
     #[test]
     fn initial_ask_populates_search_but_followup_turns_do_not_overwrite_search() {
         let mut rt = rune::Runtime::new(
@@ -2693,7 +2787,7 @@ mod tests {
     fn sidebar_with_popover_view(s: &TestUnifiedHost, cx: &mut rune::Cx<TestUnifiedHost>) -> El {
         let look = theme::begin(cx, true, &inbox_core::ThemeId::default(), inbox_core::Accent::Blue, s.mail.clock());
         let k = theme::kit(look);
-        let sidebar = view::<TestUnifiedHost>(&k, &s.mail, &s.unified, &s.search_edit, &s.chat_edit, 380.0, 48.0);
+        let sidebar = view::<TestUnifiedHost>(&k, &s.mail, &s.unified, &s.search_edit, &s.chat_edit, 380.0, 48.0, 0.0);
         let layer: Vec<El> = history_popover::<TestUnifiedHost>(&k, &s.mail, &s.unified, 380.0).into_iter().collect();
         rune_kit::root(
             row()
@@ -2845,6 +2939,7 @@ mod tests {
                     mailboxes: vec!["inbox".into()],
                     fresh: false,
                     impostor: None,
+                    warning: None,
                     signin: None,
                     pinned: false,
                     watched: false,

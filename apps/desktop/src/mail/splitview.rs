@@ -85,6 +85,7 @@ impl Mail {
             && self.browse.place.is_none()
             && !self.cleaning()
             && !self.screening()
+            && !self.reading_places()
             && !self.in_drafts()
             && !self.in_scheduled()
             && !self.dir.none()
@@ -98,6 +99,12 @@ impl Mail {
     ///   list column, narrow window, or docked Ask sidebar)
     pub fn two_line_list(&self) -> bool {
         self.splittable_list() && self.settings.row_lines.is_two_line(self.list_pane_width())
+    }
+
+    /// Whether search's results take two lines a row: as the inbox's rows do at this width, by the
+    /// same setting (search isn't split view's list, so it has no `two_line_list` of its own).
+    pub fn two_line_results(&self) -> bool {
+        self.settings.row_lines.is_two_line(self.list_pane_width())
     }
 
     /// Split view is what the window shows: chosen, in a window with room, over a mailbox's own
@@ -156,7 +163,7 @@ impl Mail {
             Event::Move(_) if !self.split.resting && self.overlay == Overlay::None && self.split.shown => Hint::Choose,
             Event::SplitShow(_) | Event::Activate(_) | Event::OpenCursor => Hint::Choose,
             // Back from a conversation goes back to Zen's list, whether the keys were in it or not.
-            Event::Back if self.overlay == Overlay::None && self.reply == Reply::Closed && !self.picking() => Hint::PutAway,
+            Event::Back if self.overlay == Overlay::None && self.reply == Reply::Closed && !self.picking() && !self.in_open_sender() => Hint::PutAway,
             // The tab already in view, pressed while a conversation is beside its list: back to
             // that tab's list, as Back does (another tab goes to its own list anyway).
             Event::SetTab(t) if self.split.shown && self.overlay == Overlay::None && self.reply == Reply::Closed && !self.picking() && self.splits_here() && self.page() == format!("split-{t}") => Hint::PutAway,
@@ -207,6 +214,12 @@ impl Mail {
                 None
             }
             Selection::Cursor(Item::Thread(k)) => Some(k.clone()),
+            // A sender's row (mail/fold.rs) has nothing of its own to show: what's beside the list
+            // stays while the keys step over it, until that conversation leaves.
+            Selection::Cursor(Item::Sender(_)) => {
+                self.split.shown = was && self.reader.key.as_ref().is_some_and(|k| self.list.holds(k));
+                None
+            }
             // A bundle's row, or no row at all: nothing to show.
             Selection::Cursor(_) if hint == Hint::Choose => {
                 self.split.shown = false;

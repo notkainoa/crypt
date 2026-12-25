@@ -38,6 +38,24 @@ fn no_reply(base: &str) -> bool {
     let b = base.replace(['-', '_', '.'], "");
     b.starts_with("noreply") || b.starts_with("donotreply") || b.ends_with("noreply") || matches!(b.as_str(), "mailerdaemon" | "postmaster") || b.starts_with("bounce")
 }
+/// Whether an account's name is one person's. The app itself names accounts "Google" or by the part
+/// before the @ when nothing else is given. When in doubt it isn't: that costs a few points at worst,
+/// and a wrong name costs the person their mail.
+fn is_a_persons(name: &str, address: &str) -> bool {
+    const NOT_ONE: &[&str] = &[
+        "family", "familie", "famille", "familia", "famiglia", "household", "haushalt", "team", "office", "the", "and", "und", "et", "mail", "email", "inbox", "info", "admin", "account", "accounts", "contact", "hello", "support", "sales", "studio", "shop", "store", "club",
+        "group", "company", "inc", "llc", "ltd", "gmbh", "personal", "work", "private", "privat", "main", "primary", "home", "school", "university", "uni", "old", "new", "test", "business", "backup", "default",
+        // Mail providers, as an account is named after them.
+        "google", "gmail", "googlemail", "outlook", "microsoft", "hotmail", "live", "exchange", "icloud", "apple", "yahoo", "ymail", "aol", "fastmail", "proton", "protonmail", "imap", "zoho", "gmx", "yandex", "tuta", "tutanota", "posteo", "mailbox", "comcast", "xfinity", "verizon", "naver", "qq",
+    ];
+    let words: Vec<String> = name.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).collect();
+    let user = address.split('@').next().unwrap_or_default().to_lowercase();
+    // "jellis" at jellis@…, typed as it is in the address, and "Jordan.Ellis" however it is typed.
+    // "Jordan" at jordan@… is a name, and so is "Mary-Jane" at mj@….
+    let one = name.trim();
+    let user_name = words.len() == 1 && ((words[0] == user && (!one.starts_with(char::is_uppercase) || one.contains('-'))) || one.trim_end_matches('.').contains(['.', '_']));
+    !words.is_empty() && !user_name && !name.contains(['@', '&', '+']) && !name.contains(|c: char| c.is_ascii_digit()) && !words.iter().any(|w| NOT_ONE.contains(&w.as_str()))
+}
 /// A mailbox name that only a program sends from.
 fn program_box(base: &str) -> bool {
     let b = base.replace(['-', '_', '.'], " ");
@@ -214,6 +232,31 @@ pub fn classify(e: &Evidence) -> (&'static str, Vec<&'static str>) {
     }
     ("People", vec!["no clear sign which bundle"])
 }
+impl crate::Store {
+    /// What a message's headers said about how it was sent. None when they were never read.
+    pub fn sent_signals(&self, a: &str, entry: &str) -> Result<Option<Signals>> {
+        if !self.has_table("mail_signals")? {
+            return Ok(None);
+        }
+        let bits = self.db.prepare_cached("SELECT bits FROM mail_signals WHERE a=?1 AND entry=?2")?.query_row(params![a, entry], |r| r.get::<_, i64>(0)).optional()?;
+        Ok(bits.map(Signals::from_bits).filter(|s| s.known))
+    }
+    /// The first name an account signs with ("Jordan"), or "" when it has none or isn't a person's:
+    /// a user name ("jellis") or a household's ("Ellis Family") says nothing of what they are called.
+    pub fn own_first_name(&self, a: &str) -> Result<String> {
+        let found: Option<(Option<String>, Option<String>)> = self.db.prepare_cached("SELECT identity_name,endpoint FROM accounts WHERE id=?1")?.query_row([a], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let (name, address) = found.unwrap_or_default();
+        let (name, address) = (name.unwrap_or_default(), address.unwrap_or_default());
+        if !is_a_persons(&name, &address) {
+            return Ok(String::new());
+        }
+        // A directory writes "Ellis, Jordan".
+        let given = name.split_once(',').map_or(name.as_str(), |(_, given)| given);
+        let title = |w: &&str| matches!(w.trim_end_matches('.').to_lowercase().as_str(), "dr" | "mr" | "mrs" | "ms" | "mx" | "prof" | "sir");
+        let first = given.split_whitespace().find(|w| !title(w)).unwrap_or("");
+        Ok(if first.contains('@') { String::new() } else { first.to_owned() })
+    }
+}
 /// Owner addresses per account, lowercased.
 fn owners(tx: &Transaction<'_>) -> Result<HashMap<String, BTreeSet<String>>> {
     let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -346,4 +389,19 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
         write.execute(params![a, id, bundle, why.join("; ")])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_a_persons;
+
+    #[test]
+    fn an_accounts_name_is_a_persons_or_nobodys() {
+        for (name, address) in [("Jonathan Ellis", "jellis@post.example"), ("jordan ellis", "jordan@post.example"), ("Jordan", "jordan@post.example"), ("Ellis, Jordan", "je@post.example"), ("Dr. Ana Ruiz", "ana@post.example"), ("Gregory House", "greg@post.example"), ("Mary-Jane", "mj@post.example"), ("Jean-Luc Moreau", "jean-luc@post.example"), ("J.R. Smith", "jr@post.example"), ("Tim Berg", "tim@post.example"), ("Newman Cole", "newman@post.example")] {
+            assert!(is_a_persons(name, address), "{name}");
+        }
+        for (name, address) in [("jellis", "jellis@post.example"), ("Ellis Family", "ellis@post.example"), ("Familie Ellis", "ellis@post.example"), ("Tom & Ana", "ellis@post.example"), ("jellis87", "jellis87@post.example"), ("jellis@post.example", "jellis@post.example"), ("The Ellises", "ellis@post.example"), ("", "jellis@post.example"), ("jordan.ellis", "jordan.ellis@post.example"), ("Jordan.Ellis", "jordan.ellis@post.example"), ("jordan_ellis", "je@post.example"), ("Jordan-Ellis", "jordan-ellis@post.example"), ("Google", "jordan.ellis@gmail.example"), ("Google-2", "jordan@gmail.example"), ("Work", "jordan@work.example"), ("My Gmail", "jordan@gmail.example"), ("Outlook", "jordan@outlook.example"), ("Old mail", "jordan@old.example")] {
+            assert!(!is_a_persons(name, address), "{name}");
+        }
+    }
 }

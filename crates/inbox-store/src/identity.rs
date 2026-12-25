@@ -18,6 +18,14 @@ impl Store {
         if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='send_as')", [], |r| r.get::<_, bool>(0))? {
             self.db.execute_batch("INSERT OR IGNORE INTO identity_seen SELECT a,address,0,0 FROM send_as")?;
         }
+        // Before refusals were heard, an answer the server refused was kept as given. Its send says
+        // so; one that may have gone out another way stays.
+        if self.db.prepare("SELECT 1 FROM sqlite_master WHERE name='submission'")?.exists([])? {
+            let refused: Vec<i64> = self.db.prepare("SELECT DISTINCT i.held FROM invite_answer i JOIN submission s ON s.id=i.held WHERE s.state='rejected' AND instr(coalesce(s.failure,''),'SentElsewhere')=0")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for id in refused {
+                forget_answer(&self.db, id)?;
+            }
+        }
         Ok(())
     }
     /// Gmail's list as read now: every address on it is one this account has had.
@@ -78,6 +86,40 @@ pub struct StoredByMid {
 /// A stored message as by_entry reads it: entry, conversation, author, address, refs, subject, mid.
 type EntryRow = (String, String, String, Option<String>, String, String, String);
 impl Store {
+    /// The Message-IDs a message of the person's own names as what it answers (its References, its
+    /// In-Reply-To); of one just sent, whose copy isn't back yet, those of the mail it was written
+    /// under. So whether another mail was there when it was written, however late it went out. None:
+    /// not known.
+    pub fn written_under(&self, a: &str, entry: &str) -> Result<Option<std::collections::BTreeSet<String>>> {
+        // (Both are kept as lists. A draft's parent is named by its Message-ID.)
+        let sent: Option<(String, Option<String>)> = self.db.prepare_cached("SELECT coalesce(json_extract(draft,'$.refs'),'[]'),json_extract(draft,'$.parent_id') FROM submission WHERE a=?1 AND local_entry=?2")?.query_row(params![a, entry], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let (refs, parent) = match sent {
+            Some(sent) => sent,
+            None => match self.db.prepare_cached("SELECT refs FROM compose_headers WHERE a=?1 AND entry=?2")?.query_row(params![a, entry], |r| r.get::<_, String>(0)).optional()? {
+                Some(refs) => (refs, None),
+                None => return Ok(None),
+            },
+        };
+        let refs: Vec<String> = serde_json::from_str(&refs).unwrap_or_default();
+        let plain = |id: &String| Some(id.trim().trim_matches(['<', '>']).to_ascii_lowercase()).filter(|id| !id.is_empty());
+        let ids: std::collections::BTreeSet<String> = refs.iter().chain(&parent).filter_map(plain).collect();
+        Ok(Some(ids).filter(|ids| !ids.is_empty()))
+    }
+
+    /// Where a message asks for its answers (its Reply-To), lower case. Empty where it says nothing of
+    /// that, or its headers aren't here yet.
+    pub fn answers_go_to(&self, a: &str, entry: &str) -> Result<Vec<String>> {
+        let kept: Option<String> = self.db.prepare_cached("SELECT reply_to FROM compose_headers WHERE a=?1 AND entry=?2")?.query_row(params![a, entry], |r| r.get(0)).optional()?;
+        let to: Vec<String> = serde_json::from_str(&kept.unwrap_or_default()).unwrap_or_default();
+        Ok(to.iter().map(|t| t.rsplit_once('<').map_or(t.as_str(), |(_, address)| address).trim().trim_end_matches('>').to_lowercase()).filter(|t| t.contains('@')).collect())
+    }
+
+    /// A message's own Message-ID, as `written_under` gives them.
+    pub fn message_id(&self, a: &str, entry: &str) -> Result<Option<String>> {
+        let mid: Option<String> = self.db.prepare_cached("SELECT mid FROM compose_headers WHERE a=?1 AND entry=?2")?.query_row(params![a, entry], |r| r.get(0)).optional()?;
+        Ok(mid.map(|m| m.trim().trim_matches(['<', '>']).to_ascii_lowercase()).filter(|m| !m.is_empty()))
+    }
+
     pub fn by_mid(&self, a: &str, mid: &str) -> Result<Vec<StoredByMid>> {
         let mid = mid.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase();
         let rows: Vec<(String, String, String, Option<String>, String, String)> = self.db.prepare("SELECT e.id,e.conversation,e.author,e.endpoint,h.refs,coalesce(h.subject,'') FROM entries e JOIN compose_headers h ON (h.a,h.entry)=(e.a,e.id) WHERE e.a=?1 AND lower(trim(h.mid,'<>'))=?2 ORDER BY e.date_ms")?
@@ -116,6 +158,23 @@ pub struct InviteAnswer {
     pub location: String,
     pub held: Option<i64>,
 }
+/// After an instance in `invite_answer`: the answer the one kept there took the place of.
+const BEFORE: &str = " before";
+/// Before an entry's id in place of a uid: the answer given to the invitation that message brought.
+const MESSAGE: &str = "message:";
+/// The invitation answer a send carried never reached the organiser (taken back, or refused): it's
+/// forgotten, for the event and for the message it came in, and the one it replaced stands again.
+pub(crate) fn forget_answer(tx: &rusqlite::Connection, id: i64) -> Result<()> {
+    if !tx.prepare("SELECT 1 FROM sqlite_master WHERE name='invite_answer'")?.exists([])? {
+        return Ok(());
+    }
+    let carried: Vec<(String, String, String)> = tx.prepare("SELECT a,uid,instance FROM invite_answer WHERE held=?1")?.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    tx.execute("DELETE FROM invite_answer WHERE held=?1", [id])?;
+    for (a, uid, instance) in carried {
+        tx.execute("UPDATE invite_answer SET instance=?3 WHERE a=?1 AND uid=?2 AND instance=?3||?4", params![a, uid, instance, BEFORE])?;
+    }
+    Ok(())
+}
 /// Round 13: a place in a step check: (place, provider total, provider unread, local total, local
 /// unread, counted as conversations?).
 pub type StepRow = (String, usize, usize, usize, usize, bool);
@@ -128,21 +187,49 @@ impl Store {
         }
         Ok(self.db.query_row("SELECT i.answer,i.at_ms,i.sequence,i.start_ms,i.end_ms,i.location,CASE WHEN EXISTS(SELECT 1 FROM submission s WHERE s.id=i.held AND s.state IN ('held','scheduled')) THEN i.held END FROM invite_answer i WHERE i.a=?1 AND i.uid=?2 AND i.instance=?3", params![a, uid, instance], |r| Ok(InviteAnswer { answer: r.get(0)?, at_ms: r.get(1)?, sequence: r.get(2)?, start_ms: r.get(3)?, end_ms: r.get(4)?, location: r.get(5)?, held: r.get(6)? })).optional()?)
     }
+    /// Keeps the answer. The one it takes the place of is kept beside it, for when its reply is
+    /// taken back: the organiser still has the earlier one.
     pub fn set_invite_answer(&self, a: &str, uid: &str, instance: &str, v: &InviteAnswer) -> Result<()> {
-        self.db.execute("INSERT OR REPLACE INTO invite_answer VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![a, uid, instance, v.answer, v.at_ms, v.sequence, v.start_ms, v.end_ms, v.location, v.held])?;
+        let before = format!("{instance}{BEFORE}");
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM invite_answer WHERE a=?1 AND uid=?2 AND instance=?3", params![a, uid, before])?;
+        tx.execute("UPDATE invite_answer SET instance=?4 WHERE a=?1 AND uid=?2 AND instance=?3", params![a, uid, instance, before])?;
+        tx.execute("INSERT OR REPLACE INTO invite_answer VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![a, uid, instance, v.answer, v.at_ms, v.sequence, v.start_ms, v.end_ms, v.location, v.held])?;
+        tx.commit()?;
         Ok(())
     }
+    /// The answer given to the invitation one message brought ("ACCEPTED" and so on). None when
+    /// its reply was taken back or turned down. (`invite_answer` is by the event, which only the
+    /// message's original bytes name.)
+    pub fn message_answer(&self, a: &str, entry: &str) -> Result<Option<String>> {
+        if !self.db.prepare("SELECT 1 FROM sqlite_master WHERE name='invite_answer'")?.exists([])? {
+            return Ok(None);
+        }
+        Ok(self.db.query_row("SELECT i.answer FROM invite_answer i WHERE i.a=?1 AND i.uid=?2 AND i.instance=''", params![a, format!("{MESSAGE}{entry}")], |r| r.get(0)).optional()?)
+    }
+    /// Keeps the answer for the message its invitation came in, beside the event's own.
+    pub fn set_message_answer(&self, a: &str, entry: &str, v: &InviteAnswer) -> Result<()> {
+        self.set_invite_answer(a, &format!("{MESSAGE}{entry}"), "", v)
+    }
+    /// The message whose invitation a send answers.
+    pub fn answers_message(&self, id: i64) -> Result<Option<(String, String)>> {
+        if !self.db.prepare("SELECT 1 FROM sqlite_master WHERE name='invite_answer'")?.exists([])? {
+            return Ok(None);
+        }
+        Ok(self.db.query_row("SELECT a,substr(uid,?3) FROM invite_answer WHERE held=?1 AND substr(uid,1,?3-1)=?2", params![id, MESSAGE, MESSAGE.len() as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
     /// Round 13: a held send taken back with nothing left to edit (its draft goes with it); an
-    /// invitation answer it carried is forgotten. False when its hold has ended.
+    /// invitation answer it carried is forgotten, and the one it replaced stands again. False when its hold has ended.
     pub fn discard_held_send(&mut self, id: i64) -> Result<bool> {
         let tx = self.db.transaction()?;
-        if tx.execute("UPDATE submission SET state='canceled' WHERE id=?1 AND state IN ('held','scheduled')", [id])? != 1 {
+        // Edited after it may have been sent: its files stay a moment more, as a discarded draft's
+        // do, for the draft its words go on in (`AttachCopy`).
+        tx.execute("INSERT OR REPLACE INTO discarded_draft SELECT json_extract(draft,'$.id'),a,CAST(unixepoch('subsec')*1000 AS INTEGER)+10000,draft FROM submission WHERE id=?1 AND state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0", [id])?;
+        if tx.execute("UPDATE submission SET state='canceled' WHERE id=?1 AND (state IN ('held','scheduled') OR state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0)", [id])? != 1 {
             return Ok(false);
         }
         tx.execute("DELETE FROM draft_cleanup WHERE after_op=?1", [id])?;
-        if tx.query_row("SELECT 1 FROM sqlite_master WHERE name='invite_answer'", [], |_| Ok(())).optional()?.is_some() {
-            tx.execute("DELETE FROM invite_answer WHERE held=?1", [id])?;
-        }
+        forget_answer(&tx, id)?;
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(true)

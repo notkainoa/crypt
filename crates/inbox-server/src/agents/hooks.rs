@@ -1086,10 +1086,11 @@ impl Session {
     }
 
     /// Whether a hook an agent wrote may hear of this conversation: only of mail that agent may
-    /// see now. A hook the person wrote hears of everything; None when that couldn't be worked out.
+    /// see now. A hook the person wrote hears of everything, and one of an agent nobody knows any more
+    /// of nothing; None when that couldn't be worked out.
     async fn may_hear(&self, hook: &Hook, key: &Key) -> Option<bool> {
         let Some(by) = hook.by.as_deref() else { return Some(true) };
-        let scope = self.agents.clients.list().into_iter().find(|client| client.id == by).map(|client| client.scope).unwrap_or_default();
+        let Some(scope) = self.agents.clients.scope_of(by) else { return Some(false) };
         if scope.is_open() {
             return Some(true);
         }
@@ -1589,6 +1590,10 @@ async fn mailboxes(served: &Served, seen: &mut Seen, key: &Key, message: &str) -
 async fn found(served: &Served, seen: &mut Seen, hook: &Hook, text: &str, conversation: &str) -> Option<bool> {
     if let Some(hits) = seen.searches.get(&hook.name) {
         return Some(hits.contains(conversation));
+    }
+    // A search that means to leave a word out finds it all the same: the hook doesn't run on that.
+    if !inbox_core::search_text::left_out_words(text).is_empty() {
+        return Some(false);
     }
     let mut hits = HashSet::new();
     let mut after = None;

@@ -41,10 +41,20 @@ fn edit_of(s: &mut App, f: Field) -> &mut TextEdit {
     }
 }
 
+/// A window with no height to spare: the smallest one with large text.
+const SHORT: f32 = 480.0;
+
+/// The room under the column.
+fn page_foot(chrome: Chrome) -> f32 {
+    if chrome.height < SHORT { 8.0 } else { 24.0 }
+}
+
 /// Where the column starts: at one height in every size the first run's own window takes
 /// (`Stage::window`), and lower down in one the person made taller.
 pub fn page_top(chrome: Chrome) -> f32 {
-    (72.0 + (chrome.height - super::TALL.1) * 0.3).round().clamp(72.0, 190.0)
+    // A window this short (the smallest one with large text) keeps its room for the field.
+    let least = if chrome.height < SHORT { 32.0 } else { 72.0 };
+    (72.0 + (chrome.height - super::TALL.1) * 0.3).round().clamp(least, 190.0)
 }
 
 /// The height the other providers' form (`parts::accounts::form_on_page`) may take on the page.
@@ -76,7 +86,7 @@ pub fn page(k: &Kit, chrome: Chrome, v: &View, card: El) -> El {
         // under it, gone before the sidebar has room to come in.
         .transition(Transition::asymmetric(Transition::none(), Transition::offset(0.0, -18.0).combined(Transition::opacity())).springs(SpringPair::new(Spring::NONE, Spring::new(0.15, 0.0))))
         .children(if v.o.intro == Intro::Bare { Vec::new() } else { drift(k, chrome, width) })
-        .children((v.o.intro != Intro::Bare).then(|| col().key("onboard-room").w_full().grow(1.0).min_h(0.0).items_center().pt(top).pb(24.0).transition(Transition::none()).child(card.w(width).max_h((chrome.height - top - 24.0).max(200.0)))))
+        .children((v.o.intro != Intro::Bare).then(|| col().key("onboard-room").w_full().grow(1.0).min_h(0.0).items_center().pt(top).pb(page_foot(chrome)).transition(Transition::none()).child(card.w(width).max_h((chrome.height - top - page_foot(chrome)).max(200.0)))))
         .child(band.absolute(0.0, 0.0).transition(Transition::none()))
 }
 
@@ -132,7 +142,7 @@ pub fn address_line(k: &Kit, v: &View, change: bool) -> El {
 pub fn name(k: &Kit, words: &str) -> El {
     let i = theme::ink(k.dark);
     // Its letters arrive one after another (the intro's first beat), as one heading to VoiceOver.
-    let letters = words.chars().enumerate().map(|(n, c)| text(c.to_string()).key(format!("onboard-name-{n}")).font(DISPLAY).color(i.text).a11y_hidden().transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()).springs(SpringPair::new(Spring::new(0.5, 0.0), Spring::NONE))).enter_delay(0.06 * n as f32));
+    let letters = words.chars().enumerate().map(|(n, c)| text(c.to_string()).key(format!("onboard-name-{n}")).font(DISPLAY).color(i.text).a11y_hidden().transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()).springs(SpringPair::new(Spring::new(0.5, 0.0), Spring::NONE))).enter_delay(wait(0.06 * n as f32)));
     row().key("onboard-name").w_full().px(PAD).pb(10.0).role("heading").label(words.to_owned()).children(letters)
 }
 
@@ -327,7 +337,7 @@ pub fn progress_button(k: &Kit, key: &str, words: &str, press: Press, act: Act) 
 /// row's height never changes, so nothing moves); pressed again, it closes them.
 pub fn help_row(k: &Kit, key: &str, open: bool, options: Vec<El>) -> El {
     let i = theme::ink(k.dark);
-    let help = text_button(k, &format!("{key}-help"), super::words::HELP, ty::UI, if open { i.text } else { i.muted }, None, Act::Help);
+    let help = text_button(k, &format!("{key}-help"), super::words::HELP, ty::UI, if open { i.text } else { i.muted }, None, Act::Help).expanded(open);
     // On the column's edges like the links: Help first, its options after it, wrapping inside.
     row()
         .key(key.to_owned())
@@ -345,11 +355,19 @@ pub fn help_row(k: &Kit, key: &str, open: bool, options: Vec<El>) -> El {
 /// The first download in the inbox's band, at its end: "Downloading · 1,240 of about 18,300" in
 /// quiet figures over a thin line of how much is here (none where the size isn't known yet). Its
 /// time left is its tooltip. It fades away when the download is done (the band stops drawing it).
-pub fn backfill(k: &Kit, b: super::Sync) -> El {
+/// The tabs come first: with less than its `room` it says only how far it is ("7%"), with a
+/// download's arrow before it, since a figure alone doesn't say of what.
+pub fn backfill(k: &Kit, b: super::Sync, room: f32) -> El {
     let i = theme::ink(k.dark);
     let grouped = crate::mail::dir::grouped;
     let all = b.of_about.map(grouped);
     let words = super::words::downloading(&grouped(b.messages), all.as_deref());
+    let whole = rune::text::measure(&words, &[], ty::META, None).0 + 10.0 <= room;
+    let shown = match b.of_about.filter(|a| *a > 0) {
+        _ if whole => words.clone(),
+        Some(all) => format!("{}%", (b.messages * 100 / all).min(99)),
+        None => "Downloading…".to_owned(),
+    };
     // The line hangs 5 points under the words; the same room over them keeps the words centred on
     // the band's line, with the count and the pills.
     let hang = if b.of_about.is_some_and(|a| a > 0) { 7.0 } else { 0.0 };
@@ -362,8 +380,15 @@ pub fn backfill(k: &Kit, b: super::Sync) -> El {
         .label(words.clone())
         // After the inbox has landed, when it comes with it.
         .transition(rune::Transition::opacity().springs(SpringPair::new(Spring::new(0.4, 0.0), Spring::new(0.3, 0.0))))
-        .enter_delay(0.55)
-        .child(text(words).font(ty::META).color(i.muted).a11y_hidden());
+        .enter_delay(wait(0.55))
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .a11y_hidden()
+                .children((!whole).then(|| icon(&crate::mail::receipts_view::EXPORT_CSV_ICON, 12.0).color(i.muted)))
+                .child(text(shown).font(ty::META).color(i.muted)),
+        );
     if let Some(all) = b.of_about.filter(|a| *a > 0) {
         let f = (b.messages as f32 / all as f32).clamp(0.0, 1.0);
         line = line.child(
@@ -378,9 +403,12 @@ pub fn backfill(k: &Kit, b: super::Sync) -> El {
                 .child(el().grow((1.0 - f).max(0.0)).h(2.0)),
         );
     }
-    match b.eta_secs {
-        Some(secs) => line.help(super::words::left(&crate::mail::dir::eta_short(secs))),
-        None => line,
+    let left = b.eta_secs.map(|secs| super::words::left(&crate::mail::dir::eta_short(secs)));
+    match (left, whole) {
+        (Some(left), true) => line.help(left),
+        (Some(left), false) => line.help(crate::parts::tooltip::rows([words, left])),
+        (None, false) => line.help(words),
+        (None, true) => line,
     }
 }
 
@@ -469,7 +497,11 @@ pub fn field_logo(k: &Kit, v: &View) -> El {
 /// a problem (Continue's failure) in the danger colour.
 pub fn help_line(k: &Kit, words: Option<String>, problem: bool) -> El {
     let i = theme::ink(k.dark);
-    crate::parts::reveal::line("onboard-help", words, ty::UI, if problem { k.c.danger.fg } else { i.muted }, 19.0, PAD).mt(-4.0).mb(8.0)
+    // What went wrong is read whole, on as many lines as it takes.
+    if problem && let Some(words) = &words {
+        return row().key("onboard-help").w_full().min_h(19.0).px(PAD).child(text(words.clone()).font(ty::UI).color(k.c.danger.fg).wrap().w_full()).role("alert").mt(-4.0).mb(8.0);
+    }
+    crate::parts::reveal::line("onboard-help", words, ty::UI, if problem { k.c.danger.fg } else { i.muted }, 19.0, PAD).role(if problem { "alert" } else { "status" }).mt(-4.0).mb(8.0)
 }
 
 /// The demo mail's words for the band's end: "Demo mail" and Add your mail.
@@ -492,11 +524,17 @@ pub fn rise(order: u8) -> Transition {
 
 /// When a part arrives (`rise`): after the welcome's name has begun, top to bottom.
 pub fn stagger(order: u8) -> f32 {
-    0.12 + 0.06 * f32::from(order)
+    wait(0.12 + 0.06 * f32::from(order))
 }
 
-/// A page's second choice, under its button: as wide, in the chip's quiet fill (round 3: "Bring
-/// your own client and secret" under "Make an app password").
+/// A part's wait before it comes in: none with Reduce Motion, where nothing travels and a wait
+/// would only hold the words back (Rune drops the travel, not the wait).
+fn wait(seconds: f32) -> f32 {
+    if crate::shell::turn::reduced() { 0.0 } else { seconds }
+}
+
+/// A page's second choice, under its button: as wide, in the chip's quiet fill (round 3: "Advanced:
+/// use your own Google client" under "Make an app password").
 pub fn secondary(k: &Kit, key: &str, label: &str, act: Act) -> El {
     let i = theme::ink(k.dark);
     let b = row()
@@ -556,6 +594,7 @@ pub fn drop_zone(k: &Kit, key: &str, client: Option<&str>) -> El {
             .child(text_button(k, &format!("{key}-choose"), super::words::CHOOSE_FILE, ty::UI_MEDIUM, i.accent, None, Act::ChooseClientFile).role("link")),
         Some(id) => col()
             .key(format!("{key}-added"))
+            .role("status")
             .gap(4.0)
             .items_center()
             .transition(Transition::opacity().springs(SpringPair::new(crate::parts::reveal::REVEAL, Spring::NONE)))
@@ -628,5 +667,5 @@ fn drift(k: &Kit, chrome: Chrome, column: f32) -> Vec<El> {
     out.push(el().key("onboard-drift-top").absolute(0.0, 0.0).w_full().h(BAND).fill(i.page).a11y_hidden());
     out.push(el().key("onboard-drift-fade").absolute(0.0, BAND).w_full().h(48.0).gradient(i.page, i.page.alpha(0.0)).a11y_hidden());
     // The whole background fades in at launch, after the name has begun to arrive.
-    vec![col().key("onboard-drift").absolute(0.0, 0.0).w_full().h_full().a11y_hidden().transition(Transition::opacity().springs(SpringPair::new(Spring::new(1.2, 0.0), Spring::NONE))).enter_delay(0.3).children(out)]
+    vec![col().key("onboard-drift").absolute(0.0, 0.0).w_full().h_full().a11y_hidden().transition(Transition::opacity().springs(SpringPair::new(Spring::new(1.2, 0.0), Spring::NONE))).enter_delay(wait(0.3)).children(out)]
 }

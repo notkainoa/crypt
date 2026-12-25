@@ -76,6 +76,8 @@ pub const CUSTOMIZABLE_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "watch", label: "Watch / Stop watching", category: "Actions" },
     CommandSpec { id: "remind", label: "Remind me (Snooze)", category: "Actions" },
     CommandSpec { id: "mute", label: "Mute conversation", category: "Actions" },
+    CommandSpec { id: "row_action", label: "Press the button of the row you moved to", category: "Actions" },
+    CommandSpec { id: "not_needed", label: "Doesn't need me", category: "Actions" },
     CommandSpec { id: "label", label: "Label", category: "Actions" },
     CommandSpec { id: "move", label: "Move to folder", category: "Actions" },
     CommandSpec { id: "remove_label", label: "Remove current label", category: "Actions" },
@@ -132,6 +134,9 @@ pub fn preset_defaults(preset: KeymapPreset, id: &str) -> &'static [&'static str
         (KeymapPreset::Crypt, "remind") => &["h", "b"],
         (KeymapPreset::Gmail, "mute") => &["m"],
         (_, "mute") => &["shift+m"],
+        // Enter opens it; with Shift, it does what its button says.
+        (_, "row_action") => &["shift+enter"],
+        (_, "not_needed") => &["-"],
         (_, "label") => &["l"],
         (_, "move") => &["v"],
         (_, "remove_label") => &["y"],

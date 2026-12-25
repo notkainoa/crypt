@@ -9,7 +9,10 @@
 mod ahead_tests;
 #[cfg(test)]
 mod first_inbox_tests;
+#[cfg(test)]
+mod found_tests;
 pub mod find;
+mod found_news;
 pub mod commands;
 pub mod dir;
 pub mod machine;
@@ -29,6 +32,8 @@ mod reader_wait_tests;
 mod followup;
 pub mod quiet;
 pub mod know;
+pub mod promises;
+pub mod between;
 pub mod natural;
 mod chips;
 mod snippets;
@@ -40,11 +45,14 @@ pub mod splitview;
 pub use inbox_engine::ai::glance;
 pub mod smart;
 pub mod signin;
+pub mod stopped;
 pub mod trackers;
 pub mod links;
 pub mod browse;
 pub mod unsub;
 pub mod clean;
+pub mod fold;
+pub mod reading;
 pub mod screen;
 pub mod suggest;
 pub mod faces;
@@ -54,7 +62,7 @@ pub mod ai_ergonomics;
 pub mod chat_citations;
 pub mod command_registry;
 pub mod do_now;
-pub mod newsletters;
+mod everything;
 pub mod receipts_view;
 pub mod unified_chat;
 
@@ -70,8 +78,13 @@ use inbox_api::{Answer, ContentState, FailureKind, MailAction, MailReceipt, Coun
 use self::commands::Command;
 use self::dir::{Dir, Rights};
 
+/// After "Marked done", in a place that keeps what is done listed (`Mail::stays_words`).
+const STAYS: &str = " · it stays here";
+const THEY_STAY: &str = " · they stay here";
 /// Seconds the undo notice stays.
 pub const NOTICE_SECS: f64 = 5.0;
+/// What typed words changed: this long, and until the person does anything after that.
+pub const TYPED_SECS: f64 = 10.0;
 /// Minimum full window viewport width (pt) at which the docked left navigation sidebar remains
 /// docked beside Mail (`260pt` sidebar + `440pt` mail column). Below this width, the docked left
 /// sidebar auto-tucks transiently (`left_hidden_by_width`) without mutating the user's persisted
@@ -111,6 +124,14 @@ const PUBLISH_BATCH: usize = 600;
 /// Rows held beyond the view on either side before they're let go (scale): wide enough to hold
 /// `SCROLL_AHEAD` plus incoming pages without evicting rows just fetched.
 const KEEP: usize = 900;
+/// A press this soon after the list was read again is for the row that was there before: about as
+/// long as it takes to see that it changed and stop a press already meant.
+const JUST_LANDED: f64 = 1.0;
+/// An Undo this soon after a Done or Delete finds the next conversation only just opened by it.
+const WENT_ON_SECS: f64 = 10.0;
+/// How long a change waits to be shown while the pointer is on one of the list's rows, from its
+/// last move, and at most from when it came. "1 new" says it is there.
+const HAND_RESTS: f64 = 10.0;
 /// Reloads for changes during a sync come at most this often (the engine's ask).
 const RELOAD_GAP: f64 = 0.5;
 /// How long an empty list gathers a first download's first rows before it reads them (first_gather),
@@ -121,6 +142,8 @@ const FIRST_GATHER: f64 = 1.5;
 /// FIRST_QUIET, or FIRST_SETTLE after the download (triage may go on for minutes).
 const FIRST_QUIET: f64 = 1.5;
 const FIRST_SETTLE: f64 = 6.0;
+/// How long after a read that failed an empty inbox that is still waiting for its mail is read again.
+const FIRST_AGAIN: f64 = 2.0;
 /// A download that's over, its mail still being filed: the revision last read, when it will have
 /// been quiet long enough, and when the wait is over whatever happens.
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +192,8 @@ pub enum Focus {
 pub enum Item {
     Thread(Key),
     Stack(&'static str),
+    /// A sender's row (mail/fold.rs), by `SenderFold::id`.
+    Sender(String),
     More(&'static str),
 }
 
@@ -194,14 +219,15 @@ pub enum Overlay {
     /// `stale`: the count was asked while changes to this label were still on their way (the
     /// engine counts what's stored), so it isn't said; asked again once they're done.
     DeleteLabel { account: String, label: String, name: String, impact: Option<(usize, usize, usize)>, stale: bool },
+    /// "Move all 200 from Parcelpath to Trash?": the ones it counted, and what of theirs stays
+    /// (mail/fold.rs `ASKS_OVER`).
+    DeleteSender { id: String, name: String, keys: Vec<Key>, left: Vec<String> },
     /// The rule sheet (`rules::Sheet`), from Settings (Escape goes back there) or the command menu.
     Rule { from_settings: bool },
     /// The keyboard shortcuts sheet (?), read from the commands table.
     Shortcuts,
     /// Receipts & Records: Export & Spend Summary modal.
     ReceiptsExport,
-    /// Newsletters: Subscriptions & smart Clean up modal.
-    NewslettersCleanup,
 }
 
 /// A Gmail label change for the engine (round 5), run by the app.
@@ -341,8 +367,10 @@ pub enum NoticeKind {
     Moved,
     /// A label added or taken off.
     Labeled,
-    /// A message on its way, or a draft kept.
+    /// A message on its way.
     Sent,
+    /// What was being written is kept.
+    Kept,
     /// Something didn't happen.
     Failed,
     /// Z took something back.
@@ -396,22 +424,39 @@ pub enum UndoRef {
     /// No undo: the notice's button goes on to this conversation (the open one left the
     /// mailbox elsewhere).
     GoOn(Item),
+    /// The last this many changes, all of a run of keys that read as words (app/typing.rs).
+    Run(usize),
+    /// No undo: a new message put away with words in it (its id): the notice's button opens it again.
+    Reopen(String),
+    /// A sender unfolded for good: Undo folds them again (mail/fold.rs).
+    Unfold(String),
     /// A label made, renamed or deleted: the engine's UndoLabel id.
     Label(i64),
     /// One of the person's own splits removed: Undo puts it back (mail/splits.rs).
     Split(u64),
+    /// A note cleared from someone's page: Undo has it back (mail/promises.rs).
+    Promise(u64),
     /// No undo: the notice's button tries the account (its id) again.
     Retry(String),
     /// No undo: the notice's button signs the account (its id) in again.
     SignIn(String),
     /// No undo: after a manual Aplos bucket/section move, offers 1-click "Always file [Sender] here".
     AlwaysFile {
+        /// The move it follows, which Undo takes back (`Filed`).
+        filing: u64,
         key: Key,
         bucket: Option<inbox_api::SidebarBucket>,
         section: Option<inbox_api::HomeSection>,
         sender: String,
         label: String,
+        /// How many more of theirs are in the list it left, which the rule takes with it.
+        more: usize,
+        /// Part of that list isn't loaded, so there may be others, which stay.
+        rest: bool,
     },
+    /// Mail the person filed, one conversation or a sender's for good and what went with it: Undo
+    /// puts all of it back (app/triage_actions.rs `take_back_filing`, by this number).
+    Filed(u64),
 }
 
 /// A mail action the session can still take back: Z undoes the newest first, whichever
@@ -496,6 +541,8 @@ pub enum ComposeAct {
     /// Send, then archive the conversation it answers.
     SendDone,
     Open { mode: crate::compose::Mode, thread: Option<Key> },
+    /// A kept draft of this conversation, by its id (a row of Drafts).
+    OpenKept { id: String, thread: Key },
     /// Leave it, saved.
     Close,
     Send,
@@ -568,6 +615,8 @@ pub enum Effect {
     DownloadAnyway(bool),
     /// The account about to be removed isn't.
     KeepAccount,
+    /// What the person filed goes back (`UndoRef::Filed`).
+    TakeBackFiling(u64),
     /// A label change for the engine (create, rename, delete, its impact, undo).
     Label(LabelAct),
     /// The frame's own state changed (the sidebar shown or hidden): keep it with the panes.
@@ -613,6 +662,10 @@ pub enum Effect {
     /// An unsubscribe message went to the engine's sending: the composer follows it (its
     /// notice, Undo).
     FollowOutgoing(i64),
+    /// An invitation's answer goes to the engine (its message and the mail's title): kept until
+    /// its outcome is said, so the next start can say it if this run doesn't.
+    AnswerAsked { key: Key, message: String, subject: String },
+    AnswerHeard(String),
     /// Hand this fetched attachment to the system's app for it (a copy under its own name).
     OpenFile { path: std::path::PathBuf, name: String, detected: Option<String> },
     /// Quick Look over a message's files that are on this computer, in their order (each its
@@ -687,8 +740,12 @@ pub enum Event {
     Delete,
     ToggleStar,
     ToggleRead,
+    /// The last this many changes, taken back at once (`UndoRef::Run`).
+    UndoRun(usize),
     Undo,
     DismissNotice,
+    /// Later in the sidebar with nothing in it: it has no list to go to, so it says what it's for.
+    LaterIsEmpty,
     /// The pointer came onto the notice (true) or left it: its time stands still meanwhile.
     NoticeHover(bool),
     /// The keys came to the notice's button (true) or left it: its time stands still meanwhile.
@@ -716,6 +773,9 @@ pub enum Event {
     SetOpenMotion(inbox_core::settings::OpenMotion),
     /// Settings › Appearance › Layout & motion: minimize slide, fold, and fade transitions.
     SetReduceMotion(bool),
+    /// Settings › General › Notifications: scheduled quiet hours (silences alerts and summarizes
+    /// unread inbox mail when quiet hours end).
+    SetQuietHours(inbox_core::QuietHours),
     /// Settings › Appearance › View: Zen or Split; the key and the band's button switch between
     /// them (mail/splitview.rs).
     SetViewLayout(inbox_core::settings::ViewLayout),
@@ -789,6 +849,9 @@ pub enum Event {
     CommandRun,
     CommandPick(usize),
     OpenReply,
+    /// Reply to whoever wrote last, wherever the keys are: the button under the open mail, which names
+    /// them, and the answers suggested beside it.
+    ReplyNewest,
     CloseReply,
     ToggleMessage(String),
     /// Fold an open message to its line (even the newest or an unread one), or open a folded one
@@ -834,6 +897,12 @@ pub enum Event {
     SwitcherRun,
     SwitcherPick(usize),
     ToggleStack(&'static str),
+    /// A sender's row: open it, or act on all of theirs (mail/fold.rs).
+    Sender(String, fold::Act),
+    /// Low-priority mail folded by sender, or every conversation a row.
+    FoldSenders(bool),
+    /// A sender the person unfolded for good, folded again.
+    FoldAgain(String),
     ToggleStarOf(Key),
     ToggleReadOf(Key),
     /// Fetch a message's text again after it failed.
@@ -1018,6 +1087,8 @@ pub enum Event {
     FindWith(String),
     /// Search's next page, as the person nears the end of the results.
     FindMore,
+    /// The rows of the results on screen, from one and up to another.
+    FindSeen(usize, usize),
     /// The keys from the search field into the results (Down, Tab), or back (Up from the
     /// first result, "/").
     FindToResults,
@@ -1043,6 +1114,9 @@ pub enum Event {
     ShowRun(String),
     /// Reply, reply all or forward this message rather than the newest.
     ReplyTo(String, crate::compose::Mode),
+    /// Carry on writing a draft of the account's that lies in the open conversation (its message),
+    /// with everything it has; `had_text`: it shows some words.
+    ContinueDraft { entry: String, had_text: bool },
     /// Show this HTML message as plain text, or formatted again.
     TogglePlainOf(String),
     /// Open this message's HTML in the browser.
@@ -1060,6 +1134,8 @@ pub enum Event {
     Unblock(String),
     /// Knowing the mail (know.rs): a question asked in the command menu.
     Know(know::KnowEvent),
+    /// What the person wrote they'd do, on someone's page: open it, or clear it (mail/promises.rs).
+    Promise(promises::Act),
     /// Draft with OpenCode (write.rs): ⌘J, and the change line's own keys.
     Write(crate::write::Act),
     /// Reply with the open conversation's nth reply chip (chips.rs): 1, 2, 3 or a press.
@@ -1093,6 +1169,8 @@ pub enum Event {
     UnsubscribePage(String),
     /// Cleanup's own (`clean`).
     Clean(clean::Act),
+    /// Newsletters by what the person opens (mail/reading.rs).
+    Reading(reading::Act),
     /// The screener's own (`screen`).
     Screen(screen::Act),
     /// On-device adaptive triage suggestions (`suggest`).
@@ -1117,6 +1195,10 @@ pub enum Event {
     ToggleAiChat,
     /// Execute a suggested AI action pill on a conversation (row or reader).
     RunAiAction { key: Key, action: inbox_api::SuggestedAction },
+    /// The same from a row's own button, where any question about it opens.
+    RunRowAction { key: Key, action: inbox_api::SuggestedAction },
+    /// "Got it" on the line that says mail was sorted again.
+    SortedAgainRead,
     /// Dismiss a suggested AI action pill on a conversation.
     DismissAiAction { key: Key, action_id: String },
     /// Re-triage one specific conversation (single-flight guarded in `App::send`).
@@ -1130,6 +1212,11 @@ pub enum Event {
         section: Option<inbox_api::HomeSection>,
         label: String,
     },
+    /// The tab with the first mail that carries a scam warning, and the cursor on that row: in a
+    /// long list the warning would be out of sight.
+    ShowUnusual,
+    /// It doesn't need the person: out of Needs you, with Undo and the sender's rule on offer.
+    NotNeeded(Key),
     /// Save a permanent sender routing rule (`remember_sender: true`) after a manual Aplos move.
     AlwaysFileSender {
         key: Key,
@@ -1143,8 +1230,6 @@ pub enum Event {
     OpenReceiptsExport,
     /// Toggle collapse state for a calendar-month group in Receipts & Records.
     ReceiptsToggleMonth(receipts_view::YearMonth),
-    /// Open the Newsletters Subscriptions / Clean up modal.
-    OpenNewslettersCleanup,
 }
 
 /// What the reader's attachment events need of a file.
@@ -1176,8 +1261,8 @@ pub enum Req {
     Open { key: Key, query: ViewQuery, revision: u64 },
     Hydrate { key: Key, message: String },
     Body { key: Key, message: String },
-    /// The latest conversations with a person (the right column): from them, or to them.
-    Person { address: String, to: bool },
+    /// The latest mail from whoever the command menu's words name.
+    Named { words: String },
     Act { id: u64, target: Target, query: ViewQuery, revision: u64, edit: Edit, mail: Option<(String, MailAction)>, until: Option<i64> },
     Undo { op: i64, mail: bool },
     /// "Go to date…": the list read from a day (ViewQuery.after "date:…"), where it lands.
@@ -1198,6 +1283,8 @@ pub enum Req {
     Summary { op: i64, parts: bool },
     /// A page of mail search: the words, the scope ("@live" for everywhere), where it starts.
     SearchMail { text: String, scope: String, after: Option<String> },
+    /// The rows of a search's results again, as they are now.
+    FoundRows { keys: Vec<Key> },
     /// The person closed the conversation: the engine stops fetching it ahead.
     CloseReader,
     /// The scope on screen for an account, which the engine fetches ahead from.
@@ -1221,7 +1308,7 @@ pub enum Req {
     /// Round 19: the invitations message carries (the engine reads its original bytes).
     Invitation { key: Key, message: String },
     /// Round 19: answer one (an iMIP REPLY through the normal send: held, with Undo).
-    RespondInvitation { key: Key, message: String, uid: String, answer: invite::Partstat },
+    RespondInvitation { key: Key, message: String, uid: String, instance: String, answer: invite::Partstat },
     AllowImages { sender: String, account: Option<String> },
     ForbidImages { sender: String },
     SetAutoImages(bool),
@@ -1237,6 +1324,8 @@ pub enum Req {
     Files(browse::Ask),
     /// Cleanup's groups (`clean`).
     SenderGroups,
+    /// What the person reads of each newsletter.
+    NewsletterReading,
     /// Cleanup's keep, and taking it back; the screener's yes and no.
     SenderChoice { account: String, sender: String, choice: Option<inbox_api::SenderChoiceKind> },
     /// The screener: how it stands, and on or off (`screen`).
@@ -1345,6 +1434,7 @@ pub fn row_item(r: &Row) -> Option<Item> {
     match r {
         Row::Thread(s) | Row::Member { row: s, .. } => Some(Item::Thread(s.key.clone())),
         Row::Stack(s) => Some(Item::Stack(s.id)),
+        Row::Sender(s) => Some(Item::Sender(s.id.clone())),
         Row::More { section, .. } => Some(Item::More(section)),
         Row::Heading { .. } => None,
     }
@@ -1361,6 +1451,7 @@ pub fn item_key(item: &Item) -> String {
     match item {
         Item::Thread(k) => key_str(k),
         Item::Stack(id) => format!("stack:{id}"),
+        Item::Sender(id) => format!("sender:{id}"),
         Item::More(id) => format!("more:{id}"),
     }
 }
@@ -1393,6 +1484,8 @@ pub struct List {
     /// A bulk action under way: the conversations it takes out, removed together at its end
     /// (one pass, not one per row).
     batch: Option<std::collections::HashSet<Key>>,
+    /// The same action's reads (unread or not), for the senders' rows they're behind.
+    batch_reads: HashMap<Key, bool>,
     /// How many rows the engine's list has: what a page is checked against.
     engine_rows: usize,
     /// Net change in local heading rows relative to the engine's list (e.g. `+1` when `Do now` is
@@ -1427,6 +1520,12 @@ pub struct List {
     /// place) and what they were. Undo puts one back at once, before the engine's list has it
     /// (acceptance S3).
     taken: HashMap<Key, Taken>,
+    /// Conversations taken out from behind a sender's row, and senders' rows that went with their
+    /// last one (mail/fold.rs), for Undo as `taken` is.
+    fold_taken: HashMap<Key, fold::FoldTaken>,
+    fold_rows: HashMap<String, fold::FoldRow>,
+    /// Conversations read or unread here before their row was, already in `gone` (unread or not).
+    read_early: HashMap<Key, bool>,
 }
 
 /// A bulk action's changes still unanswered: what it said, how many conversations, the changes
@@ -1514,6 +1613,7 @@ impl List {
             version: 0,
             index: HashMap::new(),
             batch: None,
+            batch_reads: HashMap::new(),
             engine_rows: total,
             heading_delta: 0,
             removed: std::collections::HashSet::new(),
@@ -1526,6 +1626,9 @@ impl List {
             kept_headings: HashMap::new(),
             aired: Default::default(),
             taken: HashMap::new(),
+            fold_taken: HashMap::new(),
+            fold_rows: HashMap::new(),
+            read_early: HashMap::new(),
         };
         l.held.truncate(total - l.lo);
         l.reindex();
@@ -1538,6 +1641,22 @@ impl List {
         self.total = self.total.saturating_add_signed(by).max(self.end());
         self.engine_rows = self.engine_rows.saturating_add_signed(by);
         self.count.total = self.count.total.saturating_add_signed(by);
+    }
+
+    /// Whether it would draw just as `other`, which is on screen: the same rows held at the same
+    /// places, all of them published, and the same counts, tabs and sections.
+    fn shows_as(&self, other: &List) -> bool {
+        (self.lo, self.total, self.published_end, self.base, self.active_tab) == (other.lo, other.total, other.published_end, other.base, other.active_tab)
+            && self.count == other.count
+            && self.gone == other.gone
+            && self.removed == other.removed
+            && self.title == other.title
+            && self.sections == other.sections
+            && self.tabs == other.tabs
+            && self.kept_headings == other.kept_headings
+            && self.aired == other.aired
+            && self.vkeys == other.vkeys
+            && self.held == other.held
     }
 
     /// The rows the place has, headings included.
@@ -1616,6 +1735,10 @@ impl List {
     /// Takes out every row the batch removed, in one pass.
     fn end_batch(&mut self) {
         let Some(gone) = self.batch.take() else { return };
+        let reads = std::mem::take(&mut self.batch_reads);
+        if !reads.is_empty() {
+            self.fold_mark(&reads);
+        }
         if gone.is_empty() {
             return;
         }
@@ -1659,10 +1782,18 @@ impl List {
         let n = before - self.held.len();
         self.total -= n;
         // Only what was held counts as taken out here (an evicted pick wasn't).
-        self.gone.0 += taken.len() as isize;
-        self.gone.1 += taken.iter().filter(|t| t.1).count() as isize;
-        self.removed.extend(taken.into_iter().map(|t| t.0));
+        for (k, unread) in &taken {
+            if !self.fold_counted(k) {
+                self.gone.0 += 1;
+                self.gone.1 += isize::from(*unread);
+            }
+        }
+        let rows: std::collections::HashSet<Key> = taken.into_iter().map(|t| t.0).collect();
+        self.removed.extend(rows.iter().cloned());
         self.reindex();
+        if self.fold_take(&gone, &rows) {
+            self.reindex();
+        }
     }
 
     /// Puts a page's rows at row `start`: after the held ones, before them, over them, or, away
@@ -1689,7 +1820,11 @@ impl List {
                     }
                 }
             }
-            let mut ord = self.ordinals.iter().rev().copied().find(|&x| x > 0).unwrap_or_else(|| self.base.unwrap_or(0));
+            let mut ord = if self.folding() {
+                self.base.unwrap_or(0) + self.held[..old_len.min(self.held.len())].iter().map(Self::stands_for).sum::<u32>()
+            } else {
+                self.ordinals.iter().rev().copied().find(|&x| x > 0).unwrap_or_else(|| self.base.unwrap_or(0))
+            };
             let added = self.held.len().saturating_sub(old_len);
             self.vkeys.reserve(added);
             self.ordinals.reserve(added);
@@ -1702,6 +1837,7 @@ impl List {
                     ord += 1;
                     self.ordinals.push(ord);
                 } else {
+                    ord += Self::stands_for(&self.held[j]);
                     self.ordinals.push(0);
                 }
             }
@@ -1714,7 +1850,7 @@ impl List {
             self.held.splice(0..0, rows);
             self.lo = start;
             if let Some(b) = &mut self.base {
-                let threads = self.held[..n].iter().filter(|r| matches!(r, Row::Thread(_) | Row::Member { .. })).count() as u32;
+                let threads = self.held[..n].iter().map(Self::stands_for).sum::<u32>();
                 *b = b.saturating_sub(threads);
             }
             if self.lo == 0 {
@@ -1755,7 +1891,7 @@ impl List {
             if lo > self.lo {
                 let gone = lo - self.lo;
                 if let Some(b) = &mut self.base {
-                    *b += self.held[..gone].iter().filter(|r| matches!(r, Row::Thread(_) | Row::Member { .. })).count() as u32;
+                    *b += self.held[..gone].iter().map(Self::stands_for).sum::<u32>();
                 }
                 self.held.drain(..gone);
                 self.lo = lo;
@@ -1773,8 +1909,8 @@ impl List {
             let gone = lo - self.lo;
             let mut threads = 0u32;
             for (j, r) in self.held[..gone].iter().enumerate() {
+                threads += Self::stands_for(r);
                 if let Row::Thread(s) | Row::Member { row: s, .. } = r {
-                    threads += 1;
                     if self.index.get(&s.key) == Some(&(self.lo + j)) {
                         self.index.remove(&s.key);
                     }
@@ -1865,6 +2001,7 @@ impl List {
                 n += 1;
                 self.ordinals.push(n);
             } else {
+                n += Self::stands_for(r);
                 self.ordinals.push(0);
             }
         }
@@ -1909,6 +2046,9 @@ impl List {
         let dropped_total = before - cleaned.len();
         self.held = cleaned;
         self.total = self.total.saturating_sub(dropped_total);
+        // The engine's list still has them: the next page starts that much further on in it (its
+        // last row came twice).
+        self.heading_delta -= dropped_total as isize;
         self.count.total = self.count.total.saturating_sub(removed_threads);
         self.count.unread = self.count.unread.saturating_sub(removed_unread);
         self.reindex();
@@ -1926,6 +2066,24 @@ impl List {
             Some(Row::Thread(s) | Row::Member { row: s, .. }) => Some(s),
             _ => None,
         }
+    }
+
+    /// Whether `new`, the same list read later, has unread mail in this conversation that this one
+    /// doesn't show. (Behind a closed sender's row only its unread mark is known.)
+    fn grown(&self, new: &List, key: &Key) -> bool {
+        if let (Some(was), Some(is)) = (self.summary(key), new.summary(key)) {
+            return is.facts.unread && is.facts.messages > was.facts.messages && is.facts.date >= was.facts.date;
+        }
+        let unread = |l: &List| l.held.iter().find_map(|r| if let Row::Sender(s) = r { s.members.iter().find(|m| m.key == *key).map(|m| m.unread) } else { None });
+        unread(self) == Some(false) && unread(new) == Some(true)
+    }
+    fn grown_in(&self, new: &List) -> std::collections::HashSet<Key> {
+        let rows = self.held.iter().flat_map(|r| match r {
+            Row::Thread(t) | Row::Member { row: t, .. } => vec![&t.key],
+            Row::Sender(s) => s.members.iter().map(|m| &m.key).collect(),
+            _ => vec![],
+        });
+        rows.filter(|k| self.grown(new, k)).cloned().collect()
     }
 
     fn summary_mut(&mut self, key: &Key) -> Option<&mut Summary> {
@@ -1961,45 +2119,85 @@ impl List {
             batch.insert(k.clone());
             return;
         }
-        if let Some(i) = self.position(item) {
-            let j = i - self.lo;
-            // The first row under a heading: the heading keeps its key, and so its place.
-            if j > 0
-                && let Row::Heading { label, .. } = &self.held[j - 1]
-                && let Some(under) = self.held.get(j + 1).map(row_key)
-            {
-                self.kept_headings.insert(under, (self.vkeys[j - 1].clone(), label.clone()));
-            }
-            // The only row under the list's first heading: the heading after it keeps its air.
-            if self.lo == 0 && j == 1 && matches!(self.held[0], Row::Heading { .. }) && matches!(self.held.get(2), Some(Row::Heading { .. })) {
-                self.aired.insert(self.vkeys[2].clone());
-            }
-            // The last row under its heading: the heading goes with it, and comes back with it.
-            let bare = j > 0 && matches!(self.held[j - 1], Row::Heading { .. }) && self.held.get(j + 1).map_or(self.end() == self.total, |r| matches!(r, Row::Heading { .. }));
-            let heading = bare.then(|| self.held[j - 1].clone());
-            let row = self.held.remove(j);
+        let mut rows = std::collections::HashSet::new();
+        let at = self.position(item);
+        if let Some(i) = at {
+            let taken = self.take_row(i - self.lo);
             self.total -= 1;
             if let Item::Thread(k) = item {
-                self.gone.0 += 1;
-                self.gone.1 += isize::from(matches!(&row, Row::Thread(s) | Row::Member { row: s, .. } if s.facts.unread));
+                if !self.fold_counted(k) {
+                    self.gone.0 += 1;
+                    self.gone.1 += isize::from(matches!(&taken.row, Row::Thread(s) | Row::Member { row: s, .. } if s.facts.unread));
+                }
                 self.removed.insert(k.clone());
-                let (before, across) = row_after(&self.held, j);
-                self.taken.insert(k.clone(), Taken { at: i, before, across, row, heading });
+                self.taken.insert(k.clone(), taken);
+                rows.insert(k.clone());
             }
             self.reindex();
         }
+        // It leaves its sender's row too, open or closed.
+        let folded = match item {
+            Item::Thread(k) if self.folding() => self.fold_take(&std::collections::HashSet::from([k.clone()]), &rows),
+            _ => false,
+        };
+        if folded {
+            self.reindex();
+        }
+    }
+
+    /// Takes held row `j` out, with what Undo needs to put it back. The caller counts it gone and
+    /// reindexes.
+    fn take_row(&mut self, j: usize) -> Taken {
+        // The first row under a heading: the heading keeps its key, and so its place.
+        if j > 0
+            && let Row::Heading { label, .. } = &self.held[j - 1]
+            && let Some(under) = self.held.get(j + 1).map(row_key)
+        {
+            self.kept_headings.insert(under, (self.vkeys[j - 1].clone(), label.clone()));
+        }
+        // The only row under the list's first heading: the heading after it keeps its air.
+        if self.lo == 0 && j == 1 && matches!(self.held[0], Row::Heading { .. }) && matches!(self.held.get(2), Some(Row::Heading { .. })) {
+            self.aired.insert(self.vkeys[2].clone());
+        }
+        // The last row under its heading: the heading goes with it, and comes back with it.
+        let bare = j > 0 && matches!(self.held[j - 1], Row::Heading { .. }) && self.held.get(j + 1).map_or(self.end() == self.total, |r| matches!(r, Row::Heading { .. }));
+        let heading = bare.then(|| self.held[j - 1].clone());
+        let row = self.held.remove(j);
+        let (before, across) = row_after(&self.held, j);
+        Taken { at: self.lo + j, before, across, row, heading }
     }
 
     /// A row the person took out here, put back where it was (Undo, at once): over the row that
     /// was after it, or at its place: whether it was.
     fn put_back(&mut self, k: &Key, t: &Taken) -> bool {
+        if self.index.contains_key(k) {
+            return false;
+        }
+        // (Behind its sender's closed row it's no row: fold_back has put it there and counted it.)
+        if !self.as_returned(k, t).is_some_and(|t| self.restore_row(&t)) {
+            return false;
+        }
+        let unread = matches!(&t.row, Row::Thread(s) | Row::Member { row: s, .. } if s.facts.unread);
+        // It counts again at once, whether or not the engine's count has it gone yet.
+        self.removed.remove(k);
+        self.gone.0 -= 1;
+        self.gone.1 -= isize::from(unread);
+        self.taken.remove(k);
+        self.reindex();
+        true
+    }
+
+    /// A row taken out here (`take_row`) in its place again: whether there was one for it. The
+    /// caller counts it and reindexes.
+    fn restore_row(&mut self, t: &Taken) -> bool {
         // Over the row that was after it, or over that row's heading when one was between them.
         let at = t.before.as_ref().and_then(|b| self.held.iter().position(|r| row_key(r) == *b)).map(|j| if t.across && j > 0 && matches!(self.held[j - 1], Row::Heading { .. }) { j - 1 } else { j }).map(|j| self.lo + j).unwrap_or(t.at);
-        if self.index.contains_key(k) || at < self.lo || at > self.end() {
+        // The whole list is here and shorter than it was (its last day went): at its end.
+        let at = if self.end() == self.total { at.min(self.end()) } else { at };
+        if at < self.lo || at > self.end() {
             return false;
         }
         let row = t.row.clone();
-        let unread = matches!(&row, Row::Thread(s) | Row::Member { row: s, .. } if s.facts.unread);
         let mut j = at - self.lo;
         let over = if j > 0 { Some(&self.held[j - 1]) } else { None };
         // Back under its heading: the heading keeps the key it has, and so its place.
@@ -2017,12 +2215,6 @@ impl List {
         }
         self.held.insert(j, row);
         self.total += 1;
-        // It counts again at once, whether or not the engine's count has it gone yet.
-        self.removed.remove(k);
-        self.gone.0 -= 1;
-        self.gone.1 -= isize::from(unread);
-        self.taken.remove(k);
-        self.reindex();
         true
     }
 
@@ -2041,9 +2233,13 @@ impl List {
                 if let Some(s) = self.summary_mut(k) {
                     let was = s.facts.unread;
                     s.facts.unread = !v;
-                    self.gone.1 += isize::from(was) - isize::from(!v);
+                    // Counted already behind its sender's row, before this row came.
+                    if self.read_early.remove(k) != Some(!v) {
+                        self.gone.1 += isize::from(was) - isize::from(!v);
+                    }
                     self.version = self.version.wrapping_add(1);
                 }
+                self.fold_read(k, !v);
             }
             _ => {}
         }
@@ -2434,6 +2630,13 @@ fn opens_in_full(page: &ReaderPage) -> impl Iterator<Item = &ReaderMessage> {
     page.messages.iter().enumerate().filter(move |(i, m)| (page.total == n && i + 1 == n) || page.focus.as_deref() == Some(m.header.id.as_str()) || m.header.unread).map(|(_, m)| m)
 }
 
+impl Act {
+    /// What it changes: its account's own action, else the edit shown.
+    fn does(&self) -> MailAction {
+        self.mail.as_ref().map_or_else(|| edit_action(self.edit), |(_, action)| action.clone())
+    }
+}
+
 /// The demo's edit as an account's server change.
 fn edit_action(edit: Edit) -> MailAction {
     match edit {
@@ -2481,6 +2684,8 @@ pub struct Finder {
     /// How many conversations match (counted up to 1,000), and whether more than that.
     pub total: usize,
     pub more: bool,
+    /// The rows of them on screen, as the list last said (`FindSeen`).
+    seen: std::ops::Range<usize>,
     /// Where the next page starts.
     pub next: Option<String>,
     /// Messages the engine hasn't indexed yet: results may be incomplete.
@@ -2505,6 +2710,8 @@ pub struct Finder {
     before: Selection,
     /// Matches an action here took out of the results, with where they were, for Undo.
     gone: Vec<(usize, inbox_api::SearchHit)>,
+    /// Where a result was before each change made here moved it (`Mail::found_moved`), for Undo.
+    moved: Vec<(Key, Vec<String>)>,
     /// The first page's top results (kept by key: one taken out doesn't promote another).
     top: Vec<Key>,
     /// One of the person's own splits, shown in the list's place (mail/splits.rs).
@@ -2519,11 +2726,23 @@ pub struct Finder {
     /// Rows the entities take: as many as there are, or as many as there were while the words only
     /// grew, so the results hold still as typing narrows three people to one.
     pub entity_room: usize,
+    /// New mail in the results' conversations (mail/found_news.rs).
+    news: found_news::News,
 }
 
 impl Finder {
+    /// The last change of a result's place was taken back, or never happened.
+    fn unmoved(&mut self, key: &Key) {
+        if let Some(i) = self.moved.iter().rposition(|(k, _)| k == key) {
+            let (_, was) = self.moved.remove(i);
+            if let Some(h) = self.hits.iter_mut().find(|h| h.row.key == *key) {
+                h.row.mailboxes = was;
+            }
+        }
+    }
+
     fn new(query: String, before: Selection) -> Finder {
-        Finder { query, everywhere: true, hits: Vec::new(), answered: String::new(), total: 0, more: false, next: None, indexing: 0, stale: false, pick: 0, in_field: true, everywhere_answered: true, generation: 0, touched: Default::default(), hushed: None, paging: false, before, gone: Vec::new(), top: Vec::new(), split: None, entities: Vec::new(), ranked: false, entity_pick: None, entity_room: 0 }
+        Finder { query, everywhere: true, hits: Vec::new(), answered: String::new(), total: 0, more: false, seen: 0..0, next: None, indexing: 0, stale: false, pick: 0, in_field: true, everywhere_answered: true, generation: 0, touched: Default::default(), hushed: None, paging: false, before, gone: Vec::new(), moved: Vec::new(), top: Vec::new(), split: None, entities: Vec::new(), ranked: false, entity_pick: None, entity_room: 0, news: Default::default() }
     }
 }
 
@@ -2631,6 +2850,8 @@ struct Load {
 enum Landing {
     /// On this row, scrolled into view.
     On(Item),
+    /// On this conversation, scrolled into view, if it's in the list that lands; else nothing moves.
+    Seen(Key),
     /// On the selectable row at or after this index.
     At(usize),
     /// On the first selectable row.
@@ -2703,6 +2924,8 @@ struct Act {
     edit: Edit,
     /// An account's change for its server, in the scope it was made in.
     mail: Option<(String, MailAction)>,
+    /// Where a result of a search of all mail was as this was made (`Mail::found_scope`).
+    place: Option<String>,
     /// A reminder: the conversation comes back then.
     until: Option<i64>,
     /// The conversation's subject as it was when the change was made (the row may be gone).
@@ -2774,10 +2997,10 @@ pub struct Mail {
     pub unified_chat: unified_chat::UnifiedSidebarState,
     /// Aplos: anti-jump arrival hold, 3x Summary->Full learning offers, and undo toast deck.
     pub ergonomics: ai_ergonomics::AiErgonomics,
-    /// Aplos: `@bucket:newsletters` publication grouping & optimistic 1-click unsubscribe state.
-    pub newsletters: newsletters::NewsletterState,
     /// Aplos: `@bucket:records` filter chips, spend rollups, and quick-copy feedback state.
     pub receipts: receipts_view::ReceiptsState,
+    /// Its rows as last drawn (`receipts_drawn`).
+    receipts_seen: std::cell::RefCell<Option<(receipts_view::DrawnStamp, std::rc::Rc<receipts_view::Drawn>)>>,
     /// Aplos: AI chat citation grounding, 2s highlight ring timer, and prompt-injection confirmation guard.
     pub chat_grounding: chat_citations::ChatGroundingState,
     /// Dedicated text inputs for Settings › AI (never colliding with OpenCode's fields).
@@ -2789,6 +3012,9 @@ pub struct Mail {
     pub ai_personal_context: rune::TextEdit,
     /// Pending `ActionKind::Unsubscribe` action ids awaiting `UnsubscribeNow` confirmation (`message_id -> action_id`).
     pub pending_unsub_ai_action: HashMap<String, String>,
+    sorted_again_read: i64,
+    /// The row the person moved to by key, if that was the last thing done: it is what is meant.
+    moved_to: Option<Item>,
     /// The engine's image senders once it has answered (`set_image_senders`).
     image_senders: Option<Vec<String>>,
     /// Conversations currently watched by the user (always notify on new replies).
@@ -2812,6 +3038,9 @@ pub struct Mail {
     /// messages unsubscribed from here.
     /// Unsubscribe messages seen in the outbox, and whether they were being undone.
     unsub_seen: HashMap<i64, bool>,
+    /// Who each unsubscribe asked for here is from (account, address): every row of theirs follows
+    /// it (`newsletter_settled`), whichever mail it was asked in.
+    unsub_from: HashMap<String, (String, String)>,
     /// Unsubscribe and image-sender requests waiting to go to the engine.
     unsub_asks: Vec<Req>,
     /// Unsubscribing, by message, this session (the engine doesn't keep it yet).
@@ -2828,6 +3057,9 @@ pub struct Mail {
     settings: Settings,
     view: View,
     route: Route,
+    /// The account chosen in the sidebar's picker, kept while a place that spans every account is on
+    /// screen (`sidebar_account`).
+    chosen: Option<String>,
     selection: Selection,
     overlay: Overlay,
     notice: Notice,
@@ -2909,6 +3141,8 @@ pub struct Mail {
     /// A hand-picked bulk action's conversations, by op: put back in search's results, last
     /// out first, when the server refuses it.
     op_keys: HashMap<i64, Vec<Key>>,
+    /// Changes to search results on their way to a server: the results, and what was done.
+    found_ops: HashMap<i64, (Vec<Key>, MailAction)>,
     /// Ops whose other half was taken back because the server refused this one (a Gmail move's
     /// label or its taking off), and the undos sent for that, which say nothing of their own.
     halved: std::collections::HashSet<i64>,
@@ -2933,6 +3167,8 @@ pub struct Mail {
     /// Addresses the impostor guard doubted on a message read this run (lowercased), and why in
     /// a few words: offered as a recipient, they come last and say so (W7).
     doubtful: Vec<(String, String)>,
+    /// Those of them whose mail was somebody pretending, and what Send says before a message goes there.
+    pretenders: Vec<(String, String)>,
     /// HTML messages the person asked to see as plain text.
     plain: Vec<String>,
     /// HTML messages whose remote images the person asked for.
@@ -2962,6 +3198,10 @@ pub struct Mail {
     /// The last directory read failed (the store couldn't be read): the Mac's launch holds on
     /// "Checking your mail…" rather than look empty (native/launch.rs).
     dir_failed: bool,
+    /// The last answer about the accounts and places, or about the list, was one this build can't
+    /// read: said, not drawn as an empty place.
+    unread_dir: bool,
+    unread_list: bool,
     repair_now: RepairNow,
     /// Always for the conversation in the reader (`open_reader` lets go of another's): one that was
     /// left would keep the place, and a change to the one shown would go unread.
@@ -2996,13 +3236,14 @@ pub struct Mail {
     open_reads: Vec<(Key, u64)>,
     /// A search page to ask for: the words, the scope, where it starts.
     want_find: Option<(String, String, Option<String>)>,
+    found_news_busy: bool,
     find_busy: bool,
     /// The conversation closed; tell the engine.
     want_close: bool,
     /// Scopes to tell the engine are on screen, per account, and what it was last told.
     want_scopes: Vec<(String, String)>,
     scopes_sent: HashMap<String, String>,
-    /// The rows last said to be in view (RowsInView), each IMAP account's, and the list rows
+    /// The rows last said to be in view (RowsInView), each account's, and the list rows
     /// they were read from: said again once the view leaves them or they change.
     rows_sent: HashMap<String, Vec<String>>,
     rows_window: Range<usize>,
@@ -3041,10 +3282,13 @@ pub struct Mail {
     /// A whole-mailbox action waiting for the engine: the notice's words once it's recorded
     /// ("Archived 3,000"), and the verb for a failure line.
     all_done: HashMap<u64, String>,
-    /// A hand-picked subset's one action: the list revision its except list was read at. It's
-    /// sent at exactly that revision and never retried at a newer one (mail that arrived since
-    /// isn't in its except list, so it would be acted on too).
-    all_fixed: HashMap<u64, u64>,
+    /// A whole-mailbox action's list, as the person saw it (mail/everything.rs): it's sent at that
+    /// one's revision, never at a newer one, which has mail they haven't seen.
+    all_fixed: HashMap<u64, everything::Seen>,
+    /// One the engine called Stale: it goes again once the list has been read again.
+    all_again: Option<u64>,
+    /// The list everything was picked on (`pick_all`), kept up with what is read of it from its top.
+    pick_seen: Option<everything::Seen>,
     all_words: HashMap<u64, (String, &'static str)>,
     /// Changes taken from the engine's feed without reloading the list (for the scale table).
     patched: u64,
@@ -3069,6 +3313,8 @@ pub struct Mail {
     own_leaving: HashMap<Key, f64>,
     /// Every search result is being picked, page by page ("Select all 617 results").
     find_pick_all: bool,
+    /// Results let go (X) while the pages of "Select all" were still coming.
+    find_let_go: Vec<Key>,
     /// Every row of the mailbox is held for a picked subset's one action (its except list).
     hold_all: bool,
     /// (And whether nothing stays picked after it: the sidebar's Mark All as Read.)
@@ -3078,6 +3324,13 @@ pub struct Mail {
     labels: LabelFold,
     /// The Drafts list, as the engine last listed it.
     draft_rows: Vec<inbox_api::DraftRow>,
+    /// Drafts the engine hasn't made yet (a forward whose original can't be read, the service away): only
+    /// the app has them, so it puts them among the others, dated when it first had them so.
+    waiting_drafts: Vec<inbox_api::DraftRow>,
+    /// Which rows of Drafts or Scheduled are on screen, by their places (`line_seen`).
+    lines_seen: std::collections::HashSet<usize>,
+    /// Which receipts are on screen (`receipt_seen`): they stand under their months, not by place.
+    receipts_lit: std::collections::HashSet<Key>,
     want_draft_rows: bool,
     draft_rows_busy: bool,
     /// Messages on their way, from the outbox.
@@ -3089,6 +3342,8 @@ pub struct Mail {
     deleted: Vec<String>,
     /// The session's mail actions Z can take back, oldest first.
     history: Vec<Undoable>,
+    /// How many changes have been put in it, less those taken back (it holds only the last of them).
+    made: u64,
     /// What Z took back, newest last, for Redo; a new action clears it.
     redone: Vec<Undoable>,
     redoing: bool,
@@ -3097,13 +3352,54 @@ pub struct Mail {
     /// The point the pointer last moved to over a row: a row that slides under a still pointer
     /// doesn't take the cursor.
     hover_at: Option<[f32; 2]>,
+    /// The row it was over then, and when.
+    under: Option<Item>,
+    moved_at: f64,
+    /// When the person last did anything here: a key, a press, the pointer moving, a scroll. What typed
+    /// words changed stays up until then (`typed_unseen`).
+    stirred_at: f64,
+    /// A row on screen belongs in `Do now`, or no longer, and was left where it is.
+    rises: bool,
+    /// Another app's window is in front.
+    away: bool,
+    /// The list as the engine has it now, kept from the screen while the pointer is on a row, and
+    /// since when one has been.
+    waits: Option<List>,
+    waits_since: f64,
+    /// How many conversations it has that the screen doesn't.
+    waits_new: usize,
+    /// The newest mail of each account that a list here has shown, whatever became of it: what isn't
+    /// newer was here before, and coming into the list from another place doesn't make it new.
+    newest: HashMap<String, i64>,
+    /// The list being read, or the next one, is what the person asked for (a sender opened, an
+    /// Undo): it's shown whatever their pointer does meanwhile.
+    asked: bool,
+    reload_asked: bool,
     /// The pointer put the cursor where it is and still rests over the list: its row shows the
     /// cursor's fill, as the keys' cursor does (one highlight, never two).
     pointed: bool,
+    /// When the list on screen was last read again in place, and what that put behind a sender's
+    /// row: too new to have been seen, for a moment (`fold`). With each, for how long it has been in
+    /// sight since (`looked`).
+    landed_at: f64,
+    landed_behind: std::collections::HashMap<Key, f64>,
+    /// Conversations already in the list that the last landing brought new mail in, and the same.
+    landed_in: std::collections::HashMap<Key, f64>,
+    /// Up to when that was counted. Its own clock: `last_now` rests while nobody does anything.
+    looked_at: f64,
+    /// What a sender's Done or Delete under way leaves, by subject, for what is still to come in it.
+    left_ahead: Vec<String>,
+    /// The sender whose mail was last done or deleted from its row, and when.
+    fold_done: Option<(String, f64)>,
     /// When the keys last stepped to a conversation, and when the window last had a key.
     stepped_at: f64,
+    /// The unread conversation a Done or Delete went on to, and when: Undo right after makes it
+    /// unread again, since nobody asked to read it.
+    went_on_to: Option<(Key, f64)>,
     /// The right column's person.
     who: person::Person,
+    /// A scene's change to the rows on screen (`sample_rows`).
+    sample: Option<fn(usize, &mut Summary)>,
     /// The attachment browser (browse.rs).
     browse: browse::Browse,
     /// The inbox last on screen: where a split's tab goes from a pinned label.
@@ -3121,10 +3417,16 @@ pub struct Mail {
     follow: bool,
     /// When the cursor last moved here.
     placed_at: f64,
+    /// It was moved from a row on screen: the one it's on now is, or is on its way there.
+    placed_near: bool,
     /// Steps asked for while the row an undo brings back was on its way.
     land_step: i32,
     /// Rows an Undo put back here at once, until the engine's list has them again (land).
     put_back: Vec<(Key, Taken)>,
+    /// The same for conversations behind a sender's row (mail/fold.rs).
+    fold_put_back: Vec<Key>,
+    /// Senders whose rows are open, for as long as the app runs.
+    fold_open: Vec<String>,
     /// Tab held down: until when the list waits, and whether a tab's list is waiting for it.
     tab_hold: f64,
     tab_due: bool,
@@ -3173,6 +3475,10 @@ pub struct Mail {
     first_coming: Option<String>,
     /// Its download is over and its mail is being filed (None: the download still runs).
     first_settle: Option<FirstSettle>,
+    /// The accounts whose mail has stopped coming in (`stopped.rs`).
+    stopped: Vec<stopped::Stopped>,
+    /// The next list to land is drawn, the same rows or not (`refresh_all`).
+    redraw: bool,
     /// Messages a first download has brought so far: the rounds over, and the one running.
     first_count: (usize, usize),
     /// The list on screen landed while a first download ran: the next one keeps the cursor on
@@ -3243,6 +3549,9 @@ pub struct Mail {
     /// now): where it goes back to when they go off.
     bundle_return: Option<Item>,
     pick_anchor: Option<Key>,
+    /// The row the person was on before the pointer came to the list (hovering moves the cursor), or
+    /// the last one they pressed: where a Shift-click's range begins.
+    before_hand: Option<Key>,
     /// The picks a Shift-J/K or Shift-click range is added to (those made before it, one by one).
     pick_base: Vec<Key>,
     pick_all: bool,
@@ -3266,6 +3575,8 @@ pub struct Mail {
     quiet: inbox_api::quiet::Quiet,
     /// A question asked in the command menu, and its answer (know.rs).
     know: know::Know,
+    promises: promises::Promises,
+    someone: between::Someone,
     /// Fresh sign-in mail across the inboxes, and what's been used of it (signin.rs).
     signins: signin::SignIns,
     /// Reply chips for the open conversation's newest message (chips.rs).
@@ -3278,10 +3589,17 @@ pub struct Mail {
     ladder: unsub::Ladder,
     /// Cleanup, on the list's place (`clean`).
     clean: clean::Clean,
+    newsletter_reading: reading::Reading,
     /// The screener (`screen`).
     screen: screen::Screen,
     /// On-device adaptive triage suggestions (`suggest`).
     suggest: suggest::Suggest,
+}
+
+/// A place that gathers every account's mail and has no row of its own in one account: All mail,
+/// Receipts & Records, Newsletters, Other and Scheduled.
+fn shared_place(scope: &MailScope) -> bool {
+    dir::bucket_of(scope).is_some() || matches!(scope, MailScope::Mailbox(id) if id.as_str() == "@live" || id.as_str() == SCHEDULED_PLACE)
 }
 
 impl Mail {
@@ -3292,8 +3610,8 @@ impl Mail {
             ai: ai_state::AiState::default(),
             unified_chat: unified_chat::UnifiedSidebarState::default(),
             ergonomics: ai_ergonomics::AiErgonomics::default(),
-            newsletters: newsletters::NewsletterState::default(),
             receipts: receipts_view::ReceiptsState::default(),
+            receipts_seen: std::cell::RefCell::new(None),
             chat_grounding: chat_citations::ChatGroundingState::default(),
             ai_key_input: rune::TextEdit::new("").secure(),
             ai_base_url_input: rune::TextEdit::new(""),
@@ -3301,6 +3619,8 @@ impl Mail {
             ai_custom_chat_model: rune::TextEdit::new(""),
             ai_personal_context: rune::TextEdit::new(""),
             pending_unsub_ai_action: HashMap::new(),
+            sorted_again_read: 0,
+            moved_to: None,
             image_senders: None,
             watched_threads: std::collections::HashSet::new(),
             opencode: OpenCodeState::default(),
@@ -3318,11 +3638,13 @@ impl Mail {
             unsub: HashMap::new(),
             unsub_asks: Vec::new(),
             unsub_seen: HashMap::new(),
+            unsub_from: HashMap::new(),
             allowed_now: Default::default(),
             travel: 1,
             settings,
             view,
             route: Route::default(),
+            chosen: None,
             selection: Selection::Empty,
             overlay: Overlay::None,
             notice: Notice::None,
@@ -3367,6 +3689,7 @@ impl Mail {
             unclear: Vec::new(),
             people: Vec::new(),
             doubtful: Vec::new(),
+            pretenders: Vec::new(),
             plain: Vec::new(),
             remote: Vec::new(),
             seq: 0,
@@ -3386,6 +3709,8 @@ impl Mail {
             want_dir: false,
             dir_busy: false,
             dir_failed: false,
+            unread_dir: false,
+            unread_list: false,
             repair_now: RepairNow::Done,
             want_reader: None,
             reader_again: None,
@@ -3406,6 +3731,7 @@ impl Mail {
             local: Vec::new(),
             open_reads: Vec::new(),
             want_find: None,
+            found_news_busy: false,
             find_busy: false,
             want_close: false,
             want_scopes: Vec::new(),
@@ -3425,6 +3751,7 @@ impl Mail {
             bulk_when_held: None,
             hold_all: false,
             find_pick_all: false,
+            find_let_go: Vec::new(),
             own_leaving: HashMap::new(),
             alone_target: None,
             command_target: None,
@@ -3436,12 +3763,15 @@ impl Mail {
             probe: None,
             all_done: HashMap::new(),
             all_fixed: HashMap::new(),
+            all_again: None,
+            pick_seen: None,
             want_sums: Vec::new(),
             sum_busy: false,
             bulk_ops: Default::default(),
             sum_verbs: HashMap::new(),
             sum_fallback: HashMap::new(),
             op_keys: HashMap::new(),
+            found_ops: HashMap::new(),
             halved: Default::default(),
             quiet_undos: Default::default(),
             parts_wait: Default::default(),
@@ -3455,19 +3785,42 @@ impl Mail {
             months_busy: false,
             labels: LabelFold::default(),
             draft_rows: Vec::new(),
+            waiting_drafts: Vec::new(),
+            lines_seen: Default::default(),
+            receipts_lit: Default::default(),
             want_draft_rows: false,
             draft_rows_busy: false,
             sending: Vec::new(),
             failed: Vec::new(),
             deleted: Vec::new(),
             history: Vec::new(),
+            made: 0,
             redone: Vec::new(),
             redoing: false,
             keys_driving: false,
             hover_at: None,
+            under: None,
+            moved_at: f64::NEG_INFINITY,
+            stirred_at: 0.0,
+            rises: false,
+            away: false,
+            waits: None,
+            waits_since: 0.0,
+            waits_new: 0,
+            newest: HashMap::new(),
+            asked: false,
+            reload_asked: false,
             pointed: false,
+            landed_at: f64::NEG_INFINITY,
+            landed_behind: std::collections::HashMap::new(),
+            landed_in: std::collections::HashMap::new(),
+            looked_at: 0.0,
+            left_ahead: Vec::new(),
+            fold_done: None,
             stepped_at: f64::NEG_INFINITY,
+            went_on_to: None,
             who: person::Person::default(),
+            sample: None,
             browse: browse::Browse::default(),
             home: MailScope::Inboxes,
             writing_to: None,
@@ -3476,6 +3829,8 @@ impl Mail {
             sent_done: None,
             all_labels: false,
             put_back: Vec::new(),
+            fold_put_back: Vec::new(),
+            fold_open: Vec::new(),
             tab_hold: f64::NEG_INFINITY,
             tab_due: false,
             split_cache: HashMap::new(),
@@ -3485,6 +3840,7 @@ impl Mail {
             page: String::new(),
             land_step: 0,
             placed_at: f64::NEG_INFINITY,
+            placed_near: false,
             follow: false,
             going_at: f64::NEG_INFINITY,
             key_at: f64::NEG_INFINITY,
@@ -3502,6 +3858,8 @@ impl Mail {
             gathered: false,
             first_coming: None,
             first_settle: None,
+            stopped: Vec::new(),
+            redraw: false,
             first_count: (0, 0),
             first_rows: false,
             last_reload: f64::NEG_INFINITY,
@@ -3533,6 +3891,7 @@ impl Mail {
             picked_set: std::cell::RefCell::new(None),
             bundle_return: None,
             pick_anchor: None,
+            before_hand: None,
             pick_base: Vec::new(),
             pick_all: false,
             pick_rev: 0,
@@ -3545,12 +3904,15 @@ impl Mail {
             held_splits: false,
             quiet: inbox_api::quiet::Quiet::default(),
             know: know::Know::default(),
+            promises: promises::Promises::default(),
+            someone: between::Someone::default(),
             signins: signin::SignIns::default(),
             chips: chips::Chips::default(),
             rules: rules::Rules::default(),
             own: Default::default(),
             ladder: unsub::Ladder::default(),
             clean: clean::Clean::default(),
+            newsletter_reading: reading::Reading::default(),
             screen: screen::Screen::default(),
             suggest: suggest::Suggest::default(),
         }
@@ -3651,15 +4013,27 @@ impl Mail {
         self.held_band().map_or(&self.route.scope, |(.., scope)| scope)
     }
 
-    /// The unread count beside the band's place name: none for Sent and Drafts.
+    /// The unread count beside the band's place name, where the sidebar has one: an inbox, a label or
+    /// a folder. Starred, Done and the like say none: a few of theirs being unread read as how many
+    /// there are.
     pub fn band_unread(&self) -> usize {
         // A first inbox on its way: its count comes with its rows, in the same frame.
         if self.list.total() == 0 && (self.first_pending().is_some() || (self.downloading() && self.inbox_here())) {
             return 0;
         }
         let scope = self.band_scope();
-        let quiet = matches!(scope, MailScope::Mailbox(id) if self.dir.mailbox(id).is_some_and(|b| matches!(dir::Role::of(&b.role), dir::Role::Sent | dir::Role::Drafts)));
+        let quiet = match scope {
+            MailScope::Inboxes => false,
+            MailScope::Starred => true,
+            MailScope::Mailbox(id) => dir::bucket_of(scope).is_none() && self.dir.mailbox(id).is_some_and(|b| !matches!(dir::Role::of(&b.role), dir::Role::Inbox | dir::Role::Other)),
+        };
         if quiet { 0 } else { self.dir.shown_unread(scope) }
+    }
+
+    /// A search of all mail. One of the person's own splits is made as a search is, but it is a tab
+    /// of its place: what is done there is done to that place's mail, never to their sent replies.
+    pub(super) fn searches_everywhere(&self) -> bool {
+        self.finder.as_ref().is_some_and(|f| f.everywhere && f.split.is_none())
     }
 
     /// Search in the list pane, while it's open.
@@ -3860,6 +4234,10 @@ impl Mail {
     /// (now and before), and none of them a conversation held here. Then nothing on screen or in
     /// read-ahead moves.
     fn beyond_held(&self, feed: &inbox_api::ChangeFeed) -> bool {
+        // Folded by sender, any change can move or make a sender's row: the list is read again.
+        if self.folds_here() {
+            return false;
+        }
         let oldest = self.list.held().iter().rev().find_map(|r| match r {
             Row::Thread(s) => Some(s.facts.date),
             _ => None,
@@ -3878,6 +4256,9 @@ impl Mail {
     /// that changed where it is (its new row in the feed), or a change below the rows held.
     /// Not the app's own row on its way out, nor anything that moves among the rows held.
     fn patchable(&self, feed: &inbox_api::ChangeFeed) -> bool {
+        if self.folds_here() {
+            return false;
+        }
         let oldest = self.list.held().iter().rev().find_map(|r| match r {
             Row::Thread(s) => Some(s.facts.date),
             _ => None,
@@ -4049,8 +4430,12 @@ impl Mail {
 
     /// The rows the cursor steps through: the matches while searching, else the list's.
     fn cursor_items(&self) -> Vec<Item> {
-        if self.finder.as_ref().is_some_and(|f| !f.query.trim().is_empty()) {
-            return self.found().into_iter().map(|s| Item::Thread(s.key.clone())).collect();
+        // With no words yet a search shows nothing, and it covers the list.
+        if let Some(f) = &self.finder {
+            return if f.query.trim().is_empty() { Vec::new() } else { self.found().into_iter().map(|s| Item::Thread(s.key.clone())).collect() };
+        }
+        if let Some(drawn) = self.receipts_drawn() {
+            return drawn.keys.iter().cloned().map(Item::Thread).collect();
         }
         self.list.items()
     }
@@ -4099,16 +4484,46 @@ impl Mail {
     pub fn in_spam(&self, key: &Key) -> bool {
         let junk = |id: &str| self.dir.boxes.iter().any(|b| b.id == id && b.account == key.account && dir::Role::of(&b.role) == dir::Role::Junk);
         let here = matches!(&self.route.scope, MailScope::Mailbox(id) if self.finder.is_none() && self.dir.mailbox(id).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Junk));
-        here || self.summary(key).is_some_and(|s| s.mailboxes.iter().any(|id| junk(id)))
+        // A search of all mail finds a conversation by what isn't spam in it: one that's nowhere else, but
+        // for the person's own copies in Sent, is in Spam.
+        let live = |id: &str| matches!(self.dir.boxes.iter().find(|b| b.id == id && b.account == key.account).map(|b| dir::Role::of(&b.role)), Some(dir::Role::Inbox | dir::Role::Archive | dir::Role::Other)) && !self.is_bin(&key.account, id);
+        let everywhere = self.finder.as_ref().is_some_and(|f| f.everywhere);
+        here || self.shown(key).is_some_and(|s| s.mailboxes.iter().any(|id| junk(id)) && !(everywhere && s.mailboxes.iter().any(|id| live(id))))
+    }
+
+    /// Some of a conversation is in Spam, whatever else of it isn't: `!` is Not spam then, for that part.
+    pub fn has_spam(&self, key: &Key) -> bool {
+        let junk = |id: &str| self.dir.boxes.iter().any(|b| b.id == id && b.account == key.account && dir::Role::of(&b.role) == dir::Role::Junk);
+        self.in_spam(key) || self.shown(key).is_some_and(|s| s.mailboxes.iter().any(|id| junk(id)))
     }
 
     /// A conversation in Trash, as listed there. (One with a deleted message among others is
     /// still wherever the others are.)
     pub fn in_trash(&self, key: &Key) -> bool {
-        let here = matches!(&self.route.scope, MailScope::Mailbox(id) if self.dir.mailbox(id).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Trash));
+        // (The folder the person chose for deleted mail is the account's Trash, whatever it's called.)
+        let is_trash = |b: &inbox_api::BoxInfo| dir::Role::of(&b.role) == dir::Role::Trash || self.dir.account(&b.account).is_some_and(|a| a.info.kind != "google" && a.write_rights.trash.as_deref() == Some(b.id.as_str()));
+        let here = matches!(&self.route.scope, MailScope::Mailbox(id) if self.dir.mailbox(id).is_some_and(is_trash));
         here && self.finder.as_ref().is_none_or(|f| !f.everywhere) && {
-            let trash = |id: &str| self.dir.boxes.iter().any(|b| b.id == id && dir::Role::of(&b.role) == dir::Role::Trash);
+            let trash = |id: &str| self.dir.boxes.iter().any(|b| b.id == id && is_trash(b));
             self.summary(key).is_none_or(|s| s.mailboxes.is_empty() || s.mailboxes.iter().any(|id| trash(id)))
+        }
+    }
+
+    /// A conversation in the Done list: done already, so Done has nothing to do there.
+    pub fn in_done(&self, key: &Key) -> bool {
+        let here = matches!(&self.route.scope, MailScope::Mailbox(id) if self.dir.mailbox(id).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Archive));
+        let inbox = self.inbox_box(&key.account);
+        here && self.finder.as_ref().is_none_or(|f| !f.everywhere) && self.summary(key).is_none_or(|s| inbox.is_none_or(|i| !s.mailboxes.contains(&i)))
+    }
+
+    /// Why the place a conversation is in has nothing for this key to do.
+    fn held_words(&self, key: &Key) -> &'static str {
+        if self.in_trash(key) {
+            crate::words::IN_TRASH
+        } else if self.in_done(key) {
+            crate::words::IN_DONE
+        } else {
+            crate::words::IN_SPAM
         }
     }
 
@@ -4143,7 +4558,7 @@ impl Mail {
 
     /// What a menu offers: marking it as spam (true), taking it back out (false), or neither.
     pub fn can_spam(&self, key: &Key) -> Option<bool> {
-        let spam = !self.in_spam(key);
+        let spam = !self.has_spam(key);
         self.spam_action(key, spam).map(|_| spam)
     }
 
@@ -4231,7 +4646,7 @@ impl Mail {
 
     /// Whether the list on screen is a split inbox's: the last place's while its list is still
     /// the one shown (Mail::held), so the brief over it goes and comes with the list (N8).
-    fn splits_on_screen(&self) -> bool {
+    pub fn splits_on_screen(&self) -> bool {
         if self.held_band().is_some() { self.held_splits } else { self.splits_here() }
     }
 
@@ -4258,7 +4673,8 @@ impl Mail {
         }
         match self.splits().into_iter().find(|s| s.active) {
             Some(s) => s.name.to_owned(),
-            None => self.title(),
+            // Sign-ins, whose tab isn't one of the engine's: it was read out as "Inbox".
+            None => self.live_tabs().into_iter().find(|t| t.active && t.key == format!("split-{}", signin::HOME_SIGNINS)).map_or_else(|| self.title(), |t| t.name),
         }
     }
 
@@ -4367,6 +4783,13 @@ impl Mail {
             self.revs.list += 1;
         }
     }
+    /// The engine made the draft known as `old`: why it wasn't sent goes with it.
+    pub fn draft_renamed(&mut self, old: &str, new: &str) {
+        for (id, _) in self.failed.iter_mut().filter(|(id, _)| id == old) {
+            new.clone_into(id);
+        }
+    }
+
     /// A send that didn't go came back as draft `id`.
     pub fn send_failed(&mut self, id: String, why: String) {
         self.failed.retain(|(d, _)| *d != id);
@@ -4486,6 +4909,12 @@ impl Mail {
     /// if it was transiently tucked by Ask (unless the window is currently `< LEFT_SIDEBAR_MIN_W`,
     /// in which case ownership hands off to `left_hidden_by_width`).
     pub fn on_ask_closed(&mut self, slide_now: Option<f64>) -> bool {
+        // Where it lay over the mail, nothing was in sight up to now (`looked`).
+        if let Some(now) = slide_now
+            && crate::shell::trailing_sidebar_layout(self.effective_viewport_width(), true, self.unified_chat.width_pt).covers
+        {
+            self.looked_at = self.looked_at.max(now);
+        }
         if !self.unified_chat.open && self.left_hidden_by_ask {
             if Self::is_narrow_for_left_sidebar(self.viewport_width) {
                 self.left_hidden_by_ask = false;
@@ -4594,6 +5023,9 @@ impl Mail {
                 Some(b) if dir::Role::of(&b.role) == dir::Role::Inbox && dir.accounts.len() > 1 => dir.account(&b.account).map_or("Inbox", |a| a.info.name.as_str()).to_owned(),
                 // A nested label by its own name, as the sidebar shows it, not its raw path (W13).
                 Some(b) if dir::Role::of(&b.role) == dir::Role::Other && b.name != REMINDERS && !b.leaf.trim().is_empty() => b.leaf.clone(),
+                // By the sidebar's rows for them.
+                _ if id.as_str() == "@live" => "All mail".into(),
+                Some(b) if matches!(dir::Role::of(&b.role), dir::Role::All | dir::Role::Archive) => "Done".into(),
                 Some(b) => nav_name(b).to_owned(),
                 None => "Inbox".into(),
             },
@@ -4605,6 +5037,24 @@ impl Mail {
 
     pub fn clock(&self) -> &LocalClock {
         &self.clock
+    }
+    /// A headless scene's (`Dir::show_refused`).
+    pub fn show_refused(&mut self) {
+        self.dir.show_refused();
+    }
+    /// A headless scene's (`Dir::show_one`).
+    pub fn show_one(&mut self) {
+        self.dir.show_one();
+        self.revs.dir += 1;
+    }
+    /// A headless scene's (`Dir::show_offline`).
+    pub fn show_offline(&mut self, synced_ms: i64) {
+        self.dir.show_offline(synced_ms);
+        self.revs.dir += 1;
+    }
+    /// A headless scene's (`Dir::show_trouble`).
+    pub fn show_trouble(&mut self, t: inbox_api::Trouble) {
+        self.dir.show_trouble(t);
     }
     pub fn directory(&self) -> &Dir {
         &self.dir
@@ -4631,6 +5081,10 @@ impl Mail {
 
     pub fn directory_failed(&self) -> bool {
         self.dir_failed
+    }
+    /// The service is newer than this app, and what it says can't all be read.
+    pub fn too_old(&self) -> bool {
+        self.unread_dir || self.unread_list
     }
     pub fn list(&self) -> &List {
         &self.list
@@ -4661,6 +5115,11 @@ impl Mail {
     }
     pub fn revisions(&self) -> Revisions {
         self.revs
+    }
+    /// What the window shows of the mail: an answer read behind it that leaves this as it was isn't
+    /// drawn (`App::drain`), so whatever one can change on screen has to show here.
+    pub fn sight(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+        (self.revs, self.list.version, self.list.total(), self.list.count.total, self.pick_rev(), self.arriving(), self.signins_rev())
     }
     /// The engine is ready and its first list has landed.
     pub fn ready(&self) -> bool {
@@ -4764,7 +5223,10 @@ impl Mail {
         if !self.dir.folders(&key.account) {
             return None;
         }
-        let s = self.summary(key)?;
+        self.folder_among(self.summary(key)?)
+    }
+
+    fn folder_among(&self, s: &Summary) -> Option<String> {
         let role = |id: &str| self.dir.boxes.iter().find(|b| b.id == id).map_or(dir::Role::Other, |b| dir::Role::of(&b.role));
         let filed: Vec<&String> = s.mailboxes.iter().filter(|b| !matches!(role(b), dir::Role::Sent | dir::Role::Drafts | dir::Role::Starred)).collect();
         match filed.as_slice() {
@@ -4789,9 +5251,15 @@ impl Mail {
     pub fn cursor(&self) -> Option<Item> {
         match &self.selection {
             Selection::Empty => None,
+            // (Never on a receipt its tab or its folded month hides: a key would act on it unseen.)
+            Selection::Cursor(Item::Thread(k)) if self.receipts_drawn().is_some_and(|d| !d.has(k)) => None,
             Selection::Cursor(item) => Some(item.clone()),
             Selection::Reading { thread, .. } => Some(Item::Thread(thread.clone())),
         }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn list_shown(&self) -> bool {
@@ -4880,6 +5348,13 @@ impl Mail {
     pub fn is_newest_id(&self, id: &str) -> bool {
         self.reader.page.as_ref().and_then(|p| p.messages.iter().position(|m| m.header.id == id).map(|i| self.is_newest(p, i))).unwrap_or(false)
     }
+    /// Whether the open conversation's invitation still waits for the person's answer: not one
+    /// that's called off, over, or only for someone else. None where that isn't known (no
+    /// invitation, or its file isn't read yet).
+    pub fn invitation_wants_answer(&self, page: &ReaderPage) -> Option<bool> {
+        let mine = |a: &str| self.is_own_address(a, &page.key.account);
+        page.messages.iter().rev().find_map(|m| self.invitation(m)).filter(|f| f.whole()).map(|f| f.answerable(&mine) && !f.over(self.clock()))
+    }
     /// The invitation message m carries, as far as it's known (mail/invite.rs): the engine's
     /// facts for a debug build's samples, else main's few (a title, a time, a place).
     pub fn invitation(&self, m: &ReaderMessage) -> Option<invite::Facts> {
@@ -4959,6 +5434,10 @@ impl Mail {
     pub fn invitation_held(&self, id: &str) -> bool {
         self.invite_mail.contains_key(id) || self.invite_pending.iter().any(|x| x == id)
     }
+    /// Whether m's answer hasn't been taken yet by the engine, which may still say it can't go.
+    pub fn invitation_sending(&self, id: &str) -> bool {
+        self.invite_pending.iter().any(|x| x == id)
+    }
     /// The person's answer to message m's invitation, with where it comes from.
     pub fn my_invitation_answer(&self, m: &ReaderMessage, f: &invite::Facts, mine: &dyn Fn(&str) -> bool) -> Option<invite::Partstat> {
         self.my_invitation_answer_from(m, f, mine).map(|(p, _)| p)
@@ -4996,13 +5475,12 @@ impl Mail {
     /// Asks the engine for the invitations of the shown messages that carry a calendar part.
     fn want_invitations(&mut self) {
         let Some(page) = &self.reader.page else { return };
-        let calendar = |m: &ReaderMessage| m.header.parts.iter().any(|p| invite::calendar_file(&p.mime, "")) || m.header.attachments.iter().any(|a| invite::calendar_file(&a.mime, &a.name));
         // The shown ones, and the person's own (folded too): an answer they sent is how an
         // answered invitation knows it (my_invitation_answer).
         let asks: Vec<String> = (0..page.messages.len())
             .filter(|&i| self.shows_in_full(page, i) || page.messages[i].from_me)
             .map(|i| &page.messages[i])
-            .filter(|m| calendar(m))
+            .filter(|m| brings_calendar(m))
             .map(|m| m.header.id.clone())
             .filter(|id| !self.invite_asked.contains(id) || (self.invite_retry.contains(id) && !self.invite_facts.contains_key(id)))
             .collect();
@@ -5039,7 +5517,7 @@ impl Mail {
         let mine = |a: &str| self.is_own_address(a, &account);
         // Answers on show: answerable, and not answered (here or in the file) unless being
         // changed. An answered invitation takes Change answer first, never a stray key.
-        let open = |m: &ReaderMessage| self.invitation(m).is_some_and(|f| f.answerable(&mine) && self.invitation_since(m, &f).is_none() && self.my_invitation_answer(m, &f, &mine).is_none());
+        let open = |m: &ReaderMessage| self.invitation(m).is_some_and(|f| f.answerable(&mine) && !f.over(self.clock()) && self.invitation_since(m, &f).is_none() && self.my_invitation_answer(m, &f, &mine).is_none());
         // The invitation under the cursor, only it (an answered one takes Change answer); else the
         // newest with answers on show among the messages shown in full (a folded one's block
         // isn't drawn, so an answer there would go unseen).
@@ -5048,6 +5526,27 @@ impl Mail {
             return open(m).then(|| m.header.id.clone());
         }
         (0..page.messages.len()).rev().find(|&i| self.shows_in_full(page, i) && open(&page.messages[i])).map(|i| page.messages[i].header.id.clone())
+    }
+    /// The open conversation's newest message with a calendar file, while that file hasn't been
+    /// read and has no answer yet: what it says isn't known, but it can be answered.
+    fn invitation_unread(&self) -> Option<String> {
+        let m = self.reader.page.as_ref()?.messages.iter().rev().find(|m| brings_calendar(m))?;
+        let id = &m.header.id;
+        (!m.from_me && !self.invite_facts.contains_key(id) && !self.invite_answers.contains_key(id)).then(|| id.clone())
+    }
+    /// The answer to message `id`'s invitation, to the engine: its REPLY goes through the normal send.
+    fn send_invitation_answer(&mut self, key: Key, id: &str, uid: String, instance: String, answer: invite::Partstat, fx: &mut Effects) {
+        let subject = self.reader.page.as_ref().map(|p| p.title.clone()).unwrap_or_default();
+        fx.push(Effect::AnswerAsked { key: key.clone(), message: id.to_owned(), subject });
+        self.invite_pending.push(id.to_owned());
+        self.ai.mark_action_in_flight(key.clone(), ai_state::INVITE_ANSWER.to_owned());
+        self.unsub_asks.push(Req::RespondInvitation { key, message: id.to_owned(), uid, instance, answer });
+    }
+    /// The open conversation has an invitation the person has answered, here or elsewhere.
+    fn invitation_answered(&self) -> bool {
+        let Some(page) = self.reader.page.as_ref() else { return false };
+        let mine = |a: &str| self.is_own_address(a, &page.key.account);
+        page.messages.iter().any(|m| self.invitation(m).is_some_and(|f| self.my_invitation_answer(m, &f, &mine).is_some()))
     }
     pub fn is_quoted_open(&self, id: &str) -> bool {
         self.quoted.iter().any(|x| x == id)
@@ -5155,8 +5654,10 @@ impl Mail {
     /// from the message opened at.
     fn message_at(&self) -> Option<&ReaderMessage> {
         let page = self.reader.page.as_ref()?;
-        let find = |id: &str| page.messages.iter().find(|m| m.header.id == id);
-        self.reader.at.as_deref().and_then(find).or_else(|| self.reader.focus.as_deref().and_then(find)).or(page.messages.last())
+        let here = |id: &&str| page.messages.iter().any(|m| m.header.id == **id);
+        let id = self.reader.at.as_deref().filter(here).or(self.reader.focus.as_deref());
+        // A conversation of nothing but one's own unsent draft still has it to act on.
+        self.to_answer(&page.messages, id).or(page.messages.last())
     }
     /// The id of `message_at`: the message the reader's keys act on.
     pub fn reader_keyed(&self) -> Option<&str> {
@@ -5187,6 +5688,49 @@ impl Mail {
         } else {
             u.https.first().map(|h| UnsubWay::Page(h.clone()))
         }
+    }
+    /// That the rules changed and what moved, over the inbox's tabs until the person has read it,
+    /// or for a day.
+    pub fn sorted_again_line(&self) -> Option<String> {
+        let s = self.ai.status.as_ref()?.sorted_again.as_ref()?;
+        let due = s.at_ms != self.sorted_again_read && self.clock.now_ms < s.at_ms + inbox_core::time::DAY_MS;
+        (due && self.splits_here() && self.finder.is_none() && self.settings().ai_home_sorting).then(|| crate::words::sorted_again(s)).flatten()
+    }
+    /// Whether this is one of the mails that line says came into Needs you: its row says so too, for
+    /// as long as the line is up.
+    pub fn came_when_sorted(&self, key: &Key) -> bool {
+        self.sorted_again_line().is_some() && self.ai.status.as_ref().and_then(|s| s.sorted_again.as_ref()).is_some_and(|s| s.came_keys.contains(key))
+    }
+    /// Whether the key that presses a row's button may: right after a move to that row by key, with
+    /// nothing else open. A click elsewhere can leave the keys with the list, so who has them says
+    /// nothing about what is meant; nor does the cursor where the list moved it on (the row before it
+    /// done, or gone) or a resting pointer took it.
+    pub fn row_key_ready(&self) -> bool {
+        self.keys_driving && self.moved_to.is_some() && self.moved_to == self.cursor() && self.finder.is_none() && !self.unified_chat.open && self.overlay == Overlay::None && self.reply == Reply::Closed && !self.picking()
+    }
+    /// What's said of a press of that key that does nothing, over the list with nothing else open.
+    pub fn why_no_row_key(&self, key: inbox_core::Hotkey) -> Option<String> {
+        let over_list = self.list_shown() && self.finder.is_none() && !self.unified_chat.open && self.overlay == Overlay::None && self.reply == Reply::Closed && !self.picking();
+        (over_list && commands::is_row_action(key)).then(|| if self.row_key_ready() { crate::words::NO_BUTTON_HERE.to_owned() } else { crate::words::move_first(&crate::keys::label(&key)) })
+    }
+    /// What the app tells itself, all the time: nobody did it.
+    fn by_itself(event: &Event) -> bool {
+        matches!(event, Event::Tick | Event::NoticeFocus(_) | Event::FindSeen(..))
+    }
+    /// Something was done here (`row_key_ready`). The app says so of every event, those it keeps to
+    /// itself too, such as opening Ask. The pointer passing over the list isn't doing anything, and
+    /// pressing the row's own button is what the key was moved there for: it may be pressed again.
+    pub fn did(&mut self, event: &Event) {
+        if !matches!(event, Event::Hover(..) | Event::RunRowAction { .. }) && !Self::by_itself(event) {
+            self.moved_to = None;
+        }
+    }
+    /// The last such change the person has read of (kept with the frame).
+    pub fn sorted_again_read(&self) -> i64 {
+        self.sorted_again_read
+    }
+    pub fn set_sorted_again_read(&mut self, at_ms: i64) {
+        self.sorted_again_read = at_ms;
     }
     /// OpenCode is connected on the server (Settings › OpenCode): its agent can unsubscribe.
     pub fn agent_connected(&self) -> bool {
@@ -5309,8 +5853,14 @@ impl Mail {
         }
     }
 
+    /// Something came of an unsubscribe: the rows of its sender are drawn again.
+    fn unsub_settled(&mut self, message: &str) {
+        if self.unsub_from.contains_key(message) {
+            self.revs.list += 1;
+        }
+    }
     pub fn note_unsub_mail(&mut self, seen: impl Fn(i64) -> Option<(bool, bool)>) {
-        let mut changed = false;
+        let mut done = Vec::new();
         let mut forget = Vec::new();
         for (id, st) in &mut self.unsub {
             let UnsubState::Mailing(o) = *st else { continue };
@@ -5321,16 +5871,23 @@ impl Mail {
                     continue;
                 }
                 (None, None) => continue,
-                (None, Some(true)) => forget.push(id.clone()),
+                (None, Some(true)) => {
+                    forget.push(id.clone());
+                    continue;
+                }
                 (None, Some(false)) => *st = UnsubState::Done,
             }
-            changed = true;
+            done.push(id.clone());
+        }
+        if !done.is_empty() || !forget.is_empty() {
+            self.revs.reader += 1;
+        }
+        for id in done {
+            self.unsub_settled(&id);
         }
         for id in forget {
             self.unsub.remove(&id);
-        }
-        if changed {
-            self.revs.reader += 1;
+            self.unsub_settled(&id);
         }
     }
     /// Images from this message's sender show without asking: the engine's list says so, or
@@ -5601,6 +6158,22 @@ impl Mail {
         reach && !matches!(path, Some(inbox_api::NetworkPath::Metered | inbox_api::NetworkPath::Constrained | inbox_api::NetworkPath::Offline))
     }
 
+    /// The open conversation as it is before its messages are read, and those, for later.
+    #[cfg(test)]
+    pub fn take_page(&mut self) -> Option<ReaderPage> {
+        let page = self.reader.page.take()?;
+        self.ahead.pages.retain(|p| p.key != page.key);
+        Some(page)
+    }
+    #[cfg(test)]
+    pub fn put_page(&mut self, page: ReaderPage) {
+        self.reader.page = Some(page);
+    }
+    /// Conversation `key`'s messages, open or read ahead.
+    pub fn page_for(&self, key: &Key) -> Option<&ReaderPage> {
+        self.reader.page.as_ref().filter(|p| p.key == *key).or_else(|| self.ahead.page(key))
+    }
+
     /// At launch, before the first list: the conversation the person left (open, or under the
     /// list's cursor) is read ahead at once, so the reader's first frame has it.
     pub fn prepare_at_launch(&mut self, key: Key) {
@@ -5720,6 +6293,65 @@ impl Mail {
     pub fn reply_parent(&self) -> Option<&str> {
         self.reply_to.as_deref()
     }
+    /// The message an answer is about: `id`, else the newest that isn't thrown away (in the Trash
+    /// and not in the inbox too, as Gmail's labels allow), else the newest. Never the person's own
+    /// unsent words, which stand among the messages once the server has them: a forward sent those
+    /// on as if they were the mail (Dec 24). A server needn't say which folder is for drafts, so one
+    /// of their own that nobody picked counts only where it surely went, or came back: in Sent, or
+    /// in the inbox.
+    pub fn to_answer<'a>(&self, messages: &'a [ReaderMessage], id: Option<&str>) -> Option<&'a ReaderMessage> {
+        let real = |m: &&'a ReaderMessage| !crate::parts::thread::is_draft(self, m);
+        let lies = |m: &ReaderMessage, role| m.header.mailboxes.iter().any(|id| self.dir.boxes.iter().any(|b| b.id == *id && dir::Role::of(&b.role) == role));
+        let went = |m: &&'a ReaderMessage| real(m) && (!m.from_me || lies(m, dir::Role::Sent) || lies(m, dir::Role::Inbox));
+        let kept = |m: &&'a ReaderMessage| went(m) && (lies(m, dir::Role::Inbox) || !lies(m, dir::Role::Trash));
+        id.and_then(|id| messages.iter().find(|m| m.header.id == id)).filter(real).or_else(|| messages.iter().rev().find(kept)).or_else(|| messages.iter().rev().find(went))
+    }
+    /// Whether a conversation's title is message `id`'s own subject: the newest message gives it, one
+    /// in the Trash too. Another's subject never goes into what is sent about `id`: the engine and
+    /// the original say what `id`'s is.
+    pub fn titled_by(&self, messages: &[ReaderMessage], id: &str) -> bool {
+        messages.iter().rev().find(|m| !crate::parts::thread::is_draft(self, m)).is_some_and(|m| m.header.id == id)
+    }
+    /// Whether `id` is the message an answer is about when none is picked.
+    fn answers_itself(&self, id: &str) -> bool {
+        self.reader.page.as_ref().and_then(|p| self.to_answer(&p.messages, None)).is_some_and(|m| m.header.id == id)
+    }
+    /// The demo's accounts as ones that can really send, with the reader's page here or not yet.
+    #[cfg(test)]
+    pub fn as_if_real(&mut self, page: bool) {
+        for a in &mut self.dir.accounts {
+            a.info.kind = "imap".into();
+            a.rights.can_send = true;
+        }
+        if !page {
+            self.reader.page = None;
+        }
+    }
+    /// The id of the folder with this role, made when the demo has none.
+    #[cfg(test)]
+    pub fn a_box(&mut self, role: &str) -> String {
+        if let Some(b) = self.dir.boxes.iter().find(|b| dir::Role::of(&b.role) == dir::Role::of(role)) {
+            return b.id.clone();
+        }
+        let mut b = self.dir.boxes[0].clone();
+        (b.id, b.role) = (format!("test-{role}"), role.into());
+        self.dir.boxes.push(b);
+        format!("test-{role}")
+    }
+    /// The open conversation with a copy of its newest message beside it, or alone, as the person's
+    /// own draft.
+    #[cfg(test)]
+    pub fn with_a_draft(&mut self, text: &str, alone: bool) {
+        let drafts = self.a_box("drafts");
+        let page = self.reader.page.as_mut().expect("a conversation is open");
+        let mut m = page.messages.last().expect("a message").clone();
+        (m.from_me, m.header.id, m.header.text, m.header.preview) = (true, "my-draft".into(), Some(text.into()), text.into());
+        m.header.mailboxes = vec![drafts];
+        if alone {
+            page.messages.clear();
+        }
+        page.messages.push(m);
+    }
     /// A message's HTML once the engine has handed it over.
     pub fn html_body(&self, id: &str) -> Option<&Arc<Body>> {
         self.reader.bodies.get(id).and_then(Option::as_ref)
@@ -5748,9 +6380,6 @@ impl Mail {
     }
     pub fn is_watched(&self, key: &Key) -> bool {
         self.watched_threads.contains(key) || self.summary(key).is_some_and(|s| s.watched)
-    }
-    pub fn has_watched_threads(&self) -> bool {
-        !self.watched_threads.is_empty()
     }
     pub fn is_thread_pinned(&self, key: &Key) -> bool {
         self.summary(key).is_some_and(|s| s.pinned)
@@ -5793,6 +6422,11 @@ impl Mail {
         commands::build(self)
     }
 
+    /// Those the box at the top finds by its words: with everything that waits for words.
+    pub fn commands_by_words(&self) -> Vec<Command> {
+        commands::build_for(self, commands::Typed::InBox)
+    }
+
     pub fn filtered_commands(&self) -> Vec<Command> {
         let query = self.command_query();
         if let Some(found) = commands::date_matches(self, query) {
@@ -5822,6 +6456,7 @@ impl Mail {
         // last the mail under a name, which the engine answers a frame or more later: it joins
         // at the bottom and moves nothing already shown.
         let mut out = commands::filter(self.commands(), query);
+        self.offer_drafting(&mut out, !query.trim().is_empty());
         out.extend(commands::mail_matches(self, query));
         out.extend(self.new_split_row(query));
         out.extend(self.named_mail());
@@ -5866,6 +6501,51 @@ impl Mail {
                 })
     }
 
+    /// Whether the app offers to write with AI: where one is set up, and in the demo, which has drafts
+    /// of its own.
+    pub fn writes_with_ai(&self) -> bool {
+        self.ai.can_be_asked() || (self.dir.demo() && !inbox_engine::ai::secrets::demo_unsorted())
+    }
+
+    /// "Draft with OpenCode" among the commands a menu shows: as it is where an AI can write it; with
+    /// none, it doesn't promise a draft. It's left out of the list nobody has typed in, and typed for,
+    /// it's called what it does then: opens where one is set up. Its key goes on saying how.
+    pub fn offer_drafting(&self, commands: &mut Vec<Command>, typed: bool) {
+        if self.writes_with_ai() || self.agent_connected() {
+            return;
+        }
+        let drafts = |c: &Command| c.event == Event::Write(crate::write::Act::Start);
+        if !typed {
+            commands.retain(|c| !drafts(c));
+        }
+        for c in commands.iter_mut().filter(|c| drafts(c)) {
+            c.label = crate::words::SET_UP_DRAFTS.to_owned();
+            c.event = Event::OpenSettingsAt("ai-heading");
+            c.keys = Vec::new();
+        }
+    }
+
+    /// The account the sidebar is on: its picker names it, and Inbox, Done and the rest are its own.
+    /// None for All accounts.
+    pub fn sidebar_account(&self) -> Option<&str> {
+        self.account_for(&self.route.scope)
+    }
+
+    /// The account the sidebar is on with `scope` on screen: the one it belongs to or, in a place
+    /// every account shares, the one chosen before it, so looking at All mail doesn't lose it.
+    fn account_for(&self, scope: &MailScope) -> Option<&str> {
+        match self.dir.account_of(scope) {
+            Some(a) => Some(a.info.id.as_str()),
+            None if shared_place(scope) => self.chosen.as_deref().filter(|id| self.dir.account(id).is_some()),
+            None => None,
+        }
+    }
+
+    /// One account is chosen, but what's on screen is every account's: the band says so.
+    pub fn past_chosen_account(&self) -> bool {
+        self.dir.accounts.len() > 1 && shared_place(self.band_scope()) && self.sidebar_account().is_some()
+    }
+
     /// Every place the person can go, in the order the sidebar and the switcher show them, from
     /// the engine's directory: the cross-account places first (Inbox, Starred, Drafts, Sent,
     /// All mail, Spam, Trash, for the roles some account has); with several accounts, each
@@ -5897,7 +6577,7 @@ impl Mail {
         // The account the sidebar's picker has chosen (the one the list is in): with several
         // accounts, its own places stand in for the cross-account ones; with none chosen, All
         // accounts, the cross-account places alone.
-        let current = dir.account_of(&self.route.scope).map(|a| a.info.id.clone());
+        let current = self.sidebar_account().map(str::to_owned);
         let one_account = many && current.is_some();
         // Scheduled, only while something is: under Sent, its count a plain number as Drafts'.
         let waiting = self.scheduled().len();
@@ -5923,7 +6603,7 @@ impl Mail {
             };
             let (unread, strong) = match role {
                 Role::Inbox => (dir.shown_unread(&scope_of(b)), true),
-                Role::Drafts => (b.count.total, false),
+                Role::Drafts => (b.count.total + self.waiting_in(&b.account).count(), false),
                 _ => (0, false),
             };
             out.push(SwitchEntry { role: Some(role), unread, strong, ..entry(scope_of(b), label, glyph_of(role, false)) });
@@ -5956,9 +6636,11 @@ impl Mail {
                 if let Some(inbox) = visible.iter().find(|b| open && Role::of(&b.role) == Role::Inbox) {
                     out.push(SwitchEntry { account: Some(id.clone()), role: Some(Role::Inbox), unread: dir.shown_unread(&scope_of(inbox)), strong: true, read_only, ..entry(scope_of(inbox), "Inbox".to_owned(), Glyph::Inbox) });
                 }
-                for b in visible.iter().filter(|b| open && !matches!(Role::of(&b.role), Role::Inbox | Role::Other)) {
+                // An account with both an archive and an everything box shows the archive alone as Done.
+                let archive = visible.iter().any(|b| Role::of(&b.role) == Role::Archive);
+                for b in visible.iter().filter(|b| open && !matches!(Role::of(&b.role), Role::Inbox | Role::Other) && !(archive && Role::of(&b.role) == Role::All)) {
                     let role = Role::of(&b.role);
-                    let unread = if role == Role::Drafts { b.count.total } else { 0 };
+                    let unread = if role == Role::Drafts { b.count.total + self.waiting_in(&b.account).count() } else { 0 };
                     out.push(SwitchEntry { account: Some(id.clone()), role: Some(role), unread, read_only, ..entry(scope_of(b), nav_name(b).to_owned(), glyph_of(role, labels)) });
                     if role == Role::Sent {
                         out.extend(scheduled.take());
@@ -6031,7 +6713,7 @@ impl Mail {
     pub fn labels_section(&self) -> Option<(&'static str, bool)> {
         use dir::Role;
         let dir = &self.dir;
-        let current = dir.account_of(&self.route.scope).filter(|_| dir.accounts.len() > 1).map(|a| a.info.id.clone());
+        let current = self.sidebar_account().filter(|_| dir.accounts.len() > 1).map(str::to_owned);
         let mut kinds = (false, false);
         for a in dir.accounts.iter().filter(|a| current.as_deref().is_none_or(|c| c == a.info.id)) {
             if dir.boxes_of(&a.info.id).any(|b| !b.hidden && Role::of(&b.role) == Role::Other) {
@@ -6077,6 +6759,22 @@ impl Mail {
         self.hover_at
     }
 
+    /// Whether the person just took `item` out of the list themselves.
+    fn took_out(&self, item: &Item, now: f64) -> bool {
+        matches!(item, Item::Thread(k) if self.own_leaving.get(k).is_some_and(|t| now - t < 30.0))
+    }
+
+    /// The conversation a press on `row` is for: the one the pointer moved onto, when the list has
+    /// just been read again and slid another under it, sooner than anyone could have seen. None
+    /// when that one has gone: the press is for nothing that is there. (One the person took out
+    /// themselves hasn't gone from under them: the next row is what they're pressing.)
+    pub fn meant(&self, row: &Item, now: f64) -> Option<Item> {
+        match &self.under {
+            Some(under) if under != row && now - self.landed_at < JUST_LANDED && !self.took_out(under, now) => self.list.position(under).map(|_| under.clone()),
+            _ => Some(row.clone()),
+        }
+    }
+
     /// The rows in sight, as the list last reported them.
     pub fn visible(&self) -> Range<usize> {
         self.visible.clone()
@@ -6090,6 +6788,9 @@ impl Mail {
             self.bubble_until = self.last_now + 1.0;
         }
         let moved = self.visible != range;
+        if range.start != self.visible.start {
+            self.stirred_at = self.last_now;
+        }
         self.visible = range;
         if self.list.has_unpublished() && self.list.published_end() < self.visible.end + PUBLISH_AHEAD {
             self.evict_and_publish();
@@ -6170,7 +6871,8 @@ impl Mail {
         }
         let writable = |a: &inbox_api::Account| !Rights::of(a).read_only();
         match scope {
-            MailScope::Mailbox(id) => self.dir.mailbox(id).and_then(|b| self.dir.account(&b.account)).is_none_or(writable),
+            // (All mail, Done and the places of the sidebar are every account's.)
+            MailScope::Mailbox(id) => self.dir.mailbox(id).and_then(|b| self.dir.account(&b.account)).map_or_else(|| self.dir.accounts.iter().all(writable), writable),
             _ => self.dir.accounts.iter().all(writable),
         }
     }
@@ -6182,7 +6884,12 @@ impl Mail {
         self.ready = true;
         self.want_dir = true;
         self.unsub_asks.push(Req::SetAutoImages(self.settings.auto_images));
-        self.unsub_asks.push(Req::SetAutoArchiveSignin(self.settings.auto_archive_signin_codes));
+        // Only "Keep" is said unasked: the engine has its own note of the choice, and one an agent
+        // changed while the window was closed is newer than the window's. Told the older "true", it
+        // would put mail away before the service's answer (control.rs) brings the right one.
+        if !self.settings.auto_archive_signin_codes {
+            self.unsub_asks.push(Req::SetAutoArchiveSignin(false));
+        }
         self.unsub_asks.push(Req::WatchedThreads);
         self.start_load(LoadKind::Replace);
     }
@@ -6332,7 +7039,10 @@ impl Mail {
         {
             self.want_open = None;
             self.open_busy = true;
-            out.push(Req::Open { key, query: self.query(None, None, FIRST_PAGE), revision: self.list.revision });
+            // Sign-ins is a list made here, never read again from the engine: at its own revision, an
+            // open the engine once called Stale would be asked for ever.
+            let revision = if self.in_signins_tab() { self.list.revision.max(self.latest) } else { self.list.revision };
+            out.push(Req::Open { key, query: self.query(None, None, FIRST_PAGE), revision });
         }
         if let Some((key, before)) = self.reader.want_earlier.take() {
             out.push(Req::Earlier { key, before, refresh: false });
@@ -6448,11 +7158,12 @@ impl Mail {
         if !self.act_busy
             && self.acts.is_empty()
             && !waiting
+            && self.all_again.is_none()
             && let Some((id, scope, action, except, keys)) = self.all_acts.front()
         {
             self.act_busy = true;
             let revision = match self.all_fixed.get(id) {
-                Some(r) => *r,
+                Some(seen) => seen.revision,
                 None if self.act_rev > 0 && heard <= self.act_rev => self.act_rev + 1,
                 None => heard,
             };
@@ -6469,7 +7180,11 @@ impl Mail {
             // the list needn't be read again between them (4B1).
             let revision = if a.mail.is_some() && self.act_rev > 0 && heard <= self.act_rev { self.act_rev + 1 } else { heard };
             self.act_rev = revision;
-            out.push(Req::Act { id: a.id, target: a.target.clone(), query: self.query(None, None, FIRST_PAGE), revision, edit: a.edit, mail: a.mail.clone(), until: a.until });
+            let mut query = self.query(None, None, FIRST_PAGE);
+            if let Some(scope) = a.place.clone() {
+                query.route.scope = if scope == "@inboxes" { MailScope::Inboxes } else { MailScope::Mailbox(inbox_core::model::MailboxId::new(scope)) };
+            }
+            out.push(Req::Act { id: a.id, target: a.target.clone(), query, revision, edit: a.edit, mail: a.mail.clone(), until: a.until });
         }
         if !self.undo_busy
             && let Some(op) = self.undos.pop_front()
@@ -6500,8 +7215,11 @@ impl Mail {
             self.find_busy = true;
             out.push(Req::SearchMail { text, scope, after });
         }
+        out.extend(self.found_news_request());
         out.extend(self.person_request());
         out.extend(self.know_request());
+        out.extend(self.promise_request());
+        out.extend(self.between_request());
         out.extend(self.browse_requests());
         if std::mem::take(&mut self.want_close) {
             out.push(Req::CloseReader);
@@ -6556,6 +7274,7 @@ impl Mail {
         let (asks, cancels) = self.files.take();
         out.extend(asks.into_iter().map(Req::Attachment));
         out.extend(cancels.into_iter().map(Req::CancelAttachment));
+        self.suggest_tick();
         out.append(&mut self.unsub_asks);
         out.extend(self.split_asks());
         out.extend(self.ai.take_asks().into_iter().map(Req::Ai));
@@ -6675,8 +7394,11 @@ impl Mail {
                 self.find_busy = false;
                 self.want_find.get_or_insert((text, scope, after));
             }
+            Req::FoundRows { .. } => self.found_news_busy = false,
             Req::CloseReader => self.want_close = true,
-            Req::Person { address, to } => self.person_answer(address, to, None),
+            Req::Named { words } => self.person_answer(words, None),
+            Req::Know(k @ inbox_api::know::Know::PromiseDone { .. }) => self.promise_unsent(k),
+            Req::Know(inbox_api::know::Know::Between { .. }) => self.between_unsent(),
             Req::Know(k) => self.know_unsent(k),
             Req::DraftRows { .. } => {
                 self.draft_rows_busy = false;
@@ -6685,7 +7407,7 @@ impl Mail {
             Req::Attachment(a) => self.files.unsent(a),
             Req::CancelAttachment(_) => {}
             Req::Files(a) => self.browse_unsent(a),
-            r @ (Req::Unsubscribe { .. } | Req::AllowImages { .. } | Req::ForbidImages { .. } | Req::SetAutoImages(_) | Req::Pin { .. } | Req::WatchThread { .. } | Req::WatchedThreads | Req::SetAutoArchiveSignin(_) | Req::Invitation { .. } | Req::RespondInvitation { .. } | Req::SenderGroups | Req::SenderChoice { .. } | Req::ScreenedSenders | Req::Screener { .. } | Req::Recommendations | Req::ApplyRecommendation { .. } | Req::DismissRecommendation { .. }) => self.unsub_asks.push(r),
+            r @ (Req::Unsubscribe { .. } | Req::AllowImages { .. } | Req::ForbidImages { .. } | Req::SetAutoImages(_) | Req::Pin { .. } | Req::WatchThread { .. } | Req::WatchedThreads | Req::SetAutoArchiveSignin(_) | Req::Invitation { .. } | Req::RespondInvitation { .. } | Req::SenderGroups | Req::NewsletterReading | Req::SenderChoice { .. } | Req::ScreenedSenders | Req::Screener { .. } | Req::Recommendations | Req::ApplyRecommendation { .. } | Req::DismissRecommendation { .. }) => self.unsub_asks.push(r),
             Req::WarmSplit { .. } => self.warm_split_asking = None,
             Req::Ahead { .. } => self.ahead.asking = None,
             Req::AheadBody { key, message } => {
@@ -6709,10 +7431,10 @@ impl Mail {
         self.rows_sent.clear();
     }
 
-    /// Each IMAP account's conversations on screen and the next screenful, when they change
-    /// (a screenful of scrolling, rows arriving, another place): the engine reads their list
-    /// previews first, and on an expensive or constrained network only theirs (Gmail's rows
-    /// carry their own).
+    /// Each account's conversations on screen and the next screenful, when they change (a
+    /// screenful of scrolling, rows arriving, another place): the engine reads their list previews
+    /// first, and on an expensive or constrained network only theirs, and keeps each where it is
+    /// however it's sorted meanwhile, until it is off screen.
     fn rows_in_view(&mut self, out: &mut Vec<Req>) {
         let (start, end) = (self.visible.start, self.visible.end);
         // A screenful, no more than the rows read ahead (so the window's rows all arrive).
@@ -6728,13 +7450,17 @@ impl Mail {
         }
         let mut now: HashMap<String, Vec<String>> = HashMap::new();
         for i in self.rows_window.clone() {
-            if let Some(Row::Thread(s) | Row::Member { row: s, .. }) = self.list.row(i)
-                && s.facts.preview.is_empty()
-                && self.dir.account(&s.key.account).is_some_and(|a| !matches!(a.info.kind.as_str(), "google" | "synthetic"))
-            {
-                let ids = now.entry(s.key.account.clone()).or_default();
-                if ids.len() < 200 && !ids.contains(&s.key.id) {
-                    ids.push(s.key.id.clone());
+            let shown: Vec<&Key> = match self.list.row(i) {
+                Some(Row::Thread(s) | Row::Member { row: s, .. }) => vec![&s.key],
+                // A sender's row stands where its newest is, and only while there are two: with
+                // those held it stays put as well, whatever happens to the rest behind it.
+                Some(Row::Sender(s)) => s.members.iter().take(2).map(|m| &m.key).collect(),
+                _ => vec![],
+            };
+            for key in shown {
+                let ids = now.entry(key.account.clone()).or_default();
+                if ids.len() < 200 && !ids.contains(&key.id) {
+                    ids.push(key.id.clone());
                 }
             }
         }
@@ -6773,8 +7499,10 @@ impl Mail {
         self.latest = self.latest.max(c.revision);
         // Cleanup's groups and the screener's senders follow the list (clean.rs, screen.rs).
         self.clean_changed(c.list || c.whole_account);
+        self.reading_changed(c.list || c.whole_account);
         self.screen_changed(c.list || c.whole_account);
         self.suggest_changed(c.list || c.whole_account);
+        self.found_changed(&c);
         // Search's results hold still while mail arrives or changes; Refresh catches up.
         if let Some(f) = &mut self.finder
             && !f.answered.is_empty()
@@ -6845,17 +7573,36 @@ impl Mail {
         self.reload_due = Some(self.reload_due.map_or(at, |t| t.min(at)));
     }
 
+    /// What the person filed, or had put back, is so in the engine: the list shows it now, and doesn't
+    /// wait for their hand as it does for what others did. `back` came back: in sight, and the cursor
+    /// on it.
+    pub fn filed_now(&mut self, back: Option<Key>) {
+        if let Some(key) = back
+            && self.open_key().is_none()
+            && self.finder.is_none()
+        {
+            self.landing = Some(Landing::Seen(key));
+        }
+        self.schedule_reload();
+        self.reload_now();
+    }
+
     /// An Undo or Redo reloads the list at once: what it changed is wanted now, not RELOAD_GAP
     /// after the last reload (a sync's throttle).
-    fn reload_now(&mut self) {
+    pub(crate) fn reload_now(&mut self) {
         self.last_reload = f64::NEG_INFINITY;
+        // The person asked for it: it doesn't wait for their hand, nor what waits already.
+        self.reload_asked = true;
+        self.moved_at = f64::NEG_INFINITY;
         if self.reload_due.is_some() {
             self.reload_due = Some(self.last_now);
         }
     }
 
-    /// The engine lost notices: ask again for everything on screen.
+    /// The engine lost notices, or what dates read changed (a new day, zone, region or hour
+    /// setting): ask again for everything on screen, and draw it though the rows are the same.
     pub fn refresh_all(&mut self) {
+        self.redraw = true;
         self.want_dir = true;
         if self.load.is_none() {
             self.start_load(LoadKind::Buffer);
@@ -6890,7 +7637,10 @@ impl Mail {
         // A first download's last page may change nothing but that it's over: no directory change
         // comes for that either, and the counts wait for it.
         let over = state == SyncState::Idle && self.dir.account(account).is_some_and(dir::Dir::climbing);
-        if over || state == SyncState::Removed || stored(&state) || (self.dir.disk_full && state == SyncState::Idle) || (was && !stored(&state)) {
+        // The person is needed now: why, and that it doesn't pass by itself, is the directory's to
+        // say. No change of the mail brings it, as none comes in.
+        let asks = state == SyncState::SignInNeeded && self.dir.account(account).is_some_and(|a| a.sync != SyncState::SignInNeeded);
+        if over || asks || state == SyncState::Removed || stored(&state) || (self.dir.disk_full && state == SyncState::Idle) || (was && !stored(&state)) {
             self.want_dir = true;
         }
         // A first download (or a sync that brought mail) over with nothing listed here yet: the
@@ -6988,6 +7738,35 @@ impl Mail {
         self.list.total() == 0 && self.first_wait.is_some_and(|t| self.last_now < t)
     }
 
+    /// What the empty list says, and the one thing to do, where its mail isn't coming though its
+    /// first download isn't over: the server won't open the inbox, only the person can put it
+    /// right, or it has failed for a while. "Syncing…" would stand there for good.
+    pub fn stopped_note(&self) -> Option<(String, UndoRef)> {
+        if self.list.total() != 0 || self.finder.is_some() {
+            return None;
+        }
+        let closed = |id: &str| self.dir.boxes.iter().any(|b| b.id == id && dir::backfill(b) == dir::Backfill::Refused);
+        let a = match &self.route.scope {
+            MailScope::Mailbox(id) => {
+                let b = self.dir.mailbox(id).filter(|b| closed(&b.id))?;
+                let a = self.dir.account(&b.account)?;
+                if dir::Role::of(&b.role) != dir::Role::Inbox {
+                    return Some((crate::words::FOLDER_REFUSED.to_owned(), UndoRef::Retry(a.info.id.clone())));
+                }
+                a
+            }
+            _ => self.first_pending().and_then(|id| self.dir.account(id)).or_else(|| self.dir.accounts.iter().find(|a| dir::Dir::downloading(a)))?,
+        };
+        let trouble = crate::shell::places::troubles(self).into_iter().find(|t| t.account.as_deref() == Some(a.info.id.as_str()));
+        match trouble {
+            Some(t) if t.needs => Some((t.words, t.action)),
+            // (The box stays closed while a try is under way: the words don't come and go.)
+            _ if self.dir.inbox_of(&a.info.id).is_some_and(|b| closed(&b.id)) => Some((crate::words::inbox_refused(dir::line_name(a)), UndoRef::Retry(a.info.id.clone()))),
+            Some(t) if a.trouble.is_some_and(|t| self.clock().now_ms - t.since_ms >= crate::shell::places::LASTS_MS) => Some((t.words, t.action)),
+            _ => None,
+        }
+    }
+
     /// The empty inbox's line while a first inbox is on its way (a first download runs, or has
     /// ended and the list hasn't read it yet): "Syncing <account>, N messages so far…", the count
     /// over all its rounds, so it never steps back, and never Inbox zero in between.
@@ -7015,6 +7794,7 @@ impl Mail {
     pub fn moved(&mut self, from: Option<&str>, mac: &str, to: &str, now: f64) -> Effects {
         let mut fx = Effects::new();
         self.latest = 0;
+        self.between_stale();
         self.act_rev = 0;
         self.months = None;
         self.split_cache.clear();
@@ -7050,6 +7830,7 @@ impl Mail {
         self.want_sums.clear();
         self.sum_verbs.clear();
         self.op_keys.clear();
+        self.found_ops.clear();
         self.op_done.clear();
         // An undo that hadn't gone yet.
         if !self.undos.is_empty() {
@@ -7061,6 +7842,7 @@ impl Mail {
         let dated = |r: &Row| match r {
             Row::Thread(s) | Row::Member { row: s, .. } => Some(s.facts.date),
             Row::Stack(b) => Some(b.newest),
+            Row::Sender(b) => Some(b.newest),
             _ => None,
         };
         let top = self.visible.start;
@@ -7106,9 +7888,11 @@ impl Mail {
             self.set_selection(Selection::Empty);
         }
         self.gap = None;
+        self.list.fold_forget(account);
+        self.fold_put_back.retain(|k| k.account != account);
         // A notice about its mail, with an Undo that can't be taken any more.
-        if let Notice::Shown { undo: UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Label(_) | UndoRef::GoOn(_), selection, .. } = &self.notice
-            && its(selection)
+        if let Notice::Shown { undo: undo @ (UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Label(_) | UndoRef::GoOn(_)), selection, .. } = &self.notice
+            && (its(selection) || (matches!(selection, Selection::Cursor(Item::Sender(_))) && !self.history.iter().any(|u| u.undo == *undo)))
         {
             self.set_notice(Notice::None);
         }
@@ -7128,6 +7912,8 @@ impl Mail {
 
     /// The engine's answer to a request.
     pub fn answer(&mut self, req: Req, result: Result<Answer, Fault>, now: f64) -> Effects {
+        // (What this brings is new from now, not from when somebody last pressed a key.)
+        self.looked(now);
         let previewed = self.reader.key.clone();
         let mut fx = self.answer_inner(req, result, now);
         // An answer that moved the cursor (search results, the list changing) lands a page read
@@ -7186,6 +7972,11 @@ impl Mail {
         match req {
             Req::Directory => {
                 self.dir_busy = false;
+                let unread = matches!(&result, Err(f) if dir::unread(f));
+                if unread != self.unread_dir {
+                    self.unread_dir = unread;
+                    self.revs.dir += 1;
+                }
                 match result {
                     Ok(Answer::Directory(page)) => {
                         self.dir_failed = false;
@@ -7194,9 +7985,14 @@ impl Mail {
                             MailScope::Mailbox(id) => self.dir.mailbox(id).map(|b| (dir::Role::of(&b.role), if b.leaf.trim().is_empty() { b.name.clone() } else { b.leaf.clone() }, b.account.clone())),
                             _ => None,
                         };
-                        self.dir.replace(page);
+                        // Redrawn when the places changed, or when the empty list's words do (still
+                        // syncing, or Inbox zero): that follows the first download, not the page alone.
+                        let waited = (self.first_pending().map(str::to_owned), self.first_settle.is_some());
+                        let changed = self.dir.replace(page);
                         self.follow_first();
-                        self.revs.dir += 1;
+                        if changed || waited != (self.first_pending().map(str::to_owned), self.first_settle.is_some()) {
+                            self.revs.dir += 1;
+                        }
                         // from:me and to:me in search are the person's own addresses (find.rs).
                         find::set_me(self.dir.accounts.iter().flat_map(|a| a.info.address.iter().cloned().chain(a.identities.iter().map(|i| i.address.clone()))).collect());
                         // A mailbox that's gone leaves for every inbox; a label deleted on another
@@ -7266,6 +8062,7 @@ impl Mail {
                             Row::Thread(s) | Row::Member { row: s, .. } => Some(s.facts.date),
                             Row::Stack(_) if column => Some(i64::MIN),
                             Row::Stack(st) => Some(st.newest),
+                            Row::Sender(st) => Some(st.newest),
                             _ => None,
                         });
                         // Nothing reaches the date: the engine lands on the list's last row (a
@@ -7361,6 +8158,11 @@ impl Mail {
                 if round != self.round {
                     return fx;
                 }
+                let unread = matches!(&result, Err(f) if dir::unread(f));
+                if unread != self.unread_list {
+                    self.unread_list = unread;
+                    self.revs.list += 1;
+                }
                 match result {
                     Ok(Answer::View(page)) => {
                         self.accept_page(query, page, &mut fx);
@@ -7388,6 +8190,12 @@ impl Mail {
                         self.leaving_drafts = false;
                         self.leaving_scheduled = false;
                         self.load = None;
+                        // Only a read ends an empty inbox's wait: without another it would say
+                        // it's syncing for good.
+                        if self.first_coming.is_some() && self.list.total() == 0 && self.inbox_here() {
+                            let at = self.last_now + FIRST_AGAIN;
+                            self.reload_due = Some(self.reload_due.map_or(at, |t| t.max(at)));
+                        }
                     }
                 }
             }
@@ -7415,8 +8223,9 @@ impl Mail {
                         self.revs.reader += 1;
                     }
                     _ => {
-                        if result.is_ok() {
+                        if result.is_ok() && self.failing_fetch.contains(&key.account) {
                             self.failing_fetch.retain(|a| *a != key.account);
+                            self.revs.reader += 1;
                         }
                         if self.hydrate_failed.remove(&message).is_some() {
                             self.revs.reader += 1;
@@ -7609,9 +8418,13 @@ impl Mail {
                     }
                 }
             }
-            Req::RespondInvitation { message, answer, .. } => {
+            Req::RespondInvitation { key, message, answer, .. } => {
                 if let Some(at) = self.invite_pending.iter().position(|x| *x == message) {
                     self.invite_pending.remove(at);
+                }
+                // The engine went away with it (the app closing, too): the next start looks.
+                if !matches!(result, Err(Fault::Closed)) {
+                    fx.push(Effect::AnswerHeard(message.clone()));
                 }
                 match result {
                     Ok(Answer::Submission(o)) => {
@@ -7622,13 +8435,14 @@ impl Mail {
                     Err(f) => {
                         // Not sent: the answers are offered again, and why is said (unless a later
                         // answer has taken its place).
+                        self.ai.action_failed(&key, ai_state::INVITE_ANSWER);
                         if self.invite_answers.get(&message) == Some(&answer) {
                             self.invite_answers.remove(&message);
                             if !self.invite_taken_back.contains(&message) {
                                 self.invite_taken_back.push(message.clone());
                             }
                         }
-                        self.show_notice(NoticeKind::Failed, format!("Couldn't send your answer. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
+                        self.show_notice(NoticeKind::Failed, if self.dir.demo() { crate::words::DEMO_ANSWER.to_owned() } else { dir::answer_unsent(f) }, None, UndoRef::None, now, &mut fx);
                     }
                 }
                 self.revs.reader += 1;
@@ -7664,8 +8478,13 @@ impl Mail {
                     let said = who.map_or_else(|| "Unsubscribed from the list.".to_owned(), |who| format!("Unsubscribed from {who}."));
                     self.show_notice(NoticeKind::Info, said, None, UndoRef::None, now, &mut fx);
                 }
+                self.unsub_settled(&message);
                 self.unsub.insert(message, st);
                 self.revs.reader += 1;
+            }
+            Req::NewsletterReading => {
+                let list = if let Ok(Answer::NewsletterReading(v)) = result { Some(v) } else { None };
+                fx.extend(self.reading_answered(list, now));
             }
             Req::SenderGroups => match result {
                 Ok(Answer::SenderGroups(groups)) => fx.extend(self.clean_answered(Some(groups), now)),
@@ -7683,7 +8502,7 @@ impl Mail {
             },
             Req::Screener { .. } => {
                 if let Err(f) = result {
-                    self.show_notice(NoticeKind::Failed, format!("Couldn't change the screener. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
+                    self.show_notice(NoticeKind::Failed, format!("Couldn't change how new senders are handled. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
                 }
                 self.screen_refresh();
             }
@@ -7755,12 +8574,14 @@ impl Mail {
                     self.want_reader.get_or_insert((key, false, None));
                 }
             }
-            Req::WarmSplit { scope, tab, .. } => {
+            Req::WarmSplit { scope, tab, query } => {
                 if self.warm_split_asking.as_ref() == Some(&(scope.clone(), tab)) {
                     self.warm_split_asking = None;
                 }
                 if let Ok(Answer::View(mut page)) = result
                     && page.active_tab == Some(tab)
+                    // Asked for as the list folded then: no use once that has changed.
+                    && query.fold == self.fold_query()
                 {
                     mark_sent_files(&mut page.rows, &self.sent_files);
                     if self.split_cache.len() >= 12 && !self.split_cache.contains_key(&(scope.clone(), tab)) {
@@ -7869,8 +8690,8 @@ impl Mail {
                 if self.ahead.page(&key).is_some() || self.reader.key.as_ref() == Some(&key) {
                     self.ahead.bodies.insert(message, body);
                 }
-                // The worker prepares it next sync.
-                self.revs.reader += 1;
+                // The worker prepares it at the next sync, which every poll makes; nothing on
+                // screen changes for a conversation that isn't.
             }
             Req::Attachment(a) => {
                 let at = a.at.clone();
@@ -7926,7 +8747,8 @@ impl Mail {
             Req::Files(a) => self.browse_answer(a, result),
             Req::DraftRows { .. } => {
                 self.draft_rows_busy = false;
-                if let Ok(Answer::DraftRows(mut rows)) = result {
+                if let Ok(Answer::DraftRows(rows)) = result {
+                    let mut rows = self.with_waiting(rows);
                     rows.retain(|r| !self.deleted.contains(&r.id));
                     // The cursor stays on its draft as the rows change places.
                     let on = self.draft_rows.get(self.draft_at()).map(|d| d.id.clone());
@@ -7937,14 +8759,17 @@ impl Mail {
                     self.revs.list += 1;
                 }
             }
+            Req::Know(k @ inbox_api::know::Know::PromiseDone { .. }) => fx.extend(self.promise_answer(k, result, now)),
+            Req::Know(inbox_api::know::Know::Between { .. }) => self.between_answer(result, now),
             Req::Know(k) => self.know_answer(k, result),
-            Req::Person { address, to } => {
+            Req::Named { words } => {
                 let page = match result {
                     Ok(Answer::SearchPage(p)) => Some(p),
                     _ => None,
                 };
-                self.person_answer(address, to, page);
+                self.person_answer(words, page);
             }
+            Req::FoundRows { keys } => self.found_news(&keys, if let Ok(Answer::MailBatchPreview { rows, .. }) = result { Some(rows) } else { None }),
             Req::SearchMail { text, scope, after } => {
                 self.find_busy = false;
                 if let Some(f) = &mut self.finder {
@@ -7964,7 +8789,8 @@ impl Mail {
                     // "Select all 617 results": each page's results join the picks, and the next
                     // is asked for until there are none (5R3); a waiting action then goes.
                     if self.find_pick_all {
-                        self.picked = self.thread_keys();
+                        // Not one the person let go meanwhile.
+                        self.picked = self.thread_keys().into_iter().filter(|k| !self.find_let_go.contains(k)).collect();
                         self.picks_changed();
                         let next = self.finder.as_ref().and_then(|f| f.next.clone());
                         match next {
@@ -8212,9 +9038,15 @@ impl Mail {
     /// A whole-mailbox action's answer: its op takes the notice's and the stack's Undo
     /// (UndoMail undoes it all); then the list is read again.
     fn answer_act_all(&mut self, id: u64, result: Result<Answer, Fault>, now: f64, fx: &mut Effects) {
+        if matches!(result, Err(Fault::Stale)) && self.all_fixed.contains_key(&id) {
+            if !self.all_reads_again(id) {
+                self.all_given_up(id, now, fx);
+            }
+            return;
+        }
         match result {
             // The engine moved on: it goes again once the engine says its revision. Once for a
-            // whole mailbox (what's in it changed); hand-picked conversations are named, so a
+            // mailbox marked read from the sidebar; hand-picked conversations are named, so a
             // newer revision changes nothing about what they are, and they go again as single
             // actions do: a busy mailbox (a download, the move's own first half) isn't a refusal.
             Err(Fault::Stale)
@@ -8236,6 +9068,7 @@ impl Mail {
             _ => None,
         };
         let did = popped.as_ref().map(|p| self.done_words(&p.2));
+        let what = popped.as_ref().map(|p| p.2.clone());
         // Picked conversations' changes shown at once (SubmitMailKeys): kept until the list has
         // them, or taken back if it didn't happen.
         let keys = popped.and_then(|p| p.4);
@@ -8255,7 +9088,16 @@ impl Mail {
                     self.op_done.insert(op, d);
                 }
                 if let Some(k) = &keys {
+                    // Fewer than were picked: the results are older than the mail.
+                    if conversations < k.len() {
+                        self.found_stale();
+                    }
                     self.op_keys.insert(op, k.clone());
+                    if let Some(what) = &what
+                        && self.finder.is_some()
+                    {
+                        self.found_ops.insert(op, (k.clone(), what.clone()));
+                    }
                 }
                 self.mail_ops.push(MailOp { op, account: String::new(), verb, subject: None, label, waiting: HashMap::new(), sum: Some(Sum::Bulk { all: conversations }) });
                 self.want_receipts = true;
@@ -8290,11 +9132,13 @@ impl Mail {
                     if let Some(done) = &done {
                         text.clone_from(done);
                     }
+                    let stays = crate::words::stays_at(text).or_else(|| text.starts_with(crate::words::MARKED_DONE).then(|| text.find(THEY_STAY)).flatten()).map(|at| text.split_off(at)).unwrap_or_default();
                     if (text.starts_with(crate::words::MARKED_DONE) || !text.starts_with("Marked")) && !text.contains("tarred") && !text.contains(" · ")
                         && let Some((verb, _)) = text.rsplit_once(' ')
                     {
                         *text = format!("{verb} {}", dir::grouped(conversations));
                     }
+                    text.push_str(&stays);
                     self.revs.notice += 1;
                 }
                 if let Some(i) = self.undo_after.iter().position(|a| *a == id) {
@@ -8303,8 +9147,41 @@ impl Mail {
                 }
             }
             Ok(_) => {
+                let already = self.already_done(id);
                 self.answered(id);
+                // What its notice says didn't happen: the rest of the action speaks for itself, or it
+                // says that nothing did.
+                let up = matches!(&self.notice, Notice::Shown { undo, .. } if *undo == UndoRef::Pending(id));
+                let next = self.history.iter().find(|u| u.undo == UndoRef::Pending(id)).and_then(|u| u.group.first().cloned());
                 self.drop_undo(id);
+                self.schedule_reload();
+                // Results of a search, none of which changed: back where each was, and said.
+                let found = self.finder.is_some().then_some(keys).flatten().unwrap_or_default();
+                for k in found.iter().rev() {
+                    self.unedit_found(k, what.as_ref());
+                    self.found_done(k, what.as_ref());
+                }
+                if !found.is_empty() && already.is_none() {
+                    self.local.retain(|e| e.act != id);
+                    self.found_stale();
+                    self.notice_own = true;
+                    self.show_notice(NoticeKind::Info, crate::words::CHANGED_SINCE.to_owned(), None, UndoRef::None, now, fx);
+                } else if up && already.is_none() {
+                    if let Some(next) = next {
+                        if let Notice::Shown { undo, .. } = &mut self.notice {
+                            *undo = next;
+                        }
+                    } else {
+                        self.notice_own = true;
+                        self.show_notice(NoticeKind::Info, crate::words::NOTHING_CHANGED.to_owned(), None, UndoRef::None, now, fx);
+                    }
+                }
+                if let Some((words, subject)) = already {
+                    // The answer to a key just pressed: it doesn't wait behind an earlier Undo,
+                    // which would read as this one's.
+                    self.notice_own = true;
+                    self.show_notice(NoticeKind::Info, words, subject, UndoRef::None, now, fx);
+                }
             }
             Err(f) => {
                 // The other halves of the same action (a Gmail move's label and its taking off):
@@ -8328,7 +9205,7 @@ impl Mail {
                 self.local.retain(|e| e.act != id);
                 // Back where each was: the last taken out goes back first.
                 for k in keys.iter().flatten().rev() {
-                    self.unedit_found(k);
+                    self.unedit_found(k, what.as_ref());
                 }
                 let words = if f == Fault::Storage {
                     DISK_REFUSED.to_owned()
@@ -8363,6 +9240,19 @@ impl Mail {
     }
 
     fn answer_act_inner(&mut self, id: u64, act: Option<Act>, result: Result<Answer, Fault>, now: f64, fx: &mut Effects) {
+        // Nothing came of it: a search result it took out is back where it was.
+        let again = matches!(result, Err(Fault::Stale)) && act.as_ref().is_some_and(|a| a.retried < STALE_TRIES);
+        if !again
+            && !matches!(result, Ok(Answer::Action(_)))
+            // (A reminder's answer is another, and it did happen.)
+            && let Some(a) = act.as_ref().filter(|a| a.until.is_none() || result.is_err())
+            && let Target::Thread(k) = &a.target
+        {
+            self.unedit_found(k, Some(&a.does()));
+            if result.is_ok() {
+                self.found_done(k, Some(&a.does()));
+            }
+        }
         // Nothing was recorded, so the engine's revision didn't move on as the next change would
         // expect of it (each after a failure said "The mailbox changed").
         if result.is_err() {
@@ -8402,7 +9292,8 @@ impl Mail {
                     let (_, kind, text, subject, before) = self.deferred.remove(i);
                     self.show_notice(kind, text, subject, UndoRef::Pending(id), now, fx);
                     if let Some(u) = self.history.last_mut() {
-                        u.again = act.clone();
+                        // (A reminder's redo would be an archive.)
+                        u.again = act.clone().filter(|a| a.until.is_none());
                     }
                     if let Notice::Shown { selection, .. } = &mut self.notice {
                         *selection = before.clone();
@@ -8423,6 +9314,9 @@ impl Mail {
                     };
                     if let Some(l) = &label {
                         self.note_op_label(op, l);
+                    }
+                    if self.finder.as_ref().is_some_and(|f| f.touched.contains(key)) {
+                        self.found_ops.insert(op, (vec![key.clone()], a.does()));
                     }
                     self.mail_ops.push(MailOp { op, account: key.account.clone(), verb, subject, label, waiting: HashMap::new(), sum: None });
                 }
@@ -8445,6 +9339,7 @@ impl Mail {
                 }
             }
             Ok(_) => {
+                let already = self.already_done(id);
                 self.answered(id);
                 // Back from Reminders: several changes of the engine's own, so its revision is
                 // heard again before the next.
@@ -8456,13 +9351,34 @@ impl Mail {
                 self.schedule_reload();
                 // Nothing changed (archiving a draft, or a conversation in Sent that isn't in the
                 // inbox): nothing is said and nothing goes on the stack (W2). A notice already up
-                // for it goes.
-                if let Notice::Shown { undo, .. } = &self.notice
+                // for it goes, or waits for the others it speaks for. Where the row is one that
+                // stays when it's done, it says it was.
+                let next = self.history.iter().find(|u| u.undo == UndoRef::Pending(id)).and_then(|u| u.group.first().cloned());
+                if let Notice::Shown { undo, .. } = &mut self.notice
                     && *undo == UndoRef::Pending(id)
                 {
-                    self.set_notice(Notice::None);
+                    match next {
+                        Some(next) => *undo = next,
+                        None => self.set_notice(Notice::None),
+                    }
                 }
                 self.drop_undo(id);
+                if let Some((words, subject)) = already {
+                    // The answer to a key just pressed: it doesn't wait behind an earlier Undo,
+                    // which would read as this one's.
+                    self.notice_own = true;
+                    self.show_notice(NoticeKind::Info, words, subject, UndoRef::None, now, fx);
+                } else if let Some(a) = act.as_ref().filter(|a| a.until.is_none())
+                    && let Target::Thread(k) = &a.target
+                    && !matches!(a.does(), MailAction::Archive | MailAction::Read(_))
+                    && self.finder.as_ref().is_some_and(|f| f.hits.iter().any(|h| h.row.key == *k))
+                {
+                    // A search result, which can be older than the mail: never a silent nothing. It
+                    // may be so already (deleted elsewhere), so it isn't told as a failure to try again.
+                    let subject = a.subject.clone();
+                    self.found_stale();
+                    self.show_notice(NoticeKind::Info, crate::words::CHANGED_SINCE.to_owned(), subject, UndoRef::None, now, fx);
+                }
             }
             Err(Fault::Stale) if act.as_ref().is_some_and(|a| a.retried < STALE_TRIES) => {
                 // The engine moved on under it. An account's change goes again once the engine
@@ -8477,7 +9393,7 @@ impl Mail {
                     self.act_answered_at = now;
                     fx.push(Effect::WakeAt(now + 0.16));
                 } else if self.load.is_none() {
-                    self.start_load(LoadKind::Buffer);
+                    self.read_asked();
                 }
             }
             // A Google account that's read-only for now: the change goes back, and the notice
@@ -8489,7 +9405,7 @@ impl Mail {
                 self.revs.reader += 1;
                 let account = act.and_then(|a| match a.target {
                     Target::Thread(k) => Some(k.account),
-                    Target::Stack(_) => None,
+                    Target::Stack(_) | Target::Threads(_) => None,
                 });
                 let undo = account.map_or(UndoRef::None, UndoRef::Allow);
                 self.show_notice(NoticeKind::Failed, crate::words::READ_ONLY.to_owned(), None, undo, now, fx);
@@ -8507,11 +9423,13 @@ impl Mail {
                     b.4 = Some(f);
                 }
                 if self.load.is_none() {
-                    self.start_load(LoadKind::Buffer);
+                    self.read_asked();
                 }
             }
             Err(f) => {
                 self.local.retain(|e| e.act != id);
+                // (Before its Undo is dropped, which would leave nothing to tell the notice by.)
+                let said = matches!(&self.notice, Notice::Shown { undo: UndoRef::Pending(x), .. } if *x == id);
                 self.drop_undo(id);
                 // A write that couldn't be saved may be a full disk: say so, and ask the
                 // directory, which knows (3W5).
@@ -8523,13 +9441,13 @@ impl Mail {
                 };
                 // The refusal of the action whose notice is up takes its place; of an earlier one, it's
                 // news that waits behind the Undo up now.
-                if matches!(&self.notice, Notice::Shown { undo: UndoRef::Pending(x), .. } if *x == id) {
+                if said {
                     self.show_notice(NoticeKind::Failed, words, None, UndoRef::None, now, fx);
                 } else {
                     self.show_late_notice(NoticeKind::Failed, words, None, now, fx);
                 }
                 if self.load.is_none() {
-                    self.start_load(LoadKind::Buffer);
+                    self.read_asked();
                 }
             }
         }
@@ -8599,6 +9517,7 @@ impl Mail {
         if bundled || splits {
             q.route.all = false;
         }
+        q.fold = self.fold_query();
         q.epoch = self.epoch;
         q.after = after;
         q.at_revision = at;
@@ -8606,12 +9525,21 @@ impl Mail {
         q
     }
 
+    /// `start_load` for what the person did.
+    fn read_asked(&mut self) {
+        self.reload_asked = true;
+        self.start_load(LoadKind::Buffer);
+    }
+
     fn start_load(&mut self, kind: LoadKind) {
+        // Read again from the start, it's still the one they asked for.
+        self.asked = std::mem::take(&mut self.reload_asked) || (self.asked && self.load.is_some());
         self.round += 1;
         self.incoming = None;
         self.want_more = false;
         // A new place has nothing to do with where a move left the person.
         if matches!(kind, LoadKind::Replace) {
+            self.waits = None;
             self.move_anchor = None;
             self.reload_due = None;
         }
@@ -8643,7 +9571,136 @@ impl Mail {
         // Gathering a first download's rows: not before that's over (the sync's end wakes it
         // sooner).
         let wait = self.first_wait.filter(|_| self.first_gather());
-        self.reload_due.map(|t| wait.map_or(t, |w| t.max(w)))
+        let reload = self.reload_due.map(|t| wait.map_or(t, |w| t.max(w)));
+        let shown = self.waits.as_ref().map(|_| self.hand().unwrap_or(self.last_now));
+        reload.into_iter().chain(shown).chain(self.rises_now().then_some(self.last_now)).reduce(f64::min)
+    }
+
+    /// The app's window went to the back, or came to the front.
+    pub fn set_away(&mut self, away: bool) {
+        self.away = away;
+    }
+
+    /// Whether rows left out of `Do now` on screen go up there now. A row that isn't pressed or
+    /// answered changes its place only where nobody can be looking: the window has been left, or the
+    /// list is opened again. Never under a hand, however still it is.
+    fn rises_now(&self) -> bool {
+        self.rises && self.away && self.list_shown() && self.overlay == Overlay::None && !self.picking() && self.waits.is_none()
+    }
+
+    /// Until when a change isn't shown, for the pointer on a row (the person is about to press it):
+    /// until it leaves the list or has rested long enough to be only lying there. Rows of every
+    /// kind stay where they are, whatever came, went or was sorted. None: nothing is in the way.
+    fn hand(&self) -> Option<f64> {
+        let on = self.under.is_some() && !self.keys_driving && self.list_shown() && self.missing().is_none();
+        let since = if self.waits.is_some() { self.waits_since } else { self.last_now };
+        on.then(|| self.moved_at.min(since) + HAND_RESTS).filter(|t| self.last_now < *t)
+    }
+
+    /// The list read again, whole: on screen now, or once the pointer isn't on a row that would
+    /// move.
+    fn bring(&mut self, list: List, fx: &mut Effects) {
+        if self.asked || self.hand().is_none() {
+            return self.land(list, true, fx);
+        }
+        if self.waits.is_none() {
+            self.waits_since = self.last_now;
+        }
+        self.waits_new = self.news_in(&list);
+        self.waits = Some(list);
+        self.load = None;
+        self.buffer_from_top = false;
+        // "1 new", beside the tabs.
+        self.revs.list += 1;
+    }
+
+    /// The time up to `now` went by with the window as it is: what came a moment ago was in sight for
+    /// it, unless something was over it (a sheet, a menu, an open conversation, a new message, Ask in a
+    /// narrow window). Once it was for long enough, it's new no more. What takes such a cover away
+    /// outside `step` says so first.
+    pub(crate) fn looked(&mut self, now: f64) {
+        let secs = (now - self.looked_at).max(0.0);
+        self.looked_at = self.looked_at.max(now);
+        if self.landed_in.is_empty() && self.landed_behind.is_empty() && self.finder.as_ref().is_none_or(|f| f.news.came.is_empty()) {
+            return;
+        }
+        let ask = crate::shell::trailing_sidebar_layout(self.effective_viewport_width(), self.unified_chat.open, self.unified_chat.width_pt);
+        if self.overlay != Overlay::None || ask.covers {
+            return;
+        }
+        let list = self.reply != Reply::New && (self.list_shown() || self.split_on());
+        // Open, a conversation shows what came in it.
+        let open = self.open_key().cloned();
+        let mut pass = |fresh: &mut HashMap<Key, f64>| {
+            fresh.retain(|k, seen| {
+                if list || open.as_ref() == Some(k) {
+                    *seen += secs;
+                }
+                *seen < JUST_LANDED
+            });
+        };
+        pass(&mut self.landed_in);
+        pass(&mut self.landed_behind);
+        if let Some(f) = &mut self.finder {
+            pass(&mut f.news.came);
+        }
+    }
+
+    /// New mail in a conversation that the person can't have seen in it: it is in the list that waits
+    /// for the pointer to leave, or landed a moment ago. Done or Delete would take it with the rest.
+    pub(super) fn unseen_in(&self, key: &Key) -> bool {
+        if let Some(unseen) = self.found_unseen(key) {
+            return unseen;
+        }
+        let just = self.landed_in.contains_key(key);
+        // Open, it shows what came as it came.
+        if self.reader.key.as_ref() == Some(key) && self.open_key() == Some(key) {
+            return just;
+        }
+        just || self.waits.as_ref().is_some_and(|new| self.list.grown(new, key))
+    }
+
+    /// The one gate for all that takes a conversation out of the list: with mail in it nobody has seen,
+    /// that is shown, and nothing is done yet.
+    pub(super) fn waits_for_a_look(&mut self, key: &Key, now: f64, fx: &mut Effects) -> bool {
+        let waits = self.unseen_in(key);
+        if waits {
+            self.show_unseen(key, now, fx);
+        }
+        waits
+    }
+
+    /// Asked to take away conversations with mail nobody has seen: the list as it is now, the cursor
+    /// on the first of them, and nothing taken.
+    pub(super) fn show_unseen(&mut self, key: &Key, now: f64, fx: &mut Effects) {
+        let subject = self.shown(key).map(|s| s.facts.subject.clone());
+        let found = self.found_unseen(key).is_some();
+        if !found && let Some(list) = self.waits.take() {
+            self.land(list, true, fx);
+        }
+        let item = Item::Thread(key.clone());
+        if !found && self.open_key() != Some(key) && self.list.position(&item).is_some() {
+            self.set_selection(Selection::Cursor(item));
+        }
+        self.notice_own = true;
+        self.show_notice_for(NoticeKind::Info, crate::words::CAME_MEANWHILE.to_owned(), subject, UndoRef::None, 5.0, now, fx);
+    }
+
+    /// The list that waited, once nothing is in its way.
+    pub fn show_waiting(&mut self, now: f64) -> Effects {
+        let mut fx = Effects::new();
+        self.looked(now);
+        self.last_now = self.last_now.max(now);
+        if self.hand().is_none()
+            && let Some(list) = self.waits.take()
+        {
+            self.land(list, true, &mut fx);
+        }
+        if self.rises_now() {
+            self.rises = false;
+            self.reload_due = Some(self.last_now);
+        }
+        fx
     }
 
     /// Round 18 (composing): the conversations with a message just sent with files (the outbox's).
@@ -8713,7 +9770,7 @@ impl Mail {
                 }
                 let done = self.incoming.as_ref().is_some_and(|inc| inc.end() >= self.refresh_target(Some(inc.total())) || inc.next.is_none());
                 if done && let Some(inc) = self.incoming.take() {
-                    self.land(inc, true, fx);
+                    self.bring(inc, fx);
                 }
             }
             Some(_) => {}
@@ -8759,6 +9816,11 @@ impl Mail {
     /// kept on its conversation (or where it was, if that's gone), and what was waiting for
     /// it done.
     fn land(&mut self, mut list: List, same_place: bool, fx: &mut Effects) {
+        self.waits = None;
+        self.asked = false;
+        if let Some(change) = self.sample {
+            strip::sample(&mut list, change);
+        }
         self.held = None;
         // Whatever lands while a place is on its way is that place's (a read it started, or the
         // buffer one that took over from it): the old place's reads are dropped when it's chosen.
@@ -8777,13 +9839,26 @@ impl Mail {
         // Promote genuinely time-sensitive or triage-urgent threads into a sticky `Do now` section
         // directly above `Today` — strictly scoped to the `Needs you` Home tab.
         if self.splits_here() && list.active_tab == Some(inbox_core::views::HOME_NEEDS_YOU) {
-            do_now::apply(&mut list, &self.clock);
+            let staying = if same_place && !self.away { do_now::Staying::of(&self.list, self.visible.clone()) } else { do_now::Staying::default() };
+            self.rises = staying.keeps_any_back(&list, &self.clock);
+            do_now::apply(&mut list, &self.clock, &staying);
+        } else {
+            self.rises = false;
         }
         let revision = list.revision;
         let now = self.last_now;
+        if same_place {
+            self.landed_at = now;
+            let had: std::collections::HashSet<&Key> = self.list.behind_senders().collect();
+            // (Read again at once, as sorting does, what came before is no more seen than it was.)
+            let grown = self.list.grown_in(&list);
+            self.landed_in.extend(grown.into_iter().map(|k| (k, 0.0)));
+            let behind: Vec<Key> = list.behind_senders().filter(|k| !had.contains(k) && !self.list.index.contains_key(*k)).cloned().collect();
+            self.landed_behind.extend(behind.into_iter().map(|k| (k, 0.0)));
+        }
         // The settling hold is for this place's own list read again, never another place's (G H
         // just after H: Reminders holds the conversation, rightly).
-        self.local.retain(|e| e.keeps(revision, |k| same_place && list.position(&Item::Thread(k.clone())).is_some(), now));
+        self.local.retain(|e| e.keeps(revision, |k| same_place && list.holds(k), now));
         // One kept only by the hold: the list is read again until it has the change or the hold ends.
         if self.local.iter().any(|e| e.answered && revision > e.revision) {
             self.schedule_reload();
@@ -8794,17 +9869,29 @@ impl Mail {
             list.kept_headings = std::mem::take(&mut self.list.kept_headings);
             list.aired = std::mem::take(&mut self.list.aired);
             list.taken = std::mem::take(&mut self.list.taken);
+            list.fold_taken = std::mem::take(&mut self.list.fold_taken);
+            list.fold_rows = std::mem::take(&mut self.list.fold_rows);
             list.reindex();
+        }
+        // A bulk action's many at once, in one pass over the rows.
+        let many = self.local.len() > 1;
+        if many {
+            list.begin_batch();
         }
         for e in &self.local {
             list.apply(e);
+        }
+        if many {
+            list.end_batch();
         }
         // Rows an Undo put back stay while the engine is still taking the change back (a list read
         // before it doesn't have them yet); one it has them in, or none in flight, lets them go.
         let undoing = self.undo_busy || !self.undos.is_empty() || !self.undo_after.is_empty() || revision < self.latest;
         if !same_place || !undoing {
             self.put_back.clear();
+            self.fold_put_back.clear();
         }
+        list.fold_back(&self.fold_put_back);
         for (k, t) in &self.put_back {
             list.put_back(k, t);
         }
@@ -8819,6 +9906,10 @@ impl Mail {
         // would show unread again: kept on this one until a list read after it lands.
         self.open_reads.retain(|(_, at)| revision <= *at);
         mark_open_reads(&mut list, revision, &self.open_reads, &self.local);
+        if same_place {
+            self.picks_meet(&list, now, fx);
+        }
+        self.all_meets(&mut list, now, fx);
         let old_at = self.cursor().and_then(|c| self.list.position(&c));
         let old_total = self.list.total();
         let old_items: Vec<Item> = if same_place { self.list.items() } else { Vec::new() };
@@ -8835,6 +9926,7 @@ impl Mail {
         // The download is over: its mail has been filed once a read finds nothing new for a while
         // (a read begun before its last change says nothing). Rows that come first don't end the
         // wait: filing may move them on.
+        let waited = self.first_coming.is_some();
         if let Some(settle) = &mut self.first_settle {
             if revision > settle.revision {
                 settle.revision = revision;
@@ -8860,7 +9952,7 @@ impl Mail {
         if same_place && !to_top && let Some(first) = old_items.first() {
             let had: std::collections::HashSet<&Item> = old_items.iter().collect();
             let new_items = list.items();
-            let above = new_items.iter().take_while(|i| *i != first).filter(|i| !had.contains(i) && matches!(i, Item::Thread(_))).count();
+            let above = new_items.iter().take_while(|i| *i != first).filter(|i| !had.contains(i) && matches!(i, Item::Thread(k) if list.summary(k).is_some_and(|s| self.just_came(s)))).count();
             // Rows read again from higher up than were held aren't news: only what moved the row
             // down from where it was is, and nothing is where that row isn't in what was read.
             let above = match (self.list.position(first), list.position(first)) {
@@ -8905,14 +9997,30 @@ impl Mail {
             matches!((above.and_then(|a| list.position(a)), list.position(c)), (Some(a), Some(c)) if c < a)
         });
         list.published_end = list.end();
-        list.version = self.list.version.wrapping_add(1);
+        // The same rows again (a sync's page below them, another tab's mail sorted): nothing to
+        // draw, and the rows as they were built still stand. An empty list whose wait for a first
+        // download ends here says something else, though: Inbox zero, not that it's syncing.
+        let news = std::mem::take(&mut self.redraw) || !same_place || !list.shows_as(&self.list) || waited != self.first_coming.is_some();
+        list.version = if news { self.list.version.wrapping_add(1) } else { self.list.version };
         self.list = list;
+        for r in &self.list.held {
+            if let Row::Thread(s) | Row::Member { row: s, .. } = r {
+                let at = self.newest.entry(s.key.account.clone()).or_insert(s.facts.date);
+                *at = s.facts.date.max(*at);
+            }
+        }
         self.turn_page();
         // The split the engine opened on is the place from here on: emptying it stays in it.
         if self.splits_here() {
             self.home = self.route.scope.clone();
             if self.route.tab.is_none() {
+                let was = self.route.clone();
                 self.route.tab = self.list.active_tab;
+                // A screen over the inbox that was opened as it was being entered is over it still.
+                let over = [&mut self.clean.route, &mut self.clean.opening, &mut self.screen.route, &mut self.suggest.route];
+                for r in over.into_iter().filter(|r| r.as_ref() == Some(&was)) {
+                    *r = Some(self.route.clone());
+                }
             }
         }
         if !same_place {
@@ -8930,7 +10038,9 @@ impl Mail {
             self.show_notice_for(NoticeKind::Elsewhere, words, subject, next.map_or(UndoRef::None, UndoRef::GoOn), NOTICE_SECS * 2.0, now, fx);
         }
         self.load = None;
-        self.revs.list += 1;
+        if news {
+            self.revs.list += 1;
+        }
         self.buffer_from_top = false;
         if self.list.revision < self.latest {
             self.schedule_reload();
@@ -8960,7 +10070,7 @@ impl Mail {
         } else if let Some(item) = moved_up {
             // The cursor's row went up the list (a reply in it): the list follows it.
             fx.push(Effect::Reveal(item_key(&item)));
-        } else if to_top {
+        } else if to_top && self.finder.is_none() {
             if let Some(first) = self.list.items().into_iter().next()
                 && self.cursor().as_ref() != Some(&first)
             {
@@ -9030,8 +10140,26 @@ impl Mail {
     }
 
     fn apply_landing(&mut self, landing: Landing, fx: &mut Effects) {
+        // A search's result needn't be in the mailbox behind it: brought back there by an Undo, the
+        // cursor stays on it.
+        if let Landing::On(Item::Thread(key)) = &landing
+            && self.finder.as_ref().is_some_and(|f| !f.query.trim().is_empty() && f.hits.iter().any(|h| h.row.key == *key))
+        {
+            return;
+        }
+        // Nor does the list behind a search take the cursor off its results.
+        if self.finder.as_ref().is_some_and(|f| !f.in_field) && self.list_shown() && self.on_results(&self.selection) {
+            return;
+        }
         let item = match landing {
             Landing::On(item) => self.list.position(&item).map(|_| item),
+            Landing::Seen(key) => {
+                let item = Item::Thread(key);
+                if self.list.position(&item).is_none() {
+                    return;
+                }
+                Some(item)
+            }
             Landing::At(i) => self.items_from(i),
             Landing::First => self.list.items().into_iter().next(),
             Landing::Carry(key, focus) => {
@@ -9312,6 +10440,9 @@ impl Mail {
                 if let (Some(sign), Some(a)) = (&m.impostor, h.from.address.as_deref().map(str::to_ascii_lowercase))
                     && !self.doubtful.iter().any(|(x, _)| *x == a)
                 {
+                    if let Some(said) = crate::words::not_their_address(sign, h.from.name.trim(), &a) {
+                        self.pretenders.push((a.clone(), said));
+                    }
                     self.doubtful.push((a, crate::parts::impostor::short_words(sign)));
                 }
             }
@@ -9361,7 +10492,12 @@ impl Mail {
     fn cursor_parent(&self) -> Option<String> {
         let page = self.reader.page.as_ref()?;
         let at = self.reader.at.as_deref()?;
-        (page.messages.last().map(|m| m.header.id.as_str()) != Some(at) && page.messages.iter().any(|m| m.header.id == at)).then(|| at.to_owned())
+        (!self.answers_itself(at) && page.messages.iter().any(|m| m.header.id == at)).then(|| at.to_owned())
+    }
+
+    /// Whether the key R answers the same mail as the Reply button: the newest.
+    pub fn reply_key_answers_newest(&self) -> bool {
+        self.cursor_parent().is_none()
     }
 
     /// The message a conversation opens on when nothing else asks for one: its first new message,
@@ -9371,7 +10507,7 @@ impl Mail {
     /// its first): "it should bring me to the bottom, right here, rather than the top." It used
     /// to open on the engine's focus only with six or more messages before it, and on the first
     /// new one only after two read ones.
-    fn opens_on(&self) -> Option<String> {
+    pub fn opens_on(&self) -> Option<String> {
         let page = self.reader.page.as_ref().filter(|p| Some(&p.key) == self.open_key())?;
         let n = page.messages.len();
         let i = page.messages.iter().position(|m| self.was_unread(m)).unwrap_or(n.saturating_sub(1));
@@ -9458,6 +10594,10 @@ impl Mail {
             Some(i) => (i as i32 + by).clamp(0, n as i32 - 1) as usize,
             None => if by < 0 { n - 1 } else { 0 },
         };
+        // Past one's own unsent draft to the next message that way; none there, the keys stay.
+        let draft = |i: &usize| crate::parts::thread::is_draft(self, &page.messages[*i]);
+        let past = if by < 0 { (0..=to).rev().find(|i| !draft(i)) } else { (to..n).find(|i| !draft(i)) };
+        let to = past.or(from).unwrap_or(to);
         // A message hidden in a long folded run shows its whole run.
         let mut start = to;
         while start > 0 && !self.shows_in_full(page, start - 1) {
@@ -9608,6 +10748,7 @@ impl Mail {
         // Opening a result reads it: the engine's word that it changed is this search's own.
         if let Some(f) = &mut self.finder {
             f.touched.insert(key.clone());
+            f.news.made_here(&key, self.last_now);
         }
         if self.reader.key.as_ref() != Some(&key) {
             // A Print All gathering this conversation ends with it: its progress goes too.
@@ -9717,14 +10858,23 @@ impl Mail {
     // Changing the state.
 
     pub fn step(&mut self, event: Event, now: f64) -> Effects {
+        self.looked(now);
         self.last_now = now;
+        self.did(&event);
+        if !Self::by_itself(&event) {
+            self.stirred_at = now;
+        }
         let previewed = self.reader.key.clone();
         let was_open = self.open_key().is_some();
-        let sheet = |o: &Overlay| matches!(o, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts | Overlay::ReceiptsExport | Overlay::NewslettersCleanup);
+        let sheet = |o: &Overlay| matches!(o, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::DeleteSender { .. } | Overlay::Rule { .. } | Overlay::Shortcuts | Overlay::ReceiptsExport);
         let was_sheet = sheet(&self.overlay);
         let split = self.split_before(&event);
+        let moved = matches!(event, Event::Move(_));
         let mut fx = self.step_inner(event, now);
-        if self.in_signins_tab() && self.signins().is_empty() {
+        if moved {
+            self.moved_to = self.cursor();
+        }
+        if self.in_signins_tab() && self.signins_here() == 0 {
             self.sync_signins_view(&mut fx);
         }
         if self.receipts.filter != receipts_view::ReceiptFilter::All
@@ -9739,9 +10889,7 @@ impl Mail {
         if self.reader.key != previewed {
             self.plan_ahead();
         }
-        if let Some(due) = self.person_moved(now) {
-            fx.push(Effect::WakeAt(due));
-        }
+        self.person_moved(now);
         // A sheet that closed lets a waiting notice up.
         if was_sheet && !sheet(&self.overlay) {
             self.flush_waiting(true, now, &mut fx);
@@ -9817,7 +10965,8 @@ impl Mail {
         // The person placed the cursor (a sheet opening or closing doesn't count).
         if matches!(event, Event::Move(_) | Event::Activate(_) | Event::OpenCursor | Event::TogglePick) {
             self.touched = true;
-            self.placed_at = now;
+            self.placed(now);
+            self.unified_chat.aimed = None;
             self.follow = false;
             // J or K while an undo's row is still on its way: from that row, once it's here.
             if let (Event::Move(delta), Some(Landing::On(item)), Selection::Cursor(at)) = (&event, &self.landing, &self.selection)
@@ -9836,7 +10985,7 @@ impl Mail {
         // The disk is full: a change to mail can't be saved, so it isn't shown as made and then
         // taken back; it's refused at once, saying why (3W5).
         if self.dir.disk_full
-            && matches!(event, Event::Archive | Event::ArchiveItem(_) | Event::Delete | Event::ToggleStar | Event::ToggleStarOf(_) | Event::ToggleRead | Event::ToggleReadOf(_) | Event::Label { .. } | Event::MoveTo(_))
+            && matches!(event, Event::Archive | Event::ArchiveItem(_) | Event::Delete | Event::ToggleStar | Event::ToggleStarOf(_) | Event::ToggleRead | Event::ToggleReadOf(_) | Event::Label { .. } | Event::MoveTo(_) | Event::Sender(_, fold::Act::Done | fold::Act::Delete | fold::Act::DeleteAsked | fold::Act::Read))
         {
             self.show_notice(NoticeKind::Failed, DISK_REFUSED.to_owned(), None, UndoRef::None, now, &mut fx);
             return fx;
@@ -9873,6 +11022,19 @@ impl Mail {
             }
             return self.step_inner(*inner, now);
         }
+        // Over a search, a key acts only on one of its results. However the cursor came to be on mail
+        // the search doesn't show, it goes to the first it does show, and the key does nothing else.
+        if on_cursor(&event) && self.list_shown() && self.drop_hidden_picks() {
+            return fx;
+        }
+        if on_cursor(&event) && self.list_shown() && !self.picking() && self.cursor().is_some() && !self.on_results(&self.selection) {
+            let first = self.finder.as_ref().and_then(|f| f.hits.first()).map(|h| Item::Thread(h.row.key.clone()));
+            if let Some(item) = &first {
+                fx.push(Effect::Reveal(item_key(item)));
+            }
+            self.set_selection(first.map_or(Selection::Empty, Selection::Cursor));
+            return fx;
+        }
         // With conversations picked, an action acts on all of them (pick.rs). Not while the
         // attachment browser covers the list: its Escape leaves it, it doesn't clear them.
         if self.picking() && self.overlay == Overlay::None && !self.browsing() {
@@ -9901,6 +11063,12 @@ impl Mail {
             }
         }
         match &event {
+            Event::TogglePick if matches!(self.cursor(), Some(Item::Sender(_))) => {
+                if let Some(Item::Sender(id)) = self.cursor() {
+                    fx.extend(self.sender_step(&id, fold::Act::Pick, now));
+                }
+                return fx;
+            }
             Event::TogglePick => {
                 if let Some(Item::Thread(k)) = self.cursor() {
                     // X acts on the cursor's row, so the keys are driving it from here: the next J
@@ -9941,7 +11109,7 @@ impl Mail {
                 // the 60 loaded (5R3); an empty search's place holds no results to pick.
                 if self.finder.as_ref().is_some_and(|f| !f.query.trim().is_empty()) {
                     return self.step_inner(Event::PickEverything, now);
-                } else if self.finder.is_some() {
+                } else if self.finder.is_some() || self.receipts_drawn().is_some_and(|d| d.narrowed) {
                     self.pick_all_loaded();
                 } else {
                     self.pick_everything();
@@ -9953,8 +11121,14 @@ impl Mail {
             }
             Event::PickEverything => {
                 // In search's results: every result, page by page (they go one at a time).
-                if self.finder.as_ref().is_some_and(|f| !f.query.trim().is_empty()) {
+                if let Some(q) = self.finder.as_ref().map(|f| f.query.clone()).filter(|q| !q.trim().is_empty()) {
+                    // A word that was to be left out isn't: they aren't all what the person means.
+                    if let Some(word) = inbox_core::search_text::left_out_words(&q).first() {
+                        self.show_notice_for(NoticeKind::Info, crate::words::not_left_out(word), None, UndoRef::None, NOTICE_SECS, now, &mut fx);
+                        return fx;
+                    }
                     self.find_pick_all = true;
+                    self.find_let_go.clear();
                     self.picked = self.thread_keys();
                     self.picks_changed();
                     fx.extend(self.step_inner(Event::FindMore, now));
@@ -9994,9 +11168,9 @@ impl Mail {
             let r = self.rights(&key);
             // In Trash or Spam: why, where its account could elsewhere.
             let there = self.dir.rights(&key.account);
-            let words = if self.in_trash(&key) { crate::words::IN_TRASH } else { crate::words::IN_SPAM };
+            let words = self.held_words(&key);
             let held = match &event {
-                Event::Archive | Event::ArchiveItem(_) => there.archive && !r.archive,
+                Event::Archive | Event::ArchiveItem(_) => there.archive && !r.archive || self.in_done(&key),
                 Event::Delete => there.trash && !r.trash,
                 _ => false,
             };
@@ -10048,13 +11222,19 @@ impl Mail {
                 }
                 self.move_cursor(delta, &mut fx);
             }
-            Event::Hover(item, at) => self.hover(item, at, now),
+            Event::Hover(item, at) => {
+                self.under = Some(item.clone());
+                self.moved_at = now;
+                self.hover(item, at, now);
+            }
             Event::Unhover => {
                 if self.pointed {
                     self.pointed = false;
                     self.revs.list += 1;
                 }
                 self.hover_at = None;
+                self.under = None;
+                fx.extend(self.show_waiting(now));
             }
             Event::Activate(item) => self.activate(item, Focus::List, &mut fx),
             Event::ActivateBeside(key) => {
@@ -10103,15 +11283,18 @@ impl Mail {
                     self.archive(now, &mut fx);
                 } else {
                     match item {
-                        Item::Thread(key) => self.remove_thread(key, Edit::Archive, now, &mut fx),
+                        Item::Thread(key) => drop(self.remove_thread(key, Edit::Archive, now, &mut fx)),
                         Item::Stack(id) => self.archive_stack(id, now, &mut fx),
+                        Item::Sender(id) => fx.extend(self.sender_step(&id, fold::Act::Done, now)),
                         Item::More(_) => {}
                     }
                 }
             }
             Event::Delete => {
-                if let Some(Item::Thread(key)) = self.cursor() {
-                    self.remove_thread(key, Edit::Trash, now, &mut fx);
+                match self.cursor() {
+                    Some(Item::Thread(key)) => drop(self.remove_thread(key, Edit::Trash, now, &mut fx)),
+                    Some(Item::Sender(id)) => fx.extend(self.sender_step(&id, fold::Act::Delete, now)),
+                    _ => {}
                 }
             }
             Event::ToggleStar => {
@@ -10121,9 +11304,29 @@ impl Mail {
             }
             Event::ToggleRead => self.toggle_read(now, &mut fx),
             Event::Undo => self.undo(now, &mut fx),
+            Event::UndoRun(n) => {
+                let n = n.min(self.history.len());
+                for _ in 0..n {
+                    self.undo(now, &mut fx);
+                }
+                self.show_notice(NoticeKind::Undone, crate::words::took_back(n), None, UndoRef::None, now, &mut fx);
+            }
             Event::Redo => self.redo(now, &mut fx),
-            Event::SeenTop => self.seen_top(),
+            Event::SeenTop => {
+                if let Some(list) = self.waits.take() {
+                    self.land(list, true, &mut fx);
+                }
+                self.seen_top();
+            }
             Event::DismissNotice => self.dismiss_notice(now, &mut fx),
+            Event::SortedAgainRead => {
+                if let Some(at) = self.ai.status.as_ref().and_then(|s| s.sorted_again.as_ref()).map(|s| s.at_ms) {
+                    self.sorted_again_read = at;
+                    self.revs.list += 1;
+                    fx.push(Effect::SavePanes);
+                }
+            }
+            Event::LaterIsEmpty => fx.extend(self.compose_notice(NoticeKind::Info, crate::words::LATER_IS_EMPTY.to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
             Event::NoticeHover(on) => fx.extend(self.hold_notice(Some(on), None, now)),
             Event::NoticeFocus(on) => fx.extend(self.hold_notice(None, Some(on), now)),
             Event::Tick => {
@@ -10173,6 +11376,7 @@ impl Mail {
                 if let Notice::Shown { due, .. } = self.notice
                     && now >= due
                     && self.notice_paused.is_none()
+                    && !self.typed_unseen()
                 {
                     self.notice_gone();
                 }
@@ -10253,6 +11457,12 @@ impl Mail {
             Event::SetReduceMotion(on) => {
                 self.settings.reduce_motion = on;
                 self.look_changed(&mut fx);
+            }
+            Event::SetQuietHours(quiet_hours) => {
+                if self.settings.quiet_hours != quiet_hours {
+                    self.settings.quiet_hours = quiet_hours;
+                    self.look_changed(&mut fx);
+                }
             }
             Event::SetViewLayout(layout) => {
                 if self.settings.view_layout != layout {
@@ -10372,9 +11582,11 @@ impl Mail {
                 }
             }
             Event::RunAiAction { .. }
+            | Event::RunRowAction { .. }
             | Event::RetriageThread(_)
             | Event::RunTriageInbox(_)
             | Event::MoveTriage { .. }
+            | Event::NotNeeded(_)
             | Event::AlwaysFileSender { .. }
             | Event::ComposeFromNotes { .. } => {}
             Event::DismissAiAction { key, action_id } => {
@@ -10416,20 +11628,7 @@ impl Mail {
                     let subject = (keys.len() == 1)
                         .then(|| self.summary(&keys[0]).map(|s| s.facts.subject.clone()))
                         .flatten();
-                    self.history.push(Undoable {
-                        undo: UndoRef::Pending(act),
-                        again: None,
-                        quiet: None,
-                        local: false,
-                        text: label.clone(),
-                        subject: subject.clone(),
-                        selection: self.selection.clone(),
-                        scope: self.route.scope.clone(),
-                        group: Vec::new(),
-                        bulk: None,
-                        act: Some(act),
-                        until: None,
-                    });
+                    // (It goes into Z's history with its notice, once.)
                     self.show_notice(NoticeKind::Marked, label, subject, UndoRef::Pending(act), now, &mut fx);
                     self.unsub_asks.push(Req::Pin { keys, on, act });
                 }
@@ -10442,7 +11641,7 @@ impl Mail {
                     } else {
                         self.watched_threads.remove(&key);
                     }
-                    let label = if on { "Watching thread" } else { "Stopped watching thread" }.to_owned();
+                    let label = if on { "Watching this conversation" } else { "Stopped watching this conversation" }.to_owned();
                     let subject = self.summary(&key).map(|s| s.facts.subject.clone());
                     self.show_notice(NoticeKind::Info, label, subject, UndoRef::None, now, &mut fx);
                     self.revs.list += 1;
@@ -10470,6 +11669,16 @@ impl Mail {
             Event::ResetPreset => {
                 self.settings.reset_preset();
                 self.view_changed(&mut fx);
+            }
+            Event::ShowUnusual => {
+                if let Some((_, tab, key)) = self.unusual_senders() {
+                    fx.extend(self.step_inner(Event::SetTab(tab), now));
+                    let item = Item::Thread(key);
+                    self.landing = Some(Landing::On(item.clone()));
+                    fx.push(Effect::Reveal(item_key(&item)));
+                    self.set_selection(Selection::Cursor(item));
+                    self.keys_driving = true;
+                }
             }
             Event::SetTab(tab) => {
                 let scope = if self.splits_here() { self.route.scope.clone() } else { self.home.clone() };
@@ -10726,7 +11935,9 @@ impl Mail {
                 if target != self.route {
                     self.go_to(target, &mut fx);
                 } else {
-                    // The place on screen chosen again: back to its list, as its tab does.
+                    // The place on screen chosen again: back to its list, as its tab does, from
+                    // whatever lies over it (Cleanup, new senders, suggestions, newsletters).
+                    self.leave_senders();
                     self.browse_leave();
                     if self.finder.as_ref().is_some_and(|f| f.split.is_none()) {
                         self.close_finder(&mut fx);
@@ -10836,6 +12047,11 @@ impl Mail {
                     f.everywhere = everywhere;
                     self.ask_find(None);
                     self.revs.list += 1;
+                }
+            }
+            Event::FindSeen(from, to) => {
+                if let Some(f) = &mut self.finder {
+                    f.seen = from..to;
                 }
             }
             Event::FindMore => {
@@ -11003,7 +12219,7 @@ impl Mail {
                         self.set_selection(Selection::Reading { thread: key.clone(), focus: Focus::Reader });
                         self.open_reader(key.clone(), true);
                         self.set_reply(Reply::Open { thread: key.clone() });
-                        fx.push(Effect::Compose(ComposeAct::Open { mode: crate::compose::Mode::Reply, thread: Some(key) }));
+                        fx.push(Effect::Compose(ComposeAct::OpenKept { id: row.id, thread: key }));
                     }
                     // A new message: in the conversation's pane.
                     (true, None) => fx.extend(self.step_inner(Event::OpenDraft(row.id), now)),
@@ -11057,10 +12273,13 @@ impl Mail {
             Event::OpenOwnDraft { id, account, conversation } => match conversation {
                 Some(c) => {
                     let key = Key::new(account, c);
-                    self.set_selection(Selection::Reading { thread: key.clone(), focus: Focus::Reader });
-                    self.open_reader(key.clone(), true);
+                    if self.open_key() != Some(&key) {
+                        self.set_selection(Selection::Reading { thread: key.clone(), focus: Focus::Reader });
+                        self.open_reader(key.clone(), true);
+                    }
+                    self.set_focus(Focus::Reader);
                     self.set_reply(Reply::Open { thread: key.clone() });
-                    fx.push(Effect::Compose(ComposeAct::Open { mode: crate::compose::Mode::Reply, thread: Some(key) }));
+                    fx.push(Effect::Compose(ComposeAct::OpenKept { id, thread: key }));
                 }
                 None => fx.extend(self.step_inner(Event::OpenDraft(id), now)),
             },
@@ -11116,7 +12335,7 @@ impl Mail {
                     let alone = self.alone_target.take();
                     // For the conversation the menu was opened on: if another has the cursor now
                     // (that one left meanwhile), nothing.
-                    let moved = alone.is_none() && !self.picking() && on_cursor(&command.event) && self.command_target != self.cursor_target();
+                    let moved = alone.is_none() && !self.picking() && on_cursor(&command.event) && self.menu_moved();
                     self.set_overlay(Overlay::None);
                     if moved {
                         return self.target_gone(now);
@@ -11130,6 +12349,10 @@ impl Mail {
             }
             Event::OpenReply => {
                 self.reply_to = self.cursor_parent();
+                self.compose(crate::compose::Mode::Reply, now, &mut fx);
+            }
+            Event::ReplyNewest => {
+                self.reply_to = None;
                 self.compose(crate::compose::Mode::Reply, now, &mut fx);
             }
             Event::Compose(mode) => {
@@ -11182,12 +12405,9 @@ impl Mail {
             Event::AnswerInvitation(id, answer) => {
                 // The engine's facts: the REPLY goes through the normal send (held, with Undo).
                 // A debug build's sample facts (no engine invitation behind them) only record it.
-                let uid = self.invite_facts.get(&id).and_then(|v| v.first()).map(|f| f.uid.clone());
-                match (uid, self.reader.key.clone()) {
-                    (Some(uid), Some(key)) => {
-                        self.invite_pending.push(id.clone());
-                        self.unsub_asks.push(Req::RespondInvitation { key, message: id.clone(), uid, answer: answer.clone() });
-                    }
+                let which = self.invite_facts.get(&id).and_then(|v| v.first()).map(|f| (f.uid.clone(), f.instance()));
+                match (which, self.reader.key.clone()) {
+                    (Some((uid, instance)), Some(key)) => self.send_invitation_answer(key, &id, uid, instance, answer.clone(), &mut fx),
                     _ => {
                         #[cfg(debug_assertions)]
                         eprintln!("inbox: invitation answer {id} {answer:?}");
@@ -11201,8 +12421,19 @@ impl Mail {
                 fx.push(Effect::FocusKey(format!("invite-change-{id}")));
             }
             Event::AnswerInvitationAt(answer) => {
-                if let Some(id) = self.invitation_target() {
+                let target = self.invitation_target();
+                if let (Some(id), Some(key)) = (self.invitation_unread().filter(|id| target.as_ref() != Some(id)), self.reader.key.clone()) {
+                    // The engine reads the file itself: the answer goes now, whether or not the
+                    // person stays to see it.
+                    self.send_invitation_answer(key, &id, String::new(), String::new(), answer.clone(), &mut fx);
+                    self.invite_answers.insert(id.clone(), answer);
+                    self.invite_taken_back.retain(|x| *x != id);
+                    self.revs.reader += 1;
+                } else if let Some(id) = target {
                     fx.extend(self.step_inner(Event::AnswerInvitation(id, answer), now));
+                } else if !self.invitation_answered() {
+                    let why = if self.dir.demo() { crate::words::DEMO_ANSWER } else if self.reader.page.is_some() { "This invitation can't be answered from here." } else { "Your answer wasn't sent, because the mail couldn't be opened. Try again in a moment." };
+                    self.show_notice(NoticeKind::Failed, why.to_owned(), None, UndoRef::None, now, &mut fx);
                 }
             }
             Event::ChangeInvitationAnswer(id) => {
@@ -11465,6 +12696,9 @@ impl Mail {
                 }
             }
             Event::Clean(act) => fx.extend(self.clean_step(act, now)),
+            Event::Reading(act) => fx.extend(self.reading_step(act, now)),
+            Event::UnsubscribeNow(id) if self.reading_has(&id) => fx.extend(self.reading_unsubscribe_now(&id, false)),
+            Event::UnsubscribePage(id) if self.reading_has(&id) => fx.extend(self.reading_unsubscribe_now(&id, true)),
             Event::Screen(act) => fx.extend(self.screen_step(act, now)),
             Event::Suggest(act) => fx.extend(self.suggest_step(act, now)),
             // A Cleanup or Suggestion row's unsubscribe confirmation answered.
@@ -11502,6 +12736,13 @@ impl Mail {
                     if let Some(action_id) = self.pending_unsub_ai_action.remove(&id) {
                         self.ai.mark_action_in_flight(key.clone(), action_id.clone());
                         self.ai.ask(ai_state::AiReq::MarkExecuted { key: key.clone(), action_id });
+                    }
+                    // A page is only opened: what the person does there isn't known here.
+                    if !matches!(way, UnsubWay::Page(_))
+                        && let Some(from) = self.reader.page.as_ref().and_then(|p| p.messages.iter().find(|m| m.header.id == id)).and_then(|m| m.header.from.address.clone())
+                    {
+                        self.unsub_from.insert(id.clone(), (key.account.clone(), from.trim().to_ascii_lowercase()));
+                        self.unsub_settled(&id);
                     }
                     match way {
                         UnsubWay::Page(url) => fx.push(Effect::OpenUrl(url)),
@@ -11589,6 +12830,8 @@ impl Mail {
                                 None => self.files.want(&key, files::Part { message, part }, files::Want::Open),
                             }
                         }
+                    } else {
+                        self.show_notice(NoticeKind::Failed, crate::words::file_not_here(&f.name), None, UndoRef::None, now, &mut fx);
                     }
                     self.revs.reader += 1;
                 }
@@ -11675,9 +12918,14 @@ impl Mail {
                 }
             }
             Event::ReplyTo(id, mode) => {
-                let newest = self.reader.page.as_ref().and_then(|p| p.messages.last()).is_some_and(|m| m.header.id == id);
+                let newest = self.answers_itself(&id);
                 self.compose(mode, now, &mut fx);
                 self.reply_to = (!newest).then_some(id);
+            }
+            Event::ContinueDraft { entry, had_text } => {
+                if let Some(key) = self.open_key().cloned() {
+                    fx.push(Effect::ContinueDraft { account: key.account, entry, conversation: Some(key.id), had_text });
+                }
             }
             Event::TogglePlainOf(id) => {
                 toggle(&mut self.plain, id);
@@ -11689,6 +12937,7 @@ impl Mail {
                 }
             }
             Event::Know(e) => fx.extend(self.know_event(e, now)),
+            Event::Promise(act) => fx.extend(self.promise_event(act, now)),
             // Answered first thing in step_inner (mail/smart.rs, mail/links.rs).
             Event::Glance(_) | Event::Link(_) => {}
             Event::TogglePlain => {
@@ -11785,7 +13034,7 @@ impl Mail {
             }
             Event::HeldHere => {
                 if let Some(Item::Thread(key)) = self.cursor() {
-                    let words = if self.in_trash(&key) { crate::words::IN_TRASH } else { crate::words::IN_SPAM };
+                    let words = self.held_words(&key);
                     self.show_notice_for(NoticeKind::Info, words.to_owned(), None, UndoRef::None, 4.0, now, &mut fx);
                 }
             }
@@ -11833,7 +13082,7 @@ impl Mail {
                         Some(action) => self.server_change(action, now, &mut fx),
                         None => {
                             let cannot_move = self.dir.folders(&key.account) && !self.rights(&key).move_to && !self.is_demo(&key.account);
-                            let words = if cannot_move { crate::words::NO_MOVE_SERVER } else { crate::words::NO_SPAM };
+                            let words = if self.dir.demo() { crate::words::DEMO_SPAM } else if cannot_move { crate::words::NO_MOVE_SERVER } else { crate::words::NO_SPAM };
                             self.show_notice_for(NoticeKind::Info, words.to_owned(), None, UndoRef::None, 4.0, now, &mut fx);
                         }
                     }
@@ -11876,9 +13125,12 @@ impl Mail {
                 }
             }
             Event::ToggleStack(id) => self.toggle_stack(id, &mut fx),
+            Event::Sender(id, act) => fx.extend(self.sender_step(&id, act, now)),
+            Event::FoldSenders(on) => self.set_fold_senders(on, &mut fx),
+            Event::FoldAgain(id) => self.fold_again(&id, &mut fx),
             Event::ToggleStarOf(key) => self.toggle_star(key, now, &mut fx),
             Event::ToggleReadOf(key) => {
-                if let Some(unread) = self.summary(&key).map(|s| s.facts.unread) {
+                if let Some(unread) = self.shown(&key).map(|s| s.facts.unread) {
                     self.mark(key, unread, now, &mut fx);
                 }
             }
@@ -11923,10 +13175,10 @@ impl Mail {
                     fx.push(Effect::Compose(ComposeAct::Write(act)));
                 }
             }
-            // A reply chip: the reply opens, as R opens it, with its words written.
+            // A reply chip: the reply to the newest mail opens, which its words answer.
             Event::Chip(n) => {
                 if let Some(words) = self.chips().get(n).cloned() {
-                    self.reply_to = self.cursor_parent();
+                    self.reply_to = None;
                     self.compose(crate::compose::Mode::Reply, now, &mut fx);
                     if self.reply != Reply::Closed {
                         fx.push(Effect::Compose(ComposeAct::Chip(words)));
@@ -11944,11 +13196,7 @@ impl Mail {
             Event::Files(act) => fx = self.browse_step(act, now),
             Event::ToggleShortcuts => self.set_overlay(if self.overlay == Overlay::Shortcuts { Overlay::None } else { Overlay::Shortcuts }),
             Event::OpenReceiptsExport => self.set_overlay(Overlay::ReceiptsExport),
-            Event::ReceiptsToggleMonth(month) => self.receipts.toggle_month(month),
-            Event::OpenNewslettersCleanup => {
-                self.newsletters.sort_menu_open = false;
-                self.set_overlay(Overlay::NewslettersCleanup);
-            }
+            Event::ReceiptsToggleMonth(month) => self.receipts_show(|r| r.toggle_month(month)),
             Event::SendFeedback => fx.push(Effect::SendFeedback),
             Event::ReportIssue => fx.push(Effect::ReportIssue),
             Event::ForwardAttachment => fx.extend(crate::native::forward_attachment::step(self, now)),
@@ -12026,13 +13274,21 @@ impl Mail {
             // place: shown once, first.
             let top = page.top.min(page.hits.len());
             let firsts: std::collections::HashSet<Key> = page.hits[..top].iter().map(|h| h.row.key.clone()).collect();
+            let was = std::mem::take(&mut f.hits);
             f.hits = page.hits.into_iter().enumerate().filter(|(i, h)| *i < top || !firsts.contains(&h.row.key)).map(|(_, h)| h).collect();
             f.top = f.hits[..top].iter().map(|h| h.row.key.clone()).collect();
             // Under their days, newest first; ranked hits keep the engine's order.
             if !f.ranked && f.split.is_none() {
                 f.hits[top..].sort_by_key(|h| std::cmp::Reverse(h.row.facts.date));
             }
+            if f.answered == q {
+                f.news.searched_again(&was, &f.hits);
+            } else {
+                f.news = Default::default();
+            }
             f.gone.clear();
+            f.moved.clear();
+            f.seen = 0..0;
             f.stale = false;
             if !again {
                 f.generation += 1;
@@ -12054,6 +13310,9 @@ impl Mail {
         if dry && let Some(next) = f.next.clone() {
             f.paging = true;
             self.ask_find(Some(next));
+        }
+        if !further {
+            self.drop_hidden_picks();
         }
         self.revs.list += 1;
         self.cursor_on_found_from(!further && !again, fx);
@@ -12163,7 +13422,8 @@ impl Mail {
         if let Some(item) = self.cursor() {
             fx.push(Effect::Reveal(item_key(&item)));
         }
-        fx.push(Effect::Focus(FocusTarget::List));
+        // Searched from an opened conversation: that has the keys again, as the list isn't shown.
+        fx.push(Effect::Focus(if self.list_shown() { FocusTarget::List } else { FocusTarget::Reader }));
     }
 
     /// Bundles open in place in the list (the default layout with bundles on).
@@ -12185,6 +13445,8 @@ impl Mail {
     /// A new place: the next list starts afresh (a new freshness epoch for Editorial).
     fn navigate(&mut self) {
         self.epoch += 1;
+        self.lines_seen.clear();
+        self.receipts_lit.clear();
         // Tab held down: the tabs step on and the list is read once the key stops, as one
         // swap rather than one behind each repeat (acceptance O5; Tick starts it).
         if self.last_now < self.tab_hold && self.splits_here() {
@@ -12205,6 +13467,10 @@ impl Mail {
     /// Tells the engine which scope is on screen for each account it fetches ahead for (Google),
     /// so the conversations it keeps ready are the ones in view. Every inbox is its default.
     fn tell_scope(&mut self) {
+        // Newsletters says how much of each the person reads (mail/reading.rs).
+        if self.at_newsletters() {
+            self.reading_ask();
+        }
         if self.in_scheduled() {
             return;
         }
@@ -12236,6 +13502,11 @@ impl Mail {
         self.browse_leave();
         if route == self.route {
             return;
+        }
+        // Picks are of the place they were made in. They went with its list, but Scheduled has none of
+        // the engine's, and Drafts is on screen before its own: "Delete 2" stood over other mail.
+        if route.scope != self.route.scope || route.tab != self.route.tab || route.stack != self.route.stack {
+            self.clear_picks();
         }
         // A new place's list is read afresh: no open's read holds over from the old one.
         self.open_reads.clear();
@@ -12272,6 +13543,7 @@ impl Mail {
         }
         self.leaving_drafts = from_drafts;
         self.leaving_scheduled = from_scheduled;
+        self.chosen = self.account_for(&route.scope).map(str::to_owned);
         self.route = route;
         // Drafts and Scheduled draw their own rows at once: their band comes with them.
         if self.in_drafts() || self.in_scheduled() {
@@ -12280,7 +13552,7 @@ impl Mail {
         // Ephemeral `Sign-ins` Home tab: synthesized synchronously from active fresh sign-ins
         // (or falls back to `Needs you` if none remain active).
         if self.splits_here() && self.route.tab == Some(signin::HOME_SIGNINS) && self.route.stack.is_none() && !self.route.more {
-            if self.signins().is_empty() {
+            if self.signins_here() == 0 {
                 self.route.tab = Some(inbox_core::views::HOME_NEEDS_YOU);
             } else {
                 self.epoch += 1;
@@ -12339,7 +13611,7 @@ impl Mail {
             self.tell_scope();
             if stale {
                 self.buffer_from_top = true;
-                self.start_load(LoadKind::Buffer);
+                self.read_asked();
             }
         } else {
             self.navigate();
@@ -12370,7 +13642,7 @@ impl Mail {
         // Scheduled's preview belongs to Scheduled's rows, and a conversation opened from search,
         // the attachment browser or cleanup to their pages: none can outlive the route (a
         // conversation from them would come up in Split view beside the old list).
-        if open && (self.sched_open() || self.finder.is_some() || self.browse.place.is_some() || self.cleaning() || self.screening()) {
+        if open && (self.sched_open() || self.finder.is_some() || self.browse.place.is_some() || self.sender_overlay()) {
             self.leave_on_land = None;
             self.dismiss_reading();
         }
@@ -12419,6 +13691,12 @@ impl Mail {
             self.reader.hold_open_until = None;
             self.set_selection(Selection::Cursor(Item::Thread(thread)));
         }
+    }
+
+    /// The cursor on `key`, whether or not it's on screen: what no key may ever act on.
+    #[cfg(test)]
+    pub(crate) fn lose_cursor(&mut self, key: Key) {
+        self.selection = Selection::Cursor(Item::Thread(key));
     }
 
     fn set_selection(&mut self, next: Selection) {
@@ -12474,19 +13752,64 @@ impl Mail {
         self.revs.selection += 1;
     }
 
+    /// The cursor is being moved, and its scroll is on its way for a few frames.
+    fn placed(&mut self, now: f64) {
+        self.placed_near = self.hidden_row().is_none() || self.moving(now);
+        self.placed_at = now;
+    }
+
+    /// The cursor went on a moment ago from a row on screen, or by several quick keys from one.
+    fn moving(&self, now: f64) -> bool {
+        self.placed_near && now - self.placed_at < 0.3
+    }
+
+    /// Row `n` of Drafts or Scheduled came on screen (`on`) or left it.
+    pub fn line_seen(&mut self, n: usize, on: bool) {
+        if on {
+            self.lines_seen.insert(n);
+        } else {
+            self.lines_seen.remove(&n);
+        }
+    }
+
     /// The cursor's row, where a key's event would act on it and it isn't on screen (the list was
-    /// scrolled from it). Not in the frames after the cursor moved, whose scroll is on its way.
+    /// scrolled from it). Not in the frames after it moved from one that was. With rows picked, an
+    /// action is for those, as the bar says by their number; what picks or opens is still the cursor's.
     pub fn out_of_sight(&self, event: &Event, now: f64) -> Option<String> {
-        if !on_cursor(event) || !self.list_shown() || self.picking() || self.finder.is_some() || self.in_drafts() || self.in_scheduled() || self.overlay != Overlay::None || self.visible.is_empty() || now - self.placed_at < 0.3 {
+        let picks = self.picking() && !matches!(event, Event::TogglePick | Event::ExtendPick(_) | Event::OpenCursor);
+        let here = for_this_mail(event) || matches!(event, Event::Sender(..));
+        if !here || !self.list_shown() || picks || self.overlay != Overlay::None || self.moving(now) {
             return None;
         }
+        self.hidden_row()
+    }
+
+    /// The row the cursor is on, if it's known not to be on screen.
+    fn hidden_row(&self) -> Option<String> {
+        // Drafts and Scheduled have cursors of their own.
+        if self.finder.is_none() && (self.in_drafts() || self.in_scheduled()) {
+            let (name, n, rows) = if self.in_drafts() { ("draft", self.draft_at(), self.draft_rows.len()) } else { ("sched", self.sched_at(), self.scheduled().len()) };
+            return (n < rows && !self.lines_seen.is_empty() && !self.lines_seen.contains(&n)).then(|| format!("{name}-row-{n}"));
+        }
         let item = self.cursor()?;
+        // So it is over a search, by the rows of its results.
+        if let Some(f) = &self.finder {
+            let at = self.found_rows().iter().position(|r| matches!(r, FoundRow::Hit(i) if f.hits.get(*i).is_some_and(|h| Item::Thread(h.row.key.clone()) == item)))?;
+            return (!f.seen.is_empty() && !f.seen.contains(&at)).then(|| item_key(&item));
+        }
+        if self.receipts_drawn().is_some() {
+            let Item::Thread(key) = &item else { return None };
+            return (!self.receipts_lit.is_empty() && !self.receipts_lit.contains(key)).then(|| item_key(&item));
+        }
+        if self.visible.is_empty() {
+            return None;
+        }
         let at = self.list.position(&item)?;
         (!self.visible.contains(&at)).then(|| item_key(&item))
     }
 
     /// What a command on the cursor's conversation (in Drafts, its draft) would act on.
-    fn cursor_target(&self) -> Option<String> {
+    pub(crate) fn cursor_target(&self) -> Option<String> {
         if self.in_drafts() && self.finder.is_none() && self.list_shown() {
             return self.draft_rows.get(self.draft_at()).map(|d| d.id.clone());
         }
@@ -12497,8 +13820,14 @@ impl Mail {
         }
     }
 
+    /// Whether the menu now up was opened on another conversation than the one the cursor is on: that
+    /// one left meanwhile, and what the menu lists is of its neighbour.
+    pub fn menu_moved(&self) -> bool {
+        !self.picking() && self.command_target != self.cursor_target()
+    }
+
     /// What a menu was opened on isn't here any more: said, and nothing done.
-    fn target_gone(&mut self, now: f64) -> Effects {
+    pub fn target_gone(&mut self, now: f64) -> Effects {
         let mut fx = Effects::new();
         self.set_overlay(Overlay::None);
         self.show_notice_for(NoticeKind::Info, crate::words::TARGET_GONE.to_owned(), None, UndoRef::None, 5.0, now, &mut fx);
@@ -12575,7 +13904,7 @@ impl Mail {
         self.route.open = open;
         // The same place with a bundle opened or closed: what's on screen stays until the
         // list with it lands.
-        self.start_load(LoadKind::Buffer);
+        self.read_asked();
         if inside && !self.route.open.contains(&id) {
             let item = Item::Stack(id);
             fx.push(Effect::Reveal(item_key(&item)));
@@ -12602,23 +13931,24 @@ impl Mail {
             return;
         }
         self.hover_at = Some(at);
+        if (self.keys_driving || !self.pointed)
+            && let Some(Item::Thread(k)) = self.cursor()
+        {
+            self.before_hand = Some(k);
+        }
         if self.keys_driving {
             self.keys_driving = false;
             self.revs.list += 1;
         }
         if self.list_shown() && self.overlay == Overlay::None && self.row_drag.is_none() {
             let shown = self.person();
-            let here = match self.cursor() {
-                Some(Item::Thread(key)) => Some(key),
-                _ => None,
-            };
             self.hovering = true;
             self.point(item);
             self.hovering = false;
             if self.open_key().is_none() {
                 self.plan_ahead();
             }
-            self.who.hold(shown, here, now);
+            self.who.hold(shown, now);
             if !self.pointed {
                 self.pointed = true;
                 self.revs.list += 1;
@@ -12759,7 +14089,11 @@ impl Mail {
 
 
     fn activate(&mut self, item: Item, _focus: Focus, fx: &mut Effects) {
+        if let Item::Thread(k) = &item {
+            self.before_hand = Some(k.clone());
+        }
         match item {
+            Item::Sender(id) => fx.extend(self.sender_step(&id, fold::Act::Toggle, self.last_now)),
             Item::Stack(id) if self.shelved() => {
                 self.toggle_stack(id, fx);
                 self.set_selection(Selection::Cursor(Item::Stack(id)));
@@ -12768,7 +14102,7 @@ impl Mail {
             Item::More(id) => {
                 let at = self.list.position(&Item::More(id));
                 self.route.more = true;
-                self.start_load(LoadKind::Buffer);
+                self.read_asked();
                 self.landing = Some(at.map_or(Landing::First, Landing::At));
                 fx.push(Effect::Focus(FocusTarget::List));
             }
@@ -12818,9 +14152,9 @@ impl Mail {
             fx.extend(self.step(Event::CloseOverlay, 0.0));
             return;
         }
+        // Put away as Escape does it: kept, and said so.
         if self.reply != Reply::Closed {
-            self.set_reply(Reply::Closed);
-            fx.push(Effect::Focus(FocusTarget::Reader));
+            fx.extend(self.step_inner(Event::CloseReply, 0.0));
             return;
         }
         if self.sched_open() {
@@ -12855,6 +14189,15 @@ impl Mail {
         }
         if self.finder.is_some() {
             self.close_finder(fx);
+            return;
+        }
+        let open = match self.cursor() {
+            Some(Item::Thread(t)) => self.list.under_sender(&t).map(|s| s.id.clone()),
+            Some(Item::Sender(id)) => self.list.sender(&id).filter(|s| s.open).map(|s| s.id.clone()),
+            _ => None,
+        };
+        if let Some(id) = open {
+            fx.extend(self.sender_step(&id, fold::Act::Toggle, self.last_now));
             return;
         }
         if self.shelved() {
@@ -12895,8 +14238,9 @@ impl Mail {
 
     fn archive(&mut self, now: f64, fx: &mut Effects) {
         match self.cursor() {
-            Some(Item::Thread(key)) => self.remove_thread(key, Edit::Archive, now, fx),
+            Some(Item::Thread(key)) => drop(self.remove_thread(key, Edit::Archive, now, fx)),
             Some(Item::Stack(id)) => self.archive_stack(id, now, fx),
+            Some(Item::Sender(id)) => fx.extend(self.sender_step(&id, fold::Act::Done, now)),
             Some(Item::More(_)) | None => {}
         }
     }
@@ -12919,7 +14263,8 @@ impl Mail {
     fn edit_found(&mut self, target: &Target, edit: Edit) {
         let Target::Thread(key) = target else { return };
         let leaves = match edit {
-            Edit::Trash => true,
+            // (Deleted from one of its folders, it's still found in the others.)
+            Edit::Trash => self.still_in(key).is_empty(),
             Edit::Archive => self.finder.as_ref().is_some_and(|f| !f.everywhere) && !self.archive_keeps_row(key),
             _ => false,
         };
@@ -12998,6 +14343,114 @@ impl Mail {
         (true, keys)
     }
 
+    /// Marking a result done changed nothing: it was so already, so it isn't in the inbox it shows.
+    fn found_done(&mut self, key: &Key, did: Option<&MailAction>) {
+        if matches!(did, Some(MailAction::Archive)) {
+            self.found_moved(key, "@inboxes", &MailAction::Archive);
+        }
+    }
+
+    /// The folder an account's Done moves mail to: the one chosen for it, else its Archive.
+    fn archive_box(&self, account: &str) -> Option<String> {
+        self.dir.account(account).and_then(|a| a.write_rights.archive.clone()).or_else(|| self.dir.boxes.iter().find(|b| b.account == account && dir::Role::of(&b.role) == dir::Role::Archive).map(|b| b.id.clone()))
+    }
+
+    /// A result of a search of all mail changed place here (`action`, made in `scope`): the next key
+    /// pressed on it acts where it is now, without the search being made again.
+    fn found_moved(&mut self, key: &Key, scope: &str, action: &MailAction) {
+        if matches!(action, MailAction::Star(_) | MailAction::Read(_)) || !self.finder.as_ref().is_some_and(|f| f.everywhere && f.split.is_none()) {
+            return;
+        }
+        let (inbox, folders, archive) = (self.inbox_box(&key.account), self.dir.folders(&key.account), self.archive_box(&key.account));
+        let Some(f) = &mut self.finder else { return };
+        let Some(h) = f.hits.iter_mut().find(|h| h.row.key == *key) else { return };
+        let boxes = &mut h.row.mailboxes;
+        // Done, of one that isn't in the inbox, moves nothing.
+        if matches!(action, MailAction::Archive) && scope == "@inboxes" && inbox.as_ref().is_some_and(|i| !boxes.contains(i)) {
+            return;
+        }
+        f.moved.push((key.clone(), boxes.clone()));
+        let from = if scope == "@inboxes" { inbox } else { Some(scope.to_owned()).filter(|s| !s.starts_with('@')) };
+        let to = match action {
+            MailAction::Archive => archive.filter(|_| folders),
+            MailAction::Move { collection } | MailAction::Label { collection, apply: true } => Some(collection.clone()),
+            _ => None,
+        };
+        match action {
+            MailAction::Label { apply: true, .. } => {}
+            MailAction::Label { collection, apply: false } => boxes.retain(|b| b != collection),
+            _ => boxes.retain(|b| Some(b) != from.as_ref()),
+        }
+        if let Some(to) = to.filter(|to| !boxes.contains(to)) {
+            boxes.push(to);
+        }
+    }
+
+    /// In an account with folders, the folders a result is in, but for the person's own copies and the
+    /// Trash: by name, where a delete of one leaves it.
+    fn still_in(&self, key: &Key) -> Vec<String> {
+        let Some(f) = self.finder.as_ref().filter(|f| f.everywhere && f.split.is_none()) else { return Vec::new() };
+        if !self.dir.folders(&key.account) {
+            return Vec::new();
+        }
+        let Some(h) = f.hits.iter().find(|h| h.row.key == *key) else { return Vec::new() };
+        let filed = |b: &&inbox_api::BoxInfo| b.account == key.account && matches!(dir::Role::of(&b.role), dir::Role::Inbox | dir::Role::Archive | dir::Role::Other) && h.row.mailboxes.contains(&b.id) && !self.is_bin(&key.account, &b.id);
+        self.dir.boxes.iter().filter(filed).map(|b| nav_name(b).to_owned()).collect()
+    }
+
+    /// Whether `at` is one of a search's results, where a search covers the list. (With no words yet
+    /// it has none.)
+    pub(super) fn on_results(&self, at: &Selection) -> bool {
+        let Some(f) = &self.finder else { return true };
+        match at {
+            Selection::Cursor(Item::Thread(k)) | Selection::Reading { thread: k, .. } => !f.query.trim().is_empty() && f.hits.iter().any(|h| h.row.key == *k),
+            _ => false,
+        }
+    }
+
+    /// Conversations picked in a search that it doesn't show any more are let go. Whether there were any.
+    fn drop_hidden_picks(&mut self) -> bool {
+        if self.finder.is_none() || self.pick_all {
+            return false;
+        }
+        let (shown, hidden): (Vec<Key>, Vec<Key>) = std::mem::take(&mut self.picked).into_iter().partition(|k| self.on_results(&Selection::Cursor(Item::Thread(k.clone()))));
+        self.picked = shown;
+        if !hidden.is_empty() {
+            self.picks_changed();
+        }
+        !hidden.is_empty()
+    }
+
+    /// Before a key is read: a cursor on mail the search doesn't show is let go, so whatever the key
+    /// does, and wherever that takes its conversation from, it's never that one. While words are typed
+    /// only a `command` (with Ctrl or Cmd) could.
+    pub(crate) fn leave_hidden(&mut self, command: bool) {
+        if self.finder.as_ref().is_some_and(|f| command || !f.in_field) && self.list_shown() && self.cursor().is_some() && !self.on_results(&self.selection) {
+            self.set_selection(Selection::Empty);
+        }
+    }
+
+    /// The row of `key` that's on screen: a search's result before the same conversation in the list
+    /// behind it, which another mailbox may show otherwise (in Sent, nothing is unread).
+    fn shown(&self, key: &Key) -> Option<&Summary> {
+        self.finder.as_ref().filter(|_| self.list_shown()).and_then(|f| f.hits.iter().map(|h| &h.row).find(|s| s.key == *key)).or_else(|| self.summary(key))
+    }
+
+    /// Whether `id` is where the account's deleted mail or its spam is: also a folder chosen for it that
+    /// the server doesn't call one.
+    fn is_bin(&self, account: &str, id: &str) -> bool {
+        self.dir.account(account).is_some_and(|a| a.write_rights.trash.as_deref() == Some(id)) || self.dir.boxes.iter().any(|b| b.id == id && b.account == account && matches!(dir::Role::of(&b.role), dir::Role::Trash | dir::Role::Junk))
+    }
+
+    /// The results are older than the mail they show: Refresh is offered, and the same words search
+    /// again.
+    fn found_stale(&mut self) {
+        if let Some(f) = &mut self.finder {
+            f.stale = true;
+            self.revs.list += 1;
+        }
+    }
+
     /// Search's results taken out for `keys`, back where each was: the last out first.
     fn found_back(&mut self, keys: &[Key]) {
         let Some(f) = &mut self.finder else { return };
@@ -13010,17 +14463,32 @@ impl Mail {
                 f.total += 1;
             }
         }
+        for k in keys {
+            f.unmoved(k);
+        }
         self.revs.list += 1;
     }
 
-    fn unedit_found(&mut self, key: &Key) {
+    /// The same for a star or a read, which changed the result where it is (`did`).
+    fn unedit_found(&mut self, key: &Key, did: Option<&MailAction>) {
         let Some(f) = &mut self.finder else { return };
+        if let Some(MailAction::Star(v) | MailAction::Read(v)) = did {
+            if let Some(h) = f.hits.iter_mut().find(|h| h.row.key == *key) {
+                match did {
+                    Some(MailAction::Star(_)) => h.row.facts.starred = !v,
+                    _ => h.row.facts.unread = *v,
+                }
+                self.revs.list += 1;
+            }
+            return;
+        }
         if let Some(i) = f.gone.iter().rposition(|(_, h)| h.row.key == *key) {
             let (at, hit) = f.gone.remove(i);
             f.hits.insert(at.min(f.hits.len()), hit);
             f.total += 1;
             self.revs.list += 1;
         }
+        f.unmoved(key);
     }
 
     /// Whether archiving conversation `key` leaves it in the list in view: archive takes mail out
@@ -13031,6 +14499,8 @@ impl Mail {
         match &self.route.scope {
             MailScope::Inboxes => false,
             MailScope::Starred => true,
+            // Receipts is made from all live mail, not the inbox's: a filed one is still in it.
+            _ if dir::bucket_of(&self.route.scope) == Some(inbox_api::SidebarBucket::ReceiptsRecords) => true,
             MailScope::Mailbox(id) => match self.dir.mailbox(id).map(|b| Role::of(&b.role)) {
                 Some(Role::Starred | Role::All | Role::Sent | Role::Drafts) => true,
                 // A reminder's conversation leaves its place with its reminder.
@@ -13043,6 +14513,11 @@ impl Mail {
 
     /// Sends an action to the engine and shows its effect at once.
     fn edit(&mut self, target: Target, edit: Edit) -> u64 {
+        self.edit_as(target, edit, edit_action(edit))
+    }
+
+    /// The same for a change that shows as `edit` and is `action`: a move shows as leaving.
+    fn edit_as(&mut self, target: Target, edit: Edit, action: MailAction) -> u64 {
         // Its account's server is needed: one with a problem says so again (take_used_accounts).
         if let Target::Thread(key) = &target
             && !self.used_accounts.contains(&key.account)
@@ -13057,11 +14532,21 @@ impl Mail {
         let id = self.act_seq;
         let subject = match &target {
             Target::Thread(k) => self.summary(k).map(|s| s.facts.subject.clone()),
-            Target::Stack(_) => None,
+            Target::Stack(_) | Target::Threads(_) => None,
         };
         let stays = matches!(edit, Edit::Archive) && matches!(&target, Target::Thread(k) if self.archive_keeps_row(k));
         if let (Some(f), Target::Thread(k)) = (&mut self.finder, &target) {
             f.touched.insert(k.clone());
+            f.news.made_here(k, self.last_now);
+        }
+        // Where it's made, before it's shown there no more.
+        let mail = self.mail_action(&target, action.clone());
+        let mut place = None;
+        if let Target::Thread(k) = &target {
+            place = self.found_scope(k, &action);
+            if let Some(place) = &place {
+                self.found_moved(k, place, &action);
+            }
         }
         self.edit_found(&target, edit);
         if let Target::Thread(k) = &target
@@ -13081,8 +14566,7 @@ impl Mail {
         self.local.push(e);
         self.revs.list += 1;
         self.revs.reader += 1;
-        let mail = self.mail_action(&target, edit_action(edit));
-        self.acts.push_back(Act { id, target, edit, mail, until: None, subject, retried: 0 });
+        self.acts.push_back(Act { id, target, edit, mail, place, until: None, subject, retried: 0 });
         id
     }
 
@@ -13092,6 +14576,9 @@ impl Mail {
         let Target::Thread(key) = target else { return None };
         if self.dir.account(&key.account).is_none_or(|a| a.info.kind == "synthetic") {
             return None;
+        }
+        if let Some(scope) = self.found_scope(key, &action) {
+            return Some((scope, action));
         }
         let scope = match &self.route.scope {
             MailScope::Inboxes => "@inboxes".to_owned(),
@@ -13104,6 +14591,39 @@ impl Mail {
             MailScope::Mailbox(id) => id.as_str().to_owned(),
         };
         Some((scope, action))
+    }
+
+    /// Where an action on a result of a search of all mail is made: where the mail is, as the place
+    /// behind the search may not have it (one marked done, seen from the inbox) and nothing would be
+    /// changed there. What it takes is what the same key takes in that place: in the inbox the
+    /// inbox's messages, in Done on Gmail all of it, in a folder that folder's. None is the place
+    /// behind the search.
+    fn found_scope(&self, key: &Key, action: &MailAction) -> Option<String> {
+        let f = self.finder.as_ref().filter(|f| f.everywhere && f.split.is_none())?;
+        let row = f.hits.iter().chain(f.gone.iter().map(|(_, h)| h)).map(|h| &h.row).find(|r| r.key == *key)?;
+        // Out of Spam is done to what's in Spam, never to the rest of the conversation.
+        if matches!(action, MailAction::Spam(false)) {
+            let junk = self.dir.boxes.iter().find(|b| b.account == key.account && dir::Role::of(&b.role) == dir::Role::Junk && row.mailboxes.contains(&b.id));
+            return Some(junk.map_or_else(|| "@inboxes".to_owned(), |b| b.id.clone()));
+        }
+        if self.inbox_box(&key.account).is_some_and(|i| row.mailboxes.contains(&i)) {
+            return Some("@inboxes".to_owned());
+        }
+        if self.dir.folders(&key.account) {
+            // The person's own copy stays in Sent: Done, Spam and Move back to inbox are for others' mail.
+            let inbox = self.inbox_box(&key.account);
+            let sent = !matches!(action, MailAction::Archive | MailAction::Spam(true)) && !matches!(action, MailAction::Move { collection } if Some(collection) == inbox.as_ref());
+            // In several, one at a time: the one Done moves to, before the others. Never the Trash or
+            // Spam beside them, where a search doesn't look: what's found is the person's own reply to
+            // a mail they deleted, and that one is left alone.
+            let role = |r: dir::Role| self.dir.boxes.iter().find(|b| b.account == key.account && dir::Role::of(&b.role) == r && row.mailboxes.contains(&b.id) && !self.is_bin(&key.account, &b.id)).map(|b| b.id.clone());
+            // (A draft in a conversation that's deleted otherwise: nothing is changed, and it's said. Never
+            // the place behind the search, which may be the Trash.)
+            let one = || self.folder_among(row).filter(|b| !self.is_bin(&key.account, b)).or_else(|| Some("@inboxes".to_owned()));
+            return self.archive_box(&key.account).filter(|b| row.mailboxes.contains(b) && !self.is_bin(&key.account, b)).or_else(|| role(dir::Role::Archive)).or_else(|| role(dir::Role::Other)).or_else(|| role(dir::Role::Sent).filter(|_| sent)).or_else(|| if sent { one() } else { Some("@inboxes".to_owned()) });
+        }
+        // With labels, Done only ever takes mail out of the inbox.
+        Some(if matches!(action, MailAction::Archive) { "@inboxes" } else { "@live" }.to_owned())
     }
 
     /// A change only an account's server makes (a label, a folder), with no edit shown ahead
@@ -13130,6 +14650,9 @@ impl Mail {
             MailAction::Spam(false) => ("Moved to Inbox".to_owned(), true),
             _ => return,
         };
+        if leaves && self.waits_for_a_look(&key, now, fx) {
+            return;
+        }
         if leaves {
             // Leaving what's on screen looks like archiving here; spam leaves wherever it was
             // (Starred, All mail, results), as a delete does.
@@ -13137,12 +14660,11 @@ impl Mail {
             let before = self.selection.clone();
             let subject = self.summary(&key).map(|s| s.facts.subject.clone());
             let next = self.next_after(&Item::Thread(key.clone()));
-            let id = self.edit(Target::Thread(key.clone()), shown);
-            if let Some(a) = self.acts.iter_mut().find(|a| a.id == id) {
-                a.mail = Some(mail);
-            }
+            let id = self.edit_as(Target::Thread(key.clone()), shown, action);
+            // (With no other to go to, it stays on a search's result that is still there.)
+            let stays = next.is_none() && self.finder.is_some() && self.on_results(&self.selection);
             let item = Item::Thread(key);
-            if self.cursor().as_ref() == Some(&item) {
+            if self.cursor().as_ref() == Some(&item) && !stays {
                 self.advance(next, now, fx);
             }
             self.show_notice(kind, text, subject, UndoRef::Pending(id), now, fx);
@@ -13156,7 +14678,8 @@ impl Mail {
             self.act_seq += 1;
             let id = self.act_seq;
             let subject = self.summary(&key).map(|s| s.facts.subject.clone());
-            self.acts.push_back(Act { id, target: Target::Thread(key.clone()), edit: Edit::Star(false), mail: Some(mail), until: None, subject: subject.clone(), retried: 0 });
+            self.found_moved(&key, &mail.0, &mail.1);
+            self.acts.push_back(Act { id, target: Target::Thread(key.clone()), edit: Edit::Star(false), mail: Some(mail), place: None, until: None, subject: subject.clone(), retried: 0 });
             self.show_notice(kind, text, subject, UndoRef::Pending(id), now, fx);
         }
     }
@@ -13214,6 +14737,7 @@ impl Mail {
             return;
         }
         let m = self.mail_ops.remove(at);
+        let found = self.found_ops.remove(&op);
         self.want_receipts = !self.mail_ops.is_empty();
         // A bundle's parts looked at again (7W8) are no whole-mailbox change to save.
         if m.account.is_empty() && !self.parts_wait.contains(&op) {
@@ -13247,6 +14771,12 @@ impl Mail {
                     let mut keys = self.op_keys.remove(&op).unwrap_or_default();
                     keys.extend(other_keys);
                     self.found_back(&keys);
+                    // (A star or a read took nothing out: it comes off where it is.)
+                    if let Some((keys, did @ (MailAction::Star(_) | MailAction::Read(_)))) = &found {
+                        for k in keys {
+                            self.unedit_found(k, Some(did));
+                        }
+                    }
                 }
             }
             self.want_sums.push((op, sum));
@@ -13261,16 +14791,25 @@ impl Mail {
                 self.sum_fallback.insert(op, format!("Couldn't {}. {why}", m.verb));
             }
             if jobs.iter().any(|j| failed(&j)) && self.load.is_none() {
-                self.start_load(LoadKind::Buffer);
+                self.read_asked();
             }
             return;
         }
         if let Some(j) = jobs.iter().find(failed) {
+            // Turned down whole, a search result is as it was before it.
+            if let Some((keys, did)) = &found
+                && !jobs.iter().any(|j| matches!(j.state.as_str(), "applied" | "satisfied"))
+            {
+                for k in keys {
+                    self.unedit_found(k, Some(did));
+                }
+            }
             // The engine says why: the server turned the change down, or the message changed on
             // the server since (an undo that would overwrite someone else's change).
             let why = match (j.reason, j.state.as_str()) {
                 (Some(inbox_api::ActionFailure::UndoConflict), _) => "It changed on the server since, so it was left as it is now.",
                 (Some(inbox_api::ActionFailure::StateConflict), _) => "It had already changed on the server.",
+                (Some(inbox_api::ActionFailure::ServerRejected), _) if j.detail.as_deref() == Some("mailboxFull") => "Your mailbox is full. Free up some space, then try again.",
                 (Some(inbox_api::ActionFailure::ServerRejected), _) => "The server didn't accept it.",
                 (None, "gone") => "It's no longer on the server.",
                 _ => "The server didn't accept it.",
@@ -13278,7 +14817,7 @@ impl Mail {
             let what = if j.reason == Some(inbox_api::ActionFailure::UndoConflict) { format!("Couldn't undo {}", m.verb) } else { format!("Couldn't {}", m.verb) };
             self.show_refusal(op, format!("{what}. {why}"), m.subject, now, fx);
             if self.load.is_none() {
-                self.start_load(LoadKind::Buffer);
+                self.read_asked();
             }
         }
     }
@@ -13319,7 +14858,7 @@ impl Mail {
     /// A star on or off: like every action the session makes, it says so and Z takes it back
     /// (2W4).
     fn toggle_star(&mut self, key: Key, now: f64, fx: &mut Effects) {
-        if let Some(starred) = self.summary(&key).map(|s| s.facts.starred)
+        if let Some(starred) = self.shown(&key).map(|s| s.facts.starred)
             && self.allowed(&key, Edit::Star(!starred))
         {
             let subject = self.summary(&key).map(|s| s.facts.subject.clone());
@@ -13346,7 +14885,7 @@ impl Mail {
     /// The cursor's conversation left the list: on to `next`. Reading goes on reading (the next
     /// conversation opens in its place, read once the keys rest on it); the list keeps the list.
     fn advance(&mut self, next: Option<Item>, now: f64, fx: &mut Effects) {
-        self.placed_at = now;
+        self.placed(now);
         if matches!(self.landing, Some(Landing::On(_))) {
             self.landing = None;
         }
@@ -13356,6 +14895,7 @@ impl Mail {
         match (&self.selection, next) {
             (Selection::Reading { .. }, Some(Item::Thread(key))) => {
                 self.stepped_at = now;
+                self.went_on_to = self.summary(&key).is_some_and(|s| s.facts.unread).then(|| (key.clone(), now));
                 self.set_selection(Selection::Reading { thread: key.clone(), focus: Focus::Reader });
                 self.open_stepped(key, fx);
                 fx.push(Effect::Focus(FocusTarget::Reader));
@@ -13380,17 +14920,25 @@ impl Mail {
             self.show_notice(NoticeKind::Reminded, crate::words::reminder_set(&self.clock.when(until)), subject, UndoRef::None, now, fx);
             return;
         }
-        self.remove_thread(key, Edit::Archive, now, fx);
+        // Not done (it says why): nothing is set, and nothing before it is touched.
+        let Some(id) = self.remove_thread(key, Edit::Archive, now, fx) else { return };
         let words = crate::words::reminder_set(&self.clock.when(until));
-        if let Some(a) = self.acts.back_mut() {
+        if let Some(a) = self.acts.iter_mut().find(|a| a.id == id) {
             a.until = Some(until);
         }
-        if let Notice::Shown { text, kind, .. } = &mut self.notice {
-            *text = words.clone();
+        // Where its row stays (All mail, Starred), its notice comes with the engine's answer.
+        if let Some(d) = self.deferred.iter_mut().find(|d| d.0 == id) {
+            (d.1, d.2) = (NoticeKind::Reminded, words);
+            return;
+        }
+        if let Notice::Shown { text, kind, undo, .. } = &mut self.notice
+            && *undo == UndoRef::Pending(id)
+        {
+            text.clone_from(&words);
             *kind = NoticeKind::Reminded;
             self.revs.notice += 1;
         }
-        if let Some(u) = self.history.last_mut() {
+        if let Some(u) = self.history.iter_mut().rev().find(|u| u.undo == UndoRef::Pending(id)) {
             u.text = words;
             // Its redo would be an archive.
             u.again = None;
@@ -13406,43 +14954,77 @@ impl Mail {
         self.act_seq += 1;
         let subject = self.summary(key).map(|s| s.facts.subject.clone());
         let mail = Some(("@inboxes".to_owned(), MailAction::Archive));
-        self.acts.push_back(Act { id: self.act_seq, target: Target::Thread(key.clone()), edit: Edit::Star(false), mail, until: Some(until), subject, retried: 0 });
+        self.acts.push_back(Act { id: self.act_seq, target: Target::Thread(key.clone()), edit: Edit::Star(false), mail, place: None, until: Some(until), subject, retried: 0 });
     }
 
-    fn remove_thread(&mut self, key: Key, edit: Edit, now: f64, fx: &mut Effects) {
-        if !self.allowed(&key, edit) {
-            return;
+    /// Receipts keeps what is done listed, so a notice of it says so: a row that doesn't move would
+    /// read as nothing having happened. Empty everywhere else.
+    fn stays_words(&self, n: usize) -> &'static str {
+        if dir::bucket_of(&self.route.scope) != Some(inbox_api::SidebarBucket::ReceiptsRecords) {
+            return "";
         }
-        // Out of Reminders, the reminder goes with it: from the inbox it's done or deleted.
+        if n == 1 { STAYS } else { THEY_STAY }
+    }
+
+    /// What to say of a Done in Receipts that changed nothing, because what it was asked of was
+    /// filed long ago: `(words, subject)`. None where it isn't one, or part of it is still to answer.
+    fn already_done(&self, act: u64) -> Option<(String, Option<String>)> {
+        let (said, subject) = match self.deferred.iter().find(|d| d.0 == act) {
+            Some((_, _, text, subject, _)) => (text, subject),
+            None => {
+                let u = self.history.iter().find(|u| u.undo == UndoRef::Pending(act) && u.group.is_empty())?;
+                (&u.text, &u.subject)
+            }
+        };
+        let done = said.strip_prefix(crate::words::MARKED_DONE)?;
+        Some((format!("Already done{}", &done[done.find(STAYS).or_else(|| done.find(THEY_STAY))?..]), subject.clone()))
+    }
+
+    /// Done or Delete of one conversation. Answers the change's number, or None where nothing was done
+    /// (`waits_for_a_look`, or its account can't).
+    fn remove_thread(&mut self, key: Key, edit: Edit, now: f64, fx: &mut Effects) -> Option<u64> {
+        if !self.allowed(&key, edit) || matches!(edit, Edit::Archive | Edit::Trash) && self.waits_for_a_look(&key, now, fx) {
+            return None;
+        }
+        // Out of Reminders, the reminder goes with it: the engine ends it with the action, so that one
+        // Undo has it wait again for the time it had (its later.rs `end_waits`).
         let waiting = matches!(edit, Edit::Archive | Edit::Trash) && self.in_reminders(&key);
-        if waiting {
-            self.wake(&key);
-        }
         let subject = self.summary(&key).map(|s| s.facts.subject.clone());
         let item = Item::Thread(key.clone());
         let before = self.selection.clone();
         let on_cursor = self.cursor().as_ref() == Some(&item);
         let next = if on_cursor { self.next_after(&item) } else { None };
         let wait = matches!(edit, Edit::Archive) && self.archive_keeps_row(&key);
-        let id = self.edit(Target::Thread(key), edit);
+        let id = self.edit(Target::Thread(key.clone()), edit);
         if waiting && let Some((scope, _)) = self.acts.back_mut().and_then(|a| a.mail.as_mut()) {
             *scope = "@inboxes".to_owned();
         }
         // The cursor moves only when its row leaves the list (archiving in Starred keeps a
         // starred conversation listed: R5).
-        let cursor_removed = on_cursor && !self.list.items().contains(&item);
+        // In a search's results it stays on one that is still there, unless Done goes on to the next.
+        let there = self.finder.as_ref().map(|f| f.hits.iter().any(|h| h.row.key == key));
+        let cursor_removed = on_cursor && match there {
+            Some(true) => matches!(edit, Edit::Archive) && next.is_some(),
+            _ => !self.list.items().contains(&item),
+        };
         if cursor_removed {
             self.advance(next, now, fx);
         }
         let (text, kind) = match edit {
-            Edit::Trash => ("Deleted", NoticeKind::Deleted),
-            _ => (crate::words::MARKED_DONE, NoticeKind::Archived),
+            Edit::Trash => (
+                match self.still_in(&key).join(", ") {
+                    left if left.is_empty() => "Deleted".to_owned(),
+                    left => crate::words::still_in(&left),
+                },
+                NoticeKind::Deleted,
+            ),
+            _ => (format!("{}{}", crate::words::MARKED_DONE, self.stays_words(1)), NoticeKind::Archived),
         };
         if wait {
-            self.deferred.push((id, kind, text.to_owned(), subject, before));
-            return;
+            self.deferred.push((id, kind, text, subject, before));
+            return Some(id);
         }
-        self.show_notice(kind, text.to_owned(), subject, UndoRef::Pending(id), now, fx);
+        self.show_notice(kind, text, subject, UndoRef::Pending(id), now, fx);
         if let Notice::Shown { selection, .. } = &mut self.notice {
             *selection = before.clone();
         }
@@ -13450,6 +15032,7 @@ impl Mail {
         if let Some(u) = self.history.last_mut() {
             u.selection = before;
         }
+        Some(id)
     }
 
     fn archive_stack(&mut self, id: &'static str, now: f64, fx: &mut Effects) {
@@ -13485,8 +15068,12 @@ impl Mail {
     }
 
     fn toggle_read(&mut self, now: f64, fx: &mut Effects) {
+        if let Some(Item::Sender(id)) = self.cursor() {
+            fx.extend(self.sender_step(&id, fold::Act::Read, now));
+            return;
+        }
         let Some(Item::Thread(key)) = self.cursor() else { return };
-        let Some(was_unread) = self.summary(&key).map(|s| s.facts.unread) else { return };
+        let Some(was_unread) = self.shown(&key).map(|s| s.facts.unread) else { return };
         if !self.allowed(&key, Edit::Read(was_unread)) {
             return;
         }
@@ -13505,7 +15092,6 @@ impl Mail {
     fn show_notice(&mut self, kind: NoticeKind, text: String, subject: Option<String>, undo: UndoRef, now: f64, fx: &mut Effects) {
         let secs = match undo {
             UndoRef::None | UndoRef::Retry(_) | UndoRef::SignIn(_) => PLAIN_SECS,
-            UndoRef::AlwaysFile { .. } => NOTICE_SECS,
             UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet => NOTICE_SECS,
             _ => UNDO_SECS,
         };
@@ -13563,8 +15149,16 @@ impl Mail {
         }
         // An action already in the history (a late notice about it, offering its Undo again) isn't
         // put there a second time.
-        let known = matches!(undo, UndoRef::Ready(_)) && self.history.iter().any(|u| u.undo == undo || u.group.contains(&undo));
-        if matches!(undo, UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Label(_) | UndoRef::Split(_)) && !known {
+        let offered = undo.clone();
+        // What stands in the history for a move that also offers its sender's rule is the move; the
+        // rule made then is the same entry, by its new words.
+        let undo = if let UndoRef::AlwaysFile { filing, .. } = undo { UndoRef::Filed(filing) } else { undo };
+        let known = match &undo {
+            UndoRef::Ready(_) => self.history.iter().any(|u| u.undo == undo || u.group.contains(&undo)),
+            UndoRef::Filed(_) => self.history.iter_mut().find(|u| u.undo == undo).map(|u| u.text.clone_from(&text)).is_some(),
+            _ => false,
+        };
+        if matches!(undo, UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Label(_) | UndoRef::Split(_) | UndoRef::Unfold(_) | UndoRef::Promise(_) | UndoRef::Filed(_)) && !known {
             let (again, local) = match undo {
                 UndoRef::Pending(id) => (self.acts.iter().find(|a| a.id == id).cloned(), self.local.iter().any(|e| e.act == id)),
                 _ => (None, false),
@@ -13576,6 +15170,7 @@ impl Mail {
                 UndoRef::Pending(id) => Some(id),
                 _ => None,
             };
+            self.made += 1;
             self.history.push(Undoable { undo: undo.clone(), again, quiet: None, local, text: text.clone(), subject: subject.clone(), selection: self.selection.clone(), scope: self.route.scope.clone(), group: Vec::new(), bulk: None, act, until: None });
             if self.history.len() > UNDO_DEPTH {
                 self.history.remove(0);
@@ -13583,7 +15178,7 @@ impl Mail {
         }
         let held = matches!(undo, UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal);
         let own = std::mem::take(&mut self.notice_own);
-        self.present(Waiting { kind, text, subject, undo, secs, until: held.then_some(due), own }, self.notice_late, now, fx);
+        self.present(Waiting { kind, text, subject, undo: offered, secs, until: held.then_some(due), own }, self.notice_late, now, fx);
     }
 
     /// Puts a notice up, or keeps it waiting (the rule in docs/style.md, "Notices"). One is up
@@ -13653,7 +15248,7 @@ impl Mail {
     fn holds_back(&self, late: bool, class: NoticeClass, next: &UndoRef, now: f64) -> bool {
         let sheet = self.notice_covered();
         let up = matches!(&self.notice, Notice::Shown { due, .. } if now < *due);
-        let live_undo = matches!(&self.notice, Notice::Shown { undo, due, .. } if now < *due && !matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::Retry(_) | UndoRef::SignIn(_) | UndoRef::AlwaysFile { .. }) && undo != next);
+        let live_undo = matches!(&self.notice, Notice::Shown { undo, due, .. } if now < *due && !matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::Reopen(_) | UndoRef::Retry(_) | UndoRef::SignIn(_)) && undo != next);
         sheet || (late && live_undo) || (late && up && class != self.notice_class)
     }
 
@@ -13661,7 +15256,7 @@ impl Mail {
     /// command menu is over the window: notices wait for it to close, and none is drawn over it
     /// (one drew over the menu's last rows in a short window).
     pub fn notice_covered(&self) -> bool {
-        matches!(self.overlay, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts | Overlay::ReceiptsExport | Overlay::NewslettersCleanup | Overlay::Switcher { .. } | Overlay::Commands { .. })
+        matches!(self.overlay, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::DeleteSender { .. } | Overlay::Rule { .. } | Overlay::Shortcuts | Overlay::ReceiptsExport | Overlay::Switcher { .. } | Overlay::Commands { .. })
     }
 
     /// The notice up runs to a deadline of its own (a message in its hold, a draft discarded, an
@@ -13670,10 +15265,9 @@ impl Mail {
         matches!(&self.notice, Notice::Shown { undo: UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal, .. })
     }
 
-    /// How many notices wait behind the one up.
-    pub fn notices_waiting(&self) -> usize {
-        let now = self.last_now;
-        self.waiting.iter().filter(|(_, w)| w.until.is_none_or(|t| now < t)).count()
+    /// Whether a notice saying `text` is up, or waits to be.
+    pub fn says(&self, text: &str, now: f64) -> bool {
+        matches!(&self.notice, Notice::Shown { text: up, due, .. } if up == text && now < *due) || self.waiting.iter().any(|(_, w)| w.text == text)
     }
 
     /// The notice up's time: (its id, how long it stays in all, when it goes, since when it has
@@ -13785,7 +15379,7 @@ impl Mail {
             return;
         }
         let up = match &self.notice {
-            Notice::Shown { undo, due, .. } if now < *due => Some(!matches!(undo, UndoRef::None | UndoRef::GoOn(_))),
+            Notice::Shown { undo, due, .. } if now < *due => Some(!matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::Reopen(_))),
             _ => None,
         };
         let free = match up {
@@ -13820,7 +15414,7 @@ impl Mail {
             "already" => fx.extend(self.compose_own_notice(NoticeKind::Info, "debug@example.com is already in Aplos Mail.".to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
             "send-failed" => fx.extend(self.compose_late_notice(NoticeKind::Failed, "Couldn't send".to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
             "hold" => fx.extend(self.compose_notice(NoticeKind::Sent, "Sending".to_owned(), Some("Debug hold".to_owned()), UndoRef::Send(900_001), crate::compose::HOLD_SECS, now)),
-            "saved" => fx.extend(self.compose_notice(NoticeKind::Sent, "Draft saved".to_owned(), None, UndoRef::None, 3.0, now)),
+            "saved" => fx.extend(self.compose_notice(NoticeKind::Kept, "Draft saved".to_owned(), None, UndoRef::None, 3.0, now)),
             // A problem that lasts, as app::tend_troubles raises it, on the first account listed
             // (the demo's accounts never fail by themselves).
             "trouble" | "trouble-sign-in" => {
@@ -13993,6 +15587,45 @@ impl Mail {
         }
         self.unclear = unclear;
     }
+    /// The drafts only the app has (`compose::Outbox::waiting_rows`): in Drafts, and counted there.
+    pub fn set_waiting_drafts(&mut self, mut rows: Vec<inbox_api::DraftRow>, now_ms: i64) {
+        let says = |r: &inbox_api::DraftRow| (r.id.clone(), r.account.clone(), r.conversation.clone(), r.to.clone(), r.subject.clone(), r.preview.clone());
+        for r in &mut rows {
+            // As it was: dated as it was.
+            r.date = self.waiting_drafts.iter().find(|w| says(w) == says(r)).map_or(now_ms, |w| w.date);
+        }
+        if rows.iter().map(says).eq(self.waiting_drafts.iter().map(says)) {
+            return;
+        }
+        let was = std::mem::replace(&mut self.waiting_drafts, rows);
+        if self.in_drafts() {
+            let mut rows = std::mem::take(&mut self.draft_rows);
+            let on = rows.get(self.draft_at()).map(|d| d.id.clone());
+            rows.retain(|r| !was.iter().any(|w| w.id == r.id));
+            self.draft_rows = self.with_waiting(rows);
+            if let Some(at) = on.and_then(|id| self.draft_rows.iter().position(|r| r.id == id)) {
+                self.draft_at = at;
+            }
+            self.want_draft_rows = true;
+        }
+        self.revs.list += 1;
+    }
+    /// The engine's rows with those among them, newest first as they are.
+    fn with_waiting(&self, mut rows: Vec<inbox_api::DraftRow>) -> Vec<inbox_api::DraftRow> {
+        let account = match &self.route.scope {
+            MailScope::Mailbox(id) => self.dir.mailbox(id).map(|b| b.account.clone()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        for w in self.waiting_in(&account) {
+            let at = rows.iter().position(|r| r.date < w.date).unwrap_or(rows.len());
+            rows.insert(at, w.clone());
+        }
+        rows
+    }
+    /// Those of `account`; of every account where it's empty.
+    fn waiting_in<'a>(&'a self, account: &'a str) -> impl Iterator<Item = &'a inbox_api::DraftRow> + 'a {
+        self.waiting_drafts.iter().filter(move |w| (account.is_empty() || w.account == account) && !self.deleted.contains(&w.id))
+    }
     /// Messages whose sending isn't known: (outgoing id, label, Send again offered).
     pub fn unclear(&self) -> &[(u64, String, bool)] {
         &self.unclear
@@ -14015,7 +15648,9 @@ impl Mail {
     /// reader say "You're offline". An account paused because its server didn't answer is
     /// `server_unreachable`; `unreachable` is either.
     pub fn offline(&self, account: &str) -> bool {
-        self.dir.account(account).and_then(|a| a.trouble).is_some_and(|t| t.reason == Some("networkGone"))
+        // (Not by the account's prefetch path: that reads Offline too while only its server doesn't
+        // answer, `server_unreachable`.)
+        self.dir.offline() || self.dir.account(account).is_some_and(|a| a.trouble.is_some_and(|t| t.reason == Some("networkGone")))
     }
     /// The app is about to take this conversation (and, in Drafts, the one open) out of the
     /// list itself, sending or discarding its draft: no "Moved out … elsewhere" for it. The
@@ -14046,6 +15681,9 @@ impl Mail {
         &self.people
     }
     /// The addresses the impostor guard doubted on messages read this run, and why.
+    pub fn pretenders(&self) -> &[(String, String)] {
+        &self.pretenders
+    }
     pub fn doubtful(&self) -> &[(String, String)] {
         &self.doubtful
     }
@@ -14114,6 +15752,38 @@ impl Mail {
 
     pub fn arrived(&self) -> usize {
         self.arrived
+    }
+
+    /// Conversations in the list that waits for the pointer to leave, and not on screen yet.
+    pub fn waiting_new(&self) -> usize {
+        if self.waits.is_some() { self.waits_new } else { 0 }
+    }
+
+    /// Whether a conversation is newer than all its account's mail seen here, so it has just arrived.
+    /// Of an account not seen yet, than all there is here.
+    fn just_came(&self, s: &Summary) -> bool {
+        self.newest.get(&s.key.account).copied().or_else(|| self.newest.values().copied().max()).is_none_or(|newest| s.facts.date > newest)
+    }
+
+    /// How many conversations have arrived in `new` that aren't on screen: each once, behind a
+    /// sender's row or on their own, and not those only read further down (or up) than the screen's
+    /// were.
+    fn news_in(&self, new: &List) -> usize {
+        fn keys(r: &Row) -> Vec<&Key> {
+            match r {
+                Row::Thread(t) | Row::Member { row: t, .. } => vec![&t.key],
+                Row::Sender(s) => s.members.iter().map(|m| &m.key).collect(),
+                _ => vec![],
+            }
+        }
+        let here: std::collections::HashSet<&Key> = self.list.held.iter().flat_map(keys).collect();
+        let known = |r: &Row| keys(r).iter().any(|k| here.contains(k));
+        let from = if self.list.lo() == 0 { 0 } else { new.held.iter().position(known).unwrap_or(0) };
+        let to = if self.list.end() >= self.list.total() { new.held.len() } else { new.held.iter().rposition(known).map_or(0, |i| i + 1) };
+        // (Behind a sender's row no date is known.)
+        let came = |r: &&Row| !matches!(r, Row::Thread(s) if !self.just_came(s));
+        let come: std::collections::HashSet<&Key> = new.held.get(from..to).unwrap_or_default().iter().filter(came).flat_map(keys).filter(|k| !here.contains(k)).collect();
+        come.len()
     }
     /// The person is at the list's top (or went there): nothing new is waiting above.
     pub fn seen_top(&mut self) {
@@ -14195,30 +15865,52 @@ impl Mail {
     fn redo(&mut self, now: f64, fx: &mut Effects) {
         let Some(u) = self.redone.pop() else { return };
         if let Some((what, keys)) = u.bulk.clone() {
+            let (asked, made) = (self.act_seq, self.made);
+            let unseen = keys.iter().any(|k| self.takes_out(&what, k) && self.unseen_in(k));
             self.redoing = true;
             self.reload_now();
             self.bulk_keys(what, keys, now, fx);
             self.redoing = false;
-            if let Notice::Shown { text, .. } = &mut self.notice {
-                let more = if self.redone.is_empty() { String::new() } else { format!(" · {} more to redo", self.redone.len()) };
-                *text = format!("Redone: {}{more}", u.text);
+            if self.act_seq == asked && self.made == made {
+                // For new mail in them that nobody has seen: it can still be done again. Else it is as
+                // it would be already, and the next Shift-Z is for the one before.
+                if unseen {
+                    self.redone.push(u);
+                }
+                return;
+            }
+            // In the words of what was done now, which may be fewer.
+            if self.made != made
+                && let Some(did) = self.history.last().map(|h| h.text.clone())
+                && let Notice::Shown { text, undo, .. } = &mut self.notice
+                && *undo != UndoRef::None
+            {
+                *text = format!("Redone: {did}");
                 self.revs.notice += 1;
             }
             return;
         }
         let Some(a) = u.again.clone() else { return };
+        // As the first time, not with mail in it that nobody has seen.
+        if let Target::Thread(key) = &a.target
+            && matches!(a.edit, Edit::Archive | Edit::Trash)
+            && self.waits_for_a_look(key, now, fx)
+        {
+            self.redone.push(u);
+            return;
+        }
         self.redoing = true;
         self.reload_now();
         // Taken back a moment ago, its row may still be on its way: the cursor waits for nothing.
         let item = match &a.target {
             Target::Thread(key) => Some(Item::Thread(key.clone())),
-            Target::Stack(_) => None,
+            Target::Stack(_) | Target::Threads(_) => None,
         };
         let before = self.selection.clone();
         let next = item.as_ref().filter(|i| self.cursor().as_ref() == Some(*i)).and_then(|i| self.next_after(i));
         match (&a.target, a.edit, u.local) {
             // Archive and Delete leave the list as they did the first time, the cursor moving on.
-            (Target::Thread(key), Edit::Archive | Edit::Trash, true) if a.mail.is_none() => self.remove_thread(key.clone(), a.edit, now, fx),
+            (Target::Thread(key), Edit::Archive | Edit::Trash, true) if a.mail.is_none() => drop(self.remove_thread(key.clone(), a.edit, now, fx)),
             (target, edit, local) => {
                 let id = if local {
                     let id = self.edit(target.clone(), edit);
@@ -14235,7 +15927,7 @@ impl Mail {
                 // It leaves the list as it did the first time, the cursor moving on.
                 if let Some(item) = &item
                     && self.cursor().as_ref() == Some(item)
-                    && self.list.position(item).is_none()
+                    && if self.finder.is_some() { !self.on_results(&self.selection) } else { self.list.position(item).is_none() }
                 {
                     if matches!(&self.landing, Some(Landing::On(i)) if i == item) {
                         self.landing = None;
@@ -14271,8 +15963,7 @@ impl Mail {
         }
         self.redoing = false;
         if let Notice::Shown { text, .. } = &mut self.notice {
-            let more = if self.redone.is_empty() { String::new() } else { format!(" · {} more to redo", self.redone.len()) };
-            *text = format!("Redone: {}{more}", u.text);
+            *text = format!("Redone: {}", u.text);
             self.revs.notice += 1;
         }
     }
@@ -14294,6 +15985,40 @@ impl Mail {
         self.redone.iter().rev().find(|u| u.again.is_some() || u.bulk.is_some()).and_then(|u| verb_of(&u.text))
     }
 
+    /// A filing that didn't happen (`UndoRef::Filed`): nothing of it for Z to take back.
+    pub fn forget_filing(&mut self, id: u64) {
+        self.history.retain(|u| u.undo != UndoRef::Filed(id));
+    }
+
+    /// The number of the last change asked for: another after something was tried, or it was refused.
+    pub fn last_change(&self) -> u64 {
+        self.act_seq
+    }
+
+    /// How many changes there have been, less those taken back.
+    pub fn changes_made(&self) -> u64 {
+        self.made
+    }
+
+    /// What was changed since there had been `made` of them, oldest first, as far as Z reaches; None
+    /// for what isn't one of an email's own actions (a pin).
+    pub fn changes_since(&self, made: u64) -> Vec<Option<MailAction>> {
+        let n = usize::try_from(self.made.saturating_sub(made)).unwrap_or(usize::MAX).min(self.history.len());
+        self.history[self.history.len() - n..]
+            .iter()
+            .map(|u| match &u.undo {
+                UndoRef::Filed(_) => Some(MailAction::Move { collection: String::new() }),
+                _ => u.again.as_ref().map(Act::does),
+            })
+            .collect()
+    }
+
+    /// The notice of what typed words changed is up and nobody has done anything since it came: it
+    /// waits for them.
+    fn typed_unseen(&self) -> bool {
+        matches!(&self.notice, Notice::Shown { undo: UndoRef::Run(_), due, secs, .. } if self.stirred_at <= *due - *secs)
+    }
+
     /// Whether Z has something to take back.
     pub fn can_undo(&self) -> bool {
         matches!(&self.notice, Notice::Shown { undo: UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal, .. }) || !self.history.is_empty()
@@ -14305,6 +16030,7 @@ impl Mail {
     fn undo(&mut self, now: f64, fx: &mut Effects) {
         self.history.retain(|u| u.until.is_none_or(|t| now < t));
         let mut back: Vec<Key> = Vec::new();
+        let mut unmark: (bool, Vec<Key>) = (false, Vec::new());
         let held = match &self.notice {
             Notice::Shown { undo: u @ (UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal), selection, .. } => Some((u.clone(), selection.clone())),
             _ => None,
@@ -14323,6 +16049,7 @@ impl Mail {
                 // A held undo moved here when its notice was replaced is good only until its hold
                 // ended (the message has gone): past that, Z reaches the one before it.
                 let Some(u) = std::iter::from_fn(|| self.history.pop()).find(|u| u.until.is_none_or(|t| now < t)) else { return };
+                self.made = self.made.saturating_sub(1);
                 // The rows it took out of the list on screen come back with the key (below).
                 if u.scope == self.route.scope {
                     if let Some(Act { target: Target::Thread(k), edit: Edit::Archive | Edit::Trash, .. }) = &u.again {
@@ -14331,16 +16058,27 @@ impl Mail {
                     if let Some((pick::Bulk::Archive | pick::Bulk::Delete | pick::Bulk::Move(_) | pick::Bulk::Spam(true) | pick::Bulk::Remind(_), keys)) = &u.bulk {
                         back.extend(keys.iter().cloned());
                     }
+                    if let Some((pick::Bulk::Read(v), keys)) = &u.bulk {
+                        unmark = (*v, keys.clone());
+                    }
                 }
-                // A search result it took out comes back where it was.
-                if let Some(Act { target: Target::Thread(key), .. }) = &u.again {
-                    let key = key.clone();
-                    self.unedit_found(&key);
+                // A search result it took out comes back where it was, and one it starred or read is
+                // as it was.
+                if let Some(a) = &u.again
+                    && let Target::Thread(key) = &a.target
+                {
+                    self.unedit_found(key, Some(&a.does()));
                 }
                 // A bulk action: every change in it comes back.
-                if let Some((_, keys)) = &u.bulk {
-                    for k in keys.clone() {
-                        self.unedit_found(&k);
+                if let Some((what, keys)) = &u.bulk {
+                    let did = match what {
+                        pick::Bulk::Star(v) => Some(MailAction::Star(*v)),
+                        pick::Bulk::Read(v) => Some(MailAction::Read(*v)),
+                        _ => None,
+                    };
+                    // The last out first: each goes back to the place it had then.
+                    for k in keys.iter().rev() {
+                        self.unedit_found(k, did.as_ref());
                     }
                 }
                 for g in u.group.clone() {
@@ -14363,20 +16101,21 @@ impl Mail {
                         _ => {}
                     }
                 }
-                // Its cursor comes back only in the mailbox it was done in.
-                let selection = if u.scope == self.route.scope { u.selection.clone() } else { self.selection.clone() };
+                // Its cursor comes back only in the mailbox it was done in and, over a search, only to
+                // one of its results: on mail that isn't on screen, the next key would act on that.
+                let selection = if u.scope == self.route.scope && self.on_results(&u.selection) { u.selection.clone() } else { self.selection.clone() };
                 let said = Some((if sent { crate::words::MARKED_DONE.to_owned() } else { u.text.clone() }, u.subject.clone()));
                 let undo = u.undo.clone();
                 // A label change isn't redone (Shift-Z): its undo is the engine's, made once; nor
                 // a held send or discard.
-                if !matches!(undo, UndoRef::Label(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Split(_)) && !u.group.iter().any(|g| matches!(g, UndoRef::Send(_))) {
+                if !matches!(undo, UndoRef::Label(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Split(_) | UndoRef::Unfold(_) | UndoRef::Promise(_) | UndoRef::Filed(_)) && !u.group.iter().any(|g| matches!(g, UndoRef::Send(_))) {
                     self.redone.push(u);
                 }
                 (undo, selection, said)
             }
         };
         match undo {
-            UndoRef::None | UndoRef::Allow(_) | UndoRef::GoOn(_) | UndoRef::Elsewhere { .. } | UndoRef::Retry(_) | UndoRef::SignIn(_) | UndoRef::AlwaysFile { .. } => return,
+            UndoRef::None | UndoRef::Run(_) | UndoRef::Allow(_) | UndoRef::GoOn(_) | UndoRef::Reopen(_) | UndoRef::Elsewhere { .. } | UndoRef::Retry(_) | UndoRef::SignIn(_) | UndoRef::AlwaysFile { .. } => return,
             // The engine takes the label change back (a deleted label is made again and put back
             // on its messages); the sidebar follows.
             // The engine takes the label change back (a deleted label is made again and put back
@@ -14430,6 +16169,22 @@ impl Mail {
                 self.split_back(undo, fx);
                 return;
             }
+            // The app puts it back, and says so once the engine has.
+            UndoRef::Filed(id) => {
+                self.set_notice(Notice::None);
+                fx.push(Effect::TakeBackFiling(id));
+                return;
+            }
+            UndoRef::Unfold(id) => {
+                self.set_notice(Notice::None);
+                self.fold_again(&id, fx);
+                return;
+            }
+            UndoRef::Promise(undo) => {
+                self.set_notice(Notice::None);
+                self.promise_back(undo);
+                return;
+            }
             UndoRef::Pending(act) => {
                 self.local.retain(|e| e.act != act);
                 self.undo_after.push(act);
@@ -14440,9 +16195,31 @@ impl Mail {
                 self.undos.push_back(op);
             }
         }
+        // The next one had opened by itself, and was marked read for it: it's unread again.
+        if let Some((key, at)) = self.went_on_to.take()
+            && !back.is_empty()
+            && now - at < WENT_ON_SECS
+            && self.open_key() == Some(&key)
+            && self.summary(&key).is_some_and(|s| !s.facts.unread)
+        {
+            self.edit(Target::Thread(key), Edit::Read(false));
+        }
         // The rows it took out of this list come back now, where they were, not with the
         // engine's next list (acceptance S3). Each goes back over the row that was after it, so
         // that one first when it's coming back too (a bulk Undo: every row in the key's frame).
+        // Read or unread, all of them: shown as they were in the key's frame too.
+        if !unmark.1.is_empty() {
+            self.list.begin_batch();
+            for k in unmark.1 {
+                self.list.apply(&LocalEdit { act: 0, target: Target::Thread(k), edit: Edit::Read(!unmark.0), revision: self.list.revision, answered: false, answered_at: 0.0, op: None, stays: false });
+            }
+            self.list.end_batch();
+            self.revs.list += 1;
+        }
+        if self.list.fold_back(&back) {
+            self.fold_put_back.extend(back.iter().cloned());
+            self.revs.list += 1;
+        }
         let mut due: Vec<(Key, Taken)> = back.iter().filter_map(|k| self.list.taken.get(k).cloned().map(|t| (k.clone(), t))).collect();
         let first_out = due.iter().min_by_key(|(_, t)| t.at).map(|(k, _)| k.clone());
         while !due.is_empty() {
@@ -14456,6 +16233,7 @@ impl Mail {
         // Several back at once: the cursor on the first of them, as one back has it on its row.
         let mut selection = selection;
         if back.len() > 1
+            && self.finder.is_none()
             && matches!(selection, Selection::Cursor(_))
             && let Some(top) = back.iter().filter_map(|k| self.list.position(&Item::Thread(k.clone())).map(|at| (at, k))).min_by_key(|(at, _)| *at).map(|(_, k)| k.clone()).or(first_out)
         {
@@ -14488,17 +16266,17 @@ impl Mail {
             }
             self.set_selection(selection);
             // The list has the keys again, wherever they'd gone while it was empty.
-            if self.list_shown() && matches!(self.overlay, Overlay::None) && self.finder.is_none() {
+            // So do a search's results, unless it's its field that has them.
+            if self.list_shown() && matches!(self.overlay, Overlay::None) && self.finder.as_ref().is_none_or(|f| !f.in_field) {
                 fx.push(Effect::Focus(FocusTarget::List));
             }
         }
         self.set_notice(Notice::None);
-        // Say what came back, and that Z goes on.
+        // Say what came back.
         // "Undone", then what it was about (Superhuman's toast reads "undone"); the action's own
         // words ("Marked done") were the notice before it.
         if let Some((_, subject)) = said {
-            let more = if self.history.is_empty() { String::new() } else { format!(" · {} more to undo", self.history.len()) };
-            self.show_notice_for(NoticeKind::Undone, format!("Undone{more}"), subject, UndoRef::None, NOTICE_SECS, now, fx);
+            self.show_notice_for(NoticeKind::Undone, crate::words::UNDONE.to_owned(), subject, UndoRef::None, NOTICE_SECS, now, fx);
         }
     }
 
@@ -14508,14 +16286,19 @@ impl Mail {
 fn on_cursor(e: &Event) -> bool {
     use crate::compose::Mode;
     match e {
-        Event::Archive | Event::Delete | Event::Unarchive | Event::Spam(_) | Event::ToggleStar | Event::ToggleRead | Event::Label { .. } | Event::MoveTo(_) | Event::Remind(_) | Event::OpenCursor | Event::OpenReply | Event::TogglePick | Event::ExtendPick(_) | Event::HeldHere => true,
+        Event::Archive | Event::Delete | Event::Unarchive | Event::Spam(_) | Event::ToggleStar | Event::ToggleRead | Event::Label { .. } | Event::MoveTo(_) | Event::Remind(_) | Event::OpenCursor | Event::OpenReply | Event::ReplyNewest | Event::TogglePick | Event::ExtendPick(_) | Event::HeldHere | Event::RunRowAction { .. } => true,
         Event::Compose(mode) => !matches!(mode, Mode::New),
         Event::CommandsWith(v) => v == commands::REMIND_VERB || v == "Label as " || v == "Move to ",
-        Event::Mute(_) | Event::Block(_) => true,
+        Event::Mute(_) | Event::Block(_) | Event::NotNeeded(_) | Event::TogglePinThread | Event::ToggleWatch | Event::Write(_) => true,
         Event::Contributed(id) => crate::contributed::on_conversations(id),
         Event::ForwardAttachment => true,
         _ => false,
     }
+}
+
+/// Whether a command found by its words is for the mail the keys are on, and no other.
+pub(crate) fn for_this_mail(e: &Event) -> bool {
+    on_cursor(e) || matches!(e, Event::RunAiAction { .. } | Event::MoveTriage { .. } | Event::RetriageThread(_))
 }
 
 /// An undo of a bulk action, from the engine's summary: "Undone for 253; 17 had changed
@@ -14705,6 +16488,11 @@ fn category(c: &str) -> m::Category {
     }
 }
 
+/// A message with a calendar part or an .ics file, whose invitation the engine can read.
+fn brings_calendar(m: &ReaderMessage) -> bool {
+    m.header.parts.iter().any(|p| invite::calendar_file(&p.mime, "")) || m.header.attachments.iter().any(|a| invite::calendar_file(&a.mime, &a.name))
+}
+
 fn toggle(list: &mut Vec<String>, id: String) {
     match list.iter().position(|x| *x == id) {
         Some(i) => {
@@ -14727,8 +16515,11 @@ fn mark_open_reads(list: &mut List, revision: u64, reads: &[(Key, u64)], local: 
             continue;
         }
         let unread = local.iter().any(|e| matches!((&e.target, e.edit), (Target::Thread(k), Edit::Read(false)) if k == key));
-        if !unread && let Some(s) = list.summary_mut(key) {
-            s.facts.unread = false;
+        if !unread {
+            if let Some(s) = list.summary_mut(key) {
+                s.facts.unread = false;
+            }
+            list.fold_read(key, false);
         }
     }
 }

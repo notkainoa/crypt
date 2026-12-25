@@ -22,11 +22,25 @@ pub(crate) fn scope(q: &ViewQuery) -> &str {
 /// The projection scope a list reads its rows from: every inbox's splits (Aplos Home's four
 /// tabs) read `@home`, where each row's kind is its Home section; everything else reads its own
 /// scope. Actions still name `scope(q)` (which messages of a conversation they take).
-pub(crate) fn slot_scope(q: &ViewQuery) -> &str {
-    slot_scope_of(q.preset, scope(q), q.route.all)
-}
 pub(crate) fn slot_scope_of(preset: PresetId, mailbox: &str, all: bool) -> &str {
     if preset == PresetId::Splits && mailbox == p::INBOXES && !all { crate::api::HOME_SCOPE } else { mailbox }
+}
+/// The account whose Home a mailbox's splits are, when it's one account's inbox: they read the same
+/// `@home` rows as every inbox's together, held to that account. Read by the mailbox's own rows
+/// (each one's kind of mail), an account's Needs you missed what was decided to need the person
+/// and held what wasn't.
+pub(crate) fn home_account(st: &Store, preset: PresetId, mailbox: &str, all: bool) -> inbox_store::Result<Option<String>> {
+    if preset != PresetId::Splits || all || mailbox.starts_with('@') {
+        return Ok(None);
+    }
+    Ok(st.scope_box(mailbox)?.filter(|(_, _, role)| role == "inbox").map(|(account, _, _)| account))
+}
+/// The rows a mailbox's list reads (`slot_scope_of`), `account` as `home_account` gives it.
+pub(crate) fn slots<'a>(st: &Store, preset: PresetId, mailbox: &'a str, all: bool, account: Option<&'a str>, now_ms: i64) -> inbox_store::Result<p::ListScope<'a>> {
+    let id = if account.is_some() { crate::api::HOME_SCOPE } else { slot_scope_of(preset, mailbox, all) };
+    let mut sc = st.list_scope(id, now_ms)?;
+    sc.account = account;
+    Ok(sc)
 }
 /// A tab id as the Splits preset names it (legacy ids resolved), when it is one.
 pub(crate) fn split_tab(id: &str) -> Option<&'static str> {
@@ -96,6 +110,19 @@ fn groups(st: &Store, q: &ViewQuery, sc: p::ListScope<'_>) -> Result<Groups, Fau
     }
     Ok(out)
 }
+/// How many conversations an inbox's Needs you holds, as its own list counts them.
+pub(crate) fn needs_you(st: &Store, inbox: &str, now_ms: i64) -> inbox_store::Result<Count> {
+    let preset = PresetId::Splits;
+    let at = preset.spec().sections.iter().position(|s| s.id == inbox_core::views::HOME_NEEDS_YOU);
+    let mut count = Count::default();
+    let account = home_account(st, preset, inbox, false)?;
+    for bin in st.bins(slots(st, preset, inbox, false, account.as_deref(), now_ms)?)? {
+        if at.is_some() && section(preset, &bin.facet) == at {
+            add(&mut count, &bin.count);
+        }
+    }
+    Ok(count)
+}
 fn section(preset: PresetId, facet: &Facet) -> Option<usize> {
     let kind = category(&facet.kind);
     preset.spec().sections.iter().position(|s| s.query.matches_kind(&facet.kind, kind, facet.team, facet.invite, facet.fresh))
@@ -138,16 +165,27 @@ fn says_code(s: &str) -> bool {
     let b = s.as_bytes();
     CODE_WORDS.iter().any(|w| b.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes())))
 }
-/// The impostor guard's verdict on a row that could show a sign-in code: its newest message is
-/// fresh enough, and its own subject or preview (as the app reads them) says code. The reader's
-/// own reading (read.rs), its stored text included, so the list and the reader agree; a store
-/// error fails the list as any other read does. None for every other row.
+/// Whether `s` speaks of a code or a password as a word: "Your code is 4417", "passcode", and not
+/// "Bump image decoder".
+fn names_code(s: &str) -> bool {
+    says_code(s)
+        && s.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            let w = w.to_lowercase();
+            w == "otp" || w.ends_with("code") || w.ends_with("codes") || w.contains("password")
+        })
+}
+/// The impostor guard's verdict on a row, as the reader has it (read.rs), its stored text
+/// included, so the list and the reader agree; a store error fails the list as any other read
+/// does. Any row can carry a warning, so the sender alone is looked at first, and the message read
+/// only for the few it says something about. A sign too weak to warn with (`Impostor::warns`) is
+/// kept to the rows that could show a sign-in code, which it still keeps from being offered.
 fn impostor_of(st: &Store, c: &Card, now_ms: i64, owners: &Owners) -> Result<Option<Impostor>, Fault> {
-    if !CODE_FRESH.contains(&(now_ms - c.date)) || !(says_code(&c.subject) || says_code(&c.preview)) {
+    let own: Vec<String> = owners.get(&c.account).map(|o| o.iter().cloned().collect()).unwrap_or_default();
+    let code = CODE_FRESH.contains(&now_ms.saturating_sub(c.date)) && (says_code(&c.subject) || says_code(&c.preview));
+    if !code && !crate::impostor::worth_reading(st, &c.account, &c.sender, c.sender_address.as_deref(), &own) {
         return Ok(None);
     }
-    let own: Vec<String> = owners.get(&c.account).map(|o| o.iter().cloned().collect()).unwrap_or_default();
-    Ok(crate::read::newest_impostor(st, &c.account, &c.id, &own)?)
+    Ok(crate::read::newest_impostor(st, &c.account, &c.id, &own)?.filter(|i| code || i.warns()))
 }
 /// The age range a row's newest message is read for a sign-in in: up to the longest a sign-in
 /// counts (an hour), and a few minutes ahead (a sender's clock).
@@ -243,6 +281,9 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
     c.sender = text::best_name(&c.sender, c.sender_address.as_deref());
     c.preview = text::preview(&c.preview, 300);
     let impostor = impostor_of(st, &c, now_ms, owners)?;
+    let mut triage = a.triage;
+    let borrowed = triage.as_mut().and_then(|t| crate::impostor::pay_on_row(st, &c.account, &c.id, &mut t.row_actions));
+    let warning = impostor.as_ref().and_then(|i| i.warning(&lead)).or(borrowed);
     let signin = signin_of(st, &c, now_ms, impostor.is_some())?;
     let pinned = st.is_pinned(&c.account, &c.id)?;
     let watched = st.is_watched(&c.account, &c.id)?;
@@ -255,11 +296,12 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
         people,
         mailboxes: a.boxes,
         impostor,
+        warning,
         signin,
         pinned,
         watched,
         reply_all,
-        triage: a.triage,
+        triage,
     })
 }
 #[allow(clippy::large_enum_variant, reason = "short-lived values of a list page, built and consumed once")]
@@ -272,11 +314,18 @@ enum Segment {
         n: usize,
         member: Option<&'static str>,
     },
+    /// One conversation of a folded list, by its key: `member` where it shows under its sender's
+    /// open row, and whether it's the last there.
+    Key {
+        key: Key,
+        date: i64,
+        member: Option<bool>,
+    },
 }
 impl Segment {
     fn len(&self) -> usize {
         match self {
-            Self::One(_) => 1,
+            Self::One(_) | Self::Key { .. } => 1,
             Self::Many { n, .. } => *n,
         }
     }
@@ -334,7 +383,7 @@ fn buckets(
 ) -> Result<Vec<Bucket>, Fault> {
     let truth = |fixed: i64| clock.start_of_day(fixed + DAY_MS / 2);
     let count = |lo: i64, hi: i64| -> Result<usize, Fault> {
-        Ok(if lo < hi { st.segment(sc, f, Some((lo, hi)), 0, usize::MAX >> 1, false)?.len() } else { 0 })
+        Ok(if lo < hi { st.segment_newer(sc, f, Some((lo, hi)), lo, false)? } else { 0 })
     };
     // Pieces newest first: (label, from, to, n).
     let mut pieces: Vec<(String, i64, i64, usize)> = vec![];
@@ -396,6 +445,73 @@ fn buckets(
 fn tally_day(days: &BTreeMap<i64, Count>, clock: &LocalClock, t: i64) -> i64 {
     let offset = days.keys().next().map_or(i64::from(clock.offset_s) * 1000, |k| (-k).rem_euclid(DAY_MS));
     t - (t + offset).rem_euclid(DAY_MS)
+}
+/// The lists that fold by sender where the query asks: what doesn't need the person. Needs you,
+/// New people, Waiting on and Receipts & Records never do.
+fn folds(tab: Option<&str>, scope: &str) -> bool {
+    match tab {
+        Some(t) => t == inbox_core::views::HOME_UPDATES,
+        None => matches!(scope, inbox_core::views::BUCKET_NEWSLETTERS | inbox_core::views::BUCKET_EVERYTHING_ELSE),
+    }
+}
+/// A list by day with one row a sender (`inbox_store::fold`): each sender's row stands under the
+/// day of its newest conversation, the rest under it where it's open. A sign-in or a code that
+/// could still be used is never put behind a row, nor is a sender the impostor guard finds odd:
+/// its rows may carry a warning, which the sender's row would hide.
+fn folded(st: &Store, sc: p::ListScope<'_>, f: Option<&[Facet]>, clock: &LocalClock, owners: &Owners, fold: &Fold, seg: &mut Vec<Segment>) -> Result<(), Fault> {
+    let mut slots = st.fold_slots(sc, f)?;
+    // (A tab of Home's: what Everything Else says is due is what somebody sells.)
+    let ahead = crate::ahead::ahead(st, &slots, |_| f.is_some(), clock)?;
+    for s in &mut slots {
+        s.ahead = ahead.get(&s.key).copied();
+        s.alone |= CODE_FRESH.contains(&(clock.now_ms - s.date)) && (names_code(&s.subject) || names_code(&s.preview) || inbox_core::signin::intent(&s.subject, &s.preview));
+    }
+    // Asked once a sender, and only of those whose company (or mail service) is there twice.
+    let company = |address: &str| {
+        let host = address.rsplit_once('@').map_or("", |v| v.1);
+        inbox_domain::registrable(host).unwrap_or_else(|| host.to_owned())
+    };
+    let mut from: std::collections::HashMap<String, usize> = Default::default();
+    for s in &slots {
+        *from.entry(company(&s.address)).or_default() += 1;
+    }
+    let mut odd: std::collections::HashMap<(String, String, String), bool> = Default::default();
+    for s in slots.iter_mut().filter(|s| !s.alone) {
+        if from.get(&company(&s.address)).is_some_and(|n| *n > 1) {
+            s.alone = *odd.entry((s.key.0.clone(), s.address.clone(), s.name.clone())).or_insert_with(|| {
+                let own: Vec<String> = owners.get(&s.key.0).map(|o| o.iter().cloned().collect()).unwrap_or_default();
+                crate::impostor::worth_reading(st, &s.key.0, &s.name, Some(&s.address), &own)
+            });
+        }
+    }
+    let dates: std::collections::HashMap<Key, i64> = if fold.open.is_empty() { Default::default() } else { slots.iter().map(|s| (Key::new(&s.key.0, &s.key.1), s.date)).collect() };
+    let mut under: Option<(String, usize)> = None;
+    for e in inbox_store::fold::fold(slots, &st.own_domains()?, &fold.never, &fold.open) {
+        let label = date_heading(clock, e.date());
+        let at = match &under {
+            Some((l, at)) if *l == label => *at,
+            _ => {
+                // Keyed by the end of its newest day, as `day_heading` is: midnight renames it in place.
+                let to = clock.day_start(e.date(), 1);
+                seg.push(Segment::One(Row::Heading { key: format!("h:{to}"), label: label.clone(), count: 0 }));
+                under = Some((label, seg.len() - 1));
+                seg.len() - 1
+            }
+        };
+        if let Segment::One(Row::Heading { count, .. }) = &mut seg[at] {
+            *count += e.conversations();
+        }
+        match e {
+            inbox_store::fold::Entry::Thread { key, date } => seg.push(Segment::Key { key, date, member: None }),
+            inbox_store::fold::Entry::Sender(s) => {
+                let shown: Vec<Key> = if s.open { s.keys() } else { vec![] };
+                seg.push(Segment::One(Row::Sender(s)));
+                let n = shown.len();
+                seg.extend(shown.into_iter().enumerate().map(|(i, key)| Segment::Key { date: dates.get(&key).copied().unwrap_or_default(), key, member: Some(i + 1 == n) }));
+            }
+        }
+    }
+    Ok(())
 }
 fn stack(st: &Store, sc: p::ListScope<'_>, g: &Group, demo: bool) -> Result<Stack, Fault> {
     let kind = &g.facets.first().ok_or(Fault::Invalid)?.kind;
@@ -459,7 +575,10 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     } else {
         0
     };
-    let mut sc = st.list_scope(slot_scope(q), clock.now_ms)?;
+    let account = home_account(st, q.preset, scope(q), q.route.all)?;
+    let mut sc = slots(st, q.preset, scope(q), q.route.all, account.as_deref(), clock.now_ms)?;
+    // What the list is called by: an account's inbox keeps its own name over Home's rows.
+    let named = if account.is_some() { scope(q) } else { sc.id };
     sc.ignore_fresh = ignore_fresh;
     let g = groups(st, q, sc)?;
     // Avoid full catalog() tally + 30-day inbox count aggregation on every View page:
@@ -470,15 +589,15 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     // Unified role scopes, and Aplos's sidebar buckets (one list each, across every account).
     let unified = p::UNIFIED
         .iter()
-        .find(|(id, _, _)| *id == sc.id)
+        .find(|(id, _, _)| *id == named)
         .map(|(_, name, _)| *name)
-        .or_else(|| crate::api::SidebarBucket::from_scope(sc.id).filter(|b| *b != crate::api::SidebarBucket::Home).map(crate::api::SidebarBucket::label));
+        .or_else(|| crate::api::SidebarBucket::from_scope(named).filter(|b| *b != crate::api::SidebarBucket::Home).map(crate::api::SidebarBucket::label));
     let mailbox = if unified.is_some() {
         None
     } else {
-        st.scope_box(sc.id)?
+        st.scope_box(named)?
     };
-    let sent_scope = matches!(sc.id, "@sent" | "@drafts")
+    let sent_scope = matches!(named, "@sent" | "@drafts")
         || mailbox.as_ref().is_some_and(|(_, _, role)| matches!(role.as_str(), "sent" | "drafts"));
     let scope_title = match &q.route.scope {
         MailScope::Inboxes => "All inboxes".into(),
@@ -580,7 +699,9 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
                     let has_pinned = prepend_pinned(&mut sc, &mut seg, f.as_deref())?;
                     let body_groups = if has_pinned { Some(groups(st, q, sc)?) } else { None };
                     let bx = body_groups.as_ref().map_or(x, |bg| &bg.groups[tab_idx]);
-                    if by_day {
+                    if let Some(fold) = q.fold.as_ref().filter(|_| by_day && folds(active_tab, sc.id)) {
+                        folded(st, sc, f.as_deref(), &clock, &owners, fold, &mut seg)?;
+                    } else if by_day {
                         for b in buckets(st, sc, f.as_deref(), &clock, &bx.days)? {
                             seg.push(day_heading(&b, b.n));
                             seg.push(many(f.clone(), Some((b.from, b.to)), b.n, None));
@@ -631,9 +752,13 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
                     (None, Some(bg)) => &bg.days,
                     (None, None) => &g.days,
                 };
-                for b in buckets(st, sc, f.as_deref(), &clock, days)? {
-                    seg.push(day_heading(&b, b.n));
-                    seg.push(many(f.clone(), Some((b.from, b.to)), b.n, None));
+                if let Some(fold) = q.fold.as_ref().filter(|_| chosen_idx.is_none() && folds(None, sc.id)) {
+                    folded(st, sc, None, &clock, &owners, fold, &mut seg)?;
+                } else {
+                    for b in buckets(st, sc, f.as_deref(), &clock, days)? {
+                        seg.push(day_heading(&b, b.n));
+                        seg.push(many(f.clone(), Some((b.from, b.to)), b.n, None));
+                    }
                 }
             } else {
                 if sc.id == p::INBOXES {
@@ -762,13 +887,16 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
                 }
                 Segment::One(Row::More { .. }) => match i.checked_sub(1).map(|p| &seg[p]) {
                     Some(Segment::Many { filter: f, .. }) => {
-                        let total = st.segment(sc, f.as_deref(), None, 0, usize::MAX >> 1, false).map(|v| v.len()).unwrap_or(0);
+                        let total = st.segment_newer(sc, f.as_deref(), None, i64::MIN, false).unwrap_or(0);
                         let newer = st.segment_newer(sc, f.as_deref(), None, cutoff, false)?;
                         (newer < total).then_some(0)
                     }
                     _ => None,
                 },
                 Segment::One(Row::Thread(r) | Row::Member { row: r, .. }) => (r.facts.date < cutoff).then_some(0),
+                Segment::One(Row::Sender(s)) => (s.newest < cutoff).then_some(0),
+                // Under an open sender's row its older mail is there out of the list's order.
+                Segment::Key { date, member, .. } => (member.is_none() && *date < cutoff).then_some(0),
                 Segment::One(_) => None,
             };
             if let Some(k) = hit {
@@ -798,8 +926,11 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
                 break;
             }
             let above = (start - at).min(s.len());
-            if matches!(s, Segment::Many { .. } | Segment::One(Row::Thread(_) | Row::Member { .. })) {
-                first_conversation += above;
+            match s {
+                Segment::Many { .. } | Segment::Key { .. } | Segment::One(Row::Thread(_) | Row::Member { .. }) => first_conversation += above,
+                // A closed sender's row stands for all of its conversations.
+                Segment::One(Row::Sender(f)) if !f.open => first_conversation += f.count.total,
+                Segment::One(_) => {}
             }
             at += s.len();
         }
@@ -825,11 +956,17 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     }
     let mut at = 0;
     let mut pieces: Vec<Piece> = vec![];
+    // A folded list's visible conversations, read together and put in their places.
+    let mut keyed: Vec<(usize, Key)> = vec![];
     for segment in seg {
         let n = segment.len();
         if at < end && at + n > start {
             match segment {
                 Segment::One(r) => pieces.push(Piece::One(Box::new(r))),
+                Segment::Key { key, member, .. } => {
+                    keyed.push((pieces.len(), key));
+                    pieces.push(Piece::Cards { cards: vec![], member: member.map(|_| FOLD_STACK), skip: 0, total_n: if member == Some(false) { 2 } else { 1 } });
+                }
                 Segment::Many {
                     filter,
                     span,
@@ -860,6 +997,16 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
             }
         }
         at += n;
+    }
+    if !keyed.is_empty() {
+        let keys: Vec<Key> = keyed.iter().map(|(_, k)| k.clone()).collect();
+        let mut found: std::collections::HashMap<Key, (Card, bool)> = st.segment_keys(sc, &keys)?.into_iter().map(|c| (Key::new(&c.0.account, &c.0.id), c)).collect();
+        for (i, key) in keyed {
+            let card = found.remove(&key).ok_or(Fault::Stale)?;
+            if let Piece::Cards { cards, .. } = &mut pieces[i] {
+                cards.push(card);
+            }
+        }
     }
     // Resolve deferred segments: merge runs of day-bucketed Many segments (separated only by
     // Row::Heading) that share the same filter and contiguous descending spans into one query.
@@ -994,6 +1141,7 @@ pub(crate) fn targets(
 ) -> Result<Vec<Key>, Fault> {
     match t {
         Target::Thread(k) => Ok(vec![k.clone()]),
+        Target::Threads(keys) => Ok(keys.clone()),
         Target::Stack(id) => {
             let sc = st.list_scope(scope(q), clock.now_ms)?;
             let g = groups(st, q, sc)?;
@@ -1132,10 +1280,13 @@ pub(crate) fn unified_search(
     let limit = limit.clamp(1, 200);
     let mut page = search_page(st, snaps, cache, query, "@live", limit, None, clock, revision)?;
     page.next = None;
-    if page.hits.len() < limit {
+    // Only for plain words: the triage index knows no from: or is:, and no word that was turned down.
+    let p = inbox_store::search::parse(query, clock.now_ms, i64::from(clock.offset_s) * 1000);
+    let plain = p.filters == inbox_store::search::Filters::default() && page.rejected.is_empty() && !p.order.iter().any(|o| o.2);
+    if plain && page.hits.len() < limit {
         let have: BTreeSet<(String, String)> = page.hits.iter().map(|h| (h.row.key.account.clone(), h.row.key.id.clone())).collect();
         let extra: Vec<inbox_store::search::Hit> = st
-            .triage_search(query, limit)?
+            .triage_search_live(query, limit)?
             .into_iter()
             .filter(|(a, c, _)| !have.contains(&(a.clone(), c.clone())))
             .take(limit - page.hits.len())
@@ -1143,6 +1294,7 @@ pub(crate) fn unified_search(
             .collect();
         for row in hit_rows(st, &extra)? {
             page.hits.push(SearchHit { row, matches: Matches::default(), server: false });
+            page.total += 1;
         }
     }
     Ok(page)

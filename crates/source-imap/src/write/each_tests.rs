@@ -11,6 +11,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const ALL: &str = "[Gmail]/All Mail";
 const TRASH: &str = "[Gmail]/Trash";
+const DRAFTS: &str = "[Gmail]/Drafts";
+const SENT: &str = "[Gmail]/Sent Mail";
 /// The engine groups from this many on (BATCH_MIN).
 const GROUP: usize = 4;
 
@@ -31,6 +33,9 @@ struct Server {
     read_only: bool,
     /// The connection goes at this STORE (from 1), after it was done (true) or before.
     cut: Option<(usize, bool)>,
+    /// The folders have been numbered anew so often, and will be at so many more SELECTs.
+    anew: u32,
+    anew_at: u32,
 }
 type Shared = Arc<Lock<Server>>;
 impl Server {
@@ -50,7 +55,7 @@ impl Server {
                 (String::new(), done)
             }
             ("LIST", _) if self.gmail => {
-                let folders = [("", "INBOX"), ("\\All", ALL), ("\\Trash", TRASH), ("\\Junk", "[Gmail]/Spam")];
+                let folders = [("", "INBOX"), ("\\All", ALL), ("\\Trash", TRASH), ("\\Junk", "[Gmail]/Spam"), ("\\Drafts", DRAFTS), ("\\Sent", SENT)];
                 (folders.iter().map(|(a, n)| format!("* LIST ({a}) \"/\" \"{n}\"\r\n")).collect(), done)
             }
             ("LIST", _) => ("* LIST () \"/\" INBOX\r\n".into(), done),
@@ -58,11 +63,16 @@ impl Server {
                 *open = line.splitn(3, ' ').nth(2).unwrap().trim_matches('"').to_owned();
                 let n = self.mail.iter().filter(|m| m.home == open.as_str()).count();
                 let write = how == "SELECT" && !self.read_only;
-                let data = format!("* {n} EXISTS\r\n* OK [UIDVALIDITY 7] numbers\r\n* OK [PERMANENTFLAGS (\\Seen \\Flagged)] flags\r\n");
+                if how == "SELECT" && self.anew_at > 0 {
+                    self.anew_at -= 1;
+                    self.anew += 1;
+                }
+                let numbers = 7 + self.anew;
+                let data = format!("* {n} EXISTS\r\n* OK [UIDVALIDITY {numbers}] numbers\r\n* OK [PERMANENTFLAGS (\\Seen \\Flagged)] flags\r\n");
                 (data, if write { "OK [READ-WRITE] done".into() } else { "OK [READ-ONLY] done".into() })
             }
             ("UID", "SEARCH") => {
-                let id: u32 = words.last().unwrap().parse().unwrap();
+                let id: u32 = words.iter().rev().find_map(|w| w.parse().ok()).unwrap();
                 let hits: String = self.mail.iter().filter(|m| m.n == id && m.home == open.as_str()).map(|m| format!(" {}", m.n)).collect();
                 (format!("* SEARCH{hits}\r\n"), done)
             }
@@ -196,6 +206,8 @@ fn work_off(server: &Shared, mails: u32, rule: Rule) -> (BTreeMap<u32, &'static 
                     _ => panic!("no such outcome here"),
                 }).collect()
             }
+            // The engine takes this for numbers that are gone, one or many (batch::numbered_anew).
+            Err(Error::InvalidCheckpoint) => vec!["gone"; now.len()],
             Err(e) if now.len() == 1 && e.not_found() => vec!["gone"],
             Err(Error::Refused) if now.len() == 1 => vec!["refused"],
             Err(_) => vec!["again"; now.len()],
@@ -303,4 +315,30 @@ fn another_imap_server_gets_one_change_for_the_group_as_before() {
     assert_eq!(seen(&server), [1, 2, 4, 5]);
     let said = server.lock().unwrap().said.join("\n");
     assert_eq!((said.matches(" SELECT ").count(), said.matches(" FETCH ").count(), said.matches(" STORE ").count()), (1, 1, 1));
+}
+
+/// Gmail numbers its mailbox anew just as marks are sent: the mail is there all the same, under the
+/// ID it always had. It was taken for gone, all of the group, and left the app.
+#[test]
+fn marks_sent_as_the_mailbox_is_numbered_anew_lose_no_mail() {
+    // Once; again and again, longer than one try lasts; and for one mail alone.
+    for (mails, times) in [(6, 1), (6, 2), (6, 7), (1, 1), (1, 4)] {
+        let server = gmail(mails, &[]);
+        server.lock().unwrap().anew_at = times;
+        let (ended, left) = work_off(&server, mails, Rule::Now);
+        assert_eq!((ended, left), (all_but(mails, &[], "done"), vec![]), "{mails} mails, {times} times");
+        assert_eq!(seen(&server), (1..=mails).collect::<Vec<_>>());
+    }
+}
+
+/// A draft that another program has sent is a draft no more: it was taken for one that stands, saved
+/// anew, and sent a second time.
+#[test]
+fn a_draft_sent_from_elsewhere_is_no_draft_any_more() {
+    let server = gmail(1, &[]);
+    server.lock().unwrap().mail.push(Mail { n: 9, home: DRAFTS, flags: BTreeSet::new() });
+    let stands = |server: &Shared| signed_in(server, async |s| s::Source::draft_of(s, &key(&9)).await.expect("asked").is_some());
+    assert!(stands(&server));
+    server.lock().unwrap().mail.last_mut().unwrap().home = SENT;
+    assert!(!stands(&server));
 }

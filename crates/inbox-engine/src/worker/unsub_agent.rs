@@ -27,6 +27,10 @@ impl Worker {
     /// Hand message `message`'s list page to OpenCode's agent; the answer comes when it's done.
     pub(super) fn unsub_agent(&mut self, id: u64, a: String, message: String, u: &Unsubscribe) -> Result<()> {
         let url = u.https.first().cloned().ok_or(Fault::Invalid)?;
+        // Its page and the person's address would go to an AI, which this account's mail doesn't.
+        if self.ai_off_for(&a) {
+            return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, crate::ai::chat_engine::ACCOUNT_OFF)));
+        }
         let Some((base, password)) = self.open_agent() else {
             return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "openCodeOff")));
         };

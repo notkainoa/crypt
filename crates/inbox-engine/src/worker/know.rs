@@ -10,7 +10,8 @@ impl Worker {
     pub(super) fn know(&mut self, id: u64, k: Know) -> Result<()> {
         match k {
             Know::Write { mut asked } => {
-                let client = if asked.can_write && !asked.sources.is_empty() { self.open_writer() } else { None };
+                let off = asked.sources.iter().any(|s| self.ai_off_for(&s.row.key.account));
+                let client = if asked.can_write && !asked.sources.is_empty() && !off { self.open_writer() } else { None };
                 let Some(client) = client else {
                     // No connection to write with: the mail's own answer, and nothing to wait for.
                     asked.can_write = false;
@@ -51,7 +52,13 @@ impl Worker {
                 });
             }
             // Reads: the read pool's, answered here too when they come this way.
-            k @ (Know::Ask { .. } | Know::Morning { .. }) => self.reply(id, crate::knowing::read(&self.store, k).map(Answer::Know)),
+            Know::PromiseDone { key, quote, done } => {
+                self.store.promise_done(&key.account, &key.id, &quote, done, submission::now())?;
+                // The other windows' and Macs' lists of them are read again.
+                self.changed(vec![key.account.clone()], vec![key], false, false, true, false)?;
+                self.reply(id, crate::knowing::read(&self.store, Know::Promises).map(Answer::Know));
+            }
+            k @ (Know::Ask { .. } | Know::Morning { .. } | Know::Promises | Know::Between { .. }) => self.reply(id, crate::knowing::read(&self.store, k).map(Answer::Know)),
         }
         Ok(())
     }

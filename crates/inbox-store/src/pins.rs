@@ -278,6 +278,26 @@ impl Store {
         newest_ms: i64,
         oldest_ms: i64,
     ) -> Result<Vec<ExpiredSigninCandidate>> {
+        let mut st = self.db.prepare_cached(&self.signin_candidates_sql()?)?;
+        Ok(st
+            .query_map(params![newest_ms, oldest_ms], |r| {
+                Ok(ExpiredSigninCandidate {
+                    account: r.get(0)?,
+                    conversation: r.get(1)?,
+                    entry: r.get(2)?,
+                    subject: r.get(3)?,
+                    from: r.get(4)?,
+                    from_addr: r.get(5)?,
+                    preview: r.get(6)?,
+                    text: r.get(7)?,
+                    date_ms: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `expired_signin_candidates`, from ?2 to ?1.
+    fn signin_candidates_sql(&self) -> Result<String> {
         let has_writes = self.wishlist_table_exists("write_job")?
             && self.db.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM write_job WHERE state IN ('queued','handed','sending','waiting','accepted','uncertain'))",
@@ -311,6 +331,10 @@ impl Store {
             ""
         };
 
+        // From the newest conversations (`by_date`), not from every message: `entries` has no index
+        // on its date, and the engine asks this after each change to the mail. A conversation is as
+        // new as its newest message, and only those of one message count here. CROSS JOIN keeps
+        // SQLite to this order.
         let sql = format!(
             "SELECT e.a,e.conversation,e.id,
                     coalesce((SELECT h.subject FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id)),c.title),
@@ -319,10 +343,10 @@ impl Store {
                     coalesce(e.preview,''),
                     coalesce((SELECT substr(p.readable,1,16384) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1),''),
                     e.date_ms
-             FROM entries e
-             JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-             JOIN accounts a ON a.id=e.a
-             WHERE e.date_ms<=?1 AND e.date_ms>=?2
+             FROM conversations c
+             CROSS JOIN entries e ON (e.a,e.conversation)=(c.a,c.id)
+             CROSS JOIN accounts a ON a.id=e.a
+             WHERE c.last_ms>=?2 AND e.date_ms<=?1 AND e.date_ms>=?2
                AND (a.kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
                AND {starred_guard}
                AND {inbox_guard}
@@ -337,22 +361,7 @@ impl Store {
              ORDER BY e.date_ms DESC
              LIMIT 500"
         );
-        let mut st = self.db.prepare_cached(&sql)?;
-        Ok(st
-            .query_map(params![newest_ms, oldest_ms], |r| {
-                Ok(ExpiredSigninCandidate {
-                    account: r.get(0)?,
-                    conversation: r.get(1)?,
-                    entry: r.get(2)?,
-                    subject: r.get(3)?,
-                    from: r.get(4)?,
-                    from_addr: r.get(5)?,
-                    preview: r.get(6)?,
-                    text: r.get(7)?,
-                    date_ms: r.get(8)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        Ok(sql)
     }
 
     pub fn mark_signin_auto_archived(&self, a: &str, entry: &str, now_ms: i64) -> Result<()> {
@@ -368,5 +377,81 @@ impl Store {
             .db
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)")?
             .query_row([name], |r| r.get(0))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "me@x.test";
+
+    #[test]
+    fn signin_candidates_are_recent_lone_inbox_messages_found_without_reading_all_mail() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("inbox-signin-candidates-{}", std::process::id()));
+        let _gone = std::fs::remove_dir_all(&dir);
+        let mut store = Store::create(&dir, None, true)?;
+        // As the engine sets one up at its start.
+        store.init_credentials()?;
+        store.init_google()?;
+        store.init_outbox()?;
+        store.init_submissions()?;
+        store.init_attachments()?;
+        store.init_blobs()?;
+        store.init_echo()?;
+        store.init_mesh_store()?;
+        store.enable_projection(0)?;
+        store.db.execute("INSERT INTO accounts VALUES(?1,?1,'imap',?1,?1,0,'labels',0)", [A])?;
+        for (id, role) in [("in", "inbox"), ("arch", "archive"), ("sent", "sent")] {
+            store.db.execute("INSERT INTO collections VALUES(?1,?2,?2,?3)", params![A, id, role])?;
+        }
+        // Every mix of age, length, place and star, some at the window's very edges.
+        let (oldest, newest) = (10_000, 20_000);
+        let mut wanted = Vec::new();
+        let mut n = 0;
+        for date in [1_000, 9_999, 10_000, 15_000, 20_000, 20_001] {
+            for messages in [1, 2] {
+                for place in ["in", "arch", "sent"] {
+                    for starred in [false, true] {
+                        n += 1;
+                        let c = format!("c{n}");
+                        store.db.execute("INSERT INTO conversations VALUES(?1,?2,'Code',?3,'People',0)", params![A, c, date + i64::from(messages) - 1])?;
+                        for m in 0..messages {
+                            let e = format!("{c}-{m}");
+                            store.db.execute("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) VALUES(?1,?2,?3,'S','s@x.test',?4,'',0,?5)", params![A, e, c, date + i64::from(m), starred])?;
+                            store.db.execute("INSERT INTO memberships VALUES(?1,?2,?3)", params![A, e, place])?;
+                        }
+                        if (oldest..=newest).contains(&date) && messages == 1 && place == "in" && !starred {
+                            wanted.push((date, c));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found: Vec<_> = store.expired_signin_candidates(newest, oldest)?.into_iter().map(|c| (c.date_ms, c.conversation)).collect();
+        assert!(found.windows(2).all(|w| w[0].0 >= w[1].0), "newest first");
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+        assert_eq!(found.len(), 3);
+
+        // One put away and taken back by the person stays, also where a move gives it another name (IMAP).
+        let (_, taken_back) = found[0].clone();
+        let old = format!("{taken_back}-0");
+        store.mark_signin_auto_archived(A, &old, newest)?;
+        let tx = store.db.unchecked_transaction()?;
+        crate::outbox::rebind(&tx, A, &old, "renamed")?;
+        tx.commit()?;
+        let left: Vec<String> = store.expired_signin_candidates(newest, oldest)?.into_iter().map(|c| c.conversation).collect();
+        assert_eq!(left.len(), 2);
+        assert!(!left.contains(&taken_back), "put away a second time");
+
+        let plan: Vec<String> = store.db.prepare(&format!("EXPLAIN QUERY PLAN {}", store.signin_candidates_sql()?))?
+            .query_map(params![newest, oldest], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+        assert!(plan.iter().any(|l| l.contains("by_date")), "from the newest conversations: {plan:#?}");
+        assert!(!plan.iter().any(|l| l.starts_with("SCAN e") || l.starts_with("SCAN c")), "never all mail: {plan:#?}");
+        drop(store);
+        let _gone = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

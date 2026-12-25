@@ -9,5 +9,10 @@ publish.workspace = true
 inbox-core.workspace = true
 inbox-source = { path = "../inbox-source" }
 
+[features]
+# Development builds only: the busy demo mailbox (INBOX_DEMO_LOUD), read by a lab build alone.
+default = ["lab"]
+lab = []
+
 [lints]
 workspace = true

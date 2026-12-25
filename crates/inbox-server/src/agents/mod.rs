@@ -196,8 +196,8 @@ async fn client_put(State(served): State<Arc<Served>>, method: Method, headers: 
     }
 }
 
-/// DELETE /api/agents/clients/{id}: forget a client (it's listed again, with nothing allowed, the
-/// next time it connects).
+/// DELETE /api/agents/clients/{id}: forget a client (it's listed again, with nothing allowed and the
+/// limits it had, the next time it connects).
 async fn client_delete(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>, UrlPath(id): UrlPath<String>) -> Response {
     if let Err(response) = http::allow_local(&served, &method, &headers, &at).await {
         return response;

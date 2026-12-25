@@ -101,6 +101,11 @@ fn seed_store(dir: &Path) -> Store {
                 role: s::Role::All,
             },
             s::Collection {
+                key: "acct1:drafts".into(),
+                name: "Drafts".into(),
+                role: s::Role::Drafts,
+            },
+            s::Collection {
                 key: "acct1:sent".into(),
                 name: "Sent".into(),
                 role: s::Role::Sent,
@@ -123,12 +128,41 @@ fn ingest_mail(
     category: &str,
     in_inbox: bool,
 ) {
+    ingest_mail_to(st, conv, entry, from_name, from_email, "jordan@fieldnote.example", subject, body, category, in_inbox);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_mail_to(
+    st: &mut Store,
+    conv: &str,
+    entry: &str,
+    from_name: &str,
+    from_email: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+    category: &str,
+    in_inbox: bool,
+) {
+    let collections = if in_inbox { &["acct1:inbox", "acct1:all"][..] } else { &["acct1:all"][..] };
+    ingest_mail_in(st, conv, entry, from_name, from_email, to, subject, body, category, collections);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_mail_in(
+    st: &mut Store,
+    conv: &str,
+    entry: &str,
+    from_name: &str,
+    from_email: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+    category: &str,
+    collections: &[&str],
+) {
     let at = now_ms() - 60_000;
-    let collections = if in_inbox {
-        vec!["acct1:inbox".into(), "acct1:all".into()]
-    } else {
-        vec!["acct1:all".into()]
-    };
+    let collections = collections.iter().map(|c| (*c).to_owned()).collect();
     let page = s::ChangePage {
         changes: vec![
             s::Change::Conversation(s::Conversation {
@@ -147,8 +181,8 @@ fn ingest_mail(
                     endpoint: Some(from_email.into()),
                 },
                 to: vec![s::Actor {
-                    name: "Jordan Ellis".into(),
-                    endpoint: Some("jordan@fieldnote.example".into()),
+                    name: to.into(),
+                    endpoint: Some(to.into()),
                 }],
                 cc: vec![],
                 date_ms: at,
@@ -191,6 +225,185 @@ fn ingest_mail(
         false,
     )
     .expect("cache_message_parts");
+}
+
+/// The answer goes out as a mail of the person's own, and is in the conversation before its calendar
+/// file is known: the answer kept for the invitation settles it meanwhile.
+#[test]
+fn an_answer_just_sent_still_says_accepted() {
+    use inbox_engine::ai::heuristic::{classify, snapshot_thread};
+    let dir = TempProfile::new("answered");
+    let mut st = seed_store(&dir.0);
+    ingest_mail(&mut st, "c-inv", "e1-invite", "Kim Ode", "kim@friends.example", "Choir on Sunday", "Hi Jordan, can you make it on Sunday at 3? Please let me know.", "People", true);
+    ingest_mail(&mut st, "c-inv", "e2-answer", "Jordan Ellis", "jordan@fieldnote.example", "Choir on Sunday", "Jordan Ellis has accepted.", "People", false);
+    let sorted = |st: &Store| {
+        let snap = snapshot_thread(st, "acct1", "c-inv").expect("snapshot").expect("a conversation");
+        assert_eq!(snap.newest_entry_id, "e2-answer");
+        (snap.invite_said, classify(&snap, now_ms()).record)
+    };
+    // With no answer kept, those words are a mail like any other.
+    assert_eq!(sorted(&st).0, None);
+    let kept = inbox_store::identity::InviteAnswer { answer: "ACCEPTED".into(), at_ms: now_ms(), sequence: 0, start_ms: None, end_ms: None, location: String::new(), held: None };
+    st.set_message_answer("acct1", "e1-invite", &kept).expect("keep the answer");
+    let (said, record) = sorted(&st);
+    assert_eq!((said, record.why.as_deref()), (Some("Accepted"), Some("Accepted")));
+    assert_eq!((record.section, record.awaiting_reply), (Some(HomeSection::Updates), false));
+    assert!(record.row_actions.is_empty(), "{:?}", record.row_actions);
+    // Changed since, and that reply hasn't gone out yet.
+    st.set_message_answer("acct1", "e1-invite", &inbox_store::identity::InviteAnswer { answer: "DECLINED".into(), ..kept }).expect("keep the answer");
+    assert_eq!(sorted(&st).0, Some("Declined"));
+}
+
+/// "You replied" is for as long as the reply is the last word: another question is asked like the
+/// first, with its own date.
+#[test]
+fn a_new_question_after_a_reply_asks_again() {
+    use inbox_engine::ai::heuristic::{classify, snapshot_thread};
+    let dir = TempProfile::new("asked-again");
+    let mut st = seed_store(&dir.0);
+    let kim = |st: &mut Store, entry: &str, text: &str| ingest_mail(st, "c-room", entry, "Kim Ode", "kim@friends.example", "The workshop room", text, "People", true);
+    let sorted = |st: &Store| classify(&snapshot_thread(st, "acct1", "c-room").expect("snapshot").expect("a conversation"), now_ms()).record;
+    kim(&mut st, "e1", "Hi Jordan, could you confirm which room you prefer by tomorrow?");
+    let first = sorted(&st);
+    assert_eq!(first.section, Some(HomeSection::NeedsYou));
+    assert!(first.due_date_ms.is_some());
+    let own = |st: &mut Store, entry: &str, to: &str, text: &str| ingest_mail_to(st, "c-room", entry, "Jordan Ellis", "jordan@fieldnote.example", to, "The workshop room", text, "People", false);
+    // Passed on to a colleague, it hasn't been answered.
+    own(&mut st, "e1-passed-on", "dana@fieldnote-partners.example", "Can you take this one?");
+    let passed_on = sorted(&st);
+    assert_ne!(passed_on.why.as_deref(), Some(inbox_api::REPLIED));
+    assert_eq!(passed_on.section, Some(HomeSection::NeedsYou));
+    own(&mut st, "e2", "kim@friends.example", "Room 4B is fine, thank you.");
+    let replied = sorted(&st);
+    assert_eq!((replied.section, replied.why.as_deref()), (Some(HomeSection::WaitingOn), Some(inbox_api::REPLIED)));
+    kim(&mut st, "e3", "Thank you! Could you also tell me how many chairs you need by tomorrow?");
+    let again = sorted(&st);
+    assert_eq!(again.section, Some(HomeSection::NeedsYou));
+    assert_ne!(again.why.as_deref(), Some(inbox_api::REPLIED));
+    assert!(again.due_date_ms.is_some());
+    assert_eq!(again.quote.as_deref().map(|q| q.contains("chairs")), Some(true), "{:?}", again.quote);
+}
+
+/// Passed on to a colleague, a question still needs the person, also where the mail program names it as
+/// what was answered. What went back to whoever asked, by whichever address they take answers at, is an
+/// answer.
+#[test]
+fn a_question_passed_on_still_needs_the_person() {
+    use inbox_engine::ai::heuristic::{classify, snapshot_thread};
+    let dir = TempProfile::new("passed-on");
+    let mut st = seed_store(&dir.0);
+    let headers = |st: &mut Store, entry: &str, refs: &[&str], reply_to: &[&str]| {
+        st.remember_headers("acct1", entry, &s::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: format!("<{entry}@test>"), refs: refs.iter().map(|r| format!("{r}@test")).collect(), reply_to: reply_to.iter().map(|r| (*r).to_owned()).collect(), subject: "The room".into(), signals: Default::default(), authenticated: None }).expect("its headers");
+    };
+    // (who the question came to, where its answers go, who the person's mail went to, whether it's answered)
+    let me = "jordan@fieldnote.example";
+    for (n, (came_to, answers, went_to, answered)) in [
+        (me, None, "dana@fieldnote.example", false),
+        (me, None, "dana@partners.example", false),
+        (me, None, "kim@friends.example", true),
+        (me, None, "kim.ode@friends.example", true),
+        (me, Some("Kim's desk <desk@elsewhere.example>"), "desk@elsewhere.example", true),
+        (me, Some("Kim's desk <desk@elsewhere.example>"), "dana@fieldnote.example", false),
+        ("choir@singers.example", None, "choir@singers.example", true),
+        ("choir@singers.example", None, "dana@fieldnote.example", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (conv, ask, own) = (format!("c-{n}"), format!("ask-{n}"), format!("own-{n}"));
+        ingest_mail_to(&mut st, &conv, &ask, "Kim Ode", "kim@friends.example", came_to, "The room", "Hi Jordan, could you confirm which room you prefer by tomorrow?", "People", true);
+        headers(&mut st, &ask, &[], &answers.into_iter().collect::<Vec<_>>());
+        ingest_mail_to(&mut st, &conv, &own, "Jordan Ellis", me, went_to, "The room", "Room 4B, please.", "People", false);
+        headers(&mut st, &own, &[&ask], &[]);
+        let snap = snapshot_thread(&st, "acct1", &conv).expect("snapshot").expect("a conversation");
+        let needs = classify(&snap, now_ms()).record.section == Some(HomeSection::NeedsYou);
+        assert_eq!(needs, !answered, "came to {came_to}, answers to {answers:?}, sent to {went_to}");
+    }
+}
+
+/// A reply that was scheduled goes out after they've asked something else: that's still to be answered.
+#[test]
+fn a_reply_that_goes_out_late_does_not_answer_a_newer_question() {
+    use inbox_engine::ai::heuristic::{classify, snapshot_thread};
+    let dir = TempProfile::new("late-reply");
+    let mut st = seed_store(&dir.0);
+    let mail = |st: &mut Store, entry: &str, own: bool, text: &str, refs: &[&str]| {
+        let (name, from, to) = if own { ("Jordan Ellis", "jordan@fieldnote.example", "kim@friends.example") } else { ("Kim Ode", "kim@friends.example", "jordan@fieldnote.example") };
+        ingest_mail_to(st, "c-late", entry, name, from, to, "The workshop room", text, "People", !own);
+        st.remember_headers("acct1", entry, &s::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: format!("<{entry}@test>"), refs: refs.iter().map(|r| format!("{r}@test")).collect(), reply_to: vec![], subject: "The workshop room".into(), signals: Default::default(), authenticated: None }).expect("its headers");
+    };
+    let sorted = |st: &Store| {
+        let snap = snapshot_thread(st, "acct1", "c-late").expect("snapshot").expect("a conversation");
+        let record = classify(&snap, now_ms()).record;
+        (record.section, record.why.as_deref() == Some(inbox_api::REPLIED))
+    };
+    mail(&mut st, "e1", false, "Hi Jordan, could you confirm which room you prefer?", &[]);
+    mail(&mut st, "e2", false, "Hi Jordan, could you also tell me how many chairs you need by tomorrow?", &["e1"]);
+    mail(&mut st, "e3", true, "Room 4B is fine for me.", &["e1"]);
+    assert_eq!(sorted(&st), (Some(HomeSection::NeedsYou), false));
+    mail(&mut st, "e4", true, "Twelve chairs will do.", &["e1", "e2"]);
+    assert_eq!(sorted(&st), (Some(HomeSection::WaitingOn), true));
+}
+
+/// An ordinary day: 50 mails answered, each in one of the ways mail programs do it. None of them is back
+/// in Needs you once the copy of its answer has come back.
+#[test]
+fn a_day_of_answered_mail_stays_answered() {
+    use inbox_engine::ai::heuristic::{classify, snapshot_thread};
+    let dir = TempProfile::new("answered-day");
+    let mut st = seed_store(&dir.0);
+    let headers = |st: &mut Store, entry: &str, refs: Vec<String>, reply_to: Vec<String>| {
+        st.remember_headers("acct1", entry, &s::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: format!("<{entry}@day.test>"), refs, reply_to, subject: "A question".into(), signals: Default::default(), authenticated: None }).expect("its headers");
+    };
+    let asks = ["Could you confirm which room you prefer by tomorrow?", "Can you send me the notes from Tuesday?", "What time suits you for dinner on Saturday?", "Are you still coming on Thursday?", "Could you call me back this afternoon?"];
+    let mut back = Vec::new();
+    for n in 0..50 {
+        let (conv, kim) = (format!("day-{n:02}"), format!("kim{n}@friends.example"));
+        // One, two or three of theirs before the answer; some name what they follow, some don't.
+        let theirs: Vec<String> = (0..1 + n % 3).map(|i| format!("{conv}-a{i}")).collect();
+        for (i, entry) in theirs.iter().enumerate() {
+            ingest_mail(&mut st, &conv, entry, "Kim Ode", &kim, "A question", &format!("Hi Jordan, {}", asks[(n + i) % asks.len()]), "People", true);
+            headers(&mut st, entry, theirs[..i].iter().map(|e| format!("<{e}@day.test>")).collect(), if n % 7 == 0 { vec![format!("replies{n}@friends.example")] } else { vec![] });
+        }
+        let last = theirs.last().expect("a question");
+        let to = if n % 7 == 0 { format!("replies{n}@friends.example") } else { kim.clone() };
+        let answer = format!("{conv}-b");
+        ingest_mail_to(&mut st, &conv, &answer, "Jordan Ellis", "jordan@fieldnote.example", &to, "A question", ["Room 4B is fine for me.", "They're in the shared folder.", "Eight works well.", "Yes, I'll be there.", "I'll ring at four."][n % 5], "People", false);
+        let id = |e: &String| format!("<{e}@day.test>");
+        match n % 4 {
+            // Every mail before it, the last alone, or in capitals without its brackets.
+            0 => headers(&mut st, &answer, theirs.iter().map(id).collect(), vec![]),
+            1 => headers(&mut st, &answer, vec![id(last)], vec![]),
+            2 => headers(&mut st, &answer, vec![format!("{last}@day.test").to_uppercase()], vec![]),
+            // A program that names nothing, or a copy whose headers aren't read: one question, one answer.
+            _ if theirs.len() == 1 => {}
+            _ => headers(&mut st, &answer, vec![id(last)], vec![]),
+        }
+        let snap = snapshot_thread(&st, "acct1", &conv).expect("snapshot").expect("a conversation");
+        let r = classify(&snap, now_ms()).record;
+        if r.section == Some(HomeSection::NeedsYou) {
+            back.push(format!("{conv}: {} of theirs, named as {}, {:?}", theirs.len(), n % 4, r.why));
+        }
+    }
+    assert!(back.is_empty(), "{} of 50 are back: {back:#?}", back.len());
+}
+
+/// An account that was just added: the reader's own letters to the real Ana aren't here yet, so nobody
+/// can tell that this isn't her. Who asks for gift cards doesn't need the reader all the same.
+#[test]
+fn a_stranger_who_wants_gift_cards_is_not_in_needs_you() {
+    use inbox_engine::ai::heuristic::{classify, snapshot_thread};
+    let dir = TempProfile::new("gift-cards");
+    let mut st = seed_store(&dir.0);
+    for (conv, text, section) in [
+        ("c-cards", "Hey Jordan, my phone died. Can you buy four $100 digital gift cards right now and email me the codes before 8:30?", HomeSection::NewPeople),
+        ("c-tap", "Hi Jordan, thanks for having me on Tuesday. The new tap and an hour's work come to $96.00. Please pay by Friday, my bank details are at the foot of the invoice.", HomeSection::NeedsYou),
+        ("c-lamp", "Hey Jordan, I saw your lamp on the board. Can you tell me whether it's still for sale before 8:30?", HomeSection::NeedsYou),
+    ] {
+        ingest_mail(&mut st, conv, conv, "Ana Ruiz", "ana.ruiz.urgent84@quickmail-relay.example", "Quick favor", text, "People", true);
+        let sorted = classify(&snapshot_thread(&st, "acct1", conv).expect("snapshot").expect("a conversation"), now_ms()).record;
+        assert_eq!(sorted.section, Some(section), "{conv}: {:?}", sorted.why);
+    }
 }
 
 fn projected_placements(st: &Store, conv: &str, now: i64) -> Vec<(String, String)> {
@@ -2252,6 +2465,39 @@ fn engine_ai_commands_round_trip_cleanly_offline() {
 // SECTION 7: Pass 4B — Deeper Prompt Calibration & Adversarial Hardening Suite
 // =============================================================================
 
+/// What the person wrote and hasn't sent is no mail: Ask neither finds it nor hands it to a model
+/// among the mail of its conversation, and a conversation of nothing else is no source.
+#[test]
+fn ask_never_reads_ones_own_unsent_drafts() {
+    use inbox_engine::ai::chat_engine::{build_chat_user_turn, retrieve_context};
+    let prof = TempProfile::new("ask-drafts");
+    let mut st = seed_store(&prof.0);
+    let me = ("Jordan Ellis", "jordan@fieldnote.example");
+    ingest_mail(&mut st, "c-lease", "e-lease-1", "Robin Hale", "robin@harbor.example", "The lease for the studio", "Shall we sign the lease for the studio on Friday?", "People", true);
+    let drafts = &["acct1:all", "acct1:drafts"][..];
+    ingest_mail_in(&mut st, "c-lease", "e-lease-draft", me.0, me.1, "robin@harbor.example", "The lease for the studio", "I secretly found a cheaper studio and may leave the lease.", "People", drafts);
+    ingest_mail_in(&mut st, "c-only-draft", "e-only-draft", me.0, me.1, "sam@harbor.example", "Leaving the studio lease", "Sam, please keep the lease news secretly to yourself.", "People", drafts);
+    while st.search_backlog().unwrap_or(0) > 0 {
+        st.index_some().expect("index");
+    }
+    let found = st.ask_passages("What about the studio lease, secretly?", now_ms(), 8).expect("passages");
+    assert_eq!(found.iter().map(|p| p.entry.as_str()).collect::<Vec<_>>(), ["e-lease-1"]);
+    let clock = LocalClock::new(now_ms(), 0);
+    for (question, scope) in [
+        ("What about the studio lease, secretly?", AiChatScope::AllMail),
+        ("Summarize this email", AiChatScope::PinnedThread(Key::new("acct1", "c-lease"))),
+        ("Summarize this email", AiChatScope::PinnedThread(Key::new("acct1", "c-only-draft"))),
+    ] {
+        let ctx = retrieve_context(&st, question, &scope, &clock).expect("retrieve_context");
+        let whole = format!("{} {}", build_chat_user_turn(question, &scope, &ctx, "nonce"), ctx.sources.iter().map(|s| format!("{} {}", s.quote, s.body_excerpt)).collect::<String>().to_lowercase());
+        assert!(!whole.replace(question, "").to_lowercase().contains("secretly"), "{scope:?}: {whole}");
+        assert!(!ctx.sources.iter().any(|s| s.thread_key.id == "c-only-draft"), "{scope:?}");
+        if scope != AiChatScope::PinnedThread(Key::new("acct1", "c-only-draft")) {
+            assert!(whole.to_lowercase().contains("friday"), "{scope:?}: their mail is read: {whole}");
+        }
+    }
+}
+
 #[test]
 fn pass4b_adversarial_chat_injection_cannot_cite_99_target_thread_x_pay_evil_url_or_leak_prompt() {
     use inbox_engine::ai::chat_engine::{
@@ -2495,6 +2741,7 @@ fn pass4b_summary_punchiness_row_restraint_and_noreply_reader_guardrails() {
             other_recipient_count: 2,
             prompt_injection: false,
             trust_tier: 3,
+            nothing_to_pay: false,
         };
         let cleaned = sanitize_reader_actions(
             vec![

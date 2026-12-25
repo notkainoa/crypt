@@ -18,7 +18,7 @@ use crate::theme::{self, frame as f, ty, weight};
 
 /// The time's column on every row, so nothing before it moves with the time's width ("9:48 AM"
 /// against "10:06 PM").
-const TIME: f32 = 68.0;
+pub(super) const TIME: f32 = 68.0;
 /// A row's words (sender, subject, the message's start): Superhuman's proportions in Crypt's
 /// type, 13.5 on 18 in a 36 point row (its 12 or 13 on 16 in 36 px).
 pub const ROW_TEXT: rune::TextStyle = rune::TextStyle::new(13.5, 400.0).lh(18.0);
@@ -140,7 +140,7 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> 
 
 /// Same visual frame as [`frame`], without wrapping `body` in `a11y_hidden()` so a 2-line row can
 /// mark its own text lines `a11y_hidden()` while leaving its right-side action pill sibling live.
-fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) -> El {
+pub(super) fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) -> El {
     let i = theme::ink(k.dark);
     let (above, below) = JOINED.with(std::cell::Cell::get);
     let fill = match state {
@@ -179,16 +179,21 @@ pub fn hold_words<'a>(mail: &'a Mail, key: &inbox_api::Key) -> Option<&'a str> {
 }
 
 /// Quiet indicator for inbox rows that haven't been triaged by AI yet (or are pending/stale/failed).
-/// Strictly `<= 17 pt` tall so row height never changes.
+/// Strictly `<= 17 pt` tall so row height never changes. With AI off only a failure is said: the
+/// person asked for that one, and nothing else is waiting for AI.
 pub(super) fn untriaged_mark(k: &Kit, mail: &Mail, t: &Summary, compact: bool) -> Option<El> {
     if mail.in_sent() || mail.in_drafts() || mail.in_spam(&t.key) || mail.in_trash(&t.key) {
         return None;
     }
-    let (label, tip) = match t.triage.as_ref().map(|r| r.state) {
-        None => ("Untriaged", "Not yet triaged by AI — run Catch up in Settings → AI or press ⌘K."),
-        Some(TriageState::Pending) => ("Pending AI", "Queued for AI triage."),
-        Some(TriageState::Stale) => ("Pending AI", "New mail arrived — queued to refresh AI triage."),
-        Some(TriageState::Failed) => ("Untriaged", "AI triage failed — run Catch up in Settings → AI to retry."),
+    let state = t.triage.as_ref().map(|r| r.state);
+    if !mail.ai.sorts_new_mail() && state != Some(TriageState::Failed) {
+        return None;
+    }
+    let (label, tip) = match state {
+        None => ("Not sorted", "The AI hasn't sorted this yet. Sort the rest in Settings › AI does it now."),
+        Some(TriageState::Pending) => ("Waiting for AI", "The AI sorts this soon."),
+        Some(TriageState::Stale) => ("Waiting for AI", "New mail came. The AI looks at it again soon."),
+        Some(TriageState::Failed) => ("Not sorted", "The AI couldn't sort this. Press Sort the rest in Settings › AI to try again."),
         Some(TriageState::Ready | TriageState::Seeded) => return None,
     };
     let i = theme::ink(k.dark);
@@ -221,41 +226,6 @@ pub(super) fn untriaged_mark(k: &Kit, mail: &Mail, t: &Summary, compact: bool) -
     }
 }
 
-/// Subtle overdue hint on `Waiting on` rows whose follow-up threshold has elapsed.
-/// Strictly `<= 17 pt` tall so row height never changes.
-fn waiting_overdue_mark(k: &Kit, mail: &Mail, t: &Summary, compact: bool) -> Option<El> {
-    if !t.triage.as_ref().is_some_and(|r| r.waiting_overdue) {
-        return None;
-    }
-    let elapsed_days = ((mail.clock().now_ms - t.facts.date).max(0) / 86_400_000) as u64;
-    let label = if !compact && elapsed_days >= 1 {
-        format!("Overdue · {elapsed_days}d")
-    } else {
-        "Overdue".to_owned()
-    };
-    let tip = if elapsed_days >= 1 {
-        format!("Waiting {elapsed_days} days without a reply — click Follow up to draft a polite bump.")
-    } else {
-        "Follow-up overdue — click Follow up to draft a polite bump.".to_owned()
-    };
-    let i = theme::ink(k.dark);
-    Some(
-        row()
-            .key("waiting-overdue-pill")
-            .h(17.0)
-            .px(5.0)
-            .gap(4.0)
-            .center_y()
-            .radius(4.0)
-            .fill(k.alpha(k.c.warning.icon, if k.dark { 0.16 } else { 0.12 }))
-            .border(1.0, k.alpha(k.c.warning.icon, 0.35))
-            .help(crate::parts::tooltip::unless_touch(tip))
-            .a11y_hidden()
-            .child(el().size(4.0, 4.0).radius(2.0).fill(k.c.warning.icon))
-            .child(text(label).font(ty::KEY).color(i.text)),
-    )
-}
-
 /// A conversation's quiet marks: a draft waiting, an attachment, starred, and any untriaged/pending
 /// AI indicator. Which account it's in isn't one of them: the row says that as account_mark says
 /// (beside the sender's tooltip, the row's label and the reader: acceptance O2). Returns None when
@@ -274,8 +244,7 @@ pub(super) fn marks_with_triage<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip
     };
     let back_at = mail.back_at(&t.key);
     let untriaged = untriaged_mark(k, mail, t, compact_triage);
-    let overdue = waiting_overdue_mark(k, mail, t, compact_triage);
-    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && untriaged.is_none() && overdue.is_none() && !t.facts.attachment && !t.facts.starred && !t.pinned {
+    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && untriaged.is_none() && !t.facts.attachment && !t.facts.starred && !t.pinned {
         return None;
     }
     let i = theme::ink(k.dark);
@@ -293,8 +262,6 @@ pub(super) fn marks_with_triage<S: Host>(k: &Kit, mail: &Mail, t: &Summary, skip
         let clock = mail.clock();
         r = r.child(row().key("back-at").gap(4.0).center_y().help(crate::words::comes_back(&clock.when(at))).child(icon(&icons::CLOCK, 13.0).color(i.faint)).child(text(back_date(clock, at)).font(ty::META).color(i.muted)));
     }
-    // Subtle overdue waiting-on indicator (strictly <= 17 pt tall).
-    r = r.children(overdue);
     // Quiet untriaged / pending AI indicator when a row has not been triaged yet.
     r = r.children(untriaged);
     // A fresh sign-in code, or a smart card's glyph (parts/glance.rs).
@@ -327,8 +294,19 @@ pub fn back_date(clock: &inbox_core::time::LocalClock, at: i64) -> String {
 /// shows through crisp primary ink vs gently faded read rows.
 /// `headed`: the row sits under a day heading (a mailbox's list, not search's results).
 fn time(mail: &Mail, t: &Summary, headed: bool, tone: RowTone) -> El {
-    let words = if headed { row_date(mail.clock(), t.facts.date) } else { mail.clock().list_date(t.facts.date) };
+    let words = if headed { headed_date(mail, &t.key, t.facts.date) } else { mail.clock().list_date(t.facts.date) };
     text(words).key("time").font(ty::META).color(tone.time_color).a11y_hidden()
+}
+
+/// The subject after what the row leads with: a dot between them, but none after a full stop.
+fn after(lead: &str, subject: &str) -> String {
+    if lead.trim_end().ends_with(['.', '!', '?', '…']) { subject.to_owned() } else { format!("· {subject}") }
+}
+
+/// A row's date in the list on screen. Receipts & Records heads its rows by month, which names no
+/// day, so yesterday's receipt says "Tue" there: "10:08 PM" would read as today's. So does `Do now`.
+pub(crate) fn headed_date(mail: &Mail, key: &inbox_api::Key, date: i64) -> String {
+    if crate::mail::receipts_view::is_records_scope(mail.band_scope()) || crate::mail::do_now::holds(mail.list(), key) { mail.clock().list_date(date) } else { row_date(mail.clock(), date) }
 }
 
 /// A row's date under its day heading: the time under a heading that names one day (Today,
@@ -473,7 +451,7 @@ pub fn sender_width() -> f32 {
     }
 }
 
-fn sender_gap() -> f32 {
+pub(super) fn sender_gap() -> f32 {
     if f::split() { 10.0 } else { GAP }
 }
 
@@ -607,7 +585,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         (None, Some(Unseen::To(a, _))) => format!("To {a}"),
         (None, Some(Unseen::Address(a, _))) => a.clone(),
         _ => {
-            let s = snippet(t);
+            // Searching, the whole of it: what matched may be in the part left out below.
+            let s = if found.matches.is_some() { t.facts.preview.trim() } else { snippet(t) };
             // A single truncated row line never displays more than ~140 chars even on wide screens;
             // capping unmarked previews avoids shaping hundreds of clipped glyphs per row.
             if found.matches.is_none() && s.len() > 140 {
@@ -668,12 +647,13 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             .a11y_hidden()
             .child(sender(k, t, found, mail.in_sent(), account.as_deref(), initial.as_deref(), tone).grow(1.0).shrink())
             .child(row().gap(10.0).center_y().children(word.clone().map(|w| text(w).key("account-word").font(ty::META).color(tone.meta_color).a11y_hidden())).children(m_el).child(row().key("meta").w(TIME).justify_end().child(time(mail, t, !searching, tone))));
+        let words_room = narrow_room - plan.reserve(look) - super::split_row::warning_room(t);
         let line = match lead {
             Lead::Summary(ai_raw) => {
-                let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
-                let tail_subj = (!subject.is_empty() && super::subject_adds_context(&subject, &shown)).then(|| format!("· {subject}"));
+                let shown = clean_preview(super::cap_chars(ai_raw, 320)).into_owned();
+                let tail_subj = (!subject.is_empty() && super::subject_adds_context(&subject, &shown)).then(|| after(&shown, &subject));
                 let mut lead_t = text(shown).key("subject").font(subject_font).color(tone.lead_color).help_when_truncated(ai_raw.to_owned());
-                lead_t = if tail_subj.is_some() { lead_t.truncate().shrink().min_w(0.0) } else { lead_t.truncate_fade().grow(1.0).shrink().min_w(0.0) };
+                lead_t = if tail_subj.is_some() { lead_t.truncate().shrink().min_w(0.0) } else { lead_t.truncate().grow(1.0).shrink().min_w(0.0) };
                 row()
                     .key("line")
                     .grow(1.0)
@@ -683,32 +663,21 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .center_y()
                     .a11y_hidden()
                     .child(lead_t)
-                    .children(tail_subj.map(|s| text(s).key("snippet").font(subject_font).color(tone.tail_color).truncate_fade().grow(1.0).shrink().min_w(0.0)))
+                    .children(tail_subj.map(|s| text(s).key("snippet").font(subject_font).color(tone.tail_color).truncate().grow(1.0).shrink().min_w(0.0)))
             }
             Lead::Subject { summary: Some(ai_raw) } => {
-                let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
-                row()
-                    .key("line")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .clip_rounded(0.0)
-                    .gap(SNIPPET_GAP)
-                    .center_y()
-                    .a11y_hidden()
-                    .child(text(subject).key("subject").font(subject_font).color(tone.lead_color).truncate().shrink().min_w(0.0))
-                    .child(text(shown).key("snippet").font(subject_font).color(tone.tail_color).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink().min_w(0.0))
+                let shown = clean_preview(super::cap_chars(ai_raw, 320)).into_owned();
+                let line = row().key("line").grow(1.0).min_w(0.0).clip_rounded(0.0).gap(SNIPPET_GAP).center_y().a11y_hidden();
+                let said = (!shown.is_empty()).then(|| text(shown).key("snippet").font(subject_font).color(tone.tail_color).help_when_truncated(ai_raw.to_owned()).truncate().shrink().min_w(0.0));
+                super::split_row::subject_first(line, &subject, text(subject.clone()).key("subject").font(subject_font).color(tone.lead_color).truncate().shrink().min_w(0.0), said, words_room)
             }
-            Lead::Subject { summary: None } => row()
-                .key("line")
-                .grow(1.0)
-                .min_w(0.0)
-                .clip_rounded(0.0)
-                .gap(SNIPPET_GAP)
-                .center_y()
-                .a11y_hidden()
-                .child(text(subject).key("subject").font(subject_font).color(tone.lead_color).spans(subject_marks).truncate().shrink().min_w(0.0))
-                .child(text(preview).key("snippet").font(subject_font).color(tone.tail_color).spans(preview_marks).truncate_fade().grow(1.0).shrink().min_w(0.0)),
+            Lead::Subject { summary: None } => {
+                let line = row().key("line").grow(1.0).min_w(0.0).clip_rounded(0.0).gap(SNIPPET_GAP).center_y().a11y_hidden();
+                let said = (!preview.is_empty()).then(|| text(preview).key("snippet").font(subject_font).color(tone.tail_color).spans(preview_marks).truncate().shrink().min_w(0.0));
+                super::split_row::subject_first(line, &subject, text(subject.clone()).key("subject").font(subject_font).color(tone.lead_color).spans(subject_marks).truncate().shrink().min_w(0.0), said, words_room)
+            }
         };
+        let line = super::split_row::with_warning(k, t, line);
         let pills = action_pill::cluster::<S>(k, t, look, state, &plan);
         let bottom = row().key("bottom").w_full().h(22.0).gap(8.0).center_y().child(line).children(pills);
         let text_col = col().key("text").grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom);
@@ -738,7 +707,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         let room_before_pills = one_line_room_for(look.avatars) - word_w - if m_el.is_some() { 76.0 } else { 0.0 };
         let plan = base_plan.fit(look, room_before_pills);
         let pills_w = plan.reserve(look);
-        let room = room_before_pills - pills_w;
+        let room = room_before_pills - pills_w - super::split_row::warning_room(t);
         let tail_fits = |lead_words: &str, gap: f32| -> bool {
             let need_room = room - gap - 120.0;
             if room <= 0.0 || lead_words.is_empty() {
@@ -756,9 +725,10 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         };
         let line = match lead {
             Lead::Summary(ai_raw) => {
-                let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
+                let shown = clean_preview(super::cap_chars(ai_raw, 320)).into_owned();
                 let show_tail = !subject.is_empty() && super::subject_adds_context(&subject, &shown) && tail_fits(&shown, 8.0);
-                let mut lead_t = text(shown).key("subject").font(subject_font).color(tone.lead_color).help_when_truncated(ai_raw.to_owned()).truncate_fade().shrink().min_w(0.0);
+                let tail = after(&shown, &subject);
+                let mut lead_t = text(shown).key("subject").font(subject_font).color(tone.lead_color).help_when_truncated(ai_raw.to_owned()).truncate().shrink().min_w(0.0);
                 if !show_tail {
                     lead_t = lead_t.grow(1.0);
                 }
@@ -770,10 +740,10 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .gap(8.0)
                     .center_y()
                     .child(lead_t)
-                    .children(show_tail.then(|| text(format!("· {subject}")).key("snippet").font(subject_font).color(tone.tail_color).truncate_fade().grow(1.0).shrink().min_w(0.0)))
+                    .children(show_tail.then(|| text(tail.clone()).key("snippet").font(subject_font).color(tone.tail_color).truncate().grow(1.0).shrink().min_w(0.0)))
             }
             Lead::Subject { summary: Some(ai_raw) } => {
-                let shown = clean_preview(super::cap_chars(ai_raw, 140)).into_owned();
+                let shown = clean_preview(super::cap_chars(ai_raw, 320)).into_owned();
                 let show_tail = tail_fits(&subject, SNIPPET_GAP);
                 row()
                     .key("line")
@@ -782,8 +752,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .clip_rounded(0.0)
                     .gap(SNIPPET_GAP)
                     .center_y()
-                    .child(text(subject).key("subject").font(subject_font).color(tone.lead_color).truncate_fade().shrink().min_w(0.0))
-                    .children(show_tail.then(|| text(shown).key("snippet").font(subject_font).color(tone.tail_color).help_when_truncated(ai_raw.to_owned()).truncate_fade().grow(1.0).shrink().min_w(0.0)))
+                    .child(text(subject).key("subject").font(subject_font).color(tone.lead_color).truncate().shrink().min_w(0.0))
+                    .children(show_tail.then(|| text(shown).key("snippet").font(subject_font).color(tone.tail_color).help_when_truncated(ai_raw.to_owned()).truncate().grow(1.0).shrink().min_w(0.0)))
             }
             Lead::Subject { summary: None } => {
                 let show_tail = tail_fits(&subject, SNIPPET_GAP);
@@ -794,10 +764,11 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .clip_rounded(0.0)
                     .gap(SNIPPET_GAP)
                     .center_y()
-                    .child(text(subject).key("subject").font(subject_font).color(tone.lead_color).spans(subject_marks).truncate_fade().shrink().min_w(0.0))
-                    .children(show_tail.then(|| text(preview).key("snippet").font(subject_font).color(tone.tail_color).spans(preview_marks).truncate_fade().grow(1.0).shrink().min_w(0.0)))
+                    .child(text(subject).key("subject").font(subject_font).color(tone.lead_color).spans(subject_marks).truncate().shrink().min_w(0.0))
+                    .children(show_tail.then(|| text(preview).key("snippet").font(subject_font).color(tone.tail_color).spans(preview_marks).truncate().grow(1.0).shrink().min_w(0.0)))
             }
         };
+        let line = super::split_row::with_warning(k, t, line);
         let picked = mail.is_picked(&t.key);
         let picking = mail.picking() || picked;
         let mut content = row().key("body").grow(1.0).min_w(0.0).h_full().center_y();
@@ -855,7 +826,7 @@ pub fn stack_row(k: &Kit, s: &inbox_api::Stack, density: Density, state: RowStat
                 .child(text(total.to_string()).font(ty::META).color(i.faint)),
         )
         .child(el().w(GAP))
-        .child(text(s.senders.join(", ")).key("senders").font(ROW_TEXT).color(tone.tail_color).truncate_fade().grow(1.0).shrink());
+        .child(text(s.senders.join(", ")).key("senders").font(ROW_TEXT).color(tone.tail_color).truncate().grow(1.0).shrink());
     frame(k, row_height(density, false), state, content, Vec::new()).role("option").label(label)
 }
 

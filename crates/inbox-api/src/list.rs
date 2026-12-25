@@ -113,6 +113,9 @@ pub struct ViewQuery {
     /// Inspect rows without changing the foreground view's retained freshness.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passive: bool,
+    /// One row a sender, in the lists that fold (`crate::fold`); None: every conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold: Option<crate::Fold>,
     pub epoch: u64,
     pub after: Option<String>,
     pub limit: usize,
@@ -125,6 +128,7 @@ impl ViewQuery {
             route: Route::default(),
             unread_only: false,
             passive: false,
+            fold: None,
             epoch: 0,
             after: None,
             limit: 64,
@@ -144,7 +148,7 @@ pub struct Participant {
     /// message is the person's own (Sent, a reply not yet answered, provider drafts).
     pub sender: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub key: Key,
     /// Row facts: `date` (the newest message), `unread`/`unread_count`, `messages`,
@@ -162,10 +166,16 @@ pub struct Summary {
     pub lead: String,
     pub mailboxes: Vec<String>,
     pub fresh: bool,
-    /// Round 24: the row's newest message looks like someone it isn't (the impostor guard), read
-    /// only while it could show a code; None otherwise, and for nearly all mail on purpose.
+    /// Round 24: the row's newest message looks like someone it isn't (the impostor guard): sure
+    /// enough to warn about, or any sign of it while the row could show a code (which isn't
+    /// offered then). None for nearly all mail on purpose.
     #[serde(default)]
     pub impostor: Option<Impostor>,
+    /// The scam warning to show on the row, in words ("Not Ana's usual address, asks for
+    /// money"): show it whenever it's there, in every list, and nothing when it isn't. Never
+    /// decided or worded by a client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// The sign-in its newest message holds, read only while that's fresh and its subject or
     /// start says sign in (inbox_core::signin); None otherwise, and for nearly all mail.
     #[serde(default)]
@@ -229,7 +239,8 @@ pub struct Excerpt {
     pub ranges: Vec<(usize, usize)>,
 }
 /// An operator the search did not use, and why, so the app can say so ("before: needs a date
-/// like 2026-11-01"). Reasons: "badDate", "badAge", "unknownIs", "unknownHas", "noSuchMailbox".
+/// like 2026-11-01"). Reasons: "badDate", "badAge", "unknownIs", "unknownHas", "noSuchMailbox",
+/// "orNeedsText", "leftOut" (a word with a minus: what was found may have it), "noWords" (signs alone).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rejected {
     pub token: String,
@@ -358,7 +369,7 @@ pub enum EntityKind {
     Person,
     Organisation,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stack {
     #[serde(with = "inbox_domain::statics")]
     pub id: inbox_domain::statics::Text,
@@ -369,7 +380,7 @@ pub struct Stack {
     pub newest: i64,
     pub archivable: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Row {
     Heading {
         key: String,
@@ -378,6 +389,8 @@ pub enum Row {
     },
     Thread(Summary),
     Stack(Stack),
+    /// A sender's conversations as one row (only where the query asked to fold).
+    Sender(Box<crate::SenderFold>),
     More {
         #[serde(with = "inbox_domain::statics")]
         section: inbox_domain::statics::Text,
@@ -396,11 +409,12 @@ impl Row {
             Self::Heading { key, .. } => key.clone(),
             Self::Thread(r) | Self::Member { row: r, .. } => r.key.row_key(),
             Self::Stack(s) => format!("stack:{}", s.id),
+            Self::Sender(s) => format!("sender:{}", s.id),
             Self::More { section, .. } => format!("more:{section}"),
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Section {
     #[serde(with = "inbox_domain::statics")]
     pub id: inbox_domain::statics::Text,
@@ -457,6 +471,9 @@ pub struct ArrivalPage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Target {
     Thread(Key),
+    /// Several conversations at once, one action with one undo (the demo's; an account's own go by
+    /// SubmitMailKeys).
+    Threads(Vec<Key>),
     #[serde(with = "inbox_domain::statics")]
     Stack(inbox_domain::statics::Text),
 }

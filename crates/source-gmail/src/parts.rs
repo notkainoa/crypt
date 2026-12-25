@@ -165,12 +165,12 @@ pub(crate) fn compose_headers(n: &Node) -> inbox_source::MailHeaders {
             n.headers.iter().map(|h| (h.name.as_str(), h.value.as_str())),
             Some(n.mime_type.as_str()),
         ),
-        // Gmail adds its own at the top (authserv-id mx.google.com).
+        // From Google's sealed copy only: any other line may be the sender's own writing.
         authenticated: {
             let from = format!("From: {}\r\n\r\n", n.header("From").unwrap_or("").replace(['\r', '\n'], " "));
             let from = mail_parser::MessageParser::new().parse_headers(from.as_bytes()).and_then(|m| actors(m.from()).into_iter().next()).and_then(|a| a.endpoint).unwrap_or_default();
-            let results: Vec<&str> = n.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("Authentication-Results")).map(|h| h.value.as_str()).collect();
-            inbox_source::domain::authenticated(&results, &from, |id| id == "mx.google.com")
+            let results: Vec<&str> = inbox_source::domain::google_results(&fields).into_iter().collect();
+            inbox_source::domain::authenticated(&results, &from, |id| id == inbox_source::domain::GOOGLE)
         },
     }
 }
@@ -602,7 +602,7 @@ pub(crate) async fn materialize(
             }
             let display = if mime == "text/html" {
                 trace.set(&n.part_id, "htmlTextConversionFailed");
-                html2text::from_read(t.as_bytes(), 100)
+                html_to_text(&t)
                     .map_err(|_| invalid("htmlTextConversionFailed"))?
             } else {
                 t
@@ -836,4 +836,163 @@ pub(crate) async fn part_bytes(api: &Api, id: &str, key: &str, cap: usize) -> Re
         return Err(Error::Limit);
     }
     Ok(bytes)
+}
+
+/// Convert HTML to plain text while clamping oversized table spans so html2text cannot overflow
+/// column totals on hostile `colspan` / `rowspan` attributes.
+fn html_to_text(html: &str) -> std::result::Result<String, html2text::Error> {
+    let cfg = html2text::config::plain();
+    let dom = cfg.parse_html(html.as_bytes())?;
+    let mut stack = vec![dom.document.clone()];
+    while let Some(node) = stack.pop() {
+        if let html2text::Element { ref attrs, .. } = node.data {
+            for attr in attrs.borrow_mut().iter_mut() {
+                if &attr.name.local == "colspan" {
+                    if let Ok(n) = attr.value.parse::<usize>()
+                        && n > 1000
+                    {
+                        attr.value = "1000".into();
+                    }
+                } else if &attr.name.local == "rowspan"
+                    && let Ok(n) = attr.value.parse::<usize>()
+                    && n > 65_534
+                {
+                    attr.value = "65534".into();
+                }
+            }
+        }
+        stack.extend(node.children.borrow().iter().cloned());
+    }
+    let tree = cfg.dom_to_render_tree(&dom)?;
+    cfg.render_to_string(tree, 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn html_to_text_oversized_colspan_does_not_panic() {
+        let valid = "<table><tr><td colspan=\"2\">ab</td></tr><tr><td>a</td><td>b</td></tr></table>";
+        let plain = html_to_text(valid).expect("valid table");
+        assert!(plain.contains("ab"));
+
+        for html in [
+            "<table><tr><td colspan=\"18446744073709551615\">a</td><td>b</td></tr></table>",
+            "<table><tr><td colspan=\"10000000000000000000\">a</td><td colspan=\"10000000000000000000\">b</td></tr></table>",
+            "<table><tr><td colspan=\"0\">a</td><td colspan=\"18446744073709551615\">b</td></tr></table>",
+            "<table><tr><td rowspan=\"18446744073709551615\">a</td></tr><tr><td>b</td></tr></table>",
+        ] {
+            let text = html_to_text(html).expect("oversized span");
+            assert!(text.contains('a'));
+        }
+    }
+
+    /// Whom Google confirmed of a mail with these headers, as messages.get gives them.
+    fn confirmed(headers: &[(&str, &str)]) -> Option<String> {
+        let headers = headers.iter().map(|(n, v)| Header { name: (*n).into(), value: (*v).into() }).collect();
+        compose_headers(&Node { headers, ..Default::default() }).authenticated
+    }
+
+    #[test]
+    fn only_googles_sealed_copy_confirms_a_sender() {
+        const PASS: &str = "i=1; mx.google.com; dkim=pass header.i=@brightwater.example header.s=s1 header.b=AbCdEfGh; dmarc=pass (p=REJECT) header.from=brightwater.example";
+        const INSIDE: (&str, &str) = ("Received", "by 2002:a05:6a10:abcd:b0:5f1:1234:5678 with SMTP id x1csp123456pxb; Thu, 26 Nov 2026 14:30:00 -0800 (PST)");
+        const HANDOVER: (&str, &str) = ("Received", "from mail.brightwater.example (mail.brightwater.example. [192.0.2.10]) by mx.google.com with ESMTPS id a1 for <ana@gmail.com>; Thu, 26 Nov 2026 14:30:00 -0800 (PST)");
+        const TO: (&str, &str) = ("Delivered-To", "ana@gmail.com");
+        const SEALED: (&str, &str) = ("ARC-Authentication-Results", PASS);
+        const FROM: (&str, &str) = ("From", "Brightwater <billing@brightwater.example>");
+        let own = ("Authentication-Results", PASS.split_once("; ").expect("two parts").1);
+        assert_eq!(confirmed(&[TO, INSIDE, SEALED, HANDOVER, own, FROM]).as_deref(), Some("brightwater.example"));
+        // No sealed copy above the handover: the rest is what a sender can write.
+        assert_eq!(confirmed(&[own, FROM]), None);
+        assert_eq!(confirmed(&[TO, INSIDE, HANDOVER, own, FROM]), None);
+        assert_eq!(confirmed(&[TO, INSIDE, HANDOVER, SEALED, HANDOVER, own, FROM]), None);
+        // Brought over from another server, or fetched from one.
+        assert_eq!(confirmed(&[("Received", "from x by mx1.provider.example with ESMTPS id p; Thu, 26 Nov 2026 14:30:00 -0800"), TO, INSIDE, SEALED, HANDOVER, own, FROM]), None);
+        assert_eq!(confirmed(&[TO, INSIDE, SEALED, ("X-Gmail-Fetch-Info", "ana@oldmail.example 1 pop.oldmail.example 995 ana"), HANDOVER, own, FROM]), None);
+        // For another domain than the one the mail shows.
+        assert_eq!(confirmed(&[TO, INSIDE, SEALED, HANDOVER, own, ("From", "Brightwater <billing@crook.example>")]), None);
+    }
+
+    /// Gmail gives only the headers it's asked for.
+    #[test]
+    fn gmail_is_asked_for_all_that_confirms_a_sender() {
+        for thread in [false, true] {
+            let asked = crate::headers(thread);
+            for name in ["ARC-Authentication-Results", "Received", "X-Gmail-Fetch-Info", "Delivered-To", "From"] {
+                assert!(asked.iter().any(|(k, v)| k == "metadataHeaders" && v == name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn gmail_parsers_seeded_mutations_do_not_panic_or_hang() {
+        let t = Instant::now();
+        for c in [
+            r#"{"id":"1","threadId":"1","internalDate":"0"}"#,
+            r#"{"id":"1","threadId":"1","internalDate":"-1"}"#,
+            r#"{"id":"1","threadId":"1","internalDate":"-9223372036854775808"}"#,
+            r#"{"id":"1","threadId":"1","internalDate":"9223372036854775807"}"#,
+            r#"{"id":"1","threadId":"1","internalDate":"9223372036854775808"}"#,
+            r#"{"id":"1","threadId":"1","internalDate":"1e300"}"#,
+            r#"{"id":"1","threadId":"1","internalDate":"-1e300"}"#,
+            r#"{"id":"1","threadId":"1","internalDate":1e308}"#,
+        ] {
+            let _ = crate::answer_check("messages.get", c.as_bytes());
+        }
+
+        let mut bomb = Node::default();
+        bomb.headers.push(Header {
+            name: "Subject".into(),
+            value: format!("{}?=", "=?a?B?x".repeat(20_000)),
+        });
+        let _ = compose_headers(&bomb);
+        let _ = envelope(&bomb);
+
+        let mut state = 0x63A1_1234_5678_9ABCu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let kinds = [
+            ("getProfile", br#"{"emailAddress":"a@b.c","historyId":"123","messagesTotal":5}"#.as_slice()),
+            ("labels.list", br#"{"labels":[{"id":"INBOX","name":"Inbox","type":"system"}]}"#.as_slice()),
+            ("messages.list", br#"{"messages":[{"id":"m1","threadId":"t1"}]}"#.as_slice()),
+            ("messages.get", br#"{"id":"m1","threadId":"t1","internalDate":"1700000000000","payload":{"mimeType":"text/plain","headers":[{"name":"Subject","value":"=?utf-8?B?4o?= =?utf-8?B?KC?="},{"name":"From","value":"a@b.c"}]}}"#.as_slice()),
+            ("threads.get", br#"{"messages":[{"id":"m1","threadId":"t1","internalDate":"1700000000000","payload":{"mimeType":"text/plain","headers":[]}}]}"#.as_slice()),
+            ("history.list", br#"{"historyId":"99","history":[{"id":"98","messagesAdded":[{"message":{"id":"m1","threadId":"t1","labelIds":["INBOX"]}}]}]}"#.as_slice()),
+            ("settings.sendAs.list", br#"{"sendAs":[{"sendAsEmail":"a@b.c","displayName":"A"}]}"#.as_slice()),
+            ("messages.attachments.get", br#"{"size":5,"data":"aGVsbG8"}"#.as_slice()),
+        ];
+        for i in 0..1_000 {
+            let (kind, seed) = kinds[i % kinds.len()];
+            let mut b = seed.to_vec();
+            let edits = 1 + (next() as usize % 5);
+            for _ in 0..edits {
+                match next() % 4 {
+                    0 if !b.is_empty() => {
+                        let k = next() as usize % b.len();
+                        b[k] = next() as u8;
+                    }
+                    1 => b.truncate(next() as usize % (b.len() + 1)),
+                    2 => {
+                        let k = next() as usize % (b.len() + 1);
+                        b.insert(k, next() as u8);
+                    }
+                    _ if b.len() > 2 => {
+                        let k = next() as usize % b.len();
+                        b.remove(k);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = crate::answer_check(kind, &b);
+            let _ = crate::profile_answer(&b);
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "gmail mutations took {:?}", t.elapsed());
+    }
 }

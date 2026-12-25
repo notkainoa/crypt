@@ -1043,7 +1043,7 @@ mod tests {
     fn horizontal_tab_order_keeps_feed_before_pinned_labels() {
         use crate::mail::Event;
         use crate::mail::strip::Tabbed;
-        let tab = |key: &str| Tabbed { key: key.to_owned(), name: key.to_owned(), active: false, unread: 0, event: Event::Back };
+        let tab = |key: &str| Tabbed { key: key.to_owned(), name: key.to_owned(), active: false, count: 0, all: false, event: Event::Back };
         let tabs = vec![tab("split-important"), tab("split-other"), tab("pin-work")];
         let order = horizontal_tab_order(&tabs);
         assert_eq!(order, vec!["split-important", "split-feed", "split-other", "pin-work"]);

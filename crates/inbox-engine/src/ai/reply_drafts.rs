@@ -4138,19 +4138,12 @@ fn compose_from_notes_fallback_with_model(
     }
 }
 
-/// Expand rough notes into a clean email using the configured live chat model, falling back
-/// cleanly to [`compose_from_notes_fallback`] when offline, in demo mode, or on provider error.
+/// Expand rough notes into a clean email using the configured live chat model. When that fails
+/// there is a `problem` and no words, never [`compose_from_notes_fallback`]'s.
 pub async fn compose_from_notes(
-    target: Option<&crate::ai::provider::ProviderTarget>,
+    target: &crate::ai::provider::ProviderTarget,
     input: &ComposeFromNotesInput,
 ) -> (AiDraft, crate::ai::provider::TokenUsage) {
-    let Some(target) = target else {
-        return (
-            compose_from_notes_fallback(input),
-            crate::ai::provider::TokenUsage::default(),
-        );
-    };
-
     let nonce = Uuid::new_v4().simple().to_string();
     let (system, user_prompt) = build_compose_from_notes_prompt(input, &nonce);
     let req = crate::ai::provider::CompletionRequest {
@@ -4187,7 +4180,8 @@ pub async fn compose_from_notes(
                 || output_trips_canary(&cleaned)
                 || output_has_placeholders(&cleaned)
             {
-                return (compose_from_notes_fallback(input), resp.usage);
+                let problem = if cleaned.is_empty() { "provider" } else { "safetyBlocked" };
+                return (AiDraft { model: Some(resp.model), ..AiDraft::none(problem) }, resp.usage);
             }
             (
                 AiDraft {
@@ -4198,10 +4192,7 @@ pub async fn compose_from_notes(
                 resp.usage,
             )
         }
-        Err(_) => (
-            compose_from_notes_fallback(input),
-            crate::ai::provider::TokenUsage::default(),
-        ),
+        Err(e) => (AiDraft::none(e.code()), crate::ai::provider::TokenUsage::default()),
     }
 }
 
@@ -5583,7 +5574,7 @@ mod tests {
             me_name: Some("Jordan Ellis".into()),
             ..ComposeFromNotesInput::default()
         };
-        let (draft, usage) = compose_from_notes(Some(&target), &input).await;
+        let (draft, usage) = compose_from_notes(&target, &input).await;
         assert!(draft.problem.is_none());
         assert_eq!(usage.tokens_in, 80);
         assert!(

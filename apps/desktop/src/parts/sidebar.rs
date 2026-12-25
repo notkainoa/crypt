@@ -252,22 +252,16 @@ pub struct SidebarShortcut {
     pub event: Event,
 }
 
-fn all_mail_scope(mail: &Mail) -> MailScope {
-    let dir = mail.directory();
-    let current_acct = dir.account_of(&mail.route().scope).filter(|_| dir.accounts.len() > 1).map(|a| a.info.id.as_str());
-    if let Some(acct) = current_acct {
-        dir.boxes_of(acct)
-            .find(|b| Role::of(&b.role) == Role::All)
-            .map(|b| MailScope::Mailbox(MailboxId::new(b.id.clone())))
-            .unwrap_or_else(|| MailScope::Mailbox(MailboxId::new("@live".to_owned())))
-    } else {
-        MailScope::Mailbox(MailboxId::new("@live".to_owned()))
-    }
+/// Where All mail goes: everything but Trash and Spam, every account's, whichever is chosen. Not to a
+/// chosen Gmail account's own All Mail box: the engine lists there what's out of its inbox, without
+/// what was sent, which is that account's Done.
+fn all_mail_scope() -> MailScope {
+    MailScope::Mailbox(MailboxId::new("@live".to_owned()))
 }
 
 fn mail_row_rank_and_label(e: &SwitchEntry) -> (u8, Option<&'static str>) {
     match (e.role, e.glyph) {
-        (Some(Role::Archive), _) => (1u8, Some("Done")),
+        (Some(Role::Archive | Role::All), _) => (1u8, Some("Done")),
         (Some(Role::Drafts), _) => (2u8, None),
         (Some(Role::Sent), _) => (3u8, None),
         (_, Glyph::Scheduled) => (4u8, None),
@@ -315,7 +309,7 @@ pub fn shortcuts(mail: &Mail) -> Vec<SidebarShortcut> {
         let later_ev = reminders_scope
             .clone()
             .map(Event::SetScope)
-            .unwrap_or_else(|| Event::CommandsWith(crate::mail::commands::REMIND_VERB.into()));
+            .unwrap_or(Event::LaterIsEmpty);
         ordered.push(("nav-later".to_owned(), "Later".to_owned(), reminders_scope.clone(), later_ev));
         for bucket in SidebarBucket::BUCKETS {
             let sc = dir::bucket_scope(bucket);
@@ -326,7 +320,7 @@ pub fn shortcuts(mail: &Mail) -> Vec<SidebarShortcut> {
                 Event::SetScope(sc),
             ));
         }
-        let all_sc = all_mail_scope(mail);
+        let all_sc = all_mail_scope();
         ordered.push(("nav-all-mail".to_owned(), "All mail".to_owned(), Some(all_sc.clone()), Event::SetScope(all_sc)));
     }
     mail_items.sort_by_key(|(rank, _, _, _, _)| *rank);
@@ -558,7 +552,7 @@ fn nav_row_with_shortcut(
         .role("button")
         .label(label.to_owned())
         .focusable(true)
-        .focus_ring(2.0, 0.0, i.accent)
+        .focus_ring(2.0, -2.0, i.accent)
         .w_full()
         .h(nav_target())
         // Fixed horizontal rhythm independent of the mail tray's width.
@@ -689,7 +683,7 @@ fn entry_row<S: Host>(
     shortcut_digit: Option<char>,
     ctrl_overlay: bool,
     label_override: Option<&str>,
-    unread_override: Option<(usize, bool)>,
+    number_override: Option<(usize, bool)>,
 ) -> El {
     let i = theme::ink(k.dark);
     let active = matches!(mail.overlay(), crate::mail::Overlay::Switcher { active } if *active == n);
@@ -701,11 +695,21 @@ fn entry_row<S: Host>(
         g => icon(glyph(g), 16.0).color(if current { i.text } else { i.muted }),
     };
     let shown_label = label_override.unwrap_or(&e.label);
-    let (badge_n, badge_strong) = unread_override.unwrap_or_else(|| if is_inbox { (mail.needs_you_unread(), true) } else { (e.unread, e.strong) });
+    let number = number_override.or_else(|| is_inbox.then(|| mail.inbox_number(&e.scope)));
+    let (badge_n, badge_strong) = number.map_or((e.unread, e.strong), |(n, _)| (n, true));
     // No "Read-only" badge in normal use: it reads as something wrong. A refused change says
     // so, with Allow changes, where it happens; Settings has the account's state.
     let trailing = (badge_n > 0).then(|| count(k, badge_n, badge_strong, current));
-    let label = if badge_n > 0 && badge_strong { format!("{shown_label}, {badge_n} unread") } else { shown_label.to_owned() };
+    let label = if badge_n > 0 && badge_strong { if number.is_some_and(|(_, needs)| needs) { format!("{shown_label}, {}", crate::words::need_you(badge_n)) } else { format!("{shown_label}, {badge_n} unread") } } else { shown_label.to_owned() };
+    // A folder the server won't open says so in place of its count, which isn't kept up either:
+    // a dot alone read as unread mail. Why is in its tooltip and its spoken name.
+    let refused = matches!(&e.scope, MailScope::Mailbox(id) if mail.directory().mailbox(id).is_some_and(|b| dir::backfill(b) == dir::Backfill::Refused));
+    let label = if refused { format!("{label}. {}", crate::words::NOT_UPDATING) } else { label };
+    let trailing = if refused {
+        Some(text(crate::words::NOT_UPDATING_SHORT).key("nav-refused").font(ty::META).color(k.c.warning.fg).a11y_hidden())
+    } else {
+        trailing
+    };
     // A label with labels under it: a chevron at the row's far right opens them (closed until
     // opened, and kept as left).
     let disclose = e.kids.then(|| {
@@ -716,7 +720,7 @@ fn entry_row<S: Host>(
             .label(crate::words::nested_in(e.glyph == Glyph::Folder, open, shown_label))
             .expanded(open)
             .focusable(true)
-            .focus_ring(2.0, 0.0, i.accent)
+            .focus_ring(2.0, -2.0, i.accent)
             .size(22.0, 22.0)
             .center()
             .radius(6.0)
@@ -752,6 +756,7 @@ fn entry_row<S: Host>(
     let under = if e.role == Some(Role::Other) && e.id.is_some() { SECTION_IN } else { 0.0 };
     let r = nav_row_with_shortcut(k, format!("nav-{n}"), lead, shown_label, current, trailing, shortcut_digit, ctrl_overlay)
         .label(label)
+        .help(if refused && !theme::frame::touch() { crate::words::NOT_UPDATING.to_owned() } else { String::new() })
         .pl(NAV_ROW_PL + f32::from(e.depth) * NEST + under)
         // As ↩ does: the drawer goes with the chosen place's rows (N8).
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -943,7 +948,7 @@ fn section_row<S: Host>(k: &Kit, word: &str, open: bool) -> El {
         .label(word.to_owned())
         .expanded(open)
         .focusable(true)
-        .focus_ring(2.0, 0.0, i.accent)
+        .focus_ring(2.0, -2.0, i.accent)
         .w_full()
         .h(nav_target())
         .pl(NAV_ROW_PL)
@@ -978,8 +983,8 @@ fn initial_symbol(name: &str) -> String {
     format!("{c}.circle.fill")
 }
 
-/// A name with its unread count, as the menu says it: "Personal (25)".
-fn with_unread(name: &str, n: usize) -> String {
+/// A name with its number, as the menu says it: "Personal (25)".
+fn with_number(name: &str, n: usize) -> String {
     if n > 0 { format!("{name} ({})", crate::mail::dir::grouped(n)) } else { name.to_owned() }
 }
 
@@ -993,26 +998,26 @@ fn account_picker<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     }
     let i = theme::ink(k.dark);
     let many = dir.accounts.len() > 1;
-    let current = if many { dir.account_of(&mail.route().scope).map(|a| a.info.id.clone()) } else { Some(dir.accounts[0].info.id.clone()) };
+    let current = if many { mail.sidebar_account().map(str::to_owned) } else { Some(dir.accounts[0].info.id.clone()) };
     let name = current.as_deref().and_then(|id| dir.account(id)).map_or_else(|| "All accounts".to_owned(), |a| a.info.name.clone());
-    // The menu: All accounts, each account (its initial as an avatar, its unread, ⌥⌘1, ⌥⌘2…),
+    // The menu: All accounts, each account (its initial as an avatar, its inbox's number, ⌥⌘1, ⌥⌘2…),
     // then Add Account… and Manage Accounts….
     let mut items: Vec<(String, String, String, Option<char>)> = Vec::new();
     let mut scopes: Vec<(String, MailScope)> = Vec::new();
     for (n, scope, _, _) in crate::mail::commands::account_choices(mail) {
         let digit = char::from_digit(n as u32 + 1, 10).filter(|_| n < 9);
         let (id, title, symbol) = if n == 0 {
-            ("@all".to_owned(), with_unread("All accounts", dir.shown_unread(&MailScope::Inboxes)), "person.2.circle.fill".to_owned())
+            ("@all".to_owned(), with_number("All accounts", mail.inbox_number(&MailScope::Inboxes).0), "person.2.circle.fill".to_owned())
         } else {
             let a = &dir.accounts[n - 1];
-            (a.info.id.clone(), with_unread(&a.info.name, dir.shown_unread(&scope)), initial_symbol(&a.info.name))
+            (a.info.id.clone(), with_number(&a.info.name, mail.inbox_number(&scope).0), initial_symbol(&a.info.name))
         };
         scopes.push((id.clone(), scope));
         items.push((id, title, symbol, digit));
     }
     if !many {
         let a = &dir.accounts[0];
-        items.push((a.info.id.clone(), with_unread(&a.info.name, dir.shown_unread(&MailScope::Inboxes)), initial_symbol(&a.info.name), None));
+        items.push((a.info.id.clone(), with_number(&a.info.name, mail.inbox_number(&MailScope::Inboxes).0), initial_symbol(&a.info.name), None));
     }
     let selected = current.unwrap_or_else(|| "@all".to_owned());
     let b = row()
@@ -1020,7 +1025,7 @@ fn account_picker<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
         .role("button")
         .label(format!("Account: {name}"))
         .focusable(true)
-        .focus_ring(2.0, 0.0, i.accent)
+        .focus_ring(2.0, -2.0, i.accent)
         .w_full()
         .h(nav_target())
         .pl(NAV_ROW_PL)
@@ -1118,7 +1123,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
         }
         let inbox = e.scope == MailScope::Inboxes || e.role == Some(Role::Inbox);
         if inbox && inbox_row.is_none() {
-            inbox_row = Some(entry_row::<S>(k, mail, n, e, open, digit, ctrl_overlay, Some("Inbox"), Some((mail.needs_you_unread(), true))));
+            inbox_row = Some(entry_row::<S>(k, mail, n, e, open, digit, ctrl_overlay, Some("Inbox"), Some(mail.inbox_number(&e.scope))));
             continue;
         }
         let (rank, label_override) = mail_row_rank_and_label(e);
@@ -1141,7 +1146,8 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
             false,
             shortcut_map.get("nav-later").copied(),
             ctrl_overlay,
-            Some(Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())),
+            // Not "Remind me", which would set one on whichever email is under the cursor.
+            Some(Event::LaterIsEmpty),
         ));
         // Aplos sidebar buckets: Receipts & Records, Newsletters, Other (unread badge).
         for bucket in SidebarBucket::BUCKETS {
@@ -1162,7 +1168,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
             ));
         }
         // Mail section: All mail, Done (Archive), Drafts, Sent, (Scheduled), Starred, Spam, Trash.
-        let all_sc = all_mail_scope(mail);
+        let all_sc = all_mail_scope();
         body = body.child(el().key("nav-mail-gap").h(SECTION_GAP).a11y_hidden());
         body = body.child(place_row::<S>(
             k,
@@ -1203,7 +1209,8 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
         .active_descendant(match mail.overlay() { crate::mail::Overlay::Switcher { active } => format!("nav-{active}"), _ => String::new() })
         .focusable(true)
         .no_focus_ring();
-    let scroll = if keys { scroll.autofocus() } else { scroll };
+    // Docked, its rows take the keys themselves: the scroll round them isn't a stop of its own.
+    let scroll = if keys { scroll.autofocus() } else { scroll.tab_index(-1) };
     let scroll = scroll
         .w_full()
         .grow(1.0)
@@ -1402,6 +1409,11 @@ fn downloading_on_metered(mail: &Mail) -> bool {
 /// Said in the sidebar's foot and Settings while the disk is full.
 pub const DISK_FULL: &str = "The disk is full. Mail already here still reads; free some space to keep syncing.";
 
+/// How an account whose mail has stopped stands, in a word that always fits.
+fn stopped_word(mail: &Mail) -> &'static str {
+    if mail.directory().offline() { "Offline" } else { crate::words::NOT_UPDATING_SHORT }
+}
+
 fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, width: f32) -> El {
     let i = theme::ink(k.dark);
     let dir = mail.directory();
@@ -1437,11 +1449,16 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
     // No account yet: the foot is Settings alone (the one action is in the pane).
     if dir.none() {
         let settings = k.interactive(
-            nav_row(k, "nav-settings".into(), icon(&icons::SLIDERS, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
+            nav_row(k, "nav-settings".into(), icon(&icons::GEAR, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
                 .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
         );
         return col().key("nav-foot-all").w_full().child(foot.child(settings));
     }
+    // The account the line over the list has a Try again for.
+    let offered = mail.stopped_line().and_then(|l| match l.action {
+        crate::mail::stopped::StoppedAction::PutRight(crate::mail::UndoRef::Retry(id)) => Some(id),
+        _ => None,
+    });
     match dir.accounts.as_slice() {
         [a] if !dir.demo() => {
             let read_only = Rights::of(a).read_only();
@@ -1451,7 +1468,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             let (state, _) = crate::parts::accounts::state_words(mail, a, accounts);
             let needs = matches!(a.sync, inbox_api::SyncState::SignInNeeded | inbox_api::SyncState::Retry { cause: inbox_api::Fault::AuthRequired | inbox_api::Fault::Credentials | inbox_api::Fault::Certificate, .. });
             // Paused for the network: the line over the foot says it whole.
-            let quiet = !needs && (state == "Up to date" || state.starts_with("Up to date at") || state.starts_with("Last synced") || (a.inventory.paused.is_some() && state.starts_with("Paused")));
+            let quiet = !needs && (state == "Up to date" || state.starts_with("Up to date at") || (a.inventory.paused.is_some() && state.starts_with("Paused")));
             // The header repair, only when it's long and at work now (never its count).
             let repairing = quiet && crate::mail::dir::repairing(a, &dir.progress(&a.info.id), crate::compose::now_ms());
             let quiet = quiet && !repairing;
@@ -1459,44 +1476,28 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             // "a moment"), so the line says what's true, since when, with Try again (2N3).
             let trying = accounts.busy.contains(&a.info.id);
             let stuck = !needs && !trying && (state.starts_with("Couldn't sync") || state.starts_with("Offline") || matches!(a.sync, inbox_api::SyncState::Retry { cause, .. } if !matches!(cause, inbox_api::Fault::RateLimited(_))));
-            let since = a.last_synced_ms.or(dir.progress(&a.info.id).synced_ms).map(|ms| {
-                let c = mail.clock();
-                if c.start_of_day(ms) == c.start_of_day(crate::compose::now_ms()) { c.time(ms) } else { c.full_date(ms) }
-            });
+            // Offline there is nothing to try: it comes back with the connection.
+            // Nor a second Try again beside the one over the list.
+            let retry_now = stuck && !mail.away() && offered.as_deref() != Some(a.info.id.as_str());
             // One line in the room the foot has (the account's glyphs beside it), the longest
             // words that fit; the whole state stays in the line's tooltip. A download's count
             // alone may take two lines.
             // Two glyphs beside it either way: Try again or Add account, and Settings.
-            let room = width - 20.0 - 16.0 - 18.0 - 10.0 - 2.0 * SMALL + if stuck { 0.0 } else { 4.0 };
+            let room = width - 20.0 - 16.0 - 18.0 - 10.0 - 2.0 * SMALL + if retry_now { 0.0 } else { 4.0 };
             let fit = |words: &[String]| -> String {
                 words.iter().find(|w| rune::text::measure(w, &[], ty::META, None).0 <= room).or(words.last()).cloned().unwrap_or_default()
             };
             let short = if needs {
-                fit(&[state.clone(), "Sign-in needed".to_owned()])
+                let certificate = matches!(a.sync, inbox_api::SyncState::Retry { cause: inbox_api::Fault::Certificate, .. });
+                fit(&[state.clone(), if certificate { "Server not trusted" } else { "Sign-in needed" }.to_owned()])
             } else if repairing {
                 fit(&["Updating older mail".to_owned(), "Updating…".to_owned()])
             } else if trying && (state.starts_with("Couldn't sync") || state.starts_with("Offline") || matches!(a.sync, inbox_api::SyncState::Retry { .. })) {
                 "Trying…".to_owned()
             } else if stuck {
-                // Offline only when the Mac's network is gone; a server that refuses or doesn't
-                // answer is "Can't reach Gmail" (the engine's serverUnreachable, round 6).
-                let unreachable = a.trouble.is_some_and(|t| t.reason == Some("serverUnreachable"));
-                let server = crate::words::server_of(a);
-                let what = if unreachable {
-                    crate::words::fill("Can't reach {server}", &[("server", server)])
-                } else if state.starts_with("Offline") || a.trouble.is_some_and(|t| t.kind == inbox_api::TroubleKind::Offline) {
-                    "Offline".to_owned()
-                } else {
-                    "Not syncing".to_owned()
-                };
-                // The engine's trouble in the one set of words (words::trouble), the longest
-                // that fits, then shorter.
-                let mut words: Vec<String> = a.trouble.iter().map(|t| crate::words::trouble(t, mail.clock(), server)).collect();
-                words.extend(since.iter().map(|when| crate::words::fill("{what} since {when}", &[("what", &what), ("when", when)])));
-                words.push(what.clone());
-                // Two lines where it needs them (as a download's count has).
-                let two = |w: &String| rune::text::measure(w, &[], ty::META, None).0 <= room * 1.8;
-                words.iter().find(|w| two(w)).cloned().unwrap_or_else(|| what.clone())
+                // One short word, never cut: since when and why is said over the list, and by the
+                // line's own tooltip.
+                stopped_word(mail).to_owned()
             } else if state.starts_with("Syncing") {
                 "Syncing…".to_owned()
             } else if state.contains("downloading older mail") {
@@ -1521,14 +1522,19 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 state.clone()
             };
             let problem = needs;
+            let account_label = if quiet || short.is_empty() {
+                format!("{}{}, settings", a.info.name, if read_only { ", read-only" } else { "" })
+            } else {
+                format!("{}{}, {short}, settings", a.info.name, if read_only { ", read-only" } else { "" })
+            };
             let who = row()
                 .key("nav-account")
                 // The line's end gives up the room Add account and Settings take to stand apart.
                 .pr(4.0)
                 .role("button")
-                .label(format!("{}{}, settings", a.info.name, if read_only { ", read-only" } else { "" }))
+                .label(account_label)
                 .focusable(true)
-                .focus_ring(2.0, 0.0, i.accent)
+                .focus_ring(2.0, -2.0, i.accent)
                 .min_h(ROW)
                 .py(5.0)
                 .pl(10.0)
@@ -1546,10 +1552,14 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         .min_w(0.0)
                         .child(text(a.info.name.clone()).font(ty::NAV).color(i.text).truncate().a11y_hidden())
                         .children((!quiet).then(|| {
-                            let line = text(short.clone()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).help(if short == state { String::new() } else { state.clone() }).a11y_hidden();
+                            let line = text(short.clone()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).help(match crate::parts::accounts::trouble_words(mail, a) {
+                                Some((why, _)) if stuck => why,
+                                _ if short == state => String::new(),
+                                _ => state.clone(),
+                            }).a11y_hidden();
                             // Two lines when even the shortest form doesn't fit one (a narrow
                             // sidebar, big counts): never cut mid-number.
-                            if stuck || accounts.through.contains_key(&a.info.id) || rune::text::measure(&short, &[], ty::META, None).0 > room { line.wrap().max_lines(2) } else { line.truncate() }
+                            if accounts.through.contains_key(&a.info.id) || rune::text::measure(&short, &[], ty::META, None).0 > room { line.wrap().max_lines(2) } else { line.truncate() }
                         })),
                 );
             let _ = read_only;
@@ -1561,18 +1571,18 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 .help_above()
                 .shortcut_hint(settings_keys)
                 .focusable(true)
-                .focus_ring(2.0, 0.0, i.accent)
+                .focus_ring(2.0, -2.0, i.accent)
                 .size(theme::frame::target(), theme::frame::target())
                 .center()
                 .radius(8.0)
                 .hover(i.hover)
                 .press(i.pressed)
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-                .child(icon(&icons::SLIDERS, 16.0).color(i.muted).a11y_hidden())
+                .child(icon(&icons::GEAR, 16.0).color(i.muted).a11y_hidden())
                 .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
             foot = foot.child(who.on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)));
             // Can't sync: Try again, quietly, beside Settings (one line, not a row of its own).
-            if stuck {
+            if retry_now {
                 let id = a.info.id.clone();
                 let retry = row()
                     .key("nav-try-again")
@@ -1581,7 +1591,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                     .help("Try again")
                     .help_above()
                     .focusable(true)
-                    .focus_ring(2.0, 0.0, i.accent)
+                    .focus_ring(2.0, -2.0, i.accent)
                     .size(SMALL, ROW)
                     .center()
                     .radius(8.0)
@@ -1596,7 +1606,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             // Beside Try again the two glyphs sit closer, so the line keeps its words at the
             // narrowest sidebar.
             // Another account, from here as from Settings: a quiet + where there's room.
-            if !stuck {
+            if !retry_now {
                 let add = row()
                     .key("nav-add-account")
                     .role("button")
@@ -1604,7 +1614,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                     .help("Add account")
                     .help_above()
                     .focusable(true)
-                    .focus_ring(2.0, 0.0, i.accent)
+                    .focus_ring(2.0, -2.0, i.accent)
                     .size(SMALL, ROW)
                     .center()
                     .radius(8.0)
@@ -1618,16 +1628,20 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 foot = foot.child(add.mr(2.0)).gap(0.0);
             }
             foot = foot.child(if theme::frame::finger() { gear } else { gear.w(SMALL) });
-            if stuck {
+            if retry_now {
                 foot = foot.gap(0.0);
             }
             // What needs the person, with its action right there.
-            if needs && a.info.kind == "google" {
+            if needs && !matches!(a.sync, inbox_api::SyncState::Retry { cause: inbox_api::Fault::Certificate, .. }) {
                 let name = a.info.name.clone();
+                // Put right on the provider's site: the kept password is tried again.
+                let fine = crate::words::password_is_fine(a.trouble.as_ref());
+                let said = if fine { "Try again" } else { "Sign in again" };
+                let id = a.info.id.clone();
                 let act = row()
                     .key("nav-sign-in")
                     .role("button")
-                    .label("Sign in again")
+                    .label(said)
                     .focusable(true)
                     .focus_ring(2.0, 1.0, i.accent)
                     .h(30.0)
@@ -1637,14 +1651,14 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                     .craft_key(k.dark)
                     .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                     .cursor(rune::Cursor::Pointer)
-                    .child(text("Sign in again").font(weight(ty::UI, 560.0)).color(i.text).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(name.clone()), tx));
+                    .child(text(said).font(weight(ty::UI, 560.0)).color(i.text).a11y_hidden())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(if fine { crate::accounts::Action::Sync(id.clone()) } else { crate::accounts::Action::SignInAgain(name.clone()) }, tx));
                 return col().key("nav-foot-all").w_full().child(foot).child(row().w_full().px(20.0).pb(12.0).child(k.interactive(act)));
             }
         }
         _ => {
             let settings = k.interactive(
-                nav_row(k, "nav-settings".into(), icon(&icons::SLIDERS, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
+                nav_row(k, "nav-settings".into(), icon(&icons::GEAR, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
                     .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
             );
             // Another account, from the sidebar as from Settings (not for the demo, which has
@@ -1662,15 +1676,23 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             // with its action: Sign in again, or Try again (3W4).
             let mut lines = col().key("nav-foot-accounts").w_full().px(10.0).gap(2.0);
             let mut any = false;
-            for a in dir.accounts.iter().filter(|_| !dir.demo()) {
+            // The whole computer offline: one line for all of them, with nothing to press.
+            let away = mail.away_words().filter(|_| !dir.demo());
+            if let Some(words) = &away {
+                any = true;
+                lines = lines.child(row().key("nav-state-offline").w_full().min_h(30.0).px(10.0).center_y().role("status").label(words.clone()).child(text(words.clone()).font(ty::META).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden()));
+            }
+            for a in dir.accounts.iter().filter(|_| !dir.demo() && away.is_none()) {
                 use crate::mail::dir::Reach;
                 let reach = dir.reach(&a.info.id);
+                // Something to put right that signing in again doesn't: its button is only a sign,
+                // so the line says what.
+                let acts = a.trouble.as_ref().and_then(crate::words::acts_short);
                 let (short, problem) = match reach {
                     Reach::Ok => continue,
                     Reach::SignIn => ("Needs to be signed in again", true),
-                    Reach::Offline => ("Offline", false),
                     Reach::Paused => ("Paused", false),
-                    Reach::CantSync => ("Not syncing", false),
+                    Reach::Offline | Reach::CantSync => (stopped_word(mail), false),
                 };
                 // The engine's trouble in its one wording, with its time (111), else the short word.
                 let words_owned = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.to_owned());
@@ -1678,8 +1700,10 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 any = true;
                 let id = a.info.id.clone();
                 let name = a.info.name.clone();
-                let action: El = match reach {
-                    Reach::SignIn if a.info.kind == "google" => row()
+                let action: Option<El> = match reach {
+                    // The line over the list has it.
+                    Reach::Offline | Reach::CantSync | Reach::Paused if offered.as_ref() == Some(&id) => None,
+                    Reach::SignIn if !crate::words::password_is_fine(a.trouble.as_ref()) => Some(row()
                         .key(format!("nav-sign-in-{id}"))
                         .role("button")
                         .label(format!("Sign in to {name} again"))
@@ -1693,30 +1717,15 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                         .cursor(rune::Cursor::Pointer)
                         .child(text("Sign in again").font(weight(ty::META, 560.0)).color(i.text).a11y_hidden())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(id.clone()), tx)),
-                    Reach::SignIn => row()
-                        .key(format!("nav-sign-in-{id}"))
-                        .role("button")
-                        .label(format!("{name} needs its password again, in Settings"))
-                        .focusable(true)
-                        .focus_ring(2.0, 1.0, i.accent)
-                        .h(26.0)
-                        .px(10.0)
-                        .center_y()
-                        .radius(7.0)
-                        .craft_key(k.dark)
-                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                        .cursor(rune::Cursor::Pointer)
-                        .child(text("Settings").font(weight(ty::META, 560.0)).color(i.text).a11y_hidden())
-                        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
-                    _ => row()
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(id.clone()), tx))),
+                    _ => Some(row()
                         .key(format!("nav-retry-{id}"))
                         .role("button")
                         .label(format!("Try {name} again"))
                         .help("Try again")
                         .help_above()
                         .focusable(true)
-                        .focus_ring(2.0, 0.0, i.accent)
+                        .focus_ring(2.0, -2.0, i.accent)
                         .size(SMALL, 26.0)
                         .center()
                         .radius(7.0)
@@ -1724,7 +1733,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                         .cursor(rune::Cursor::Pointer)
                         .child(icon(&icons::RETRY, 14.0).color(i.muted).a11y_hidden())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::Sync(id.clone()), tx)),
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::Sync(id.clone()), tx))),
                 };
                 lines = lines.child(
                     row()
@@ -1737,13 +1746,13 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         // The button says what to do; the line names whose it is (and how it
                         // stands, where the action is a glyph).
                         .child({
-                            // A problem's line names the account alone: its tooltip says what's wrong.
-                            // Otherwise the line says it all, and the tooltip shows only what's cut.
-                            let line = text(if problem { a.info.name.clone() } else { format!("{} · {words}", a.info.name) }).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted });
-                            let line = if problem { line.help(words.to_owned()) } else { line.help_when_truncated(format!("{} · {words}", a.info.name)) };
-                            line.truncate().grow(1.0).shrink().min_w(0.0)
+                            // Beside Sign in again the line names the account alone. Otherwise a long
+                            // name gives way to how it stands, which is never cut. The tooltip says it all.
+                            let line = text(a.info.name.clone()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).truncate().shrink().min_w(0.0);
+                            let short = (!problem || acts.is_some()).then(|| text(format!(" · {short}")).key("nav-state-word").font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }));
+                            row().grow(1.0).min_w(0.0).shrink().center_y().help(words.to_owned()).child(line).children(short)
                         })
-                        .child(k.interactive(action)),
+                        .children(action.map(|b| k.interactive(b))),
                 );
             }
             if any {
@@ -1841,12 +1850,19 @@ pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
     let i = theme::ink(k.dark);
     let on = mail.sidebar_effectively_pinned()
         || (mail.sidebar_docked() && matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. }));
-    let words = if on { "Hide Sidebar" } else { "Show Sidebar" };
+    // A problem that lasts, while the sidebar that says it is hidden (docs/style.md, Notices).
+    let trouble = if on { None } else { crate::shell::places::lasting(mail) };
+    let words = match &trouble {
+        _ if on => "Hide Sidebar".to_owned(),
+        Some((why, _)) => format!("Show Sidebar · {why}"),
+        None => "Show Sidebar".to_owned(),
+    };
     let b = row()
         .key(crate::shell::zen::FOLDERS_KEY)
         .role("button")
-        .label(words)
-        .help(if theme::frame::touch() { String::new() } else { words.to_owned() })
+        .label(words.clone())
+        .help(if theme::frame::touch() { String::new() } else { words })
+        .shortcut_hint(crate::keys::label(&crate::mail::commands::SIDEBAR[0]))
         .size(theme::frame::target(), theme::frame::target())
         .center()
         .radius(8.0)
@@ -1858,6 +1874,7 @@ pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&icons::SIDEBAR, 17.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .children(trouble.map(|(_, needs)| crate::shell::places::trouble_dot(k, needs, theme::frame::target(), 17.0)))
         .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ToggleSidebar, tx));
     k.interactive(theme::craft::press(b))
 }
@@ -1962,7 +1979,7 @@ pub fn page_order(mail: &Mail) -> Vec<String> {
             continue;
         }
         let rank = match (e.role, e.glyph) {
-            (Some(Role::Archive), _) => 1u8,
+            (Some(Role::Archive | Role::All), _) => 1u8,
             (Some(Role::Drafts), _) => 2u8,
             (Some(Role::Sent), _) => 3u8,
             (_, Glyph::Scheduled) => 4u8,
@@ -2172,8 +2189,92 @@ pub(crate) mod tests {
         assert!(pos("place-@bucket:everything_else-") < pos("place-@live-"));
     }
 
+    /// A notice stands far from any account's name: what the person must do names its account,
+    /// also where there is only one.
+    #[test]
+    fn a_sign_in_that_is_needed_names_its_account() {
+        let mut page = full_directory();
+        page.accounts[0].sync = inbox_api::SyncState::SignInNeeded;
+        let said: Vec<String> = crate::shell::places::troubles(&mail_with(page)).into_iter().map(|t| t.words).collect();
+        assert_eq!(said, ["Can't sign in to Personal."]);
+    }
+
+    /// A folder the server won't open says so: empty, in its account's line, and nowhere else.
+    #[test]
+    fn a_folder_the_server_wont_open_says_so() {
+        let mut page = full_directory();
+        let clock = inbox_core::LocalClock::new(0, 0);
+        page.accounts[0].info.kind = "imap".into();
+        page.accounts[0].last_synced_ms = Some(1);
+        page.boxes[3].refused = true;
+        let (refused, fine) = (page.boxes[3].id.clone(), page.boxes[5].id.clone());
+        let mail = mail_with(page);
+        let note = |id: String| mail.directory().empty_note(&inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new(id)), &clock);
+        assert_eq!(note(refused).as_deref(), Some(crate::words::FOLDER_REFUSED));
+        assert_eq!(note(fine), None);
+        assert_eq!(mail.directory().refused("acct-1"), ["Archive"]);
+        assert_eq!(crate::words::folders_refused(&["Archive"]), "The server won't open “Archive”, so it isn't updating");
+        assert!(crate::shell::places::troubles(&mail).is_empty(), "the account itself is fine");
+    }
+
     pub(crate) fn mail_with_full_sidebar() -> Mail {
+        mail_with(full_directory())
+    }
+
+    /// With the sidebar hidden, mail that has stopped is still told: at once where only the person
+    /// can fix it, else once it has lasted; a try that failed a moment ago shows nothing.
+    #[test]
+    fn the_folders_glyph_points_to_a_lasting_problem() {
+        use inbox_api::{Trouble, TroubleKind};
+        // Two accounts, so that the words must say which.
+        let page = || {
+            let mut page = full_directory();
+            let mut work = page.accounts[0].clone();
+            work.info.id = "acct-2".into();
+            work.info.name = "Work".into();
+            page.accounts.push(work);
+            page
+        };
+        let told = |kind, minutes: i64, reason| {
+            let mut mail = mail_with(page());
+            let since_ms = mail.clock().now_ms - minutes * 60_000;
+            mail.show_trouble(Trouble { kind, since_ms, attempts: 1, next_attempt_ms: None, reason });
+            // (A scene's stays when the engine's next page arrives.)
+            let _ = mail.answer(crate::mail::Req::Directory, Ok(inbox_api::Answer::Directory(page())), 0.0);
+            crate::shell::places::lasting(&mail).map(|(words, needs)| {
+                // The tooltip and the spoken name say it: the dot's colour alone tells too little.
+                let says = if kind == TroubleKind::SignIn { "Can't sign in to Personal." } else { "Personal: Can't reach " };
+                assert!(words.starts_with(says), "{words}");
+                needs
+            })
+        };
+        assert_eq!(crate::shell::places::lasting(&mail_with_full_sidebar()), None);
+        assert_eq!(told(TroubleKind::SignIn, 0, None), Some(true));
+        assert_eq!(told(TroubleKind::Unavailable, 1, Some("serverUnreachable")), None);
+        assert_eq!(told(TroubleKind::Unavailable, 10, Some("serverUnreachable")), Some(false));
+    }
+
+    /// Someone whose account sends from either of two addresses.
+    pub(crate) fn mail_with_two_senders() -> Mail {
+        let mut dir = full_directory();
+        let a = &mut dir.accounts[0];
+        a.info.address = Some("jordan.ellis@postbox.example".into());
+        a.identities = serde_json::from_value(serde_json::json!([
+            { "address": "jordan.ellis@postbox.example", "name": "Jordan Ellis", "default": true, "verified": true, "signature_html": "", "signature": "" },
+            { "address": "jordan@wrenandfox.example", "name": "Jordan Ellis", "default": false, "verified": true, "signature_html": "", "signature": "" },
+        ]))
+        .expect("two addresses");
+        mail_with(dir)
+    }
+
+    pub(crate) fn mail_with(dir: inbox_api::DirectoryPage) -> Mail {
         let mut mail = Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+        mail.engine_ready();
+        let _ = mail.answer(crate::mail::Req::Directory, Ok(inbox_api::Answer::Directory(dir)), 0.0);
+        mail
+    }
+
+    pub(crate) fn full_directory() -> inbox_api::DirectoryPage {
         let mk_box = |id: &str, name: &str, role: &str| inbox_api::BoxInfo {
             account: "acct-1".into(),
             id: id.into(),
@@ -2185,6 +2286,7 @@ pub(crate) mod tests {
             depth: 0,
             hidden: false,
             backfill: inbox_api::BoxBackfill::Complete,
+            refused: false,
             assigned: false,
             suggested_role: None,
             color: None,
@@ -2202,13 +2304,14 @@ pub(crate) mod tests {
             depth: 0,
             hidden: false,
             backfill: inbox_api::BoxBackfill::Complete,
+            refused: false,
             assigned: false,
             suggested_role: None,
             color: None,
             provider: None,
             provider_unit: None,
         };
-        let dir = inbox_api::DirectoryPage {
+        inbox_api::DirectoryPage {
             repairing: false,
             network: inbox_api::NetworkPath::default(),
             download_anyway: false,
@@ -2279,13 +2382,108 @@ pub(crate) mod tests {
                 mk_unified("@trash", "Trash", "trash"),
             ],
             inbox: inbox_api::Count { total: 5, unread: 2 },
-            provider_inbox: None,
+            provider_inbox: None, needs_you: vec![],
             provider_starred: None,
             starred: inbox_api::Count { total: 0, unread: 0 },
+        }
+    }
+
+    #[test]
+    fn a_chosen_gmail_accounts_all_mail_box_is_its_done() {
+        // Two rows went to it, All mail and its own, both lit at once. The engine lists there what's
+        // out of the inbox, so it's the account's Done; All mail goes to everything.
+        let mut dir = full_directory();
+        dir.boxes.retain(|b| b.role != "archive");
+        let mut other = dir.accounts[0].clone();
+        other.info.id = "acct-2".into();
+        other.info.name = "Work".into();
+        dir.accounts.push(other);
+        let mut mail = mail_with(dir);
+        let all = MailScope::Mailbox(inbox_core::model::MailboxId::new("b-all".to_owned()));
+        let _ = mail.step(Event::SetScope(all.clone()), 1.0);
+        assert_ne!(all_mail_scope(), all);
+        let entries = mail.switcher_entries();
+        let rows: Vec<_> = visible(&mail).into_iter().filter(|&n| entries[n].scope == all).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(mail_row_rank_and_label(&entries[rows[0]]).1, Some("Done"));
+    }
+
+    #[test]
+    fn a_place_every_account_shares_keeps_the_chosen_account() {
+        // After All mail, Inbox went to every account's, and the one chosen had to be picked again.
+        let mut dir = full_directory();
+        let mut other = dir.accounts[0].clone();
+        other.info.id = "acct-2".into();
+        other.info.name = "Work".into();
+        dir.accounts.push(other);
+        let own = dir.boxes.iter().find(|b| b.role == "inbox").expect("the account has an inbox").id.clone();
+        let own = MailScope::Mailbox(inbox_core::model::MailboxId::new(own));
+        let mut mail = mail_with(dir);
+        let inbox = |mail: &Mail| mail.switcher_entries().into_iter().find(|e| e.scope == MailScope::Inboxes || e.role == Some(Role::Inbox)).expect("Inbox is a row").scope;
+        let shared: Vec<MailScope> = std::iter::once(all_mail_scope()).chain(SidebarBucket::BUCKETS.into_iter().map(dir::bucket_scope)).collect();
+
+        let mut now = 0.0;
+        let mut go = |mail: &mut Mail, scope: &MailScope| {
+            now += 1.0;
+            let _ = mail.step(Event::SetScope(scope.clone()), now);
         };
-        mail.engine_ready();
-        let _ = mail.answer(crate::mail::Req::Directory, Ok(inbox_api::Answer::Directory(dir)), 0.0);
-        mail
+        go(&mut mail, &own);
+        for place in &shared {
+            go(&mut mail, place);
+            assert_eq!(mail.sidebar_account(), Some("acct-1"), "{place:?}");
+            assert_eq!(inbox(&mail), own, "Inbox goes back to the chosen account from {place:?}");
+            assert!(mail.past_chosen_account(), "and the band says the list is every account's");
+        }
+
+        // All accounts, picked in the switcher, lets it go; the same places keep that too.
+        go(&mut mail, &MailScope::Inboxes);
+        for place in &shared {
+            go(&mut mail, place);
+            assert_eq!(mail.sidebar_account(), None, "{place:?}");
+            assert_eq!(inbox(&mail), MailScope::Inboxes);
+            assert!(!mail.past_chosen_account());
+        }
+    }
+
+    #[test]
+    fn drafting_is_offered_as_what_it_does() {
+        use crate::mail::commands::Command;
+        use inbox_core::Group;
+        let draft = Event::Write(crate::write::Act::Start);
+        let list = || vec![Command { group: Group::Conversation, label: crate::words::WRITE_DRAFT.to_owned(), event: draft.clone(), keys: vec![Hotkey::primary(Key::Char('j'))], chord: None, checked: None }];
+        let offered = |mail: &Mail, typed: bool| {
+            let mut c = list();
+            mail.offer_drafting(&mut c, typed);
+            c
+        };
+        let mut mail = mail_with_full_sidebar();
+        mail.ai.config = Some(inbox_api::AiConfigView::default());
+        // No AI: not in the list as it opens, and typed for, it says it sets one up.
+        assert!(offered(&mail, false).is_empty());
+        let found = offered(&mail, true);
+        assert_eq!((found[0].label.as_str(), &found[0].event), (crate::words::SET_UP_DRAFTS, &Event::OpenSettingsAt("ai-heading")));
+        assert!(found[0].keys.is_empty(), "its key does something else");
+        // OpenCode connected, with no key for any other AI: it drafts, so it's there by its name.
+        mail.set_opencode(inbox_api::OpenCode { on: true, model: None, models: Vec::new(), address: None, absent: false, problem: None, resumes_at_ms: None });
+        for typed in [false, true] {
+            assert_eq!(offered(&mail, typed), list());
+        }
+    }
+
+    #[test]
+    fn an_empty_later_touches_no_email() {
+        // It opened "Remind me" for the email under the cursor.
+        let mail = mail_with_full_sidebar();
+        let later = |mail: &Mail| shortcuts(mail).into_iter().find(|s| s.label == "Later").expect("Later is a row").event;
+        let expected = mail.reminders_scope().map_or(Event::LaterIsEmpty, Event::SetScope);
+        assert_eq!(later(&mail), expected);
+        let mut dir = full_directory();
+        dir.boxes.retain(|b| b.name != inbox_api::SNOOZE_LABEL);
+        let mut mail = mail_with(dir);
+        assert_eq!(later(&mail), Event::LaterIsEmpty);
+        let _ = mail.step(Event::LaterIsEmpty, 1.0);
+        assert!(*mail.overlay() == crate::mail::Overlay::None);
+        assert!(matches!(mail.notice(), crate::mail::Notice::Shown { text, .. } if text == crate::words::LATER_IS_EMPTY));
     }
 
     #[test]

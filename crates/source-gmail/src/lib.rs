@@ -644,6 +644,9 @@ fn query(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
 }
+/// What domain::google_results reads: Google's sealed copy of what it found, the handovers that say
+/// where the lines Google wrote end, and the lines of mail that was taken in elsewhere.
+const CONFIRMS: &[&str] = &["ARC-Authentication-Results", "Received", "X-Gmail-Fetch-Info"];
 fn headers(thread: bool) -> Vec<(String, String)> {
     let fields = if thread {
         "messages(id,threadId,historyId,labelIds,internalDate,sizeEstimate,snippet,payload(mimeType,filename,headers))"
@@ -673,11 +676,11 @@ fn headers(thread: bool) -> Vec<(String, String)> {
             "Auto-Submitted",
             "X-Auto-Response-Suppress",
             "Feedback-ID",
-            "Authentication-Results",
             "Content-Type",
             "Content-Disposition",
         ]
         .iter()
+        .chain(CONFIRMS)
         .map(|n| ("metadataHeaders".into(), n.to_string())),
     );
     q
@@ -2030,22 +2033,17 @@ impl Gmail {
     /// earlier messages waits one call, not one call each at Google's per-user pace. Each
     /// message as materialize_sized makes it; a message that can't be made this way (its own
     /// error) is the caller's to read alone. Over 24 MB: Limit (read them one by one).
-    /// A message's DKIM-Signature and Authentication-Results headers, in order (round 10:
-    /// RFC 8058's check before a one-click unsubscribe). One metadata get.
+    /// A message's DKIM-Signature headers, and what Google found of them (round 10: RFC 8058's
+    /// check before a one-click unsubscribe). One metadata get.
     pub async fn one_click_evidence(&self, entry: &str) -> Result<(Vec<String>, Vec<String>)> {
         self.verify_identity().await?;
         let id = valid(self.native(entry)?)?;
-        let q = query(&[("format", "metadata"), ("metadataHeaders", "DKIM-Signature"), ("metadataHeaders", "Authentication-Results"), ("fields", "payload/headers")]);
+        let mut q = query(&[("format", "metadata"), ("metadataHeaders", "DKIM-Signature"), ("metadataHeaders", "Delivered-To"), ("fields", "payload/headers")]);
+        q.extend(CONFIRMS.iter().map(|n| ("metadataHeaders".into(), n.to_string())));
         let v: serde_json::Value = crate::http::demand_read(true, self.api.get(&format!("messages/{id}"), &q, 5, 256 * 1024)).await?;
-        let (mut sigs, mut results) = (vec![], vec![]);
-        for h in v["payload"]["headers"].as_array().into_iter().flatten() {
-            let (Some(n), Some(val)) = (h["name"].as_str(), h["value"].as_str()) else { continue };
-            if n.eq_ignore_ascii_case("DKIM-Signature") {
-                sigs.push(val.to_owned());
-            } else if n.eq_ignore_ascii_case("Authentication-Results") {
-                results.push(val.to_owned());
-            }
-        }
+        let fields: Vec<(String, String)> = v["payload"]["headers"].as_array().into_iter().flatten().filter_map(|h| Some((h["name"].as_str()?.to_owned(), h["value"].as_str()?.to_owned()))).collect();
+        let results = s::domain::google_results(&fields).map(str::to_owned).into_iter().collect();
+        let sigs = fields.into_iter().filter(|(n, _)| n.eq_ignore_ascii_case("DKIM-Signature")).map(|(_, v)| v).collect();
         Ok((sigs, results))
     }
     /// Round 12 (delivery and identities checks): these messages, and every message carrying
@@ -2353,15 +2351,12 @@ impl s::Source for Gmail {
             // draft's own thread once that draft is replaced or gone) is dropped and the save goes
             // again; a draft that went with the refused update is made anew. The draft is then
             // its own message, never lost.
-            // A previous copy that is gone (deleted elsewhere, then "Keep it") is made anew.
-            match self.save_draft_once(raw, thread, previous).await {
-                Err(e) if thread.is_some() && invalid_argument(&e) => match self.save_draft_once(raw, None, previous).await {
-                    Err(e) if previous.is_some() && e.not_found() => self.save_draft_once(raw, None, None).await,
-                    r => r,
-                },
-                Err(e) if previous.is_some() && e.not_found() => self.save_draft_once(raw, thread, None).await,
+            let saved = match self.save_draft_once(raw, thread, previous).await {
+                Err(e) if thread.is_some() && invalid_argument(&e) => self.save_draft_once(raw, None, previous).await,
                 r => r,
-            }
+            };
+            // A previous copy that is gone was sent or deleted elsewhere: the caller finds out which.
+            saved.map_err(|e| if previous.is_some() && e.not_found() { Error::Gone } else { e })
         })
     }
     fn check_draft<'a>(&'a self, copy: &'a s::DraftCopy, mid: &'a str, marker: Option<&'a str>) -> s::Call<'a, s::DraftCheck> {
@@ -2428,8 +2423,7 @@ impl s::Source for Gmail {
             let (sigs, results) = self.one_click_evidence(entry).await?;
             let sigs: Vec<&str> = sigs.iter().map(String::as_str).collect();
             let results: Vec<&str> = results.iter().map(String::as_str).collect();
-            // Gmail writes its own at the top as mx.google.com.
-            Ok(s::domain::one_click_signed(&sigs, &results, |id| id == "mx.google.com"))
+            Ok(s::domain::one_click_signed(&sigs, &results, |id| id == s::domain::GOOGLE))
         })
     }
     fn sent_elsewhere<'a>(&'a self, entries: &'a [String], mids: &'a [String], looks: &'a [s::SentLook], _sent: &'a str) -> s::Call<'a, Option<(String, bool)>> {

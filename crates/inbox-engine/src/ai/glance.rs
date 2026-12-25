@@ -259,16 +259,82 @@ pub fn read_for_triage(s: &Source<'_>) -> Option<(Glance, bool)> {
     if let Some(code) = code(s.subject, s.text) {
         return Some((Glance::Code(Code { code }), false));
     }
-    if let Some(package) = ld.package {
+    // A parcel whose state nothing says isn't told as one: a row could only guess "Shipped".
+    let told = |p: &Package| p.stage.is_some() || p.arrives.is_some();
+    if let Some(package) = ld.package.filter(told) {
         return Some((Glance::Package(package), true));
     }
     if let Some(total) = ld.total {
         return Some((Glance::Total(total), true));
     }
-    if let Some(package) = text_package(s, &ld.tracks) {
+    if let Some(package) = text_package(s, &ld.tracks).filter(told) {
         return Some((Glance::Package(package), false));
     }
     text_total(s).map(|t| (Glance::Total(t), false))
+}
+
+/// The card over a message: its one fact (`read_for_triage`), where the app may say it unasked. Not
+/// everything that can be read is for saying: `known` is whether the person has written to the sender
+/// or had their mail before. Receipts and a search read on; this is what stands over the mail.
+pub fn card(s: &Source<'_>, known: bool) -> Option<(Glance, bool)> {
+    read_for_triage(s).filter(|(g, _)| may_say(s, g, known))
+}
+
+/// Whether a fact may stand over its mail in large type.
+///
+/// - Nothing over a mail about something hard (`inbox_core::tender`), an urn on its way or a night
+///   in intensive care, but the code somebody just asked for to sign in.
+/// - No bill that is paid by itself (AutoPay): it would have somebody pay it again.
+/// - No amount from somebody the person never dealt with who isn't shown to be who they say, or on
+///   mail that has them ring a number to undo a charge: it makes an invented bill look real.
+pub fn may_say(s: &Source<'_>, g: &Glance, known: bool) -> bool {
+    let low = cut(s.text, TEXT_MAX).to_ascii_lowercase();
+    let hard = || inbox_core::tender::tender([s.subject, cut(s.text, TEXT_MAX)]);
+    match g {
+        Glance::Code(_) => {
+            let asked = ["sign in", "sign-in", "signing in", "log in", "login", "logging in", "verification", "one-time", "one time", "passcode", "security code"];
+            asked.iter().any(|w| low.contains(w) || s.subject.to_ascii_lowercase().contains(w)) || !hard()
+        }
+        Glance::Total(t) => (known || sender_authenticated(s)) && !undone_by_phone(&low) && !(t.kind == TotalKind::Invoice && super::owed::pays_itself(s.text)) && !hard(),
+        _ => !hard(),
+    }
+}
+
+/// What the app keeps quiet about a mail, everywhere: on the card, the row, in the short sentence and
+/// the summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hush {
+    pub amount: bool,
+    pub date: bool,
+}
+
+/// What is not to be said of a mail, whatever can be read in it. `posing`: it
+/// has a warning over it, as mail from somebody it isn't. Not said to be who they are by anybody, a
+/// sender gets no card and no Pay button, and a sentence may still repeat what their mail asks for.
+pub fn hush(s: &Source<'_>, posing: bool) -> Hush {
+    let text = cut(s.text, TEXT_MAX);
+    let low = text.to_ascii_lowercase();
+    let all = posing || undone_by_phone(&low) || inbox_core::tender::tender([s.subject, text]);
+    Hush { amount: all || super::owed::pays_itself(text), date: all }
+}
+
+/// Mail that says a charge was made and has the reader ring a number if it wasn't them: how an
+/// invented bill works.
+pub fn undone_by_phone(low: &str) -> bool {
+    const DENY: &[&str] = &[
+        "did not authorize", "didn't authorize", "did not authorise", "didn't authorise", "not authorized by you", "did not make this", "didn't make this", "did not place this", "didn't place this", "did not order", "didn't order", "did not request this", "didn't request this", "do not recognize this", "don't recognize this", "do not recognise this", "don't recognise this", "claim refund", "claim a refund", "cancel this order",
+        "cancel the order", "cancel your subscription", "dispute this charge",
+    ];
+    let low = low.replace('\u{2019}', "'");
+    DENY.iter().flat_map(|w| low.match_indices(w)).any(|(at, _)| {
+        let near = &low[bound(&low, at.saturating_sub(200))..bound(&low, (at + 300).min(low.len()))];
+        ["call", "phone", "dial", "ring", "toll-free", "toll free", "helpline"].iter().any(|w| has_word(near, w)) && phone_in(near)
+    })
+}
+
+/// Whether a telephone number is written here: seven digits or more in one run, with its signs.
+fn phone_in(s: &str) -> bool {
+    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '(' | ')' | '+'))).any(|run| run.chars().filter(char::is_ascii_digit).count() >= 7)
 }
 
 /// The message's one fact, or None. Priority when several are found: a marked-up flight or
@@ -298,7 +364,8 @@ pub fn read(s: &Source<'_>) -> Option<Glance> {
 }
 
 /// A sign-in code alone, from a subject and a text (or a list row's preview): the same rule
-/// `read` uses for `Glance::Code`.
+/// `read` uses for `Glance::Code`. Only one the mail itself calls a code, and only where nothing else
+/// in it could be the one: a wrong code with Copy beside it is worse than none.
 pub fn code(subject: &str, text: &str) -> Option<String> {
     let subj = subject.to_ascii_lowercase();
     if VETO.iter().any(|word| has_word(&subj, word)) {
@@ -306,11 +373,39 @@ pub fn code(subject: &str, text: &str) -> Option<String> {
     }
     // "Confirmation code" is a sign-in code only where the subject itself is about a code.
     let confirmation = has_word(&subj, "code");
-    if let Some(found) = code_in(subject, &subj, confirmation) {
-        return Some(found);
+    let text = &cut(text, TEXT_MAX).replace("\r\n", "\n");
+    let low = text.to_ascii_lowercase();
+    let mut found = codes_in(subject, &subj, confirmation);
+    found.extend(codes_in(text, &low, confirmation));
+    // Those that stand right after the word for a code count before one merely near it.
+    // For a meeting or a locker: needed on its day, where a sign-in code is over in minutes.
+    if elsewhere(&subj) || elsewhere(&low) {
+        let signs = |t: &str| ["sign in", "sign-in", "signing in", "log in", "log-in", "login", "logging in", "verification", "verify", "authentication"].iter().any(|w| has_word(t, w));
+        if !signs(&subj) && !signs(&low) {
+            return None;
+        }
     }
-    let text = cut(text, TEXT_MAX);
-    code_in(text, &text.to_ascii_lowercase(), confirmation)
+    let near = !found.iter().any(|f| f.right_after);
+    let mut one: Option<String> = None;
+    for f in found.into_iter().filter(|f| near || f.right_after) {
+        match &one {
+            Some(o) if *o != f.code => return None,
+            _ => one = Some(f.code),
+        }
+    }
+    // "WOOLLY25", with 25% off: a shop's, to spend, not to sign in with.
+    one.filter(|c| !(c.contains(|c: char| c.is_ascii_alphabetic()) && ["% off", "discount", "checkout", "off your"].iter().any(|w| low.contains(w) || subj.contains(w))))
+}
+
+/// Whether the mail is about joining a meeting, or fetching something from a locker or a door.
+fn elsewhere(low: &str) -> bool {
+    ["meeting id", "join the meeting", "join meeting", "scheduled meeting", "locker", "parcel locker", "pick-up code", "pickup code", "collect by", "door code", "gate code", "keypad", "gift card"].iter().any(|w| has_word(low, w))
+}
+
+/// A code found in a mail, and whether it stands right after the word for one ("Your code is 482913").
+struct Found {
+    code: String,
+    right_after: bool,
 }
 
 /// The part of a domain someone registers: "mail.paypal.co.uk" -> "paypal.co.uk", lower case.
@@ -373,7 +468,7 @@ const GATE: &[&str] = &["order", "package", "parcel", "shipment", "delivery", "i
 /// A package's stage, the strongest reading first: a problem, a delivery, today, on its way, or
 /// not with the carrier yet.
 const STAGES: &[(&[&str], Stage)] = &[
-    (&["delivery exception", "delivery attempt", "attempted delivery", "couldn't deliver", "could not deliver", "unable to deliver", "delivery failed", "returned to sender"], Stage::Problem),
+    (&["delivery exception", "delivery attempt", "attempted delivery", "couldn't deliver", "could not deliver", "unable to deliver", "delivery failed", "returned to sender", "could not be delivered", "couldn't be delivered", "cannot be delivered", "can't be delivered", "not be delivered", "failed delivery", "missed delivery", "missed your delivery", "tried to deliver", "nobody was home", "no one was home", "nobody was in", "sorry we missed you"], Stage::Problem),
     (&["was delivered", "has been delivered", "have been delivered", "been delivered", "has delivered", "was left", "has arrived", "have arrived"], Stage::Delivered),
     (&["out for delivery", "arriving today", "arrives today", "will arrive today"], Stage::OutForDelivery),
     (&["has shipped", "have shipped", "shipped:", "is on its way", "are on their way", "on the way", "in transit", "has been dispatched", "has been shipped"], Stage::Shipped),
@@ -455,7 +550,7 @@ fn clean(s: &str, max: usize) -> Option<String> {
 }
 
 /// Whether needle, at, is a word in hay (both as written).
-fn word_at(hay: &str, at: usize, len: usize) -> bool {
+pub(super) fn word_at(hay: &str, at: usize, len: usize) -> bool {
     let before = hay[..at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
     let after = hay[at + len..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric());
     before && after
@@ -483,23 +578,87 @@ fn head(subject: &str, text: &str) -> String {
     out
 }
 
-/// The first sign-in code in orig, its lower-cased copy low (the same offsets) held for matching.
-fn code_in(orig: &str, low: &str, confirmation: bool) -> Option<String> {
+/// The sign-in codes in orig, its lower-cased copy low (the same offsets) held for matching.
+fn codes_in(orig: &str, low: &str, confirmation: bool) -> Vec<Found> {
+    let mut out = Vec::new();
     for (start, end) in phrase_hits(low, confirmation) {
-        if promo_before(low, start) {
+        if promo_before(low, start) || bank_before(low, start) || place_before(low, start) {
             continue;
         }
         let stop = low[end..].find("\n\n").map_or(low.len(), |i| end + i);
-        if let Some(found) = scan(orig, low, end..bound(orig, (end + AFTER).min(stop))) {
-            return Some(found);
+        let after = end..bound(orig, (end + AFTER).min(stop));
+        if unreadable_after(orig, after.clone()) {
+            continue;
+        }
+        if let Some((at, code)) = scan(orig, low, after) {
+            out.push(Found { code, right_after: leads_to(&low[end..at]) });
+            continue;
+        }
+        // "Here's your code:", an empty line, and the code on a line of its own.
+        if let Some(code) = alone_below(orig, low, stop) {
+            out.push(Found { code, right_after: true });
+            continue;
         }
         let line = low[..start].rfind('\n').map_or(0, |i| i + 1);
         let from = bound(orig, start.saturating_sub(BEFORE)).max(line);
-        if let Some(found) = scan_last(orig, low, from..start) {
-            return Some(found);
+        if let Some(code) = scan_last(orig, low, from..start) {
+            out.push(Found { code, right_after: false });
         }
     }
-    None
+    out
+}
+
+/// Whether the words between the word for a code and a number say the number is it: none, "is", or a
+/// colon at their end, in the one sentence ("OTP to log in to the portal is 027713").
+fn leads_to(between: &str) -> bool {
+    let mut said = between.trim_end();
+    // Marks and tags around the number itself.
+    loop {
+        let cut = said.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '*' | '-' | '\u{2013}' | '\u{2014}'));
+        let cut = if cut.ends_with('>') { cut.rfind('<').map_or(cut, |i| &cut[..i]) } else { cut };
+        if cut.len() == said.len() {
+            break;
+        }
+        said = cut;
+    }
+    if said.contains(". ") || said.contains(".\n") {
+        return false;
+    }
+    said.is_empty() || said.ends_with(':') || said.split_whitespace().next_back().is_some_and(|w| matches!(w, "is" | "ist" | "lautet" | "es" | "est"))
+}
+
+/// The code on the next line with anything on it below a place, where that line has nothing else.
+fn alone_below(orig: &str, low: &str, from: usize) -> Option<String> {
+    let rest = &orig[from..];
+    let at = from + rest.find(|c: char| !c.is_whitespace())?;
+    let line = orig[at..].lines().next()?.trim_end();
+    let (start, end, code) = token_at(orig, at, true)?;
+    (end == at + line.len() && code_ok(orig, low, start, end)).then_some(code)
+}
+
+/// Whether what the mail gives as its code, right after the word on the same line, is one this can't
+/// read ("Card code: CKGF-88TL-QM20-4VXE"): the next number along, a PIN, isn't it.
+fn unreadable_after(orig: &str, range: Range<usize>) -> bool {
+    let line = orig[range].split('\n').next().unwrap_or("");
+    let Some(value) = line.trim_start().strip_prefix(':').or_else(|| line.trim_start().strip_prefix("is ")).map(str::trim_start) else { return false };
+    let word = value.split_whitespace().next().unwrap_or("");
+    word.contains(|c: char| c.is_ascii_digit()) && word.contains(|c: char| c.is_ascii_uppercase()) && token_at(value, 0, true).is_none_or(|(_, end, _)| !stands(value, 0, end))
+}
+
+/// What a number is when the word before it says so: a case's, an order's, an account's, never a code.
+#[rustfmt::skip]
+const NUMBERED: &[&str] = &[
+    "case", "order", "account", "acct", "claim", "ref", "reference", "booking", "reservation", "invoice", "ticket", "policy", "customer", "member", "membership", "patient", "claimant", "id", "no", "nr", "number", "phone", "call", "tel", "telephone", "fax", "ext", "extension", "room", "flat", "unit", "suite", "locker", "door", "card", "pin", "zip", "postcode",
+    "tracking", "parcel", "serial", "meeting", "old", "previous", "zaaknummer", "aktenzeichen", "kundennummer", "bestellnummer",
+];
+
+/// Whether the number at a place is named as something else, or is one to ring.
+fn named_otherwise(low: &str, start: usize) -> bool {
+    let word = low[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let before = low[..word].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    let last = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+    let sentence = low[..start].rfind(['\n', '.', '!', '?', ';']).map_or(0, |i| i + 1);
+    NUMBERED.contains(&last) || ["call", "phone", "ring", "dial", "tel", "telephone", "fax"].iter().any(|w| has_word(&low[sentence..start], w))
 }
 
 /// Where a code phrase is written in low, in the order it's written.
@@ -530,6 +689,36 @@ fn phrase_hits(low: &str, confirmation: bool) -> Vec<(usize, usize)> {
     hits
 }
 
+/// Whether it's a bank's own code ("Sort code: 20-45-18"): the number by it is an account's. A bank
+/// sends sign-in codes too ("Your First Union Bank code: 482913"), so its name before the word says
+/// so only with an account's number near.
+fn bank_before(low: &str, at: usize) -> bool {
+    let before = low[..at].trim_end();
+    let ends = |all: &[&str]| all.iter().any(|w| before.ends_with(w) && word_at(low, before.len() - w.len(), w.len()));
+    ends(&["sort", "swift", "bic", "routing"]) || ends(&["bank", "branch"]) && account_near(low, at)
+}
+
+/// Whether it opens a door or a locker ("Your pick-up code is 9031"): kept for the day it's needed,
+/// where a sign-in code is over in minutes.
+fn place_before(low: &str, at: usize) -> bool {
+    let before = low[..at].trim_end();
+    ["pick-up", "pickup", "pick up", "collection", "locker", "parcel", "door", "gate", "entry", "entrance", "building", "key box", "lockbox", "alarm", "redemption", "ticket", "booking", "company", "card", "country", "area", "postal", "zip", "error", "product", "project", "cost", "dress", "qr", "bar", "tax", "vat", "source"].iter().any(|w| before.ends_with(w) && word_at(low, before.len() - w.len(), w.len()))
+}
+
+/// Whether an account's number is given within a few lines of a place in low: a word for one, and
+/// five digits or more right after it.
+fn account_near(low: &str, at: usize) -> bool {
+    const NEAR: usize = 160;
+    let near = &low[bound(low, at.saturating_sub(NEAR))..bound(low, (at + NEAR).min(low.len()))];
+    ["account", "acct", "a/c", "iban", "konto"].iter().any(|w| {
+        near.match_indices(w).any(|(i, _)| {
+            let after = &near[i + w.len()..];
+            let from = after.find(|c: char| c.is_ascii_digit()).filter(|n| *n <= 12);
+            from.is_some_and(|n| after[n..].chars().take_while(|c| c.is_ascii_digit() || matches!(c, ' ' | '-')).filter(char::is_ascii_digit).count() >= 5)
+        })
+    })
+}
+
 /// Whether a discount word ends within 14 bytes before a phrase ("Promo code:", "Use code:").
 fn promo_before(low: &str, at: usize) -> bool {
     let earliest = at.saturating_sub(14);
@@ -552,7 +741,7 @@ fn code_ok(s: &str, low: &str, start: usize, end: usize) -> bool {
     if low[word..start].contains("http") {
         return false;
     }
-    if digits_near(s, start, end) >= 9 {
+    if digits_near(s, start, end) >= 9 || named_otherwise(low, start) {
         return false;
     }
     if end - start == 4 && s[start..end].bytes().all(|c| c.is_ascii_digit()) {
@@ -607,13 +796,13 @@ fn month_near(low: &str, start: usize, end: usize) -> bool {
 }
 
 /// The first code in a range of orig, left to right.
-fn scan(orig: &str, low: &str, range: Range<usize>) -> Option<String> {
+fn scan(orig: &str, low: &str, range: Range<usize>) -> Option<(usize, String)> {
     let mut i = range.start;
     while i < range.end {
         if let Some((start, end, code)) = token_at(orig, i, true)
             && code_ok(orig, low, start, end)
         {
-            return Some(code);
+            return Some((start, code));
         }
         i += orig[i..].chars().next().map_or(1, char::len_utf8);
     }
@@ -729,7 +918,7 @@ fn text_package(s: &Source<'_>, tracks: &[String]) -> Option<Package> {
 /// before "out for delivery" before "shipped" before "label created".
 fn stage_of(subject: &str, text: &str) -> Option<Stage> {
     for (phrases, stage) in STAGES {
-        if phrases.iter().any(|p| subject.contains(p) || text.contains(p)) {
+        if phrases.iter().any(|p| happened(subject, p) || happened(text, p)) {
             return Some(*stage);
         }
         // "Delivered:" counts only at the very start of the subject.
@@ -738,6 +927,15 @@ fn stage_of(subject: &str, text: &str) -> Option<Stage> {
         }
     }
     None
+}
+
+/// Whether a text says a thing has happened, not what would follow if it had ("you can cancel until
+/// the parcel is out for delivery", "we'll write when it has shipped").
+fn happened(low: &str, phrase: &str) -> bool {
+    low.match_indices(phrase).any(|(at, _)| {
+        let from = low[..at].rfind(['.', '!', '?', '\n', ';', ',']).map_or(0, |i| i + 1).max(bound(low, at.saturating_sub(48)));
+        !["until", "once", "when", "before", "if", "unless", "after", "as soon as"].iter().any(|w| has_word(&low[from..at], w))
+    })
 }
 
 /// The tracking number written after a tracking phrase, or a UPS number anywhere.
@@ -1054,13 +1252,45 @@ fn decode(s: &str) -> String {
     out
 }
 
+/// A mail's text up to the older mail under it.
+pub fn before_quote(text: &str) -> &str {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let low = line.trim().to_lowercase();
+        let next = text[at + line.len()..].lines().next().unwrap_or_default().trim().to_lowercase();
+        if low.starts_with("on ") && low.ends_with("wrote:")
+            || ["schrieb:", "a écrit :", "a écrit\u{a0}:", "a écrit:", "escribió:", "schreef:", "ha scritto:"].iter().any(|w| low.ends_with(w))
+            || low.starts_with("---------- forwarded message")
+            || low.starts_with("-----original message-----")
+            || low.starts_with("from: ") && (next.starts_with("sent: ") || next.starts_with("date: "))
+        {
+            return &text[..at];
+        }
+        at += line.len();
+    }
+    text
+}
+
+/// What a mail asks for itself: not what an older one, quoted under it, asked for then. (A forwarded
+/// bill is a bill.)
+fn own_words(s: &Source<'_>) -> String {
+    let subject = s.subject.trim_start().to_ascii_lowercase();
+    let own: String = if ["fwd:", "fw:"].iter().any(|p| subject.starts_with(p)) { String::new() } else { before_quote(s.text).split_inclusive('\n').filter(|l| !l.trim_start().starts_with('>')).collect() };
+    if own.trim().is_empty() { cut(s.text, TEXT_MAX).to_owned() } else { cut(&own, TEXT_MAX).to_owned() }
+}
+
 /// What a receipt, an invoice or a refund comes to, read from the words.
 fn text_total(s: &Source<'_>) -> Option<Total> {
     let kind = total_kind(s)?;
     let text = cut(s.text, TEXT_MAX);
     let low = text.to_ascii_lowercase();
-    let amount = total_amount(text, &low)?;
-    let due = if kind == TotalKind::Invoice { due_date(s, text) } else { None };
+    // One amount for the card, Pay and the row, or none: never the first with "total" by it.
+    let amount = match kind {
+        TotalKind::Invoice => super::owed::to_pay(s.subject, &own_words(s))?,
+        TotalKind::Receipt => total_amount(text, &low, false).filter(|paid| !super::owed::asks_for_more(s.subject, text, paid))?,
+        TotalKind::Refund => total_amount(text, &low, true)?,
+    };
+    let due = if kind == TotalKind::Invoice { due_date(s, &own_words(s)) } else { None };
     let head = head(s.subject, text);
     let reference = reference_in(s.subject, &s.subject.to_ascii_lowercase()).or_else(|| reference_in(&head, &head.to_ascii_lowercase()));
     Some(Total { kind, amount, due, reference })
@@ -1073,8 +1303,22 @@ fn total_kind(s: &Source<'_>) -> Option<TotalKind> {
     if ["refund", "refunded"].iter().any(|word| has_word(&subject, word)) {
         return Some(TotalKind::Refund);
     }
-    if ["invoice", "bill", "statement", "payment due", "amount due", "balance due"].iter().any(|word| has_word(&subject, word)) || matches!(local.as_str(), "billing" | "invoice" | "invoices") {
-        return Some(TotalKind::Invoice);
+    // What the mail says of itself comes before the name of the mailbox it was sent from: shops
+    // confirm orders and send receipts from billing@ too.
+    let settled = {
+        let low = cut(s.text, TEXT_MAX).to_ascii_lowercase();
+        let paid = ["payment received", "paid in full", "thank you for your payment", "thanks for your payment", "has been paid", "you paid", "total paid", "paid with", "paid by"].iter().any(|word| has_word(&low, word));
+        paid && !["amount due", "balance due", "payment due", "please pay", "unpaid", "overdue"].iter().any(|word| has_word(&low, word))
+    };
+    let owes = ["payment due", "amount due", "balance due"].iter().any(|word| has_word(&subject, word));
+    if !owes && ["receipt", "order confirmed", "payment received", "payment confirmation", "you paid", "paid"].iter().any(|word| has_word(&subject, word)) {
+        return Some(TotalKind::Receipt);
+    }
+    if !owes && has_word(&subject, "order") && has_word(&subject, "confirmed") {
+        return Some(TotalKind::Receipt);
+    }
+    if owes || ["invoice", "bill", "statement"].iter().any(|word| has_word(&subject, word)) || matches!(local.as_str(), "billing" | "invoice" | "invoices") {
+        return Some(if settled && !owes { TotalKind::Receipt } else { TotalKind::Invoice });
     }
     if ["receipt", "order", "purchase", "payment received", "payment confirmation", "you paid", "paid"].iter().any(|word| has_word(&subject, word))
         || matches!(local.as_str(), "receipts" | "receipt" | "orders" | "payments")
@@ -1084,11 +1328,13 @@ fn total_kind(s: &Source<'_>) -> Option<TotalKind> {
     None
 }
 
-/// The amount after the strongest total phrase that has one, the last such written.
-fn total_amount(text: &str, low: &str) -> Option<String> {
+/// The amount after the strongest total phrase that has one, where all such name the same.
+/// `back`: the mail is about a refund, else what one would come to isn't the total.
+fn total_amount(text: &str, low: &str, back: bool) -> Option<String> {
     for group in TOTALS {
         let mut best: Option<(usize, String)> = None;
-        for phrase in *group {
+        let mut several = false;
+        for phrase in group.iter().filter(|p| back || !p.starts_with("refund")) {
             let mut from = 0;
             while let Some(at) = low[from..].find(phrase) {
                 let at = from + at;
@@ -1100,15 +1346,16 @@ fn total_amount(text: &str, low: &str) -> Option<String> {
                 if *phrase == "total" && (low[..at].ends_with("sub") || low[..at].ends_with("sub-")) {
                     continue;
                 }
-                if let Some(amount) = money_after(text, low, at + phrase.len())
-                    && best.as_ref().is_none_or(|(last, _)| at > *last)
-                {
-                    best = Some((at, amount));
+                if let Some(amount) = money_after(text, low, at + phrase.len()) {
+                    several |= best.as_ref().is_some_and(|(_, other)| *other != amount);
+                    if best.as_ref().is_none_or(|(last, _)| at > *last) {
+                        best = Some((at, amount));
+                    }
                 }
             }
         }
         if let Some((_, amount)) = best {
-            return Some(amount);
+            return (!several).then_some(amount);
         }
     }
     None
@@ -1151,7 +1398,7 @@ fn money_in(s: &str, low: &str, from: usize, to: usize) -> Option<String> {
 /// The money token written at a position: its end, and the amount when what stands there is one.
 /// A number with no currency sign or code is a quantity, not an amount, and one out of range
 /// isn't either: both still end where they end, so the text after them is read next.
-fn money_at(s: &str, low: &str, at: usize) -> Option<(usize, Option<String>)> {
+pub(super) fn money_at(s: &str, low: &str, at: usize) -> Option<(usize, Option<String>)> {
     if s[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
@@ -1257,7 +1504,7 @@ fn worth(value: f64) -> bool {
 /// A number as a total is written: digits with thousands groups of exactly three and a fraction
 /// of exactly two digits, which must stand clear of any other digit or letter. Returns its end
 /// and its value.
-fn number_at(s: &str, at: usize) -> Option<(usize, f64)> {
+pub(super) fn number_at(s: &str, at: usize) -> Option<(usize, f64)> {
     let b = s.as_bytes();
     if !b.get(at).is_some_and(u8::is_ascii_digit) {
         return None;
@@ -1312,7 +1559,7 @@ fn number_at(s: &str, at: usize) -> Option<(usize, f64)> {
 }
 
 /// The spaces after a position.
-fn skip_spaces(s: &str, at: usize) -> usize {
+pub(super) fn skip_spaces(s: &str, at: usize) -> usize {
     let mut i = at;
     while i < s.len() && s.as_bytes()[i].is_ascii_whitespace() {
         i += 1;
@@ -1451,7 +1698,7 @@ fn year_of(s: &str, at: usize) -> Option<(i64, usize)> {
 /// The year a date written without one takes: the one that puts it on or after today.
 fn year_for(month: i64, day: i64, date_ms: i64) -> i64 {
     let Ok(stamp) = jiff::Timestamp::from_millisecond(date_ms) else { return 2000 };
-    let today = stamp.to_zoned(jiff::tz::TimeZone::UTC).date();
+    let today = stamp.to_zoned(inbox_core::time::zone()).date();
     let year = i64::from(today.year());
     if (month, day) < (i64::from(today.month()), i64::from(today.day())) { year + 1 } else { year }
 }
@@ -1935,6 +2182,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_code_for_a_door_or_a_locker_is_no_sign_in() {
+        assert_eq!(code("Ready to collect", "Order number 558120. Your pick-up code is 9031."), None);
+        assert_eq!(code("Your stay", "The door code: 4417. The gate code is 2290."), None);
+        assert_eq!(code("Signing in", "Your code is 903112.").as_deref(), Some("903112"));
+        assert_eq!(code("Signing in", "Your pickup is booked. Your code is 903112.").as_deref(), Some("903112"));
+    }
+
+    #[test]
+    fn a_code_is_shown_only_where_nothing_competes_for_it() {
+        // Four real mistakes: a court's case, a locker's telephone, the door's old code, a card's PIN.
+        assert_eq!(code("Your access code for case FC-2026-7180", "A document has been served on you.\n\nCase: FC-2026-7180\n\nTo view it enter:\n\nAccess code: 7714-0926").as_deref(), Some("77140926"));
+        assert_eq!(code("Ready in locker 27", "OPEN IT  582 914\n\nThe code works once. If you close the door with something inside, call 555-0171."), None);
+        assert_eq!(code("New door code from Monday", "Old code: 9135 - stops working Sunday\nNew code: 2748 - from Monday"), None);
+        assert_eq!(code("A gift card", "Card code: CKGF-88TL-QM20-4VXE\nPIN: 3106"), None);
+        assert_eq!(code("Your code is inside", "YOUR CODE: WOOLLY25\n\n25% off one full-price knit."), None);
+        // A meeting's and a locker's, for another day; one to sign in from a shop with lockers isn't.
+        assert_eq!(code("Kitchen drawings", "Join the meeting\nMeeting ID: 833 1192 0574\nPasscode: 440821"), None);
+        assert_eq!(code("Ready to collect", "Your parcel is in the locker.\nOpen code: 603 482\nCollect by: Thursday"), None);
+        assert_eq!(code("Sign in to BoxNook", "Your sign-in code is 603482. Find your locker in the app.").as_deref(), Some("603482"));
+        // Two of them, and no telling which.
+        assert_eq!(code("Signing in", "Your code is 482913. Your code is 903112."), None);
+        // On a line of its own, below an empty one; and in the middle of things.
+        assert_eq!(code("Signing in", "Here's the code to finish:\r\n\r\n604 118\r\n\r\nWe never call to ask for this code.").as_deref(), Some("604118"));
+        assert_eq!(code("OTP", "Your One Time Passcode (OTP) to login to Harbor is <b>027713</b>.<br>Company code: MERID01").as_deref(), Some("027713"));
+        // The same one twice, a case's number beside it, and a phone's further on.
+        assert_eq!(code("604118 is your Tern code", "Your Tern code: 604118. Questions? Call 555-0171. Ref 7730021.").as_deref(), Some("604118"));
+        assert_eq!(code("Sign in", "Your verification code for account 44710: 482913").as_deref(), Some("482913"));
+    }
+
+    #[test]
+    fn a_card_says_nothing_over_hard_mail_or_an_invented_bill() {
+        let s = |subject, from, text, authenticated| Source { subject, from: Some(from), text, html: None, authenticated, date_ms: DATE };
+        let bill = "Invoice\n\nAmount due: $48.10\nDue January 4, 2027";
+        let shown = |s: &Source<'_>, known| card(s, known).is_some();
+        // Shown to be who they say, or somebody the person knows.
+        assert!(shown(&s("Your invoice", "bills@alder.com", bill, Some("alder.com")), false));
+        assert!(shown(&s("Your invoice", "bills@alder.com", bill, None), true));
+        assert!(!shown(&s("Your invoice", "bills@alder.com", bill, None), false));
+        assert!(!shown(&s("Your invoice", "bills@alder.com", bill, Some("else.net")), false));
+        let invented = format!("{bill}\n\nIf you did NOT authorize this transaction, call our Billing Department immediately at +1 (555) 555-0186.");
+        assert!(!shown(&s("Your invoice", "bills@alder.com", &invented, Some("alder.com")), true));
+        // Nothing over an urn, but it's still read for whoever looks for it.
+        let urn = s("Your order has shipped", "orders@keepsakes.com", "Your order has shipped.\n\n1 x Keepsake urn\n\nWe are sorry for your loss.", Some("keepsakes.com"));
+        assert!(read(&urn).is_some() && !shown(&urn, true));
+    }
+
+    #[test]
+    fn a_banks_sort_code_is_no_sign_in() {
+        assert_eq!(code("Frames for the spring show", "Please pay into:\nSort code: 60-83-71\nAccount number: 44820193"), None);
+        assert_eq!(code("Frames", "SWIFT code: NWBKGB2L, account 44820193"), None);
+        assert_eq!(code("Hello", "Your code: 448201").as_deref(), Some("448201"));
+        assert_eq!(code("Wages", "Bank code: 10020030\nAccount number: 44820193"), None);
+        // A bank's own sign-in codes.
+        assert_eq!(code("Signing in", "Your First Union Bank code: 482913").as_deref(), Some("482913"));
+        assert_eq!(code("Sign in to your account", "Someone is signing in to your account.\n\nBank code: 482913\n\nIt works for 10 minutes.").as_deref(), Some("482913"));
+    }
+
     fn code_glance(code: &str) -> Option<Glance> {
         Some(Glance::Code(Code { code: code.to_owned() }))
     }
@@ -1999,9 +2304,26 @@ mod tests {
     }
 
     #[test]
+    fn a_parcel_is_not_where_it_would_be_later() {
+        let text = "Your order is running late. The new delivery date is Monday.\n\nYou can cancel for a full refund until the parcel is out for delivery.";
+        assert_eq!(read(&source("A change to your delivery date", None, text, None)), None);
+        assert_eq!(stage_of("your order", "we'll write to you when your parcel has shipped."), None);
+        assert_eq!(stage_of("your order", "your parcel has shipped."), Some(Stage::Shipped));
+    }
+
+    #[test]
     fn a_parcel_out_for_delivery_today() {
         let s = source("Arriving today between 8:00 and 14:00", None, "Your parcel is out for delivery", None);
         assert_eq!(read(&s), package(Some(Stage::OutForDelivery), None, None, None));
+    }
+
+    #[test]
+    fn a_parcel_nobody_was_home_for() {
+        let s = source("Your parcel could not be delivered", None, "We tried at 14:05 and nobody was home. Pick it up from 5 January. Tracking 1Z999AA10123456784.", None);
+        assert!(matches!(read(&s), Some(Glance::Package(p)) if p.stage == Some(Stage::Problem)));
+        // One that says nothing of where it is isn't said to have shipped.
+        let s = source("Your parcel", None, "The tracking number for your parcel is 1Z999AA10123456784.", None);
+        assert!(read_for_triage(&s).is_none(), "{:?}", read_for_triage(&s));
     }
 
     #[test]
@@ -2034,6 +2356,16 @@ mod tests {
         let s = source("Your receipt from Harbor Coffee Co.", Some("receipts@harborcoffee.example"), text, None);
         let total = Total { kind: TotalKind::Receipt, amount: "$12.50".to_owned(), due: None, reference: Some("48213".to_owned()) };
         assert_eq!(read(&s), Some(Glance::Total(total)));
+    }
+
+    #[test]
+    fn a_mailbox_name_does_not_make_a_paid_order_an_invoice() {
+        let kind = |subject, from, text| total_kind(&Source { subject, from: Some(from), text, ..Source::default() });
+        assert_eq!(kind("Order 30088 confirmed", "billing@pagewell.example", "Total: £18.00"), Some(TotalKind::Receipt));
+        assert_eq!(kind("Your December invoice", "billing@studio.example", "Total: £18.00\nPaid in full, thank you."), Some(TotalKind::Receipt));
+        assert_eq!(kind("Your December invoice", "billing@studio.example", "Total: £18.00\nPlease pay by 28 December."), Some(TotalKind::Invoice));
+        assert_eq!(kind("Balance due: £18.00", "receipts@studio.example", "Total: £18.00"), Some(TotalKind::Invoice));
+        assert_eq!(kind("December", "billing@studio.example", "Total: £18.00"), Some(TotalKind::Invoice));
     }
 
     #[test]

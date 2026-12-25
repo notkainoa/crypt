@@ -162,8 +162,8 @@ pub(crate) fn build(s: &Inbox) -> Vec<Command> {
         out.push(cmd(Move, "Back", Event::Back, BACK));
     }
     if s.has_tabs() {
-        out.push(cmd(Move, "Next split", Event::StepTab(1), NEXT_TAB));
-        out.push(cmd(Move, "Previous split", Event::StepTab(-1), PREVIOUS_TAB));
+        out.push(cmd(Move, "Next tab", Event::StepTab(1), NEXT_TAB));
+        out.push(cmd(Move, "Previous tab", Event::StepTab(-1), PREVIOUS_TAB));
         for t in &s.list().tabs {
             out.push(choice(GoTo, t.name, Event::SetTab(t.id), s.list().active_tab == Some(t.id)));
         }

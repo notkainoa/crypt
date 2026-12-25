@@ -2573,6 +2573,7 @@ dependencies = [
  "inbox-html",
  "inbox-html-rune",
  "inbox-mac",
+ "inbox-mail",
  "inbox-mesh",
  "inbox-platform",
  "inbox-server",
@@ -2610,6 +2611,7 @@ dependencies = [
 name = "inbox-engine"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "idna",
  "inbox-api",
  "inbox-core",
@@ -2619,6 +2621,7 @@ dependencies = [
  "inbox-source",
  "inbox-store",
  "jiff",
+ "rcgen",
  "reqwest 0.12.28",
  "rustls",
  "rustls-platform-verifier",
@@ -2629,6 +2632,7 @@ dependencies = [
  "source-synthetic",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
  "zeroize",
@@ -5658,6 +5662,7 @@ version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "base64 0.22.1",
+ "chrono",
  "html2text",
  "imap-codec",
  "imap-next",
