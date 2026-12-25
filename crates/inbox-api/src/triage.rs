@@ -1442,16 +1442,17 @@ impl EffectiveReasoning {
     }
 }
 
-/// A model id without its vendor (`google/`) and tag (`:free`), in lower case.
-fn bare_model_id(model_id: &str) -> String {
+/// A model id in its plain form: without vendor (`google/`), tag (`:free`) and the `~` of
+/// OpenRouter's "latest" names, in lower case. Every rule about models reads this form.
+pub fn plain_model_id(model_id: &str) -> String {
     let last = model_id.trim().rsplit('/').next().unwrap_or("");
-    last.split(':').next().unwrap_or("").to_ascii_lowercase()
+    last.trim_start_matches('~').split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
 /// Efforts from least to most thinking.
 const EFFORTS: [&str; 5] = ["none", "minimal", "low", "medium", "high"];
 
-/// The lowest effort a model takes: name start, a part of the name, from which version, effort. The
+/// The lowest effort a model takes: name start (whole words), a part of the name, from which version, effort. The
 /// first row that fits counts. From the makers' pages and OpenRouter's list, Dec 24, 2026. A model
 /// without a row (an unknown one, `gemini-flash-latest`, `gpt-oss`) isn't sent any for "Off".
 const LOWEST_EFFORT: &[(&str, &str, (u32, u32), &str)] = &[
@@ -1490,13 +1491,13 @@ const NEVER_THINKS: &[&str] = &[
 
 /// Whether `model_id` is known never to think, so that its answers need no room for it.
 pub fn model_never_thinks(model_id: &str) -> bool {
-    let bare = bare_model_id(model_id);
+    let bare = plain_model_id(model_id);
     NEVER_THINKS.iter().any(|start| bare.starts_with(start))
 }
 
 /// The lowest effort `model_id` is known to take, or `None` where that isn't known.
 pub fn lowest_effort(model_id: &str) -> Option<&'static str> {
-    let bare = bare_model_id(model_id);
+    let bare = plain_model_id(model_id);
     // ChatGPT's own variants (`gpt-5.2-chat`) take none at all.
     if bare.starts_with("gpt-") && bare.contains("-chat") {
         return None;
@@ -1510,7 +1511,10 @@ pub fn lowest_effort(model_id: &str) -> Option<&'static str> {
     };
     LOWEST_EFFORT
         .iter()
-        .find(|(start, part, from, _)| bare.starts_with(start) && bare.contains(part) && (rank.major, rank.minor) >= *from)
+        .find(|(start, part, from, _)| {
+            let starts = bare.strip_prefix(start).is_some_and(|rest| start.ends_with('-') || rest.is_empty() || rest.starts_with('-'));
+            starts && bare.contains(part) && (rank.major, rank.minor) >= *from
+        })
         .map(|(.., effort)| *effort)
 }
 
@@ -2840,7 +2844,8 @@ mod tests {
             (&["gpt-5-pro", "gpt-5-pro-2025-10-06"], ONLY_HIGH),
             (&["gpt-5-chat-latest", "openai/gpt-5.2-chat", "gpt-chat-latest", "gpt-4.1", "gpt-4o", "openai/gpt-oss-120b", "~openai/gpt-sol-latest"], None),
             (&["deepseek/deepseek-r1"], FROM_LOW),
-            (&["mistralai/mistral-large", "openrouter/auto", "maker/new-model", ""], None),
+            (&["mistralai/mistral-large", "openrouter/auto", "maker/new-model", "maker/o10-chat", "maker/o365-mini", "maker/deepseek-r10", ""], None),
+            (&["OpenAI/GPT-6-Luna:nitro", " ~openai/gpt-6-luna "], FROM_NONE),
         ];
         for &(models, sent) in table {
             for model in models {

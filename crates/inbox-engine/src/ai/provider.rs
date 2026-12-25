@@ -15,7 +15,7 @@ pub use inbox_api::{
 };
 use inbox_api::{
     AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel, effort_to_send, lowest_effort,
-    model_never_thinks, model_requires_min_thinking,
+    model_never_thinks, model_requires_min_thinking, plain_model_id,
 };
 use inbox_store::triage::StoredAiConfig;
 use serde::{Deserialize, Serialize};
@@ -898,7 +898,7 @@ enum GeminiThinkingMode {
 }
 
 fn gemini_thinking_mode(model: &str) -> GeminiThinkingMode {
-    let lower = model.trim().to_ascii_lowercase();
+    let lower = plain_model_id(model);
     if lower.starts_with("gemini-2.5-") || lower.contains("-thinking") {
         GeminiThinkingMode::Budget {
             allows_zero: !lower.contains("pro"),
@@ -967,7 +967,7 @@ fn gemini_body<'a>(req: &'a CompletionRequest) -> GeminiRequest<'a> {
     let thinking_config = match (req.reasoning, gemini_thinking_mode(&req.model)) {
         // Google passes this name on to 3.5 Flash-Lite, which is reported to refuse a budget of zero.
         // Without the setting it hardly thinks, but thinking counts toward the limit.
-        (Some(EffectiveReasoning::Off), _) if req.model.trim() == "gemini-2.5-flash" => {
+        (Some(EffectiveReasoning::Off), _) if plain_model_id(&req.model) == "gemini-2.5-flash" => {
             max_output_tokens = req.max_tokens.saturating_add(1_024);
             None
         }
@@ -1192,13 +1192,12 @@ struct AnthropicRequest<'a> {
 /// - Legacy extended-thinking Claude 3.7 / 4.0 / 4.1 / 4.5 -> `LegacyEnabled` (`thinking: { type: "enabled", budget_tokens }`)
 /// - Older Claude models (< 3.7) -> `None`
 fn anthropic_thinking_mode(model: &str) -> AnthropicThinkingMode {
-    let lower = model.trim().to_ascii_lowercase();
-    let lower = lower.strip_prefix("anthropic/").unwrap_or(&lower);
+    let lower = plain_model_id(model);
     // Also the names without a version: `claude-fable`, `claude-mythos-preview`.
-    if model_requires_min_thinking(lower) {
+    if model_requires_min_thinking(&lower) {
         return AnthropicThinkingMode::Adaptive;
     }
-    let rest = lower.strip_prefix("claude-").unwrap_or(lower);
+    let rest = lower.strip_prefix("claude-").unwrap_or(&lower);
     let mut major = 0u32;
     let mut minor = 0u32;
     let mut saw_major = false;
@@ -1592,12 +1591,16 @@ struct OpenAiRequest<'a> {
 }
 
 /// Whether OpenAI's newer rules hold for a model: `max_completion_tokens` instead of `max_tokens`,
-/// and no temperature. True from GPT-5 on, but for its first ChatGPT variant, and for the o-series.
-fn openai_has_newer_limits(model: &str) -> bool {
-    let bare = model.rsplit('/').next().unwrap_or("");
-    let major = bare.strip_prefix("gpt-").and_then(|v| v.split(['-', '.']).next()).and_then(|v| v.parse::<u32>().ok());
-    (major.is_some_and(|major| major >= 5) && !bare.starts_with("gpt-5-chat"))
-        || ["o1", "o3", "o4"].iter().any(|o| bare.strip_prefix(o).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', ':'])))
+/// and no temperature. True from GPT-5 on, but for its first ChatGPT variant, for the "latest" names
+/// (`gpt-sol-latest`), and for the o-series. Takes the plain name.
+fn openai_has_newer_limits(plain: &str) -> bool {
+    if let Some(rest) = plain.strip_prefix("gpt-") {
+        return match rest.split(['-', '.']).next().unwrap_or("").parse::<u32>() {
+            Ok(major) => major >= 5 && !plain.starts_with("gpt-5-chat"),
+            Err(_) => plain.ends_with("-latest") && !plain.contains("-chat"),
+        };
+    }
+    ["o1", "o3", "o4"].iter().any(|o| plain.strip_prefix(o).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
 }
 
 /// Extra tokens allowed for thinking, which counts toward the answer's limit.
@@ -1679,8 +1682,8 @@ fn openai_body<'a>(
     }
     let level = req.reasoning.unwrap_or_default();
     let effort = effort_to_send(&req.model, level);
-    let lower_model = req.model.trim().to_ascii_lowercase();
-    let newer_limits = openai_has_newer_limits(&lower_model);
+    let plain = plain_model_id(&req.model);
+    let newer_limits = openai_has_newer_limits(&plain);
     let mut reasoning_effort = None;
     let mut reasoning = None;
     let mut think = None;
@@ -1701,7 +1704,7 @@ fn openai_body<'a>(
         }
         AiProviderId::OpenRouter => {
             // OpenRouter fits a chosen level to models Aplos doesn't know. ChatGPT's variants take none.
-            let chat_variant = lower_model.starts_with("openai/gpt-") && lower_model.contains("-chat");
+            let chat_variant = plain.starts_with("gpt-") && plain.contains("-chat");
             let chosen = (level != EffectiveReasoning::Off && !chat_variant).then(|| level.slug());
             let known = effort.is_some();
             let effort = effort.or(chosen);
@@ -1713,13 +1716,13 @@ fn openai_body<'a>(
             // model that can't answer at the length asked for. Those not in Aplos's tables all manage
             // 8,000 (its list of Dec 24, 2026).
             let room = match thinking_room(effort.unwrap_or("medium")) {
-                _ if model_never_thinks(&lower_model) => 0,
+                _ if model_never_thinks(&plain) => 0,
                 room if known => room,
                 room => room.min(8_000u32.saturating_sub(req.max_tokens)),
             };
             max_tokens = Some(req.max_tokens.saturating_add(room));
             // Also omit temperature when routing to Anthropic or OpenAI reasoning models via OpenRouter.
-            if lower_model.starts_with("anthropic/") || newer_limits {
+            if plain.starts_with("claude-") || newer_limits {
                 omit_temperature = true;
             }
         }
@@ -4090,6 +4093,18 @@ mod tests {
         let or_unknown = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("maker/new-model", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
         assert!(or_unknown.get("reasoning").is_none());
         assert_eq!(or_unknown.get("max_tokens").and_then(|x| x.as_u64()), Some(512 + 4_096));
+        // Tag, "~" and capitals change nothing: no temperature for these, whatever the level.
+        for model in ["openai/gpt-5:free", "openai/gpt-6:nitro", "~anthropic/claude-sonnet-latest", "~openai/gpt-sol-latest", "~openai/gpt-5.2-chat", "OpenAI/GPT-5"] {
+            for level in [EffectiveReasoning::Off, EffectiveReasoning::Medium] {
+                let sent = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req(model, Some(level)), false, false, false)).unwrap();
+                assert!(sent.get("temperature").is_none(), "{model}: {sent}");
+                assert_eq!(sent.get("model").and_then(|x| x.as_str()), Some(model), "the name goes out as chosen");
+                assert!(!model.contains("-chat") || sent.get("reasoning").is_none(), "{sent}");
+            }
+        }
+        let g_capitals = serde_json::to_value(gemini_body(&mk_req("Gemini-2.5-Flash", Some(EffectiveReasoning::Off)))).unwrap();
+        assert!(g_capitals.pointer("/generationConfig/thinkingConfig").is_none(), "{g_capitals}");
+
         // One that never thinks and can't answer at length is asked for no more than before.
         for level in [EffectiveReasoning::Off, EffectiveReasoning::Medium, EffectiveReasoning::High] {
             let short = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("cohere/command-r-08-2024", Some(level)), false, false, false)).unwrap();

@@ -123,7 +123,13 @@ fn openrouter(body: &Value) -> Verdict {
     if let Some(longest) = longest {
         return if body["max_tokens"].as_u64() > Some(longest) { refuse(404, "No endpoints found that can handle the requested parameters.") } else { Ok("none") };
     }
-    let (lowest, default) = match model {
+    // The makers refuse a temperature. OpenRouter may drop it on the way; this server doesn't.
+    let maker_refuses = ["anthropic/claude-", "openai/gpt-5", "openai/gpt-6", "openai/gpt-sol-"];
+    if body.get("temperature").is_some() && maker_refuses.iter().any(|start| model.trim_start_matches('~').starts_with(start)) {
+        return refuse(400, "`temperature` is not supported for this model.");
+    }
+    let (lowest, default) = match model.split(':').next().unwrap_or_default() {
+        "openai/gpt-5" => ("minimal", "medium"),
         "anthropic/claude-haiku-5.5" | "openai/gpt-6-luna" => ("none", "medium"),
         "anthropic/claude-sonnet-5.6" | "openai/gpt-6.2-sol" => ("low", "medium"),
         "openai/gpt-6.1-terra-pro" | "openai/gpt-oss-120b" | "openai/gpt-5.1-codex-mini" | "deepseek/deepseek-r1" => ("low", "medium"),
@@ -313,6 +319,8 @@ async fn openrouter_takes_every_request() {
         &["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.6", "google/gemini-3.5-flash-lite", "openai/gpt-6-luna", "openai/gpt-6.2-sol"],
     )
     .await;
+    // Tags belong to the name.
+    all_requests_are_taken(AiProviderId::OpenRouter, &["openai/gpt-5:free", "openai/gpt-6-luna:nitro"]).await;
     // These can't answer at length.
     all_requests_are_taken(AiProviderId::OpenRouter, &["cohere/command-r-08-2024", "amazon/nova-lite-v1", "google/gemma-2-27b-it", "perplexity/sonar-pro"]).await;
     // These always think.
