@@ -14,6 +14,10 @@ pub mod triage_prompt;
 pub mod verify;
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
+mod switch_tests;
+
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use crate::{Engine, Options};

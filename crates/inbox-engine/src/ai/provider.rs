@@ -200,6 +200,11 @@ impl ProviderError {
         matches!(self, Self::ContextTooLong(_) | Self::Malformed(_))
     }
 
+    /// The provider refused a setting that every request carries, so asking again can't help.
+    pub fn refuses_a_setting(&self) -> bool {
+        matches!(self, Self::Http { status: 400, message } if refuses_a_setting(&message.to_ascii_lowercase()))
+    }
+
     pub fn retry_after_ms(&self) -> Option<i64> {
         match self {
             Self::RateLimited { retry_after_ms, .. } => *retry_after_ms,
@@ -713,6 +718,12 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<i64> {
     })
 }
 
+/// Whether a 400 (in lower case) is about a setting of the request, in OpenAI's words, which servers
+/// that speak its API use too. They name the setting, such as 'max_tokens', which says nothing about size.
+fn refuses_a_setting(lower: &str) -> bool {
+    ["unsupported parameter", "unsupported value", "unrecognized request argument"].iter().any(|words| lower.contains(words))
+}
+
 pub(crate) fn classify_http_error(
     provider: AiProviderId,
     status: reqwest::StatusCode,
@@ -771,8 +782,7 @@ pub(crate) fn classify_http_error(
         } else {
             snippet
         }),
-        // "Unsupported parameter: 'max_tokens'" is about the request, not about its size.
-        400 if !lower.contains("unsupported parameter")
+        400 if !refuses_a_setting(&lower)
             && (lower.contains("context")
                 || lower.contains("token")
                 || lower.contains("too long")
@@ -3909,7 +3919,13 @@ mod tests {
         ] {
             assert!(too_long(message), "{message}");
         }
-        assert!(!too_long("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."));
+        for message in [
+            "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+            "Unsupported value: 'temperature' does not support 0.1 with this model. Only the default (1) value is supported.",
+            "Unrecognized request argument supplied: max_tokens",
+        ] {
+            assert!(!too_long(message), "{message}");
+        }
     }
 
     #[test]

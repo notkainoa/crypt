@@ -761,6 +761,13 @@ fn run_recursive<'a>(
                 }
                 return;
             }
+            Err(e) if e.refuses_a_setting() => {
+                crate::log::note("AI provider refuses a setting", e);
+                for item in slice {
+                    outcomes.push(fallback_outcome(item, false));
+                }
+                return;
+            }
             Err(_) => {
                 for item in slice {
                     outcomes.push(fallback_outcome(item, true));
@@ -1558,16 +1565,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_parameter_is_not_taken_for_mail_that_is_too_long() {
+    async fn a_refused_setting_is_asked_about_once() {
         use inbox_api::AiProviderId::OpenAi;
-        let (requests, _) = requests_for_four_mails(
-            OpenAi,
-            "gpt-5-mini",
-            "400 Bad Request",
-            r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}"#,
-        )
-        .await;
-        assert_eq!(requests, 3, "one request a try, never split");
+        for message in [
+            "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+            "Unsupported value: 'temperature' does not support 0.1 with this model. Only the default (1) value is supported.",
+            "Unrecognized request argument supplied: max_tokens",
+        ] {
+            let body = serde_json::json!({ "error": { "message": message, "type": "invalid_request_error" } }).to_string();
+            let (requests, res) = requests_for_four_mails(OpenAi, "gpt-5-mini", "400 Bad Request", body).await;
+            assert_eq!(requests, 1, "{message}");
+            for item in &res.items {
+                assert!(!item.defer_transient, "the rules' answer is stored at once");
+                assert_eq!(item.record.model, None);
+            }
+        }
+
+        // Any other 400 is tried again.
+        let (requests, res) = requests_for_four_mails(OpenAi, "gpt-5-mini", "400 Bad Request", r#"{"error":{"message":"Could not parse the request."}}"#).await;
+        assert_eq!(requests, 3);
+        assert!(res.items.iter().all(|i| i.defer_transient));
 
         // Mail that really is too long is still halved, then shortened: 1 + 2 + 4 + 4.
         let (requests, res) = requests_for_four_mails(

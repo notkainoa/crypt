@@ -50,6 +50,8 @@ pub(super) struct TriageRunner {
     pub(super) next_tick: Option<Instant>,
     pub(super) next_hold_release: Option<Instant>,
     pub(super) last_progress: Option<Instant>,
+    /// Failed tries for each conversation, and until when it's given up on. They say something about
+    /// the provider, model, address and key that were asked: another of these starts from none.
     pub(super) failures: BTreeMap<(String, String), (u32, i64)>,
 }
 
@@ -164,6 +166,9 @@ impl Worker {
         // Turned on, or on with another provider: mail sorted on this device until now is due.
         let auto_triage_starts =
             preview.auto_triage && (!current.auto_triage || preview.provider != current.provider);
+        let asks_another = preview.provider != current.provider
+            || preview.triage_model != current.triage_model
+            || preview.custom_base_url != current.custom_base_url;
 
         self.store.patch_ai_config(&patch, submission::now())?;
         if base_url_changed {
@@ -172,6 +177,9 @@ impl Worker {
         }
         self.triage.auth_paused = None;
         self.triage.backoff_until = None;
+        if asks_another {
+            self.triage.failures.clear();
+        }
         if auto_triage_starts {
             self.aplos_revisit_local();
             self.aplos_auto_catchup();
@@ -206,6 +214,9 @@ impl Worker {
             self.triage.auth_paused = None;
         }
         self.triage.backoff_until = None;
+        if cfg.provider == provider {
+            self.triage.failures.clear();
+        }
         if cfg.auto_triage && cfg.provider == provider {
             self.aplos_revisit_local();
             self.aplos_auto_catchup();
@@ -227,6 +238,10 @@ impl Worker {
         self.triage.model_cache.remove(&provider);
         if self.triage.auth_paused == Some(provider) {
             self.triage.auth_paused = None;
+        }
+        // (A key from the environment may take its place.)
+        if cfg.provider == provider {
+            self.triage.failures.clear();
         }
         Ok(Answer::AiConfig(self.aplos_config_view()?))
     }

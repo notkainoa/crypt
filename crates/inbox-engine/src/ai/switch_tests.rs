@@ -1,0 +1,270 @@
+//! Mail that one provider refused goes to the next: a conversation that is given up on after
+//! three failed tries is given up on for that provider, model, address and key alone. Through the
+//! engine's own commands, with made-up providers and one made-up mail.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use inbox_api::{AiConfigPatch, AiProviderId, Answer, Command, Event};
+use inbox_source::{Actor, Change, ChangePage, Collection, Conversation, Discovery, Entry, Feature, Filing, PageEnd, Role, Support};
+use zeroize::Zeroizing;
+
+use crate::{Engine, Options};
+
+/// Too busy, with no wait of its own: three failed tries take a few seconds.
+const BUSY: (&str, &str) = ("429 Too Many Requests\r\nRetry-After: 0", r#"{"error":{"message":"Slow down"}}"#);
+/// What OpenAI says to `max_tokens` for its newer models.
+const REFUSED: (&str, &str) = (
+    "400 Bad Request",
+    r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}"#,
+);
+const SORTED: &str = r#"{"model":"made-up","choices":[{"message":{"content":"{\"results\":[{\"id\":\"1\",\"job\":\"ask\",\"alt_job\":null,\"sure\":true,\"confidence\":0.92,\"waiting\":false,\"injection\":false,\"why\":\"Asks for a review\",\"short\":\"Review the checklist\",\"facts\":{},\"open_questions\":[],\"settled\":[],\"action\":null}]}"}}],"usage":{"prompt_tokens":50,"completion_tokens":20}}"#;
+
+/// A provider that sorts a request with `works` somewhere in it, and turns every other one away.
+struct Provider {
+    address: String,
+    sorted: Arc<AtomicUsize>,
+    turned_away: Arc<AtomicUsize>,
+}
+
+impl Provider {
+    fn start(works: &'static str, (status, body): (&'static str, &'static str)) -> Provider {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = format!("http://{}", listener.local_addr().expect("an address"));
+        let (sorted, turned_away) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (yes, no) = (sorted.clone(), turned_away.clone());
+        // Ends with the test's process.
+        std::thread::spawn(move || {
+            while let Ok((mut socket, _)) = listener.accept() {
+                let (mut request, mut buffer) = (Vec::new(), vec![0; 32_768]);
+                loop {
+                    let n = socket.read(&mut buffer).unwrap_or(0);
+                    request.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let whole = text.split_once("\r\n\r\n").is_some_and(|(head, _)| {
+                        let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        request.len() >= head.len() + 4 + length
+                    });
+                    if n == 0 || whole {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let good = text.contains(works);
+                if text.contains("/chat/completions") {
+                    if good { &yes } else { &no }.fetch_add(1, Ordering::SeqCst);
+                }
+                let (status, body) = if good { ("200 OK", SORTED) } else { (status, body) };
+                let _sent = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        Provider { address, sorted, turned_away }
+    }
+    fn sorted(&self) -> usize {
+        self.sorted.load(Ordering::SeqCst)
+    }
+    fn turned_away(&self) -> usize {
+        self.turned_away.load(Ordering::SeqCst)
+    }
+}
+
+struct Folder(PathBuf);
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _gone = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The app with one mail that needs a model.
+struct App {
+    engine: Engine,
+    _folder: Folder,
+}
+
+fn seed(folder: &std::path::Path) {
+    let mut store = inbox_store::Store::create(folder, None, true).expect("a mailbox");
+    store.init_credentials().expect("credentials");
+    store.init_google().expect("google");
+    store.init_outbox().expect("outbox");
+    store.init_submissions().expect("submissions");
+    store.init_attachments().expect("attachments");
+    store.init_search().expect("search");
+    store.enable_projection(0).expect("lists");
+    let inbox = Collection { key: "work:inbox".into(), name: "Inbox".into(), role: Role::Inbox };
+    store
+        .register(&Discovery {
+            account: "work".into(),
+            name: "Work".into(),
+            source_kind: "imap".into(),
+            identity: Actor { name: "Jordan Ellis".into(), endpoint: Some("jordan@work.example".into()) },
+            mark_hue: 0.5,
+            filing: Filing::Folders,
+            capabilities: vec![(Feature::Archive, Support::Native)],
+            stream: "main".into(),
+            collections: vec![inbox],
+            label_colors: vec![],
+        })
+        .expect("an account");
+    let now = inbox_api::LocalClock::now().now_ms - 5_000;
+    let changes = vec![
+        Change::Conversation(Conversation { key: "c1".into(), title: "Launch checklist".into(), last_ms: now, category: "People".into(), team: false }),
+        Change::Entry(Entry {
+            size_estimate: None,
+            key: "e1".into(),
+            conversation: "c1".into(),
+            author: Actor { name: "Alex".into(), endpoint: Some("alex@work.example".into()) },
+            to: vec![],
+            cc: vec![],
+            date_ms: now,
+            preview: "Could you review the launch checklist before Friday?".into(),
+            unread: true,
+            starred: false,
+            collections: vec!["work:inbox".into()],
+            parts: vec![],
+            quoted: None,
+            invite: None,
+        }),
+    ];
+    store.ingest("work", "main", ChangePage { changes, end: PageEnd::Complete("1".into()) }).expect("the mail");
+}
+
+impl App {
+    /// Sorting is on, with OpenAI at this address, "model-one" and the key "sk-one".
+    fn start(name: &str, address: &str) -> App {
+        let folder = Folder(std::env::temp_dir().join(format!("aplos-ai-switch-{name}-{}", std::process::id())));
+        seed(&folder.0);
+        let mut options = Options::new(folder.0.clone());
+        options.fixture = true;
+        options.automatic_sync = false;
+        options.demo = false;
+        options.prefetch = false;
+        options.network_path = inbox_api::NetworkPath::Unmetered;
+        let mut engine = Engine::start(options, || {}).expect("the engine");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < until, "the engine didn't start");
+            match engine.try_event() {
+                Some(Event::Ready) => break,
+                Some(Event::StartupFailed(f)) => panic!("start: {f:?}"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        let mut app = App { engine, _folder: folder };
+        app.key("sk-one");
+        app.set(AiConfigPatch {
+            provider: Some(AiProviderId::OpenAi),
+            triage_model: Some("model-one".into()),
+            custom_base_url: Some(address.to_owned()),
+            auto_triage: Some(true),
+            ..AiConfigPatch::default()
+        });
+        app
+    }
+
+    fn ask(&mut self, command: Command) -> Answer {
+        let id = self.engine.submit(command).expect("taken");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < until, "no answer");
+            match self.engine.try_event() {
+                Some(Event::Reply { id: got, result }) if got == id => return result.expect("an answer"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    fn set(&mut self, patch: AiConfigPatch) {
+        self.ask(Command::AiConfigSet(patch));
+    }
+
+    fn key(&mut self, key: &str) {
+        self.ask(Command::AiKeySet { provider: AiProviderId::OpenAi, key: Zeroizing::new(key.to_owned()) });
+    }
+
+    /// Until the mail is sorted, by a model or the rules, and nothing waits. Answers how long it took.
+    fn settled(&mut self) -> Duration {
+        let began = Instant::now();
+        loop {
+            let Answer::TriageStatus(status) = self.ask(Command::TriageStatus) else { panic!("no status") };
+            if !status.active && status.triaged_count == 1 && status.pending_count == 0 {
+                return began.elapsed();
+            }
+            assert!(began.elapsed() < Duration::from_secs(90), "never sorted: {status:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Sorting off and on again: what the rules sorted is due for a model once more.
+    fn off_and_on(&mut self) {
+        for on in [false, true] {
+            self.set(AiConfigPatch { auto_triage: Some(on), ..AiConfigPatch::default() });
+        }
+        self.settled();
+    }
+}
+
+/// OpenAI turns the mail away three times. Nothing asks it again, until `change`.
+fn given_up(name: &str, provider: &Provider, change: impl FnOnce(&mut App)) {
+    let mut app = App::start(name, &provider.address);
+    app.settled();
+    assert_eq!(provider.turned_away(), 3);
+    app.off_and_on();
+    assert_eq!((provider.turned_away(), provider.sorted()), (3, 0), "given up on for now");
+    change(&mut app);
+    app.settled();
+    app.off_and_on();
+}
+
+#[test]
+fn another_provider_gets_the_mail_the_first_gave_up_on() {
+    let provider = Provider::start("llama3.2:latest", BUSY);
+    given_up("provider", &provider, |app| app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() }));
+    assert_eq!((provider.turned_away(), provider.sorted()), (3, 1));
+}
+
+#[test]
+fn another_model_gets_the_mail_the_first_gave_up_on() {
+    let provider = Provider::start("model-two", BUSY);
+    given_up("model", &provider, |app| app.set(AiConfigPatch { triage_model: Some("model-two".into()), ..AiConfigPatch::default() }));
+    assert_eq!((provider.turned_away(), provider.sorted()), (3, 1));
+}
+
+#[test]
+fn another_address_gets_the_mail_the_first_gave_up_on() {
+    let (first, second) = (Provider::start("nothing works here", BUSY), Provider::start("", BUSY));
+    given_up("address", &first, |app| app.set(AiConfigPatch { custom_base_url: Some(second.address.clone()), ..AiConfigPatch::default() }));
+    assert_eq!((first.turned_away(), second.sorted()), (3, 1));
+}
+
+#[test]
+fn another_key_gets_the_mail_the_first_gave_up_on() {
+    let provider = Provider::start("sk-two", BUSY);
+    given_up("key", &provider, |app| app.key("sk-two"));
+    assert_eq!((provider.turned_away(), provider.sorted()), (3, 1));
+}
+
+/// A change that asks the same provider in the same way doesn't.
+#[test]
+fn another_daily_limit_changes_nothing() {
+    let provider = Provider::start("nothing works here", BUSY);
+    given_up("limit", &provider, |app| app.set(AiConfigPatch { daily_token_cap: Some(90_000), triage_model: Some("model-one".into()), ..AiConfigPatch::default() }));
+    assert_eq!((provider.turned_away(), provider.sorted()), (3, 0));
+}
+
+/// A setting the provider refuses: asked once, the rules' answer at once, and the next provider gets it.
+#[test]
+fn a_refused_setting_leaves_the_mail_for_the_next_provider() {
+    let provider = Provider::start("llama3.2:latest", REFUSED);
+    let mut app = App::start("refused", &provider.address);
+    let took = app.settled();
+    assert_eq!(provider.turned_away(), 1);
+    assert!(took < Duration::from_secs(10), "the rules' answer took {took:?}");
+    app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
+    app.settled();
+    assert_eq!((provider.turned_away(), provider.sorted()), (1, 1));
+}
