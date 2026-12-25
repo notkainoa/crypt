@@ -229,8 +229,7 @@ impl State {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Log {
     /// The arrivals feed's seq read up to; None while no hook waits for new mail, so mail from
-    /// before a hook was written never fires it. While hooks.json can't be read it goes on moving, so
-    /// what comes then fires nothing later.
+    /// before a hook was written never fires it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<i64>,
     /// The event feed's cursor read up to, for sends; None while no hook waits for one, so a
@@ -863,17 +862,14 @@ impl Logs {
     }
 
     /// What this look asks the arrivals feed: nothing while no hook that can run waits for new
-    /// mail. The feed's place is forgotten then, so a hook written later starts from then. While
-    /// hooks.json can't be read (`broken`), a place that was kept is moved past what comes: once the
-    /// file is put right, no hook runs for mail from before, least of all one that is new in it.
-    fn look(&self, hooks: &[Hook], broken: bool) -> Look {
+    /// mail. The feed's place is forgotten then, so a hook written later starts from then.
+    fn look(&self, hooks: &[Hook]) -> Look {
         let wanted = hooks.iter().any(|hook| !hook.off && hook.on.contains(&EventKind::Arrived));
         let mut log = self.lock();
         match (wanted, log.after) {
             (true, None) => Look::Begin,
             (true, Some(_)) => Look::Arrivals,
             (false, None) => Look::Nothing,
-            (false, Some(_)) if broken => Look::Arrivals,
             (false, Some(_)) => {
                 log.after = None;
                 self.save(&log);
@@ -963,7 +959,7 @@ impl Session {
     async fn tick(&mut self) {
         self.running.retain(|handle| !handle.is_finished());
         self.reread();
-        match self.logs.look(&self.hooks, self.problem.is_some()) {
+        match self.logs.look(&self.hooks) {
             Look::Nothing => {}
             Look::Begin => self.begin().await,
             Look::Arrivals => self.arrivals().await,
@@ -987,7 +983,7 @@ impl Session {
     }
 
     /// The first look with a hook that waits for new mail: what came before it doesn't fire, only
-    /// what comes after. That goes by the feed's order alone, never by a time.
+    /// what comes after.
     async fn begin(&mut self) {
         let last = match ask(&self.served, Command::NewMail { after: 0, limit: 1, for_notification: false }).await {
             Ok(Answer::Arrivals(page)) => page.last,
@@ -1773,7 +1769,7 @@ mod tests {
         /// One look, as tick takes it: what it asks, then the place moved and the firings added.
         fn look(&mut self, hooks: &[Hook]) {
             let after = self.logs.lock().after;
-            let look = self.logs.look(hooks, false);
+            let look = self.logs.look(hooks);
             if look == Look::Nothing {
                 return;
             }
@@ -2048,23 +2044,20 @@ mod tests {
             world.write(r#"{"hooks": [{"name": "h", "#).await;
             world.looks(1).await;
             assert!(world.session.problem.is_some());
-            for n in 2..4 {
-                world.comes(n).await;
-                world.looks(2).await;
+            assert_eq!(world.session.logs.lock().after, None, "it counts as no hook");
+            // More than one question brings, then one after the last look and one right after the repair.
+            for n in 0..150 {
+                world.comes_at(n % LETTERS, now());
             }
-            world.write(&file("mail.arrived", false)).await;
             world.looks(2).await;
-            assert_eq!(world.fired(), ["m1"], "nothing from while it was broken");
+            world.comes(2).await;
+            world.write(&file("mail.arrived", false)).await;
+            world.comes(3).await;
+            world.looks(3).await;
+            assert_eq!(world.fired(), ["m1"], "nothing from before the look that sees it put right");
             world.comes(4).await;
             world.looks(3).await;
             assert_eq!(world.fired(), ["m1", "m4"], "what comes after fires once");
-
-            // Put right by taking the hook out: its place goes too.
-            world.write("{").await;
-            world.looks(1).await;
-            world.write(r#"{"hooks": []}"#).await;
-            world.looks(1).await;
-            assert_eq!(world.session.logs.lock().after, None);
             world.end().await;
         }
 
