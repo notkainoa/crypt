@@ -814,6 +814,7 @@ fn sorting_words(ai: &crate::mail::ai_state::AiState) -> Option<(String, bool, &
             Some("budget") => "Today's limit for AI is used up. Press to open Settings › AI.",
             Some("auth") => "The AI needs a key. Press to open Settings › AI.",
             Some("timeout") => "The AI took too long to answer, so mail is sorted without it for now. Press to open Settings › AI.",
+            Some("notReady") => "Apple Intelligence isn't ready, so mail is sorted without it. Press to open Settings › AI.",
             Some("offline") => "You're offline, so the AI isn't sorting. Press to open Settings › AI.",
             _ => "The AI isn't sorting right now. Press to open Settings › AI.",
         };

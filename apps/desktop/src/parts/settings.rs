@@ -6,7 +6,7 @@
 //! their focused single-column sheet in `sheet()` and `delete_dialog()`.
 
 use inbox_api::{
-    AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, AiTaskTier, KeySource,
+    AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, AiTaskTier, AppleAiState, KeySource,
     ReasoningLevel, SidebarBucket, TriageCatchupScope, TriageRunMode, curated_latest_models,
     reasoning_description,
 };
@@ -1559,6 +1559,66 @@ fn ai_button<S: AiSettingsHost>(
     k.interactive(b).on_press_tx(on_press)
 }
 
+/// Apple Intelligence's one row: whether this Mac can use it, and the button that helps with that.
+fn apple_row<S: AiSettingsHost>(k: &Kit, mail: &Mail, testing: bool, loading: bool, notice: Option<(String, bool)>) -> El {
+    let i = theme::ink(k.dark);
+    let provider = AiProviderId::AppleIntelligence;
+    // The model list says it: a live one is ready, and otherwise its error is the reason.
+    let list = mail.ai.models.get(&provider);
+    let state = list.and_then(|l| match (&l.error, l.source) {
+        (None, AiModelsSource::Live | AiModelsSource::Cached) => Some(AppleAiState::Ready),
+        (Some(why), _) => AppleAiState::from_sentence(why),
+        (None, AiModelsSource::Defaults) => None,
+    });
+    let line = match (state, list.and_then(|l| l.error.as_deref())) {
+        (Some(state), _) => state.sentence().to_owned(),
+        (None, Some(why)) => why.to_owned(),
+        (None, None) => "Checking whether this Mac can use it…".to_owned(),
+    };
+    let mut buttons = row().gap(6.0).center_y().flex_wrap();
+    if state.is_some_and(AppleAiState::is_for_system_settings) {
+        buttons = buttons.child(ai_button::<S>(k, "ai-apple-settings", "Open System Settings", false, false, false, |_s, tx| {
+            let _refused = tx.open_url("x-apple.systempreferences:com.apple.Siri-Settings.extension");
+        }));
+    }
+    buttons = buttons.child(if state == Some(AppleAiState::Ready) {
+        ai_button::<S>(k, "ai-apple-test", if testing { "Testing…" } else { "Test" }, false, false, testing, move |s, tx| {
+            AI_UI.with(|u| u.borrow_mut().key_notice = None);
+            s.ai_ask(AiReq::TestProvider { provider }, tx);
+        })
+    } else {
+        ai_button::<S>(k, "ai-apple-check", if loading { "Checking…" } else { "Check again" }, false, false, loading, move |s, tx| {
+            s.ai_clear_status();
+            s.ai_ask(AiReq::FetchModels { provider, force_refresh: true }, tx);
+        })
+    });
+    col()
+        .key("ai-apple-row")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .flex_wrap()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(220.0)
+                        .gap(2.0)
+                        .child(text(line).key("ai-apple-state").role("status").font(ty::CONTROL).color(i.text).wrap())
+                        .child(text(crate::words::APPLE_READS_LITTLE).font(ty::META).color(i.muted).wrap()),
+                )
+                .child(buttons),
+        )
+        .children(ai_status_banner(k, mail, provider, notice))
+}
+
 fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Option<(String, bool)>) -> Option<El> {
     let i = theme::ink(k.dark);
     if let Some((msg, is_err)) = key_notice {
@@ -1852,8 +1912,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
 
     // ── Card 1: Provider & Credentials ───────────────────────────────────────────────────────
     let mut provider_rows = Vec::new();
-    let provider_items: Vec<(String, String, bool)> = AiProviderId::ALL
-        .into_iter()
+    let provider_items: Vec<(String, String, bool)> = AiProviderId::offered()
         .map(|p| (p.slug().to_owned(), p.label().to_owned(), p == provider))
         .collect();
     let provider_picker = ai_popup_button::<S>(
@@ -2223,6 +2282,8 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             ollama_col = ollama_col.child(banner);
         }
         provider_rows.push(ollama_col);
+    } else if provider == AiProviderId::AppleIntelligence {
+        provider_rows.push(apple_row::<S>(k, mail, testing_here, loading_models, key_notice.clone()));
     }
 
     out = out.child(group_card(k, "ai-provider-grp", Some("ai-heading"), Some("Provider"), provider_rows));
@@ -2241,7 +2302,8 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     // Not while OpenCode does the work and this one has no key: two cards then each said which model
     // sorts the mail, and this one asked for a key nothing needed.
     let idle = mail.opencode_on() == Some(true) && provider.needs_key() && cfg.key_source == KeySource::None;
-    if provider != AiProviderId::OpenCode && !idle {
+    // Nor for Apple Intelligence, which has one model and nothing to set.
+    if !matches!(provider, AiProviderId::OpenCode | AiProviderId::AppleIntelligence) && !idle {
         let fetched = mail.ai.models.get(&provider);
         let fallback_models;
         let model_slice: &[AiModelInfo] = match fetched {
@@ -2814,6 +2876,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             Some("budget") => "Paused — daily token cap reached",
             Some("auth") => "Paused — check API key",
             Some("offline") => "Paused — offline",
+            Some("notReady") => "Apple Intelligence isn't ready, so mail is sorted without it",
             Some("timeout") => "Paused — the AI took too long to answer",
             Some("off") => "The AI doesn't sort by itself",
             _ => "Paused",

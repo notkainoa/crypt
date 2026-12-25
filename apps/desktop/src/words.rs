@@ -933,6 +933,8 @@ pub fn took_back(n: usize) -> String {
 pub const CSV_SAVED: &str = "Receipts exported";
 pub const CSV_NOT_SAVED: &str = "Couldn't save the file: it may be open in another app";
 pub const CSV_COPIED: &str = "The save window couldn't open, so the receipts are on the clipboard as CSV.";
+/// Under Apple Intelligence in Settings › AI: free, but small.
+pub const APPLE_READS_LITTLE: &str = "Free, with no key. It reads about one email at a time, so a long conversation may not fit.";
 /// Sorting by AI stopped for a while: several batches in a row got no answer in time.
 pub const AI_GAVE_UP: &str = "The AI took too long to answer, so mail is sorted without it for now. Try again in Settings › AI.";
 pub const ACCOUNT_OFF: &str = "AI is off for this account. You can turn it on in Settings › AI.";
@@ -946,6 +948,9 @@ pub fn draft_problem(reason: &str, offline: bool) -> &'static str {
         "offline" => "Couldn't reach the AI. Try again, or check its address in Settings › AI.",
         "rateLimited" => "The AI is busy. Try again in a minute.",
         "budget" => "Today's AI limit is used up. You can raise it in Settings › AI.",
+        "notReady" => "Apple Intelligence isn't ready on this Mac. Settings › AI says why.",
+        "tooLong" => "This is more than Apple Intelligence can read at once, so there's no draft.",
+        "refused" => "Apple Intelligence wouldn't write this one.",
         "noReply" => "This sender doesn't take replies, so there's no draft.",
         "safetyBlocked" => "No draft: this message looks unsafe.",
         "accountOff" => ACCOUNT_OFF,

@@ -2,6 +2,7 @@
 //! pre-extractor, anti-hallucination & security verifiers, offline heuristic classifier,
 //! single-pass batched triage prompts, and streaming AI chat backend.
 
+pub mod apple;
 mod ask_action;
 pub mod asks;
 pub mod chat_engine;

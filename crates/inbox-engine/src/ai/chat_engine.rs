@@ -697,23 +697,9 @@ fn format_short_date(ms: i64, clock: &LocalClock) -> String {
 // Real LLM Streaming Chat Mode
 // =================================================================================================
 
-async fn run_live_chat(
-    params: &mut ChatRunParams,
-    emit: &mut Emitter,
-    ctx: &RetrievedContext,
-    session_tainted: bool,
-    target: &ProviderTarget,
-) -> ChatRunSettlement {
-    if !ctx.sources.is_empty() {
-        emit.step(format!(
-            "Reading {} matching conversation{}",
-            ctx.sources.len(),
-            if ctx.sources.len() == 1 { "" } else { "s" }
-        ));
-    }
-
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let system = build_chat_system_prompt(&nonce, &params.clock, ctx.sources.len());
+/// The whole question for the model: the rules, the conversation so far and the mail that matched.
+fn chat_request(params: &ChatRunParams, ctx: &RetrievedContext, nonce: &str, target: &ProviderTarget, with_history: bool) -> CompletionRequest {
+    let system = build_chat_system_prompt(nonce, &params.clock, ctx.sources.len());
 
     // Build multi-turn conversation history + current turn with nonce-fenced sources.
     let mut turns: Vec<ChatTurn> = Vec::new();
@@ -726,7 +712,7 @@ async fn run_live_chat(
     } else {
         &params.history[..]
     };
-    let start_idx = hist_slice.len().saturating_sub(MAX_HISTORY_TURNS);
+    let start_idx = if with_history { hist_slice.len().saturating_sub(MAX_HISTORY_TURNS) } else { hist_slice.len() };
     for msg in &hist_slice[start_idx..] {
         if msg.text.trim().is_empty() || msg.status == AiChatMessageStatus::Streaming {
             continue;
@@ -741,10 +727,10 @@ async fn run_live_chat(
     }
     turns.push(ChatTurn {
         role: ChatRole::User,
-        content: build_chat_user_turn(&params.query, &params.scope, ctx, &nonce),
+        content: build_chat_user_turn(&params.query, &params.scope, ctx, nonce),
     });
 
-    let req = CompletionRequest {
+    CompletionRequest {
         system,
         messages: turns,
         model: target.model.clone(),
@@ -752,7 +738,81 @@ async fn run_live_chat(
         max_tokens: 1024,
         json_mode: false,
         reasoning: Some(target.reasoning),
+    }
+}
+
+/// The question with as much of the mail that matched as Apple Intelligence reads at once: first
+/// without what was said before in this chat, then without the conversations that matched least.
+/// Answers what is left, and whether the earlier turns were left out: `left_out_note` tells the person.
+async fn fit_for_apple(
+    params: &ChatRunParams,
+    ctx: &RetrievedContext,
+    nonce: &str,
+    target: &ProviderTarget,
+) -> Result<(RetrievedContext, CompletionRequest, bool), crate::ai::provider::ProviderError> {
+    let mut left = ctx.clone();
+    let has_history = params.history.iter().any(|m| m.text.trim() != params.query.trim() && !m.text.trim().is_empty());
+    let mut with_history = true;
+    loop {
+        let req = chat_request(params, &left, nonce, target, with_history);
+        if crate::ai::apple::fits(&req).await? {
+            return Ok((left, req, has_history && !with_history));
+        }
+        if with_history && has_history {
+            with_history = false;
+        } else if left.sources.len() > 1 {
+            left.sources.pop();
+        } else {
+            return Err(crate::ai::provider::ProviderError::TooMuch);
+        }
+    }
+}
+
+/// What an answer from Apple Intelligence was made without, said under it.
+fn left_out_note(read: usize, matching: usize, history_left_out: bool) -> Option<String> {
+    let mail = (read < matching).then(|| format!("read {read} of the {matching} conversations that matched"));
+    let chat = history_left_out.then(|| "didn't reread what was said earlier in this chat".to_owned());
+    let what = [mail, chat].into_iter().flatten().collect::<Vec<_>>().join(" and ");
+    (!what.is_empty()).then(|| format!("\n\n*Apple Intelligence can't take in much at once: for this answer it {what}.*"))
+}
+
+async fn run_live_chat(
+    params: &mut ChatRunParams,
+    emit: &mut Emitter,
+    ctx: &RetrievedContext,
+    session_tainted: bool,
+    target: &ProviderTarget,
+) -> ChatRunSettlement {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let matching = ctx.sources.len();
+    let (ctx, req, history_left_out) = if target.provider == inbox_api::AiProviderId::AppleIntelligence {
+        match fit_for_apple(params, ctx, &nonce, target).await {
+            Ok(fitted) => fitted,
+            Err(e) => {
+                emit.error(e.code(), e.to_string());
+                return settled_msg(
+                    params,
+                    String::new(),
+                    vec![],
+                    vec![],
+                    AiChatMessageStatus::Failed,
+                    Some(target.model.clone()),
+                    TokenUsage::default(),
+                    Some(target.provider),
+                );
+            }
+        }
+    } else {
+        (ctx.clone(), chat_request(params, ctx, &nonce, target, true), false)
     };
+    let ctx = &ctx;
+    if !ctx.sources.is_empty() {
+        emit.step(format!(
+            "Reading {} matching conversation{}",
+            if ctx.sources.len() < matching { format!("{} of {matching}", ctx.sources.len()) } else { matching.to_string() },
+            if matching == 1 { "" } else { "s" }
+        ));
+    }
 
     let mut cited_indices: BTreeSet<u8> = BTreeSet::new();
     let mut emitted_citations: Vec<AiCitation> = Vec::new();
@@ -794,6 +854,13 @@ async fn run_live_chat(
             }
         }
         emit.token(safe_tail);
+    }
+
+    if stream_res.is_ok()
+        && let Some(note) = left_out_note(ctx.sources.len(), matching, history_left_out)
+    {
+        visible_text.push_str(&note);
+        emit.token(note);
     }
 
     let final_text = sanitize_chat_response_text(&visible_text, ctx.sources.len(), &nonce);
@@ -2201,6 +2268,47 @@ mod tests {
             })
             .collect();
         assert!(!all_tokens.contains("<PROPOSALS>"));
+    }
+
+    /// What doesn't fit is left out whole, and the answer says so.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn apple_intelligence_says_what_it_did_not_read() {
+        let tmp = TempStoreDir::new("apple-ask");
+        let clock = LocalClock::new(1_797_552_000_000, 0);
+        seed_test_mailbox(&tmp.0, clock.now_ms);
+        let ask = |query: &str, history: Vec<AiChatMessage>| {
+            let (events, _heard) = mpsc::channel();
+            run_chat(ChatRunParams {
+                dir: tmp.0.clone(),
+                run_id: "run-apple".into(),
+                session_id: "sess-apple".into(),
+                assistant_msg_id: "msg-apple".into(),
+                query: query.into(),
+                scope: AiChatScope::AllMail,
+                history,
+                target: Some(ProviderTarget {
+                    provider: inbox_api::AiProviderId::AppleIntelligence,
+                    model: inbox_api::APPLE_MODEL.into(),
+                    base_url: String::new(),
+                    api_key: None,
+                    reasoning: inbox_api::EffectiveReasoning::Medium,
+                }),
+                clock: clock.clone(),
+                events,
+                wake: Arc::new(|| {}),
+                cancel: CancelToken::new(),
+            })
+        };
+        // The stand-in has no room for a second conversation, nor for what was said before.
+        let before = AiChatMessage { role: AiChatRole::User, text: "something said earlier".into(), status: AiChatMessageStatus::Done, ..AiChatMessage::default() };
+        let said = ask("Summarize my inbox", vec![before]).await.message;
+        assert_eq!(said.status, AiChatMessageStatus::Done);
+        assert!(said.text.starts_with("It is due Dec 22 [1]."), "{}", said.text);
+        assert!(said.text.contains("read 1 of the ") && said.text.contains("conversations that matched and didn't reread what was said earlier"), "{}", said.text);
+        let none = ask("SAY-OFF", vec![]).await.message;
+        assert_eq!((none.status, none.text.as_str()), (AiChatMessageStatus::Failed, ""));
+        assert_eq!(left_out_note(3, 3, false), None);
     }
 
     #[test]

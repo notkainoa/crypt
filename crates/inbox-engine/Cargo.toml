@@ -32,6 +32,10 @@ url = "=2.5.9"
 jiff = "=0.2.46"
 uuid = { version = "=1.29.3", features = ["v4"] }
 
+# The Apple Intelligence helper (ai/apple.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+tokio = { version = "=1.54.1", features = ["process", "io-util"] }
+
 # The stand-in mail servers of tests/sign_in_again.rs and tests/hostile.rs.
 [dev-dependencies]
 base64 = "=0.22.1"

@@ -33,7 +33,7 @@ impl Worker {
         // zero double-reply.
         let cfg = self.store.ai_config()?;
         let live_target = if self.path == NetworkPath::Offline
-            && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode)
+            && !cfg.provider.answers_here()
         {
             None
         } else {
@@ -47,9 +47,7 @@ impl Worker {
             Some(t) => {
                 // Interactive lane gets a 25% headroom reserve above the daily background cap.
                 let est = provider::estimate_tokens(text).saturating_add(2_500);
-                let interactive_cap = cfg
-                    .daily_token_cap
-                    .saturating_add(cfg.daily_token_cap / 4);
+                let interactive_cap = cfg.cap_today().saturating_add(cfg.cap_today() / 4);
                 if self
                     .store
                     .reserve_ai_tokens(now, "interactive", est, interactive_cap)?

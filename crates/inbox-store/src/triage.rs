@@ -182,6 +182,11 @@ impl Default for StoredAiConfig {
 }
 
 impl StoredAiConfig {
+    /// How many tokens a day the provider in use may take: Apple Intelligence is free, so any number.
+    pub fn cap_today(&self) -> u64 {
+        if self.provider == AiProviderId::AppleIntelligence { u64::MAX } else { self.daily_token_cap }
+    }
+
     /// The view any client may read, with today's spend.
     pub fn view(&self, daily_tokens_used: u64) -> AiConfigView {
         AiConfigView {
@@ -1101,7 +1106,7 @@ impl Store {
     pub fn reserve_ai_tokens(&mut self, now_ms: i64, lane: &str, tokens: u64, cap: u64) -> Result<bool> {
         let day = usage_day(now_ms);
         let tx = self.db.transaction()?;
-        let spent: i64 = tx.query_row("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1", [day], |r| r.get(0))?;
+        let spent: i64 = tx.query_row("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1 AND provider<>'apple_intelligence'", [day], |r| r.get(0))?;
         let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
         if spent.saturating_add(tokens) > i64::try_from(cap).unwrap_or(i64::MAX) {
             return Ok(false);
@@ -1131,12 +1136,13 @@ impl Store {
         Ok(())
     }
 
-    /// Tokens spent today (reservations included), every lane.
+    /// Tokens spent today (reservations included), every lane. Not Apple Intelligence's: they are free,
+    /// and would use up the limit meant for a provider that is paid.
     pub fn ai_tokens_today(&self, now_ms: i64) -> Result<u64> {
         if !self.has_table("triage_usage")? {
             return Ok(0);
         }
-        let n: i64 = self.db.prepare_cached("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1")?.query_row([usage_day(now_ms)], |r| r.get(0))?;
+        let n: i64 = self.db.prepare_cached("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1 AND provider<>'apple_intelligence'")?.query_row([usage_day(now_ms)], |r| r.get(0))?;
         Ok(n.max(0) as u64)
     }
 
@@ -3061,6 +3067,12 @@ mod tests {
         assert!(!st.reserve_ai_tokens(t, "background", 100, 150).unwrap(), "past the cap");
         st.settle_ai_tokens(t, "background", "gemini", "flash", 100, 30, 10, 5).unwrap();
         assert_eq!(st.ai_tokens_today(t).unwrap(), 40);
+        // Apple Intelligence is free: it uses up nothing, and nothing stops it.
+        st.settle_ai_tokens(t, "background", "apple_intelligence", "apple-on-device", 0, 9_000, 500, 0).unwrap();
+        assert_eq!(st.ai_tokens_today(t).unwrap(), 40);
+        assert!(st.reserve_ai_tokens(t, "background", 100, 150).unwrap());
+        st.settle_ai_tokens(t, "background", "apple_intelligence", "apple-on-device", 100, 9_000, 500, 0).unwrap();
+        assert_eq!(StoredAiConfig { provider: AiProviderId::AppleIntelligence, ..StoredAiConfig::default() }.cap_today(), u64::MAX);
         let c = st.patch_ai_config(&AiConfigPatch { provider: Some(AiProviderId::Anthropic), daily_token_cap: Some(9), ..AiConfigPatch::default() }, t).unwrap();
         assert_eq!((c.triage_model.as_str(), c.daily_token_cap), (AiProviderId::Anthropic.default_triage_model(), 9));
         let c = st.set_ai_key_source(AiProviderId::Anthropic, Some("0b6c3f8e-3c4f-4c41-9d0a-6a4e0f1b2c3d".into()), KeySource::Keychain, t).unwrap();

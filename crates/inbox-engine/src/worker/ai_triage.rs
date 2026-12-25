@@ -101,6 +101,8 @@ pub(super) struct TriageRunner {
     /// Mail that got no answer because the provider doesn't have the model, refuses a setting or took
     /// too long: due again once another model or address is chosen.
     unanswered: BTreeSet<(String, String)>,
+    /// Apple Intelligence was away when mail was to be sorted: that mail is due once it's back.
+    apple_away: bool,
     /// The last batch that was sent before the provider, model, address or key changed.
     asked_before: u64,
 }
@@ -331,7 +333,9 @@ impl Worker {
         provider: AiProviderId,
         force_refresh: bool,
     ) -> Result<()> {
+        // (Apple Intelligence is asked every time: it can be switched off at any moment.)
         if !force_refresh
+            && provider != AiProviderId::AppleIntelligence
             && let Some((fetched_at, cached)) = self.triage.model_cache.get(&provider)
             && fetched_at.elapsed() < MODEL_CACHE_TTL
         {
@@ -362,8 +366,8 @@ impl Worker {
             }
         };
 
-        let local_loopback = matches!(provider, AiProviderId::Ollama | AiProviderId::OpenCode)
-            && provider::is_loopback_url(&base_url);
+        let local_loopback = provider == AiProviderId::AppleIntelligence
+            || provider.answers_here() && provider::is_loopback_url(&base_url);
         if self.path == NetworkPath::Offline && !local_loopback {
             self.reply(
                 id,
@@ -462,7 +466,21 @@ impl Worker {
                 .model_cache
                 .insert(provider, (Instant::now(), list.clone()));
         }
+        let apple_is_here = provider == AiProviderId::AppleIntelligence && list.source == AiModelsSource::Live;
         self.reply(id, Ok(Answer::AiModels(list)));
+        if apple_is_here {
+            self.apple_is_back();
+        }
+    }
+
+    /// Apple Intelligence answers again: what it couldn't sort while it was away is due.
+    fn apple_is_back(&mut self) {
+        if std::mem::take(&mut self.triage.apple_away)
+            && let Ok(cfg) = self.store.ai_config()
+            && cfg.provider == AiProviderId::AppleIntelligence
+        {
+            self.aplos_asks_another(cfg.auto_triage);
+        }
     }
 
     /// Lightweight connectivity test against `provider` (runs off-actor in `self.jobs`).
@@ -519,7 +537,7 @@ impl Worker {
         cfg: &inbox_store::triage::StoredAiConfig,
         est: u64,
     ) -> Result<std::result::Result<provider::ProviderTarget, &'static str>> {
-        if self.path == NetworkPath::Offline {
+        if self.path == NetworkPath::Offline && cfg.provider != AiProviderId::AppleIntelligence {
             return Ok(Err("offline"));
         }
         let target = match provider::resolve_target(&self.dir, self.fixture, cfg, None, true, true) {
@@ -527,7 +545,7 @@ impl Worker {
             Ok(None) => return Ok(Err("notConfigured")),
             Err(e) => return Ok(Err(e.code())),
         };
-        let cap = cfg.daily_token_cap.saturating_add(cfg.daily_token_cap / 4);
+        let cap = cfg.cap_today().saturating_add(cfg.cap_today() / 4);
         Ok(if self.store.reserve_ai_tokens(submission::now(), "interactive", est, cap)? {
             Ok(target)
         } else {
@@ -810,10 +828,12 @@ impl Worker {
             Some("off")
         } else if self.triage.auth_paused == Some(cfg.provider) {
             Some("auth")
-        } else if used >= cfg.daily_token_cap {
+        } else if self.triage.apple_away && cfg.provider == AiProviderId::AppleIntelligence {
+            Some("notReady")
+        } else if used >= cfg.cap_today() {
             Some("budget")
         } else if self.path == NetworkPath::Offline
-            && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode)
+            && !cfg.provider.answers_here()
         {
             Some("offline")
         } else {
@@ -1606,7 +1626,7 @@ impl Worker {
         };
 
         let offline_blocks_provider = self.path == NetworkPath::Offline
-            && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode);
+            && !cfg.provider.answers_here();
         let live_target = if offline_blocks_provider || self.triage.auth_paused == Some(cfg.provider) || self.triage_rests()
         {
             None
@@ -1667,7 +1687,12 @@ impl Worker {
                 && !poisoned
                 && !demo_background_skip;
 
-            if can_call_llm && llm_batch.len() < BATCH_SIZE {
+            let room = llm_batch.len() < triage_prompt::batch_size(cfg.provider);
+            if can_call_llm && !room && cfg.provider == AiProviderId::AppleIntelligence {
+                // It reads one at a time: the rest stay in the queue for the next turn.
+                continue;
+            }
+            if can_call_llm && room {
                 if is_manual {
                     llm_batch_manual = true;
                 }
@@ -1702,10 +1727,10 @@ impl Worker {
             let (lane, reserve_cap) = if llm_batch_manual {
                 (
                     "interactive",
-                    cfg.daily_token_cap.saturating_add(cfg.daily_token_cap / 4),
+                    cfg.cap_today().saturating_add(cfg.cap_today() / 4),
                 )
             } else {
-                ("background", cfg.daily_token_cap)
+                ("background", cfg.cap_today())
             };
             let est_in: u64 = llm_batch
                 .iter()
@@ -1912,6 +1937,12 @@ impl Worker {
         if let Some(wait_ms) = result.rate_limited_ms.filter(|_| !old) {
             let clamped = wait_ms.clamp(2_000, 300_000) as u64;
             self.triage.backoff_until = Some(Instant::now() + Duration::from_millis(clamped));
+        }
+
+        if result.not_ready {
+            self.triage.apple_away = true;
+        } else if provider == AiProviderId::AppleIntelligence && result.items.iter().any(|i| i.record.model.is_some()) {
+            self.apple_is_back();
         }
 
         let mut updated_keys = Vec::new();

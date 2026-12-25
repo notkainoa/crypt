@@ -644,6 +644,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         (AiProviderId::OpenRouter, "open_router", true, Some("OPENROUTER_API_KEY")),
         (AiProviderId::Ollama, "ollama", false, None),
         (AiProviderId::OpenCode, "open_code", false, None),
+        (AiProviderId::AppleIntelligence, "apple_intelligence", false, None),
     ];
     assert_eq!(AiProviderId::ALL.len(), providers.len());
     for (p, slug, needs_key, env_var) in providers {

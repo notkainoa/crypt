@@ -2329,7 +2329,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
 
     // Per-provider direct switch choices (guarded by "switch"/"provider"/verb/`>` so searching
     // emails for "openai" or "anthropic" never accidentally switches the active AI provider!).
-    for provider in AiProviderId::ALL {
+    for provider in AiProviderId::offered() {
         let provider_keywords: Vec<&'static str> = match provider {
             AiProviderId::Gemini => vec!["google", "gemini", "flash"],
             AiProviderId::Anthropic => vec!["anthropic", "claude", "sonnet", "haiku"],
@@ -2337,6 +2337,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
             AiProviderId::OpenRouter => vec!["openrouter"],
             AiProviderId::Ollama => vec!["ollama", "local", "offline"],
             AiProviderId::OpenCode => vec!["opencode"],
+            AiProviderId::AppleIntelligence => vec!["apple", "intelligence", "local", "offline"],
         };
         push(CommandDef {
             id: format!("ai.switch_provider.{}", provider.slug()),
