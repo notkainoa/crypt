@@ -112,6 +112,17 @@ fn openai(body: &Value) -> Verdict {
 /// openrouter.ai: the public model list (`mandatory`, `supported_efforts`), reasoning tokens.
 fn openrouter(body: &Value) -> Verdict {
     let model = body["model"].as_str().unwrap_or_default();
+    // Never think. Without a host that answers at the length asked for, there is none (provider selection).
+    let longest = match model {
+        "cohere/command-r-08-2024" => Some(4_000),
+        "amazon/nova-lite-v1" => Some(5_120),
+        "google/gemma-2-27b-it" => Some(2_048),
+        "perplexity/sonar-pro" => Some(8_000),
+        _ => None,
+    };
+    if let Some(longest) = longest {
+        return if body["max_tokens"].as_u64() > Some(longest) { refuse(404, "No endpoints found that can handle the requested parameters.") } else { Ok("none") };
+    }
     let (lowest, default) = match model {
         "anthropic/claude-haiku-5.5" | "openai/gpt-6-luna" => ("none", "medium"),
         "anthropic/claude-sonnet-5.6" | "openai/gpt-6.2-sol" => ("low", "medium"),
@@ -155,6 +166,8 @@ fn answer(provider: AiProviderId, path: &str, body: &Value) -> (u16, &'static st
         .into_iter()
         .find_map(Value::as_u64)
         .unwrap_or(0);
+    // OpenRouter's reasoning page: "high" takes about 80% of the limit.
+    let thinking = if provider == AiProviderId::OpenRouter { thinking.min(limit * 4 / 5) } else { thinking };
     let needed = thinking + if ping { 5 } else { 250 };
     let text = if limit >= needed { "The answer." } else { "" };
     let body = match (provider, stream) {
@@ -300,6 +313,8 @@ async fn openrouter_takes_every_request() {
         &["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.6", "google/gemini-3.5-flash-lite", "openai/gpt-6-luna", "openai/gpt-6.2-sol"],
     )
     .await;
+    // These can't answer at length.
+    all_requests_are_taken(AiProviderId::OpenRouter, &["cohere/command-r-08-2024", "amazon/nova-lite-v1", "google/gemma-2-27b-it", "perplexity/sonar-pro"]).await;
     // These always think.
     all_requests_are_taken(
         AiProviderId::OpenRouter,

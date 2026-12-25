@@ -1189,18 +1189,20 @@ impl AiProviderId {
     }
     /// The model to use instead of `model`, when that is one Aplos itself used to start this task
     /// with and its maker has shut it down or passes it on to another. The settings keep such a name
-    /// for people who never picked one. An old starting model that still works is left alone.
+    /// for people who never picked one. An old starting model that still works is left alone. The
+    /// new one is of the same maker: this never changes which company reads the mail.
     pub fn retired_default_replacement(self, model: &str, for_chat: bool) -> Option<&'static str> {
-        let retired = match (self, for_chat) {
-            (AiProviderId::Gemini, false) => "gemini-2.5-flash",
-            (AiProviderId::Gemini, true) => "gemini-2.5-pro",
-            (AiProviderId::Anthropic, true) => "claude-sonnet-4-5",
-            (AiProviderId::OpenAi, false) => "gpt-5-mini",
-            (AiProviderId::OpenAi, true) => "gpt-5",
-            (AiProviderId::OpenRouter, false) => "google/gemini-2.5-flash",
+        let (retired, new) = match (self, for_chat) {
+            (AiProviderId::Gemini, false) => ("gemini-2.5-flash", self.default_triage_model()),
+            (AiProviderId::Gemini, true) => ("gemini-2.5-pro", self.default_chat_model()),
+            (AiProviderId::Anthropic, true) => ("claude-sonnet-4-5", self.default_chat_model()),
+            (AiProviderId::OpenAi, false) => ("gpt-5-mini", self.default_triage_model()),
+            (AiProviderId::OpenAi, true) => ("gpt-5", self.default_chat_model()),
+            // Not today's start, which is Anthropic's.
+            (AiProviderId::OpenRouter, false) => ("google/gemini-2.5-flash", "google/gemini-3.5-flash-lite"),
             _ => return None,
         };
-        (model.trim() == retired).then(|| if for_chat { self.default_chat_model() } else { self.default_triage_model() })
+        (model.trim() == retired).then_some(new)
     }
     /// Curated fallback models offered when live discovery is unavailable.
     pub fn default_models(self) -> Vec<AiModelInfo> {
@@ -1479,6 +1481,18 @@ const LOWEST_EFFORT: &[(&str, &str, (u32, u32), &str)] = &[
     ("o4", "", (0, 0), "low"),
     ("deepseek-r1", "", (0, 0), "low"),
 ];
+
+/// Models that never think and whose answers may only be short, by the start of their names: all of
+/// those on OpenRouter's list of Dec 24, 2026 that manage less than 8,000 tokens. It finds no host for them when asked for more tokens.
+const NEVER_THINKS: &[&str] = &[
+    "command-r", "gemma-2-", "gpt-4", "hy-mt2", "l3-lunaris", "mythomax", "nova-lite", "nova-micro", "nova-pro", "summarize", "ui-tars",
+];
+
+/// Whether `model_id` is known never to think, so that its answers need no room for it.
+pub fn model_never_thinks(model_id: &str) -> bool {
+    let bare = bare_model_id(model_id);
+    NEVER_THINKS.iter().any(|start| bare.starts_with(start))
+}
 
 /// The lowest effort `model_id` is known to take, or `None` where that isn't known.
 pub fn lowest_effort(model_id: &str) -> Option<&'static str> {
@@ -2843,6 +2857,20 @@ mod tests {
     }
 
     #[test]
+    fn models_with_short_answers_are_known_never_to_think() {
+        for model in [
+            "cohere/command-r-08-2024", "cohere/command-r-plus-08-2024", "cohere/command-r7b-12-2024", "amazon/nova-lite-v1", "amazon/nova-micro-v1",
+            "amazon/nova-pro-v1", "google/gemma-2-27b-it", "openai/gpt-4o-2024-05-13", "tencent/hy-mt2-1.8b", "tencent/hy-mt2-30b-a3b",
+            "tencent/hy-mt2-7b", "bytedance/ui-tars-1.5-7b", "scaledown/summarize", "sao10k/l3-lunaris-8b", "gryphe/mythomax-l2-13b",
+        ] {
+            assert!(model_never_thinks(model) && lowest_effort(model).is_none(), "{model}");
+        }
+        for model in ["maker/new-model", "amazon/nova-2-lite-v1", "openai/gpt-oss-120b", "gpt-5-mini", "google/gemma-4-31b-it", "tencent/hy4.1-flash", "deepseek/deepseek-r1", ""] {
+            assert!(!model_never_thinks(model), "{model}");
+        }
+    }
+
+    #[test]
     fn only_a_starting_model_that_is_gone_is_replaced() {
         use AiProviderId::{Anthropic, Gemini, Ollama, OpenAi, OpenRouter};
         for (provider, chat, old, new) in [
@@ -2851,10 +2879,13 @@ mod tests {
             (Anthropic, true, "claude-sonnet-4-5", "claude-sonnet-5-6"),
             (OpenAi, false, "gpt-5-mini", "gpt-6-luna"),
             (OpenAi, true, "gpt-5", "gpt-6.2-sol"),
-            (OpenRouter, false, "google/gemini-2.5-flash", "anthropic/claude-haiku-5.5"),
+            (OpenRouter, false, "google/gemini-2.5-flash", "google/gemini-3.5-flash-lite"),
         ] {
             assert_eq!(provider.retired_default_replacement(old, chat), Some(new), "{old}");
             assert_eq!(provider.retired_default_replacement(old, !chat), None, "{old} was never the start of the other task");
+            assert!(provider.default_models().iter().any(|m| m.id == new), "{new} is offered");
+            let maker = |id: &str| id.split_once('/').map(|(maker, _)| maker.to_owned());
+            assert_eq!(maker(old), maker(new), "the same company reads the mail");
         }
         for (provider, chat, kept) in [
             // Old starting models that still work.

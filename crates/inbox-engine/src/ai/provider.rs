@@ -15,7 +15,7 @@ pub use inbox_api::{
 };
 use inbox_api::{
     AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel, effort_to_send, lowest_effort,
-    model_requires_min_thinking,
+    model_never_thinks, model_requires_min_thinking,
 };
 use inbox_store::triage::StoredAiConfig;
 use serde::{Deserialize, Serialize};
@@ -1703,13 +1703,21 @@ fn openai_body<'a>(
             // OpenRouter fits a chosen level to models Aplos doesn't know. ChatGPT's variants take none.
             let chat_variant = lower_model.starts_with("openai/gpt-") && lower_model.contains("-chat");
             let chosen = (level != EffectiveReasoning::Off && !chat_variant).then(|| level.slug());
+            let known = effort.is_some();
             let effort = effort.or(chosen);
             if let Some(effort) = effort {
                 reasoning = Some(OpenRouterReasoning { effort });
                 omit_temperature = !matches!(effort, "none" | "minimal");
             }
-            // Without an effort the model may think at its own default.
-            max_tokens = Some(req.max_tokens.saturating_add(thinking_room(effort.unwrap_or("medium"))));
+            // Without an effort the model may think at its own default. OpenRouter finds no host for a
+            // model that can't answer at the length asked for. Those not in Aplos's tables all manage
+            // 8,000 (its list of Dec 24, 2026).
+            let room = match thinking_room(effort.unwrap_or("medium")) {
+                _ if model_never_thinks(&lower_model) => 0,
+                room if known => room,
+                room => room.min(8_000u32.saturating_sub(req.max_tokens)),
+            };
+            max_tokens = Some(req.max_tokens.saturating_add(room));
             // Also omit temperature when routing to Anthropic or OpenAI reasoning models via OpenRouter.
             if lower_model.starts_with("anthropic/") || newer_limits {
                 omit_temperature = true;
@@ -2930,6 +2938,12 @@ pub fn parse_opencode_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderEr
 // High-Level Provider Operations: test_provider & draft_reply
 // =================================================================================================
 
+/// Whether a server of the person's own answers, not the provider's. A model there may spend the
+/// connection test's short answer on thinking and still work.
+fn on_own_server(target: &ProviderTarget) -> bool {
+    target.provider == AiProviderId::Ollama || target.base_url != default_base_url(target.provider)
+}
+
 /// Lightweight real connectivity test against the provider, measuring latency in ms.
 pub async fn test_provider(
     provider: AiProviderId,
@@ -2963,8 +2977,7 @@ pub async fn test_provider(
         reasoning: Some(EffectiveReasoning::Off),
     };
     match complete(target, &req, TEST_TIMEOUT).await {
-        // A local model may spend this short answer on thinking and still work.
-        Ok(resp) if resp.text.trim().is_empty() && provider != AiProviderId::Ollama => AiProviderTestResult {
+        Ok(resp) if resp.text.trim().is_empty() && !on_own_server(target) => AiProviderTestResult {
             provider,
             ok: false,
             model: Some(resp.model),
@@ -3560,8 +3573,13 @@ mod tests {
             api_key: Some(Zeroizing::new("sk-test-key".into())),
             reasoning: EffectiveReasoning::Off,
         };
-        assert!(!test_provider(AiProviderId::OpenRouter, Some(&target(AiProviderId::OpenRouter))).await.ok);
-        assert!(test_provider(AiProviderId::Ollama, Some(&target(AiProviderId::Ollama))).await.ok, "as before");
+        // This made-up server is one of the person's own: it works, whatever the model did.
+        assert!(test_provider(AiProviderId::OpenAi, Some(&target(AiProviderId::OpenAi))).await.ok);
+        assert!(test_provider(AiProviderId::Ollama, Some(&target(AiProviderId::Ollama))).await.ok);
+        for provider in [AiProviderId::Gemini, AiProviderId::Anthropic, AiProviderId::OpenAi, AiProviderId::OpenRouter] {
+            let base_url = resolve_base_url(provider, None).unwrap();
+            assert!(!on_own_server(&ProviderTarget { base_url, ..target(provider) }), "{provider:?} itself");
+        }
     }
 
     #[tokio::test]
@@ -3891,6 +3909,7 @@ mod tests {
             inbox_store::triage::StoredProviderModels {
                 triage_model: "qwen2.5:7b".into(),
                 chat_model: "llama3.2".into(),
+                own_server: false,
             },
         );
 
@@ -4071,9 +4090,15 @@ mod tests {
         let or_unknown = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("maker/new-model", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
         assert!(or_unknown.get("reasoning").is_none());
         assert_eq!(or_unknown.get("max_tokens").and_then(|x| x.as_u64()), Some(512 + 4_096));
+        // One that never thinks and can't answer at length is asked for no more than before.
+        for level in [EffectiveReasoning::Off, EffectiveReasoning::Medium, EffectiveReasoning::High] {
+            let short = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("cohere/command-r-08-2024", Some(level)), false, false, false)).unwrap();
+            assert_eq!(short.get("max_tokens").and_then(|x| x.as_u64()), Some(512));
+        }
         // A level somebody chose still goes out for it, as before.
         let or_chosen = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("maker/new-model", Some(EffectiveReasoning::High)), false, false, false)).unwrap();
         assert_eq!(or_chosen.pointer("/reasoning/effort").and_then(|x| x.as_str()), Some("high"));
+        assert_eq!(or_chosen.get("max_tokens").and_then(|x| x.as_u64()), Some(8_000), "some can't answer at more");
 
         // 5. Ollama: think: false for Off, think: true for Low/Medium/High (and omits temperature when think: true).
         let oll_off = serde_json::to_value(openai_body(AiProviderId::Ollama, &mk_req("qwen3:8b", Some(EffectiveReasoning::Off)), false, false, true)).unwrap();
