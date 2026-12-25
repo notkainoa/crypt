@@ -53,9 +53,9 @@ pub(super) struct TriageRunner {
     /// Failed tries for each conversation, and until when it's given up on. They say something about
     /// the provider, model, address and key that were asked: another of these starts from none.
     pub(super) failures: BTreeMap<(String, String), (u32, i64)>,
-    /// What the rules sorted only because the provider doesn't have the model or refuses a setting:
-    /// due again once another model or address is chosen.
-    refused: BTreeSet<(String, String)>,
+    /// Mail that got no answer because the provider doesn't have the model, refuses a setting or took
+    /// too long: due again once another model or address is chosen.
+    unanswered: BTreeSet<(String, String)>,
     /// The last batch that was sent before the provider, model, address or key changed.
     asked_before: u64,
 }
@@ -78,6 +78,7 @@ impl TriageRunner {
         if reason != "cancelled" {
             for pair in pairs {
                 self.count_failure(pair, now);
+                self.unanswered.insert(pair.clone());
             }
         }
     }
@@ -198,23 +199,23 @@ impl Worker {
 
     /// Sorting asks another provider, model or address from now on, or with another key. Failed tries
     /// don't count for it, nor does what the one before still answers. With Auto-triage on, the mail
-    /// that one refused for good is due again; nothing else is.
+    /// that one gave no answer for is due again, and the ordinary catch-up takes it from there. Only
+    /// what a catch-up covers is marked: not mail that is in Trash or Spam by now, or out of its range.
     fn aplos_asks_another(&mut self, auto_triage: bool) {
         self.triage.failures.clear();
         self.triage.asked_before = self.triage.batch_epoch;
-        let refused = std::mem::take(&mut self.triage.refused);
-        if !auto_triage {
-            return;
-        }
-        // Not what the person has filed since, or another device's model has sorted.
-        let by_the_rules = |r: &TriageRecord| r.model.is_none() && !r.prompt_injection_suspected && matches!(r.decided_by, DecidedBy::Facts | DecidedBy::Heuristic | DecidedBy::KindMemory);
-        let due: Vec<(String, String)> = refused.into_iter().filter(|(a, c)| self.store.triage_record(a, c).ok().flatten().is_some_and(|(r, _)| by_the_rules(&r))).collect();
-        if due.is_empty() {
+        let unanswered = std::mem::take(&mut self.triage.unanswered);
+        if !auto_triage || unanswered.is_empty() {
             return;
         }
         let now = submission::now();
-        crate::log::ok_or_note("mark refused triage stale", self.store.mark_triage_stale(&due, now));
-        crate::log::ok_or_note("enqueue refused triage", self.store.enqueue_triage(&due, 2, "refused", now));
+        let covered = self.store.ai_config().and_then(|cfg| self.store.inbox_triage_targets_scoped(TriageRunMode::RetriageAll, cfg.catchup_scope, &cfg.disabled_accounts, now, None));
+        let by_the_rules = |r: &TriageRecord| r.state == TriageState::Seeded && r.model.is_none() && !r.prompt_injection_suspected;
+        let mut due = crate::log::ok_or_note("find unanswered triage", covered).unwrap_or_default();
+        due.retain(|pair| unanswered.contains(pair) && self.store.triage_record(&pair.0, &pair.1).ok().flatten().is_some_and(|(r, _)| by_the_rules(&r)));
+        if !due.is_empty() && crate::log::ok_or_note("mark unanswered triage stale", self.store.mark_triage_stale(&due, now)).is_some() {
+            self.aplos_auto_catchup();
+        }
     }
 
     /// Store `key` in OS Keychain under `AI_SERVICE` with a deterministic 36-char lowercase UUIDv4
@@ -1643,7 +1644,6 @@ impl Worker {
         // Another provider, model, address or key was chosen meanwhile. A model's answer still counts
         // (it's paid for), but a failure or a refusal says nothing about the one asked now.
         let old = epoch <= self.triage.asked_before;
-        let auto_triage = self.store.ai_config().is_ok_and(|cfg| cfg.auto_triage);
 
         let mut pause_reason: Option<&'static str> = None;
         if let Some(err) = result.auth_error.as_ref().filter(|_| !old) {
@@ -1668,10 +1668,10 @@ impl Worker {
                 // It's in the queue still, and due.
                 continue;
             }
-            if item.refused && auto_triage {
-                self.triage.refused.insert(pair.clone());
-            } else {
-                self.triage.refused.remove(&pair);
+            if item.refused {
+                self.triage.unanswered.insert(pair.clone());
+            } else if !item.defer_transient {
+                self.triage.unanswered.remove(&pair);
             }
 
             if item.defer_transient {
@@ -1875,7 +1875,6 @@ impl Worker {
         now: i64,
         updated_keys: &mut Vec<Key>,
     ) {
-        self.triage.refused.remove(&(snap.account.clone(), snap.conversation.clone()));
         self.maybe_hold_visible(&snap.account, &snap.conversation, rec, now);
         match self
             .store
@@ -2026,13 +2025,14 @@ mod tests {
             assert!(!given_up(&t), "{reason}: a cancel is not a try");
             t.count_aborted(&pairs, reason, now);
             assert!(given_up(&t), "{reason}: the third try is the last");
+            assert!(pairs.iter().all(|p| t.unanswered.contains(p)), "{reason}: another model may answer");
         }
 
         let mut t = TriageRunner::default();
         for _ in 0..10 {
             t.count_aborted(&pairs, "cancelled", now);
         }
-        assert!(t.failures.is_empty());
+        assert!(t.failures.is_empty() && t.unanswered.is_empty());
     }
 
     #[tokio::test]

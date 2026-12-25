@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use inbox_api::{AiConfigPatch, AiProviderId, Answer, Command, Event};
+use inbox_api::{AiConfigPatch, AiProviderId, Answer, Command, Event, TriageCatchupScope};
 use inbox_source::{Actor, Change, ChangePage, Collection, Conversation, Discovery, Entry, Feature, Filing, PageEnd, Role, Support};
 use zeroize::Zeroizing;
 
@@ -98,7 +98,8 @@ struct App {
     _folder: Folder,
 }
 
-fn seed(folder: &std::path::Path) {
+/// One mail that came so many days ago, in the inbox or in Trash.
+fn seed(folder: &std::path::Path, days: i64, trash: bool) {
     let mut store = inbox_store::Store::create(folder, None, true).expect("a mailbox");
     store.init_credentials().expect("credentials");
     store.init_google().expect("google");
@@ -108,6 +109,7 @@ fn seed(folder: &std::path::Path) {
     store.init_search().expect("search");
     store.enable_projection(0).expect("lists");
     let inbox = Collection { key: "work:inbox".into(), name: "Inbox".into(), role: Role::Inbox };
+    let bin = Collection { key: "work:trash".into(), name: "Trash".into(), role: Role::Trash };
     store
         .register(&Discovery {
             account: "work".into(),
@@ -118,11 +120,11 @@ fn seed(folder: &std::path::Path) {
             filing: Filing::Folders,
             capabilities: vec![(Feature::Archive, Support::Native)],
             stream: "main".into(),
-            collections: vec![inbox],
+            collections: vec![inbox, bin],
             label_colors: vec![],
         })
         .expect("an account");
-    let now = inbox_api::LocalClock::now().now_ms - 5_000;
+    let now = inbox_api::LocalClock::now().now_ms - 5_000 - days * 86_400_000;
     let changes = vec![
         Change::Conversation(Conversation { key: "c1".into(), title: "Launch checklist".into(), last_ms: now, category: "People".into(), team: false }),
         Change::Entry(Entry {
@@ -136,7 +138,7 @@ fn seed(folder: &std::path::Path) {
             preview: "Could you review the launch checklist before Friday?".into(),
             unread: true,
             starred: false,
-            collections: vec!["work:inbox".into()],
+            collections: vec![if trash { "work:trash" } else { "work:inbox" }.into()],
             parts: vec![],
             quoted: None,
             invite: None,
@@ -148,8 +150,11 @@ fn seed(folder: &std::path::Path) {
 impl App {
     /// Sorting is on, with OpenAI at this address, "model-one" and the key "sk-one".
     fn start(name: &str, address: &str) -> App {
+        App::with(name, address, 0, false, TriageCatchupScope::default())
+    }
+    fn with(name: &str, address: &str, days: i64, trash: bool, scope: TriageCatchupScope) -> App {
         let folder = Folder(std::env::temp_dir().join(format!("aplos-ai-switch-{name}-{}", std::process::id())));
-        seed(&folder.0);
+        seed(&folder.0, days, trash);
         let mut options = Options::new(folder.0.clone());
         options.fixture = true;
         options.automatic_sync = false;
@@ -174,6 +179,7 @@ impl App {
             triage_model: Some("model-one".into()),
             custom_base_url: Some(address.to_owned()),
             auto_triage: Some(true),
+            catchup_scope: Some(scope),
             ..AiConfigPatch::default()
         });
         app
@@ -383,4 +389,45 @@ fn what_the_old_provider_says_after_the_switch_does_not_count() {
     app.settled();
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!((first.sorted(), second.sorted()), (1, 0));
+}
+
+/// Refused, and since then deleted or out of the chosen range: it goes to no other model by itself.
+#[test]
+fn refused_mail_in_trash_or_out_of_range_goes_to_no_other_model() {
+    let refused = |app: &mut App, provider: &Provider| {
+        let began = Instant::now();
+        while provider.turned_away() == 0 {
+            assert!(began.elapsed() < Duration::from_secs(30), "never asked");
+            app.ask(Command::TriageStatus);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let on_screen = || Command::RowsInView { account: "work".into(), conversations: vec!["c1".into()] };
+
+    // In Trash. (A test can't move mail beside the running engine: it is asked about there by hand.)
+    let provider = Provider::start("model-two", GONE);
+    let mut app = App::with("trash", &provider.address, 0, true, TriageCatchupScope::Everything);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(provider.turned_away(), 0, "nothing in Trash is sent by itself");
+    app.ask(Command::TriageRetriage { thread_keys: vec![inbox_api::Key::new("work", "c1")], force: true });
+    refused(&mut app, &provider);
+    app.set(model("model-two"));
+    app.ask(on_screen());
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((provider.turned_away(), provider.sorted()), (1, 0), "from Trash");
+
+    // Two months old, and the range is made smaller after the refusal; with the same range it goes.
+    for narrower in [true, false] {
+        let provider = Provider::start("model-two", GONE);
+        let mut app = App::with(&format!("range-{narrower}"), &provider.address, 60, false, TriageCatchupScope::Everything);
+        refused(&mut app, &provider);
+        if narrower {
+            app.set(AiConfigPatch { catchup_scope: Some(TriageCatchupScope::ActiveAnd14Days), ..AiConfigPatch::default() });
+        }
+        app.set(model("model-two"));
+        app.ask(on_screen());
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!((provider.turned_away(), provider.sorted()), (1, usize::from(!narrower)), "a smaller range: {narrower}");
+    }
 }
