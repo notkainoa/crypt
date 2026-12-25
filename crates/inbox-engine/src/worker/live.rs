@@ -64,6 +64,7 @@ impl Worker {
             if let SyncState::Retry { cause, .. } = &w.state
                 && w.job.is_none()
                 && !asked_to_wait
+                && w.tries.nobody()
                 && self.nobody_answered(&a, cause)
             {
                 if let Some(w) = self.accounts.get_mut(&a) {

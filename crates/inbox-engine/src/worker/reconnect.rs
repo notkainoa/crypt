@@ -56,7 +56,10 @@ impl Tries {
             self.unanswered = 0;
             self.refused = self.refused.saturating_add(1);
         }
-        let wait = (f.poll * 2u32.pow(u32::from(self.refused.clamp(1, 8)))).min(Duration::from_secs(300));
+        // The wait there always was, by the failures of the same kind: never later than that,
+        // however short the time between two looks for mail is.
+        let failures = if f.nobody { self.unanswered } else { self.refused };
+        let wait = (f.poll * 2u32.pow(u32::from(failures.clamp(1, 8)))).min(Duration::from_secs(300));
         // A connection lost after the round saved new mail (a long first download over a link
         // that drops): within 5 s.
         if f.saved {
@@ -66,6 +69,10 @@ impl Tries {
         } else {
             wait
         }
+    }
+    /// Whether the last failure was one that nobody answered.
+    pub fn nobody(&self) -> bool {
+        self.unanswered > 0
     }
     /// The listening connection went, and nobody hears of new mail until the next round has looked
     /// and listens again: how long until that. `usual` is the wait without one. At once, spread
@@ -98,15 +105,26 @@ fn unanswered(nth: u8, front: bool, chance: u64) -> Duration {
 pub(super) fn chance(a: &str) -> u64 {
     std::hash::RandomState::new().hash_one(a)
 }
+/// Whether a fault says that nobody answered. Not where a password was sent and the connection
+/// then went or stayed silent (the connection says that of itself: SIGN_IN_CUT, SIGN_IN_SILENT):
+/// some servers answer a wrong one like that, and lock an account that is tried too often.
+fn away(f: &Fault) -> bool {
+    *f == Fault::Offline || matches!(f, Fault::Provider(p) if p.reason == "noAnswer")
+}
+/// The fault as it leaves the engine: to the person, a server that went at the sign-in is one that
+/// can't be reached, as it always was.
+pub(super) fn plainly(f: Fault) -> Fault {
+    match f {
+        Fault::Provider(p) if p.reason == source_imap::SIGN_IN_CUT => Fault::Offline,
+        Fault::Provider(p) if p.reason == source_imap::SIGN_IN_SILENT => Fault::Provider(s::ProviderFailure::local(s::FailureKind::Unavailable, "noAnswer")),
+        f => f,
+    }
+}
 impl Worker {
-    /// Whether a round failed because nobody answered. Not where a password was sent and the
-    /// connection then went: some servers answer a wrong one like that, and lock an account that
-    /// is tried too often.
+    /// Whether a round failed because nobody answered (`away`).
     pub(super) fn nobody_answered(&self, a: &str, f: &Fault) -> bool {
-        (*f == Fault::Offline || matches!(f, Fault::Provider(p) if p.reason == "noAnswer"))
-            // (A copy follows another of the person's computers, not the mail server.)
-            && (self.peers.is_none() || self.fetches(a))
-            && !self.config(a).is_ok_and(|c| source_imap::sign_in_unanswered(&c.host, &c.user))
+        // (A copy follows another of the person's computers, not the mail server.)
+        away(f) && (self.peers.is_none() || self.fetches(a))
     }
 }
 
@@ -206,11 +224,44 @@ mod tests {
             assert_eq!(Tries::default().failed(&f, Instant::now()), s(5));
         }
     }
-    /// Never later than before, however short the time between two looks for mail is.
+    /// Never later than before, however short the time between two looks for mail is, and later each
+    /// time all the same.
     #[test]
-    fn a_short_poll_keeps_its_short_wait() {
-        let f = Failed { poll: Duration::from_millis(20), ..gone(true, true, 0) };
-        assert_eq!(Tries::default().failed(&f, Instant::now()), Duration::from_millis(40));
+    fn a_short_poll_keeps_its_short_waits_and_they_grow() {
+        let poll = Duration::from_millis(500);
+        for (front, longest) in [(true, LONGEST_FRONT), (false, LONGEST_BEHIND)] {
+            let mut tries = Tries::default();
+            let waits: Vec<_> = (0..12u32).map(|n| tries.failed(&Failed { poll, ..gone(n == 0, front, 0) }, Instant::now())).collect();
+            for (n, wait) in waits.iter().enumerate() {
+                let before = (poll * 2u32.pow((n as u32 + 1).min(8))).min(s(300));
+                assert_eq!(*wait, before.min(longest), "try {n}: {waits:?}");
+            }
+            assert_eq!(waits.last(), Some(&longest));
+        }
+    }
+    /// A sign-in that went unanswered isn't "nobody answered", however the connection ended, and
+    /// leaves the engine in the words it always had.
+    #[test]
+    fn a_sign_in_that_went_unanswered_is_not_a_server_that_is_away() {
+        let provider = |reason| s::SourceError::Provider(s::ProviderFailure::local(s::FailureKind::Unavailable, reason));
+        let silent = Fault::from(provider("noAnswer"));
+        for (error, is_away, leaves_as) in [
+            (s::SourceError::Offline, true, Fault::Offline),
+            (provider("noAnswer"), true, silent),
+            (provider(source_imap::SIGN_IN_CUT), false, Fault::Offline),
+            (provider(source_imap::SIGN_IN_SILENT), false, silent),
+            (s::SourceError::Authorization, false, Fault::AuthRequired),
+            (provider("imapUnavailable"), false, Fault::from(provider("imapUnavailable"))),
+        ] {
+            let fault = Fault::from(error);
+            assert_eq!((away(&fault), plainly(fault)), (is_away, leaves_as), "{fault:?}");
+        }
+        // The window coming forward goes by the last failure's kind, not by its words.
+        let mut tries = Tries::default();
+        tries.failed(&gone(true, true, 0), Instant::now());
+        assert!(tries.nobody());
+        tries.failed(&Failed { nobody: false, ..gone(false, true, 0) }, Instant::now());
+        assert!(!tries.nobody());
     }
     #[test]
     fn a_lost_listener_comes_back_at_once_but_not_over_and_over() {

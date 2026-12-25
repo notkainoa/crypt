@@ -1056,7 +1056,7 @@ impl Worker {
                 Answer::Attached { attachment, draft }
             }
             a => a,
-        });
+        }).map_err(reconnect::plainly);
         if id >= 1 << 63 {
             if let Some(tx) = self
                 .check_steps
@@ -4158,6 +4158,9 @@ impl Worker {
         self.scanning.insert(a.to_owned(), job);
     }
     fn sync_end(&mut self, a: &str, r: Result<bool>) {
+        // Asked before the difference goes: from here on both are a server that can't be reached.
+        let nobody = r.as_ref().is_err_and(|f| self.nobody_answered(a, f));
+        let r = r.map_err(reconnect::plainly);
         if r.is_ok() && self.peers.is_some() {
             self.provider_answered(a);
         }
@@ -4191,7 +4194,6 @@ impl Worker {
         });
         crate::log::ok_or_note("record sync outcome", self.store.note_sync_outcome(a, r.as_ref().err().map(ToString::to_string).as_deref()));
         let watched = self.watched(a);
-        let nobody = r.as_ref().is_err_and(|f| self.nobody_answered(a, f));
         let Some(w) = self.accounts.get_mut(a) else {
             return;
         };
@@ -5086,7 +5088,7 @@ impl Worker {
                                 *v == ContentState::Loading || self.opened.as_ref() == Some(key)
                             });
                         }
-                        states.insert(k, ContentState::Failed(f));
+                        states.insert(k, ContentState::Failed(reconnect::plainly(f)));
                     }
                 }
                 if valid && let Err(f) = r {
@@ -5190,7 +5192,7 @@ async fn connect(
     Ok(if preview {
         Imap::preview_session(&config, &pw).await?
     } else {
-        Imap::connect(&config, &pw, known).await?
+        Imap::connect_telling(&config, &pw, known).await?
     })
 }
 
