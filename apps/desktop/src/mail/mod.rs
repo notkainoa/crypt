@@ -6791,6 +6791,7 @@ impl Mail {
         }
         if let Some(key) = self.reader.key.clone() {
             self.want_reader.get_or_insert((key, false, None));
+            self.reader_again = None;
         }
     }
 
@@ -6994,6 +6995,7 @@ impl Mail {
         self.list_busy = None;
         if let Some(key) = self.reader.key.clone() {
             self.want_reader.get_or_insert((key, false, None));
+            self.reader_again = None;
         }
         fx
     }
