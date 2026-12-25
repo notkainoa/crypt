@@ -26,6 +26,13 @@ impl Ran {
         let path = std::env::temp_dir().join(format!("inbox-headless-{}-{name}", std::process::id()));
         let (store, writes) = Store::counting();
         let mut app = App::new(Saved::default(), store, Profile { path, fixture: true, disposable: true }, true, Instant::now());
+        // The start waits 30 seconds at most, which a busy computer can need for the demo's mail. With
+        // the directory still on its way when the engine goes, every notice after that would be news.
+        let until = Instant::now() + Duration::from_secs(300);
+        while app.mail.directory().accounts.is_empty() || !app.mail.idle() {
+            assert!(Instant::now() < until, "the demo never came");
+            app.settle(Duration::from_secs(1));
+        }
         let like = serde_json::to_value(app.mail.directory().accounts.first().expect("the demo's account")).expect("an account");
         // From here on only the test says what the engine would.
         app.take_engine().expect("an engine").join();
