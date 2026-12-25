@@ -584,16 +584,26 @@ mod shrink {
         w as usize * h as usize * 16 / 3
     }
 
+    /// The most frames of this size that Rune keeps of an animation. None: it keeps one whatever there is, or
+    /// refuses the size, before it reads any.
+    pub fn most([w, h]: [u32; 2]) -> Option<usize> {
+        let right = (1..=8192).contains(&w) && (1..=8192).contains(&h);
+        right.then(|| (256 << 20) / levels([w, h])).filter(|most| *most > 1)
+    }
+
     /// How many frames Rune keeps of a picture: all of them, or only the first when they are past its limit
     /// for an animation together. Read with the decoder that it uses, one at a time and no further than that.
     pub fn frames(bytes: &[u8]) -> usize {
-        const MOST: usize = 256 << 20;
+        // Rune sets none. All it can keep fits (up to 25 megapixels, four times over); only a single frame
+        // of hundreds isn't asked for a second time.
+        let mut limits = image::Limits::no_limits();
+        limits.max_alloc = Some(1 << 30);
         let read = || -> image::ImageResult<_> {
             let bytes = Cursor::new(bytes);
             Ok(match image::guess_format(bytes.get_ref())? {
                 ImageFormat::Gif => {
                     let mut gif = image::codecs::gif::GifDecoder::new(bytes)?;
-                    gif.set_limits(limits())?;
+                    gif.set_limits(limits)?;
                     (gif.dimensions(), gif.into_frames())
                 }
                 ImageFormat::WebP => {
@@ -601,13 +611,13 @@ mod shrink {
                     (webp.dimensions(), webp.into_frames())
                 }
                 _ => {
-                    let png = image::codecs::png::PngDecoder::with_limits(bytes, limits())?;
+                    let png = image::codecs::png::PngDecoder::with_limits(bytes, limits)?;
                     (png.dimensions(), png.apng()?.into_frames())
                 }
             })
         };
         let Ok(((w, h), frames)) = read() else { return 1 };
-        let most = MOST / levels([w, h]).max(1);
+        let Some(most) = most([w, h]) else { return 1 };
         let found = frames.take(most + 1).take_while(Result::is_ok).count();
         if found > most { 1 } else { found.max(1) }
     }
@@ -763,7 +773,7 @@ mod tests {
 
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
-    use super::shrink::{LIGHT, Shrunk, frames, halve, halvings, limits, png_moves, shrink, straighten};
+    use super::shrink::{LIGHT, Shrunk, frames, halve, halvings, limits, most, png_moves, shrink, straighten};
     use super::*;
 
     fn encoded(picture: DynamicImage, as_a: ImageFormat) -> Vec<u8> {
@@ -1349,16 +1359,101 @@ mod tests {
         assert_eq!((natural, rgba[0]), ([300, 200], 0));
     }
 
+    /// A chunk of a PNG.
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let named = [&kind[..], data].concat();
+        let crc = named.iter().fold(u32::MAX, |crc, b| (0..8).fold(crc ^ u32::from(*b), |c, _| if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 }));
+        [&(data.len() as u32).to_be_bytes()[..], &named, &(!crc).to_be_bytes()].concat()
+    }
+
+    /// A moving PNG of five frames, and where the fourth one's picture begins.
+    fn moving_png(w: u32, h: u32) -> (Vec<u8>, usize) {
+        let plain = encoded(photo(w, h), ImageFormat::Png);
+        let (mut at, mut pixels) = (33, Vec::new());
+        while at < plain.len() {
+            let length = u32::from_be_bytes(plain[at..at + 4].try_into().unwrap()) as usize;
+            if &plain[at + 4..at + 8] == b"IDAT" {
+                pixels.extend_from_slice(&plain[at + 8..at + 8 + length]);
+            }
+            at += length + 12;
+        }
+        let mut out = [&plain[..33], &chunk(b"acTL", &[0, 0, 0, 5, 0, 0, 0, 0])].concat();
+        let (mut serial, mut fourth) = (0u32, 0);
+        for n in 0..5 {
+            let place: Vec<u8> = [serial, w, h, 0, 0].iter().flat_map(|v| v.to_be_bytes()).chain([0, 1, 0, 10, 0, 0]).collect();
+            out.extend(chunk(b"fcTL", &place));
+            serial += 1;
+            if n == 3 {
+                fourth = out.len();
+            }
+            if n == 0 {
+                out.extend(chunk(b"IDAT", &pixels));
+            } else {
+                out.extend(chunk(b"fdAT", &[&serial.to_be_bytes()[..], &pixels].concat()));
+                serial += 1;
+            }
+        }
+        out.extend(chunk(b"IEND", &[]));
+        (out, fourth)
+    }
+
+    /// A moving WebP of five frames on a canvas of this size, and where the fourth one's picture begins.
+    fn moving_webp(w: u32, h: u32) -> (Vec<u8>, usize) {
+        let small = |n: u32| n.to_le_bytes()[..3].to_vec();
+        let part = |kind: &[u8; 4], data: &[u8]| [&kind[..], &(data.len() as u32).to_le_bytes(), data, &vec![0; data.len() % 2]].concat();
+        let still = encoded(photo(60, 40), ImageFormat::WebP);
+        let mut out = part(b"VP8X", &[vec![2, 0, 0, 0], small(w - 1), small(h - 1)].concat());
+        out.extend(part(b"ANIM", &[0; 6]));
+        let mut fourth = 0;
+        for n in 0..5 {
+            if n == 3 {
+                fourth = 12 + out.len() + 24;
+            }
+            // Its place, size and time, and the still's own picture (after RIFF, its length and WEBP).
+            out.extend(part(b"ANMF", &[small(0), small(0), small(59), small(39), small(100), vec![0], still[12..].to_vec()].concat()));
+        }
+        ([&b"RIFF"[..], &(out.len() as u32 + 4).to_le_bytes(), b"WEBP", &out].concat(), fourth)
+    }
+
+    #[test]
+    fn frames_are_counted_in_every_kind_also_in_a_file_that_is_cut_off() {
+        for (kind, (file, fourth)) in [("png", moving_png(60, 40)), ("webp", moving_webp(60, 40))] {
+            assert!(matches!(shrink(&file, [10, 10], false), Shrunk::Whole), "{kind}: Rune plays it");
+            assert_eq!(frames(&file), 5, "{kind}");
+            assert_eq!(frames(&file[..fourth + 20]), 3, "{kind}, cut off in the fourth");
+        }
+    }
+
+    /// A size that Rune refuses, or keeps a single frame of, before anything of that size is asked for.
+    #[test]
+    fn no_frame_is_read_for_a_size_that_isnt_kept() {
+        assert_eq!(most([1000, 1000]), Some(50));
+        assert_eq!(most([5000, 5000]), Some(2));
+        for size in [[0, 0], [0, 9], [9, 0], [65535, 65535], [8193, 1], [1, 8193], [8192, 8192], [5100, 5100]] {
+            assert_eq!(most(size), None, "{size:?}");
+        }
+        assert_eq!(frames(&moving_webp(65535, 65535).0), 1);
+        let mut nothing = gif(&[(2000, 2000); 20]);
+        nothing[6..10].fill(0);
+        assert_eq!(frames(&nothing), 1);
+    }
+
+    /// Frames that Rune keeps, as it sets no limit of its own to one: a sliver past 8192 pixels, and two that
+    /// take 276 MB while they are put together.
+    #[test]
+    fn frames_that_rune_keeps_are_counted() {
+        let mut sizes = vec![(1, 1); 40];
+        (sizes[0], sizes[1]) = ((1000, 1000), (1, 8193));
+        assert_eq!(frames(&gif(&sizes)), 40);
+        assert_eq!(frames(&gif(&[(4800, 4800), (4800, 4799)])), 2);
+    }
+
     /// A PNG of one pixel with these chunks after its header.
     fn png_with(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let plain = encoded(photo(1, 1), ImageFormat::Png);
         let mut out = plain[..33].to_vec();
         for (kind, data) in chunks {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            let named = [&kind[..], data].concat();
-            let crc = named.iter().fold(u32::MAX, |crc, b| (0..8).fold(crc ^ u32::from(*b), |c, _| if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 }));
-            out.extend_from_slice(&named);
-            out.extend_from_slice(&(!crc).to_be_bytes());
+            out.extend(chunk(kind, data));
         }
         out.extend_from_slice(&plain[33..]);
         out
