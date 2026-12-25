@@ -989,12 +989,15 @@ impl Store {
     }
 }
 
-/// How many messages have no header evidence, from the kept tally. This app's own copies of sent
-/// mail never have any. They are counted among the messages, not the sends: a send can still name
-/// a copy that has gone, and each of those would hide one message.
+/// How many messages have no header evidence, from the kept tally, without the copies of sent mail
+/// that REPAIR_ALL leaves out: those a send here names. (Another device's come without their send, and
+/// are looked up like any message.) They are counted among the messages, not the sends: a send can
+/// still name a copy that has gone, and each of those would hide one message. A copy's name ends in
+/// its send's number, which finds the send.
 const REPAIR_LEFT: &str = "SELECT coalesce((SELECT entries-signals FROM entry_tally WHERE a=?1),0)
     -(SELECT count(*) FROM entries e WHERE e.a=?1 AND e.id>=?1||':out:' AND e.id<?1||':out;'
-      AND NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id)))";
+      AND NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
+      AND EXISTS(SELECT 1 FROM submission u WHERE u.id=CAST(substr(e.id,length(?1)+6) AS INTEGER) AND u.a=e.a AND u.local_entry=e.id))";
 const REPAIR_ALL: &str = "SELECT e.id FROM entries e WHERE e.a=?1 AND (NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
                   OR EXISTS(SELECT 1 FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id) AND h.bcc IS NULL)
                      AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts'))
@@ -1278,7 +1281,7 @@ mod tests {
         use Bcc::{NoHeaders, Read, Unread};
         let (_dir, store) = store("same")?;
         let db = &store.db;
-        for a in ["empty", "whole", "one", "gone", "drafts", "whole:out"] {
+        for a in ["empty", "whole", "one", "gone", "drafts", "lead", "whole:out"] {
             account(db, a)?;
         }
         // Everything read. Its own copies never have evidence, wherever they are.
@@ -1301,6 +1304,13 @@ mod tests {
         message(db, "drafts", "drafts:m3", 2, &["d2"], true, Unread)?;
         message(db, "drafts", "drafts:m2", 2, &["d", "i"], true, Unread)?;
         message(db, "drafts", "drafts:m4", 3, &["d"], true, Read)?;
+        // Copies another device sent, without their sends: they are asked about, also where a send here
+        // has the same number and names no copy.
+        message(db, "lead", "lead:m1", 1, &["i"], true, Read)?;
+        message(db, "lead", "lead:out:9000", 5, &["s"], false, Read)?;
+        sent(db, "lead", 6, &["s"], Read, false)?;
+        db.execute("INSERT INTO submission(id,a,state,due,mid,draft,raw,envelope,sender,name,reply) VALUES(9001,'lead','held',1,'<x@x.test>','{}',x'00','[]','','',0)", [])?;
+        message(db, "lead", "lead:out:9001", 4, &["s"], false, Read)?;
         // Its name begins as another account's copies do.
         message(db, "whole:out", "whole:out:m1", 1, &["i"], false, Read)?;
         for (a, want) in [
@@ -1310,11 +1320,19 @@ mod tests {
             ("one", vec!["one:m2"]),
             ("gone", vec!["gone:m1"]),
             ("drafts", vec!["drafts:m2", "drafts:m3", "drafts:m1"]),
+            ("lead", vec!["lead:out:9000", "lead:out:9001"]),
             ("whole:out", vec!["whole:out:m1"]),
         ] {
             assert_eq!(store.repair_targets(a, 12)?, want, "{a}");
             assert_eq!(before(&store, a, 12)?.0, want, "{a}, as it was");
         }
+        // The provider has neither: they are marked, and nothing is pending any more.
+        assert_eq!(store.repair_pending("lead")?, 2);
+        for copy in store.repair_targets("lead", 12)? {
+            store.signals_unavailable("lead", &copy)?;
+        }
+        assert_eq!(store.repair_targets("lead", 12)?, [""; 0]);
+        assert_eq!(store.repair_pending("lead")?, 0);
         Ok(())
     }
 
@@ -1363,6 +1381,14 @@ mod tests {
                     bcc,
                     roll(4) == 0,
                 )?;
+                if roll(6) == 0 {
+                    // A copy that has evidence all the same.
+                    store.db.execute("INSERT INTO mail_signals SELECT a,id,1 FROM entries WHERE a=?1 AND id>=?1||':out:' AND id<?1||':out;' ORDER BY id DESC LIMIT 1 ON CONFLICT DO NOTHING", [a])?;
+                }
+            }
+            // One in eight has copies without their sends.
+            for n in 0..if roll(8) == 0 { 1 + roll(3) } else { 0 } {
+                message(&store.db, a, &format!("{a}:out:{}", 1_000_000 + n), roll(8) as i64, &["s"], roll(4) == 0, Bcc::Read)?;
             }
         }
         store.db.execute_batch("COMMIT")?;
@@ -1398,6 +1424,7 @@ mod tests {
                 &[
                     "SEARCH entry_tally USING PRIMARY KEY (a=?)",
                     "SEARCH e USING COVERING INDEX sqlite_autoindex_entries_1 (a=? AND id>? AND id<?)",
+                    "SEARCH u USING INTEGER PRIMARY KEY (rowid=?)",
                 ][..],
             ),
             (
