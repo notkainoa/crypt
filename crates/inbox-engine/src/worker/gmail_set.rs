@@ -64,6 +64,21 @@ impl Sets {
             set.progress.stop();
         }
     }
+    /// A set that was undone before it sent anything doesn't go on: what was undone is canceled, and the
+    /// rest goes back into the outbox. True: it was stopped. (One that is only looked at, as it may have
+    /// been made before, goes on.)
+    pub(super) fn stop_undone(&mut self, store: &mut Store) -> Result<bool> {
+        let Some(set) = &self.under else { return Ok(false) };
+        let mut undone = false;
+        for (j, before) in &set.jobs {
+            undone = undone || *before == "queued" && store.job(*j)?.undo_requested;
+        }
+        if !undone || !set.progress.stop_unsent() {
+            return Ok(false);
+        }
+        self.under.take().map_or(Ok(()), |set| set.stop(store))?;
+        Ok(true)
+    }
     /// The most changes the next set takes.
     fn most(&self) -> usize {
         (MOST >> self.fewer).max(2)

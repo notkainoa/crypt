@@ -128,8 +128,11 @@ impl Imap {
             Err(e) => return stored.and(Err(e)),
         };
         for (i, has) in send.into_iter().zip(now) {
-            if has == Some(Has::All) {
-                out[i] = SetOutcome::Changed;
+            match has {
+                Some(Has::All) => out[i] = SetOutcome::Changed,
+                // Refused, and seen as it was: this one isn't in doubt.
+                Some(Has::None) if stored.is_err() => out[i] = SetOutcome::Untouched,
+                _ => {}
             }
         }
         stored

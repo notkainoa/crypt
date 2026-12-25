@@ -798,6 +798,12 @@ impl SetProgress {
         }
         !sent.stopped
     }
+    /// Stops it if nothing was sent yet: whether it is stopped so.
+    pub fn stop_unsent(&self) -> bool {
+        let mut sent = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        sent.stopped |= sent.messages.is_empty();
+        sent.messages.is_empty()
+    }
     /// Stops it, and says which messages may have been changed. None of the others was, also not one
     /// that was found as wanted, and none is from now on, whatever still runs.
     pub fn stop(&self) -> std::collections::BTreeSet<usize> {

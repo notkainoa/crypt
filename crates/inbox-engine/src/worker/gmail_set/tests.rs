@@ -124,7 +124,8 @@ impl Source for Server {
                         has if has.contains(&true) => SetOutcome::Partly,
                         _ if m.look => SetOutcome::Before,
                         _ => match trouble {
-                            Trouble::Refused | Trouble::Before(1..) => SetOutcome::Unsure,
+                            Trouble::Refused => SetOutcome::Untouched,
+                            Trouble::Before(1..) => SetOutcome::Unsure,
                             _ if stubborn => SetOutcome::Unsure,
                             _ => {
                                 v.change(&op);
@@ -136,7 +137,7 @@ impl Source for Server {
             }
             let sent = report.members.iter().any(|o| matches!(o, SetOutcome::Unsure | SetOutcome::Changed));
             match trouble {
-                Trouble::Refused => report.refused = sent,
+                Trouble::Refused => report.refused = report.members.contains(&SetOutcome::Untouched),
                 Trouble::Before(n @ 1..) if sent => (g.trouble, report.failed) = (Trouble::Before(n - 1), Some(s::SourceError::Offline)),
                 Trouble::After(n @ 1..) if sent => (g.trouble, report.failed) = (Trouble::After(n - 1), Some(s::SourceError::Offline)),
                 _ => {}
@@ -586,6 +587,51 @@ fn a_set_is_written_down_before_the_next_is_sent() {
     let there = w.there();
     assert!(there[&entry(5)].labels.contains("in"));
     assert_eq!(there.values().filter(|m| m.labels.contains("in")).count(), 1);
+}
+/// Undone while the set signs in: no command for it is sent, and what else is in the set still goes. Once the
+/// command is on its way it is too late, and the undo follows.
+#[test]
+fn a_set_undone_before_its_command_is_not_sent() {
+    for begun in [false, true] {
+        let mut w = world("undone-first", 8, true);
+        let (first, second) = (w.queue(1..=4, &MailAction::Archive), w.queue(5..=8, &MailAction::Archive));
+        let found = w.store.next_set(A, w.sets.most(), &w.sets.alone).unwrap().unwrap();
+        assert_eq!(found.len(), 8);
+        let (_, jobs, _) = take(&mut w.store, found).unwrap();
+        let progress = s::SetProgress::default();
+        w.sets.under = Some(UnderWay::new(&jobs, progress.clone()));
+        assert!(!w.sets.stop_undone(&mut w.store).unwrap(), "nobody has undone anything");
+        assert!(!begun || progress.begin(0..8));
+        w.undo(first);
+        assert_eq!(w.sets.stop_undone(&mut w.store).unwrap(), !begun);
+        assert_eq!(progress.begin([0]), begun);
+        if begun {
+            continue;
+        }
+        assert_eq!(states(&w, first), ["canceled".to_owned()].into());
+        assert_eq!(states(&w, second), ["queued".to_owned()].into());
+        assert_eq!(w.work(), 1);
+        let there = w.there();
+        assert!((1..=4).all(|i| there[&entry(i)].labels.contains("in")) && (5..=8).all(|i| !there[&entry(i)].labels.contains("in")));
+    }
+}
+/// A set is refused, and before its mails have gone one at a time another device puts the label on one.
+#[test]
+fn after_a_refused_set_another_devices_label_stays() {
+    let mut w = world("refused-theirs", 8, true);
+    let targets: Vec<(String, Vec<String>)> = [1, 3, 5, 7].iter().map(|i| (format!("t{i}"), vec![entry(*i)])).collect();
+    let op = w.store.queue_mail_many(A, &targets, &label("work", true), NOW).unwrap().unwrap();
+    w.server().trouble = Trouble::Refused;
+    assert!(w.step());
+    assert_eq!(states(&w, op), ["queued".to_owned()].into(), "none is in doubt");
+    w.server().trouble = Trouble::None;
+    w.server().mail.get_mut(&entry(3)).unwrap().labels.insert("work".into());
+    w.work();
+    w.undo(op);
+    w.work();
+    let there = w.there();
+    assert!(there[&entry(3)].labels.contains("work"));
+    assert!([1, 5, 7].iter().all(|i| !there[&entry(*i)].labels.contains("work")));
 }
 /// A server that answers a set with a limit each time: it may be the size that it minds.
 #[test]

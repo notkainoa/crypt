@@ -352,7 +352,7 @@ fn a_refused_set_leaves_the_others_theirs() {
     gmail.lock().unwrap().refuse = Some(30);
     let report = set(&gmail, &done(), &members(1..=300)).unwrap();
     assert!(report.refused && report.failed.is_none());
-    assert!(report.members[..250].iter().all(|o| *o == SetOutcome::Unsure));
+    assert!(report.members[..250].iter().all(|o| *o == SetOutcome::Untouched), "seen as they were");
     assert!(report.members[250..].iter().all(|o| *o == SetOutcome::Changed));
     // Refused, and the connection gone with it: still a refusal.
     let gmail = inbox(3);
