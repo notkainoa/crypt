@@ -491,9 +491,15 @@ pub(super) fn catalog_labels(tx: &rusqlite::Transaction<'_>, d: &s::Discovery) -
     Ok(changed)
 }
 
-/// `+a` keeps SQLite off `slot_entity`, which walks every row of the account: these come from the
-/// three scopes' own rows (the primary key).
-pub(crate) const WARM_THREADS: &str = "WITH newest AS (SELECT id,min(CASE WHEN scope=?2 THEN 0 WHEN scope='@inboxes' THEN 1 ELSE 2 END) priority,max(u) unread,max(date) latest FROM scope_slot WHERE +a=?1 AND scope IN (?2,'@inboxes','@starred') GROUP BY id ORDER BY priority,latest DESC,id LIMIT 20) SELECT id FROM newest ORDER BY priority,unread DESC,latest DESC,id";
+/// The newest of the mailbox on screen (?2), then of the inboxes, then of starred mail. Asked list by
+/// list, each by its whole key: in one go SQLite walks every row of the account, or every other
+/// account's rows of these lists. A list that is on screen itself isn't read twice.
+pub(crate) const WARM_THREADS: &str = "WITH listed AS (
+        SELECT id,0 place,u,date FROM scope_slot WHERE scope=?2 AND a=?1
+        UNION ALL SELECT id,1,u,date FROM scope_slot WHERE scope='@inboxes' AND a=?1 AND ?2!='@inboxes'
+        UNION ALL SELECT id,2,u,date FROM scope_slot WHERE scope='@starred' AND a=?1 AND ?2!='@starred'),
+    newest AS (SELECT id,min(place) priority,max(u) unread,max(date) latest FROM listed GROUP BY id ORDER BY priority,latest DESC,id LIMIT 20)
+    SELECT id FROM newest ORDER BY priority,unread DESC,latest DESC,id";
 impl Store {
     pub fn pin_google_thread(&self, a: &str, t: &str) -> Result<usize> {
         Ok(self
@@ -876,15 +882,45 @@ mod tests {
         Ok(())
     }
 
-    /// If the first half fails, SQLite picks the right index without help: `+a` can go.
     #[test]
     fn read_ahead_uses_the_lists_own_rows() -> Result<()> {
         let (_dir, store) = store("plan")?;
-        let args: [&dyn ToSql; 2] = [&"a", &"@inboxes"];
-        let before = plan(&store, AHEAD_BEFORE, &args)?;
-        assert!(before.iter().any(|p| p == "SEARCH scope_slot USING INDEX slot_entity (a=?)"), "`+a` isn't needed: {before:#?}");
-        let now = plan(&store, WARM_THREADS, &args)?;
-        assert!(now.iter().any(|p| p == "SEARCH scope_slot USING PRIMARY KEY (scope=?)"), "{now:#?}");
+        let now = plan(&store, WARM_THREADS, &[&"a", &"@inboxes"])?;
+        let read: Vec<&String> = now.iter().filter(|p| p.contains("scope_slot")).collect();
+        assert_eq!(read, ["SEARCH scope_slot USING PRIMARY KEY (scope=? AND a=?)"; 3], "{now:#?}");
+        Ok(())
+    }
+
+    /// A small account beside a large one, on every list that shows all accounts: neither costs more
+    /// than before, and the small one costs the same however large the other is.
+    #[test]
+    fn read_ahead_of_one_account_never_reads_anothers() -> Result<()> {
+        const LISTS: [&str; 5] = ["@inboxes", "@live", "@archive", "@sent", "@starred"];
+        let mut small = Vec::new();
+        for large in [1_000_i64, 8_000] {
+            let (_dir, store) = store(&format!("two-{large}"))?;
+            store.db.execute_batch("BEGIN")?;
+            for (a, many) in [("small", 100), ("large", large)] {
+                store.db.execute("WITH RECURSIVE k(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM k WHERE i<?2)
+                    INSERT INTO scope_slot SELECT s.value,?1,'c'||i,'People',0,0,i%3=0,0,i FROM k,json_each('[\"@live\",\"@home\",\"@inboxes\",\"@sent\",\"@starred\"]') s WHERE s.value!='@starred' OR i%50=0", params![a, many])?;
+            }
+            store.db.execute_batch("COMMIT")?;
+            for list in LISTS {
+                for a in ["small", "large"] {
+                    let args: [&dyn ToSql; 2] = [&a, &list];
+                    let (old, old_steps) = ask(&store, AHEAD_BEFORE, &args)?;
+                    let (new, new_steps) = ask(&store, WARM_THREADS, &args)?;
+                    println!("{a} beside {large}, {list}: {old_steps} steps before, {new_steps} now");
+                    assert_eq!(new, old, "{a}, {list}");
+                    assert!(new_steps < old_steps, "{a} beside {large}, {list}: {old_steps} before, {new_steps} now");
+                    if a == "small" {
+                        small.push(new_steps);
+                    }
+                }
+            }
+        }
+        let (beside_few, beside_many) = small.split_at(LISTS.len());
+        assert_eq!(beside_few, beside_many, "the other account's size shows");
         Ok(())
     }
 
