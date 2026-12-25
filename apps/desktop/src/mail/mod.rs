@@ -2355,6 +2355,18 @@ impl Ahead {
         self.outdated.retain(|k| *k != key && self.order.contains(k));
         self.outdated.push(key);
     }
+    /// Any of them may have changed: no page here is shown again before it's read again, and what
+    /// gave none is asked for again.
+    fn outdate_all(&mut self) {
+        self.unkept.clear();
+        let kept: Vec<Key> = self.pages.iter().map(|p| p.key.clone()).collect();
+        for k in kept {
+            self.forget(&k);
+        }
+        if let Some(k) = self.asking.clone() {
+            self.outdate(k);
+        }
+    }
     /// How long a conversation waits for its turn: 0 for any but an outdated one.
     fn turn(&self, key: &Key) -> usize {
         self.outdated.iter().position(|k| k == key).map_or(0, |i| i + 1)
@@ -2948,6 +2960,8 @@ pub struct Mail {
     repair_now: RepairNow,
     want_reader: Option<(Key, bool, Option<String>)>,
     reader_busy: bool,
+    /// What the last read of the reader's asked for (on its way while `reader_busy`).
+    reader_asked: Option<Key>,
     /// Writer-worker side-effect for opening a conversation (pinning, eager hydrate, demo read
     /// mark, open_request), dispatched in parallel so the fast WAL reader never waits on it.
     want_open: Option<Key>,
@@ -3365,6 +3379,7 @@ impl Mail {
             repair_now: RepairNow::Done,
             want_reader: None,
             reader_busy: false,
+            reader_asked: None,
             want_open: None,
             open_busy: false,
             hydrate: Vec::new(),
@@ -6283,6 +6298,7 @@ impl Mail {
         {
             self.want_reader = None;
             self.reader_busy = true;
+            self.reader_asked = Some(key.clone());
             // A windowed conversation reads again from its window, never all of it.
             let tail = after.is_none() && self.reader.tail && self.reader.key.as_ref() == Some(&key);
             let after = after.or_else(|| self.reader.window_start.clone().filter(|_| !tail && self.reader.windowed && self.reader.key.as_ref() == Some(&key)));
@@ -6827,10 +6843,7 @@ impl Mail {
             self.want_reader.get_or_insert((key, false, None));
         }
         // A notice of a change to one of these may be among those lost.
-        self.ahead.unkept.clear();
-        if let Some(k) = self.ahead.asking.clone() {
-            self.ahead.outdate(k);
-        }
+        self.ahead.outdate_all();
     }
 
     /// The first account of the person's own has finished its first check for new mail: new mail
@@ -7029,6 +7042,7 @@ impl Mail {
         self.move_anchor = (top > 0).then(|| (top..self.visible.end.max(top + 1)).find_map(|i| self.list.row(i).and_then(dated))).flatten().map(|date| date - 86_400_000 + 1);
         self.buffer_from_top = self.move_anchor.is_none();
         self.start_load(LoadKind::Buffer);
+        self.ahead.outdate_all();
         self.moved_list = true;
         self.list_busy = None;
         if let Some(key) = self.reader.key.clone() {
@@ -7735,23 +7749,25 @@ impl Mail {
                 }
                 // A whole page (a long conversation read in parts is read when it's reached), and
                 // its formatted bodies when it came with them.
-                let result = match result {
-                    Ok(Answer::ReaderWithBodies { page, bodies }) => {
-                        for (id, b) in read_bodies(&page, bodies) {
-                            self.ahead.bodies.insert(id, b);
-                        }
-                        Ok(Answer::Reader(page))
-                    }
-                    other => other,
+                let failed = result.is_err();
+                let (page, bodies) = match result {
+                    Ok(Answer::ReaderWithBodies { page, bodies }) => (Some(page), bodies),
+                    Ok(Answer::Reader(page)) => (Some(page), Vec::new()),
+                    _ => (None, Vec::new()),
                 };
-                let whole = matches!(&result, Ok(Answer::Reader(p)) if p.next.is_none() && p.start.is_none());
-                self.ahead.answered(&key, whole, result.is_err().then_some(now + AHEAD_RETRY));
-                if let Ok(Answer::Reader(page)) = result
+                let whole = page.as_ref().is_some_and(|p| p.next.is_none() && p.start.is_none());
+                self.ahead.answered(&key, whole, failed.then_some(now + AHEAD_RETRY));
+                if let Some(page) = page
                     && page.next.is_none()
                     && page.start.is_none()
                     && !self.ahead.outdated.contains(&key)
                     && self.reader.key.as_ref() != Some(&key)
                 {
+                    // Only with their page: one from before a change says None for a message whose
+                    // text has come since, and the page kept meanwhile would open without it.
+                    for (id, b) in read_bodies(&page, bodies) {
+                        self.ahead.bodies.insert(id, b);
+                    }
                     let wants: Vec<(Key, String)> = opens_in_full(&page)
                         .filter(|m| m.content == ContentState::Loaded && has_html(m) && !self.ahead.bodies.contains_key(&m.header.id))
                         .map(|m| (key.clone(), m.header.id.clone()))
@@ -9568,12 +9584,14 @@ impl Mail {
             {
                 self.set_notice(Notice::None);
             }
-            // The page left keeps a while (going back shows it at once), with its bodies.
+            // The page left keeps a while (going back shows it at once), with its bodies: not one
+            // that's being read again, or was and waits for a text, since it lacks what changed.
             let left = std::mem::take(&mut self.reader);
+            let again = left.held.is_some() || left.key.as_ref().is_some_and(|k| self.want_reader.as_ref().is_some_and(|(w, ..)| w == k) || self.reader_busy && self.reader_asked.as_ref() == Some(k));
             // Stepped is true only when moving directly between two open conversations, never
             // when opening a conversation from the list after pressing Back.
             let stepped = left.key.is_some() && left.was_open;
-            if let Some(page) = left.page.filter(|p| p.next.is_none()) {
+            if let Some(page) = left.page.filter(|p| p.next.is_none() && !again) {
                 for (id, b) in left.bodies {
                     self.ahead.bodies.insert(id, b);
                 }
