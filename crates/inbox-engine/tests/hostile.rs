@@ -1409,42 +1409,60 @@ fn new_mail_comes_in_between_changes() {
     let mut inbox: Vec<(String, String, String)> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").filter_map(|k| Some((k.0, k.1.clone(), app.store().conversation_for(&app.account, &k.1).ok()??))).collect();
     inbox.sort_by_key(|(_, entry, _)| std::cmp::Reverse(entry.rsplit(':').next().and_then(|n| n.parse::<u32>().ok())));
     inbox.truncate(12);
-    // A distant server, so that changes are always waiting.
-    server.ask(json!({"do": "chaos", "slow_ms": 40}));
-    // For 16 seconds, and on a busy computer for as long as the mail takes: the fault was that it didn't
-    // come at all while changes kept coming, and in this time it would still show.
+    // A distant server, so that changes are always waiting. On a busy computer they're made more
+    // slowly than such a server takes them, so whenever none waits it gets slower still.
+    let mut slow = 40;
+    server.ask(json!({"do": "chaos", "slow_ms": slow}));
+    // Usually a mail takes four or five seconds: five since the last look, the change under way, and the
+    // look. On a busy computer it gets more: the fault was that it didn't come at all while changes kept
+    // coming, and in this time it would still show.
     const LONGEST: Duration = Duration::from_secs(40);
+    const MAILS: usize = 3;
     let began = Instant::now();
-    let (mut made, mut sent, mut late, mut idle) = (0, None, None, 0);
+    let (mut made, mut sent, mut late, mut idle, mut mails) = (0, None::<(Instant, usize)>, None, false, 0);
     let mut last = BTreeMap::new();
     'all: for turn in 0..10_000 {
         for (i, (place, entry, conversation)) in inbox.iter().enumerate() {
             let on = (i / 2 + turn) % 2 == 0;
-            if i % 2 == 0 && app.change(conversation, place, &MailAction::Star(on)) {
+            let new = app.change(conversation, place, &if i % 2 == 0 { MailAction::Star(on) } else { MailAction::Read(on) });
+            made += usize::from(new);
+            if new && i % 2 == 0 {
                 last.insert(entry.clone(), on);
-                made += 1;
-            } else if i % 2 == 1 {
-                made += usize::from(app.change(conversation, place, &MailAction::Read(on)));
             }
-            idle += usize::from(app.store().pending_changes(&app.account).expect("pending") == 0);
-            if sent.is_none() && began.elapsed() > Duration::from_secs(1) {
-                sent = Some((Instant::now(), app.rows().len()));
+            // One from before this one still waits: then something has waited all the time since that one.
+            let older = app.store().pending_changes(&app.account).expect("pending") > usize::from(new);
+            if !older {
+                idle = true;
+                if slow < 640 && made > 1 {
+                    slow *= 2;
+                    server.ask(json!({"do": "chaos", "slow_ms": slow}));
+                }
+            }
+            if late.is_none() && let Some((at, before)) = sent {
+                if app.rows().len() > before {
+                    // Between two changes is where it's looked for. With nothing waiting an ordinary round would
+                    // bring it too, so a mail that met such a moment says nothing, and the next one counts.
+                    if idle { sent = None } else { late = Some(at.elapsed()) }
+                }
+                if at.elapsed() > LONGEST || (sent.is_none() && mails == MAILS) {
+                    break 'all;
+                }
+            }
+            if older && late.is_none() && sent.is_none() && began.elapsed() > Duration::from_secs(1) {
+                (sent, idle, mails) = (Some((Instant::now(), app.rows().len())), false, mails + 1);
                 server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
             }
-            if late.is_none() && let Some((at, before)) = sent && app.rows().len() > before {
-                late = Some(at.elapsed());
-            }
-            if began.elapsed() > if late.is_some() { Duration::from_secs(16) } else { LONGEST } {
+            if began.elapsed() > if late.is_some() { Duration::from_secs(16) } else { LONGEST * 4 } {
                 break 'all;
             }
-            std::thread::sleep(Duration::from_millis(60));
+            if older {
+                std::thread::sleep(Duration::from_millis(60));
+            }
         }
     }
-    eprintln!("{made} changes in {:?}, none waiting {idle} times: new mail late by {late:?}", began.elapsed());
-    // (Usually after four or five seconds: five since the last look, the change under way, and the look.)
+    eprintln!("{made} changes in {:?}, answers after {slow} ms at the end: mail {mails} late by {late:?}", began.elapsed());
+    assert!(late.is_some() || sent.is_some(), "couldn't be checked: {mails} mails came, each at a time when no change was waiting");
     assert!(late.is_some(), "no new mail came in {LONGEST:?} while changes kept coming");
-    // Between two changes is where it's looked for: with nothing waiting an ordinary round would bring it.
-    assert!(idle * 10 < made, "nothing was waiting {idle} times beside {made} changes");
     server.ask(json!({"do": "calm"}));
     app.in_step(&mut server, Duration::from_secs(60), "once the changes stopped");
     let here: BTreeMap<String, bool> = app.store().known(&app.account).expect("known").into_iter().map(|k| (k.1, k.3)).collect();
