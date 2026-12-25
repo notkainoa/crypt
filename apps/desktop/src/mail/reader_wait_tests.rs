@@ -245,3 +245,18 @@ fn back_on_a_page_that_waited_reads_it_again() {
         m.reader.page.as_ref().map(|p| p.title.clone())
     );
 }
+
+/// Another computer's server may have room, and lost notices may be of the repair's end.
+#[test]
+fn after_a_move_or_lost_notices_the_wait_is_over() {
+    let ways: [fn(&mut Mail); 2] = [|m| m.refresh_all(), |m| drop(m.moved(Some("one"), "Mac", "two", 0.0))];
+    for way in ways {
+        let mut m = mail();
+        m.open_reader(key("t1"), true);
+        let req = asks(&mut m).expect("asked for");
+        full(&mut m, req);
+        assert!(asks(&mut m).is_none(), "it waits");
+        way(&mut m);
+        assert!(matches!(asks(&mut m), Some(Req::Reader { key: k, .. }) if k == key("t1")));
+    }
+}
