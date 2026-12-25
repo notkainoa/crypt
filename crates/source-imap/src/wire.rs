@@ -77,6 +77,7 @@ use tokio_rustls::TlsConnector;
 pub(crate) struct Reply {
     pub data: Vec<Data<'static>>,
     pub gmail: Vec<GmailMessage>,
+    pub esearch_ranges: Vec<(u32, u32)>,
     pub codes: Vec<Code<'static>>,
     /// Untagged responses no parser could read, even after repair; skipped, not fatal.
     pub skipped: usize,
@@ -225,10 +226,174 @@ fn repair_status(raw: &[u8]) -> Option<Status<'static>> {
         _ => None,
     }
 }
+const MAX_ESEARCH_RANGES: usize = 200_000;
+
+#[derive(Default)]
+struct EsearchLine {
+    ranges: Vec<(u32, u32)>,
+    count: Option<u64>,
+    extrema: bool,
+}
+
+fn coalesce_ranges(ranges: &mut Vec<(u32, u32)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut out = 0usize;
+    for i in 1..ranges.len() {
+        let (lo, hi) = ranges[i];
+        if lo <= ranges[out].1.saturating_add(1) {
+            ranges[out].1 = ranges[out].1.max(hi);
+        } else {
+            out += 1;
+            ranges[out] = (lo, hi);
+        }
+    }
+    ranges.truncate(out + 1);
+}
+
+fn push_search_ids_as_ranges(out: &mut Vec<(u32, u32)>, ids: &[std::num::NonZeroU32]) -> Result<()> {
+    for id in ids {
+        let u = id.get();
+        if let Some(last) = out.last_mut()
+            && u >= last.0
+            && u <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(u);
+        } else {
+            if out.len() >= MAX_ESEARCH_RANGES {
+                return Err(Error::Limit);
+            }
+            out.push((u, u));
+        }
+    }
+    Ok(())
+}
+
+/// Parse one untagged `* ESEARCH` response line into inclusive `(lo, hi)` UID ranges without
+/// expanding large sets. Requires the `UID` marker whenever return data is present so message
+/// sequence numbers are never mistaken for UIDs.
+fn parse_esearch_ranges(raw: &[u8]) -> std::result::Result<Option<EsearchLine>, Error> {
+    let Some(raw) = raw.strip_suffix(b"\r\n").map(|s| s.trim_ascii_end()) else {
+        return Ok(None);
+    };
+    let mut fields = raw.splitn(3, |b| *b == b' ');
+    if fields.next() != Some(b"*")
+        || !fields
+            .next()
+            .is_some_and(|tok| tok.eq_ignore_ascii_case(b"ESEARCH"))
+    {
+        return Ok(None);
+    }
+    let Some(mut rest) = fields.next().map(|s| s.trim_ascii_start()) else {
+        return Ok(Some(EsearchLine::default()));
+    };
+    if rest.get(..5).is_some_and(|tag| tag.eq_ignore_ascii_case(b"(TAG ")) {
+        let tag = &rest[5..];
+        let (end, matches) = if let Some(end) = string_end(tag, 0) {
+            let value = &tag[..end];
+            let m = value == b"\"G\""
+                || value.first() == Some(&b'{')
+                    && value
+                        .iter()
+                        .position(|b| *b == b'\n')
+                        .is_some_and(|i| &value[i + 1..] == b"G");
+            (end, m)
+        } else {
+            let Some(close) = tag.iter().position(|&b| b == b')') else {
+                return Ok(None);
+            };
+            (close, &tag[..close] == b"G")
+        };
+        if !matches {
+            return Ok(None);
+        }
+        let Some(after) = tag[end..].strip_prefix(b")") else {
+            return Ok(None);
+        };
+        if after.is_empty() {
+            return Ok(Some(EsearchLine::default()));
+        }
+        let Some(next) = after.strip_prefix(b" ").map(|s| s.trim_ascii_start()) else {
+            return Ok(None);
+        };
+        rest = next;
+    }
+    if rest.is_empty() {
+        return Ok(Some(EsearchLine::default()));
+    }
+    let (marker, mut rest) =
+        rest.split_at(rest.iter().position(|b| *b == b' ').unwrap_or(rest.len()));
+    if !marker.eq_ignore_ascii_case(b"UID") {
+        return Ok(None);
+    }
+    let mut line = EsearchLine::default();
+    while !rest.is_empty() {
+        let Some(fields) = rest.strip_prefix(b" ").map(|s| s.trim_ascii_start()) else {
+            return Ok(None);
+        };
+        let Some(space) = fields.iter().position(|b| *b == b' ') else {
+            return Ok(None);
+        };
+        let key = &fields[..space];
+        let tail = fields[space + 1..].trim_ascii_start();
+        let Some(end) = value_end(tail) else {
+            return Ok(None);
+        };
+        let value = &tail[..end];
+        rest = &tail[end..];
+        if key.eq_ignore_ascii_case(b"ALL") {
+            let Ok(text) = std::str::from_utf8(value) else {
+                return Ok(None);
+            };
+            for seg in text.split(',') {
+                let (lo, hi) = seg.split_once(':').unwrap_or((seg, seg));
+                let (Ok(a), Ok(b)) = (lo.parse::<u32>(), hi.parse::<u32>()) else {
+                    return Ok(None);
+                };
+                if a == 0 || b == 0 {
+                    return Ok(None);
+                }
+                if line.ranges.len() >= MAX_ESEARCH_RANGES {
+                    return Err(Error::Limit);
+                }
+                line.ranges.push((a.min(b), a.max(b)));
+            }
+        } else if key.eq_ignore_ascii_case(b"COUNT") {
+            let Some(n) = std::str::from_utf8(value).ok().and_then(|s| s.parse::<u64>().ok()) else {
+                return Ok(None);
+            };
+            if line.count.replace(n).is_some() {
+                return Ok(None);
+            }
+        } else if key.eq_ignore_ascii_case(b"MIN") || key.eq_ignore_ascii_case(b"MAX") {
+            let Ok(text) = std::str::from_utf8(value) else {
+                return Ok(None);
+            };
+            if text.parse::<std::num::NonZeroU32>().is_err() {
+                return Ok(None);
+            }
+            line.extrema = true;
+        } else if key.eq_ignore_ascii_case(b"MODSEQ") {
+            let Ok(text) = std::str::from_utf8(value) else {
+                return Ok(None);
+            };
+            if text.parse::<u64>().is_err() {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(line))
+}
+
 enum QueryMode {
     Ordinary,
     Inventory,
     MessageId,
+    EsearchRanges,
 }
 
 /// Why a connection failed that had sent its sign-in and heard nothing back: it went ("cut"), or
@@ -1308,8 +1473,27 @@ impl Wire {
         self.gmail_command(format!("UID STORE {uid} {}X-GM-LABELS ({})", if add { "+" } else { "-" }, args.join(" "))).await?;
         Ok(())
     }
+    pub async fn esearch_all_ranges(&mut self) -> Result<Vec<(u32, u32)>> {
+        let reply = self
+            .run_command(
+                None,
+                QueryMode::EsearchRanges,
+                Some(b"G UID SEARCH RETURN (ALL) ALL\r\n".to_vec()),
+            )
+            .await?;
+        if reply.skipped > 0
+            || reply
+                .data
+                .iter()
+                .any(|d| matches!(d, Data::Exists(_) | Data::Expunge(_) | Data::Vanished { .. }))
+        {
+            return Err(Error::Uncertain);
+        }
+        Ok(reply.esearch_ranges)
+    }
     async fn run_command(&mut self, body: Option<CommandBody<'static>>, mode: QueryMode, extension: Option<Vec<u8>>) -> Result<Reply> {
-        let gmail = extension.is_some();
+        let esearch_ranges_mode = matches!(mode, QueryMode::EsearchRanges);
+        let gmail = extension.is_some() && !esearch_ranges_mode;
         let gmail_host = self.gmail;
         let inventory = matches!(mode, QueryMode::Inventory);
         let message_id_search = matches!(mode, QueryMode::MessageId);
@@ -1317,6 +1501,7 @@ impl Wire {
         // handling (servers like iCloud omit the untagged `* SEARCH` line on zero matches)
         // to every non-Message-ID UID SEARCH, both Ordinary and Inventory.
         let uid_search = !message_id_search
+            && !esearch_ranges_mode
             && (matches!(body, Some(CommandBody::Search { uid: true, .. }))
                 || extension.as_ref().is_some_and(|line| line.starts_with(b"G UID SEARCH ")));
         let partial =
@@ -1335,10 +1520,14 @@ impl Wire {
             let mut unexpected = None;
             let mut search_ids = None;
             let mut search_lines = 0;
+            let mut esearch_ranges: Vec<(u32, u32)> = vec![];
+            let mut esearch_count: Option<u64> = None;
+            let mut esearch_extrema = false;
             let mut reply = Reply {
                 data: vec![],
                 codes: vec![],
                 gmail: vec![],
+                esearch_ranges: vec![],
                 skipped: 0,
                 first_issue: None,
             };
@@ -1366,6 +1555,51 @@ impl Wire {
                         let raw = discarded_bytes.declassify();
                         if let Some(status) = repair_status(raw) {
                             Event::StatusReceived { status }
+                        } else if esearch_ranges_mode {
+                            let token = raw.split(|b| b.is_ascii_whitespace()).nth(1).unwrap_or_default();
+                            if token.eq_ignore_ascii_case(b"ESEARCH") {
+                                match parse_esearch_ranges(raw)? {
+                                    Some(line) => {
+                                        search_lines += 1;
+                                        if search_lines > self.reply_items
+                                            || esearch_ranges.len().saturating_add(line.ranges.len())
+                                                > MAX_ESEARCH_RANGES
+                                        {
+                                            return Err(Error::Limit);
+                                        }
+                                        esearch_ranges.extend(line.ranges);
+                                        if let Some(n) = line.count
+                                            && esearch_count.replace(n).is_some()
+                                        {
+                                            reply.first_issue = Some("ESEARCH");
+                                        }
+                                        esearch_extrema |= line.extrema;
+                                        continue;
+                                    }
+                                    None => {
+                                        reply.first_issue = Some("ESEARCH");
+                                        reply.skipped += 1;
+                                        continue;
+                                    }
+                                }
+                            } else if token.eq_ignore_ascii_case(b"SEARCH") {
+                                if let Some(Data::Search(ids, _)) = repaired_search(raw) {
+                                    search_lines += 1;
+                                    if search_lines > self.reply_items {
+                                        return Err(Error::Limit);
+                                    }
+                                    push_search_ids_as_ranges(&mut esearch_ranges, &ids)?;
+                                    continue;
+                                }
+                                reply.first_issue = Some("SEARCH");
+                                reply.skipped += 1;
+                                continue;
+                            } else if raw.starts_with(b"* ") {
+                                reply.skipped += 1;
+                                continue;
+                            } else {
+                                return Err(Error::Protocol);
+                            }
                         } else if gmail && let Some(message) = gmail_fetch(raw) {
                             if reply.gmail.len() >= self.reply_items { return Err(Error::Limit) }
                             reply.gmail.push(message);
@@ -1425,6 +1659,11 @@ impl Wire {
                         && throttle(b.code.as_ref(), b.text.inner()) => return Err(slow_down()),
                     Event::StatusReceived { status: Status::Untagged(b) } if matches!(b.kind, StatusKind::No | StatusKind::Bad)
                         && unavailable(b.code.as_ref(), b.text.inner()) => return Err(server_unavailable()),
+                    Event::DataReceived { data: Data::Search(ids, _) } if esearch_ranges_mode => {
+                        search_lines += 1;
+                        if search_lines > self.reply_items { return Err(Error::Limit) }
+                        push_search_ids_as_ranges(&mut esearch_ranges, &ids)?;
+                    }
                     Event::DataReceived { data: Data::Search(ids, _) } if uid_search => {
                         search_lines += 1;
                         if search_lines > self.reply_items { return Err(Error::Limit) }
@@ -1454,6 +1693,20 @@ impl Wire {
                         }
                         if let Some(token) = unexpected {
                             return Err(search_failure(token));
+                        }
+                        if esearch_ranges_mode {
+                            if reply.first_issue.is_some() {
+                                return Err(Error::Protocol);
+                            }
+                            coalesce_ranges(&mut esearch_ranges);
+                            let total = crate::range_count(&esearch_ranges);
+                            if esearch_count.is_some_and(|n| total != Some(n))
+                                || esearch_extrema && esearch_ranges.is_empty()
+                            {
+                                return Err(Error::Protocol);
+                            }
+                            reply.esearch_ranges = esearch_ranges;
+                            return Ok(reply);
                         }
                         if uid_search && reply.first_issue.is_some() { return Err(Error::Protocol) }
                         if uid_search {
@@ -2081,5 +2334,121 @@ mod gmail_tests {
         assert_eq!(said::<()>(&Err(plainly(out_of_time(true, true)))), "noAnswer");
         assert_eq!(said::<()>(&Err(plainly(at_sign_in(Error::Offline)))), "away");
         assert_eq!(said::<()>(&Err(at_sign_in(Error::Refused))), "something else");
+    }
+
+    #[test]
+    fn parses_esearch_ranges_and_rejects_malformed_or_non_uid() {
+        let ranges = |raw: &[u8]| -> Option<Vec<(u32, u32)>> {
+            let mut r = parse_esearch_ranges(raw).ok()??.ranges;
+            coalesce_ranges(&mut r);
+            Some(r)
+        };
+        assert_eq!(ranges(b"* ESEARCH\r\n"), Some(vec![]));
+        assert_eq!(ranges(b"* ESEARCH (TAG \"G\")\r\n"), Some(vec![]));
+        assert_eq!(ranges(b"* ESEARCH (TAG {1}\r\nG)\r\n"), Some(vec![]));
+        assert_eq!(ranges(b"* ESEARCH (TAG G) UID\r\n"), Some(vec![]));
+        assert_eq!(
+            ranges(b"* ESEARCH (TAG \"G\") UID ALL 1:49999,50001:100000\r\n"),
+            Some(vec![(1, 49_999), (50_001, 100_000)])
+        );
+        assert_eq!(
+            ranges(b"* ESEARCH (TAG \"G\") UID ALL 10:5,1:4,11\r\n"),
+            Some(vec![(1, 11)])
+        );
+        // Must reject missing UID (sequence numbers), wrong tag, zero, wildcard, PARTIAL, unknown keys.
+        assert!(ranges(b"* ESEARCH (TAG \"G\") ALL 1:10\r\n").is_none());
+        assert!(ranges(b"* ESEARCH (TAG \"X\") UID ALL 1:10\r\n").is_none());
+        assert!(ranges(b"* ESEARCH (TAG \"G\") UID ALL 0:10\r\n").is_none());
+        assert!(ranges(b"* ESEARCH (TAG \"G\") UID ALL 1:*\r\n").is_none());
+        assert!(ranges(b"* ESEARCH (TAG \"G\") UID PARTIAL (1:10 1:10)\r\n").is_none());
+        assert!(ranges(b"* ESEARCH (TAG \"G\") UID BOGUS 1\r\n").is_none());
+    }
+
+    #[test]
+    fn wire_esearch_all_ranges_handles_pieces_empty_and_rejects_concurrent_or_bad()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await?;
+                let mut r = BufReader::new(sock);
+                let mut line = String::new();
+
+                // 1. Multi-piece ESEARCH (out of order + adjacent)
+                line.clear();
+                r.read_line(&mut line).await?;
+                assert_eq!(line, "G UID SEARCH RETURN (ALL) ALL\r\n");
+                r.get_mut()
+                    .write_all(
+                        b"* ESEARCH (TAG \"G\") UID ALL 5001:10000\r\n\
+                          * ESEARCH (TAG \"G\") UID ALL 1:4999\r\n\
+                          G OK SEARCH completed\r\n",
+                    )
+                    .await?;
+
+                // 2. Empty folder ESEARCH
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"* ESEARCH (TAG \"G\") UID\r\nG OK SEARCH completed\r\n")
+                    .await?;
+
+                // 3. Wrong COUNT in ESEARCH -> Protocol error
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"* ESEARCH (TAG \"G\") UID COUNT 5 ALL 1:4\r\nG OK SEARCH completed\r\n")
+                    .await?;
+
+                // 4. Concurrent EXISTS during ESEARCH -> Uncertain
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"* 11 EXISTS\r\n* ESEARCH (TAG \"G\") UID ALL 1:11\r\nG OK SEARCH completed\r\n")
+                    .await?;
+
+                // 5. Server refuses RETURN (ALL) with NO -> Refused
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"G NO RETURN (ALL) unsupported\r\n")
+                    .await?;
+
+                // 6. Missing UID marker -> Protocol
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"* ESEARCH (TAG \"G\") ALL 1:5\r\nG OK SEARCH completed\r\n")
+                    .await?;
+
+                Ok::<_, std::io::Error>(())
+            });
+
+            let tcp = TcpStream::connect(addr).await?;
+            let mut w = Wire {
+                stream: Stream::insecure(tcp),
+                client: Client::new(options(true, false)),
+                reply_items: 100_000,
+                _slot: None,
+                refusal: None,
+                gmail: false,
+            };
+
+            assert_eq!(w.esearch_all_ranges().await?, vec![(1, 4999), (5001, 10000)]);
+            assert_eq!(w.esearch_all_ranges().await?, Vec::<(u32, u32)>::new());
+            assert!(matches!(w.esearch_all_ranges().await, Err(Error::Protocol)));
+            assert!(matches!(w.esearch_all_ranges().await, Err(Error::Uncertain)));
+            assert!(matches!(w.esearch_all_ranges().await, Err(Error::Refused)));
+            assert!(matches!(w.esearch_all_ranges().await, Err(Error::Protocol)));
+
+            server.await??;
+            Ok(())
+        })
     }
 }
