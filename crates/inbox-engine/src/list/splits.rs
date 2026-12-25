@@ -87,7 +87,8 @@ pub(crate) fn inspect(
     fresh_epoch: u64,
     ignore_fresh: bool,
 ) -> Result<Answer, Fault> {
-    let mut sc = st.list_scope(slot_scope_of(PresetId::Splits, mailbox, false), clock.now_ms)?;
+    let account = home_account(st, PresetId::Splits, mailbox, false)?;
+    let mut sc = slots(st, PresetId::Splits, mailbox, false, account.as_deref(), clock.now_ms)?;
     sc.ignore_fresh = ignore_fresh;
     if !sc.is_inbox() || tabs.len() > 256 {
         return Err(Fault::Invalid);
@@ -265,7 +266,8 @@ pub(crate) fn message_scope(
     clock: LocalClock,
     ignore_fresh: bool,
 ) -> Result<Vec<Key>, Fault> {
-    let mut sc = st.list_scope(slot_scope_of(PresetId::Splits, mailbox, false), clock.now_ms)?;
+    let account = home_account(st, PresetId::Splits, mailbox, false)?;
+    let mut sc = slots(st, PresetId::Splits, mailbox, false, account.as_deref(), clock.now_ms)?;
     sc.ignore_fresh = ignore_fresh;
     if !sc.is_inbox() {
         return Err(Fault::Invalid);

@@ -38,6 +38,11 @@ impl Store {
             )
             .optional()?;
         let (conversation, title, from) = row.ok_or(Error::Invalid("not a provider draft"))?;
+        // A draft kept here only as its start isn't continued: the next save would put the start in
+        // place of the whole one on the server. It opens as its conversation, and says it's cut.
+        if self.has_table("part_cut")? && self.text_cut(a, entry)?.is_some() {
+            return Err(Error::Invalid("draft kept in part"));
+        }
         let text: Option<String> = self
             .db
             .query_row(

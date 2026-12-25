@@ -341,9 +341,11 @@ impl Agents {
     }
 
     /// The service's actions as read: the available ones are offered, everywhere they're shown.
-    pub fn set_actions(&mut self, all: Vec<Action>) {
-        self.actions = all.into_iter().filter(|a| a.available).collect();
+    /// Returns whether those differ from the ones offered until now.
+    pub fn set_actions(&mut self, all: Vec<Action>) -> bool {
+        let before = std::mem::replace(&mut self.actions, all.into_iter().filter(|a| a.available).collect());
         crate::contributed::declare(self.actions.iter().map(Action::entry).collect());
+        self.actions != before
     }
 
     /// Runs action `id` on these conversations, unless the same run is already on its way. What to
@@ -422,7 +424,8 @@ impl Agents {
         let mut changed = false;
         let mut ran = Vec::new();
         while let Some(told) = self.worker.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
-            changed = true;
+            // The actions are read every half minute, nearly always the same: only others are news.
+            changed |= !matches!(told, Told::Actions(_));
             match told {
                 Told::List(Ok(list)) => {
                     let hooks = list.hooks.unwrap_or_default();
@@ -472,7 +475,7 @@ impl Agents {
                         }
                     }
                 }
-                Told::Actions(Ok(all)) => self.set_actions(all),
+                Told::Actions(Ok(all)) => changed |= self.set_actions(all),
                 // Kept as they were: nothing on screen is about the list itself.
                 Told::Actions(Err(_)) => {}
                 Told::Ran(run, r) => {
@@ -650,4 +653,29 @@ fn worker(profile: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Worker> {
     };
     std::thread::Builder::new().name("inbox-agents".into()).spawn(work).ok()?;
     Some((Box::new(move |ask| tx.send(ask).is_ok()), rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The actions are read every half minute. Before: each answer built the window again, 120 an hour.
+    #[test]
+    fn the_same_actions_again_are_no_news() {
+        let (told, rx) = mpsc::channel();
+        let mut agents = Agents { worker: Some((Box::new(|_| true), rx)), ..Agents::default() };
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut hears = |answer: Result<Vec<Action>, String>| {
+            told.send(Told::Actions(answer)).expect("sent");
+            agents.tick(Path::new("nowhere"), &wake, false).0
+        };
+        assert!(hears(Ok(Agents::sample_actions(false))), "the first are");
+        let hour = (0..120).filter(|_| hears(Ok(Agents::sample_actions(false)))).count();
+        assert_eq!(hour, 0, "an hour of the same");
+        assert!(!hears(Err("away".to_owned())), "they stay as they were");
+        assert!(hears(Ok(Agents::sample_actions(true))), "an agent declared one");
+        let refused = Agents::sample_actions(true).into_iter().map(|a| Action { available: a.builtin, ..a }).collect();
+        assert!(hears(Ok(refused)), "and it isn't offered any more");
+        assert!(crate::contributed::find("me.summarize").is_none());
+    }
 }

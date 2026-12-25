@@ -38,12 +38,18 @@ pub fn tokens(q: &str) -> Vec<Token> {
     out
 }
 
-pub const IS_VALUES: &[&str] = &["unread", "read", "starred", "unstarred", "unanswered", "waiting"];
+pub const IS_VALUES: &[&str] = &["unread", "read", "starred", "unstarred", "unanswered", "waiting", "promised"];
 pub const HAS_VALUES: &[&str] = &["attachment", "attachments"];
 /// A word with a minus before it, which other mail apps leave out of the results: the engine
 /// can't, and would look for the word itself.
 pub fn left_out(raw: &str) -> bool {
     raw.len() > 1 && raw.starts_with('-')
+}
+
+/// The words of a search meant to be left out ("-acme"). What it finds has them all the same, so nothing
+/// may be done to all of that.
+pub fn left_out_words(q: &str) -> Vec<&str> {
+    tokens(q).into_iter().map(|t| &q[t.range]).filter(|raw| left_out(raw)).collect()
 }
 
 /// What goes to the engine: the words less any operator still waiting for its value ("from:"
@@ -55,6 +61,12 @@ pub fn engine_text(q: &str, addresses: &[String]) -> String {
         .map(|t| match t.op.as_deref() {
             // from:me and to:me: the person's own addresses, any of them (OR joins them).
             Some(op @ ("from" | "to" | "cc")) if t.value.eq_ignore_ascii_case("me") && !addresses.is_empty() => addresses.iter().map(|a| format!("{op}:{a}")).collect::<Vec<_>>().join(" OR "),
+            // with: someone: mail either way, from them or to them.
+            Some("with") => {
+                let v = &q[t.range.clone()][5..];
+                let ways: Vec<String> = if t.value.eq_ignore_ascii_case("me") && !addresses.is_empty() { addresses.iter().flat_map(|a| [format!("from:{a}"), format!("to:{a}")]).collect() } else { vec![format!("from:{v}"), format!("to:{v}")] };
+                ways.join(" OR ")
+            }
             // A value is: or has: doesn't take would be ignored and match everything; it's
             // looked for as a word instead, as the field's mark says.
             Some("is") if !IS_VALUES.contains(&t.value.to_lowercase().as_str()) => t.value.clone(),
@@ -87,4 +99,17 @@ pub fn unread_split_text(query: &str, text: &str) -> Option<String> {
     if !readable(text) || read_only(query) { return None; }
     let unread = format!("is:unread {text}");
     readable(&unread).then_some(unread)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_to_leave_out_are_told_apart() {
+        assert_eq!(left_out_words("invoice -acme"), ["-acme"]);
+        assert_eq!(left_out_words("-\"two words\" -from:ana@x.test e-mail"), ["-\"two words\"", "-from:ana@x.test"]);
+        assert!(left_out_words("invoice - acme \"-acme\" 2026-12-24").is_empty());
+        assert_eq!(engine_text("invoice -acme", &[]), "invoice");
+    }
 }

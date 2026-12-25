@@ -156,6 +156,7 @@ fn current_view(mail: &Mail) -> Value {
         mail.cursor().map(|item| match item {
             Item::Thread(key) => json!({"kind":"conversation","account":key.account,"id":key.id}),
             Item::Stack(id) => json!({"kind":"stack","id":id}),
+            Item::Sender(id) => json!({"kind":"sender","id":id}),
             Item::More(id) => json!({"kind":"more","id":id}),
         })
     };

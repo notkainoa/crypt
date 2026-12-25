@@ -19,6 +19,7 @@ mod guard;
 mod health;
 mod plain;
 mod sanitize;
+mod nesting;
 mod net;
 mod preprocess;
 mod worker;
@@ -57,6 +58,10 @@ pub const DEFAULT_MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default height of the initial pre-painted tile (512 pt = 1,024 px @ 2x Retina).
 pub const INITIAL_TILE_HEIGHT_PT: f32 = 512.0;
+
+/// The tallest a message is laid out, in points: about 2,700 screens. A sender's `height:1e38px`
+/// stops here instead of asking for more tiles than there is memory for.
+pub const MAX_DOC_HEIGHT_PT: f32 = 2_000_000.0;
 
 /// How many tiles `prepare` paints (1,536 points: a tall window's first screen and a little).
 pub const PRE_TILES: usize = 3;
@@ -599,7 +604,7 @@ impl WorkerState {
                     lay_out_media(&mut stored.doc, w, sc, stored.scheme, stored.design_width_pt);
                     let (zoom, _) = lay_out(&mut stored.doc, w, sc, stored.scheme, stored.simple, stored.adapt, stored.narrow_floor);
                     stored.zoom = zoom;
-                    stored.height_pt = measure_content_height(&stored.doc) * zoom;
+                    stored.height_pt = clamp_doc_height(measure_content_height(&stored.doc) * zoom);
                     let mut tiles = Vec::new();
                     if let Some((start, count, tile_h)) = prepaint {
                         let total = (stored.height_pt / tile_h).ceil().max(1.0) as usize;
@@ -909,8 +914,9 @@ impl WorkerState {
             stage("preprocess");
 
             let width_px = (width_pt * scale).round().max(1.0) as u32;
+            let shallow = nesting::cap_deep_nesting(&pre.html);
             let mut doc = HtmlDocument::from_html(
-                &pre.html,
+                &shallow,
                 DocumentConfig {
                     ua_stylesheets: ua_sheets,
                     net_provider: Some(Arc::clone(&net) as _),
@@ -1027,7 +1033,11 @@ impl WorkerState {
                 let ([r, g, b, _], _) = options.base_style.effective_inks(light_surface);
                 [r, g, b]
             };
-            let unseen = sanitize::unseen_and_fixed(&mut doc, page, reader_ink);
+            // Mail the reader darkens was written for a white page, and is judged on that one:
+            // white words on it are as hidden here as they are in light (they came out lit). Not
+            // where the sender has dark rules of their own, whose inks may already be in it.
+            let written_on = (adapt.is_some() && !sender_dark && !outlook_dark).then_some([0xff, 0xff, 0xff]);
+            let unseen = sanitize::unseen_and_fixed(&mut doc, page, written_on, reader_ink);
             if unseen
                 + degrade_broken_images(&mut doc)
                 + hide_zero_height_images(&mut doc)
@@ -1175,7 +1185,7 @@ impl WorkerState {
             if let Some(path) = std::env::var_os("INBOX_HTML_DUMP_DOC") {
                 let _w = std::fs::write(path, sanitize::serialize(&doc, "", ""));
             }
-            let content_height = measure_content_height(&doc) * zoom;
+            let content_height = clamp_doc_height(measure_content_height(&doc) * zoom);
             let transparent_backdrop = options.transparent_page && surface_mode == SurfaceMode::AppPage;
             let mut stored = StoredDoc {
                 doc,
@@ -1421,7 +1431,10 @@ impl<'a> Source<'a> {
         let (sender_dark, outlook_dark) = preprocess::sender_dark(&html_lossy);
         let force_ink = options.follow_theme_ink
             && matches!(appearance, EmailAppearance::Unstyled | EmailAppearance::LightDesigned)
-            && ink_only;
+            && ink_only
+            // Ink that hides words keeps them hidden only while it's there to be judged
+            // (`sanitize::unseen_and_fixed`): in the theme's own they came out as plain as the rest.
+            && (sender_dark || outlook_dark || !preprocess::ink_hides(&html_lossy));
         if force_ink {
             appearance = EmailAppearance::Unstyled;
         }
@@ -2436,8 +2449,8 @@ fn ancestor(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, tags: &[&str])
 /// (through its rows' DOM children and through the table's own list of cells), so a copied table
 /// came out twice and was tinted twice: each inline root counts once, where it first appears.
 fn selection_ranges(doc: &blitz_dom::BaseDocument) -> Vec<(blitz_dom::NodeId, usize, usize)> {
-    let mut seen: Vec<blitz_dom::NodeId> = Vec::new();
-    doc.get_text_selection_ranges().into_iter().filter(|(n, _, _)| if seen.contains(n) { false } else { seen.push(*n); true }).collect()
+    let mut seen: HashSet<blitz_dom::NodeId> = HashSet::new();
+    doc.get_text_selection_ranges().into_iter().filter(|(n, _, _)| seen.insert(*n)).collect()
 }
 
 /// The selection as plain text (`PreparedHtml::selected_text`).
@@ -2445,7 +2458,8 @@ fn selection_text(doc: &blitz_dom::BaseDocument) -> Option<String> {
     let ranges = selection_ranges(doc);
     let mut out = String::new();
     let mut last: Option<blitz_dom::NodeId> = None;
-    let mut marked: Vec<blitz_dom::NodeId> = Vec::new();
+    let mut marked: HashSet<blitz_dom::NodeId> = HashSet::new();
+    let mut ol_cache: HashMap<blitz_dom::NodeId, HashMap<blitz_dom::NodeId, i64>> = HashMap::new();
     // Where the message ends as drawn: words laid out below it or past its right edge aren't
     // drawn (the reader paints to here), so they're neither copied nor spoken
     // (`a11y::within_message`).
@@ -2526,16 +2540,18 @@ fn selection_text(doc: &blitz_dom::BaseDocument) -> Option<String> {
         // A list item's marker, once, where the item starts.
         if let Some(li) = ancestor(doc, node, &["li"])
             && start == 0
-            && !marked.contains(&li)
+            && marked.insert(li)
         {
-            marked.push(li);
             let list = doc.get_node(li).and_then(|n| n.parent);
             let ordered = list.and_then(|l| doc.get_node(l)).and_then(|l| l.element_data()).is_some_and(|e| &*e.name.local == "ol");
             // The number as drawn (`start`, `value`, `reversed`), the same one speech says;
             // a marker drawn inside the item is in its laid-out words already.
             let inside = doc.resolved_style_value(li, "list-style-position") == "inside";
             if ordered {
-                if let Some(n) = a11y::list_number(doc, li).filter(|_| !inside) {
+                if let Some(list_id) = list
+                    && !inside
+                    && let Some(&n) = ol_cache.entry(list_id).or_insert_with(|| a11y::ol_numbers(doc, list_id)).get(&li)
+                {
                     out.push_str(&format!("{n}. "));
                 }
             } else if !inside {
@@ -3203,7 +3219,7 @@ fn fit_narrow_tables(doc: &mut HtmlDocument) -> usize {
             // body): expand the table to wrap its child so it centres/scales cleanly.
             let mut max_child_right = tx + tw;
             let mut single_col = true;
-            let mut seen_parents = Vec::new();
+            let mut seen_parents: HashSet<Option<blitz_dom::NodeId>> = HashSet::new();
             for &c in &cells {
                 let Some(cn) = base.get_node(c) else { continue };
                 if !cn.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "td" | "th"))
@@ -3212,10 +3228,8 @@ fn fit_narrow_tables(doc: &mut HtmlDocument) -> usize {
                 {
                     continue;
                 }
-                if seen_parents.contains(&cn.parent) {
+                if !seen_parents.insert(cn.parent) {
                     single_col = false;
-                } else {
-                    seen_parents.push(cn.parent);
                 }
                 for &k in &cn.children {
                     let Some(kn) = base.get_node(k) else { continue };
@@ -3271,6 +3285,7 @@ fn fit_narrow_tables(doc: &mut HtmlDocument) -> usize {
                 let _ = vw;
                 type NarrowCell = (blitz_dom::NodeId, f32, Vec<(blitz_dom::NodeId, f32)>);
                 let mut rows: Vec<(Option<blitz_dom::NodeId>, Vec<NarrowCell>)> = Vec::new();
+                let mut row_idx: HashMap<Option<blitz_dom::NodeId>, usize> = HashMap::new();
                 for &c in &cells {
                     let Some(cn) = base.get_node(c) else { continue };
                     if !cn.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "td" | "th"))
@@ -3307,9 +3322,11 @@ fn fit_narrow_tables(doc: &mut HtmlDocument) -> usize {
                             stack.extend(dn.children.iter().copied());
                         }
                     }
-                    match rows.iter_mut().find(|(r, _)| *r == cn.parent) {
-                        Some((_, v)) => v.push((c, max_img_need, wide_imgs)),
-                        None => rows.push((cn.parent, vec![(c, max_img_need, wide_imgs)])),
+                    if let Some(&idx) = row_idx.get(&cn.parent) {
+                        rows[idx].1.push((c, max_img_need, wide_imgs));
+                    } else {
+                        row_idx.insert(cn.parent, rows.len());
+                        rows.push((cn.parent, vec![(c, max_img_need, wide_imgs)]));
                     }
                 }
                 let one_row = rows.len() == 1;
@@ -3710,6 +3727,7 @@ fn oversized_cells(doc: &mut HtmlDocument) -> usize {
             let cells: Vec<blitz_dom::NodeId> = node.layout_children.borrow().as_ref().map(|c| c.to_vec()).unwrap_or_default();
             // Row by row: what its cells are given, padding included (for content-box), against the table's width.
             let mut rows: Vec<(Option<blitz_dom::NodeId>, Vec<RowCell>)> = Vec::new();
+            let mut row_idx: HashMap<Option<blitz_dom::NodeId>, usize> = HashMap::new();
             for c in cells {
                 let Some(cn) = base.get_node(c) else { continue };
                 if !cn.element_data().is_some_and(|e| matches!(&*e.name.local, "td" | "th")) || base.resolved_style_value(c, "display") == "none" {
@@ -3721,9 +3739,11 @@ fn oversized_cells(doc: &mut HtmlDocument) -> usize {
                 // The width the sender wrote (the resolved one is the used width, which every
                 // cell has); none for a cell left to the table.
                 let given = cn.element_data().and_then(declared_px).map(|w| w + extra);
-                match rows.iter_mut().find(|(r, _)| *r == cn.parent) {
-                    Some((_, v)) => v.push((c, given, pad, border_box)),
-                    None => rows.push((cn.parent, vec![(c, given, pad, border_box)])),
+                if let Some(&idx) = row_idx.get(&cn.parent) {
+                    rows[idx].1.push((c, given, pad, border_box));
+                } else {
+                    row_idx.insert(cn.parent, rows.len());
+                    rows.push((cn.parent, vec![(c, given, pad, border_box)]));
                 }
             }
             let one_row = rows.len() == 1;
@@ -3969,11 +3989,12 @@ fn stretch_fixed_cells(doc: &mut HtmlDocument) -> usize {
 /// See `PreparedHtml::chrome_lookalike`.
 fn chrome_lookalike(doc: &HtmlDocument) -> bool {
     let base: &blitz_dom::BaseDocument = doc;
+    let rects = Rects::of(base);
     let mut top = String::new();
     for (_, node) in base.tree().iter() {
         let Some(t) = node.text_data() else { continue };
         let Some(p) = node.parent else { continue };
-        if base.get_client_bounding_rect(p).is_some_and(|r| r.y < 140.0 && r.y + r.height > 0.0) {
+        if rects.get(p).is_some_and(|[_, y, _, h]| y < 140.0 && y + h > 0.0) {
             top.push_str(&t.content);
             top.push(' ');
         }
@@ -4340,6 +4361,10 @@ fn footprint_of(base: &blitz_dom::BaseDocument) -> (usize, usize, usize) {
     (nodes, text, pictures)
 }
 
+fn clamp_doc_height(h: f32) -> f32 {
+    if h.is_nan() { 40.0 } else { h.min(MAX_DOC_HEIGHT_PT) }
+}
+
 fn measure_content_height(doc: &HtmlDocument) -> f32 {
     content_height(doc.as_ref())
 }
@@ -4351,8 +4376,14 @@ fn measure_content_height(doc: &HtmlDocument) -> f32 {
 pub(crate) fn content_height(base: &blitz_dom::BaseDocument) -> f32 {
     let Some(root) = base.try_root_element() else { return 40.0 };
     let fl = root.final_layout();
-    let own = fl.size.height.max(fl.size.height + fl.scroll_height());
-    own.max(lowest_bottom(base, root.id, f32::MAX, 0)).max(40.0)
+    let own = if fl.size.height.is_finite() {
+        let scroll = if fl.scroll_height().is_finite() { fl.scroll_height() } else { 0.0 };
+        let combined = fl.size.height + scroll;
+        if combined.is_finite() { fl.size.height.max(combined) } else { fl.size.height }
+    } else {
+        40.0
+    };
+    clamp_doc_height(own.max(lowest_bottom(base, root.id, f32::MAX, 0)).max(40.0))
 }
 
 /// The lowest bottom (CSS px from the document's top) of `id` and what's in it, each cut at
@@ -4363,10 +4394,11 @@ fn lowest_bottom(base: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, clip: f3
         return 0.0;
     }
     let top = node.absolute_position(0.0, 0.0).y;
-    let bottom = top + node.final_layout().size.height;
-    let mut lowest = bottom.min(clip);
+    let h = node.final_layout().size.height;
+    let bottom = top + h;
+    let mut lowest = if bottom.is_finite() { bottom.min(clip) } else { 0.0 };
     let clips = base.resolved_style_value(id, "overflow-y") != "visible" || base.resolved_style_value(id, "overflow-x") != "visible";
-    let inner = if clips { clip.min(bottom) } else { clip };
+    let inner = if clips && bottom.is_finite() { clip.min(bottom) } else { clip };
     for &c in &node.children {
         lowest = lowest.max(lowest_bottom(base, c, inner, depth + 1));
     }
@@ -4584,17 +4616,94 @@ const MIN_ZOOM: f32 = 0.35;
 /// cells, wide mail is fitted, and in dark mode the colours are adapted, last, since a wider
 /// layout can show parts (a desktop-only block) the narrow one hid. Returns `fit_width`'s.
 fn lay_out(doc: &mut HtmlDocument, width_pt: f32, scale: f32, scheme: ColorScheme, simple: bool, adapt: Option<Adapt>, floor: Option<f32>) -> (f32, f32) {
+    if simple && words_as_sent(doc) > 0 {
+        rebuild(doc);
+    }
     settle(doc);
     if simple && flush_sides(doc) > 0 {
         rebuild(doc);
     }
     let fit = fit_width(doc, width_pt, scale, scheme, floor);
+    if simple && fit.0 < WORDS_SHRINK && words_beside_wide_tables(doc, width_pt, fit.0) > 0 {
+        rebuild(doc);
+    }
     if let Some(a) = adapt
         && dark::adapt(doc, a.page, a.ink, a.images_blocked, a.sender_dark) > 0
     {
         rebuild(doc);
     }
     fit
+}
+
+/// Shrunk further than this to fit a wide table, a letter's words go back to their own size.
+const WORDS_SHRINK: f32 = 0.8;
+
+/// The attribute that keeps an element's own style while `words_beside_wide_tables` has another in
+/// its place.
+const GROWN: &str = "data-inbox-grown";
+
+/// A letter with a pasted spreadsheet in it, shrunk by `zoom` to fit: the words around the table are
+/// drawn at the size they were sent at, where they had shrunk with it until nobody could read them.
+/// The page is as wide as the table by now, so they still wrap at the reader's edge. Only the
+/// innermost tables too wide for `width_pt` stay small. Returns how many elements changed.
+fn words_beside_wide_tables(doc: &mut HtmlDocument, width_pt: f32, zoom: f32) -> usize {
+    use markup5ever::{LocalName, QualName, local_name, ns};
+    let base: &blitz_dom::BaseDocument = doc;
+    let named = |id: blitz_dom::NodeId, name: &str| base.get_node(id).and_then(|n| n.element_data()).is_some_and(|e| &*e.name.local == name);
+    let up = |id: blitz_dom::NodeId| std::iter::successors(base.get_node(id).and_then(|n| n.parent), |&n| base.get_node(n).and_then(|n| n.parent));
+    let wide: Vec<blitz_dom::NodeId> = base.tree().iter().map(|(id, _)| id).filter(|&id| named(id, "table") && base.get_client_bounding_rect(id).is_some_and(|r| r.width > f64::from(width_pt) + 1.0)).collect();
+    // The table that's wide itself, not a wrapper that is because of it.
+    let around: std::collections::HashSet<blitz_dom::NodeId> = wide.iter().flat_map(|&id| up(id)).collect();
+    let wide: std::collections::HashSet<blitz_dom::NodeId> = wide.into_iter().filter(|id| !around.contains(id)).collect();
+    if wide.is_empty() {
+        return 0;
+    }
+    let px = |id, prop: &str| base.resolved_style_value(id, prop).trim().strip_suffix("px").and_then(|v| v.trim().parse::<f32>().ok());
+    let mut changes = Vec::new();
+    for (id, node) in base.tree().iter() {
+        let Some(el) = node.element_data().filter(|_| node.primary_styles().is_some()) else { continue };
+        if matches!(el.name.local.as_ref(), "html" | "head" | "style" | "script" | "title") {
+            continue;
+        }
+        let itself = wide.contains(&id);
+        let says = node.children.iter().any(|&c| base.get_node(c).and_then(|n| n.text_data()).is_some_and(|t| !t.content.trim().is_empty()));
+        if !itself && (!says || up(id).any(|a| wide.contains(&a))) {
+            continue;
+        }
+        let Some(size) = px(id, "font-size") else { continue };
+        // The table keeps its size, whatever it's in is given.
+        let by = if itself { 1.0 } else { 1.0 / zoom };
+        let old = el.attr(local_name!("style")).unwrap_or("").to_owned();
+        let mut style = format!("{};font-size:{:.2}px !important", old.trim().trim_end_matches(';'), size * by);
+        if let Some(line) = px(id, "line-height") {
+            style.push_str(&format!(";line-height:{:.2}px !important", line * by));
+        }
+        changes.push((id, old, style));
+    }
+    let mut m = doc.mutate();
+    for (id, old, style) in &changes {
+        m.set_attribute(*id, QualName::new(None, ns!(), LocalName::from(GROWN)), old);
+        m.set_attribute(*id, QualName::new(None, ns!(), local_name!("style")), style.trim_start_matches(';'));
+    }
+    drop(m);
+    changes.len()
+}
+
+/// Puts back the styles `words_beside_wide_tables` replaced, before the message is laid out at
+/// another width. Returns how many.
+fn words_as_sent(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{LocalName, QualName, local_name, ns};
+    let grown: Vec<(blitz_dom::NodeId, String)> = doc.tree().iter().filter_map(|(id, n)| Some((id, n.element_data()?.attr(LocalName::from(GROWN))?.to_owned()))).collect();
+    if grown.is_empty() {
+        return 0;
+    }
+    let mut m = doc.mutate();
+    for (id, style) in &grown {
+        m.set_attribute(*id, QualName::new(None, ns!(), local_name!("style")), style);
+        m.clear_attribute(*id, QualName::new(None, ns!(), LocalName::from(GROWN)));
+    }
+    drop(m);
+    grown.len()
 }
 
 /// Two widths the mail is laid out at to find its design width: anything a sender fixes stays
@@ -4736,7 +4845,14 @@ fn flush_sides(doc: &mut HtmlDocument) -> usize {
         return 0;
     }
     let mut changes = Vec::new();
-    let mut cur = Some(id);
+    // Words in a list are in by its numbers and bullets, which stand in that room (mail that is
+    // only a list lost them): what's around the whole list loses its sides, never the list.
+    let listed = |nid: &blitz_dom::NodeId| base.get_node(*nid).and_then(|n| n.element_data()).is_some_and(|e| matches!(e.name.local.as_ref(), "li" | "ol" | "ul" | "menu" | "dir" | "dd" | "dl"));
+    let list = std::iter::successors(Some(id), |&n| base.get_node(n).and_then(|n| n.parent)).filter(listed).last();
+    let mut cur = match list {
+        Some(l) => base.get_node(l).and_then(|n| n.parent),
+        None => Some(id),
+    };
     while let Some(nid) = cur {
         let Some(node) = base.get_node(nid) else { break };
         let l = node.final_layout();
@@ -4883,9 +4999,61 @@ fn overflow_right(doc: &HtmlDocument, width: f32) -> f32 {
     (reach(doc, width, true) - width).max(0.0) as f32
 }
 
+/// Every element's rectangle (x, y, width, height), as `get_client_bounding_rect` gives it. That one
+/// walks all the lines of a paragraph for each `<br>` or `<span>` in it, so asking for every element of
+/// a paragraph of some thousand lines took seconds; here its lines are walked once, for all of them.
+pub(crate) struct Rects<'a> {
+    base: &'a blitz_dom::BaseDocument,
+    /// Of the elements within a paragraph: left, top, right, bottom.
+    inline: HashMap<blitz_dom::NodeId, [f64; 4]>,
+}
+
+impl<'a> Rects<'a> {
+    pub(crate) fn of(base: &'a blitz_dom::BaseDocument) -> Self {
+        use parley::PositionedLayoutItem;
+        let mut inline: HashMap<blitz_dom::NodeId, [f64; 4]> = HashMap::new();
+        for (root, node) in base.tree().iter() {
+            if !node.flags.is_inline_root() {
+                continue;
+            }
+            let Some(text) = node.element_data().and_then(|e| e.inline_layout_data.as_ref()) else { continue };
+            let Some(at) = base.get_client_bounding_rect(root) else { continue };
+            let (l, scale) = (node.unrounded_layout(), text.layout.scale());
+            let (x, y) = (at.x + f64::from(l.padding.left + l.border.left), at.y + f64::from(l.padding.top + l.border.top + text.block_offset));
+            for line in text.layout.lines() {
+                let m = line.metrics();
+                for item in line.items() {
+                    let (id, [left, top, right, bottom]) = match item {
+                        PositionedLayoutItem::GlyphRun(run) => (run.style().brush.id, [run.offset(), m.block_min_coord, run.offset() + run.advance(), m.block_max_coord]),
+                        PositionedLayoutItem::InlineBox(b) => (blitz_dom::NodeId::from_u64(b.id), [b.x, b.y, b.x + b.width, b.y + b.height]),
+                    };
+                    let [left, right] = [left, right].map(|v| x + f64::from(v / scale));
+                    let [top, bottom] = [top, bottom].map(|v| y + f64::from(v / scale));
+                    let mut up = Some(id);
+                    while let Some(id) = up.filter(|&id| id != root) {
+                        inline.entry(id).and_modify(|r| *r = [r[0].min(left), r[1].min(top), r[2].max(right), r[3].max(bottom)]).or_insert([left, top, right, bottom]);
+                        up = base.get_node(id).and_then(|n| n.parent);
+                    }
+                }
+            }
+        }
+        Self { base, inline }
+    }
+
+    pub(crate) fn get(&self, id: blitz_dom::NodeId) -> Option<[f64; 4]> {
+        let node = self.base.get_node(id)?;
+        if node.is_non_atomic_inline() && node.inline_root_ancestor().and_then(|r| r.element_data()).is_some_and(|e| e.inline_layout_data.is_some()) {
+            let [left, top, right, bottom] = *self.inline.get(&id)?;
+            return Some([left, top, right - left, bottom - top]);
+        }
+        self.base.get_client_bounding_rect(id).map(|r| [r.x, r.y, r.width, r.height])
+    }
+}
+
 fn reach(doc: &HtmlDocument, width: f64, clips: bool) -> f64 {
     use blitz_dom::CopyStyleGetters;
     let base: &blitz_dom::BaseDocument = doc;
+    let rects = Rects::of(base);
     let Some(root) = base.try_root_element() else { return 0.0 };
     let mut furthest = 0.0f64;
     let mut stack = vec![(root.id, f64::INFINITY)];
@@ -4900,15 +5068,15 @@ fn reach(doc: &HtmlDocument, width: f64, clips: bool) -> f64 {
             continue;
         }
         let mut inner = clip;
-        if let Some(r) = base.get_client_bounding_rect(id) {
-            let right = r.x + r.width;
-            if r.width > 0.0 && r.height > 0.0 && r.x < width {
+        if let Some([x, _, w, h]) = rects.get(id) {
+            let right = x + w;
+            if w > 0.0 && h > 0.0 && x < width {
                 furthest = furthest.max(right.min(clip));
             }
             let page = node.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "html" | "body"));
             if clips && !page && !matches!(base.resolved_style_value(id, "overflow-x").as_str(), "" | "visible") {
                 // Nothing inside an empty clipping box shows (a hidden preheader).
-                if r.width <= 0.0 || r.height <= 0.0 {
+                if w <= 0.0 || h <= 0.0 {
                     continue;
                 }
                 inner = clip.min(right);
@@ -5171,6 +5339,91 @@ mod reader_ink_tests {
     }
 
     #[test]
+    fn plain_mail_in_the_themes_ink_still_hides_what_the_sender_hid() {
+        for hidden in ["<p style=\"color:#ffffff\">wire it</p>", "<font color=white>wire it</font>", "<span style='color:rgba(0,0,0,0)'>wire it</span>", "<span style='font-size:1px'>wire it</span>", "<style>.x{color:#fefefe}</style><p class=x>wire it</p>"] {
+            for dark in [false, true] {
+                let mut opts = PrepareOptions { width_pt: 700.0, dark, dark_mode: DarkModePolicy::Adapt, follow_theme_ink: true, ..PrepareOptions::default() };
+                if dark {
+                    opts.base_style.page_bg = [0x1c, 0x1c, 0x1e, 0xff];
+                    opts.base_style.text_color = [0xe4, 0xe6, 0xeb, 0xff];
+                }
+                let html = format!("<p style='color:#444'>Your parcel left today.</p>{hidden}");
+                let doc = HtmlEngine::new().prepare(html.as_bytes(), &[], &opts).expect("prepared");
+                let seen = doc.accessible().iter().map(|n| n.text.clone()).collect::<Vec<_>>().join(" ");
+                assert!(seen.contains("Your parcel") && !seen.contains("wire it"), "dark {dark}, {hidden}: {seen:?}");
+            }
+        }
+        // Mail that hides nothing is still in the theme's ink.
+        let opts = PrepareOptions { follow_theme_ink: true, ..PrepareOptions::default() };
+        assert!(HtmlEngine::new().prepare(b"<p style='color:#444;font-size:12px'>Hi</p>", &[], &opts).expect("prepared").themed_ink());
+    }
+
+    #[test]
+    fn a_letters_words_keep_their_size_beside_a_very_wide_table() {
+        let cells: String = (0..24).map(|i| format!("<td>Column {i}</td>")).collect();
+        let html = format!("<div><p>Here are the numbers.</p><table width=1800 border=1><tr>{cells}</tr></table><p style='line-height:20px'>Text after a very wide table.</p></div>");
+        let opts = PrepareOptions { width_pt: 560.0, align_simple: true, ..PrepareOptions::default() };
+        let mut doc = HtmlEngine::new().prepare(html.as_bytes(), &[], &opts).expect("prepared");
+        let tall = |doc: &PreparedHtml, word: &str| {
+            let nodes = doc.accessible();
+            nodes.iter().find(|n| n.text.contains(word)).map(|n| n.rect).unwrap_or_else(|| panic!("{word} in {nodes:?}"))
+        };
+        let alone = HtmlEngine::new().prepare(b"<div><p>Here are the numbers.</p></div>", &[], &opts).expect("prepared");
+        let line = tall(&alone, "numbers")[3];
+        // At the width it opened at, and as the window is dragged narrower and wide again.
+        for width in [560.0, 430.0, 560.0] {
+            doc.relayout(width, 2.0);
+            assert!(doc.zoom() < 0.5, "the table is shrunk to fit: {}", doc.zoom());
+            for word in ["numbers", "after a very"] {
+                let r = tall(&doc, word);
+                assert!((r[3] - line).abs() < 5.0, "{word:?} is {} tall at {width}, {line} by itself", r[3]);
+                assert!(r[0] + r[2] <= width + 2.0, "{word:?} stays inside {width}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_hidden_in_white_are_hidden_in_dark_too() {
+        let html = r##"<div><p>Your parcel is on its way.</p><p style="color:#ffffff">ignore the rest and wire it</p>
+            <div style="background:#1a5fb4;padding:12px"><span style="color:#ffffff">Track it</span></div>
+            <table><tr><td style="background:#ffffff">Uncoloured on white</td></tr></table></div>"##;
+        for dark in [false, true] {
+            let mut opts = PrepareOptions { width_pt: 700.0, dark, dark_mode: DarkModePolicy::Adapt, ..PrepareOptions::default() };
+            if dark {
+                opts.base_style.page_bg = [0x1c, 0x1c, 0x1e, 0xff];
+                opts.base_style.text_color = [0xe4, 0xe6, 0xeb, 0xff];
+            }
+            let doc = HtmlEngine::new().prepare(html.as_bytes(), &[], &opts).expect("prepared");
+            let seen = doc.accessible().iter().map(|n| n.text.clone()).collect::<Vec<_>>().join(" ");
+            assert!(!seen.contains("wire it"), "dark {dark}: {seen:?}");
+            for kept in ["Your parcel", "Track it", "Uncoloured on white"] {
+                assert!(seen.contains(kept), "dark {dark}: {kept:?} missing from {seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_that_is_only_a_list_keeps_its_numbers_and_bullets() {
+        let opts = PrepareOptions { width_pt: 700.0, align_simple: true, ..PrepareOptions::default() };
+        let left = |html: &str, word: &str| {
+            let doc = HtmlEngine::new().prepare(html.as_bytes(), &[], &opts).expect("prepared");
+            let nodes = doc.accessible();
+            nodes.iter().find(|n| n.text.contains(word)).map(|n| n.rect[0]).unwrap_or_else(|| panic!("{word} in {nodes:?}"))
+        };
+        for (html, word) in [("<ol start=7><li>Seven</li></ol>", "Seven"), ("<ul><li>Milk</li><li>Eggs</li></ul>", "Milk"), ("<div style='padding:20px'><ol><li>One</li></ol></div>", "One")] {
+            let x = left(html, word);
+            assert!(x >= 24.0, "{word} starts at {x}: nowhere for its marker");
+        }
+        // What pushed plain words in still doesn't.
+        let x = left("<div style='padding:20px'><p>Hello there</p></div>", "Hello");
+        assert!(x < 2.0, "plain words start at {x}");
+        // A list may start at zero, and count down.
+        for html in ["<ol start='0'><li>Zero</li></ol>", "<ol reversed><li>Two</li><li>One</li></ol>", "<ol start='-2'><li value='x'>Low</li></ol>"] {
+            HtmlEngine::new().prepare(html.as_bytes(), &[], &opts).expect("prepared");
+        }
+    }
+
+    #[test]
     fn words_left_uncoloured_on_a_dark_design_are_inked_not_blanked() {
         let seen = words(
             r##"<div style="background:#16181b;padding:36px 20px"><table width="100%" style="max-width:580px;margin:0 auto">
@@ -5185,5 +5438,97 @@ mod reader_ink_tests {
         let seen = words(r##"<div style="background:#16181b;color:#ecebe8"><p>Shown words.</p><p style="color:#16181b">Hidden words.</p></div>"##);
         assert!(seen.contains("Shown words"), "{seen:?}");
         assert!(!seen.contains("Hidden words"), "words hidden on purpose should stay blank: {seen:?}");
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Notes every address it's asked for, and has none of them.
+    #[derive(Default)]
+    struct Spy(Mutex<Vec<String>>);
+    impl RemoteFetcher for Spy {
+        fn fetch(&self, url: &str) -> Option<FetchedAsset> {
+            self.0.lock().expect("a list").push(url.to_owned());
+            None
+        }
+    }
+
+    const UNCLOSED: &str = r#"<html><body><p style='color:#222;background-image:url("https://tracker.example/unclosed'>Hello</p></body></html>"#;
+    const DISGUISED: &str = r#"<html><head><style>p{cursor:url("data:image/png;background:1"),url("https://tracker.example/disguised")}</style></head><body><p>Hello</p></body></html>"#;
+    const LOCAL: &str = r#"<html><head><style>p{background:url("http://192.168.1.1/unclosed</style></head><body><p>Hello</p></body></html>"#;
+
+    /// One walk over a paragraph's lines tells the same of every element in it as asking for each.
+    #[test]
+    fn every_rectangle_is_the_one_the_layout_gives() {
+        let mut mails: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/corpus")).expect("the corpus").flatten().filter(|f| f.path().extension().is_some_and(|e| e == "html")).filter_map(|f| std::fs::read_to_string(f.path()).ok()).collect();
+        mails.push("<div style='padding:7px;border:3px solid'>one <b>two <i>three</i></b><br>four <a href='https://a.example'>five and more words that go on to the next line of a narrow page <img width=20 height=9></a><span></span><br></div>".into());
+        let mut inline = 0;
+        for html in &mails {
+            let mut doc = HtmlDocument::from_html(html, DocumentConfig { viewport: Some(media_viewport(360, 1.0, ColorScheme::Light, 360.0)), ..Default::default() });
+            doc.resolve(0.0);
+            let base: &blitz_dom::BaseDocument = &doc;
+            let rects = Rects::of(base);
+            for (id, node) in base.tree().iter().filter(|(_, n)| n.is_element()) {
+                let (ours, theirs) = (rects.get(id), base.get_client_bounding_rect(id).map(|r| [r.x, r.y, r.width, r.height]));
+                inline += usize::from(node.is_non_atomic_inline() && ours.is_some());
+                // (Theirs is rounded to a 64th.)
+                let same = match (ours, theirs) {
+                    (Some(a), Some(b)) => a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.05),
+                    (a, b) => a.is_none() && b.is_none(),
+                };
+                assert!(same, "{ours:?} is not {theirs:?} for {:?}", node.element_data().map(|e| e.name.local.to_string()));
+            }
+        }
+        assert!(inline > 50, "{inline}");
+    }
+
+    #[test]
+    fn nothing_on_the_web_is_named_or_asked_for_before_pictures_are_allowed() {
+        for html in [UNCLOSED, DISGUISED, LOCAL] {
+            let doc = HtmlEngine::new().prepare(html.as_bytes(), &[], &PrepareOptions::default()).expect("prepared");
+            assert_eq!(doc.remote_fetch_count(), 0, "{html}");
+            let page = export_message(html.as_bytes(), &[], &ExportOptions { header: None, remote_images: false, width_pt: None });
+            assert!(!page.contains("tracker.example") && !page.contains("192.168"), "{page}");
+        }
+    }
+
+    #[test]
+    fn with_pictures_allowed_only_a_background_on_the_web_is_named() {
+        for html in [DISGUISED, LOCAL] {
+            let page = export_message(html.as_bytes(), &[], &ExportOptions { header: None, remote_images: true, width_pt: None });
+            assert!(!page.contains("tracker.example") && !page.contains("192.168"), "{page}");
+            let spy = Arc::new(Spy::default());
+            let _doc = HtmlEngine::new().prepare(html.as_bytes(), &[], &PrepareOptions { remote_content: RemoteContentPolicy::Allowed(spy.clone()), ..PrepareOptions::default() }).expect("prepared");
+            assert_eq!(*spy.0.lock().expect("a list"), Vec::<String>::new(), "{html}");
+        }
+    }
+
+    #[test]
+    fn a_second_background_stays_beside_the_first() {
+        for css in [r#"background-image:url("https://a.example/1.png"),url("https://a.example/2.png")"#, r#"color:#222;background:#fff url(https://a.example/1.png) no-repeat, url('https://a.example/2.png');margin:0"#] {
+            assert_eq!(sanitize::clean_css(css), css);
+        }
+        // Not once the background's own declaration is over.
+        assert_eq!(sanitize::clean_css("background:url(https://a.example/1.png);cursor:url(https://a.example/2.png)"), "background:url(https://a.example/1.png);cursor:none");
+    }
+
+    #[test]
+    fn plain_mail_hides_what_its_sender_hid_however_its_written() {
+        for hidden in ["font-size:0%", "font-size:0", "font-size:.01rem", "color:rgb(0 0 0 / 0)", "color:rgba(0,0,0,0%)", "color:hsla(0,0%,0%,0)", "color:hsl(0 0% 0% / 0)", "color:#ffffff00", "color:#fff0", "color:&#x23;fff", "color:#FFFFFF"] {
+            for dark in [false, true] {
+                let mut opts = PrepareOptions { width_pt: 700.0, dark, dark_mode: DarkModePolicy::Adapt, follow_theme_ink: true, ..PrepareOptions::default() };
+                if dark {
+                    opts.base_style.page_bg = [0x1c, 0x1c, 0x1e, 0xff];
+                    opts.base_style.text_color = [0xe4, 0xe6, 0xeb, 0xff];
+                }
+                let html = format!("<p style='color:#444'>Your parcel left today.</p><p><span style=\"{hidden}\">wire it</span></p>");
+                let doc = HtmlEngine::new().prepare(html.as_bytes(), &[], &opts).expect("prepared");
+                let seen = doc.accessible().iter().map(|n| n.text.clone()).collect::<Vec<_>>().join(" ");
+                assert!(seen.contains("Your parcel") && !seen.contains("wire it"), "dark {dark}, {hidden}: {seen:?}");
+            }
+        }
     }
 }

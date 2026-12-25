@@ -8,6 +8,9 @@ use inbox_api::{
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+/// Stands for the invitation's answer among the actions on their way: one answer settles them all.
+pub const INVITE_ANSWER: &str = "invite-answer";
+
 /// Safety timeout after which a requested triage run without active progress unlocks the UI.
 pub const RETRIAGE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -28,6 +31,9 @@ pub enum AiReq {
     DeleteRule { account: String, sender: String, shape: String },
     Retriage { keys: Vec<Key>, force: bool },
     Feedback(TriageFeedback),
+    /// Mail the person files, by the filing's number in the app (`UndoRef::Filed`), and what undoes it.
+    File(u64, inbox_api::triage::TriageFile),
+    TakeBack(u64, inbox_api::triage::TriageTakeBack),
     Signal { key: Key, signal: String },
     DismissAction { key: Key, action_id: String },
     MarkExecuted { key: Key, action_id: String },
@@ -39,6 +45,7 @@ pub enum AiReq {
     DraftReply { key: Key, instruction: Option<String>, tone: Option<String> },
     ComposeFromNotes {
         thread_key: Option<Key>,
+        account: Option<String>,
         notes: String,
         tone: DraftTone,
         subject: Option<String>,
@@ -66,6 +73,8 @@ impl AiReq {
             AiReq::DeleteRule { account, sender, shape } => Command::TriageDeleteRule { account, sender, shape },
             AiReq::Retriage { keys, force } => Command::TriageRetriage { thread_keys: keys, force },
             AiReq::Feedback(f) => Command::TriageFeedback(f),
+            AiReq::File(_, f) => Command::TriageFile(f),
+            AiReq::TakeBack(_, b) => Command::TriageTakeBack(b),
             AiReq::Signal { key, signal } => Command::TriageRecordSignal { thread_key: key, signal },
             AiReq::DismissAction { key, action_id } => Command::TriageDismissAction { thread_key: key, action_id },
             AiReq::MarkExecuted { key, action_id } => Command::TriageMarkActionExecuted { thread_key: key, action_id },
@@ -75,10 +84,14 @@ impl AiReq {
             AiReq::ChatLoad { session_id } => Command::AiChatLoad { session_id },
             AiReq::ChatDelete { session_id } => Command::AiChatDelete { session_id },
             AiReq::DraftReply { key, instruction, tone } => Command::AiDraftReply { thread_key: key, instruction, tone },
-            AiReq::ComposeFromNotes { thread_key, notes, tone, subject, recipient } => {
-                Command::AiComposeFromNotes { thread_key, notes, tone, subject, recipient }
+            AiReq::ComposeFromNotes { thread_key, account, notes, tone, subject, recipient } => {
+                Command::AiComposeFromNotes { thread_key, account, notes, tone, subject, recipient }
             }
-            AiReq::UnifiedSearch { query, limit } => Command::AiUnifiedSearch { query, limit },
+            // In the engine's words, as the search place asks it (from:me, with:).
+            AiReq::UnifiedSearch { query, limit } => {
+                let text = super::find::engine_text(&query);
+                Command::AiUnifiedSearch { query: if text.trim().is_empty() { query } else { text }, limit }
+            }
             AiReq::RecentSearches => Command::AiRecentSearches,
             AiReq::RecordRecentSearch(item) => Command::AiRecordRecentSearch(item),
         }
@@ -118,6 +131,11 @@ pub struct AiState {
     pub updated: Vec<Key>,
     /// Chat events not yet taken by the sidebar: (run id, event), in order.
     chat: VecDeque<(String, AiChatEvent)>,
+    /// Filings the engine has answered and the app hasn't taken yet (`App::filings_answered`).
+    pub filed: VecDeque<(u64, Result<inbox_api::triage::TriageFiled, Fault>)>,
+    /// Filings taken back, answered and not yet said (`App::filings_answered`): each one's number, and
+    /// the conversations that stay because they moved again since.
+    pub taken_back: VecDeque<(u64, Result<Vec<Key>, Fault>)>,
     /// Requests views asked, not yet handed to the engine (`take_asks`).
     asks: Vec<AiReq>,
     /// The latest answers, as the engine gave them (None before any).
@@ -147,6 +165,9 @@ pub struct AiState {
     pub in_flight_ai_actions: HashSet<(Key, String)>,
     /// Bumped whenever `in_flight_ai_actions` changes so virtualized row caches refresh immediately.
     pub actions_rev: u64,
+    /// The button a question is open at, by its element's key: it stays drawn meanwhile. A menu
+    /// ends the hover as it opens, and one whose button went with the hover never shows.
+    pub asking: Option<String>,
     pub sessions: Option<Vec<AiChatSession>>,
     /// A loaded chat: its id and turns.
     pub messages: Option<(String, Vec<AiChatMessage>)>,
@@ -201,6 +222,18 @@ impl AiState {
     /// True if a triage run has been requested or is actively running on the engine.
     pub fn is_triage_running(&self) -> bool {
         self.retriage_in_flight.is_some() || self.progress.as_ref().is_some_and(|p| p.active)
+    }
+
+    /// Whether there's an AI to ask: one that needs no key, or whose key is here. Unknown till its
+    /// settings are read, and then nothing it would do is taken away.
+    pub fn can_be_asked(&self) -> bool {
+        self.config.as_ref().is_none_or(|c| !c.provider.needs_key() || c.key_source != inbox_api::KeySource::None)
+    }
+
+    /// Whether AI sorts new mail by itself. Off (the default), mail it hasn't sorted is only mail:
+    /// nothing on it is waiting, and nothing should say it is.
+    pub fn sorts_new_mail(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.auto_triage)
     }
 
     /// Safety valve: clears a stale `retriage_in_flight` if more than 120s have passed without
@@ -307,6 +340,14 @@ impl AiState {
             self.rev += 1;
         }
         inserted
+    }
+
+    /// It didn't happen, so it's offered again.
+    pub fn action_failed(&mut self, key: &Key, action_id: &str) {
+        if self.in_flight_ai_actions.remove(&(key.clone(), action_id.to_owned())) {
+            self.actions_rev += 1;
+            self.rev += 1;
+        }
     }
 
     /// True if `(key, action_id)` was already clicked and is awaiting `Notice::Triage`.
@@ -540,6 +581,8 @@ impl AiState {
                         self.retriage_in_flight = None;
                         self.retriage_requested_at = None;
                     }
+                    AiReq::File(id, _) => self.filed.push_back((*id, Err(f.clone()))),
+                    AiReq::TakeBack(id, _) => self.taken_back.push_back((*id, Err(f.clone()))),
                     AiReq::MarkExecuted { key, action_id } => {
                         if self.in_flight_ai_actions.remove(&(key.clone(), action_id.clone())) {
                             self.actions_rev += 1;
@@ -605,6 +648,8 @@ impl AiState {
                 self.models.insert(list.provider, list);
             }
             (_, Answer::TriageStatus(s)) => self.status = Some(s),
+            (AiReq::File(id, _), Answer::TriageFiled(filed)) => self.filed.push_back((id, Ok(filed))),
+            (AiReq::TakeBack(id, _), Answer::TriageTakenBack { left }) => self.taken_back.push_back((id, Ok(left))),
             (_, Answer::TriageRules(rules)) => {
                 self.rules = rules;
             }
@@ -922,6 +967,7 @@ mod tests {
         // ComposeFromNotes in-flight guard, Ok result routing, Err clearing, and unsent exclusion.
         let req = AiReq::ComposeFromNotes {
             thread_key: None,
+            account: None,
             notes: "- push meeting to thu\n- ask about Q4 deck".into(),
             tone: DraftTone::Concise,
             subject: Some("Sync".into()),

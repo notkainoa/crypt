@@ -6,6 +6,12 @@ use inbox_core::{Hotkey, Key as K, MailScope, Route};
 
 use super::{Effect, Effects, Event, Mail, NoticeKind, Req, UndoRef, UnsubState, UnsubWay};
 
+/// Where a suggestion sends a sender's mail, by the names the tabs and the sidebar give those
+/// places (the engine's own words for them are older: feed, other, important).
+pub const TO_FEED: &str = "Newsletters";
+pub const TO_OTHER: &str = "Updates";
+pub const TO_IMPORTANT: &str = "Needs you";
+
 /// Actions for the Suggestions surface (`Event::Suggest`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -25,14 +31,21 @@ pub enum Act {
     Show,
 }
 
+/// How long changes to the mail are gathered before the engine is asked again. It weighs every
+/// sender for each answer, and a sync, or mail read ahead of a scroll, changes the list many times
+/// a second. What the person does to a suggestion asks at once (`suggest_refresh`).
+const GATHER: f64 = 3.0;
+
 /// Suggestions state held by `Mail`.
 #[derive(Clone, Debug, Default)]
 pub struct Suggest {
     items: Vec<Recommendation>,
     asking: bool,
     again: bool,
+    /// When the changes gathered are asked about.
+    due: Option<f64>,
     /// Active when opened on this route.
-    route: Option<Route>,
+    pub(super) route: Option<Route>,
     at: usize,
     /// Recommendation ids acted on or dismissed locally before the next refresh lands.
     gone: Vec<String>,
@@ -51,7 +64,7 @@ impl Mail {
 
     /// Any sender-level list overlay (Cleanup, Screener, or Suggestions) is on screen.
     pub fn sender_overlay(&self) -> bool {
-        self.cleaning() || self.screening() || self.suggesting()
+        self.cleaning() || self.screening() || self.suggesting() || self.reading_places()
     }
 
     /// Pending recommendations, minus those already acted on in this session.
@@ -94,13 +107,13 @@ impl Mail {
         let first = items.first()?;
         let named = if items.len() == 1 {
             let dest = match first.suggested_split.as_str() {
-                "feed" => "Feed",
-                "other" => "Other",
-                _ => "Important",
+                "feed" => TO_FEED,
+                "other" => TO_OTHER,
+                _ => TO_IMPORTANT,
             };
             vec![
                 format!("Move {} to {dest}?", first.name),
-                "1 triage suggestion".to_owned(),
+                "1 suggestion".to_owned(),
             ]
         } else {
             vec![format!("{} suggestions ready", super::dir::grouped(items.len()))]
@@ -255,16 +268,16 @@ impl Mail {
         }
         let said = match action {
             RecommendationAction::MoveToFeed => {
-                format!("Future mail from {} goes to Feed.", rec.name)
+                format!("Future mail from {} goes to {TO_FEED}.", rec.name)
             }
             RecommendationAction::MoveToOther => {
-                format!("Future mail from {} goes to Other.", rec.name)
+                format!("Future mail from {} goes to {TO_OTHER}.", rec.name)
             }
             RecommendationAction::MoveToImportant => {
-                format!("Future mail from {} goes to Important.", rec.name)
+                format!("Future mail from {} goes to {TO_IMPORTANT}.", rec.name)
             }
             RecommendationAction::Keep => {
-                format!("{} stays in Important.", rec.name)
+                format!("Mail from {} stays where it is.", rec.name)
             }
             RecommendationAction::Unsubscribe => {
                 format!("Unsubscribing from {}.", rec.name)
@@ -354,7 +367,7 @@ impl Mail {
         }
         self.show_notice_for(
             NoticeKind::Info,
-            format!("Unsubscribed from {}. Future mail goes to Other.", rec.name),
+            format!("Unsubscribed from {}. Future mail goes to {TO_OTHER}.", rec.name),
             None,
             UndoRef::None,
             4.0,
@@ -366,6 +379,7 @@ impl Mail {
     }
 
     pub fn suggest_refresh(&mut self) {
+        self.suggest.due = None;
         if self.suggest.asking {
             self.suggest.again = true;
         } else {
@@ -376,8 +390,20 @@ impl Mail {
 
     pub(super) fn suggest_changed(&mut self, list: bool) {
         if list {
+            self.suggest.due.get_or_insert(self.last_now + GATHER);
+        }
+    }
+
+    /// Asks about the changes gathered, once it's time (`pump`).
+    pub(super) fn suggest_tick(&mut self) {
+        if self.suggest.due.is_some_and(|t| self.last_now >= t) {
             self.suggest_refresh();
         }
+    }
+
+    /// When `suggest_tick` next has something to ask.
+    pub fn suggest_wake(&self) -> Option<f64> {
+        self.suggest.due
     }
 
     pub(super) fn suggest_answered(&mut self, answer: Option<Vec<Recommendation>>) {
@@ -386,6 +412,7 @@ impl Mail {
             self.suggest_refresh();
         }
         if let Some(items) = answer {
+            let before: Vec<Recommendation> = self.suggestions().into_iter().cloned().collect();
             self.suggest
                 .gone
                 .retain(|id| items.iter().any(|r| &r.id == id));
@@ -394,16 +421,75 @@ impl Mail {
                 .suggest
                 .at
                 .min(self.suggestions().len().saturating_sub(1));
-            self.revs.list += 1;
+            if !self.suggestions().into_iter().eq(before.iter()) {
+                self.revs.list += 1;
+            }
         }
     }
 }
 
 pub fn kind_action_label(kind: RecommendationKind) -> &'static str {
     match kind {
-        RecommendationKind::DemoteToFeed => "Move to Feed",
-        RecommendationKind::DemoteToOther => "Move to Other",
+        RecommendationKind::DemoteToFeed => "Move to Newsletters",
+        RecommendationKind::DemoteToOther => "Move to Updates",
         RecommendationKind::UnsubscribeCandidate => "Unsubscribe",
-        RecommendationKind::PromoteToImportant => "Move to Important",
+        RecommendationKind::PromoteToImportant => "Move to Needs you",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use super::*;
+
+    fn mail() -> Mail {
+        Mail::new(Settings::default(), LocalClock::new(1_700_000_000_000, 0), &std::collections::HashMap::new())
+    }
+
+    fn suggestion(sender: &str) -> Recommendation {
+        Recommendation {
+            id: sender.into(), account: "a".into(), sender: sender.into(), name: sender.into(), kind: RecommendationKind::DemoteToFeed,
+            current_split: "important".into(), suggested_split: "feed".into(), reason: String::new(), actions: vec![], p_engage: 0.1, confidence: 0.9,
+            opened: 0, replied: 0, archived_unopened: 5, deleted_unopened: 0, starred_or_pinned: 0, last_event_ms: 0, unsubscribe: None,
+        }
+    }
+
+    fn asked(m: &mut Mail) -> usize {
+        std::mem::take(&mut m.unsub_asks).iter().filter(|r| matches!(r, Req::Recommendations)).count()
+    }
+
+    #[test]
+    fn a_burst_of_changes_asks_for_suggestions_once() {
+        let mut m = mail();
+        m.last_now = 10.0;
+        for _ in 0..50 {
+            m.suggest_changed(true);
+            m.suggest_tick();
+        }
+        assert_eq!(asked(&mut m), 0, "gathered, not asked for each change");
+        let due = m.suggest_wake().expect("asked for later, with nothing else to wake it");
+        m.last_now = due;
+        m.suggest_tick();
+        m.suggest_tick();
+        assert_eq!(asked(&mut m), 1);
+        assert_eq!(m.suggest_wake(), None);
+        // Changes that never stop don't put it off for ever: the first of them sets the time.
+        m.suggest_answered(None);
+        m.suggest_changed(true);
+        let first = m.suggest_wake();
+        m.last_now += 1.0;
+        m.suggest_changed(true);
+        assert_eq!(m.suggest_wake(), first);
+    }
+
+    #[test]
+    fn the_same_suggestions_again_change_nothing_on_screen() {
+        let mut m = mail();
+        m.suggest_answered(Some(vec![suggestion("x")]));
+        let shown = m.revisions();
+        m.suggest_answered(Some(vec![suggestion("x")]));
+        assert_eq!(m.revisions(), shown);
+        m.suggest_answered(Some(vec![suggestion("x"), suggestion("y")]));
+        assert_ne!(m.revisions(), shown);
     }
 }

@@ -1098,7 +1098,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             }
             for b in &d.boxes {
                 println!(
-                    "box account={} scope={} role={} assigned={} suggested={:?} depth={} parent={} hidden={} {} total={} unread={} backfill={:?} color={:?} provider={:?} provider_unit={:?}",
+                    "box account={} scope={} role={} assigned={} suggested={:?} depth={} parent={} hidden={} {} total={} unread={} backfill={:?}{} color={:?} provider={:?} provider_unit={:?}",
                     b.account,
                     if names || b.role != "custom" { b.id.clone() } else { "(label)".into() },
                     b.role,
@@ -1111,6 +1111,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                     b.count.total,
                     b.count.unread,
                     b.backfill,
+                    if b.refused { " refused=true" } else { "" },
                     b.color,
                     b.provider,
                     b.provider_unit

@@ -99,7 +99,7 @@ fn device_page<S: Host>(k: &Kit, mail: &Mail, remote: &Remote) -> El {
         c = c.child(
             line("remote-line")
                 .child(text(url).key("remote-address").font(ty::UI).color(i.text).truncate().grow(1.0).min_w(0.0).shrink().selectable(true))
-                .child(button::<S>(k, "remote-copy", if copied { "Copied" } else { "Copy" }, false, Act::CopyAddress)),
+                .child(button::<S>(k, "remote-copy", if copied { "Copied" } else { "Copy" }, false, Act::CopyAddress).label(if copied { "Copied" } else { "Copy the address" })),
         );
     }
     // A page on the Mac itself can't add a device (the service refuses its session): the app's
@@ -153,7 +153,7 @@ pub fn page<S: Host>(k: &Kit, mail: &Mail, remote: &Remote, servers: &Servers, m
                 c = c.child(
                     line("remote-line")
                         .child(text(url).key("remote-address").font(ty::UI).color(i.text).truncate().grow(1.0).min_w(0.0).shrink().selectable(true))
-                        .child(button::<S>(k, "remote-copy", if copied { "Copied" } else { "Copy" }, false, Act::CopyAddress)),
+                        .child(button::<S>(k, "remote-copy", if copied { "Copied" } else { "Copy" }, false, Act::CopyAddress).label(if copied { "Copied" } else { "Copy the address" })),
                 );
             }
         }
@@ -189,7 +189,7 @@ fn pairing<S: Host>(k: &Kit, remote: &Remote) -> El {
         .gap(8.0)
         .children(p.code.is_none().then(|| text(w::LINK_HERE_ONLY).key("remote-link-here").font(ty::UI).color(i.muted).wrap().w_full()))
         .child(text(p.url.clone()).key("remote-link").font(ty::UI).color(i.text).wrap_anywhere().w_full().selectable(true))
-        .child(row().gap(12.0).center_y().child(button::<S>(k, "remote-link-copy", if copied { "Copied" } else { "Copy" }, true, Act::CopyLink)).child(text(w::time_left(p.left())).key("remote-left").font(ty::UI).color(i.muted)));
+        .child(row().gap(12.0).center_y().child(button::<S>(k, "remote-link-copy", if copied { "Copied" } else { "Copy" }, true, Act::CopyLink).label(if copied { "Copied" } else { "Copy the link" })).child(text(w::time_left(p.left())).key("remote-left").font(ty::UI).color(i.muted)));
     c = c.child(row().key("remote-link-row").w_full().px(24.0).pt(4.0).pb(14.0).gap(18.0).items_start().children(p.code.as_ref().map(code)).child(words));
     c
 }
@@ -217,10 +217,10 @@ fn password<S: Host>(k: &Kit, remote: &Remote) -> El {
         .center_y()
         .min_w(0.0)
         .shrink()
-        .children(shown.is_none().then(|| value("••••••••••••").key("remote-password-hidden").label("Hidden")))
+        .children(shown.is_none().then(|| text("••••••").font(ty::UI).color(i.text).max_lines(1).key("remote-password-hidden").label("Hidden")))
         .child(el().w(8.0))
         .child(button::<S>(k, "remote-show", if remote.shown { "Hide" } else { "Show" }, false, Act::ShowPassword(!remote.shown)))
-        .child(button::<S>(k, "remote-password-copy", if copied { "Copied" } else { "Copy" }, false, Act::CopyPassword))
+        .child(button::<S>(k, "remote-password-copy", if copied { "Copied" } else { "Copy" }, false, Act::CopyPassword).label(if copied { "Copied" } else { "Copy the password" }))
         .child(button::<S>(k, "remote-password-new", w::NEW_PASSWORD, false, Act::NewPassword));
     c = c.child(setting(k, "remote-password-row", "Password", controls));
     // Whole, on a line of its own: 32 letters don't fit beside its buttons.

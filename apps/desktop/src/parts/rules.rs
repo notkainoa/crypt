@@ -225,7 +225,8 @@ fn remove<S: Host>(k: &Kit, key: String, label: &str, act: Act) -> El {
 
 /// A label over a group of rows ("When", "Then"), in Settings' heading type.
 fn label(k: &Kit, key: &str, words: &str) -> El {
-    heading(k, key, words)
+    // On the fields' and the rows' own edge here.
+    heading(k, key, words).px(24.0)
 }
 
 /// A quiet line under the rows: "Add condition", "Add action", its words where the fields' are.
@@ -291,7 +292,7 @@ fn when_row<S: Host>(k: &Kit, mail: &Mail, at: usize, w: &m::WhenRow) -> El {
         .child(remove::<S>(
             k,
             format!("rule-when-{at}-remove"),
-            "Remove condition",
+            &format!("Remove condition {}", at + 1),
             Act::RemoveWhen(at),
         ))
 }
@@ -333,7 +334,7 @@ fn then_row<S: Host>(k: &Kit, mail: &Mail, at: usize, t: &m::ThenRow) -> El {
         .child(remove::<S>(
             k,
             format!("rule-then-{at}-remove"),
-            "Remove action",
+            &format!("Remove action {}", at + 1),
             Act::RemoveThen(at),
         ))
 }
@@ -383,7 +384,7 @@ fn match_row(k: &Kit, mail: &Mail, s: &inbox_api::Summary) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .truncate_fade()
+                .truncate()
                 .a11y_hidden(),
         )
         .child(text(date).font(ty::META).color(i.muted).a11y_hidden())
@@ -439,7 +440,7 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32) -> El {
     if !s.unread.is_empty() {
         let quoted: Vec<String> = s.unread.iter().map(|u| format!("“{u}”")).collect();
         body = body.child(
-            row().key("rule-unread").w_full().px(24.0).pt(6.0).child(
+            row().key("rule-unread").role("status").w_full().px(24.0).pt(6.0).child(
                 text(format!(
                     "Not understood: {}. Take it out of the sentence to turn this on.",
                     quoted.join(", ")
@@ -492,7 +493,7 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32) -> El {
                 .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                     s.send(Event::Rule(Act::Also(!also)), tx)
                 })
-                .build(k)
+                .build(&theme::box_kit(k))
                 .key("rule-also")
                 .label(words.clone())
                 .cursor(rune::Cursor::Pointer)
@@ -642,23 +643,7 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, s: &m::Sheet) -> El {
         ))
 }
 
-/// One quiet line in the section, as OpenCode's are.
-fn note(k: &Kit, key: &str, words: &str) -> El {
-    let i = theme::ink(k.dark);
-    row()
-        .key(key.to_owned())
-        .w_full()
-        .min_h(22.0)
-        .px(24.0)
-        .pb(4.0)
-        .child(
-            text(words.to_owned())
-                .font(ty::META)
-                .color(i.muted)
-                .wrap()
-                .shrink(),
-        )
-}
+const RULES_DO: &str = "Rules act on new mail as it arrives. Anything a rule does can be undone here.";
 
 /// Settings › Rules.
 pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
@@ -668,12 +653,14 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
         row()
             .key(m::SECTION)
             .w_full()
-            .h(48.0)
+            .min_h(56.0)
             .px(24.0)
+            .py(10.0)
             .gap(16.0)
             .center_y()
             .justify_between()
-            .child(text("Rules").font(ty::CONTROL).color(i.text))
+            // What rules do, where a second "Rules" stood under the section's own title.
+            .child(text(RULES_DO).font(ty::META).color(i.muted).wrap().grow(1.0).shrink().min_w(0.0))
             .child(button::<S>(
                 k,
                 "rule-new",
@@ -697,8 +684,9 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
         .role("listitem")
         .label("Quiet cold sales outreach")
         .w_full()
-        .min_h(44.0)
+        .min_h(52.0)
         .px(24.0)
+        .py(8.0)
         .gap(12.0)
         .center_y()
         .justify_between()
@@ -709,25 +697,21 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text("Quiet cold sales outreach").font(ty::CONTROL).color(i.text).a11y_hidden())
-                .child(text("Routes deterministic cold-sales mail to Other (never Spam or Trash).").font(ty::META).color(i.muted).wrap().a11y_hidden()),
+                .child(text("Moves cold sales emails to Other, never to Spam or Trash.").font(ty::META).color(i.muted).wrap().a11y_hidden()),
         )
-        .child(button::<S>(
-            k,
-            "rule-template-cold-sales-toggle",
-            if cold_on { "On · Turn off" } else { "Turn on" },
-            cold_on,
-            true,
-            Act::ToggleColdSales,
-        ));
+        .child(
+            button::<S>(
+                k,
+                "rule-template-cold-sales-toggle",
+                if cold_on { "On · Turn off" } else { "Turn on" },
+                cold_on,
+                true,
+                Act::ToggleColdSales,
+            )
+            .label("Quiet cold sales outreach")
+            .checked(cold_on),
+        );
     c = c.child(cold_row);
-    let has_custom = kept.rules.iter().any(|r| r.id != r::COLD_SALES_TEMPLATE_ID);
-    if !has_custom {
-        c = c.child(note(
-            k,
-            "rules-none",
-            "Rules act on new mail as it arrives. Anything one does can be undone here.",
-        ));
-    }
     let mut list = col().key("rule-list").w_full().px(12.0).role("list");
     for rule in kept.rules.iter().filter(|r| r.id != r::COLD_SALES_TEMPLATE_ID) {
         let summary = r::summary(&rule.when, &rule.then);
@@ -751,7 +735,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
                 text(summary.clone())
                     .font(ty::UI)
                     .color(if rule.on { i.text } else { i.muted })
-                    .truncate_fade()
+                    .truncate()
                     .w_full()
                     .a11y_hidden(),
             )
@@ -794,7 +778,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
     if kept.runs.is_empty() {
         return c;
     }
-    c = c.child(heading(k, "rules-recently", "Recently"));
+    c = c.child(label(k, "rules-recently", "Recently"));
     let mut runs = col().key("rule-runs").w_full().pb(8.0).role("list");
     // Every run that can still be undone, and the newest five that can't.
     let mut older = 0;
@@ -816,11 +800,13 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
         } else {
             run.subject.clone()
         };
-        let line = format!(
-            "{} · {subject} · {}",
-            m::did_line(&run.did),
-            mail.clock().list_date(run.at_ms)
-        );
+        // Not one of the rules above, but the switch for expired codes and links (Settings, Inbox): it stood
+        // here as if a rule had done it, also where there was none.
+        let expired = if run.rule.starts_with("builtin:") { " once it expired" } else { "" };
+        // When, apart from the rest: a long subject gives way, the time doesn't.
+        let what = format!("{}{expired} · {subject}", m::did_line(&run.did));
+        let when = format!(" · {}", mail.clock().list_date(run.at_ms));
+        let line = format!("{what}{when}");
         let end = if run.undoable {
             Some(
                 button::<S>(
@@ -849,14 +835,13 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(
-                    text(line)
-                        .font(ty::UI)
-                        .color(i.text)
-                        .truncate_fade()
+                    row()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .a11y_hidden(),
+                        .a11y_hidden()
+                        .child(text(what).font(ty::UI).color(i.text).truncate().shrink().min_w(0.0))
+                        .child(text(when).font(ty::UI).color(i.text).max_lines(1)),
                 )
                 .children(end),
         );

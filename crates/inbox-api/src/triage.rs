@@ -665,6 +665,16 @@ impl ActionKind {
     pub fn mutates(self) -> bool {
         !matches!(self, ActionKind::OpenLink | ActionKind::TrackPackage | ActionKind::CopyCode | ActionKind::ViewAttachment | ActionKind::ReviewDoc | ActionKind::AiDraftReply | ActionKind::QuickReply | ActionKind::Unknown)
     }
+
+    /// What an invitation says once this has answered it. None for anything that isn't an answer.
+    pub fn answered(self) -> Option<&'static str> {
+        match self {
+            ActionKind::RsvpAccept => Some("Accepted"),
+            ActionKind::RsvpMaybe => Some("Answered maybe"),
+            ActionKind::RsvpDecline => Some("Declined"),
+            _ => None,
+        }
+    }
 }
 
 /// One suggested action. `id` is stable for its content (a hash of kind and payload), so a
@@ -699,6 +709,9 @@ pub struct SuggestedAction {
     pub confirm: ConfirmationPolicy,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub executed: bool,
+    /// PayInvoice: when its page was last opened (UTC ms). That isn't paying, so it stays offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dismissed: bool,
 }
@@ -720,6 +733,7 @@ impl SuggestedAction {
             target_section: None,
             confirm: ConfirmationPolicy::Direct,
             executed: false,
+            opened_ms: None,
             dismissed: false,
         }
     }
@@ -805,11 +819,30 @@ pub struct ThreadTriageRow {
     /// \"Why it's here\", in a few words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The sentence that asks something of the person, word for word as the sender wrote it. Only in
+    /// Needs you, only when the rules on this computer found one, and never for mail that may not be
+    /// from who it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
     /// Bumped whenever any of this changes (a row cache's key part).
     pub triage_rev: u64,
 }
 
+/// Why a conversation is where it is once the person's own reply is the last word in it (`replied`).
+pub const REPLIED: &str = "You replied";
+
 impl ThreadTriageRow {
+    /// The person's reply is the last word: a row that keeps its place for a while asks nothing more,
+    /// and the date it gave was for that reply.
+    pub fn replied(&self) -> bool {
+        self.why.as_deref() == Some(REPLIED)
+    }
+
+    /// Its invitation has the person's answer (`ActionKind::answered`): nothing is asked any more.
+    pub fn invite_answered(&self) -> bool {
+        [ActionKind::RsvpAccept, ActionKind::RsvpMaybe, ActionKind::RsvpDecline].iter().any(|k| self.why.is_some() && self.why.as_deref() == k.answered())
+    }
+
     /// Held to its limits: at most two live row actions, the summary within its length.
     pub fn normalized(mut self) -> Self {
         self.row_actions.retain(SuggestedAction::live);
@@ -821,6 +854,9 @@ impl ThreadTriageRow {
         }
         if self.bucket != SidebarBucket::Home {
             self.section = None;
+        }
+        if self.section != Some(HomeSection::NeedsYou) {
+            self.quote = None;
         }
         if self.bucket != SidebarBucket::Home || self.section != Some(HomeSection::WaitingOn) {
             self.waiting_overdue = false;
@@ -891,6 +927,88 @@ pub struct TriageFeedback {
     pub treatment: Option<Treatment>,
     #[serde(default)]
     pub remember_sender: bool,
+}
+
+/// Where a conversation or a sender's mail is by the person's own word. Neither: nowhere, so what
+/// sorts the mail decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriagePlace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<SidebarBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<HomeSection>,
+}
+
+impl TriagePlace {
+    /// As it is kept: a section implies Home, and no other bucket has one.
+    pub fn kept(self) -> Self {
+        let bucket = self.bucket.or(self.section.map(|_| SidebarBucket::Home));
+        Self { bucket, section: self.section.filter(|_| bucket == Some(SidebarBucket::Home)) }
+    }
+}
+
+/// Mail the person files at once (`Command::TriageFile`): one conversation, or a sender's with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageFile {
+    /// The one they chose first, then what goes along with it.
+    pub keys: Vec<Key>,
+    pub to: TriagePlace,
+    /// The first one's sender goes there from now on.
+    #[serde(default)]
+    pub remember_sender: bool,
+}
+
+/// The most conversations filed at once.
+pub const MAX_FILED: usize = 5_000;
+
+/// What a filing did (`Answer::TriageFiled`): `back` undoes it, given to `Command::TriageTakeBack`
+/// as it is. `stood`: where the first conversation was, by whatever had put it there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageFiled {
+    pub back: TriageTakeBack,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stood: Option<TriagePlace>,
+}
+
+/// One conversation to be put back: `to`, where the person had moved it before; neither bucket nor
+/// section where they hadn't, so what sorts the mail (a rule for its sender too) places it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageMoveBack {
+    pub key: Key,
+    pub to: TriagePlace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<Treatment>,
+}
+
+/// The sender's rule as it was before a filing changed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageRuleWas {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<AplosJob>,
+    pub place: TriagePlace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<Treatment>,
+    pub source: String,
+    pub hits: u64,
+}
+
+/// The rule a filing made, to be taken back: `was` is the one the sender had before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageRuleBack {
+    pub account: String,
+    pub sender: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<TriageRuleWas>,
+}
+
+/// Undo of what the person filed at once (`Command::TriageTakeBack`). `from` is where it was put:
+/// what isn't there any more has been moved since, and stays.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageTakeBack {
+    pub from: TriagePlace,
+    pub moves: Vec<TriageMoveBack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<TriageRuleBack>,
 }
 
 fn default_true() -> bool {
@@ -1038,6 +1156,29 @@ pub struct TriageStatus {
     pub reason: Option<String>,
     #[serde(default)]
     pub scope_counts: TriageScopeCounts,
+    /// The rules changed, and mail sorted by the older ones moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sorted_again: Option<SortedAgain>,
+}
+
+/// What moved because the rules that sort mail changed (`TriageStatus::sorted_again`): counts of
+/// conversations in the inbox, where they really stand, so a person's own moves aren't in them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortedAgain {
+    /// When it began: tells one such change from another.
+    pub at_ms: i64,
+    /// Into Needs you, and out of it.
+    pub came: u64,
+    pub left: u64,
+    /// Which came in, so that their rows can say so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub came_keys: Vec<Key>,
+    /// Of those that left, into Updates.
+    #[serde(default)]
+    pub to_updates: u64,
+    /// Nothing is left to sort again: the counts are whole. Else the rest follows at a later start.
+    #[serde(default = "default_true")]
+    pub done: bool,
 }
 
 impl Default for TriageStatus {
@@ -1060,6 +1201,7 @@ impl Default for TriageStatus {
             last_run_summary: None,
             reason: None,
             scope_counts: TriageScopeCounts::default(),
+            sorted_again: None,
         }
     }
 }
@@ -1147,7 +1289,8 @@ impl AiProviderId {
             AiProviderId::Anthropic => "Anthropic",
             AiProviderId::OpenAi => "OpenAI",
             AiProviderId::OpenRouter => "OpenRouter",
-            AiProviderId::Ollama => "Ollama (on this Mac)",
+            AiProviderId::Ollama if cfg!(target_os = "macos") => "Ollama (on this Mac)",
+            AiProviderId::Ollama => "Ollama (on this computer)",
             AiProviderId::OpenCode => "OpenCode",
         }
     }
@@ -1524,26 +1667,26 @@ pub fn reasoning_description(
     match level {
         ReasoningLevel::Auto => match (tier, eff) {
             (AiTaskTier::Triage, EffectiveReasoning::Off) => {
-                "Auto · Off — keeps inbox sorting and summaries fast and low-cost.".to_owned()
+                "Doesn't think first, which is quick and cheap.".to_owned()
             }
             (AiTaskTier::Triage, EffectiveReasoning::Low) => {
-                "Auto · Low — lowest thinking level this model supports for fast triage.".to_owned()
+                "Thinks as little as this model can, which is quick and cheap.".to_owned()
             }
             (AiTaskTier::Chat, _) => {
-                "Auto · Medium — balanced reasoning depth and speed for chat and drafts.".to_owned()
+                "Thinks a while: a balance of care and speed.".to_owned()
             }
             _ => format!("Auto · {}", eff.label()),
         },
         ReasoningLevel::Off => {
             if model_requires_min_thinking(model_id) {
-                "Off — this model requires minimal thinking, so requests use its lowest level.".to_owned()
+                "This model always thinks a little, so it thinks as little as it can.".to_owned()
             } else {
-                "Off — skips extended thinking for fastest responses and lowest cost.".to_owned()
+                "Answers at once: the quickest and cheapest.".to_owned()
             }
         }
-        ReasoningLevel::Low => "Low — light thinking budget for quick, grounded answers.".to_owned(),
-        ReasoningLevel::Medium => "Medium — balanced thinking depth for nuanced threads and drafts.".to_owned(),
-        ReasoningLevel::High => "High — deepest thinking budget for complex analysis (slower).".to_owned(),
+        ReasoningLevel::Low => "Thinks briefly before it answers.".to_owned(),
+        ReasoningLevel::Medium => "Thinks a while: a balance of care and speed.".to_owned(),
+        ReasoningLevel::High => "Thinks longest: the most careful, slower and dearer.".to_owned(),
     }
 }
 
@@ -2381,9 +2524,17 @@ pub struct AiDraft {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Why there are no words (\"notConfigured\", \"budget\", \"provider\"), when there are none.
+    /// Why there are no words (\"notConfigured\", \"budget\", \"offline\", \"auth\", \"rateLimited\",
+    /// \"safetyBlocked\", \"provider\"), when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+impl AiDraft {
+    /// No words, and why (`problem`).
+    pub fn none(problem: &str) -> Self {
+        Self { text: String::new(), model: None, problem: Some(problem.to_owned()) }
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ rustls-platform-verifier = "=0.7.1"
 mail-parser = { version = "=1.0.2", features = ["full_encoding"] }
 html2text = "=0.17.4"
 base64 = "=0.22.1"
+chrono = { version = "=0.4.45", default-features = false }
 zeroize = "=1.9.2"
 keyring-core = "=1.1.0"
 

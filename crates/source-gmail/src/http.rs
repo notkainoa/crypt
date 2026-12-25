@@ -47,6 +47,13 @@ tokio::task_local! {static DEMAND_READ:bool;}
 pub(crate) async fn demand_read<T>(demand: bool, f: impl std::future::Future<Output = T>) -> T {
     DEMAND_READ.scope(demand, f).await
 }
+tokio::task_local! {static ASIDE: ();}
+/// Small reads beside the mail (a label's count, 1 unit): they wait for quota like any other, but
+/// take none of the places for requests under way, which mail reads need. The caller limits how
+/// many run at once, and asks again itself: a refusal or a lost connection comes back at once.
+pub(crate) async fn aside<T>(f: impl std::future::Future<Output = T>) -> T {
+    ASIDE.scope((), f).await
+}
 struct Queue {
     tickets: BTreeMap<u64, (Lane, u32, Instant)>,
     serial: u64,
@@ -57,12 +64,13 @@ struct Ticket<'a> {
     api: &'a Api,
     id: u64,
     admitted: bool,
+    aside: bool,
 }
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         let mut q = self.api.queue.lock().unwrap_or_else(|p| p.into_inner());
         if self.admitted {
-            q.active -= 1;
+            q.active -= usize::from(!self.aside);
         } else {
             q.tickets.remove(&self.id);
         }
@@ -386,6 +394,8 @@ pub struct Api {
     /// Round 12: when the provider's counts were last read (every label once, then the Inbox at
     /// most once a minute, while a pass runs).
     pub(crate) counted: std::sync::Mutex<Option<Instant>>,
+    /// The first count of every label, as far as it got (held while it goes on).
+    pub(crate) counting: Mutex<crate::counts::Counting>,
     /// Round 12: why the last refresh was refused ("grantEnded", "clientInvalid"…), if it was.
     refusal: std::sync::Mutex<Option<&'static str>>,
     /// Test only: divide every request's quota cost by this, so a backfill of tens of
@@ -447,6 +457,7 @@ impl Api {
             identity: Mutex::new(None),
             catalog: std::sync::Mutex::new(None),
             counted: std::sync::Mutex::new(None),
+            counting: Default::default(),
             refusal: std::sync::Mutex::new(None),
         })
     }
@@ -618,6 +629,7 @@ impl Api {
             api: self,
             id,
             admitted: false,
+            aside: ASIDE.try_with(|()| ()).is_ok(),
         };
         self.wake();
         loop {
@@ -687,7 +699,7 @@ impl Api {
                 // per-second ceiling. Opens, Check now and new mail (Fresh) are first-class.
                 let low = rank >= Priority::Prefetch as u8;
                 let parallel = if rank == Priority::Backfill as u8 { 1 } else if low { 4 } else { 6 };
-                if first != Some(id) || q.active >= parallel {
+                if first != Some(id) || !ticket.aside && q.active >= parallel {
                     let foreground = first.and_then(|i| q.tickets.get(&i)).is_some_and(|(l, _, _)| l.rank() < rank);
                     (None, if foreground { Wait::Foreground } else { Wait::Budget })
                 } else {
@@ -697,7 +709,7 @@ impl Api {
                         .unwrap_or_else(|e| e.into_inner())
                         .admit(cost, low, rank == Priority::Interactive as u8)?;
                     if wait.is_none() {
-                        q.active += 1;
+                        q.active += usize::from(!ticket.aside);
                         q.tickets.remove(&id);
                         ticket.admitted = true;
                         q.interactive_run = if rank == 0 {
@@ -721,6 +733,11 @@ impl Api {
                 wake.changed().await.map_err(|_| Error::Offline)?;
             }
         }
+    }
+    /// The pause Google asked for is over.
+    #[cfg(test)]
+    pub(crate) fn pause_over(&self) {
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).blocked = Instant::now();
     }
     pub async fn get<T: DeserializeOwned>(
         &self,
@@ -1076,7 +1093,8 @@ impl Api {
         let mut tries = 0;
         // Reads are idempotent: a dropped connection, a cut-off body or a 5xx is asked again a
         // few times with a short backoff before the whole page fails. Writes never are.
-        let idempotent = !delete && body.is_none();
+        // (Nor are the small reads beside the mail, which can wait for the next page: `aside`.)
+        let idempotent = !delete && body.is_none() && ASIDE.try_with(|()| ()).is_err();
         let mut transient = 0u32;
         loop {
             if transient > 0 {

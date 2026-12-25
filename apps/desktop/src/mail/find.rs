@@ -70,7 +70,7 @@ pub fn problems(q: &str, labels: &[String]) -> Problems {
         // OR joins words, phrases, from:, to: and subject: (the engine's round 4); beside any
         // other filter it's refused (orNeedsText).
         if t.op.is_none() && &q[t.range.clone()] == "OR" {
-            let joins = |x: Option<&Token>| x.is_none_or(|x| x.op.as_deref().is_none_or(|o| matches!(o, "from" | "to" | "cc" | "subject")));
+            let joins = |x: Option<&Token>| x.is_none_or(|x| x.op.as_deref().is_none_or(|o| matches!(o, "from" | "to" | "cc" | "with" | "subject")));
             if !joins(n.checked_sub(1).and_then(|p| toks.get(p))) || !joins(toks.get(n + 1)) {
                 out.push((t.range.clone(), "OR joins words, names and subjects, not other filters.".to_owned()));
             }
@@ -88,8 +88,8 @@ pub fn problems(q: &str, labels: &[String]) -> Problems {
             continue;
         }
         let why = match op.as_str() {
-            "from" | "to" | "cc" if v == "me" && ME.with_borrow(Vec::is_empty) => Some(format!("{op}:me needs an account of your own.")),
-            "from" | "to" | "cc" | "subject" | "filename" => None,
+            "from" | "to" | "cc" | "with" if v == "me" && ME.with_borrow(Vec::is_empty) => Some(format!("{op}:me needs an account of your own.")),
+            "from" | "to" | "cc" | "with" | "subject" | "filename" => None,
             "is" if !IS_VALUES.contains(&v.as_str()) => Some(format!("is: takes {}.", IS_VALUES.join(", "))),
             "has" if !HAS_VALUES.contains(&v.as_str()) => Some("has: takes attachment.".to_owned()),
             "before" | "after" if !date_ok(&v) => Some(format!("{op}: takes a date like 2026-11-01.")),
@@ -117,7 +117,7 @@ pub fn suggestions(q: &str, people: &[(String, String)], labels: &[String]) -> O
     let pick = |all: Vec<(String, String)>| -> Vec<(String, String)> { all.into_iter().filter(|(shown, ins)| typed.is_empty() || shown.to_lowercase().contains(&typed) || ins.to_lowercase().contains(&typed)).take(6).collect() };
     let quote = |v: &str| if v.contains(char::is_whitespace) { format!("\"{v}\"") } else { v.to_owned() };
     let choices = match op.as_str() {
-        "from" | "to" => pick(
+        "from" | "to" | "with" => pick(
             ME.with_borrow(|me| (!me.is_empty()).then(|| ("me".to_owned(), format!("{op}:me "))))
                 .into_iter()
                 .chain(people.iter().map(|(name, address)| {
@@ -202,7 +202,7 @@ fn could_become(op: &str, v: &str, labels: &[String]) -> bool {
         "is" => IS_VALUES.iter().any(|x| x.starts_with(v)),
         "has" => HAS_VALUES.iter().any(|x| x.starts_with(v)),
         "in" | "label" => ROLE_WORDS.iter().any(|x| x.starts_with(v)) || labels.iter().any(|l| l.starts_with(v)),
-        "before" | "after" | "older_than" | "newer_than" | "from" | "to" | "cc" | "subject" | "filename" => true,
+        "before" | "after" | "older_than" | "newer_than" | "from" | "to" | "cc" | "with" | "subject" | "filename" => true,
         _ => false,
     }
 }

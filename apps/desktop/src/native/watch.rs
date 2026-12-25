@@ -22,13 +22,16 @@
 //! conversation is read or gone from that page.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use inbox_api::{Answer, Arrival, Command, Fault, Key, Row, SignInFacts, Summary, ViewQuery};
-use inbox_core::{MailScope, PresetId, Route};
+use inbox_core::{MailScope, PresetId, QuietHold, QuietHours, QuietSummary, Route};
 use inbox_mac::notify as mac_notify;
 use rune::Tx;
+use rune::time::Instant;
 
 use super::prefs::Notify;
+use super::quiet::{self, Keeper, Kind, Place};
 use crate::app::App;
 use crate::host::Host;
 use crate::mail::{Event, Item};
@@ -41,8 +44,14 @@ pub(super) const FEED: usize = 200;
 pub(super) const AT_ONCE: usize = 3;
 /// The summary's notification.
 pub(super) const SUMMARY: &str = "inbox:summary";
+/// The quiet-hours catch-up summary notification posted when a quiet window ends.
+pub(super) const QUIET_SUMMARY: &str = "inbox:quiet-summary";
 /// Cap on remembered notified message IDs per thread to prevent unbounded growth.
 const NOTIFIED_CAP: usize = 512;
+/// Maximum interval between timer checks while held quiet-hours mail waits for the window to end.
+const QUIET_WAKE_CAP_MS: i64 = 60_000;
+/// How long until quiet hours' summary is tried again when the engine didn't answer.
+const QUIET_AGAIN: Duration = Duration::from_secs(5);
 
 /// Summary facts kept per conversation from the newest page of All Inboxes.
 #[derive(Clone, Debug)]
@@ -95,7 +104,6 @@ pub(crate) enum ClickOutcome {
     MarkRead(Key),
     CopyCode { key: Key, code: String },
     OpenSignInLink { key: Key, url: String },
-    MarkSignInUsed(Key),
     OpenThread(Key),
     Ignore,
 }
@@ -109,17 +117,49 @@ pub struct Watch {
     /// The page and the feed in flight.
     page_request: Option<u64>,
     feed_request: Option<u64>,
-    /// What came back of each, until both have.
-    page: Option<(HashMap<Key, PageRow>, i64)>,
+    /// The rows asked for by name (`quiet::asked_for`), and what came back of them; None inside
+    /// where nothing did.
+    rows_request: Option<u64>,
+    rows: Option<Option<Vec<Summary>>>,
+    /// What came back of each, until both have (`page.2` is true when the view request succeeded).
+    page: Option<(HashMap<Key, PageRow>, i64, bool)>,
     feed: Option<(Vec<Arrival>, i64)>,
-    /// The feed's newest seq, once learnt (the first look only learns it).
-    last: Option<i64>,
+    /// How far through the feed the app has got.
+    place: Place,
+    /// What quiet hours hold, in the file shared with the service; none until first read.
+    keeper: Option<Keeper>,
+    /// What it held when last read or changed here (the service leaves it alone while the app runs).
+    hold: QuietHold,
+    /// When the summary was last asked for.
+    flush_tried: Option<Instant>,
+    /// When a look last got no answer (while the mail is repaired every read is turned away at once).
+    unanswered: Option<Instant>,
     /// Each conversation on the page last time: its bundle, unread state, and sign-in facts.
     seen: HashMap<Key, PageRow>,
     /// Notifications posted and still shown, by conversation.
     posted: HashMap<Key, String>,
     /// Newest message ID already notified per conversation (prevents double notifications).
     notified_messages: HashMap<Key, String>,
+}
+
+impl Watch {
+    /// How long until the engine is asked again after a look it didn't answer: asked at once, it
+    /// says the same at once, and so on without a pause.
+    fn rest(&self) -> Option<Duration> {
+        self.unanswered.and_then(|at| QUIET_AGAIN.checked_sub(at.elapsed())).filter(|left| !left.is_zero())
+    }
+}
+
+/// Whether the app's window is in front.
+fn in_front(s: &App) -> bool {
+    #[cfg(target_os = "macos")]
+    let front = mac_notify::app_focused();
+    #[cfg(target_os = "linux")]
+    let front = s.native.foreground == Some(true);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let front = rune_mac::notify::app_focused();
+    let _ = s;
+    front
 }
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
@@ -135,11 +175,11 @@ pub(super) fn bulk(category: &str) -> bool {
 }
 
 /// Whether an arriving unread message should post a system notification.
-/// Watched threads ALWAYS notify — even when general notifications are muted (Off / Watched only)
-/// or when the thread lives in Other / Feed / Promotions / Newsletters.
+/// A watched conversation does whatever kind of mail it is, also under Watched, but not under Off: off
+/// is off.
 pub(crate) fn should_notify(notify: Notify, category: &str, watched: bool) -> bool {
     if watched {
-        return true;
+        return notify != Notify::Off;
     }
     match notify {
         Notify::All => !bulk(category),
@@ -246,6 +286,53 @@ pub(super) fn build_mac_notification(
     n
 }
 
+/// Pure decision for how `watch::look` applies quiet hours at `now_ms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QuietDecision {
+    /// Quiet hours are off or inactive and nothing is waiting to flush: run existing logic as-is.
+    Normal,
+    /// Currently inside an active quiet window ending at `until_ms`: silence all new-mail
+    /// notifications and hold eligible arrivals.
+    Suppress { until_ms: i64 },
+    /// Quiet hours ended (or the machine woke / restarted past the end time) with held arrivals:
+    /// post at most one catch-up summary for mail that is still unread and still in the inbox.
+    FlushSummary(Option<QuietSummary>),
+}
+
+/// Evaluates quiet hours against the current instant and latest All Inboxes page.
+///
+/// Returns `(decision, hold_changed)`. When `page_ok` is false during a flush attempt, `hold` is
+/// preserved untouched so a transient engine error never discards overnight held arrivals.
+pub(crate) fn evaluate_quiet_hours(
+    schedule: &QuietHours,
+    hold: &mut QuietHold,
+    now_ms: i64,
+    tz: &jiff::tz::TimeZone,
+    page_ok: bool,
+    page: &HashMap<Key, PageRow>,
+) -> (QuietDecision, bool) {
+    if !schedule.enabled {
+        let changed = hold.clear();
+        return (QuietDecision::Normal, changed);
+    }
+    if let Some(until_ms) = schedule.current_window_end(now_ms, tz) {
+        return (QuietDecision::Suppress { until_ms }, false);
+    }
+    if !page_ok {
+        return (QuietDecision::Normal, false);
+    }
+    if hold.is_empty() {
+        // Over with nothing held: the window is forgotten.
+        return (QuietDecision::Normal, hold.clear());
+    }
+    let summary = hold.build_summary(|account, thread| {
+        let key = Key::new(account.to_owned(), thread.to_owned());
+        page.get(&key).is_some_and(|row| row.unread)
+    });
+    let changed = hold.clear();
+    (QuietDecision::FlushSummary(summary), changed)
+}
+
 /// Resolves a notification click or dropdown action into a pure app action, validating any
 /// sign-in URL against [`mac_notify::is_safe_signin_url`] before ever opening it.
 pub(crate) fn resolve_click_action(
@@ -255,9 +342,8 @@ pub(crate) fn resolve_click_action(
     thread: Option<&str>,
     signin_code: Option<&str>,
     signin_link: Option<&str>,
-    opened_in_delegate: bool,
 ) -> ClickOutcome {
-    if id == SUMMARY {
+    if id == SUMMARY || id == QUIET_SUMMARY {
         return ClickOutcome::OpenInboxes;
     }
     let (Some(account), Some(thread)) = (account, thread) else {
@@ -270,7 +356,6 @@ pub(crate) fn resolve_click_action(
             None => ClickOutcome::OpenThread(key),
         },
         Some(mac_notify::ACTION_OPEN_SIGNIN_LINK) => match signin_link.filter(|u| mac_notify::is_safe_signin_url(u)) {
-            Some(_) if opened_in_delegate => ClickOutcome::MarkSignInUsed(key),
             Some(url) => ClickOutcome::OpenSignInLink { key, url: url.to_owned() },
             None => ClickOutcome::OpenThread(key),
         },
@@ -280,13 +365,13 @@ pub(crate) fn resolve_click_action(
     }
 }
 
-/// After any change: the badge, the first ask for notifications, and a look at what arrived
-/// when the directory moved on.
-pub(super) fn tend(s: &mut App) {
+/// After any change: the badge, the first ask for notifications, quiet-hours end wakeups, and
+/// a look at what arrived when the directory moved on.
+pub(super) fn tend(s: &mut App, tx: &mut Tx) {
     if s.native.headless {
         return;
     }
-    // By default one number everywhere: Important's unread (its tab, the menu bar's item), the
+    // By default one number everywhere: Needs you's (its tab, the menu bar's item), the
     // inboxes' where the inbox isn't split, not set until the engine has said which; or every
     // inbox's unread, or none (Settings).
     let count = match s.native.prefs.badge_choice() {
@@ -299,7 +384,8 @@ pub(super) fn tend(s: &mut App) {
         #[cfg(target_os = "windows")]
         if let Some(w) = s.native.window.as_ref() {
             let n = badge.unwrap_or(0);
-            let desc = if n == 1 { "1 unread".to_owned() } else { format!("{n} unread") };
+            let needs = matches!(s.native.prefs.badge_choice(), super::Badge::Important) && s.mail.settings().ai_home_sorting;
+            let desc = if needs { crate::words::need_you(n as usize) } else { format!("{n} unread") };
             w.set_taskbar(rune::Taskbar::new().badge(n, desc));
             s.native.watch.badge = Some(badge);
         }
@@ -317,9 +403,53 @@ pub(super) fn tend(s: &mut App) {
             }
         }
     }
+    let quiet_hours = s.mail.settings().quiet_hours;
+    let off = s.native.prefs.notify == Notify::Off;
+    let now_ms = inbox_core::time::now_ms();
+    let tz = inbox_core::time::zone();
+    let w = &mut s.native.watch;
+    let first = w.keeper.is_none();
+    let keeper = w.keeper.get_or_insert_with(|| Keeper::beside(&rune::prefs::Prefs::open(crate::app::APP_ID)));
+    if first {
+        // What the service held while no copy ran, and how far it had got. This copy's socket is
+        // up by now, and the service looks for it before it changes anything more.
+        w.hold = if quiet_hours.enabled { keeper.with(|hold| hold.clone()) } else { keeper.read() };
+        w.place.take_over(&quiet_hours, &w.hold);
+    }
+    let last = w.place.last;
+    if !quiet_hours.enabled {
+        if w.hold != QuietHold::default() {
+            let _changed = keeper.with(QuietHold::clear);
+            w.hold = QuietHold::default();
+        }
+    } else if quiet::tidy(&quiet_hours, &mut w.hold, last, off, now_ms, &tz) {
+        // In the file too, for the service if this copy quits.
+        w.hold = keeper.with(|hold| {
+            let _changed = quiet::tidy(&quiet_hours, hold, last, off, now_ms, &tz);
+            hold.clone()
+        });
+    }
+    let over = w.hold.should_flush(&quiet_hours, now_ms, &tz);
+    let flush_due = over && w.flush_tried.is_none_or(|t| t.elapsed() >= QUIET_AGAIN);
+    // While quiet hours last, a wake so their summary comes promptly at the end (capped at 60 s
+    // so clock/DST/timezone shifts are caught too).
+    if quiet_hours.enabled
+        && let Some(end_ms) = w.hold.until_ms
+    {
+        if !over {
+            tx.wake_after(Duration::from_millis((end_ms - now_ms).clamp(250, QUIET_WAKE_CAP_MS) as u64));
+        } else if !flush_due {
+            tx.wake_after(QUIET_AGAIN);
+        }
+    }
     // New mail could notify from here on (the frame's signal): ask then, and start watching.
-    // Even when general notifications are Off, watched threads still monitor arrivals.
-    if (s.native.prefs.notify == Notify::Off && !s.mail.has_watched_threads()) || !s.mail.ready_to_notify() {
+    // Off is off, for followed conversations and quiet hours' summary too: nothing is asked of the
+    // system or the engine, and what comes meanwhile isn't told of once they're on again.
+    if off {
+        (w.place, w.asked_at) = (Place::default(), None);
+        return;
+    }
+    if !s.mail.ready_to_notify() {
         return;
     }
     if !s.native.prefs.asked {
@@ -333,29 +463,41 @@ pub(super) fn tend(s: &mut App) {
             eprintln!("inbox: asked to allow notifications (the first account of the person's own has checked for new mail)");
         }
     }
-    // A new directory, or the unread count moving (mail read here or elsewhere).
+    // A new directory, the unread count moving, or a quiet-hours catch-up flush coming due.
     let revision = (s.mail.directory().revision, s.mail.directory().inbox.unread);
     let w = &s.native.watch;
-    if w.page_request.is_some() || w.feed_request.is_some() || w.asked_at == Some(revision) {
+    if w.page_request.is_some() || w.feed_request.is_some() || w.rows_request.is_some() || (!flush_due && w.asked_at == Some(revision)) {
         return;
     }
+    if let Some(rest) = w.rest() {
+        tx.wake_after(rest);
+        return;
+    }
+    let keys = quiet::asked_for(flush_due.then_some(&w.hold), w.posted.keys());
     let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, passive: true, ..ViewQuery::new(PresetId::Column) };
     // Before the feed is known, one item is enough to learn its `last`.
-    let feed = match s.native.watch.last {
+    let feed = match s.native.watch.place.last {
         Some(after) => Command::NewMail { after, limit: FEED, for_notification: true },
         None => Command::NewMail { after: 0, limit: 1, for_notification: false },
     };
     let page = s.submit_native(Command::View(query));
     let arrivals = page.and_then(|_| s.submit_native(feed));
+    let named = !keys.is_empty();
+    let rows = arrivals.filter(|_| named).and_then(|_| s.submit_native(Command::Summaries { scope: "@inboxes".into(), keys }));
     let w = &mut s.native.watch;
+    w.rows_request = rows;
+    w.rows = (named && rows.is_none()).then_some(None);
     w.page_request = page;
     w.feed_request = arrivals;
-    if page.is_some() && arrivals.is_some() {
+    if flush_due {
+        w.flush_tried = Some(Instant::now());
+    }
+    if page.is_some() && arrivals.is_some() && w.rows.is_none() {
         w.asked_at = Some(revision);
     }
 }
 
-/// The page or the feed came back; once both have, post for what's new and take back what's been
+/// The page, the feed or the rows asked for by name came back; once all have, post for what's new and take back what's been
 /// read.
 pub(super) fn answer(s: &mut App, id: u64, result: Result<Answer, Fault>) {
     let w = &mut s.native.watch;
@@ -363,7 +505,9 @@ pub(super) fn answer(s: &mut App, id: u64, result: Result<Answer, Fault>) {
         w.page_request = None;
         let mut page = HashMap::new();
         let mut now_ms = wall_now_ms();
+        let mut page_ok = false;
         if let Ok(Answer::View(v)) = result {
+            page_ok = true;
             if v.clock.now_ms > 0 {
                 now_ms = v.clock.now_ms;
             }
@@ -373,7 +517,7 @@ pub(super) fn answer(s: &mut App, id: u64, result: Result<Answer, Fault>) {
                 }
             }
         }
-        w.page = Some((page, now_ms));
+        w.page = Some((page, now_ms, page_ok));
     } else if w.feed_request == Some(id) {
         w.feed_request = None;
         // An engine without the feed (or a failed read) learns nothing: the next look asks again.
@@ -382,16 +526,28 @@ pub(super) fn answer(s: &mut App, id: u64, result: Result<Answer, Fault>) {
             _ => None,
         };
         if w.feed.is_none() {
-            w.asked_at = None;
+            (w.asked_at, w.unanswered) = (None, Some(Instant::now()));
         }
+    } else if w.rows_request == Some(id) {
+        w.rows_request = None;
+        w.rows = Some(match result {
+            Ok(Answer::Summaries(rows)) => Some(rows),
+            _ => None,
+        });
     } else {
         return;
     }
-    if w.page_request.is_some() || w.feed_request.is_some() {
+    if w.page_request.is_some() || w.feed_request.is_some() || w.rows_request.is_some() {
         return;
     }
-    let (Some((page, now_ms)), feed) = (w.page.take(), w.feed.take()) else { return };
-    look(s, page, now_ms, feed);
+    let (Some((mut page, now_ms, mut page_ok)), feed) = (w.page.take(), w.feed.take()) else { return };
+    match w.rows.take() {
+        Some(Some(rows)) => page.extend(rows.iter().map(|t| (t.key.clone(), PageRow::from_summary(t)))),
+        // Without them nothing can be told of what isn't on the page: the next look asks again.
+        Some(None) => (page_ok, w.asked_at, w.unanswered) = (false, None, Some(Instant::now())),
+        None => {}
+    }
+    look(s, page, now_ms, page_ok, feed);
 }
 
 /// A notification, in the shape the platform's poster takes it.
@@ -402,9 +558,45 @@ type Notice = inbox_platform::NotifyMessage;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 type Notice = rune_mac::notify::Notification;
 
-fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, feed: Option<(Vec<Arrival>, i64)>) {
+fn post_notice(n: &Notice) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac_notify::post(n)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        inbox_platform::linux_notify_post(n)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        rune_mac::notify::post(n)
+    }
+}
+
+fn summary_notice(id: &str, title: &str, body: String) -> Notice {
+    #[cfg(target_os = "macos")]
+    {
+        mac_notify::Notification::new(id, title).body(body)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        inbox_platform::NotifyMessage {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            body,
+            ..Default::default()
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        rune_mac::notify::Notification::new(id, title).body(body)
+    }
+}
+
+fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, feed: Option<(Vec<Arrival>, i64)>) {
     let dir = s.mail.directory();
     let notify = s.native.prefs.notify;
+    let quiet_hours = s.mail.settings().quiet_hours;
     #[cfg(target_os = "macos")]
     let allowed = inbox_mac::permission() != inbox_mac::Permission::Refused;
     #[cfg(target_os = "windows")]
@@ -414,47 +606,93 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, feed: Option<(Vec
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let allowed = false;
 
-    #[cfg(target_os = "macos")]
-    let in_front = mac_notify::app_focused();
-    #[cfg(target_os = "linux")]
-    let in_front = s.native.foreground == Some(true);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let in_front = rune_mac::notify::app_focused();
+    let in_front = in_front(s);
 
     let metrics = std::env::var_os("INBOX_METRICS").is_some();
-    let w = &mut s.native.watch;
-    // Read, archived or moved on: its notification goes.
-    let gone: Vec<Key> = w.posted.keys().filter(|k| !page.get(*k).is_some_and(|row| row.unread)).cloned().collect();
-    let ids: Vec<String> = gone.iter().filter_map(|k| w.posted.remove(k)).collect();
-    #[cfg(target_os = "macos")]
-    mac_notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-    #[cfg(target_os = "linux")]
-    inbox_platform::linux_notify_remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    rune_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-    if metrics && !ids.is_empty() {
-        eprintln!("inbox: notifications taken back: {}", ids.join(", "));
+    // Read, archived or moved on: its notification goes (even during quiet hours).
+    if page_ok {
+        let w = &mut s.native.watch;
+        let gone: Vec<Key> = w.posted.keys().filter(|k| !page.get(*k).is_some_and(|row| row.unread)).cloned().collect();
+        let ids: Vec<String> = gone.iter().filter_map(|k| w.posted.remove(k)).collect();
+        #[cfg(target_os = "macos")]
+        mac_notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        #[cfg(target_os = "linux")]
+        inbox_platform::linux_notify_remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        rune_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        if metrics && !ids.is_empty() {
+            eprintln!("inbox: notifications taken back: {}", ids.join(", "));
+        }
     }
-    let Some((arrivals, last)) = feed else {
-        w.seen = page;
-        return;
-    };
-    let primed = w.last.is_some();
-    w.last = Some(last);
-    if !primed {
-        if metrics {
+
+    let mut primed = false;
+    let fed = feed.map(|(arrivals, last)| {
+        let (fed, known) = s.native.watch.place.fed(arrivals, last);
+        primed = known;
+        if !known && metrics {
             eprintln!("inbox: watching new mail from arrival {last} (permission {:?})", inbox_mac::permission());
         }
-        w.seen = page;
-        return;
-    }
-    // One per conversation, its newest arrival; the page's bundle where it has the conversation
-    // (the seen page for one that dropped off since).
-    let mut newest: HashMap<Key, Arrival> = HashMap::new();
-    for a in arrivals {
-        if newest.get(&a.key).is_none_or(|b| a.arrived_ms >= b.arrived_ms) {
-            newest.insert(a.key.clone(), a);
+        fed
+    });
+
+    // Quiet hours hold what would notify, and are summed up once they're over.
+    let w = &s.native.watch;
+    let kind = |key: &Key, a: &Arrival| {
+        let told = !a.message.is_empty() && w.notified_messages.get(key).is_some_and(|m| m == &a.message);
+        let own = dir.account(&key.account).is_some_and(|acc| acc.info.kind != "synthetic");
+        let unread = page.get(key).is_none_or(|r| r.unread);
+        if told || !own || !unread {
+            return Kind::Nothing;
         }
+        let row = page.get(key).or_else(|| w.seen.get(key));
+        let signin = extract_signin_notice(a, row, now_ms).is_some();
+        let wanted = should_notify_arrival(notify, row.map_or("", |r| r.category.as_str()), a.watched || s.mail.is_watched(key), signin);
+        match (wanted, signin) {
+            (false, _) => Kind::Nothing,
+            (true, true) => Kind::SignIn,
+            (true, false) => Kind::Mail,
+        }
+    };
+    // With quiet hours off and nothing held, no file is touched.
+    let keeper = w.keeper.clone().filter(|_| quiet_hours.enabled || w.hold != QuietHold::default()).unwrap_or_default();
+    let (sorted, hold) = keeper.with(|hold| {
+        let sorted = quiet::sort(&quiet_hours, hold, now_ms, &inbox_core::time::zone(), page_ok.then_some(&page), fed, kind);
+        (sorted, hold.clone())
+    });
+    s.native.watch.hold = hold;
+    for (key, message) in sorted.held {
+        if metrics {
+            eprintln!("inbox: quiet hours held {}:{}", key.account, key.id);
+        }
+        let w = &mut s.native.watch;
+        if !message.is_empty() {
+            if w.notified_messages.len() >= NOTIFIED_CAP {
+                w.notified_messages.clear();
+            }
+            w.notified_messages.insert(key, message);
+        }
+    }
+    match sorted.ended {
+        Some(Some(summary)) if allowed && !in_front && notify != Notify::Off => {
+            let posted = post_notice(&summary_notice(QUIET_SUMMARY, &summary.title, summary.body));
+            if metrics {
+                eprintln!("inbox: quiet-hours summary ({} unread) {}", summary.count, if posted { "posted" } else { "not posted (no notifications here)" });
+            }
+        }
+        Some(Some(summary)) if metrics => {
+            eprintln!("inbox: quiet-hours summary ({} unread) skipped ({})", summary.count, if notify == Notify::Off { "notifications off" } else if allowed { "the window is in front" } else { "notifications refused" });
+        }
+        Some(None) if metrics => eprintln!("inbox: quiet hours ended with no unread inbox mail to summarize"),
+        _ => {}
+    }
+    let newest = sorted.post;
+
+    let w = &mut s.native.watch;
+    if !primed {
+        if page_ok {
+            w.seen = page;
+        }
+        return;
     }
     let mut posts = Vec::new();
     for (key, a) in newest {
@@ -587,20 +825,10 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, feed: Option<(Vec
     let mut out: Vec<(Option<(Key, String)>, String, Notice)> = posts.into_iter().map(|(k, msg, _, id, n)| (Some((k, msg)), id, n)).collect();
     if more > 0 {
         let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
-        #[cfg(target_os = "macos")]
-        out.push((None, SUMMARY.to_owned(), mac_notify::Notification::new(SUMMARY, "Aplos Mail").body(words)));
-        #[cfg(target_os = "linux")]
-        out.push((None, SUMMARY.to_owned(), inbox_platform::NotifyMessage { id: SUMMARY.to_owned(), title: "Aplos Mail".to_owned(), body: words, ..Default::default() }));
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        out.push((None, SUMMARY.to_owned(), rune_mac::notify::Notification::new(SUMMARY, "Aplos Mail").body(words)));
+        out.push((None, SUMMARY.to_owned(), summary_notice(SUMMARY, "Aplos Mail", words)));
     }
     for (target, id, n) in out {
-        #[cfg(target_os = "macos")]
-        let posted = mac_notify::post(&n);
-        #[cfg(target_os = "linux")]
-        let posted = inbox_platform::linux_notify_post(&n);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let posted = rune_mac::notify::post(&n);
+        let posted = post_notice(&n);
         if metrics {
             // Ids only: never a sender or subject in a log.
             eprintln!("inbox: notification {id} {}", if posted { "posted" } else { "not posted (no notifications here)" });
@@ -616,7 +844,9 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, feed: Option<(Vec
             }
         }
     }
-    w.seen = page;
+    if page_ok {
+        w.seen = page;
+    }
 }
 
 /// A banner's two lines: the subject, then the message's first words (cut at a word near 140
@@ -660,12 +890,13 @@ fn apply_click_outcome(s: &mut App, outcome: ClickOutcome, bring_to_front: fn(),
             s.send(Event::Glance(crate::mail::smart::Act::CopyCode(key, code)), tx);
         }
         ClickOutcome::OpenSignInLink { key, url } => {
+            // Nobody has read the mail: the app comes forward with it, and asks there, as it does
+            // wherever else such a link is pressed.
             s.native.watch.posted.remove(&key);
+            s.native.show();
+            bring_to_front();
+            s.send(Event::ActivateNewest(key.clone()), tx);
             s.send(Event::Glance(crate::mail::smart::Act::SignIn(key, Some(url))), tx);
-        }
-        ClickOutcome::MarkSignInUsed(key) => {
-            s.native.watch.posted.remove(&key);
-            s.send(Event::Glance(crate::mail::smart::Act::PutAway(vec![key])), tx);
         }
         ClickOutcome::OpenThread(key) => {
             s.native.watch.posted.remove(&key);
@@ -689,7 +920,6 @@ pub(super) fn clicked_mac(s: &mut App, click: mac_notify::Click, tx: &mut Tx) {
         click.get(mac_notify::INFO_THREAD),
         click.get(mac_notify::INFO_SIGNIN_CODE),
         click.get(mac_notify::INFO_SIGNIN_LINK),
-        click.opened_in_delegate,
     );
     apply_click_outcome(s, outcome, mac_notify::bring_to_front, tx);
 }
@@ -704,7 +934,6 @@ pub(super) fn clicked(s: &mut App, click: rune_mac::notify::Click, tx: &mut Tx) 
         click.get(mac_notify::INFO_THREAD),
         click.get(mac_notify::INFO_SIGNIN_CODE),
         click.get(mac_notify::INFO_SIGNIN_LINK),
-        false,
     );
     apply_click_outcome(s, outcome, rune_mac::notify::bring_to_front, tx);
 }
@@ -720,7 +949,6 @@ pub(super) fn clicked_linux(s: &mut App, click: inbox_platform::NotifyClick, tx:
         info(mac_notify::INFO_THREAD),
         info(mac_notify::INFO_SIGNIN_CODE),
         info(mac_notify::INFO_SIGNIN_LINK),
-        false,
     );
     apply_click_outcome(s, outcome, || {}, tx);
 }
@@ -728,6 +956,7 @@ pub(super) fn clicked_linux(s: &mut App, click: inbox_platform::NotifyClick, tx:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inbox_core::HeldArrival;
 
     fn sample_arrival(subject: &str, preview: &str, address: Option<&str>, date_ms: i64) -> Arrival {
         Arrival {
@@ -757,14 +986,20 @@ mod tests {
     }
 
     #[test]
-    fn watched_threads_always_notify_even_when_muted_or_in_other() {
-        // Watched threads ALWAYS fire across every notification mode and category (including Other/Promotions/Newsletters)
+    fn an_engine_that_turns_a_look_away_is_left_alone_for_a_while() {
+        let mut w = Watch::default();
+        assert_eq!(w.rest(), None);
+        w.unanswered = Some(Instant::now());
+        assert!(w.rest().is_some_and(|left| left > QUIET_AGAIN / 2 && left <= QUIET_AGAIN));
+        w.unanswered = Instant::now().checked_sub(QUIET_AGAIN);
+        assert_eq!(w.rest(), None);
+    }
+
+    #[test]
+    fn watched_conversations_notify_whatever_they_are_unless_its_off() {
         for mode in Notify::ALL {
             for cat in ["People", "Promotions", "Newsletters", "Notifications", "Social", ""] {
-                assert!(
-                    should_notify(mode, cat, true),
-                    "watched thread must notify under mode={mode:?}, cat={cat:?}"
-                );
+                assert_eq!(should_notify(mode, cat, true), mode != Notify::Off, "mode={mode:?}, cat={cat:?}");
             }
         }
         // Unwatched threads follow the selected mode strictly
@@ -784,7 +1019,8 @@ mod tests {
             assert!(should_notify_arrival(Notify::All, cat, false, true));
             assert!(!should_notify_arrival(Notify::Off, cat, false, true));
             assert!(!should_notify_arrival(Notify::Watched, cat, false, true));
-            assert!(should_notify_arrival(Notify::Off, cat, true, true));
+            assert!(should_notify_arrival(Notify::Watched, cat, true, true));
+            assert!(!should_notify_arrival(Notify::Off, cat, true, true));
         }
     }
 
@@ -927,12 +1163,11 @@ mod tests {
                 Some("t1"),
                 Some("482910"),
                 None,
-                true,
             ),
             ClickOutcome::CopyCode { key: key.clone(), code: "482910".to_owned() }
         );
 
-        // Open sign-in link when delegate did NOT open yet (e.g. non-macOS / fallback)
+        // Open sign-in link
         assert_eq!(
             resolve_click_action(
                 "inbox:acc:t1",
@@ -941,23 +1176,8 @@ mod tests {
                 Some("t1"),
                 None,
                 Some("https://harbor.example/auth?t=1"),
-                false,
             ),
             ClickOutcome::OpenSignInLink { key: key.clone(), url: "https://harbor.example/auth?t=1".to_owned() }
-        );
-
-        // Open sign-in link when macOS delegate ALREADY opened it — avoids opening twice!
-        assert_eq!(
-            resolve_click_action(
-                "inbox:acc:t1",
-                Some(mac_notify::ACTION_OPEN_SIGNIN_LINK),
-                Some("acc"),
-                Some("t1"),
-                None,
-                Some("https://harbor.example/auth?t=1"),
-                true,
-            ),
-            ClickOutcome::MarkSignInUsed(key.clone())
         );
 
         // Unsafe URL in Open sign-in link falls back safely to opening the thread
@@ -969,27 +1189,121 @@ mod tests {
                 Some("t1"),
                 None,
                 Some("http://harbor.example/auth?t=1"),
-                false,
             ),
             ClickOutcome::OpenThread(key.clone())
         );
 
         // Archive / Mark Read / Default tap / Summary
         assert_eq!(
-            resolve_click_action("inbox:acc:t1", Some(mac_notify::ACTION_ARCHIVE), Some("acc"), Some("t1"), None, None, false),
+            resolve_click_action("inbox:acc:t1", Some(mac_notify::ACTION_ARCHIVE), Some("acc"), Some("t1"), None, None),
             ClickOutcome::Archive(key.clone())
         );
         assert_eq!(
-            resolve_click_action("inbox:acc:t1", Some(mac_notify::ACTION_MARK_READ), Some("acc"), Some("t1"), None, None, false),
+            resolve_click_action("inbox:acc:t1", Some(mac_notify::ACTION_MARK_READ), Some("acc"), Some("t1"), None, None),
             ClickOutcome::MarkRead(key.clone())
         );
         assert_eq!(
-            resolve_click_action("inbox:acc:t1", None, Some("acc"), Some("t1"), None, None, false),
+            resolve_click_action("inbox:acc:t1", None, Some("acc"), Some("t1"), None, None),
             ClickOutcome::OpenThread(key)
         );
         assert_eq!(
-            resolve_click_action(SUMMARY, None, None, None, None, None, false),
+            resolve_click_action(SUMMARY, None, None, None, None, None),
             ClickOutcome::OpenInboxes
         );
+        assert_eq!(
+            resolve_click_action(QUIET_SUMMARY, None, None, None, None, None),
+            ClickOutcome::OpenInboxes
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn evaluate_quiet_hours_suppresses_flushes_unread_only_and_survives_errors_and_restarts() {
+        let utc = jiff::tz::TimeZone::UTC;
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().expect("ts").as_millisecond();
+        let off = QuietHours::default();
+        let on = QuietHours::new(true, 22 * 60, 7 * 60, inbox_core::QuietDays::EveryDay);
+        let mut hold = QuietHold::default();
+        let mut page = HashMap::new();
+
+        // Off by default -> Normal, nothing suppressed.
+        assert_eq!(
+            evaluate_quiet_hours(&off, &mut hold, ms("2026-06-15T23:00:00Z"), &utc, true, &page),
+            (QuietDecision::Normal, false)
+        );
+
+        // Inside quiet window -> Suppress with exact window end.
+        let end = ms("2026-06-16T07:00:00Z");
+        assert_eq!(
+            evaluate_quiet_hours(&on, &mut hold, ms("2026-06-15T23:00:00Z"), &utc, true, &page),
+            (QuietDecision::Suppress { until_ms: end }, false)
+        );
+
+        // Hold two arrivals: t1 (unread in inbox), t2 (read before morning), t3 (archived/gone).
+        hold.record(
+            HeldArrival { account: "acc".into(), thread: "t1".into(), sender: "Ana".into(), arrived_ms: ms("2026-06-15T23:05:00Z") },
+            end,
+        );
+        hold.record(
+            HeldArrival { account: "acc".into(), thread: "t2".into(), sender: "Sam".into(), arrived_ms: ms("2026-06-16T01:00:00Z") },
+            end,
+        );
+        hold.record(
+            HeldArrival { account: "acc".into(), thread: "t3".into(), sender: "Priya".into(), arrived_ms: ms("2026-06-16T02:00:00Z") },
+            end,
+        );
+
+        // Restart during quiet hours (03:00): what's held round-trips and stays suppressed.
+        let mut restored: QuietHold = serde_json::from_str(&serde_json::to_string(&hold).expect("ser")).expect("de");
+        assert_eq!(
+            evaluate_quiet_hours(&on, &mut restored, ms("2026-06-16T03:00:00Z"), &utc, true, &page),
+            (QuietDecision::Suppress { until_ms: end }, false)
+        );
+        assert_eq!(restored.len(), 3);
+
+        // Failed page read right after quiet ends does NOT discard held items.
+        assert_eq!(
+            evaluate_quiet_hours(&on, &mut restored, ms("2026-06-16T08:00:00Z"), &utc, false, &page),
+            (QuietDecision::Normal, false)
+        );
+        assert_eq!(restored.len(), 3);
+
+        // Successful page read after sleeping through end time (08:00): only t1 is still unread in inbox.
+        page.insert(Key::new("acc", "t1"), sample_row("People", ms("2026-06-15T23:05:00Z"), false, None));
+        let mut read_row = sample_row("People", ms("2026-06-16T01:00:00Z"), false, None);
+        read_row.unread = false;
+        page.insert(Key::new("acc", "t2"), read_row);
+        // t3 is absent from `page` (archived/moved out of inbox).
+
+        let (decision, changed) =
+            evaluate_quiet_hours(&on, &mut restored, ms("2026-06-16T08:00:00Z"), &utc, true, &page);
+        assert!(changed);
+        assert!(restored.is_empty());
+        match decision {
+            QuietDecision::FlushSummary(Some(s)) => {
+                assert_eq!(s.count, 1);
+                assert_eq!(s.senders, vec!["Ana"]);
+                assert_eq!(s.title, "Quiet hours ended");
+                assert_eq!(s.body, "1 new conversation from Ana");
+            }
+            other => panic!("expected FlushSummary(Some), got {other:?}"),
+        }
+
+        // Said once: every look after it, that morning and the next evening, has nothing to say.
+        for later in ["2026-06-16T08:00:01Z", "2026-06-16T12:00:00Z", "2026-06-17T08:00:00Z"] {
+            assert_eq!(evaluate_quiet_hours(&on, &mut restored, ms(later), &utc, true, &page), (QuietDecision::Normal, false), "{later}");
+        }
+        assert_eq!(evaluate_quiet_hours(&on, &mut QuietHold::default(), ms("2026-06-16T07:00:00Z"), &utc, true, &page), (QuietDecision::Normal, false), "no mail came: nothing at the end");
+
+        // If nothing remains unread in inbox when quiet ends -> FlushSummary(None), no notification.
+        let mut hold_all_read = QuietHold::default();
+        hold_all_read.record(
+            HeldArrival { account: "acc".into(), thread: "t2".into(), sender: "Sam".into(), arrived_ms: ms("2026-06-16T01:00:00Z") },
+            end,
+        );
+        let (decision, changed) =
+            evaluate_quiet_hours(&on, &mut hold_all_read, ms("2026-06-16T07:05:00Z"), &utc, true, &page);
+        assert!(changed);
+        assert_eq!(decision, QuietDecision::FlushSummary(None));
     }
 }

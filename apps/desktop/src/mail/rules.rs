@@ -555,6 +555,49 @@ pub(super) fn typed(query: &str) -> Vec<Row> {
     }]
 }
 
+/// The rule that mutes one sender's mail in one account (mail/reading.rs).
+fn mute_id(account: &str, sender: &str) -> String {
+    format!("mute:{account}:{sender}")
+}
+
+impl super::Mail {
+    /// The rules, where none have been read yet: whether a sender is muted is one of them.
+    pub(super) fn want_rules(&mut self) {
+        if self.rules.kept.is_none() {
+            self.rules.want_list(inbox_core::time::now_ms());
+        }
+    }
+    /// New mail from this sender is marked read and done as it arrives, by a rule of the person's.
+    pub fn sender_muted(&self, account: &str, sender: &str) -> bool {
+        self.rules.rule(&mute_id(account, sender)).is_some_and(|r| r.on)
+    }
+    /// Mutes a sender, or lets their mail in again. It's a rule like any other: Settings › Rules
+    /// lists it, says what it did and takes it back.
+    ///
+    /// `lists`: its newsletters say they are from a list, so only such mail is taken: a receipt or
+    /// a warning from the same address still comes through.
+    pub(super) fn mute_sender(&mut self, account: &str, sender: &str, lists: bool, on: bool) {
+        let id = mute_id(account, sender);
+        let mut rule = self.rules.rule(&id).cloned().unwrap_or_else(|| r::Rule {
+            id: id.clone(),
+            said: format!("When mail {}from {sender} arrives, mark it read and done", if lists { "sent to a list " } else { "" }),
+            when: std::iter::once(Condition::From(sender.to_owned())).chain(lists.then_some(Condition::List)).collect(),
+            then: vec![r::Action::Read, r::Action::Done],
+            account: Some(account.to_owned()),
+            ..r::Rule::default()
+        });
+        rule.on = on;
+        rule.revision += 1;
+        if let Some(kept) = self.rules.kept.as_mut() {
+            match kept.rules.iter_mut().find(|x| x.id == id) {
+                Some(slot) => *slot = rule.clone(),
+                None => kept.rules.push(rule.clone()),
+            }
+        }
+        self.rules.asks.push((Command::PutRule(rule), Ask::Toggle));
+    }
+}
+
 /// A fresh id for a new rule: a random (version 4) uuid.
 fn new_id() -> String {
     let (a, b) = (random(), random());

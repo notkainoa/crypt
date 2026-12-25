@@ -13,13 +13,14 @@ use crate::ai::{
     secrets,
     triage_prompt::{self, BATCH_SIZE, TriageBatchItem, TriageBatchResult},
 };
-use inbox_store::triage::{SenderRule, TriageCommit, TriageRecord};
+use inbox_store::triage::{SenderRule, StoredAiConfig, TriageCommit, TriageRecord};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Minimum interval between non-terminal `Event::TriageProgress` pushes (<= 2/sec).
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
-/// Anti-jump hold duration when triage updates a conversation currently visible on screen.
-const VISIBLE_HOLD_MS: i64 = 4_000;
+/// How long a conversation on screen keeps its place after it is sorted elsewhere: until it is
+/// off screen (`RowsInView`), and at most this long, for an app that closed without saying so.
+const VISIBLE_HOLD_MS: i64 = 30 * 60_000;
 /// Poison-thread threshold: after this many consecutive failures, settle with heuristic for 1h.
 const MAX_THREAD_FAILURES: u32 = 3;
 const POISON_COOLDOWN_MS: i64 = 3_600_000;
@@ -27,8 +28,46 @@ const POISON_COOLDOWN_MS: i64 = 3_600_000;
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(600);
 /// Hard wall-clock timeout for a single off-actor triage LLM batch.
 const TRIAGE_BATCH_TIMEOUT: Duration = Duration::from_secs(90);
+/// After this many batches in a row that got no answer, mail is sorted without the AI for a while.
+const MAX_TIMEOUTS: u32 = 3;
+
+/// How long to wait after the `n`th batch in a row that got no answer: 30 s, 2 min, and then a rest
+/// of an hour, twice as long each time after, a day at most.
+fn wait_after(n: u32) -> Duration {
+    match n {
+        0 | 1 => Duration::from_secs(30),
+        n if n < MAX_TIMEOUTS => Duration::from_secs(120),
+        n => Duration::from_secs((3_600 << (n - MAX_TIMEOUTS).min(5)).min(86_400)),
+    }
+}
+
+/// How much faster than real these waits go in a test: its batches' time limit, of the real one.
+fn quicker(fixture: bool) -> f64 {
+    let given = if fixture { inbox_source::lab_var!("INBOX_TEST_TRIAGE_TIMEOUT_MS").ok() } else { None };
+    given.and_then(|v| v.parse::<f64>().ok()).map_or(1.0, |ms| ms / 90_000.0)
+}
 /// Debounce window to coalesce back-to-back manual re-triage requests.
 const RETRIAGE_COOLDOWN: Duration = Duration::from_millis(800);
+
+/// Newer rules only bring older mail closer. What stood in Needs you stays there, what stood on Home
+/// stays on Home, and a stranger's letter isn't put among the updates: the person may have been keeping
+/// an eye on it, and the new rules can be wrong about the one that matters.
+fn keeps_its_place(old: &TriageRecord, new: &TriageRecord) -> bool {
+    let at = |r: &TriageRecord, s| r.bucket == inbox_api::SidebarBucket::Home && r.section == Some(s);
+    let needs = inbox_api::HomeSection::NeedsYou;
+    (at(old, needs) && !at(new, needs))
+        || (at(old, inbox_api::HomeSection::NewPeople) && at(new, inbox_api::HomeSection::Updates))
+        || (old.bucket == inbox_api::SidebarBucket::Home && new.bucket != inbox_api::SidebarBucket::Home)
+}
+
+/// Whether sorting asks another provider, model or address with the settings as they were saved, or
+/// asks in another way. (Another thinking level is another setting, which the provider may take.)
+fn asks_another(before: &StoredAiConfig, saved: &StoredAiConfig) -> bool {
+    saved.provider != before.provider
+        || saved.triage_model != before.triage_model
+        || saved.triage_reasoning != before.triage_reasoning
+        || saved.custom_base_url != before.custom_base_url
+}
 
 /// Per-worker runtime state for the off-actor triage pipeline.
 #[derive(Default)]
@@ -41,12 +80,18 @@ pub(super) struct TriageRunner {
     pub(super) in_flight_done: u64,
     pub(super) in_flight_total: u64,
     pub(super) last_run_summary: Option<String>,
+    /// What moved because the rules changed, for the line that says so.
+    pub(super) sorted_again: Option<inbox_api::SortedAgain>,
     pub(super) retriage_cooldown_until: Option<Instant>,
     pub(super) cancel: Option<CancelToken>,
     pub(super) model_cache: BTreeMap<AiProviderId, (Instant, AiModelsList)>,
     pub(super) processing: BTreeSet<(String, String)>,
     pub(super) auth_paused: Option<AiProviderId>,
     pub(super) backoff_until: Option<Instant>,
+    /// Batches in a row that got no answer in time.
+    pub(super) timeouts: u32,
+    /// Too many of them: until then mail is sorted without the AI.
+    pub(super) rest_until: Option<Instant>,
     pub(super) next_tick: Option<Instant>,
     pub(super) next_hold_release: Option<Instant>,
     pub(super) last_progress: Option<Instant>,
@@ -73,14 +118,18 @@ impl TriageRunner {
     }
 
     /// Count a batch that ended without an answer as a failed try for each conversation in it.
-    /// A cancelled one says nothing about the provider.
-    fn count_aborted(&mut self, pairs: &[(String, String)], reason: &str, now: i64) {
+    /// A cancelled one says nothing about the provider. Answers those that have had their last try.
+    fn count_aborted(&mut self, pairs: &[(String, String)], reason: &str, now: i64) -> BTreeSet<(String, String)> {
+        let mut given_up = BTreeSet::new();
         if reason != "cancelled" {
             for pair in pairs {
-                self.count_failure(pair, now);
                 self.unanswered.insert(pair.clone());
+                if self.count_failure(pair, now) >= MAX_THREAD_FAILURES {
+                    given_up.insert(pair.clone());
+                }
             }
         }
+        given_up
     }
 }
 
@@ -169,24 +218,21 @@ impl Worker {
         let base_url_changed = patch.clear_custom_base_url
             || patch.custom_base_url.is_some()
             || preview.custom_base_url != current.custom_base_url;
+
+        // From here on by what was saved, which can differ from the preview: saving may put another
+        // model in place of one that is gone.
+        let saved = self.store.patch_ai_config(&patch, submission::now())?;
         // Turned on, or on with another provider: mail sorted on this device until now is due.
         let auto_triage_starts =
-            preview.auto_triage && (!current.auto_triage || preview.provider != current.provider);
-        // (Another thinking level is another setting, which the provider may take.)
-        let asks_another = preview.provider != current.provider
-            || preview.triage_model != current.triage_model
-            || preview.triage_reasoning != current.triage_reasoning
-            || preview.custom_base_url != current.custom_base_url;
-
-        self.store.patch_ai_config(&patch, submission::now())?;
+            saved.auto_triage && (!current.auto_triage || saved.provider != current.provider);
         if base_url_changed {
             self.triage.model_cache.remove(&current.provider);
-            self.triage.model_cache.remove(&preview.provider);
+            self.triage.model_cache.remove(&saved.provider);
         }
         self.triage.auth_paused = None;
-        self.triage.backoff_until = None;
-        if asks_another {
-            self.aplos_asks_another(preview.auto_triage);
+        self.triage_from_anew();
+        if asks_another(&current, &saved) {
+            self.aplos_asks_another(saved.auto_triage && !auto_triage_starts);
         }
         if auto_triage_starts {
             self.aplos_revisit_local();
@@ -201,11 +247,12 @@ impl Worker {
     /// don't count for it, nor does what the one before still answers. With Auto-triage on, the mail
     /// that one gave no answer for is due again, and the ordinary catch-up takes it from there. Only
     /// what a catch-up covers is marked: not mail that is in Trash or Spam by now, or out of its range.
-    fn aplos_asks_another(&mut self, auto_triage: bool) {
+    /// `catch_up`: false with Auto-triage off, and where everything the rules sorted is due anyway.
+    fn aplos_asks_another(&mut self, catch_up: bool) {
         self.triage.failures.clear();
         self.triage.asked_before = self.triage.batch_epoch;
         let unanswered = std::mem::take(&mut self.triage.unanswered);
-        if !auto_triage || unanswered.is_empty() {
+        if !catch_up || unanswered.is_empty() {
             return;
         }
         let now = submission::now();
@@ -242,9 +289,10 @@ impl Worker {
         if self.triage.auth_paused == Some(provider) {
             self.triage.auth_paused = None;
         }
-        self.triage.backoff_until = None;
+        self.triage_from_anew();
         if cfg.provider == provider {
-            self.aplos_asks_another(cfg.auto_triage);
+            // (What follows makes all of it due.)
+            self.aplos_asks_another(false);
         }
         if cfg.auto_triage && cfg.provider == provider {
             self.aplos_revisit_local();
@@ -270,6 +318,7 @@ impl Worker {
         }
         // (A key from the environment may take its place.)
         if cfg.provider == provider {
+            self.triage_from_anew();
             self.aplos_asks_another(cfg.auto_triage);
         }
         Ok(Answer::AiConfig(self.aplos_config_view()?))
@@ -449,8 +498,45 @@ impl Worker {
         Ok(())
     }
 
-    /// Draft a concise, tone-aware reply off-actor (live chat model when configured, or grounded
-    /// Demo fallback draft when no key is set).
+    /// The demo profile, the only place stock words may stand in for a model: on a real account
+    /// they would answer ("That works for me") in the person's name.
+    fn stock_words_allowed(&self) -> bool {
+        self.demo
+            || (self.store.has_only_synthetic_accounts().unwrap_or(false)
+                && !secrets::demo_live_ai_allowed())
+    }
+
+    /// The person switched the AI off for this account: none of its mail goes to one, whatever is
+    /// asked. (Also where that can't be read.)
+    pub(super) fn ai_off_for(&self, account: &str) -> bool {
+        !self.store.ai_config().is_ok_and(|c| !c.disabled_accounts.contains(account))
+    }
+
+    /// The model that writes for the person with `est` tokens reserved, else the `AiDraft.problem`
+    /// that says why there is none.
+    fn reserve_writer(
+        &mut self,
+        cfg: &inbox_store::triage::StoredAiConfig,
+        est: u64,
+    ) -> Result<std::result::Result<provider::ProviderTarget, &'static str>> {
+        if self.path == NetworkPath::Offline {
+            return Ok(Err("offline"));
+        }
+        let target = match provider::resolve_target(&self.dir, self.fixture, cfg, None, true, true) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(Err("notConfigured")),
+            Err(e) => return Ok(Err(e.code())),
+        };
+        let cap = cfg.daily_token_cap.saturating_add(cfg.daily_token_cap / 4);
+        Ok(if self.store.reserve_ai_tokens(submission::now(), "interactive", est, cap)? {
+            Ok(target)
+        } else {
+            Err("budget")
+        })
+    }
+
+    /// Draft a concise, tone-aware reply off-actor with the live chat model. Without one, or when
+    /// it fails, the answer is a `problem` and no words; the demo has stock ones.
     pub(super) fn aplos_draft_reply(
         &mut self,
         id: u64,
@@ -489,42 +575,26 @@ impl Worker {
                 .collect(),
             instruction,
             tone,
-            demo_fallback: true,
+            demo_fallback: self.stock_words_allowed(),
         };
         let cfg = self.store.ai_config()?;
-        let target = if self.path == NetworkPath::Offline {
-            None
-        } else {
-            provider::resolve_target(&self.dir, self.fixture, &cfg, None, true, true)
-                .ok()
-                .flatten()
-        };
-        let now = submission::now();
-        let (target, reserved_tokens) = match target {
-            Some(t) => {
-                let est: u64 = input
-                    .messages
-                    .iter()
-                    .map(|m| provider::estimate_tokens(&m.text))
-                    .sum::<u64>()
-                    .saturating_add(600);
-                let cap = cfg.daily_token_cap.saturating_add(cfg.daily_token_cap / 4);
-                if self.store.reserve_ai_tokens(now, "interactive", est, cap)? {
-                    (Some(t), est)
-                } else {
-                    (None, 0)
-                }
-            }
-            None => (None, 0),
-        };
-        let provider_id = target.as_ref().map(|t| t.provider);
+        let est: u64 = input
+            .messages
+            .iter()
+            .map(|m| provider::estimate_tokens(&m.text))
+            .sum::<u64>()
+            .saturating_add(600);
+        let target = if self.ai_off_for(&key.account) { Err(crate::ai::chat_engine::ACCOUNT_OFF) } else { self.reserve_writer(&cfg, est)? };
+        let reserved_tokens = if target.is_ok() { est } else { 0 };
+        let provider_id = target.as_ref().ok().map(|t| t.provider);
         self.jobs.spawn(async move {
-            let (draft, usage) = match target.as_ref() {
-                Some(t) => provider::draft_reply(Some(t), &input).await,
-                None => (
+            let (draft, usage) = match target {
+                Ok(t) => provider::draft_reply(Some(&t), &input).await,
+                Err(_) if input.demo_fallback => (
                     crate::ai::reply_drafts::generate_demo_draft(&demo_req),
                     TokenUsage::default(),
                 ),
+                Err(problem) => (AiDraft::none(problem), TokenUsage::default()),
             };
             Done::AiDrafted {
                 id,
@@ -598,12 +668,13 @@ impl Worker {
     }
 
     /// Turn rough shorthand or bullet notes into a ready-to-send email draft off-actor via
-    /// `self.jobs` (live chat model when configured, or instant deterministic fallback when
-    /// offline, in demo mode, or without an API key).
+    /// `self.jobs` with the live chat model. Without one, or when it fails, the answer is a
+    /// `problem` and no words; the demo expands the notes by itself.
     pub(super) fn aplos_compose_from_notes(
         &mut self,
         id: u64,
         thread_key: Option<Key>,
+        account: Option<String>,
         notes: String,
         tone: inbox_api::DraftTone,
         subject: Option<String>,
@@ -650,40 +721,38 @@ impl Worker {
             }
         }
 
-        let is_demo = self.demo
-            || (self.store.has_only_synthetic_accounts().unwrap_or(false)
-                && !secrets::demo_live_ai_allowed());
-        let target = if self.path == NetworkPath::Offline || is_demo {
+        let est = provider::estimate_tokens(&input.notes)
+            .saturating_add(
+                input
+                    .thread_excerpt
+                    .as_deref()
+                    .map_or(0, provider::estimate_tokens),
+            )
+            .saturating_add(600);
+        // None: the demo, which asks no model here.
+        // Off for the account it's written from, or for the one of the mail it's about. Where neither is
+        // said, any account being off is enough to keep the notes here.
+        let mut of = thread_key.iter().map(|k| k.account.as_str()).chain(account.as_deref()).peekable();
+        let off = if of.peek().is_some() { of.any(|a| self.ai_off_for(a)) } else { !cfg.disabled_accounts.is_empty() };
+        let target = if self.stock_words_allowed() {
             None
+        } else if off {
+            Some(Err(crate::ai::chat_engine::ACCOUNT_OFF))
         } else {
-            provider::resolve_target(&self.dir, self.fixture, &cfg, None, true, true)
-                .ok()
-                .flatten()
+            Some(self.reserve_writer(&cfg, est)?)
         };
-        let now = submission::now();
-        let (target, reserved_tokens) = match target {
-            Some(t) => {
-                let est = provider::estimate_tokens(&input.notes)
-                    .saturating_add(
-                        input
-                            .thread_excerpt
-                            .as_deref()
-                            .map_or(0, provider::estimate_tokens),
-                    )
-                    .saturating_add(600);
-                let cap = cfg.daily_token_cap.saturating_add(cfg.daily_token_cap / 4);
-                if self.store.reserve_ai_tokens(now, "interactive", est, cap)? {
-                    (Some(t), est)
-                } else {
-                    (None, 0)
-                }
-            }
-            None => (None, 0),
-        };
-        let provider_id = target.as_ref().map(|t| t.provider);
+        let writer = target.as_ref().and_then(|t| t.as_ref().ok());
+        let reserved_tokens = if writer.is_some() { est } else { 0 };
+        let provider_id = writer.map(|t| t.provider);
         self.jobs.spawn(async move {
-            let (draft, usage) =
-                crate::ai::reply_drafts::compose_from_notes(target.as_ref(), &input).await;
+            let (draft, usage) = match target {
+                Some(Ok(t)) => crate::ai::reply_drafts::compose_from_notes(&t, &input).await,
+                Some(Err(problem)) => (AiDraft::none(problem), TokenUsage::default()),
+                None => (
+                    crate::ai::reply_drafts::compose_from_notes_fallback(&input),
+                    TokenUsage::default(),
+                ),
+            };
             Done::AiDrafted {
                 id,
                 provider: provider_id,
@@ -725,6 +794,7 @@ impl Worker {
             last_run_summary: self.triage.last_run_summary.clone(),
             reason: pause_reason.map(str::to_owned),
             scope_counts,
+            sorted_again: self.triage.sorted_again.clone(),
         }))
     }
 
@@ -733,7 +803,10 @@ impl Worker {
         cfg: &inbox_store::triage::StoredAiConfig,
         used: u64,
     ) -> Option<&'static str> {
-        if !cfg.auto_triage {
+        // (First, as it's said also of a run the person asked for, with sorting by itself off.)
+        if self.triage_rests() {
+            Some("timeout")
+        } else if !cfg.auto_triage {
             Some("off")
         } else if self.triage.auth_paused == Some(cfg.provider) {
             Some("auth")
@@ -746,6 +819,18 @@ impl Worker {
         } else {
             None
         }
+    }
+
+    /// The person changed the AI's settings, or asked for mail to be sorted: what went before is no
+    /// reason to wait.
+    fn triage_from_anew(&mut self) {
+        self.triage.backoff_until = None;
+        self.triage.rest_until = None;
+        self.triage.timeouts = 0;
+    }
+
+    fn triage_rests(&self) -> bool {
+        self.triage.rest_until.is_some_and(|t| Instant::now() < t)
     }
 
     /// Run inbox-wide triage (`CatchUp` for untriaged threads, or `RetriageAll` for the scoped
@@ -916,7 +1001,7 @@ impl Worker {
         self.triage.in_flight_done = 0;
         self.triage.in_flight_total = enqueued;
         self.triage.retriage_cooldown_until = Some(Instant::now() + RETRIAGE_COOLDOWN);
-        self.triage.backoff_until = None;
+        self.triage_from_anew();
         self.triage_kick();
         self.emit_triage_progress(true, None);
 
@@ -956,7 +1041,7 @@ impl Worker {
                 continue;
             }
             let is_synth =
-                self.demo || (self.store.is_synthetic_account(&pair.0)? && !allow_live_demo);
+                !secrets::demo_unsorted() && (self.demo || (self.store.is_synthetic_account(&pair.0)? && !allow_live_demo));
             if is_synth {
                 demo_pairs.push(pair);
             } else if self.fetches(&pair.0) {
@@ -983,6 +1068,9 @@ impl Worker {
             self.store
                 .enqueue_triage(&live_pairs, 0, if force { "forced" } else { "asked" }, now)?;
             self.triage.backoff_until = None;
+            if force {
+                self.triage_from_anew();
+            }
             self.triage_kick();
         }
 
@@ -1012,6 +1100,77 @@ impl Worker {
         );
     }
 
+    /// Sort again what older rules sorted here, once the rules have changed. Called before the app
+    /// is told this device is ready, so the list first appears with the new decisions and no row
+    /// moves while it is looked at. The rules alone decide: nothing goes to a provider, whatever
+    /// automatic sorting is set to. The newest mail first, and not for long: what is left keeps
+    /// its place until the next start.
+    pub(super) fn aplos_sort_with_new_rules(&mut self) {
+        const AT_MOST: Duration = Duration::from_millis(1500);
+        const MANY: usize = 200;
+        let Ok(cfg) = self.store.ai_config() else {
+            return;
+        };
+        if self.demo || self.store.has_only_synthetic_accounts().unwrap_or(false) {
+            return;
+        }
+        let now = submission::now();
+        let Some(outdated) = crate::log::ok_or_note(
+            "find mail sorted by older rules",
+            self.store.outdated_triage_targets(heuristic::TRIAGE_VERSION, cfg.catchup_scope, &cfg.disabled_accounts, now, MANY),
+        ) else {
+            return;
+        };
+        if outdated.is_empty() {
+            return;
+        }
+        let before = self.store.home_members(inbox_api::HomeSection::NeedsYou).unwrap_or_default();
+        let started = Instant::now();
+        let mut updated = Vec::new();
+        let mut whole = outdated.len() < MANY;
+        for (account, conversation) in outdated {
+            if started.elapsed() > AT_MOST {
+                whole = false;
+                break;
+            }
+            if !self.fetches(&account) {
+                continue;
+            }
+            match heuristic::snapshot_thread(&self.store, &account, &conversation) {
+                Ok(Some(snap)) => {
+                    let mut record = heuristic::classify(&snap, now).record;
+                    // Kept as it was, but for the rules it has now been held against.
+                    if let Ok(Some((old, _))) = self.store.triage_record(&account, &conversation)
+                        && keeps_its_place(&old, &record)
+                    {
+                        record = TriageRecord { prompt_version: record.prompt_version, decided_from_entry: record.decided_from_entry, ..old };
+                    }
+                    self.commit_single_record(&snap, &record, now, &mut updated);
+                }
+                Ok(None) => {}
+                Err(e) => crate::log::note("sorting again with new rules failed", e),
+            }
+        }
+        self.aplos_count_moved(&before, now, whole);
+    }
+
+    /// Counts what moved into and out of Needs you since it held `before`, on top of what earlier
+    /// rounds of the same change moved. `done`: this was the last round.
+    fn aplos_count_moved(&mut self, before: &BTreeSet<(String, String)>, now: i64, done: bool) {
+        let (Ok(after), Ok(updates)) = (self.store.home_members(inbox_api::HomeSection::NeedsYou), self.store.home_members(inbox_api::HomeSection::Updates)) else { return };
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let (came, left) = (count(after.difference(before).count()), count(before.difference(&after).count()));
+        if came + left == 0 && self.triage.sorted_again.is_none() {
+            return;
+        }
+        let all = self.triage.sorted_again.get_or_insert_with(|| inbox_api::SortedAgain { at_ms: now, ..Default::default() });
+        all.came += came;
+        all.came_keys.extend(after.difference(before).map(|(a, c)| Key::new(a, c)));
+        all.left += left;
+        all.to_updates += count(before.difference(&after).filter(|k| updates.contains(*k)).count());
+        all.done = done;
+    }
+
     /// Automatically enqueue untriaged inbox threads (on startup, sync completion, or when the
     /// user enables `auto_triage`). With `auto_triage` off they are sorted on this device only:
     /// `triage_tick` never gives background work to a provider then.
@@ -1022,7 +1181,7 @@ impl Worker {
         let is_demo = self.demo
             || (self.store.has_only_synthetic_accounts().unwrap_or(false)
                 && !secrets::demo_live_ai_allowed());
-        if is_demo {
+        if is_demo && !secrets::demo_unsorted() {
             return;
         }
         let now = submission::now();
@@ -1087,6 +1246,27 @@ impl Worker {
         self.store.set_triage_override(&fb, submission::now())?;
         self.aplos_changed(vec![key])?;
         Ok(Answer::Configured)
+    }
+
+    /// The person filed mail by hand, its sender's too when they said so: kept above any triage, in one
+    /// step, the list told at once.
+    pub(super) fn aplos_file(&mut self, file: inbox_api::triage::TriageFile) -> Result<Answer> {
+        let to = file.to.kept();
+        if file.keys.is_empty() || file.keys.len() > inbox_api::triage::MAX_FILED || to.bucket.is_none() {
+            return Err(Fault::Invalid);
+        }
+        let filed = self.store.file_triage(&file, submission::now())?;
+        self.aplos_changed(file.keys)?;
+        Ok(Answer::TriageFiled(filed))
+    }
+
+    /// Undo of what the person filed at once: the list told, and which conversations stay because
+    /// they have moved again since.
+    pub(super) fn aplos_take_back(&mut self, back: inbox_api::triage::TriageTakeBack) -> Result<Answer> {
+        let left = self.store.take_back_triage(&back, submission::now())?;
+        let moved = back.moves.into_iter().map(|m| m.key).filter(|k| !left.contains(k)).collect();
+        self.aplos_changed(moved)?;
+        Ok(Answer::TriageTakenBack { left })
     }
 
     pub(super) fn aplos_signal(&mut self, key: Key, signal: String) -> Result<Answer> {
@@ -1187,13 +1367,20 @@ impl Worker {
         let mut pairs: Vec<(String, String)> = Vec::new();
         for k in keys.iter().filter(|k| k.account == account).take(50) {
             // Feature 3: Auto-clear `Waiting on` immediately when the other party replies (!from_me).
-            if self.newest_message_is_external(&k.account, &k.id, &own)
-                && crate::log::ok_or_note(
+            if self.newest_message_is_external(&k.account, &k.id, &own) {
+                // They have written again: the person's reply isn't the last word any more, and what
+                // is asked now is asked at once.
+                let replied = self.store.triage_record(&k.account, &k.id).ok().flatten().is_some_and(|(r, _)| r.why.as_deref() == Some(inbox_api::REPLIED));
+                if crate::log::ok_or_note(
                     "clear waiting_on on reply",
                     self.store.clear_waiting_on_on_reply(&k.account, &k.id, now),
                 ) == Some(true)
-            {
-                cleared_waiting.push(k.clone());
+                {
+                    cleared_waiting.push(k.clone());
+                }
+                if replied && !self.ai_off_for(&k.account) {
+                    self.aplos_answered(&k.account, &k.id);
+                }
             }
             pairs.push((k.account.clone(), k.id.clone()));
         }
@@ -1214,6 +1401,11 @@ impl Worker {
             .ok()
             .is_some_and(|c| c.disabled_accounts.contains(account))
         {
+            // The AI doesn't see it, so what the AI said of the mail before it can't stay: this
+            // computer's rules decide, and nothing goes to a provider.
+            for (a, c) in &pairs {
+                self.aplos_answered(a, c);
+            }
             return;
         }
         crate::log::ok_or_note(
@@ -1228,6 +1420,63 @@ impl Worker {
         {
             self.triage_kick();
         }
+    }
+
+    /// A message's text is here. What this device decided before that had only the preview to go
+    /// by, with no links and few of its amounts and dates, so it decides again: whichever download
+    /// brought the text, and for the mail that was here before the app was, too.
+    pub(super) fn aplos_body_stored(&mut self, key: &Key, message: &str) {
+        let (a, c) = (&key.account, &key.id);
+        if !self.fetches(a) || self.store.triage_input_entry(a, c).ok().flatten().as_deref() != Some(message) {
+            return;
+        }
+        let here = |r: &TriageRecord| matches!(r.state, TriageState::Ready | TriageState::Seeded) && matches!(r.decided_by, DecidedBy::Facts | DecidedBy::Heuristic | DecidedBy::KindMemory);
+        if !self.store.triage_record(a, c).ok().flatten().is_some_and(|(r, _)| here(&r)) {
+            return;
+        }
+        if self.ai_off_for(a) {
+            self.sort_by_rules(a, c, false);
+            return;
+        }
+        let pair = [(a.clone(), c.clone())];
+        if crate::log::ok_or_note("enqueue triage with the text", self.store.enqueue_triage(&pair, 1, "body", submission::now())).is_some() {
+            self.triage_kick();
+        }
+    }
+
+    /// An invitation was answered, or its answer taken back: what the list says of it, and the tab
+    /// it belongs in, follow at once. The rules alone decide, so nothing goes to a provider.
+    pub(super) fn aplos_invite_answered(&mut self, account: &str, message: &str) {
+        if let Ok(Some(conversation)) = self.store.entry_conversation(account, message) {
+            self.aplos_answered(account, &conversation);
+        }
+    }
+
+    /// The same for a conversation the person's reply has just gone out in (the copy the provider files
+    /// can be long in coming back), or that has been answered since, or whose invitation they answered.
+    pub(super) fn aplos_answered(&mut self, account: &str, conversation: &str) {
+        self.sort_by_rules(account, conversation, true);
+    }
+
+    /// A conversation that was sorted before, sorted again by this computer's rules alone. `keep_words`:
+    /// what its row says stays while the mail it is about is the same.
+    fn sort_by_rules(&mut self, account: &str, conversation: &str, keep_words: bool) {
+        let Ok(Some((before, _))) = self.store.triage_record(account, conversation) else { return };
+        let now = submission::now();
+        let mut updated = Vec::new();
+        match heuristic::snapshot_thread(&self.store, account, conversation) {
+            Ok(Some(snap)) => {
+                let mut record = heuristic::classify(&snap, now).record;
+                // The mail it answers is the same: the words its row reads by don't change under the eyes.
+                if keep_words && (snap.replied || before.decided_from_entry == record.decided_from_entry) && before.short_summary.is_some() {
+                    record.short_summary = before.short_summary;
+                }
+                self.commit_single_record(&snap, &record, now, &mut updated);
+            }
+            Ok(None) => {}
+            Err(e) => crate::log::note("sorting an answered conversation failed", e),
+        }
+        crate::log::ok_or_note("tell of an answered conversation", self.aplos_changed(updated));
     }
 
     fn newest_message_is_external(&self, account: &str, conversation: &str, own: &[String]) -> bool {
@@ -1282,6 +1531,12 @@ impl Worker {
                 self.triage_kick();
             }
         }
+    }
+
+    /// Conversations that left the screen go where they were sorted meanwhile.
+    pub(super) fn aplos_release_unseen(&mut self, account: &str, seen: &[String]) -> Result<()> {
+        let released = self.store.release_unseen_holds(account, seen)?;
+        self.aplos_changed(released.into_iter().map(|(a, c)| Key::new(a, c)).collect())
     }
 
     /// Release any expired `ai_thread_held` anti-jump holds and notify UI.
@@ -1352,7 +1607,7 @@ impl Worker {
 
         let offline_blocks_provider = self.path == NetworkPath::Offline
             && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode);
-        let live_target = if offline_blocks_provider || self.triage.auth_paused == Some(cfg.provider)
+        let live_target = if offline_blocks_provider || self.triage.auth_paused == Some(cfg.provider) || self.triage_rests()
         {
             None
         } else {
@@ -1484,6 +1739,7 @@ impl Worker {
                     llm_dispatched = true;
 
                     let push = self.push.clone();
+                    let limit = TRIAGE_BATCH_TIMEOUT.mul_f64(quicker(self.fixture));
                     let active_flag = self.triage.active_flag.clone();
                     let provider_id = target.provider;
                     let personal_context = (!cfg.personal_context.trim().is_empty())
@@ -1501,7 +1757,7 @@ impl Worker {
                         let outcome = tokio::select! {
                             _ = cancel.cancelled() => Err("cancelled"),
                             res = tokio::time::timeout(
-                                TRIAGE_BATCH_TIMEOUT,
+                                limit,
                                 triage_prompt::run_triage_batch_with_context(
                                     &target,
                                     llm_batch,
@@ -1644,7 +1900,9 @@ impl Worker {
         // Another provider, model, address or key was chosen meanwhile. A model's answer still counts
         // (it's paid for), but a failure or a refusal says nothing about the one asked now.
         let old = epoch <= self.triage.asked_before;
-
+        if !old && result.items.iter().any(|i| !i.defer_transient) {
+            self.triage.timeouts = 0;
+        }
         let mut pause_reason: Option<&'static str> = None;
         if let Some(err) = result.auth_error.as_ref().filter(|_| !old) {
             crate::log::note("AI triage auth paused", err);
@@ -1798,22 +2056,28 @@ impl Worker {
             );
         }
         crate::log::note("AI triage batch aborted", reason);
-        // Asked before another provider, model, address or key was chosen: the mail is due for that one.
+        // Asked before another provider, model, address or key was chosen: that says nothing about the
+        // one asked now, which gets the mail at once.
         let old = epoch <= self.triage.asked_before;
-        if !old {
-            self.triage.count_aborted(&pairs, reason, now);
-        }
+        let given_up = if old { BTreeSet::new() } else { self.triage.count_aborted(&pairs, reason, now) };
 
         if !old && (reason == "timeout" || reason == "aborted") {
-            let defer_ms = if reason == "timeout" { 30_000 } else { 15_000 };
-            for (a, c) in &pairs {
-                crate::log::ok_or_note(
-                    "defer aborted triage item",
-                    self.store.defer_triage(a, c, now + defer_ms),
-                );
+            // Every try is paid for, answered or not: each waits longer than the one before, and after
+            // a few the AI is left alone for a while and the mail is sorted without it (`triage_tick`).
+            // A conversation that fails while others are answered is given up by itself.
+            self.triage.timeouts = self.triage.timeouts.saturating_add(1);
+            let wait = wait_after(self.triage.timeouts).mul_f64(quicker(self.fixture));
+            let rests = self.triage.timeouts >= MAX_TIMEOUTS;
+            for pair in &pairs {
+                let due = if rests || given_up.contains(pair) { now } else { now + wait.as_millis() as i64 };
+                crate::log::ok_or_note("defer aborted triage item", self.store.defer_triage(&pair.0, &pair.1, due));
             }
-            self.triage.backoff_until =
-                Some(Instant::now() + Duration::from_millis(defer_ms as u64));
+            if rests {
+                self.triage.rest_until = Some(Instant::now() + wait);
+                self.triage.backoff_until = None;
+            } else {
+                self.triage.backoff_until = Some(Instant::now() + wait);
+            }
         }
 
         let pending = self.store.triage_counts().map(|(q, _)| q).unwrap_or(0);
@@ -1888,6 +2152,24 @@ impl Worker {
         }
     }
 
+    /// Development only (INBOX_DEMO_RULES): the demo's inbox sorted by the app's own rules in place
+    /// of its handwritten decisions, as anyone's mail is while AI is off. "many" also puts the
+    /// first sixty in Needs you, for a look at a long list.
+    pub(super) fn demo_by_rules(&mut self) {
+        let Some(how) = inbox_source::lab_var_os!("INBOX_DEMO_RULES") else { return };
+        let now = inbox_api::LocalClock::now().now_ms;
+        let Ok((_, _, keys)) = self.store.retriage_demo_inbox(inbox_api::TriageRunMode::RetriageAll, now) else { return };
+        let mut updated = Vec::new();
+        for (n, (account, conversation)) in keys.iter().enumerate() {
+            let Ok(Some(snap)) = heuristic::snapshot_thread(&self.store, account, conversation) else { continue };
+            let mut record = heuristic::classify(&snap, now).record;
+            if how == "many" && n < 60 {
+                (record.job, record.bucket, record.section) = (inbox_api::AplosJob::Ask, inbox_api::SidebarBucket::Home, Some(inbox_api::HomeSection::NeedsYou));
+            }
+            self.commit_single_record(&snap, &record, now, &mut updated);
+        }
+    }
+
     fn maybe_hold_visible(&mut self, account: &str, conversation: &str, rec: &TriageRecord, now: i64) {
         let on_screen = self
             .in_view
@@ -1896,9 +2178,10 @@ impl Worker {
         if !on_screen {
             return;
         }
-        // Hold placement only if an existing decision had a different bucket/section.
+        // Hold placement only if an existing decision had a different bucket/section, or there was
+        // none (the row stands where undecided mail does).
         let prev = self.store.triage_record(account, conversation).ok().flatten();
-        let moves = prev.is_some_and(|(old, _)| {
+        let moves = prev.is_none_or(|(old, _)| {
             old.bucket != rec.bucket || old.section != rec.section
         });
         if moves
@@ -2033,6 +2316,26 @@ mod tests {
             t.count_aborted(&pairs, "cancelled", now);
         }
         assert!(t.failures.is_empty() && t.unanswered.is_empty());
+    }
+
+    /// The person picks another Ask model alone. Saving may replace a sorting model that is gone.
+    #[test]
+    fn another_sorting_model_is_one_that_was_saved() {
+        let before = StoredAiConfig { triage_model: "gone".into(), chat_model: "ask-one".into(), ..StoredAiConfig::default() };
+        let mut saved = before.clone();
+        saved.apply(&AiConfigPatch { chat_model: Some("ask-two".into()), ..AiConfigPatch::default() });
+        assert_ne!(saved.chat_model, before.chat_model);
+        assert!(!asks_another(&before, &saved), "sorting asks the same one");
+        saved.triage_model = "new".into();
+        assert!(asks_another(&before, &saved), "saving put another in its place");
+
+        // The other way round: the gone one is picked again, and saving puts the new one back.
+        let before = saved;
+        let mut saved = before.clone();
+        saved.apply(&AiConfigPatch { triage_model: Some("gone".into()), ..AiConfigPatch::default() });
+        assert!(asks_another(&before, &saved));
+        saved.triage_model = before.triage_model.clone();
+        assert!(!asks_another(&before, &saved));
     }
 
     #[tokio::test]

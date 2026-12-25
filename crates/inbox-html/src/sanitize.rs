@@ -39,16 +39,68 @@ pub(crate) struct Cleaned {
 }
 
 
-/// The CSS property a value at byte `i` of `lower` belongs to: back to its colon, then the name.
-pub(crate) fn property_before(lower: &str, i: usize) -> Option<&str> {
-    let before = &lower[..i];
-    let colon = before.rfind(':')?;
-    if before[colon..].contains([';', '{', '}']) {
-        return None;
+/// Which property the value being read belongs to, followed along a style from its start: looking
+/// back for it from each address made a style of many addresses take the square of its length.
+#[derive(Default)]
+struct Property {
+    /// How far the style has been read, and where the name being read starts.
+    seen: usize,
+    start: usize,
+    after_colon: bool,
+    background: bool,
+    /// Inside a quoted string or a comment, whose `:` and `;` separate nothing.
+    quote: u8,
+    comment: bool,
+}
+
+impl Property {
+    /// Whether the value at byte `i` of `lower` is a background's. `i` only goes up.
+    fn background_at(&mut self, lower: &str, i: usize) -> bool {
+        let b = lower.as_bytes();
+        let mut k = self.seen;
+        while k < i {
+            let c = b[k];
+            k += 1;
+            if self.comment {
+                self.comment = !(c == b'/' && k >= 2 && b[k - 2] == b'*');
+                continue;
+            }
+            if self.quote != 0 {
+                match c {
+                    b'\\' => k += 1,
+                    // (A line's end ends a string that was never closed.)
+                    c if c == self.quote || c == b'\n' => self.quote = 0,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => self.quote = c,
+                b'/' if b.get(k) == Some(&b'*') => {
+                    self.comment = true;
+                    // Its own star doesn't end it.
+                    k += 1;
+                }
+                _ => {}
+            }
+            let at = k - 1;
+            if matches!(c, b':' | b';' | b'{' | b'}') {
+                let name = lower.get(self.start..at).unwrap_or("").trim_end();
+                let name = &name[name.rfind(['"', '\'', ' ', '\n', '\t']).map_or(0, |s| s + 1)..];
+                self.background = c == b':' && !self.after_colon && matches!(name, "background" | "background-image");
+                self.after_colon = c == b':';
+                self.start = at + 1;
+            }
+        }
+        self.seen = self.seen.max(k);
+        self.background
     }
-    let name_end = before[..colon].trim_end();
-    let start = name_end.rfind([';', '{', '}', '"', '\'', ' ', '\n', '\t']).map_or(0, |s| s + 1);
-    Some(&name_end[start..])
+
+    /// Past an address, up to `i`: the `:` in `https:` and what a `data:` one says are none of the
+    /// style's own.
+    fn skip(&mut self, i: usize) {
+        self.seen = self.seen.max(i);
+    }
 }
 
 /// Whether a link may go to `v`: the web, mail, a phone number or a place in the same page.
@@ -108,9 +160,11 @@ pub(crate) fn media_prelude(prelude: &str) -> String {
 }
 
 /// CSS escapes that stand for a letter, digit, `-`, `_`, `@` or `(` written out as that character;
-/// any other escape is kept as written. A hex escape takes up to six digits and one white-space
-/// character after them.
-fn unescape_css_names(css: &str) -> String {
+/// any other escape stays one. A hex escape takes up to six digits and one white-space character
+/// after them (a carriage return and its line feed are one); one that stays is written with all
+/// six and a space, so a character written out after it can't join it and spell another
+/// (`\7\32 ` read as `\72`, an `r`, by whoever read it next).
+pub(crate) fn unescape_css_names(css: &str) -> String {
     if !css.contains('\\') {
         return css.to_owned();
     }
@@ -129,7 +183,7 @@ fn unescape_css_names(css: &str) -> String {
         } else {
             let mut used = 1 + hex.len();
             if chars.get(i + used).is_some_and(|c| c.is_whitespace()) {
-                used += 1;
+                used += if chars[i + used] == '\r' && chars.get(i + used + 1) == Some(&'\n') { 2 } else { 1 };
             }
             (u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32), used)
         };
@@ -139,7 +193,11 @@ fn unescape_css_names(css: &str) -> String {
                 i += used;
             }
             _ => {
-                out.extend(&chars[i..i + used]);
+                if hex.is_empty() {
+                    out.extend(&chars[i..i + used]);
+                } else {
+                    out.push_str(&format!("\\{:0>6} ", hex));
+                }
                 i += used;
             }
         }
@@ -155,6 +213,8 @@ pub(crate) fn clean_css(css: &str) -> String {
     let css = decoded.as_str();
     let mut out = String::with_capacity(css.len());
     let lower = css.to_ascii_lowercase();
+    let mut property = Property::default();
+    let mut close = css.find(')');
     let mut i = 0;
     while i < css.len() {
         let rest = &lower[i..];
@@ -221,22 +281,35 @@ pub(crate) fn clean_css(css: &str) -> String {
             i = end;
             continue;
         }
-        if rest.starts_with("url(")
-            && let Some(close) = css[i + 4..].find(')')
-        {
-            let inner = css[i + 4..i + 4 + close].trim().trim_matches(['"', '\'']).trim();
-            let inner_lower = inner.to_ascii_lowercase();
-            // A picture from the web only as a background; anything else (a cursor, a mask, a
-            // font, a list's bullet, generated content) only when it's written in or attached.
-            let background = matches!(property_before(&lower, i), Some("background" | "background-image"));
-            let local = inner_lower.starts_with("data:image/") || inner_lower.starts_with("cid:") || inner_lower.starts_with("data:font/") || inner_lower.starts_with("data:application/font");
-            if local || (background && safe_picture(inner)) {
-                out.push_str(&css[i..i + 4 + close + 1]);
-            } else {
-                out.push_str("none");
+        if rest.starts_with("url(") {
+            // (Looked for once, not again from each of many that are never closed.)
+            if close.is_some_and(|c| c < i + 4) {
+                close = css[i + 4..].find(')').map(|n| i + 4 + n);
             }
-            i += 4 + close + 1;
-            continue;
+            let Some(end) = close else {
+                // Never closed: a browser closes it at the text's end, so it's judged as one that is.
+                let inner = css[i + 4..].trim().trim_matches(['"', '\'']).trim();
+                let kept = property.background_at(&lower, i) && !inner.contains(['"', '\'', '(', '\\']) && safe_picture(inner);
+                out.push_str(&if kept { format!("url(\"{inner}\")") } else { "none".to_owned() });
+                break;
+            };
+            {
+                let close = end - (i + 4);
+                let inner = css[i + 4..i + 4 + close].trim().trim_matches(['"', '\'']).trim();
+                let inner_lower = inner.to_ascii_lowercase();
+                // A picture from the web only as a background; anything else (a cursor, a mask, a
+                // font, a list's bullet, generated content) only when it's written in or attached.
+                let background = property.background_at(&lower, i);
+                let local = inner_lower.starts_with("data:image/") || inner_lower.starts_with("cid:") || inner_lower.starts_with("data:font/") || inner_lower.starts_with("data:application/font");
+                if local || (background && safe_picture(inner)) {
+                    out.push_str(&css[i..i + 4 + close + 1]);
+                } else {
+                    out.push_str("none");
+                }
+                i += 4 + close + 1;
+                property.skip(i);
+                continue;
+            }
         }
         let ch = css[i..].chars().next().unwrap_or(' ');
         out.push(ch);
@@ -291,10 +364,12 @@ pub(crate) fn clean(doc: &mut HtmlDocument, media: Media) -> Cleaned {
                         || DROP_ATTRS.contains(&k.as_str())
                         || (k == "href" && !(matches!(name.as_str(), "a" | "area") && safe_href(v)) && !(svg && v.trim_start().starts_with('#')))
                         // The reader's own links mean nothing in a browser or on paper.
-                        || (k == "href" && matches!(media, Media::Export(_)) && crate::guard::reader_link(v))
-                        || (matches!(k.as_str(), "src") && !(name == "img" && safe_picture(v)))
-                        || (k == "background" && !safe_picture(v))
+                        || (k == "href" && matches!(media, Media::Export { .. }) && crate::guard::reader_link(v))
+                        || (matches!(k.as_str(), "src") && !(name == "img" && media.picture(v)))
+                        || (k == "background" && !media.picture(v))
                         || (k.ends_with(":href") || k == "xlink")
+                        // SVG's own attributes are CSS as well (`fill="url(https://…)"`).
+                        || (svg && k != "style" && media.blocked() && v.contains(['(', '\\']) && media.styles(v.to_owned()) != v)
                         || (svg && matches!(k.as_str(), "attributename" | "to" | "from" | "values" | "by"));
                     if bad {
                         remove.push(a.name.local.to_string());
@@ -304,7 +379,7 @@ pub(crate) fn clean(doc: &mut HtmlDocument, media: Media) -> Cleaned {
                         remove.push(a.name.local.to_string());
                         set.push((k.clone(), match media {
                             Media::Render => media_prelude(v),
-                            Media::Export(width) => freeze_prelude(v, width),
+                            Media::Export { width, .. } => freeze_prelude(v, width),
                         }));
                     } else if k == "align" {
                         // Blitz's presentational hints match `align` case-sensitively ("center",
@@ -318,7 +393,7 @@ pub(crate) fn clean(doc: &mut HtmlDocument, media: Media) -> Cleaned {
                         // as hex (the legacy colour rules), Blitz ignored it.
                         set.push((k.clone(), format!("#{}", v.trim())));
                     } else if k == "style" {
-                        let c = static_declarations(&clean_css(v));
+                        let c = media.styles(static_declarations(&clean_css(v)));
                         if c != v {
                             style = Some(c);
                         }
@@ -352,7 +427,7 @@ pub(crate) fn clean(doc: &mut HtmlDocument, media: Media) -> Cleaned {
                 let c = static_rules(&clean_css(&text));
                 let c = match media {
                     Media::Render => media_by_height(&c),
-                    Media::Export(width) => freeze_media(&c, width),
+                    Media::Export { width, .. } => media.styles(freeze_media(&c, width)),
                 };
                 (c != text && !parts.is_empty()).then_some((parts, c))
             })
@@ -392,13 +467,15 @@ pub(crate) fn clean(doc: &mut HtmlDocument, media: Media) -> Cleaned {
         }
     }
     for (id, text) in flatten {
-        m.remove_and_drop_all_children(id);
-        let t = m.create_text_node(&text);
-        m.append_children(id, &[t]);
-        cleaned.flattened += 1;
+        if m.doc.get_node(id).is_some() {
+            drop_children_bottom_up(&mut m, id, true);
+            let t = m.create_text_node(&text);
+            m.append_children(id, &[t]);
+            cleaned.flattened += 1;
+        }
     }
     for id in unwrap {
-        if m.node_has_parent(id) {
+        if m.doc.get_node(id).is_some() && m.node_has_parent(id) {
             let kids = m.child_ids(id);
             m.insert_nodes_before(id, &kids);
             m.remove_and_drop_node(id);
@@ -406,13 +483,51 @@ pub(crate) fn clean(doc: &mut HtmlDocument, media: Media) -> Cleaned {
         }
     }
     for id in dropped_ids {
-        if m.node_has_parent(id) {
+        if m.doc.get_node(id).is_some() && m.node_has_parent(id) {
+            drop_children_bottom_up(&mut m, id, false);
             m.remove_and_drop_node(id);
             cleaned.elements += 1;
         }
     }
     drop(m);
     cleaned
+}
+
+/// Drop deep descendants of `root` in bottom-up chunks of at most 64 levels so Blitz's recursive
+/// node teardown never overflows the stack, while leaving ordinary subtrees untouched and never
+/// touching `<style>`/`<title>` nodes that Blitz queues for deferred flush on drop.
+fn drop_children_bottom_up(m: &mut blitz_dom::DocumentMutator<'_>, root: NodeId, drop_root_children: bool) {
+    const CHUNK: usize = 64;
+    let mut cuts = Vec::new();
+    let mut stack = vec![(root, 0usize)];
+    while let Some((id, since_cut)) = stack.pop() {
+        let kids = m.child_ids(id);
+        if kids.is_empty() {
+            continue;
+        }
+        let is_tracked = m
+            .doc
+            .get_node(id)
+            .and_then(|n| n.element_data())
+            .is_some_and(|e| matches!(&*e.name.local, "style" | "title"));
+        let next_since = if since_cut >= CHUNK && !is_tracked {
+            cuts.push(id);
+            0
+        } else {
+            since_cut + 1
+        };
+        for c in kids {
+            stack.push((c, next_since));
+        }
+    }
+    for id in cuts.into_iter().rev() {
+        if m.doc.get_node(id).is_some() {
+            m.remove_and_drop_all_children(id);
+        }
+    }
+    if drop_root_children && m.doc.get_node(root).is_some() {
+        m.remove_and_drop_all_children(root);
+    }
 }
 
 fn is_svg_parent(base: &BaseDocument, id: NodeId) -> bool {
@@ -436,9 +551,10 @@ fn text_of(base: &BaseDocument, id: NodeId) -> String {
 
 /// A page for a browser or a printer: ` + "`page`" + ` parsed, cleaned, and written out again from the tree with
 /// ` + "`head_first`" + ` (the export's charset and policy) first in its head.
-pub(crate) fn harden(page: &str, head_first: &str, width: Option<f32>) -> String {
-    let mut doc = HtmlDocument::from_html(page, blitz_dom::DocumentConfig::default());
-    clean(&mut doc, Media::Export(width));
+pub(crate) fn harden(page: &str, head_first: &str, width: Option<f32>, web: bool) -> String {
+    let capped = crate::nesting::cap_deep_nesting(page);
+    let mut doc = HtmlDocument::from_html(&capped, blitz_dom::DocumentConfig::default());
+    clean(&mut doc, Media::Export { width, web });
     serialize(&doc, head_first, "")
 }
 
@@ -464,60 +580,74 @@ fn escape_text(s: &str, out: &mut String) {
     }
 }
 
-fn write_node(doc: &BaseDocument, id: NodeId, head_first: &str, body_first: &str, out: &mut String) {
-    let Some(node) = doc.get_node(id) else { return };
-    if let Some(t) = node.text_data() {
-        let in_style = node.parent.and_then(|p| doc.get_node(p)).and_then(|p| p.element_data()).is_some_and(|e| &*e.name.local == "style");
-        if in_style {
-            out.push_str(&t.content.replace("</", "<\\/"));
-        } else {
-            escape_text(&t.content, out);
-        }
-        return;
+fn write_node(doc: &BaseDocument, root: NodeId, head_first: &str, body_first: &str, out: &mut String) {
+    enum Step {
+        Visit(NodeId),
+        Close(String),
     }
-    let Some(el) = node.element_data() else {
-        for &c in node.children.iter() {
-            write_node(doc, c, head_first, body_first, out);
-        }
-        return;
-    };
-    let name = el.name.local.to_string().to_ascii_lowercase();
-    out.push('<');
-    out.push_str(&name);
-    for a in el.attrs() {
-        let k = a.name.local.to_string().to_ascii_lowercase();
-        if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':') {
+    let mut stack = vec![Step::Visit(root)];
+    while let Some(step) = stack.pop() {
+        let id = match step {
+            Step::Close(name) => {
+                out.push_str("</");
+                out.push_str(&name);
+                out.push('>');
+                continue;
+            }
+            Step::Visit(id) => id,
+        };
+        let Some(node) = doc.get_node(id) else { continue };
+        if let Some(t) = node.text_data() {
+            let in_style = node.parent.and_then(|p| doc.get_node(p)).and_then(|p| p.element_data()).is_some_and(|e| &*e.name.local == "style");
+            if in_style {
+                out.push_str(&t.content.replace("</", "<\\/"));
+            } else {
+                escape_text(&t.content, out);
+            }
             continue;
         }
-        out.push(' ');
-        out.push_str(&k);
-        out.push_str("=\"");
-        for c in a.value.chars() {
-            match c {
-                '&' => out.push_str("&amp;"),
-                '"' => out.push_str("&quot;"),
-                '<' => out.push_str("&lt;"),
-                _ => out.push(c),
+        let Some(el) = node.element_data() else {
+            for &c in node.children.iter().rev() {
+                stack.push(Step::Visit(c));
             }
+            continue;
+        };
+        let name = el.name.local.to_string().to_ascii_lowercase();
+        out.push('<');
+        out.push_str(&name);
+        for a in el.attrs() {
+            let k = a.name.local.to_string().to_ascii_lowercase();
+            if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':') {
+                continue;
+            }
+            out.push(' ');
+            out.push_str(&k);
+            out.push_str("=\"");
+            for c in a.value.chars() {
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '"' => out.push_str("&quot;"),
+                    '<' => out.push_str("&lt;"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"');
         }
-        out.push('"');
+        out.push('>');
+        if VOID.contains(&name.as_str()) {
+            continue;
+        }
+        if name == "head" {
+            out.push_str(head_first);
+        }
+        if name == "body" {
+            out.push_str(body_first);
+        }
+        stack.push(Step::Close(name));
+        for &c in node.children.iter().rev() {
+            stack.push(Step::Visit(c));
+        }
     }
-    out.push('>');
-    if VOID.contains(&name.as_str()) {
-        return;
-    }
-    if name == "head" {
-        out.push_str(head_first);
-    }
-    if name == "body" {
-        out.push_str(body_first);
-    }
-    for &c in node.children.iter() {
-        write_node(doc, c, head_first, body_first, out);
-    }
-    out.push_str("</");
-    out.push_str(&name);
-    out.push('>');
 }
 
 /// After styles: text nobody can see loses its words (a size under 1 px, hidden, fully
@@ -560,7 +690,9 @@ fn pushed_by_row(base: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, page_wid
     false
 }
 
-pub(crate) fn unseen_and_fixed(doc: &mut HtmlDocument, page: Option<[u8; 3]>, reader: [u8; 3]) -> usize {
+/// `page`: what's under the message when its colours are drawn as written; `written_on`: what they
+/// were written for when the reader adapts them after this (dark mode).
+pub(crate) fn unseen_and_fixed(doc: &mut HtmlDocument, page: Option<[u8; 3]>, written_on: Option<[u8; 3]>, reader: [u8; 3]) -> usize {
     let mut blank: Vec<NodeId> = Vec::new();
     let mut unfix: Vec<(NodeId, String)> = Vec::new();
     // Words in the reader's own ink on a ground the sender painted that it can't be read on: the
@@ -666,7 +798,11 @@ pub(crate) fn unseen_and_fixed(doc: &mut HtmlDocument, page: Option<[u8; 3]>, re
                     let ink = if luminance(ground) < 0.18 { [0xe4, 0xe6, 0xeb] } else { [0x1c, 0x1e, 0x24] };
                     reink.push((parent, ink));
                 }
-            } else if ink_on_ground(base, parent, page) {
+            } else if ink_on_ground(base, parent, page)
+                // (The reader's own ink isn't the sender's: words left uncoloured are given one
+                // that reads as the mail is darkened.)
+                || (!reader_inked(base, parent, reader) && ink_on_ground(base, parent, written_on))
+            {
                 blank.push(id);
             }
         }
@@ -704,9 +840,8 @@ fn numbers_cut(base: &BaseDocument, id: NodeId) -> bool {
         return false;
     }
     let Some(node) = base.get_node(id) else { return false };
-    let items: Vec<NodeId> = node.children.iter().copied().filter(|&c| local(base, c).map(|(n, _)| n).as_deref() == Some("li")).collect();
-    let Some(&first) = items.first() else { return false };
-    let digits = items.iter().filter_map(|&li| crate::a11y::list_number(base, li)).map(|n| n.to_string().len()).max().unwrap_or(0);
+    let Some(first) = node.children.iter().copied().find(|&c| local(base, c).map(|(n, _)| n).as_deref() == Some("li")) else { return false };
+    let digits = crate::a11y::ol_max_digits(base, id);
     if digits == 0 {
         return false;
     }
@@ -727,6 +862,11 @@ fn written_zero(node: &blitz_dom::Node, prop: &str) -> bool {
 /// `id` and its element ancestors.
 fn up(base: &BaseDocument, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     std::iter::successors(Some(id), move |&n| base.get_node(n).and_then(|n| n.parent)).filter(move |&n| base.get_node(n).is_some_and(|n| n.is_element() && n.primary_styles().is_some()))
+}
+
+/// Whether `id`'s words are in the reader's own ink: the sender never coloured them.
+fn reader_inked(base: &BaseDocument, id: NodeId, reader: [u8; 3]) -> bool {
+    solid(&base.resolved_style_value(id, "color")).is_some_and(|ink| ink.iter().zip(reader).all(|(a, b)| a.abs_diff(b) <= 2))
 }
 
 /// Ink the colour of the ground it's drawn on: the nearest one painted around it (its own, a cell's,
@@ -848,9 +988,35 @@ pub(crate) enum Media {
     Render,
     /// An export for a browser or a printer, frozen to what the reader showed: queries are
     /// decided now for a screen this wide (CSS px; None leaves width queries as written), so a
-    /// printout holds what the person read.
-    Export(Option<f32>),
+    /// printout holds what the person read. `web`: the person showed its pictures, so it may name
+    /// ones on the web.
+    Export { width: Option<f32>, web: bool },
 }
+
+impl Media {
+    /// Whether a picture may come from `v` (`safe_picture`), in a page that names none on the web
+    /// unless they were shown.
+    fn picture(self, v: &str) -> bool {
+        let written_in = || v.trim().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) || v.trim().get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:"));
+        safe_picture(v) && (!self.blocked() || written_in())
+    }
+
+    fn blocked(self) -> bool {
+        matches!(self, Media::Export { web: false, .. })
+    }
+
+    /// Cleaned CSS with no address on the web in it, for a page that may name none. Here, on the
+    /// parsed page, since `preprocess` reads the page before it is parsed and can take a style for
+    /// something else.
+    fn styles(self, css: String) -> String {
+        if self.blocked() { crate::preprocess::strip_remote_css_urls(&css) } else { css }
+    }
+}
+
+/// Maximum nesting depth for conditional CSS at-rules (`@media`, `@supports`, etc.).
+/// Deeper nested rule blocks are dropped in a single linear scan so hostile stylesheets cannot
+/// overflow the stack here or in Stylo.
+const MAX_CSS_NESTING: usize = 64;
 
 /// The CSS rules a sheet may keep: no motion (animations and transitions, which could show and
 /// hide words after the first paint while find and copy see one state), and no rules keyed on the
@@ -859,6 +1025,7 @@ pub(crate) enum Media {
 pub(crate) fn static_rules(css: &str) -> String {
     let b = css.as_bytes();
     let mut out = String::with_capacity(css.len());
+    let mut open_groups = 0usize;
     let mut i = 0;
     while i < b.len() {
         // White space and comments pass through untouched.
@@ -880,25 +1047,37 @@ pub(crate) fn static_rules(css: &str) -> String {
         };
         let at = i + rel;
         match b[at] {
-            b';' | b'}' => {
+            b';' => {
+                out.push_str(&css[i..=at]);
+                i = at + 1;
+            }
+            b'}' => {
+                open_groups = open_groups.saturating_sub(1);
                 out.push_str(&css[i..=at]);
                 i = at + 1;
             }
             _ => {
                 let prelude = &css[i..at];
+                let p = without_comments(prelude).trim().to_ascii_lowercase();
+                if p.starts_with("@media") || p.starts_with("@supports") || p.starts_with("@document") || p.starts_with("@layer") || p.starts_with("@container") {
+                    if open_groups < MAX_CSS_NESTING {
+                        out.push_str(prelude);
+                        out.push('{');
+                        open_groups += 1;
+                        i = at + 1;
+                    } else {
+                        // Past the nesting limit: drop the whole nested block in one linear scan.
+                        i = block_end(css, at);
+                    }
+                    continue;
+                }
                 let close = block_end(css, at);
                 // Its closing brace off, when it has one: a block left open runs to the end, whose
                 // last byte can be inside a character (the reader's fuzz, round 16).
                 let shut = close > at + 1 && css.as_bytes()[close - 1] == b'}';
                 let inner = &css[at + 1..if shut { close - 1 } else { close }];
-                let p = without_comments(prelude).trim().to_ascii_lowercase();
                 if p.starts_with('@') && p.contains("keyframes") {
                     // Dropped with its frames.
-                } else if p.starts_with("@media") || p.starts_with("@supports") || p.starts_with("@document") || p.starts_with("@layer") || p.starts_with("@container") {
-                    out.push_str(prelude);
-                    out.push('{');
-                    out.push_str(&static_rules(inner));
-                    out.push('}');
                 } else if !p.starts_with('@') && STATE_PSEUDOS.iter().any(|s| p.contains(s)) {
                     // Selectors that apply only while pointed at or focused go; the rest of the
                     // list (a:link beside a:hover) keeps the rule.
@@ -921,6 +1100,9 @@ pub(crate) fn static_rules(css: &str) -> String {
                 i = close;
             }
         }
+    }
+    for _ in 0..open_groups {
+        out.push('}');
     }
     out
 }
@@ -1144,13 +1326,14 @@ pub(crate) fn pull_back(doc: &mut HtmlDocument) -> usize {
     {
         let base: &BaseDocument = doc;
         let scroll = base.viewport_scroll();
+        let rects = crate::Rects::of(base);
         for (id, node) in base.tree().iter() {
             let Some(el) = node.element_data() else { continue };
             if node.primary_styles().is_none() || matches!(el.name.local.as_ref(), "html" | "body" | "head" | "style" | "script" | "title") {
                 continue;
             }
-            let Some(r) = base.get_client_bounding_rect(id) else { continue };
-            let (x, y) = (r.x + scroll.x, r.y + scroll.y);
+            let Some([x, y, ..]) = rects.get(id) else { continue };
+            let (x, y) = (x + scroll.x, y + scroll.y);
             if y >= 0.0 && x >= 0.0 {
                 continue;
             }

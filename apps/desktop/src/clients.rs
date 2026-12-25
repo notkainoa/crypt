@@ -89,7 +89,7 @@ impl Clients {
             list.insert(0, GoogleClient { id: LEGACY.to_owned(), name: "Development client".to_owned(), hint: String::new(), project: String::new(), accounts: legacy_accounts, legacy: true, built_in: false });
         }
         if crate::mailer::google_built_in() {
-            list.insert(0, GoogleClient { id: BUILT_IN.to_owned(), name: "Crypt's Google client".to_owned(), hint: String::new(), project: String::new(), accounts: built_in_accounts, legacy: false, built_in: true });
+            list.insert(0, GoogleClient { id: BUILT_IN.to_owned(), name: "Aplos Mail's Google client".to_owned(), hint: String::new(), project: String::new(), accounts: built_in_accounts, legacy: false, built_in: true });
         }
         self.list = list;
         self.asked = true;

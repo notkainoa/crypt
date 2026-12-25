@@ -45,6 +45,12 @@ impl Worker {
                 self.store.send_state(op, "unconfirmed")?;
                 self.changed(vec![o.account.clone()], vec![], true, false, false, false)?;
             }
+            // It may have gone from elsewhere already: asked here, before it's given to another.
+            "held" if let inbox_store::submission::Copies { anyway: false, went: Some(entry), .. } = self.store.submission_copies(op)? => {
+                self.store.refuse_maybe_sent(op, Some(entry.as_str()).filter(|e| !e.is_empty()))?;
+                self.changed(vec![o.account.clone()], vec![], true, false, false, false)?;
+                return Ok(true);
+            }
             "held" if !self.mesh.relays.contains_key(&op) => {
                 let lead = self.mesh.lead_of(&o.account).map(str::to_owned);
                 let near = lead.filter(|l| {
@@ -149,8 +155,7 @@ impl Worker {
             // Refused, or not to be had there, by a server that never had it: it may go another way.
             Err(PeerError::Refused | PeerError::Invalid) if !ambiguous => {
                 self.mesh.relays.remove(&op);
-                self.store
-                    .reject_submission(op, &s::SendFailure::SenderNotAllowed)
+                self.refuse_submission(op, &s::SendFailure::SenderNotAllowed)
             }
             Err(PeerError::NotLead { .. } | PeerError::Behind) if !ambiguous => {
                 self.mesh.relays.remove(&op);

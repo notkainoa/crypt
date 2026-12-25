@@ -1,5 +1,5 @@
 //! Local autocomplete. Index distinct correspondents, not message bodies or FTS documents.
-use crate::{Error, Result, Store};
+use crate::{Error, Result, Store, search};
 use inbox_source as s;
 use rusqlite::{OptionalExtension, Transaction, params, types::ValueRef};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +62,29 @@ fn terms(name: &str, addr: &str) -> BTreeSet<String> {
 fn role_box(addr: &str) -> bool {
     let local = addr.split('@').next().unwrap_or("").split('+').next().unwrap_or("").to_ascii_lowercase();
     matches!(local.as_str(), "support" | "info" | "team" | "hello" | "help" | "contact" | "sales" | "billing" | "admin" | "office" | "news" | "updates" | "marketing" | "service" | "feedback" | "careers" | "jobs" | "press" | "hi" | "mail" | "accounts" | "receipts" | "orders" | "store" | "shop")
+}
+/// Whether the message `e` of account ?1 was sent in bulk.
+/// Evidence: List-Id, List-Unsubscribe, Precedence or Feedback-ID on it, or Gmail filing it under
+/// Promotions. (Updates, Social and Forums hold people's own mail too: round 6 offers those who
+/// wrote in, below the people written to.)
+const BULK: &str = "(EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id) AND s.bits&46) OR EXISTS(SELECT 1 FROM memberships m WHERE (m.a,m.entry,m.box)=(e.a,e.id,?1||':g:l:CATEGORY_PROMOTIONS')))";
+/// Whether ?2 sent bulk mail, reading every message of the account: `entries` has no index on
+/// the sender. Only for what the search index can't answer.
+const BULK_BY_READING: &str = "SELECT EXISTS(SELECT 1 FROM entries e JOIN mail_signals s ON (s.a,s.entry)=(e.a,e.id) WHERE e.a=?1 AND e.endpoint=?2 COLLATE NOCASE AND s.bits&46) OR EXISTS(SELECT 1 FROM entries e JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) WHERE e.a=?1 AND e.endpoint=?2 COLLATE NOCASE AND m.box=?1||':g:l:CATEGORY_PROMOTIONS')";
+/// The same for the messages the search index holds: ?3 (`sender_phrase`) finds them, and the
+/// address itself decides.
+fn bulk_by_index() -> String {
+    format!("SELECT EXISTS(SELECT 1 FROM mail_fts f CROSS JOIN entries e ON e.row_id=f.rowid WHERE f.mail_fts MATCH ?3 AND e.a=?1 AND e.endpoint=?2 COLLATE NOCASE AND {BULK})")
+}
+/// The search that finds every message from an address, and perhaps some others. The domain's
+/// last label is left out: "com" is in nearly every message, and slow to read. None when no
+/// word is sure to be left to search for.
+fn sender_phrase(address: &str) -> Option<String> {
+    let v = match address.rsplit_once('.') {
+        Some((head, _)) if head.contains('@') => head,
+        _ => address,
+    };
+    v.bytes().any(|b| b.is_ascii_alphanumeric()).then(|| format!("sender : \"{}\"", search::index_text(v).replace('"', "\"\"")))
 }
 fn human(addr: &str) -> bool {
     let Some((local, domain)) = addr.split_once('@') else {
@@ -315,6 +338,31 @@ impl Store {
     pub fn most_written(&self, a: &str, n: usize) -> Result<Vec<String>> {
         Ok(self.db.prepare("SELECT lower(address) FROM correspondent WHERE a=?1 AND written>0 ORDER BY written DESC,last_ms DESC LIMIT ?2")?.query_map(params![a, n as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
+    /// The bulk senders among `who`, as far as the messages still waiting for the search index
+    /// tell. None when there is no index that holds all the others.
+    fn bulk_waiting(&self, a: &str, who: &[&str]) -> Option<Vec<String>> {
+        let current: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM search_index WHERE v=?1)", [search::SEARCH_INDEX], |r| r.get(0)).ok()?;
+        if !current {
+            return None;
+        }
+        let who = serde_json::to_string(who).ok()?;
+        let mut stmt = self.db.prepare(&format!("SELECT DISTINCT e.endpoint FROM search_dirty d CROSS JOIN entries e ON e.row_id=d.row WHERE e.a=?1 AND e.endpoint COLLATE NOCASE IN (SELECT value FROM json_each(?2)) AND {BULK}")).ok()?;
+        let found = stmt.query_map(params![a, who], |r| r.get(0)).ok()?.collect::<rusqlite::Result<Vec<String>>>();
+        found.ok()
+    }
+    /// Whether this address ever sent bulk mail. `waiting` is `bulk_waiting`'s answer.
+    fn sends_bulk(&self, a: &str, address: &str, waiting: Option<&[String]>) -> bool {
+        if let (Some(waiting), Some(phrase)) = (waiting, sender_phrase(address)) {
+            if waiting.iter().any(|w| w.eq_ignore_ascii_case(address)) {
+                return true;
+            }
+            let found = self.db.prepare_cached(&bulk_by_index()).and_then(|mut q| q.query_row(params![a, address, phrase], |r| r.get::<_, bool>(0)));
+            if let Ok(found) = found {
+                return found;
+            }
+        }
+        self.db.prepare_cached(BULK_BY_READING).and_then(|mut q| q.query_row(params![a, address], |r| r.get::<_, bool>(0))).unwrap_or(false)
+    }
     pub fn people(
         &self,
         account: Option<&str>,
@@ -346,11 +394,11 @@ impl Store {
             }
             // Someone only ever heard from, through a list or a bulk sender or a role mailbox:
             // left out until the person writes to them.
-            // Evidence: List-Id, List-Unsubscribe, Precedence or Feedback-ID on their mail, or Gmail
-            // filing it under Promotions. (Updates, Social and Forums hold people's own mail too:
-            // round 6 offers those who wrote in, below the people written to.)
-            v.retain(|p| p.written_to || !(role_box(&p.address) || self.db.query_row("SELECT EXISTS(SELECT 1 FROM entries e JOIN mail_signals s ON (s.a,s.entry)=(e.a,e.id) WHERE e.a=?1 AND e.endpoint=?2 COLLATE NOCASE AND s.bits&46) OR EXISTS(SELECT 1 FROM entries e JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) WHERE e.a=?1 AND e.endpoint=?2 COLLATE NOCASE AND m.box=?1||':g:l:CATEGORY_PROMOTIONS')", params![a, p.address], |r| r.get::<_, bool>(0)).unwrap_or(false)));
-            for p in v.into_iter().take(limit) {
+            // They are asked about in order, and only until enough are kept.
+            let unwritten: Vec<&str> = v.iter().filter(|p| !p.written_to && !role_box(&p.address)).map(|p| p.address.as_str()).collect();
+            let waiting = if unwritten.is_empty() { None } else { self.bulk_waiting(&a, &unwritten) };
+            let kept = v.into_iter().filter(|p| p.written_to || !(role_box(&p.address) || self.sends_bulk(&a, &p.address, waiting.as_deref())));
+            for p in kept.take(limit) {
                 let best = all.entry(p.address.clone()).or_insert_with(|| p.clone());
                 if (p.written_to, p.written_recently, p.last_seen_ms) > (best.written_to, best.written_recently, best.last_seen_ms) {
                     *best = p
@@ -440,4 +488,215 @@ pub(super) fn blind(tx: &Transaction, a: &str, recipients: &[String], at: i64) -
         }
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus;
+
+    static PROFILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    /// The store closes before its folder goes: fields are dropped in this order.
+    struct Profile {
+        store: Store,
+        _folder: Folder,
+    }
+    /// A message from `from` in account `a`: its signal bits, and whether Gmail calls it a promotion.
+    struct Mail<'a> {
+        a: &'a str,
+        id: &'a str,
+        name: &'a str,
+        from: Option<&'a str>,
+        bits: i64,
+        promotion: bool,
+    }
+    impl Profile {
+        fn new(accounts: &[&str]) -> Result<Self> {
+            let n = PROFILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("inbox-people-{}-{n}", std::process::id()));
+            // A test that died left its folder behind: this run's is the same name.
+            let _gone = std::fs::remove_dir_all(&dir);
+            let store = Store::create(&dir, None, true)?;
+            store.init_credentials()?;
+            store.init_google()?;
+            store.init_outbox()?;
+            store.init_submissions()?;
+            store.init_search()?;
+            for a in accounts {
+                store.db.execute("INSERT INTO accounts VALUES(?1,?1,'imap',?1,?1||'@me.test',0,'labels',0)", [a])?;
+                store.db.execute("INSERT INTO collections VALUES(?1,?1||':g:l:CATEGORY_PROMOTIONS','Promotions','label')", [a])?;
+                store.db.execute("INSERT INTO conversations VALUES(?1,'c','Hello',1,'People',0)", [a])?;
+            }
+            Ok(Self { store, _folder: Folder(dir) })
+        }
+        fn mail(&self, m: &Mail<'_>) -> Result<()> {
+            let db = &self.store.db;
+            db.execute("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) VALUES(?1,?2,'c',?3,?4,1,'',0,0)", params![m.a, m.id, m.name, m.from])?;
+            db.execute("INSERT INTO mail_signals VALUES(?1,?2,?3)", params![m.a, m.id, m.bits])?;
+            if m.promotion {
+                db.execute("INSERT INTO memberships VALUES(?1,?2,?1||':g:l:CATEGORY_PROMOTIONS')", params![m.a, m.id])?;
+            }
+            Ok(())
+        }
+        /// A correspondent, last seen at `at`.
+        fn person(&self, a: &str, name: &str, address: &str, at: i64, written: bool) -> Result<()> {
+            let tx = self.store.db.unchecked_transaction()?;
+            index(&tx, a, name, address, at, written)?;
+            tx.commit()?;
+            Ok(())
+        }
+        fn index_all(&mut self) -> Result<()> {
+            while self.store.index_some()? > 0 {}
+            Ok(())
+        }
+        fn names(&self, account: Option<&str>, query: &str, limit: usize) -> Result<Vec<String>> {
+            Ok(self.store.people(account, query, limit)?.into_iter().map(|p| p.address).collect())
+        }
+        /// The answer without the search index: every message read, as before there was a shortcut.
+        fn names_by_reading(&self, account: Option<&str>, query: &str, limit: usize) -> Result<Vec<String>> {
+            self.store.db.execute("UPDATE search_index SET v=-v", [])?;
+            let names = self.names(account, query, limit);
+            self.store.db.execute("UPDATE search_index SET v=-v", [])?;
+            names
+        }
+        /// The steps SQLite has taken for the checks on people, by the index and by reading.
+        fn steps(&self) -> Result<(i32, i32)> {
+            let of = |sql: &str| -> Result<i32> { Ok(self.store.db.prepare_cached(sql)?.get_status(StatementStatus::VmStep)) };
+            Ok((of(&bulk_by_index())?, of(BULK_BY_READING)?))
+        }
+    }
+
+    /// Twenty matches, none written to, in a mailbox of `others` more messages: the steps taken by
+    /// the index, by reading, and by the statement each match was asked with before.
+    fn cost(others: usize) -> Result<(i32, i32, i32)> {
+        let mut p = Profile::new(&["a"])?;
+        let tx = p.store.db.unchecked_transaction()?;
+        for i in 0..others {
+            let (id, from) = (format!("o{i}"), format!("other{i}@else.test"));
+            p.mail(&Mail { a: "a", id: &id, name: "Other", from: Some(&from), bits: 1, promotion: false })?;
+        }
+        tx.commit()?;
+        for i in 0..20 {
+            let (id, from) = (format!("m{i}"), format!("ann{i}@people.test"));
+            p.mail(&Mail { a: "a", id: &id, name: "Ann", from: Some(&from), bits: 1, promotion: false })?;
+            p.person("a", "Ann", &from, i, false)?;
+        }
+        p.index_all()?;
+        assert_eq!(p.names(None, "ann", 6)?.len(), 6);
+        let (index, reading) = p.steps()?;
+        let mut old = p.store.db.prepare(BULK_BY_READING)?;
+        for i in 0..20 {
+            assert!(!old.query_row(params!["a", format!("ann{i}@people.test")], |r| r.get::<_, bool>(0))?);
+        }
+        let old = old.get_status(StatementStatus::VmStep);
+        Ok((index, reading, old))
+    }
+    #[test]
+    fn a_letter_typed_does_not_read_every_message() -> Result<()> {
+        let (small, big) = (cost(200)?, cost(2000)?);
+        // Before: every match read the whole mailbox, so ten times the mail was ten times the work.
+        assert!(big.2 > 20 * 2000 && big.2 > 5 * small.2, "{small:?} {big:?}");
+        // Now: the same few steps in either, and nothing read whole.
+        assert!(big.0 > 0 && big.0 < 1000 && big.0 <= small.0 + 50, "{small:?} {big:?}");
+        assert_eq!((small.1, big.1), (0, 0));
+        Ok(())
+    }
+    #[test]
+    fn only_as_many_people_are_asked_about_as_are_shown() -> Result<()> {
+        let mut p = Profile::new(&["a"])?;
+        for i in 0..20 {
+            let (id, from) = (format!("m{i}"), format!("ann{i}@people.test"));
+            p.mail(&Mail { a: "a", id: &id, name: "Ann", from: Some(&from), bits: 1, promotion: false })?;
+            p.person("a", "Ann", &from, i, false)?;
+        }
+        p.index_all()?;
+        assert_eq!(p.names(None, "ann", 1)?, ["ann19@people.test"]);
+        let one = p.steps()?.0;
+        assert_eq!(p.names(None, "ann", 6)?.len(), 6);
+        let six = p.steps()?.0 - one;
+        assert!(one > 0 && six <= 7 * one, "{one} {six}");
+        Ok(())
+    }
+    #[test]
+    fn the_same_people_as_by_reading_every_message() -> Result<()> {
+        let mut p = Profile::new(&["a", "b", "c"])?;
+        // (name, stored sender, signal bits, promotion, last seen, written to, account)
+        let mail = [
+            ("Ann Lee", "Ann.Lee@People.TEST", 1, false, 90, false, "a"),
+            ("Ann Shop", "ann@shop.test", 1 | 2, false, 95, false, "a"),
+            ("Ann Sale", "ann@sale.test", 1, true, 94, false, "a"),
+            ("Ann Digest", "ann@digest.test", 1 | 4, false, 93, true, "a"),
+            ("Ann Bulk", "ANN@BULK.test", 1 | 8, false, 92, false, "a"),
+            ("Ann Campaign", "ann@campaign.test", 1 | 32, false, 91, false, "a"),
+            // Automatic, a reply token, files: none of these is bulk.
+            ("Ann Robot", "ann@robot.test", 1 | 16 | 64 | 128, false, 89, false, "a"),
+            ("Ann Desk", "info@ann.test", 1, false, 88, false, "a"),
+            ("Ann Help", "help+7@ann.test", 1, false, 87, true, "a"),
+            ("Ann Quote", "\"ann\"@quote.test", 1 | 2, false, 86, false, "a"),
+            ("Ann Marks", "_@-", 1 | 2, false, 85, false, "a"),
+            ("Ann Local", "ann.b@localhost", 1 | 2, false, 84, false, "a"),
+            ("Änn Ünal", "änn@ünal.test", 1 | 2, false, 83, false, "a"),
+            ("Ann Почта", "анна@почта.рф", 1 | 2, false, 82, false, "a"),
+            // The same last seen: by address.
+            ("Ann Tie", "ann.z@tie.test", 1, false, 70, false, "a"),
+            ("Ann Tie", "ann.y@tie.test", 1, false, 70, false, "a"),
+            // The same ids and people in other accounts, bulk in one and not in the other.
+            ("Ann Lee", "ann.lee@people.test", 1 | 2, false, 99, false, "b"),
+            ("Ann Shop", "ann@shop.test", 1, false, 60, false, "b"),
+            ("Ann Sale", "ann@sale.test", 1, false, 50, true, "c"),
+        ];
+        for (i, &(name, from, bits, promotion, at, written, a)) in mail.iter().enumerate() {
+            let id = format!("m{}", i % 16);
+            p.mail(&Mail { a, id: &id, name, from: Some(from), bits, promotion })?;
+            p.person(a, name, from, at, written)?;
+        }
+        // Senders that only look like those above: a longer address, spaces around it, none at all.
+        p.mail(&Mail { a: "a", id: "x1", name: "Ann", from: Some("ann.lee@people.test.shop.test"), bits: 1 | 2, promotion: false })?;
+        p.mail(&Mail { a: "a", id: "x2", name: "Ann", from: Some(" ann.lee@people.test "), bits: 1 | 2, promotion: false })?;
+        p.mail(&Mail { a: "a", id: "x3", name: "ann.lee@people.test", from: None, bits: 1 | 2, promotion: true })?;
+        let long = "a".repeat(500);
+        let queries = ["a", "ann", "ANN", " ann ", "änn", "ann lee", "shop", "ann@", "анна", "_", "\"ann", "zz", "", long.as_str()];
+        let check = |p: &Profile, when: &str| -> Result<()> {
+            for q in queries {
+                for account in [None, Some("a"), Some("b"), Some("c"), Some("gone")] {
+                    for limit in [1, 3, 6, 32] {
+                        assert_eq!(p.names(account, q, limit)?, p.names_by_reading(account, q, limit)?, "{when}: {q:?} in {account:?}, {limit}");
+                    }
+                }
+            }
+            // As it has always been, written out.
+            assert_eq!(p.names(Some("a"), "ann", 32)?, ["ann@digest.test", "help+7@ann.test", "ann.lee@people.test", "ann@robot.test", "ann.y@tie.test", "ann.z@tie.test"], "{when}");
+            assert_eq!(p.names(None, "ann", 32)?, ["ann@digest.test", "help+7@ann.test", "ann@sale.test", "ann.lee@people.test", "ann@robot.test", "ann.y@tie.test", "ann.z@tie.test", "ann@shop.test"], "{when}");
+            Ok(())
+        };
+        check(&p, "nothing indexed yet")?;
+        p.index_all()?;
+        check(&p, "all indexed")?;
+        // Some waiting again, as after a change to them.
+        p.store.db.execute("UPDATE entries SET preview='new' WHERE row_id%2", [])?;
+        assert!(p.store.search_backlog()? > 0);
+        check(&p, "half indexed")?;
+        Ok(())
+    }
+    #[test]
+    fn a_sender_is_bulk_as_soon_as_the_mail_is_stored() -> Result<()> {
+        let mut p = Profile::new(&["a"])?;
+        p.mail(&Mail { a: "a", id: "m1", name: "Ann", from: Some("ann@shop.test"), bits: 1, promotion: false })?;
+        p.person("a", "Ann", "ann@shop.test", 1, false)?;
+        p.index_all()?;
+        assert_eq!(p.names(None, "ann", 6)?, ["ann@shop.test"]);
+        p.mail(&Mail { a: "a", id: "m2", name: "Ann", from: Some("Ann@Shop.test"), bits: 1 | 4, promotion: false })?;
+        assert!(p.names(None, "ann", 6)?.is_empty(), "waiting for the index");
+        p.index_all()?;
+        assert!(p.names(None, "ann", 6)?.is_empty(), "indexed");
+        p.store.db.execute("DELETE FROM entries WHERE id='m2'", [])?;
+        assert_eq!(p.names(None, "ann", 6)?, ["ann@shop.test"]);
+        Ok(())
+    }
 }

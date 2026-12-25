@@ -10,8 +10,11 @@
 
 /// A sign-in that states no expiry counts as fresh this long after it came.
 pub const FRESH_MS: i64 = 15 * 60 * 1000;
-/// One that states an expiry counts until then, never longer than this.
+/// One that states an expiry is offered until then, never longer than this. (It may work for longer:
+/// `expired`.)
 pub const LONGEST_MS: i64 = 60 * 60 * 1000;
+/// The longest stated time that is followed: one that says it works for longer is never expired.
+pub const STATED_MAX_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// How far ahead of the clock a message's date may be and still count (a sender's clock).
 pub const AHEAD_MS: i64 = 5 * 60 * 1000;
 
@@ -116,6 +119,31 @@ pub fn says_link(subject: &str) -> bool {
     LINK_SUBJECTS.iter().any(|w| subj.contains(w))
 }
 
+/// What a subject calls a code. A number in a mail titled "Login problem" isn't one.
+const CODES: &[&str] = &["code", "codes", "passcode", "otp", "one-time password", "one time password"];
+/// Words that say a code is for signing in.
+const CODE_SUBJECTS: &[&str] = &["sign in", "sign-in", "signin", "signing in", "log in", "log-in", "login", "verification", "verify", "one-time", "one time", "otp", "security code", "authentication", "two-factor", "2fa", "device code"];
+/// What someone is asked to sign in for: the mail is about that.
+const FOR_SOMETHING: &[&str] = &["to view", "to see", "to read", "to confirm", "to download", "to pay", "to check", "to review", "to accept", "to complete", "to update", "to reply", "to book", "to change", "to finish"];
+
+/// Whether a mail is there for its sign-in code (`code`) or link and nothing else, so that it can be
+/// put away once that is over. Its subject has to say so. "Your results are ready" with "log in to
+/// view them" is about the results, and a colleague's "I can't log in" about the colleague. One kept
+/// too long costs nothing; one put away unread does.
+pub fn only_signs_in(subject: &str, text: &str, code: bool, stops: Stops) -> bool {
+    let subj = lower(cut(subject, 512));
+    if subj.contains('?') || FOR_SOMETHING.iter().any(|w| has(&subj, w)) || is_security_alert(subject, text) {
+        return false;
+    }
+    if code {
+        let start = lower(cut(text, 600));
+        return CODES.iter().any(|w| has(&subj, w)) && CODE_SUBJECTS.iter().any(|w| has(&subj, w) || has(&start, w));
+    }
+    // One to verify an address mostly works for days, so it has to say when it stops.
+    let verifies = ["verify", "confirm", "secure link"].iter().any(|w| has(&subj, w));
+    says_link(subject) && (matches!(stops, Stops::After(_)) || !verifies)
+}
+
 /// Whether a sign-in that came at date_ms and stops at expires (when it says) still counts at
 /// now_ms: before its expiry and at most an hour old, or under 15 minutes old when it says none.
 pub fn fresh(date_ms: i64, expires: Option<i64>, now_ms: i64) -> bool {
@@ -129,15 +157,26 @@ pub fn fresh(date_ms: i64, expires: Option<i64>, now_ms: i64) -> bool {
     }
 }
 
-/// When it stops counting: its expiry, or 15 minutes after it came; never past an hour.
+/// When it stops being offered: its expiry, or 15 minutes after it came; never past an hour.
 pub fn ends(date_ms: i64, expires: Option<i64>) -> i64 {
     expires.unwrap_or(date_ms + FRESH_MS).min(date_ms + LONGEST_MS)
 }
 
-/// Whether a sign-in that came at `date_ms` (and stops at `expires`, if stated) has expired by
-/// `now_ms`. Future-dated messages (ahead of `now_ms`) are never considered expired.
-pub fn expired(date_ms: i64, expires: Option<i64>, now_ms: i64) -> bool {
-    now_ms >= ends(date_ms, expires) && !fresh(date_ms, expires, now_ms)
+/// Whether a sign-in that came at `date_ms` has surely stopped working by `now_ms`: the time it says
+/// has passed, or 15 minutes when it says none. Never while what it says can't be read for certain,
+/// nor when that is over a week: one that is kept too long costs nothing, one put away while it
+/// works does.
+pub fn expired(date_ms: i64, stops: Stops, now_ms: i64) -> bool {
+    expires_at(date_ms, stops).is_some_and(|at| now_ms >= at)
+}
+
+/// When `expired` starts being true; None: never.
+pub fn expires_at(date_ms: i64, stops: Stops) -> Option<i64> {
+    match stops {
+        Stops::Unsaid => Some(date_ms.saturating_add(FRESH_MS)),
+        Stops::After(ms) => (ms <= STATED_MAX_MS).then(|| date_ms.saturating_add(ms)),
+        Stops::Unclear => None,
+    }
 }
 
 /// Whether the subject or start of text reads like a security alert, password-change notice, or
@@ -148,45 +187,245 @@ pub fn is_security_alert(subject: &str, text: &str) -> bool {
     SECURITY_ALERTS.iter().any(|p| has(&subj, p) || has(&start, p))
 }
 
-/// How long "expires in 15 minutes", "valid for 10 min" or "expires in an hour" says, in ms.
-pub fn lasts(text: &str) -> Option<i64> {
-    let low = lower(cut(text, TEXT_MAX));
-    for lead in ["expire", "valid for", "good for", "only work for", "works for"] {
-        let mut from = 0;
-        while let Some(at) = low[from..].find(lead) {
-            let at = from + at;
-            if let Some(ms) = duration(cut(&low[at..], 48)) {
-                return Some(ms);
-            }
-            from = at + lead.len();
-        }
-    }
-    None
+/// What a sign-in mail says of when it stops working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stops {
+    /// Nothing.
+    Unsaid,
+    /// This long after it came, in ms: the longest, where it says more than one (a code for 10
+    /// minutes, a link for a day).
+    After(i64),
+    /// Something that can't be read for certain ("expires tomorrow at 9 AM"), or there is more of the
+    /// mail than was read.
+    Unclear,
 }
 
-fn duration(w: &str) -> Option<i64> {
-    let words: Vec<&str> = w.split(|c: char| c.is_whitespace() || c == ',' || c == '.').filter(|s| !s.is_empty()).collect();
-    for (i, word) in words.iter().enumerate() {
-        let n: Option<i64> = match *word {
-            "an" | "one" | "a" => Some(1),
-            "two" => Some(2),
-            "five" => Some(5),
-            "ten" => Some(10),
-            "fifteen" => Some(15),
-            "twenty" => Some(20),
-            "thirty" => Some(30),
-            other => other.parse().ok().filter(|n: &i64| (1..=1440).contains(n)),
-        };
-        let Some(n) = n else { continue };
-        let unit = words.get(i + 1).copied().unwrap_or("");
-        if unit.starts_with("min") {
-            return Some(n * 60_000);
-        }
-        if unit.starts_with("hour") || unit == "hr" || unit == "hrs" {
-            return Some(n * 3_600_000);
+impl Stops {
+    /// What two parts of one mail say (its text and its HTML): the longer.
+    pub fn or_longer(self, other: Stops) -> Stops {
+        match (self, other) {
+            (Stops::Unclear, _) | (_, Stops::Unclear) => Stops::Unclear,
+            (Stops::After(a), Stops::After(b)) => Stops::After(a.max(b)),
+            (Stops::Unsaid, x) | (x, Stops::Unsaid) => x,
         }
     }
-    None
+}
+
+/// The times a mail says, read once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Life {
+    pub stops: Stops,
+    /// The one time it says, in ms, which may be told as its expiry; None when it says none, more
+    /// than one, or one that can't be read.
+    pub told: Option<i64>,
+}
+
+/// How long "expires in 15 minutes", "valid for 10 min" or "good for 3 days" says, in ms: the one
+/// time it says. None when it says none, more than one, or one that can't be read.
+pub fn lasts(text: &str) -> Option<i64> {
+    life(text).told
+}
+
+/// A word of a text, lower case, and the sentence it's in.
+type Word<'a> = (&'a str, usize);
+
+/// The words of `low`: letters and digits, with the number and the unit of "24h" or "24小时" apart. A sentence
+/// ends at its mark or an empty line (a line can end in the middle of one).
+fn words(low: &str) -> Vec<Word<'_>> {
+    let mut out: Vec<Word<'_>> = Vec::new();
+    let mut sentence = 0;
+    let mut start = None;
+    let mut chars = low.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        if c.is_alphanumeric() {
+            let from = *start.get_or_insert(i);
+            let end = i + c.len_utf8();
+            let digits = low[from..end].bytes().all(|b| b.is_ascii_digit());
+            if next.is_none_or(|n| !n.is_alphanumeric() || (digits && n.is_alphabetic()) || (!c.is_ascii() && n.is_ascii_digit())) {
+                out.push((&low[from..end], sentence));
+                start = None;
+            }
+        } else if (matches!(c, '.' | '!' | '?') && next.is_none_or(char::is_whitespace)) || (c == '\n' && next == Some('\n')) {
+            sentence += 1;
+        }
+    }
+    out
+}
+
+/// A number written out, below twenty or a ten.
+fn number(word: &str) -> Option<i64> {
+    const SMALL: [&str; 20] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+    ];
+    if matches!(word, "a" | "an" | "ein" | "eine" | "einen" | "einer" | "un" | "une" | "una" | "uma" | "een" | "en" | "ett") {
+        return Some(1);
+    }
+    word.parse().ok().or_else(|| SMALL.iter().position(|w| *w == word).map(|n| n as i64)).or_else(|| ten(word)).filter(|n| (1..=10_000).contains(n))
+}
+
+fn ten(word: &str) -> Option<i64> {
+    ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"].iter().position(|w| *w == word).map(|n| (n as i64 + 2) * 10)
+}
+
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+
+/// A unit of time, in ms.
+fn unit(word: &str) -> Option<i64> {
+    Some(match word {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
+        "min" | "mins" | "minute" | "minutes" => MINUTE,
+        "h" | "hr" | "hrs" | "hour" | "hours" => HOUR,
+        "day" | "days" => DAY,
+        "week" | "weeks" => 7 * DAY,
+        "month" | "months" => 28 * DAY,
+        "year" | "years" => 365 * DAY,
+        _ => return None,
+    })
+}
+
+/// The same in other languages, for knowing that a mail says a time, not which: "à 21 heures" is nine
+/// in the evening.
+fn foreign_unit(word: &str) -> Option<i64> {
+    const UNITS: &[(i64, &[&str])] = &[
+        (MINUTE, &["minuten", "minuto", "minutos", "minuti", "minuter", "minutter", "minut", "minuty", "минут", "минуты", "dakika"]),
+        (
+            HOUR,
+            &[
+                "stunde", "stunden", "std", "uhr", "hora", "horas", "heure", "heures", "ora", "ore", "uur", "uren", "timme", "timmar", "timer", "timen", "godzina", "godziny", "godzin", "час", "часа", "часов", "saat",
+            ],
+        ),
+        (
+            DAY,
+            &["tag", "tage", "tagen", "día", "días", "dia", "dias", "jour", "jours", "giorno", "giorni", "dag", "dagen", "dagar", "dage", "dager", "dzień", "dni", "день", "дня", "дней", "gün"],
+        ),
+        (7 * DAY, &["weken", "woche", "wochen", "semana", "semanas", "semaine", "semaines", "settimana", "settimane", "vecka", "veckor", "uge", "uger"]),
+    ];
+    // Written without a space after them.
+    const STARTS: &[(i64, &[&str])] = &[(MINUTE, &["分", "분"]), (HOUR, &["小时", "小時", "時間", "시간"]), (DAY, &["天", "日", "일"])];
+    let of = |units: &[(i64, &[&str])], is: &dyn Fn(&str) -> bool| units.iter().find(|(_, names)| names.iter().any(|n| is(n))).map(|(ms, _)| *ms);
+    of(UNITS, &|n| n == word).or_else(|| of(STARTS, &|n| word.starts_with(n)))
+}
+
+/// The length of time that starts at word `i` ("10 minutes", "an hour", "twenty four hours", "1 hour
+/// and 30 minutes") and how many words it takes; None for the length when one is there but may mean
+/// another ("2 1/2 hours").
+fn length(w: &[Word<'_>], i: usize) -> Option<(Option<i64>, usize)> {
+    let one = |i: usize| -> Option<(i64, usize)> {
+        let at = |i: usize| w.get(i).map(|w| w.0);
+        let n = number(at(i)?)?;
+        // "Twenty four", "forty-eight".
+        if let Some(more) = ten(at(i)?).and_then(|_| number(at(i + 1)?)).filter(|m| *m < 10)
+            && let Some(u) = at(i + 2).and_then(unit)
+        {
+            return Some(((n + more) * u, 3));
+        }
+        Some((n * unit(at(i + 1)?)?, 2))
+    };
+    let (mut ms, mut used) = one(i)?;
+    let and = usize::from(w.get(i + used).is_some_and(|w| w.0 == "and"));
+    let rest = i + used + and;
+    if w.get(rest).is_some_and(|w| w.0 == "a") && w.get(rest + 1).is_some_and(|w| w.0 == "half") {
+        return Some((None, used));
+    }
+    if let Some((more, n)) = one(rest).filter(|(more, _)| *more < ms) {
+        ms += more;
+        used += and + n;
+    }
+    // "2 1/2 hours", "1.5 hours": what comes before is part of the number.
+    let part = i > 0 && w[i - 1].1 == w[i].1 && w[i - 1].0.len() <= 2 && w[i - 1].0.bytes().all(|b| b.is_ascii_digit());
+    Some((Some(ms).filter(|_| !part), used))
+}
+
+/// Whether word `i` starts a mail's saying how long it works.
+fn says_how_long(w: &[Word<'_>], i: usize) -> bool {
+    let word = w[i].0;
+    if word.starts_with("expir") {
+        // "If it has expired, ask for another" says nothing of when.
+        return word != "expired";
+    }
+    let soon = |of: &[&str]| w[i + 1..].iter().take(4).any(|x| x.1 == w[i].1 && of.contains(&x.0));
+    match word {
+        "valid" | "good" | "active" | "usable" | "work" | "works" | "last" | "lasts" => soon(&["for", "until", "till", "through", "within"]),
+        "use" | "used" | "enter" | "click" => soon(&["within"]),
+        _ => false,
+    }
+}
+
+/// Whether word `i` puts a time where only a calendar could read it; `lead`: where the sentence
+/// starts saying how long ("Hi April, your code expires in 10 minutes" says a name).
+fn on_a_calendar(w: &[Word<'_>], i: usize, lead: usize) -> bool {
+    const NAMES: &[&str] = &["jan", "april", "june", "august"];
+    const WORDS: &[&str] = &[
+        "today", "tonight", "tomorrow", "midnight", "noon", "morning", "afternoon", "evening", "utc", "gmt", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january", "february",
+        "march", "july", "september", "october", "november", "december", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    ];
+    let word = w[i].0;
+    // (Not the "am" of "I am".)
+    let hour = matches!(word, "am" | "pm") && i > 0 && w[i - 1].0.bytes().all(|b| b.is_ascii_digit());
+    hour || WORDS.contains(&word) || (i > lead && NAMES.contains(&word))
+}
+
+/// Whether a text (lower case) says that what it brings goes on working, or is to be kept.
+fn says_it_lasts(low: &str) -> bool {
+    const LASTS: &[&str] = &[
+        "never expire", "not expire", "n't expire", "n\u{2019}t expire", "no expir", "without expir", "keep this email", "keep this e-mail", "keep this mail", "keep this message", "every time you", "each time you",
+        "whenever you sign", "whenever you log",
+    ];
+    // (A plain mail breaks its lines anywhere: "it will not\nexpire".)
+    let low = low.split_whitespace().collect::<Vec<_>>().join(" ");
+    LASTS.iter().any(|w| low.contains(w))
+}
+
+/// What a sign-in mail's text says of when it stops working. A time said anywhere counts: one that
+/// goes past the expiry it states may be another way in ("the link below works for 24 hours").
+pub fn life(text: &str) -> Life {
+    let low = cut(text, TEXT_MAX).to_lowercase();
+    let w = words(&low);
+    let mut said: Vec<i64> = Vec::new();
+    let mut loose = 0;
+    let mut unclear = says_it_lasts(&low);
+    let mut from = 0;
+    while from < w.len() {
+        let end = w[from..].iter().position(|x| x.1 != w[from].1).map_or(w.len(), |n| from + n);
+        let lead = (from..end).find(|&i| says_how_long(&w, i));
+        let mut read = false;
+        let mut i = from;
+        while i < end {
+            let other = || Some(number(w[i].0)? * foreign_unit(w.get(i + 1)?.0)?);
+            let Some((ms, used)) = length(&w, i) else {
+                loose = loose.max(other().unwrap_or(0));
+                i += 1;
+                continue;
+            };
+            match (ms, lead) {
+                (Some(ms), Some(_)) => said.push(ms),
+                (Some(ms), None) => loose = loose.max(ms),
+                (None, _) => unclear = true,
+            }
+            read = true;
+            i += used;
+        }
+        if let Some(lead) = lead {
+            // "Expires 12/26", "valid until 9:00": a number that is no length of time.
+            let number = |x: &Word<'_>| x.0.len() <= 4 && x.0.bytes().all(|b| b.is_ascii_digit());
+            unclear |= (from..end).any(|i| on_a_calendar(&w, i, lead)) || (!read && w[lead..end].iter().any(number));
+        }
+        from = end;
+    }
+    let longest = said.iter().copied().max();
+    let stops = match longest {
+        // (A text that goes on past what's read may say more.)
+        _ if unclear || text.len() >= TEXT_MAX => Stops::Unclear,
+        Some(ms) if loose > ms => Stops::Unclear,
+        Some(ms) => Stops::After(ms),
+        None if loose > FRESH_MS => Stops::Unclear,
+        None => Stops::Unsaid,
+    };
+    let told = longest.filter(|ms| !unclear && said.iter().all(|x| x == ms));
+    Life { stops, told }
 }
 
 /// The part of a domain someone registers: "mail.paypal.co.uk" -> "paypal.co.uk", lower case.
@@ -375,6 +614,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_goes_on_working_never_runs_out() {
+        for text in [
+            "Your login code is 482913. It doesn't expire, so keep this email.",
+            "Your login code is 482913. It doesn\u{2019}t expire.",
+            "Your code is 482913. This code never expires.",
+            "Your code is 482913. The code will not expire.",
+            "Your code is 482913. Use it every time you sign in.",
+            "Your code is 482913. This code will not\r\nexpire. Please keep this\n  email.",
+        ] {
+            assert_eq!(life(text).stops, Stops::Unclear, "{text}");
+        }
+        assert_eq!(life("Your code is 482913. It expires in 10 minutes. Do not share it.").stops, Stops::After(600_000));
+        assert_eq!(life("Your code is 482913. If it has expired, ask for another.").stops, Stops::Unsaid);
+    }
+
+    #[test]
+    fn only_a_subject_that_says_so_makes_it_sign_in_mail() {
+        let ok = |s: &str, t: &str, code: bool, stops: Stops| only_signs_in(s, t, code, stops);
+        for (s, t) in [
+            ("Your verification code is 482913", "Enter 482913 to sign in."),
+            ("Your Lumen sign-in code", "Your sign-in code is 482913."),
+            ("482913 is your Harbor code", "Enter 482913 to log in."),
+            ("Your one-time passcode", "It is 482913."),
+        ] {
+            assert!(ok(s, t, true, Stops::Unsaid), "{s}");
+        }
+        for (s, t) in [
+            ("Planning on Friday", "Meeting ID: 881 2245 9012 Passcode: 482913"),
+            ("Shared calendar", "The login is ana and the passcode is 482913."),
+            ("Your stay from Friday", "The passcode for the front door is 482913."),
+            ("Code for the front door", "It is 482913."),
+            ("Security alert", "The verification code 482913 was used on a new device."),
+            ("Is this verification code from you?", "482913"),
+            ("Login problem", "I get \"wrong code\" when I log in, code 482913 again."),
+            ("Authentication test failed in run 482913", "Run 482913 failed: login_test."),
+            ("Verification of your passport on Monday", "Your number is 482913."),
+            ("Two-factor authentication from January 15", "Questions? Call 482913."),
+        ] {
+            assert!(!ok(s, t, true, Stops::Unsaid), "{s}");
+        }
+        assert!(ok("Sign in to Harbor", "Use this link to sign in.", false, Stops::Unsaid));
+        assert!(ok("Your magic link", "Use it to sign in.", false, Stops::Unsaid));
+        assert!(ok("Verify your email", "The link works for a day.", false, Stops::After(24 * 3_600_000)));
+        for s in ["Verify your email", "Log in to view your results", "Sign in to read your message", "How do I sign in to the wiki?", "Login for the choir page", "Sign-in sheet for Saturday", "New lab results are ready", "Your payslip for December", "Welcome to Harbor"] {
+            assert!(!ok(s, "Log in here.", false, Stops::Unsaid), "{s}");
+        }
+        assert!(!ok("Your payslip for December", "Log in to download it. The link expires in 3 days.", false, Stops::After(3 * 86_400_000)));
+    }
+
+    #[test]
     fn detects_signin_codes_and_ignores_ordinary_mail() {
         assert!(looks_like_signin_code("Your verification code is 482910", "Use this code to sign in."));
         assert!(looks_like_signin_code("Sign in to Harbor", "Your one-time code: 123-456"));
@@ -383,31 +672,118 @@ mod tests {
         assert!(!looks_like_signin_code("Meeting notes 2026", "Let's chat at 3pm."));
     }
 
+    const MIN: i64 = MINUTE;
+
     #[test]
-    fn expired_respects_default_stated_and_cap_and_ignores_future() {
+    fn a_sign_in_is_expired_once_the_time_it_says_has_passed_and_not_before() {
         let t0 = 1_700_000_000_000_i64;
-        // Default 15m expiry when none stated
-        assert!(!expired(t0, None, t0 - 10 * 60_000), "future-dated mail is never expired");
-        assert!(!expired(t0, None, t0 + FRESH_MS - 1));
-        assert!(expired(t0, None, t0 + FRESH_MS));
+        let until = |stops: Stops, ms: i64| !expired(t0, stops, t0 + ms - 1) && expired(t0, stops, t0 + ms);
+        assert!(until(Stops::Unsaid, FRESH_MS), "15 minutes when it says nothing");
+        assert!(!expired(t0, Stops::Unsaid, t0 - 10 * MIN), "one from ahead of the clock isn't");
+        for ms in [10 * MIN, 30 * MIN, 2 * HOUR, DAY, 3 * DAY, STATED_MAX_MS] {
+            assert!(until(Stops::After(ms), ms), "{ms}");
+        }
+        for never in [Stops::After(STATED_MAX_MS + 1), Stops::Unclear] {
+            assert!(!expired(t0, never, t0 + 365 * DAY), "{never:?}");
+        }
+        // It's offered for an hour at most, however long it works.
+        assert_eq!(ends(t0, Some(t0 + 30 * MIN)), t0 + 30 * MIN);
+        assert_eq!(ends(t0, Some(t0 + DAY)), t0 + LONGEST_MS);
+    }
 
-        // Shorter stated expiry (10m)
-        let exp10 = Some(t0 + 10 * 60_000);
-        assert_eq!(ends(t0, exp10), t0 + 10 * 60_000);
-        assert!(!expired(t0, exp10, t0 + 9 * 60_000));
-        assert!(expired(t0, exp10, t0 + 10 * 60_000));
+    #[test]
+    fn the_time_a_mail_says_is_read_or_known_not_to_be() {
+        use Stops::{After, Unclear, Unsaid};
+        for (text, stops, told) in [
+            // One time, which may be told.
+            ("Your code is 482913. It expires in 10 minutes.", After(10 * MIN), Some(10 * MIN)),
+            ("This link expires in\n15 minutes. Harbor", After(15 * MIN), Some(15 * MIN)),
+            ("Valid for 24 hours.", After(DAY), Some(DAY)),
+            ("Your 24-hour link: it is valid for 24 hours", After(DAY), Some(DAY)),
+            ("The link stays valid for the next 48h", After(2 * DAY), Some(2 * DAY)),
+            ("Good for 3 days.", After(3 * DAY), Some(3 * DAY)),
+            ("It expires in an hour.", After(HOUR), Some(HOUR)),
+            ("It expires in 1 hour and 30 minutes.", After(90 * MIN), Some(90 * MIN)),
+            ("It is good for twenty-four hours.", After(DAY), Some(DAY)),
+            ("It is good for forty eight hours.", After(2 * DAY), Some(2 * DAY)),
+            ("Use this code within 30 minutes.", After(30 * MIN), Some(30 * MIN)),
+            ("Expires in 60 seconds. If it has expired, ask for a new one.", After(MIN), Some(MIN)),
+            ("The code 4829 expires in 10 minutes.", After(10 * MIN), Some(10 * MIN)),
+            ("Good for 30 days.", After(30 * DAY), Some(30 * DAY)),
+            ("Hi April, I am sending a code. April, it expires in 10 minutes.", After(10 * MIN), Some(10 * MIN)),
+            // More than one: the longest, and neither is told as the expiry.
+            ("The code expires in 10 minutes. The link is valid for 24 hours.", After(DAY), None),
+            ("The link is good for 3 days, the code expires in 10 minutes.", After(3 * DAY), None),
+            // One that only a calendar could read, or that may mean another.
+            ("The link expires tomorrow at 9 AM.", Unclear, None),
+            ("Tomorrow at 9am this link expires.", Unclear, None),
+            ("It expires on December 26.", Unclear, None),
+            ("It expires April 3.", Unclear, None),
+            ("Valid until 12/26/2026", Unclear, None),
+            ("This code is valid until 21:30.", Unclear, None),
+            ("Expires in 24 hours (tomorrow at 9 AM).", Unclear, None),
+            ("The code expires in 10 minutes. The link expires on Friday.", Unclear, None),
+            ("Expires in 2 1/2 hours.", Unclear, None),
+            ("Expires in an hour and a half.", Unclear, None),
+            // A time past the stated one, or past the 15 minutes, may be the sign-in's own.
+            ("You have 24 hours to sign in with this link.", Unclear, None),
+            ("The code expires in 10 minutes. You can also open the link for 2 days.", Unclear, Some(10 * MIN)),
+            // Other languages: known to say something.
+            ("Ihr Login-Code: 123456. Er ist 24 Stunden gültig.", Unclear, None),
+            ("Der Link ist eine Stunde gültig.", Unclear, None),
+            ("Este enlace expira en 24 horas.", Unclear, None),
+            ("Le lien expire à 21 heures.", Unclear, None),
+            ("Ce code est valable 3 jours.", Unclear, None),
+            ("Код действителен 24 ЧАСА.", Unclear, None),
+            ("验证码24小时内有效", Unclear, None),
+            ("このリンクは3日間有効です", Unclear, None),
+            ("Der Code ist 10 Minuten gültig.", Unsaid, None),
+            ("验证码10分钟内有效", Unsaid, None),
+            // Nothing of when.
+            ("Enter 123456 to sign in.", Unsaid, None),
+            ("This code will expire soon.", Unsaid, None),
+            ("If your code has expired, ask for a new one.", Unsaid, None),
+            ("It takes 2 minutes. Good to see you.", Unsaid, None),
+            ("Someone is signing in. Code: W3K9-QT2F.", Unsaid, None),
+            ("", Unsaid, None),
+        ] {
+            assert_eq!(life(text), Life { stops, told }, "{text:?}");
+        }
+    }
 
-        // Longer stated expiry (30m, below 60m cap)
-        let exp30 = Some(t0 + 30 * 60_000);
-        assert_eq!(ends(t0, exp30), t0 + 30 * 60_000);
-        assert!(!expired(t0, exp30, t0 + 20 * 60_000));
-        assert!(expired(t0, exp30, t0 + 30 * 60_000));
+    #[test]
+    fn what_was_not_read_may_say_more() {
+        let long = format!("Your code is 482913. It expires in 10 minutes. {}", "x ".repeat(TEXT_MAX));
+        assert_eq!(life(&long), Life { stops: Stops::Unclear, told: Some(10 * MIN) });
+        for (a, b, both) in [
+            (Stops::Unsaid, Stops::After(DAY), Stops::After(DAY)),
+            (Stops::After(10 * MIN), Stops::After(DAY), Stops::After(DAY)),
+            (Stops::After(DAY), Stops::Unclear, Stops::Unclear),
+            (Stops::Unsaid, Stops::Unsaid, Stops::Unsaid),
+        ] {
+            assert_eq!((a.or_longer(b), b.or_longer(a)), (both, both));
+        }
+    }
 
-        // Very long stated expiry (2h) is capped at LONGEST_MS (60m)
-        let exp2h = Some(t0 + 120 * 60_000);
-        assert_eq!(ends(t0, exp2h), t0 + LONGEST_MS);
-        assert!(!expired(t0, exp2h, t0 + 59 * 60_000));
-        assert!(expired(t0, exp2h, t0 + LONGEST_MS));
+    #[test]
+    fn any_text_can_be_read() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let parts = ["expires", "valid for", "24", "h", " ", "\n\n", ". ", "é", "微", "👋", "and", "a", "half", "twenty", "four", "99999999999999999999", "hours", "/", "9 am", "within", "\u{0}"];
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..9 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push_str(parts[(seed % parts.len() as u64) as usize]);
+                text.push_str(if seed & 256 == 0 { " " } else { "" });
+            }
+            let l = life(&text);
+            assert!(l.told.is_none_or(|ms| ms > 0 && l.stops != Stops::Unsaid), "{text:?}");
+        }
+        let t = std::time::Instant::now();
+        let _ = life(&"expires in 9 hours and ".repeat(20_000));
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

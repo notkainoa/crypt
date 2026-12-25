@@ -36,11 +36,8 @@ impl Worker {
             })
             .unwrap_or_default();
         let selected = self.store.select_from(account, from, &addressed)?;
-        let offset = origin
-            .as_ref()
-            .and_then(|o| o.date_ms)
-            .map_or(0, |at| inbox_core::LocalClock::system(at).offset_s);
-        let mut d = inbox_mail::make_draft_at(account, &owners, mode, origin, offset)
+        let clock = inbox_core::LocalClock::now();
+        let mut d = inbox_mail::make_draft_dated(account, &owners, mode, origin, |t| clock.mail_date(t))
             .ok_or(Fault::Invalid)?;
         d.id = id.to_owned();
         d.from = Some(selected.address);
@@ -57,9 +54,10 @@ impl Worker {
         revision: i64,
         mut fields: DraftFields,
         quote: String,
+        went: bool,
     ) -> Result<Draft> {
         uuid::Uuid::parse_str(id).map_err(|_| Fault::Invalid)?;
-        if revision < 1 || !inbox_mail::fields_fit(&fields) || quote.len() > 2 * 1024 * 1024 {
+        if revision < 1 || !inbox_mail::fields_fit(&fields) || quote.len() > inbox_mail::BODY_MOST {
             return Err(Fault::Invalid);
         }
         // Gone out already: the answer is where it is, never the draft brought back as unsent
@@ -67,9 +65,16 @@ impl Worker {
         // words written only here are kept as a new draft.
         if self.store.draft_gone_out(id)? {
             self.draft_notify(id, account, DraftServer::SentElsewhere);
-            let mut d = self.carried_origin(account, mode, parent, from, id)?;
+            let mut d = match self.carried_origin(account, mode, parent, from, id) {
+                Ok(d) => d,
+                Err(_) => self.carried_origin(account, ComposeMode::New, None, None, id)?,
+            };
             d.set_parts(fields, quote);
             d.revision = revision;
+            // Named, with its files, only if all of these words are in it: else they are nowhere but here.
+            if let Some((sent, files)) = self.store.went_whole(id, &d)? {
+                (d.other_version, d.attachments) = (Some(sent), files);
+            }
             d.server = DraftServer::SentElsewhere;
             return Ok(d);
         }
@@ -77,7 +82,11 @@ impl Worker {
             Some(d) if d.account != account || d.mode != mode => return Err(Fault::Stale),
             Some(d) if d.revision > revision => return Ok(d),
             Some(d) => d,
-            None => self.carried_origin(account, mode, parent, from, id)?,
+            None => {
+                let d = self.carried_origin(account, mode, parent, from, id)?;
+                self.draft_anew(id)?;
+                d
+            }
         };
         if let Some(addr) = from {
             d.from = Some(self.store.select_from(account, Some(addr), &[])?.address);
@@ -88,10 +97,15 @@ impl Worker {
             return Err(Fault::Invalid);
         }
         d.revision = revision;
+        // What a server knew of it isn't lost with the move to another: Send goes on asking.
+        if went && d.went.is_none() {
+            d.went = Some(String::new());
+        }
         let stored = self.store.put_carried_draft(&d)?;
         self.changed(vec![account.into()], vec![], true, false, false, false)?;
         Ok(stored)
     }
+    #[allow(clippy::too_many_arguments, reason = "the command's fields")]
     pub(super) fn begin_draft_as(
         &mut self,
         request: u64,
@@ -100,6 +114,7 @@ impl Worker {
         mode: ComposeMode,
         parent: Option<&str>,
         from: Option<&str>,
+        went: bool,
     ) -> Result<()> {
         uuid::Uuid::parse_str(id).map_err(|_| Fault::Invalid)?;
         let draft = if self.store.draft_gone_out(id)? {
@@ -114,11 +129,12 @@ impl Worker {
             d
         } else {
             if let Some(p) = parent
-                && !self.store.has_compose_headers(account, p)?
+                && !self.store.knows_headers(account, p)?
             {
                 return Err(Fault::Stale);
             }
-            let d = self.carried_origin(account, mode, parent, from, id)?;
+            let mut d = self.carried_origin(account, mode, parent, from, id)?;
+            d.went = went.then(String::new);
             self.store.save_new_draft(&d)?;
             if let (ComposeMode::Forward, Some(parent)) = (mode, parent) {
                 self.forward_files(d, account, parent)?

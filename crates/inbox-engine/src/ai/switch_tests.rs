@@ -437,3 +437,56 @@ fn refused_mail_in_trash_or_out_of_range_goes_to_no_other_model() {
         assert_eq!((provider.turned_away(), provider.sorted()), (1, usize::from(!narrower)), "a smaller range: {narrower}");
     }
 }
+
+/// A server that takes every question and never answers. How often it was asked.
+fn silent() -> (String, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = format!("http://{}", listener.local_addr().expect("an address"));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        let mut open = vec![];
+        for socket in listener.incoming().flatten() {
+            count.fetch_add(1, Ordering::SeqCst);
+            open.push(socket);
+        }
+    });
+    (address, asked)
+}
+
+/// The old provider's time-out comes after the switch: the new one still has its own three tries before
+/// the AI rests. Another address ends the rest, and gets the mail that had no answer, once.
+#[test]
+fn an_old_time_out_is_not_the_new_providers_and_a_change_ends_the_rest() {
+    // This program once more, with time going faster in it: 2 seconds for a batch, not 90.
+    const PACE: &str = "INBOX_TEST_TRIAGE_TIMEOUT_MS";
+    if std::env::var_os(PACE).is_none() {
+        let name = "ai::switch_tests::an_old_time_out_is_not_the_new_providers_and_a_change_ends_the_rest";
+        let done = std::process::Command::new(std::env::current_exe().expect("this program")).args(["--exact", name, "--nocapture"]).env(PACE, "2000").status().expect("run");
+        assert!(done.success());
+        return;
+    }
+    let ((first, asked_first), (second, asked_second)) = (silent(), silent());
+    let mut app = App::start("rest", &first);
+    let began = Instant::now();
+    while asked_first.load(Ordering::SeqCst) == 0 {
+        assert!(began.elapsed() < Duration::from_secs(30), "never asked");
+        app.ask(Command::TriageStatus);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.set(AiConfigPatch { custom_base_url: Some(second), ..AiConfigPatch::default() });
+    app.settled();
+    assert_eq!((asked_first.load(Ordering::SeqCst), asked_second.load(Ordering::SeqCst)), (1, 3));
+    let resting = |app: &mut App| {
+        let Answer::TriageStatus(status) = app.ask(Command::TriageStatus) else { panic!("no status") };
+        status.reason.as_deref() == Some("timeout")
+    };
+    assert!(resting(&mut app), "three in a row: it rests");
+
+    let third = Provider::start("", GONE);
+    app.set(address(&third));
+    app.settled();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!resting(&mut app));
+    assert_eq!((asked_second.load(Ordering::SeqCst), third.sorted(), third.turned_away()), (3, 1, 0));
+}

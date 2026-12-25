@@ -5,9 +5,15 @@ impl Worker {
     pub(super) fn continue_draft(&mut self, a: &str, entry: &str) -> Result<Draft> {
         self.require_mail_writes(a)?;
         if let Some(id) = self.store.continuation(a, entry)? {
+            self.fetch_failed(Some(&id));
             return Ok(self.store.draft(&id)?);
         }
         let p = self.store.provider_draft(a, entry)?;
+        // More files than a draft here can hold: opened as its conversation, for the next save would
+        // put one without the rest in its place.
+        if self.store.part_facts(a, entry)?.iter().filter(|(_, f)| !f.inline).count() > inbox_store::blobs::FILES_PER_DRAFT {
+            return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Limit, "tooManyAttachments")));
+        }
         let owners = self.store.own_addresses(a)?;
         let mut d = inbox_mail::make_draft(a, &owners, ComposeMode::New, None).ok_or(Fault::Invalid)?;
         d.fields = p.fields;
@@ -39,6 +45,9 @@ impl Worker {
     /// Start a cleanup round; with `id`, answer it when the round ends. False when there is
     /// nothing due or a round is already running.
     pub(super) fn clean_drafts_for(&mut self, a: &str, id: Option<u64>) -> Result<bool> {
+        if id.is_none() && !self.clean_held.get(a).is_none_or(outgoing::Held::ready) {
+            return Ok(false);
+        }
         if self.cleaning.contains(a) || self.down.contains(a) || self.require_mail_writes(a).is_err() {
             return Ok(false);
         }
@@ -71,6 +80,14 @@ impl Worker {
     }
     pub(super) fn finish_draft_cleanup(&mut self, a: String, id: Option<u64>, result: Result<Vec<String>>) {
         self.cleaning.remove(&a);
+        // A removal that fails (offline, a server that can't) waits longer each time.
+        match &result {
+            Ok(_) => { self.clean_held.remove(&a); }
+            Err(f) => {
+                let poll = self.poll;
+                self.clean_held.entry(a.clone()).or_default().failed(poll, *f);
+            }
+        }
         let n = match result {
             Ok(done) => Ok(done.iter().filter(|e| self.store.finish_draft_cleanup(&a, e).is_ok()).count()),
             Err(f) => Err(f),

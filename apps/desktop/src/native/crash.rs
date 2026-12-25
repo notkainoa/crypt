@@ -27,7 +27,7 @@ pub fn install(version: String) {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed").to_owned();
         let place = info.location().map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
-        let caught = crate::mail::shield::catching() || inbox_html_rune::catching();
+        let caught = crate::mail::shield::catching() || inbox_html_rune::catching() || drawing(&name);
         let what = info.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".to_owned());
         // Caught one message at a time by the reader (mail::shield): written down, and the app
         // goes on, so no alert, and the report's first failure stays a real one.
@@ -37,8 +37,10 @@ pub fn install(version: String) {
             return;
         }
         let (path, first) = write(&version, &name, &place, &what);
-        // The message being written, as last typed, for the next launch to put back.
-        let kept = !first || super::session::write_unsaved();
+        // The message being written, as last typed, for the next launch to put back: only where the app
+        // goes, and whatever failed before. The app outlives a failure on any other thread, and a copy
+        // written then came back over what was written later.
+        let kept = name != "main" || super::session::write_unsaved();
         previous(info);
         // One alert, for the failure that started it, and only where AppKit can show one.
         static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -56,6 +58,12 @@ pub fn install(version: String) {
             }
         }
     }));
+}
+
+/// The threads that draw formatted mail: they catch every failure themselves (inbox-html's worker),
+/// one mail stays plain, and the app goes on.
+fn drawing(thread: &str) -> bool {
+    thread.starts_with("inbox-html-")
 }
 
 /// The alert's Report an Issue…: a new GitHub issue in the browser with what can be known as the

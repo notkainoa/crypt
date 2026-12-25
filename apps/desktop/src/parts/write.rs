@@ -89,7 +89,7 @@ pub fn line<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
         let act = match problem {
             inbox_api::WriteProblem::Off => Some(button::<S>(k, "compose-write-connect", w::WRITE_CONNECT, Event::OpenSettingsAt("opencode-row"))),
             inbox_api::WriteProblem::Away | inbox_api::WriteProblem::Empty => Some(button::<S>(k, "compose-write-again", w::TRY_AGAIN, Event::Write(Act::Again))),
-            inbox_api::WriteProblem::Limit => None,
+            inbox_api::WriteProblem::Limit | inbox_api::WriteProblem::AccountOff => None,
         };
         out = out.child(row().key("compose-write-problem").w_full().gap(8.0).center_y().child(text(words.clone()).font(ty::UI).color(k.c.danger.fg).role("alert").label(words).wrap().shrink()).children(act));
     }

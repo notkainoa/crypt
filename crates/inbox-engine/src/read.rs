@@ -30,6 +30,8 @@ pub(super) struct Meta {
     pub body: RwLock<HashMap<(Key, String), ContentState>>,
     pub repairing: RwLock<std::collections::BTreeSet<String>>,
     pub trouble: RwLock<BTreeMap<String, Trouble>>,
+    /// The folders each account's server wouldn't open, and for how many rounds in a row.
+    pub refused: RwLock<BTreeMap<String, BTreeMap<String, u8>>>,
     /// The repair count can be reused for five seconds. Inventory uses the committed tally.
     pub counts: RwLock<BTreeMap<String, (usize, std::time::Instant)>>,
     /// Per account: (UTC ms, messages here) seen while the directory was read, the last five
@@ -125,6 +127,50 @@ fn history_activity(sync: &SyncState, trouble: Option<Trouble>, paused: Option<&
     });
     activity
 }
+impl Meta {
+    /// A round asked for a folder: whether the server refused to open it.
+    pub(super) fn folder_asked(&self, a: &str, folder: &str, refused: bool) {
+        let mut all = self.refused.write().unwrap_or_else(|p| p.into_inner());
+        if refused {
+            let rounds = all.entry(a.to_owned()).or_default().entry(folder.to_owned()).or_default();
+            *rounds = rounds.saturating_add(1);
+        } else if let Some(folders) = all.get_mut(a) {
+            folders.remove(folder);
+        }
+    }
+    /// The folders an account has now: what was known of others is forgotten.
+    pub(super) fn folders_listed(&self, a: &str, folders: &[String]) {
+        if let Some(refused) = self.refused.write().unwrap_or_else(|p| p.into_inner()).get_mut(a) {
+            refused.retain(|folder, _| folders.contains(folder));
+        }
+    }
+    /// An IMAP account's folders: how many, begun and whole. One the server won't open isn't
+    /// waited for: it kept the account in its first download for good, its unread counts hidden and
+    /// an empty inbox "Syncing…". The inbox is always waited for: a server that said no to it once,
+    /// as a busy one may, would otherwise leave an account that looks whole and empty. (Another
+    /// folder counts as closed from its first "no": what is known of it starts anew with the app,
+    /// and the counts would be hidden for a while at every start.)
+    pub(super) fn folders(&self, store: &Store, a: &str) -> inbox_store::Result<(usize, usize, usize)> {
+        let (n, started, done) = store.imap_inventory(a, false)?;
+        if done >= n {
+            return Ok((n, started, done));
+        }
+        let refused: Vec<String> = self.refused.read().unwrap_or_else(|p| p.into_inner()).get(a).into_iter().flatten().map(|(folder, _)| folder.clone()).collect();
+        let inbox = store.account_inbox(a)?;
+        let mut closed = 0;
+        for folder in refused.into_iter().filter(|f| Some(f) != inbox.as_ref()) {
+            let p = store.progress(a, &folder)?;
+            closed += usize::from(p.checkpoint.is_none() || p.continuation.is_some());
+        }
+        Ok((n.saturating_sub(closed).max(done), started, done))
+    }
+    /// The folders an account's server doesn't let be opened: refused twice running, so that one
+    /// passing "no" says nothing.
+    pub(super) fn refused_in(&self, a: &str) -> std::collections::BTreeSet<String> {
+        let all = self.refused.read().unwrap_or_else(|p| p.into_inner());
+        all.get(a).into_iter().flatten().filter(|(_, rounds)| **rounds > 1).map(|(folder, _)| folder.clone()).collect()
+    }
+}
 /// Forget an account's pace (a pause or an absence is not pace): measured afresh from the
 /// next download.
 pub(super) fn forget_pace(meta: &Meta, a: &str) {
@@ -173,8 +219,10 @@ pub(super) fn run(
     let mut snaps = list::Snapshots::default();
     // Search's index of the people in the mail (intent.rs): kept here between searches, caught
     // up before each, and built or rebuilt whole when the reader has had nothing to do for a
-    // moment, so the first search after a launch doesn't wait for it.
+    // moment, so the first search after a launch doesn't wait for it. Once a moment, not all
+    // through it: with nothing asked since, the reader sleeps until something is.
     let mut people = inbox_store::intent::Cache::default();
+    let mut rested = false;
     let mut urgent: std::collections::VecDeque<(u64, Command)> = std::collections::VecDeque::new();
     let mut normal: std::collections::VecDeque<(u64, Command)> = std::collections::VecDeque::new();
     let mut stopping = false;
@@ -200,9 +248,12 @@ pub(super) fn run(
         }
         let next = urgent.pop_front().or_else(|| normal.pop_front());
         let (id, c) = match next {
-            Some(pair) => pair,
+            Some(pair) => {
+                rested = false;
+                pair
+            }
             None if stopping => break,
-            None if ui_lane => match rx.recv() {
+            None if ui_lane || rested => match rx.recv() {
                 Ok(req) => {
                     enqueue(req, &mut urgent, &mut normal, &mut stopping);
                     continue;
@@ -218,6 +269,7 @@ pub(super) fn run(
                     let guard = meta.store.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(st) = guard.as_ref().filter(|_| !meta.store_repairing.load(std::sync::atomic::Ordering::Relaxed)) {
                         crate::log::ok_or_note("search people index failed", st.snapshot(|st, _| people.rebuild_if_old(st, LocalClock::now().now_ms)));
+                        rested = true;
                     }
                     continue;
                 }
@@ -290,6 +342,14 @@ pub(super) fn run(
                         if keys.len() > 200 { return Err(Fault::Invalid); }
                         Answer::ConversationTriage(st.conversation_triage(&keys, LocalClock::now().now_ms)?)
                     }
+                    Command::FoundAmong { text, keys } => {
+                        if text.trim().is_empty() || text.len() > 1024 || keys.len() > 500 {
+                            return Err(Fault::Invalid);
+                        }
+                        let clock = LocalClock::now();
+                        let p = inbox_store::search::parse(&text, clock.now_ms, i64::from(clock.offset_s) * 1000);
+                        Answer::FoundAmong(st.found_among(&p, &keys, clock.now_ms)?)
+                    }
                     Command::Summaries { scope, keys } => Answer::Summaries(list::summaries(st, &scope, &keys)?),
                     Command::MonthCounts { scope } => {
                         let clock = LocalClock::now();
@@ -361,13 +421,10 @@ pub(super) fn run(
                                     .collect()
                             }
                         };
-                        let mut out = vec![];
-                        for m in want {
-                            // A body not here yet is None, as RichBody answers it.
-                            let b = st.html_bundle(&key.account, &key.id, &m, true).unwrap_or(None);
-                            out.push((m, b));
-                        }
-                        Answer::ReaderWithBodies { page, bodies: out }
+                        let first = page.focus.clone().or_else(|| page.messages.last().map(|m| m.header.id.clone()));
+                        // A body not here yet is None, as RichBody answers it.
+                        let bodies = pack(want, first.as_deref(), |m| st.html_bundle(&key.account, &key.id, m, true).unwrap_or(None));
+                        Answer::ReaderWithBodies { page, bodies }
                     }
                     Command::RichBody { key, message, .. } => {
                         Answer::RichBody(st.html_bundle(&key.account, &key.id, &message, true)?)
@@ -424,7 +481,8 @@ pub(super) fn run(
                         Answer::FilePage(st.files_page(&p, &scope, within, after.as_deref(), limit.clamp(1, 200), after.is_none())?)
                     }
                     // Cleanup's groups (inbox_store::senders).
-                    Command::SenderGroups => Answer::SenderGroups(st.sender_groups(SENDER_GROUPS)?),
+                    Command::SenderGroups => Answer::SenderGroups(crate::ahead::sender_groups(st, SENDER_GROUPS, &LocalClock::now())?),
+                    Command::NewsletterReading => Answer::NewsletterReading(st.newsletter_reading(LocalClock::now().now_ms, NEWSLETTERS)?),
                     Command::Recommendations { account, limit } => {
                         Answer::Recommendations(st.recommendations(account.as_deref(), limit.clamp(1, 100), LocalClock::now().now_ms)?)
                     }
@@ -474,6 +532,7 @@ fn repairing_page(meta: &Meta) -> DirectoryPage {
         unified: vec![],
         inbox: Default::default(),
         provider_inbox: None,
+        needs_you: vec![],
         provider_starred: None,
         starred: Default::default(),
     });
@@ -541,7 +600,7 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                     }
                 }
                 "imap" => {
-                    let (n, started, done) = store.imap_inventory(&info.id, false)?;
+                    let (n, started, done) = meta.folders(store, &info.id)?;
                     if started == 0 {
                         BackfillState::NotStarted
                     } else if done == n {
@@ -679,6 +738,10 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
             (_, BackfillState::NotStarted) if a.last_synced_ms.is_none() => F::Unknown,
             _ => F::Pending,
         };
+        b.refused = meta.refused_in(&b.account).contains(&b.id);
+        if b.refused {
+            b.backfill = F::Unknown;
+        }
         if matches!(b.role.as_str(), "sent" | "drafts") {
             b.count.unread = 0;
         }
@@ -701,7 +764,8 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                 _ => F::Pending,
             }).collect()
         } else {
-            boxes.iter().filter(|b| b.role == u.role).map(|b| b.backfill).collect()
+            // (One that can't be opened says so itself, and has no more to come.)
+            boxes.iter().filter(|b| b.role == u.role).map(|b| if b.refused { F::Complete } else { b.backfill }).collect()
         };
         u.backfill = if members.contains(&F::Pending) {
             F::Pending
@@ -728,6 +792,11 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
     }
     let place = |role: &str| unified.iter().find(|u| u.role == role).and_then(|u| u.provider.clone());
     let (provider_inbox, provider_starred) = (place("inbox"), place("flagged"));
+    let now_ms = inbox_core::time::now_ms();
+    let needs_you = std::iter::once(inbox_store::projection::INBOXES)
+        .chain(boxes.iter().filter(|b| b.role == "inbox").map(|b| b.id.as_str()))
+        .map(|inbox| Ok((inbox.to_owned(), crate::list::needs_you(store, inbox, now_ms)?)))
+        .collect::<Result<Vec<_>>>()?;
     Ok(DirectoryPage {
         repairing: false,
         network: path_from(meta.told_path.load(std::sync::atomic::Ordering::Relaxed)),
@@ -741,6 +810,7 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
         boxes,
         unified,
         provider_inbox,
+        needs_you,
         provider_starred,
         inbox: cat.inbox,
         starred: cat.starred,
@@ -750,6 +820,31 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
 const READER_PAGE: usize = 200;
 /// The newest messages ReaderTail shows first.
 pub(super) const TAIL: usize = 50;
+/// The most formatted text and pictures one page brings with it (a third more as they travel, and
+/// a frame carries 32 MB): no less than one message may have, so the first always comes.
+const PACKED: usize = 16 * 1024 * 1024;
+
+/// The formatted bodies that go with a page, in `want`'s order: `first` (the one the reader opens
+/// on) before any other, and the rest while they fit. Several unread mails full of photos made an
+/// answer no window would take, and the conversation never opened; one left out here isn't in the
+/// list, and is asked for by itself (`RichBody`).
+fn pack(want: Vec<String>, first: Option<&str>, mut body: impl FnMut(&str) -> Option<crate::api::HtmlBody>) -> Vec<(String, Option<crate::api::HtmlBody>)> {
+    let mut order: Vec<usize> = (0..want.len()).collect();
+    order.sort_by_key(|&i| first != Some(want[i].as_str()));
+    let mut got: Vec<Option<Option<crate::api::HtmlBody>>> = want.iter().map(|_| None).collect();
+    let mut used = 0;
+    for i in order {
+        let b = body(&want[i]);
+        let size = b.as_ref().map_or(0, |b| b.html.len() + b.inline_images.iter().map(|p| p.bytes.len()).sum::<usize>());
+        if used > 0 && used + size > PACKED {
+            break;
+        }
+        used += size;
+        got[i] = Some(b);
+    }
+    want.into_iter().zip(got).filter_map(|(id, b)| b.map(|b| (id, b))).collect()
+}
+
 pub(super) fn reader(
     store: &Store,
     revision: u64,
@@ -838,7 +933,13 @@ pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, date: i64) -> inbox
     let html = store.html_original(a, c, &m.id).ok().flatten();
     let html = html.as_deref().map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]));
     let link = inbox_core::signin::link(html.as_deref(), text, m.from.address.as_deref());
-    let expires = inbox_core::signin::lasts(text).map(|ms| date + ms);
+    // Its HTML may say what its text leaves out.
+    let life = inbox_core::signin::life(text);
+    let told = match (life.stops, html.as_deref()) {
+        (inbox_core::signin::Stops::Unsaid, Some(html)) => inbox_core::signin::lasts(&inbox_core::html_to_text(html)),
+        _ => life.told,
+    };
+    let expires = told.map(|ms| date + ms);
     Ok((link.is_some() || expires.is_some()).then_some(SignInFacts { link, expires }))
 }
 #[allow(clippy::too_many_arguments)]
@@ -921,7 +1022,11 @@ fn reader_page(
     let failure = failures.next();
     let failed = usize::from(failure.is_some()) + failures.count();
     // Aplos: the conversation's triage (summary, reader actions, quick replies).
-    let triage = store.thread_triage(&key.account, &key.id)?;
+    let mut triage = store.thread_triage(&key.account, &key.id)?;
+    if let Some(t) = &mut triage {
+        crate::impostor::pay_in_mail(store, &key.account, &key.id, &mut t.reader_actions);
+        crate::impostor::pay_on_row(store, &key.account, &key.id, &mut t.row.row_actions);
+    }
     Ok(ReaderPage {
         failed,
         failure,
@@ -941,6 +1046,8 @@ fn reader_page(
 
 /// How many of the inbox's senders Cleanup lists at most.
 const SENDER_GROUPS: usize = 200;
+/// The most newsletters counted.
+const NEWSLETTERS: usize = 400;
 
 /// What's new in the arrivals feed after `after`. The worker answers it, not this pool: between
 /// new mail's storing and the rules' and the screener's look at it nothing else is answered there,
@@ -983,4 +1090,24 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPa
         }
     };
     Ok(ArrivalPage { items, last })
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_brings_the_pictures_that_fit_and_the_one_it_opens_on_always() {
+        const MB: usize = 1024 * 1024;
+        let mail = |mb: usize| Some(crate::api::HtmlBody { html: "<p>Hi</p>".into(), inline_images: vec![crate::api::InlineImage { content_id: "a".into(), mime: "image/jpeg".into(), bytes: vec![0; mb * MB] }], legacy_metadata: false });
+        let ids = |v: Vec<(String, Option<crate::api::HtmlBody>)>| v.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let want = |n: usize| (0..n).map(|i| format!("m{i}")).collect::<Vec<_>>();
+        // Six unread mails of 5 MB: the newest, then as many as fit, in the page's order.
+        assert_eq!(ids(pack(want(6), Some("m5"), |_| mail(5))), ["m0", "m1", "m5"]);
+        // One as large as a message may be still comes, and nothing with it.
+        assert_eq!(ids(pack(want(2), Some("m1"), |m| mail(if m == "m1" { 16 } else { 1 }))), ["m1"]);
+        // Ordinary mail all comes, with those whose text isn't here told so.
+        let all = pack(want(3), None, |m| if m == "m1" { None } else { mail(0) });
+        assert_eq!(all.iter().map(|(_, b)| b.is_some()).collect::<Vec<_>>(), [true, false, true]);
+    }
 }

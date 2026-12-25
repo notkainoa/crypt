@@ -112,8 +112,7 @@ const SEARCH_OPERATORS: &[&str] = &[
     "has:",
     "is:",
     "in:",
-    "bucket:",
-    "section:",
+    "with:",
     "label:",
     "subject:",
     "before:",
@@ -143,6 +142,9 @@ const AI_LEAD_WORDS: &[&str] = &[
     "explain",
     "compare",
 ];
+
+/// Those of them that commands begin with too.
+const COMMAND_WORDS: &[&str] = &["find", "show", "list", "draft", "reply"];
 
 /// Returns true if `query` contains any supported mail search operator token.
 pub fn has_search_operator(query: &str) -> bool {
@@ -192,7 +194,11 @@ pub fn classify_query(query: &str, has_strong_command_match: bool, zero_local_hi
     let is_operator = has_search_operator(trimmed);
     let is_question = looks_like_question(trimmed);
 
-    if has_strong_command_match && !is_question && !is_operator {
+    // A command's own words are the command, though a request may begin with them too ("reply all",
+    // "find in conversation"); a question stays one.
+    let first = trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
+    let asks = trimmed.ends_with('?') || is_question && !COMMAND_WORDS.contains(&first.as_str());
+    if has_strong_command_match && !asks && !is_operator {
         return QueryIntent::CommandMatch;
     }
     if is_operator {
@@ -209,9 +215,9 @@ pub fn classify_query(query: &str, has_strong_command_match: bool, zero_local_hi
 pub fn default_row_key(intent: QueryIntent, top_command_key: Option<&str>) -> Option<String> {
     match intent {
         QueryIntent::Empty => None,
-        QueryIntent::CommandsOnly | QueryIntent::CommandMatch => {
-            top_command_key.map(str::to_owned).or_else(|| Some(KEY_SEARCH_ROW.to_owned()))
-        }
+        // (After ">" there are commands alone: with none found there's nothing to run.)
+        QueryIntent::CommandsOnly => top_command_key.map(str::to_owned),
+        QueryIntent::CommandMatch => top_command_key.map(str::to_owned).or_else(|| Some(KEY_SEARCH_ROW.to_owned())),
         QueryIntent::SearchOperator | QueryIntent::Search => Some(KEY_SEARCH_ROW.to_owned()),
         QueryIntent::AskAi => Some(KEY_ASK_ROW.to_owned()),
     }
@@ -241,6 +247,9 @@ pub struct UnifiedSidebarState {
     pub active_row_key: Option<String>,
     /// True once the user explicitly pressed ↑/↓ for the current query; reset on query edit.
     pub user_moved: bool,
+    /// What the box's commands are for: the mail the keys were on as it opened (`aim`). None until
+    /// then, and once the person moved the keys on.
+    pub aimed: Option<Option<String>>,
     /// Active conversation scope (defaults to `PinnedThread` when launched from the reader).
     pub scope: AiChatScope,
     /// Quiet suggestion pill shown when a different thread opens while `scope` is `PinnedThread`.
@@ -282,6 +291,7 @@ impl Default for UnifiedSidebarState {
             chat_draft: String::new(),
             active_row_key: None,
             user_moved: false,
+            aimed: None,
             scope: AiChatScope::AllMail,
             scope_suggestion: None,
             active_session_id: None,
@@ -561,6 +571,12 @@ impl UnifiedSidebarState {
         let intent = classify_query(&self.query, has_strong_command_match, zero_local_hits);
         self.active_row_key = default_row_key(intent, top_command_key);
         self.rev += 1;
+    }
+
+    /// The commands found from here on are for the mail the keys are on (`Mail::cursor_target`), unless
+    /// it's known which one they're for.
+    pub fn aim(&mut self, at: Option<String>) {
+        self.aimed.get_or_insert(at);
     }
 
     /// Reconciles `active_row_key` against the current visible row keys whenever async search hits
@@ -914,6 +930,12 @@ mod tests {
             Some("unified-cmd-Archive".to_owned())
         );
 
+        // So does a command's whole name that a request could begin with; a question doesn't.
+        assert_eq!(classify_query("reply all", true, true), QueryIntent::CommandMatch);
+        assert_eq!(classify_query("find in conversation", true, false), QueryIntent::CommandMatch);
+        assert_eq!(classify_query("who is this from", true, false), QueryIntent::AskAi);
+        assert_eq!(classify_query("reply all?", true, false), QueryIntent::AskAi);
+
         // Short keyword ("stripe") with local hits highlights Search, NEVER LLM
         assert_eq!(classify_query("stripe", false, false), QueryIntent::Search);
         assert_eq!(default_row_key(QueryIntent::Search, None), Some(KEY_SEARCH_ROW.to_owned()));
@@ -921,7 +943,7 @@ mod tests {
         // Search operators highlight Search even with strong command or 0 hits
         assert_eq!(classify_query("from:aws billing", true, true), QueryIntent::SearchOperator);
         assert_eq!(classify_query("has:attachment", false, false), QueryIntent::SearchOperator);
-        assert_eq!(classify_query("bucket:records", false, false), QueryIntent::SearchOperator);
+        assert_eq!(classify_query("with:ana", false, false), QueryIntent::SearchOperator);
         assert_eq!(classify_query("before:2026-01-01", false, false), QueryIntent::SearchOperator);
 
         // Questions / >= 4 words / 0 local hits highlight Ask AI

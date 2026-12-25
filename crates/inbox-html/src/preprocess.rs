@@ -63,22 +63,22 @@ fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// Where the comment starting at `i` (`<!--`) ends, past its `-->`, as HTML5 reads it: `<!-->` and
-/// `<!--->` are whole (empty) comments, and `--!>` also ends one. None when it never ends.
-fn comment_end(s: &str, i: usize) -> Option<usize> {
-    let body = &s[i + 4..];
-    if body.starts_with('>') {
-        return Some(i + 5);
+/// `<!--->` are whole (empty) comments, and `--!>` also ends one. None when it never ends. It goes no
+/// further than that end: a mail of a hundred thousand comments was searched to its own end for each.
+pub(crate) fn comment_end(b: &[u8], i: usize) -> Option<usize> {
+    let from = i + 4;
+    let body = b.get(from..)?;
+    if body.starts_with(b">") {
+        return Some(from + 1);
     }
-    if body.starts_with("->") {
-        return Some(i + 6);
+    if body.starts_with(b"->") {
+        return Some(from + 2);
     }
-    let a = body.find("-->").map(|e| e + 3);
-    let b = body.find("--!>").map(|e| e + 4);
-    let end = match (a, b) {
-        (Some(x), Some(y)) => x.min(y),
-        (x, y) => x.or(y)?,
-    };
-    Some(i + 4 + end)
+    (0..body.len()).filter(|&k| body[k] == b'-').find_map(|k| {
+        let rest = &body[k..];
+        let ends = if rest.starts_with(b"-->") { 3 } else if rest.starts_with(b"--!>") { 4 } else { return None };
+        Some(from + k + ends)
+    })
 }
 
 fn find_closing_tag(s: &str, start: usize, tag: &str) -> Option<(usize, usize)> {
@@ -271,7 +271,7 @@ fn decode_basic_entities(s: &str) -> String {
     while let Some(at) = rest.find("&#") {
         out.push_str(&rest[..at]);
         let tail = &rest[at + 2..];
-        let end = tail.find(';').filter(|&e| e <= 8);
+        let end = tail[..tail.floor_char_boundary(9)].find(';');
         let ch = end.and_then(|e| {
             let n = &tail[..e];
             let v = match n.strip_prefix(['x', 'X']) {
@@ -559,16 +559,20 @@ fn broken_avatar_marker_tag(attrs: &[(String, String)], w: Option<u32>, h: Optio
 }
 
 /// Degrade a broken/unavailable image (when images are shown, or a broken inline part) to its
-/// styled alt text, or nothing when it carries no alt text.
-fn broken_alt_box(attrs: &[(String, String)], alt: &str) -> String {
+/// styled alt text, or nothing when it carries no alt text. One large enough to be content (`w`,
+/// `h`, as declared) keeps the thin outline a blocked picture's words have, so they don't read as
+/// a line of the letter; a logo's or a button's words stay plain.
+fn broken_alt_box(attrs: &[(String, String)], w: Option<u32>, h: Option<u32>, alt: &str) -> String {
     if alt.is_empty() {
         return HIDDEN_PICTURE.to_owned();
     }
     let style = attr_val(attrs, "style").unwrap_or("").to_ascii_lowercase();
     let block = style.contains("display:block") || style.contains("display: block");
     let disp = if block { "block" } else { "inline-block" };
+    let content = w.is_some_and(|w| w >= WIDE_PICTURE) && h.is_none_or(|h| h >= 90) || w.is_some_and(|w| w >= 120) && h.is_some_and(|h| h >= 90);
+    let outline = if content { "box-sizing:border-box;padding:4px 8px;border:1px solid rgba(127,127,127,0.30);border-radius:4px;" } else { "" };
     format!(
-        "<span data-inbox-broken-img=\"1\" style=\"display:{disp};max-width:100%;color:inherit;font-size:13px;line-height:1.4;opacity:0.8;overflow-wrap:anywhere;\">{}</span>",
+        "<span data-inbox-broken-img=\"1\" style=\"display:{disp};{outline}max-width:100%;color:inherit;font-size:13px;line-height:1.4;opacity:0.8;overflow-wrap:anywhere;\">{}</span>",
         escape_html_text(alt)
     )
 }
@@ -924,6 +928,70 @@ pub(crate) fn ink_only(html: &str) -> bool {
         && (lower.contains("color") || lower.contains("<font"))
 }
 
+/// Whether the mail's ink hides some of its words: a text colour within a hair of white or with no
+/// colour at all, or type of a point or two (`color` and `font-size` declarations, `color`
+/// attributes). Read loosely: what's asked next (`sanitize::unseen_and_fixed`) judges the words.
+pub(crate) fn ink_hides(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    lower.match_indices("color").map(|(i, n)| (i, n, false)).chain(lower.match_indices("font-size").map(|(i, n)| (i, n, true))).any(|(i, name, size)| {
+        if i > 0 && (lb[i - 1].is_ascii_alphanumeric() || matches!(lb[i - 1], b'-' | b'_')) {
+            return false;
+        }
+        let rest = lower[i + name.len()..].trim_start();
+        let Some(value) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=').filter(|_| !size)) else { return false };
+        let value = value.trim_start().trim_start_matches(['"', '\'']);
+        // (A colour or a size is short. Read on to the end of the mail for each, 50,000 of them took
+        // minutes.)
+        let value = value.char_indices().nth(80).map_or(value, |(end, _)| &value[..end]);
+        let value = value.split([';', '}', '"', '\'', '<', '>']).next().unwrap_or("").trim_end_matches("!important").trim();
+        // Written as a code (`&#x23;fff`, `\\23 fff`): what it says isn't known here.
+        if value.contains(['&', '\\']) {
+            return true;
+        }
+        if size {
+            return value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%').parse::<f32>().is_ok_and(|v| if value.ends_with("em") { v < 0.15 } else if value.ends_with('%') { v < 15.0 } else { v <= 2.0 });
+        }
+        pale(value)
+    })
+}
+
+/// Whether a CSS colour is within a hair of white, or has next to no colour at all, however it's
+/// written. One a browser may know and this doesn't (`oklch()`, `var()`) counts as if it were.
+fn pale(value: &str) -> bool {
+    if value == "transparent" {
+        return true;
+    }
+    let near_white = |c: [u8; 3]| c.iter().all(|v| *v >= 236);
+    if let Some((name, inner)) = value.split_once('(') {
+        let inner = inner.split(')').next().unwrap_or("");
+        if !matches!(name.trim(), "rgb" | "rgba" | "hsl" | "hsla") {
+            return true;
+        }
+        let parts: Vec<&str> = inner.split([',', '/', ' ']).map(str::trim).filter(|p| !p.is_empty()).collect();
+        let alpha = parts.get(3).map(|a| match a.strip_suffix('%') {
+            Some(p) => p.parse::<f32>().map(|v| v / 100.0),
+            None => a.parse::<f32>(),
+        });
+        return match alpha {
+            Some(Err(_)) => true,
+            Some(Ok(a)) if a < 0.05 => true,
+            _ => parts.get(..3).and_then(|p| rgb_of(&format!("{}({})", name.trim(), p.join(",")))).is_none_or(near_white),
+        };
+    }
+    let word = value.split_whitespace().next().unwrap_or("");
+    if let Some(hex) = word.strip_prefix('#').filter(|h| h.is_ascii()) {
+        // The last of four or eight digits say how much of the colour there is.
+        let (colour, clear) = match hex.len() {
+            4 => (&hex[..3], hex.ends_with('0')),
+            8 => (&hex[..6], u8::from_str_radix(&hex[6..], 16).is_ok_and(|a| a < 13)),
+            _ => (hex, false),
+        };
+        return clear || rgb_of(&format!("#{colour}")).is_some_and(near_white);
+    }
+    matches!(word, "white" | "snow" | "ivory" | "ghostwhite" | "whitesmoke" | "floralwhite" | "azure" | "mintcream" | "seashell" | "honeydew" | "aliceblue")
+}
+
 /// `html` (preprocessed, starting with its DOCTYPE line) as unstyled mail: every author text
 /// colour, font family and size removed (`color`, `font-family`, `font-size` declarations inline
 /// and in style blocks; `color`, `text`, `link`, `face`, `size` attributes), so the base style
@@ -956,6 +1024,8 @@ fn strip_props(html: &str, props: &[&str], attrs: &[&str]) -> String {
     let mut out = String::with_capacity(html.len());
     let mut i = 0;
     let mut copied = 0;
+    let mut scanned = 0usize;
+    let mut in_tag = false;
     while i < b.len() {
         let rest = &lb[i..];
         let name = props.iter().chain(attrs).copied().find(|n| rest.starts_with(n.as_bytes()));
@@ -986,29 +1056,43 @@ fn strip_props(html: &str, props: &[&str], attrs: &[&str]) -> String {
         }
         // An HTML attribute: whitespace before, `=` after, inside a tag.
         if attrs.contains(&name)
-            && !joined && i > 0 && lb[i - 1].is_ascii_whitespace() && next == Some(b'=') && inside_tag(lb, i) {
-            let mut end = j + 1;
-            while end < b.len() && b[end].is_ascii_whitespace() {
-                end += 1;
+            && !joined
+            && i > 0
+            && lb[i - 1].is_ascii_whitespace()
+            && next == Some(b'=')
+        {
+            while scanned < i {
+                match lb[scanned] {
+                    b'<' => in_tag = true,
+                    b'>' => in_tag = false,
+                    _ => {}
+                }
+                scanned += 1;
             }
-            match b.get(end) {
-                Some(&q @ (b'"' | b'\'')) => {
+            if in_tag {
+                let mut end = j + 1;
+                while end < b.len() && b[end].is_ascii_whitespace() {
                     end += 1;
-                    while end < b.len() && b[end] != q {
-                        end += 1;
-                    }
-                    end = (end + 1).min(b.len());
                 }
-                _ => {
-                    while end < b.len() && !b[end].is_ascii_whitespace() && b[end] != b'>' {
+                match b.get(end) {
+                    Some(&q @ (b'"' | b'\'')) => {
                         end += 1;
+                        while end < b.len() && b[end] != q {
+                            end += 1;
+                        }
+                        end = (end + 1).min(b.len());
+                    }
+                    _ => {
+                        while end < b.len() && !b[end].is_ascii_whitespace() && b[end] != b'>' {
+                            end += 1;
+                        }
                     }
                 }
+                out.push_str(&html[copied..i]);
+                copied = end;
+                i = end;
+                continue;
             }
-            out.push_str(&html[copied..i]);
-            copied = end;
-            i = end;
-            continue;
         }
         i += name.len();
     }
@@ -1076,37 +1160,39 @@ fn empty_block(lower: &str, at: usize) -> Option<usize> {
     let rest = lower.get(at..)?;
     let tag = ["div", "p"].into_iter().find(|t| rest.starts_with(&format!("<{t}")) && rest[t.len() + 1..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace()))?;
     let open_end = at + rest.find('>')? + 1;
-    let close_at = open_end + lower[open_end..].find(&format!("</{tag}"))?;
-    let inner = &lower[open_end..close_at];
-    // Only breaks and inline wrappers inside: no nested block, picture or table.
-    let mut k = 0;
-    while let Some(rel) = inner[k..].find('<') {
-        let t = &inner[k + rel + 1..];
-        let name: String = t.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric() || *c == ':').collect();
-        if !matches!(name.as_str(), "br" | "span" | "font" | "o:p" | "b" | "i" | "u") {
-            return None;
+    // Scan linearly until the matching closing tag, bailing out immediately on any non-inline
+    // child tag or visible text so unclosed or nested blocks never scan quadratically.
+    let mut k = open_end;
+    let bytes = lower.as_bytes();
+    while k < bytes.len() {
+        if bytes[k] == b'<' {
+            let t = &lower[k + 1..];
+            let closing = t.starts_with('/');
+            let name_src = if closing { &t[1..] } else { t };
+            let name_len = name_src.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b':').count();
+            let name = &name_src[..name_len];
+            let gt = lower[k..].find('>')?;
+            if closing && name == tag {
+                return Some(k + gt + 1);
+            }
+            if !matches!(name, "br" | "span" | "font" | "o:p" | "b" | "i" | "u") {
+                return None;
+            }
+            k += gt + 1;
+            continue;
         }
-        k += rel + 1;
-    }
-    let mut text = String::new();
-    let mut in_tag = false;
-    for ch in inner.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => text.push(ch),
-            _ => {}
+        if lower[k..].starts_with("&nbsp;") {
+            k += 6;
+            continue;
         }
-    }
-    if !text.replace("&nbsp;", "").replace(['\u{a0}', '\u{200b}', '\u{200c}'], "").trim().is_empty() {
+        let ch = lower[k..].chars().next()?;
+        if ch.is_whitespace() || matches!(ch, '\u{a0}' | '\u{200b}' | '\u{200c}') {
+            k += ch.len_utf8();
+            continue;
+        }
         return None;
     }
-    Some(close_at + lower[close_at..].find('>')? + 1)
-}
-
-/// Whether byte `i` sits inside a start tag (after a `<` with no `>` since).
-fn inside_tag(lb: &[u8], i: usize) -> bool {
-    lb[..i].iter().rev().find(|c| matches!(c, b'<' | b'>')).is_some_and(|c| *c == b'<')
+    None
 }
 
 fn strip_leading_xml_and_doctype(raw: &str) -> &str {
@@ -1129,32 +1215,55 @@ fn strip_leading_xml_and_doctype(raw: &str) -> &str {
     }
 }
 
-/// Strip remote url(...) and @import inside CSS text (used for standalone browser export).
-fn strip_remote_css_urls(css: &str) -> String {
+/// CSS text with nothing left in it that a browser would fetch (the export for a browser or a
+/// printer, with pictures blocked). It is read as a browser reads it, escapes undone, and only a
+/// picture that is written in or is the message's own part stays: any other address goes, however
+/// it is spelled. `@import` goes too.
+pub(crate) fn strip_remote_css_urls(css: &str) -> String {
+    let decoded = crate::sanitize::unescape_css_names(css);
+    let css = decoded.as_str();
     let mut out = String::with_capacity(css.len());
     let mut i = 0;
     let lower = css.to_ascii_lowercase();
+    let mut close = css.find(')');
     while i < css.len() {
-        if lower[i..].starts_with("@import") {
+        let rest = &lower[i..];
+        if rest.starts_with("@import") {
             if let Some(semi) = css[i..].find(';') {
                 i += semi + 1;
                 continue;
             }
             break;
         }
-        if lower[i..].starts_with("url(")
-            && let Some(close) = css[i + 4..].find(')')
-        {
-            let inner = css[i + 4..i + 4 + close]
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim();
-            if is_remote_url(inner) {
+        if rest.starts_with("url(") {
+            let open = i + "url(".len();
+            // (Looked for once, not again from each of many: a sheet of them read in one pass.)
+            if close.is_some_and(|c| c < open) {
+                close = css[open..].find(')').map(|n| open + n);
+            }
+            // One that is never closed is closed by the end of the text, as a browser does it.
+            let Some(end) = close else {
                 out.push_str("none");
-                i += 4 + close + 1;
+                break;
+            };
+            // How the address starts is what says where it leads.
+            let start = css_text(&css[open..css.floor_char_boundary(end.min(open + 64))]);
+            let address = start.trim_matches(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\''));
+            if !(starts_ci(address, "data:") || starts_ci(address, "cid:") || address.starts_with('#')) {
+                out.push_str("none");
+                i = end + 1;
                 continue;
             }
+        }
+        // These take an address as a bare string, and mail has no use for them: they go whole.
+        // (The function's own name, not the end of a longer one, `-my-image(`.)
+        if !out.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && let Some(name) = ["image-set(", "-webkit-image-set(", "image(", "src("].into_iter().find(|name| rest.starts_with(name))
+        {
+            out.push_str("none");
+            let open = i + name.len();
+            i = closing_paren(css, open).map_or(css.len(), |close| close + 1);
+            continue;
         }
         if let Some(ch) = css[i..].chars().next() {
             out.push(ch);
@@ -1163,6 +1272,61 @@ fn strip_remote_css_urls(css: &str) -> String {
             break;
         }
     }
+    out
+}
+
+/// Where the parenthesis opened just before `from` is closed; None when it never is.
+fn closing_paren(css: &str, from: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut chars = css[from..].char_indices();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (_, '\\') => {
+                let _escaped = chars.next();
+            }
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(from + at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// CSS text with every escape undone, and without the tabs and line breaks a browser takes out of
+/// an address: what an address in it really says.
+fn css_text(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut chars = css.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && let Some(d) = chars.next_if(char::is_ascii_hexdigit) {
+            hex.push(d);
+        }
+        if hex.is_empty() {
+            out.extend(chars.next());
+            continue;
+        }
+        if chars.next_if_eq(&'\r').is_some() {
+            let _feed = chars.next_if_eq(&'\n');
+        } else {
+            let _space = chars.next_if(|c| c.is_ascii_whitespace());
+        }
+        out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+    }
+    out.retain(|c| !matches!(c, '\t' | '\n' | '\r'));
     out
 }
 
@@ -1190,11 +1354,19 @@ fn rebuild_safe_tag(
                 continue;
             }
         }
-        if strip_remote_styles && k == "background" && is_remote_url(v) {
-            continue;
+        if strip_remote_styles && k == "background" {
+            let address = css_text(&decode_attribute(v));
+            let address = address.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+            if !(starts_ci(address, "data:") || starts_ci(address, "cid:")) {
+                continue;
+            }
         }
         let val = if strip_remote_styles && k == "style" {
-            strip_remote_css_urls(v)
+            // Read as the browser will, its character references decoded; written as it was when
+            // there is nothing in it to take out.
+            let read = decode_attribute(v);
+            let safe = strip_remote_css_urls(&read);
+            if safe == read { v.clone() } else { safe.replace('&', "&amp;") }
         } else {
             v.clone()
         };
@@ -1520,7 +1692,7 @@ pub(crate) fn preprocess_for_blitz(
         }
 
         if s[i..].starts_with("<!--") {
-            if let Some(stop) = comment_end(s, i) {
+            if let Some(stop) = comment_end(bytes, i) {
                 out.push_str(&s[i..stop]);
                 i = stop;
             } else {
@@ -1749,7 +1921,7 @@ pub(crate) fn preprocess_for_blitz(
                             out.push_str(&broken_avatar_marker_tag(&attrs, w, h));
                         }
                     } else {
-                        out.push_str(&with_sender_hooks(&attrs, broken_alt_box(&attrs, &alt_clean)));
+                        out.push_str(&with_sender_hooks(&attrs, broken_alt_box(&attrs, w, h, &alt_clean)));
                     }
                     i = tag_end + 1;
                     continue;
@@ -2016,7 +2188,7 @@ pub fn export_message(raw_html: &[u8], inline_parts: &[InlinePart], options: &Ex
             i += rel_lt;
         }
         if s[i..].starts_with("<!--") {
-            if let Some(stop) = comment_end(s, i) {
+            if let Some(stop) = comment_end(bytes, i) {
                 i = stop;
             } else {
                 break;
@@ -2182,7 +2354,7 @@ pub fn export_message(raw_html: &[u8], inline_parts: &[InlinePart], options: &Ex
     // policy and the charset go first in its head (the mail's own meta tags are gone, a UTF-7
     // charset with them).
     let policy = csp_meta.split("<style>").next().unwrap_or(csp_meta);
-    crate::sanitize::harden(&page, policy, options.width_pt)
+    crate::sanitize::harden(&page, policy, options.width_pt, remote)
 }
 
 /// Whether the mail loads any picture from the network.
@@ -2217,3 +2389,15 @@ fn export_header(h: &ExportHeader, blocked: bool) -> String {
     s
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_character_codes_are_read_once() {
+        assert_eq!(decode_basic_entities("&#72;&#x69; &#; &#1234567890; &#72"), decode_basic_entities("Hi &#; &#1234567890; &#72"));
+        let t = std::time::Instant::now();
+        assert_eq!(decode_basic_entities(&"&#".repeat(400_000)).len(), 800_000);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+    }
+}

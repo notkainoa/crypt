@@ -45,7 +45,7 @@ pub(super) fn commands() -> Vec<Spec> {
                     "value": {
                         "type": "string",
                         "enum": ["All", "People", "Watched", "Off"],
-                        "description": "\"All\" is non-bulk mail; \"People\" is important mail from people; \"Watched\" notifies only for watched threads; \"Off\" mutes general notifications (watched threads still notify)."
+                        "description": "\"All\" is non-bulk mail; \"People\" is important mail from people; \"Watched\" notifies only for watched threads; \"Off\" mutes all of them."
                     }
                 }),
                 &["value"],
@@ -323,6 +323,55 @@ pub(super) fn commands() -> Vec<Spec> {
             confirm: false,
             schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
             action: Action::Preference { key: "done_after_copy", default: json!(false), write: true },
+        },
+        Spec {
+            group: "Inbox",
+            name: "get_fold_senders",
+            description: "Whether several mails of one sender are folded into one row, in Updates and Other.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "fold_senders", default: json!(true), write: false },
+        },
+        Spec {
+            group: "Inbox",
+            name: "set_fold_senders",
+            description: "Sets whether several mails of one sender are folded into one row, in Updates and Other.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "fold_senders", default: json!(true), write: true },
+        },
+        Spec {
+            group: "General",
+            name: "get_quiet_hours",
+            description: "The hours in which new mail doesn't notify.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "quiet_hours", default: json!(inbox_core::QuietHours::default()), write: false },
+        },
+        Spec {
+            group: "General",
+            name: "set_quiet_hours",
+            description: "Sets the hours in which new mail doesn't notify.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(
+                json!({"value": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {"type": "boolean"},
+                        "start_min": {"type": "integer", "minimum": 0, "maximum": 1439, "description": "Minutes after midnight, local time."},
+                        "end_min": {"type": "integer", "minimum": 0, "maximum": 1439, "description": "Minutes after midnight, local time."},
+                        "days": {"type": "string", "enum": ["every_day", "weekdays", "weekends"]}
+                    },
+                    "required": ["enabled", "start_min", "end_min", "days"],
+                    "additionalProperties": false
+                }}),
+                &["value"],
+            ),
+            action: Action::Preference { key: "quiet_hours", default: json!(inbox_core::QuietHours::default()), write: true },
         },
         Spec {
             group: "Inbox",

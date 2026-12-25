@@ -7,6 +7,7 @@ mod cards;
 mod conversations;
 mod directory;
 mod html;
+mod worst;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -184,6 +185,9 @@ pub fn generate(clock: LocalClock, seed: u32, scale: usize) -> MailData {
         let Some(account) = by_id.get(script.account) else { continue };
         let id = next_id();
         threads.push(script_thread(script, account, id, &clock, &mut rnd));
+    }
+    if worst::on() {
+        threads.extend(worst::threads(&clock, &accounts, directory::OWNER, &mut next_id));
     }
     threads.sort_by_key(|t| std::cmp::Reverse(t.last_ms));
     MailData { accounts, mailboxes: directory::mailboxes(), threads, owner: directory::OWNER.into() }

@@ -71,6 +71,11 @@ impl Worker {
         if c.oauth.is_some() || self.store.receive_only(a)? {
             return Ok(());
         }
+        // Its password was refused, and the outgoing server would be asked with the same one, over and
+        // over: once the person has signed in again.
+        if self.store.imap_signin_needed(a)? {
+            return Ok(());
+        }
         let hint = self.send_setup.hints.get(a).cloned();
         let retry = self.send_setup.retry_due(a);
         let chosen = hint.as_ref().is_some_and(|h| h.chosen);
