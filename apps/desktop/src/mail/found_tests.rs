@@ -1115,6 +1115,215 @@ fn only_what_is_on_the_screen_was_seen() {
     assert_eq!(mail.saw(&key, false), None);
 }
 
+/// "done" open with one mail in it, and at 20 s these come in as well: each its id, how much later than the first it's
+/// dated, its mailbox, whether it's the person's own, and whether it's unread.
+fn came_into_the_open_one(split: bool, more: &[(&str, i64, &str, bool, bool)]) -> Mail {
+    let key = Key::new("acct-1", "done");
+    let mut mail = listed("b-inbox", "folders");
+    if split {
+        mail.settings.view_layout = inbox_core::settings::ViewLayout::Split;
+        mail.set_split_wide(true);
+    }
+    land_two(&mut mail, 1);
+    let _ = mail.step(Event::Activate(Item::Thread(key.clone())), 10.0);
+    let message = |&(id, later, mailbox, from_me, unread): &(&str, i64, &str, bool, bool)| {
+        let from = inbox_api::mail::Person { name: "Kim".into(), address: None };
+        let header = inbox_api::Header { automated: None, images_allowed: false, unsubscribe: None, problem: None, arrived_at: None, starred: false, size_estimate: None, unread, parts: vec![], mailboxes: vec![mailbox.to_owned()], id: id.to_owned(), date: 1_000 + later, from, preview: String::new(), quoted: None, to: vec![], cc: vec![], attachments: vec![], invite: None, mime: None, fetchable: false, text: None, clipped: false };
+        ReaderMessage { text_cut: None, from_raw: String::new(), headers: inbox_api::MessageHeaders::default(), text: inbox_api::TextState::Here, from_me, header, content: ContentState::Loaded, markup: Vec::new(), authenticated_domain: None, impostor: None }
+    };
+    let page = |messages: Vec<ReaderMessage>| ReaderPage { earlier: None, failure: None, failed: 0, ready: messages.len(), start: None, focus: None, key: key.clone(), title: String::new(), revision: 1, total: messages.len(), messages, next: None, triage: None };
+    let first = message(&("m1", 0, "b-inbox", false, true));
+    mail.reader.key = Some(key.clone());
+    mail.land_reader(page(vec![first.clone()]), true, &mut Effects::new());
+    mail.acts.clear();
+    let _ = mail.show_waiting(20.0);
+    let mut messages: Vec<ReaderMessage> = more.iter().map(message).chain([first]).collect();
+    messages.sort_by_key(|m| m.header.date);
+    mail.land_reader(page(messages), false, &mut Effects::new());
+    mail
+}
+
+/// A reply that comes into the open conversation is seen once its beginning has been in sight for a second, and not
+/// because the page has it: further down than the window shows, nobody has read a word of it.
+#[test]
+fn a_reply_in_the_open_one_is_seen_after_a_second_in_sight() {
+    let done = Key::new("acct-1", "done");
+    let reply = [("reply", 60_000, "b-inbox", false, true)];
+    let told = |mail: &Mail| mail.saw(&done, false).map(|s| (s.messages, s.date_ms));
+    let mut mail = came_into_the_open_one(false, &reply);
+    for at in [20.5, 90.0] {
+        let _ = mail.show_waiting(at);
+        assert!(mail.unseen_in(&done), "below the edge, at {at}");
+        assert_eq!(told(&mail), Some((Some(1), 1_000)), "only the first is told");
+    }
+    // In sight for a second, all told: not the while it was out of it.
+    mail.mail_in_sight("reply", true, 100.0);
+    mail.mail_in_sight("reply", false, 100.6);
+    mail.mail_in_sight("reply", true, 110.0);
+    let _ = mail.show_waiting(110.3);
+    assert!(mail.unseen_in(&done));
+    let _ = mail.show_waiting(110.5);
+    assert!(!mail.unseen_in(&done) && !mail.came_unseen("reply"));
+    assert_eq!(told(&mail), Some((Some(2), 61_000)));
+    // Under a menu it isn't seen.
+    let mut mail = came_into_the_open_one(false, &reply);
+    mail.mail_in_sight("reply", true, 20.0);
+    mail.set_overlay(Overlay::Switcher { active: 0 });
+    let _ = mail.show_waiting(60.0);
+    assert!(mail.unseen_in(&done));
+
+    // The pointer rests on a row, so the list waits. Seen in the open page, it's seen; and not before.
+    let mut mail = came_into_the_open_one(false, &reply);
+    let mut waits = mail.list.clone();
+    if let Some(s) = waits.summary_mut(&done) {
+        (s.facts.date, s.facts.messages) = (s.facts.date + 60_000, s.facts.messages + 1);
+    }
+    mail.waits = Some(waits);
+    assert!(mail.unseen_in(&done));
+    mail.mail_in_sight("reply", true, 20.0);
+    mail.looked(21.1);
+    assert!(!mail.unseen_in(&done));
+}
+
+/// Done in between: nothing goes, and the page goes to the reply. Asked again a second later it goes, wherever the
+/// reply stands by then: being told of it over and over would leave no way to be done with it.
+#[test]
+fn done_before_the_reply_was_seen_shows_it_and_then_goes() {
+    for (what, event) in [("done", Event::Archive), ("deleted", Event::Delete)] {
+        let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+        let key = Key::new("acct-1", "done");
+        let fx = mail.step(event.clone(), 20.4);
+        assert!(fx.iter().any(|e| matches!(e, Effect::RevealMessage(id) if id == "reply")), "{what}: {fx:?}");
+        assert!(mail.acts.is_empty() && mail.open_key() == Some(&key), "{what}");
+        assert!(matches!(mail.notice(), Notice::Shown { text, .. } if text == crate::words::CAME_MEANWHILE), "{what}: {:?}", mail.notice());
+        mail.mail_in_sight("reply", false, 20.5);
+        let _ = mail.step(event.clone(), 21.0);
+        assert!(mail.acts.is_empty(), "{what}: too soon");
+        let _ = mail.step(event, 21.6);
+        assert_eq!(mail.acts.iter().map(|a| a.seen.iter().map(|s| (s.messages, s.date_ms)).collect::<Vec<_>>()).collect::<Vec<_>>(), [[(Some(2), 61_000)]], "{what}");
+    }
+}
+
+/// Two replies came, both further down: each is shown before Done takes them.
+#[test]
+fn done_shows_each_of_two_replies() {
+    let mut mail = came_into_the_open_one(false, &[("a", 60_000, "b-inbox", false, true), ("b", 70_000, "b-inbox", false, true)]);
+    let shown = |fx: Effects| fx.into_iter().filter_map(|e| if let Effect::RevealMessage(id) = e { Some(id) } else { None }).collect::<Vec<_>>();
+    // The first is in sight already: Done goes to the second.
+    let mut one = came_into_the_open_one(false, &[("a", 60_000, "b-inbox", false, true), ("b", 70_000, "b-inbox", false, true)]);
+    one.mail_in_sight("a", true, 20.0);
+    assert_eq!(shown(one.step(Event::Archive, 20.5)), ["b"]);
+    assert_eq!(shown(mail.step(Event::Archive, 21.0)), ["a"]);
+    assert_eq!(shown(mail.step(Event::Archive, 22.5)), ["b"]);
+    assert!(mail.acts.is_empty());
+    assert!(shown(mail.step(Event::Archive, 24.0)).is_empty());
+    assert_eq!(mail.acts.len(), 1);
+}
+
+/// The list has the reply as well: it's one second in all, and not another one for its row.
+#[test]
+fn a_reply_seen_on_the_page_is_seen_in_its_row() {
+    let done = Key::new("acct-1", "done");
+    let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+    mail.landed_in.insert(done.clone(), 0.0);
+    mail.mail_in_sight("reply", true, 20.0);
+    mail.looked(20.9);
+    assert!(mail.unseen_in(&done));
+    mail.looked(21.1);
+    assert!(!mail.unseen_in(&done));
+}
+
+/// Back, and the page isn't there: its second doesn't run on, and opened again the page says anew what's in sight.
+#[test]
+fn a_reply_is_not_seen_while_its_page_is_gone() {
+    let done = Key::new("acct-1", "done");
+    let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+    mail.mail_in_sight("reply", true, 20.0);
+    mail.looked(20.1);
+    let open = std::mem::replace(&mut mail.selection, Selection::Cursor(Item::Thread(done.clone())));
+    mail.looked(30.0);
+    mail.selection = open;
+    assert!(mail.unseen_in(&done));
+    mail.looked(40.0);
+    assert!(mail.unseen_in(&done), "not in sight till it says so");
+    mail.mail_in_sight("reply", true, 40.0);
+    mail.looked(41.0);
+    assert!(!mail.unseen_in(&done));
+}
+
+/// One folded away with the others isn't drawn: Done opens it.
+#[test]
+fn done_unfolds_the_reply_it_shows() {
+    let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true), ("own", 70_000, "b-sent", true, false)]);
+    mail.folded.push("reply".into());
+    let at = |mail: &Mail| mail.reader.page.as_ref().is_some_and(|p| mail.shows_in_full(p, 1));
+    assert!(!at(&mail));
+    let _ = mail.step(Event::Archive, 20.5);
+    assert!(at(&mail) && mail.acts.is_empty());
+}
+
+/// Opened from the files, a conversation has them under it, and is drawn all the same: Done isn't refused for ever.
+#[test]
+fn a_reply_is_seen_in_an_email_opened_from_files() {
+    let done = Key::new("acct-1", "done");
+    let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+    let open = mail.selection.clone();
+    let _ = mail.step(Event::Files(browse::Act::All), 20.0);
+    mail.selection = open;
+    assert!(mail.browse_place().is_some() && mail.open_key() == Some(&done) && mail.came_unseen("reply"));
+    mail.mail_in_sight("reply", true, 21.0);
+    mail.looked(22.1);
+    assert!(!mail.unseen_in(&done));
+    assert_eq!(mail.saw(&done, false).and_then(|s| s.messages), Some(2));
+}
+
+/// Done on a system notification, with that conversation open behind it and the reply out of sight there: it's sent,
+/// with what the notification showed. A service that doesn't check for more is asked as before.
+#[test]
+fn done_on_a_notification_does_not_wait_for_the_open_page() {
+    let done = Key::new("acct-1", "done");
+    for checks in [true, false] {
+        let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+        mail.dir.leaves_replies = checks;
+        mail.saw_notification(Some((done.clone(), 61_000)));
+        let _ = mail.step(Event::ArchiveItem(Item::Thread(done.clone())), 20.4);
+        mail.saw_notification(None);
+        assert_eq!(mail.acts.iter().map(|a| a.seen.iter().map(|s| s.date_ms).collect::<Vec<_>>()).collect::<Vec<_>>(), if checks { vec![vec![61_000]] } else { vec![] });
+        assert_eq!(mail.unseen_in(&done), mail.open_key() == Some(&done), "only for that press");
+    }
+}
+
+/// Two picked, one of them open beside the list, and it gets a reply half a second before Done: that one stays.
+#[test]
+fn a_picked_one_that_is_open_stays_with_a_reply_nobody_has_seen() {
+    let [done, second] = ["done", "second"].map(|id| Key::new("acct-1", id));
+    for (secs, goes) in [(0.5, vec![&second]), (1.1, vec![&done, &second])] {
+        let mut mail = came_into_the_open_one(true, &[("reply", 60_000, "b-inbox", false, true)]);
+        assert_eq!(mail.shown_key(), Some(&done));
+        mail.mail_in_sight("reply", true, 20.0);
+        mail.looked(20.0 + secs);
+        mail.last_now = 20.0 + secs;
+        mail.bulk_keys(pick::Bulk::Archive, vec![done.clone(), second.clone()], 20.0 + secs, &mut Effects::new());
+        let went: Vec<Key> = match sends(&mut mail).expect("sent").0 {
+            Req::ActAll { keys: Some(keys), .. } => keys,
+            Req::Act { target: Target::Thread(key), .. } => vec![key],
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(went.iter().collect::<Vec<_>>(), goes, "after {secs} s");
+    }
+}
+
+/// What isn't news in the open conversation holds nothing up: one's own, a draft, one read elsewhere, and what is
+/// further up and only read in late.
+#[test]
+fn only_a_new_mail_from_somebody_else_waits_to_be_seen() {
+    let done = Key::new("acct-1", "done");
+    for (id, later, mailbox, from_me, unread, waits) in [("own", 5_000, "b-sent", true, true, false), ("draft", 5_000, "b-drafts", false, true, false), ("read", 5_000, "b-inbox", false, false, false), ("earlier", -500, "b-inbox", false, true, false), ("reply", 5_000, "b-inbox", false, true, true)] {
+        let mail = came_into_the_open_one(false, &[(id, later, mailbox, from_me, unread)]);
+        assert_eq!((mail.came_unseen(id), mail.unseen_in(&done)), (waits, waits), "{id}");
+    }
+}
+
 /// What isn't drawn can't be told as seen, whatever has its place and however the change is made. The app has a reply
 /// to it all the same, in the newest thirty of the inbox that it looks through for sign-ins.
 #[test]

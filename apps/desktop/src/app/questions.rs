@@ -23,7 +23,7 @@ impl Ran {
         Ran::sized(name, 760.0, (2, 0.3))
     }
 
-    fn sized(name: &str, height: f32, pace: (u32, f64)) -> Ran {
+    pub(super) fn sized(name: &str, height: f32, pace: (u32, f64)) -> Ran {
         let path = std::env::temp_dir().join(format!("inbox-headless-{}-{name}", std::process::id()));
         let mut app = App::new(Saved::default(), Store::memory(), Profile { path, fixture: true, disposable: true }, true, Instant::now());
         app.step(Event::SetPreset(inbox_core::PresetId::Column));
