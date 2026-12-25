@@ -99,7 +99,7 @@ fn bleed(look: ReaderLook, extra: f32) -> f32 {
 }
 
 /// A card's inner content width between its left and right `CARD_PAD` edges, in a pane `pane` wide.
-fn card_inner_width(look: ReaderLook, pane: f32) -> f32 {
+pub(crate) fn card_inner_width(look: ReaderLook, pane: f32) -> f32 {
     let (_, width) = column_edges(look, pane);
     let reach = bleed_in(look, pane, 0.0);
     (width + 2.0 * reach - 2.0 * CARD_PAD).max(120.0).floor()
@@ -142,6 +142,12 @@ pub fn pane() -> f32 {
 }
 
 /// The height of the reader's pane (a frame late; a first frame assumes a roomy one).
+/// The least a conversation's page is tall: the tray less the row over it. As tall as the tray, it
+/// could always be scrolled by that row, and one that fits opened with its subject out of sight.
+fn page_least() -> f32 {
+    (theme::frame::body() - crate::shell::zen::reader_top_height()).max(0.0)
+}
+
 fn pane_height() -> f32 {
     rune::memo::layout_size(KEY).map_or(900.0, |[_, h]| h)
 }
@@ -170,10 +176,11 @@ fn lead(pane: f32, width: f32) -> f32 {
 /// smaller title where the pane is narrow.
 fn fit(look: ReaderLook, pane: f32) -> ReaderLook {
     let room = pane - 2.0 * margin(pane) - 2.0 * INSET;
-    let measure = reading::MEASURE.min(room).max(200.0).floor();
+    let calm = CALM.get();
+    let measure = if calm { reading::MEASURE_CALM } else { reading::MEASURE }.min(room).max(200.0).floor();
     let narrow = measure < reading::NARROW;
     let title = if narrow && look.title.size > reading::TITLE_NARROW.size { reading::TITLE_NARROW } else { look.title };
-    let body = if narrow { reading::BODY_NARROW } else if BODY_STEP.get() { reading::BODY_LARGER } else { reading::BODY };
+    let body = if narrow { reading::BODY_NARROW } else if calm { reading::BODY_CALM } else if BODY_STEP.get() { reading::BODY_LARGER } else { reading::BODY };
     ReaderLook { body, measure, title, sender: reading::SENDER, ..look }
 }
 
@@ -189,6 +196,16 @@ pub fn column_edges(look: ReaderLook, pane: f32) -> (f32, f32) {
 thread_local! {
     /// Text size is Larger: the body takes `reading::BODY_LARGER` (17/28 once zoomed).
     static BODY_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// The conversation is an issue opened from Newsletters: set to be read (`reading::BODY_CALM`).
+    static CALM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether what's open is read from Newsletters, for the reader's type and measure (`fit`).
+pub fn set_calm(on: bool) {
+    CALM.set(on);
 }
 
 /// The person's text size, for the reader's body step (`fit`).
@@ -365,13 +382,37 @@ pub(crate) fn file_size(bytes: u64) -> String {
     }
 }
 
+/// What would run is a program before it's anything it was sent as.
+pub(crate) fn program_kind(mime: &str, name: &str, detected: Option<&str>) -> Option<(String, &'static Icon)> {
+    files::program(name, mime, detected).map(|what| (files::program_words(name, what), &glyphs::FILE))
+}
+
+/// What an attachment's row says it is: sent as `mime`, and found to be `detected` once it's here.
+fn row_kind(mime: &str, name: &str, detected: Option<&str>) -> (String, &'static Icon) {
+    if let Some(runs) = program_kind(mime, name, detected) {
+        return runs;
+    }
+    let mime = detected.unwrap_or(mime);
+    match files::special(mime, name) {
+        files::Special::Message => ("Forwarded message".to_owned(), &icons::ENVELOPE),
+        _ => kind(mime, name),
+    }
+}
+
 /// What kind of file an attachment is, in a word.
 pub(crate) fn kind(mime: &str, name: &str) -> (String, &'static Icon) {
     let m = mime.to_ascii_lowercase();
+    // What would run says so before anything its name or its sender's type claims.
+    // (A type is only its sender's word here; what the bytes say is asked in `program_kind`.)
+    if let Some(what) = files::program(name, &m, None) {
+        return (files::program_words(name, what), &glyphs::FILE);
+    }
     // An extension reads as a kind only when it looks like one: two to five letters or digits,
     // after a name ("README" has none, ".env" is a name, "a.b.c.d.e.f" ends in a letter).
     let ext = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, e)| e.to_ascii_uppercase()).filter(|e| (2..=5).contains(&e.chars().count()) && e.chars().all(|c| c.is_ascii_alphanumeric()) && e.chars().any(|c| c.is_ascii_alphabetic()));
-    if m.starts_with("image/") {
+    // By its name where the server sent it as plain bytes, as it often does a PNG.
+    let picture = m.starts_with("image/") || (m == "application/octet-stream" && ext.as_deref().is_some_and(|e| matches!(e, "PNG" | "JPG" | "JPEG" | "GIF" | "WEBP" | "HEIC" | "HEIF" | "TIFF" | "TIF" | "BMP" | "AVIF")));
+    if picture {
         return (ext.unwrap_or_else(|| "Image".to_owned()), &glyphs::FILE_IMAGE);
     }
     let word = match m.as_str() {
@@ -484,11 +525,7 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
             _ => (a.detected.clone(), None),
         };
         let mime = here_type.as_deref().unwrap_or(&a.mime);
-        let special = files::special(mime, &a.name);
-        let (what, glyph) = match special {
-            files::Special::Message => ("Forwarded message".to_owned(), &icons::ENVELOPE),
-            _ => kind(mime, &a.name),
-        };
+        let (what, glyph) = row_kind(&a.mime, &a.name, here_type.as_deref());
         let downloadable = a.downloadable && !byteless(&a.mime);
         // The engine refuses a file over its limit before fetching any of it; say so up front.
         let too_large = a.too_large && !demo;
@@ -532,9 +569,16 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
         let size = if n == 0 { "Empty".to_owned() } else if a.size_estimated && here_bytes.is_none() { format!("about {}", file_size(n)) } else { file_size(n) };
         // Space on a web attachment: where it would open, said here and nowhere else.
         let noted = mail.file_note().is_some_and(|(nm, np)| *nm == id && *np == a.id);
+        // A program, and one whose name dresses it as a document: said on its row, in the ink of a
+        // warning when it's dressed up.
+        let runs = files::program(&a.name, &a.mime, here_type.as_deref());
+        let poses = runs.is_some() && inbox_core::program::poses(&a.name);
         let meta = match (&busy, &why, &ready) {
+            _ if noted && runs.is_some() => format!("{what}: it doesn't open from mail. Save keeps it"),
             _ if noted && files::shortcut(&a.name, &a.mime) => "A shortcut to a web address: it doesn't open from mail. Save keeps it".to_owned(),
-            _ if noted => "Opens in your browser · Return opens it".to_owned(),
+            _ if noted && files::page_like(&a.mime, &a.name, here_type.as_deref(), None) => "Opens in your browser · Return opens it".to_owned(),
+            // A saved message, a feed: Return hands it to the app that reads its kind.
+            _ if noted => "Opens in another app · Return opens it".to_owned(),
             (Some((got, Some(of))), _, _) if sized && *of > 0 && *got > 0 && got <= of => format!("Downloading {} of {}", file_size(*got), file_size(*of)),
             (Some((got, _)), _, _) if *got > 0 => format!("Downloading · {}", file_size(*got)),
             (Some(_), _, _) => "Downloading…".to_owned(),
@@ -569,7 +613,7 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
         };
         let mut words = col().gap(1.0).grow(1.0).shrink().min_w(0.0)
             .child(text(title.clone()).font(ty::UI_MEDIUM).color(if opens || busy.is_some() { i.text } else { i.muted }).truncate().a11y_hidden())
-            .child(text(meta.clone()).font(ty::META).color(if failed.is_some_and(|w| w != files::Why::Offline) || (too_large && ready.is_none() && !a.cached) { k.c.danger.fg } else { i.faint }).truncate().a11y_hidden());
+            .child(text(meta.clone()).font(ty::META).color(if poses || failed.is_some_and(|w| w != files::Why::Offline) || (too_large && ready.is_none() && !a.cached) { k.c.danger.fg } else { i.faint }).truncate().a11y_hidden());
         if let Some((got, of)) = busy {
             let track = row().key("progress").w(PROGRESS_W).h(2.0).mt(3.0).radius(1.0).fill(i.rule).clip_rounded(1.0).a11y_hidden();
             words = words.child(match of.filter(|n| sized && *n > 0 && got <= *n) {
@@ -885,9 +929,10 @@ fn invite<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: Rea
     let held = mail.invitation_held(&id);
     let gone = match (since, f.kind) {
         (Some(Kind::Update), Kind::Cancellation) => Some("Rescheduled since: see the newer invitation below."),
-        (Some(Kind::Cancellation), _) => Some("Cancelled since, so there's nothing to answer."),
+        (Some(Kind::Cancellation), _) => Some("Canceled since, so there's nothing to answer."),
         (Some(Kind::Update), _) if answering => Some("Changed since: answer the newer invitation below."),
         (_, Kind::Cancellation) => Some("This event won't take place, so there's nothing to answer."),
+        _ if answering && given.is_none() && f.over(mail.clock()) => Some("This event is over."),
         _ => None,
     };
     let answer = if let Some(words) = gone {
@@ -902,7 +947,7 @@ fn invite<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: Rea
                     Partstat::Tentative => "You answered maybe",
                     _ => "You declined",
                 };
-                let words = if stands { format!("{did}; your answer stands.") } else { format!("{did}.") };
+                let words = if mail.invitation_sending(&id) { crate::words::ANSWER_SENDING.to_owned() } else if stands { format!("{did}; your answer stands.") } else { format!("{did}.") };
                 // While its reply is held, the answer can be taken back with Undo; Change answer
                 // comes once it's gone (a second reply then follows the first).
                 row()
@@ -968,7 +1013,7 @@ fn invite<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: Rea
     // The invitation's own page, folded under the block when the block says it all.
     let page = original.map(|open| {
         let words = if open { "Hide the original invitation" } else { "Show the original invitation" };
-        invite_button::<S>(k, "invite-original".into(), words, words.to_owned(), None, Event::ToggleInvitationOriginal(id.clone()))
+        invite_button::<S>(k, "invite-original".into(), words, words.to_owned(), None, Event::ToggleInvitationOriginal(id.clone())).expanded(open)
     });
     let tail = (open.is_some() || page.is_some()).then(|| row().key("invite-tail").gap(4.0).ml(-8.0).center_y().children(open).children(page));
     let line = |s: String| text(s).font(ty::UI).color(i.muted).wrap().w_full();
@@ -1153,11 +1198,11 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
         )
         // A preview that would show only a few words (a narrow pane, large text) is left out
         // rather than cut to a fragment.
-        .children((look.measure - name_w - 2.0 * INSET - 3.0 * 14.0 - 64.0 >= 120.0).then(|| text(m.header.preview.chars().take(FOLDED_SHAPED).collect::<String>()).font(reading::FOLDED).color(i.muted).truncate_fade().grow(1.0).shrink().a11y_hidden()))
+        .children((look.measure - name_w - 2.0 * INSET - 3.0 * 14.0 - 64.0 >= 120.0).then(|| text(m.header.preview.chars().take(FOLDED_SHAPED).collect::<String>()).font(reading::FOLDED).color(i.muted).truncate().grow(1.0).shrink().a11y_hidden()))
         .children((look.measure - name_w - 2.0 * INSET - 3.0 * 14.0 - 64.0 < 120.0).then(|| el().grow(1.0).a11y_hidden()))
         .children(m.header.attachments.iter().any(|a| !a.inline).then(|| icon(&icons::PAPERCLIP, 13.0).color(i.faint).a11y_hidden()))
         // A draft says so where a sent message has its date.
-        .child(if draft { text("Draft").font(weight(ty::META, 600.0)).color(i.text).a11y_hidden() } else { text(mail.clock().list_date(m.header.date)).font(ty::META).color(i.faint).a11y_hidden() })
+        .child(if draft { text("Draft").font(weight(ty::META, 600.0)).color(i.text).a11y_hidden() } else { text(mail.clock().message_date(m.header.date)).font(ty::META).color(i.faint).a11y_hidden() })
         .on_press_tx(move |s: &mut S, tx| s.send(Event::ToggleMessage(id.clone()), tx));
     k.interactive(r)
 }
@@ -1171,6 +1216,8 @@ fn more_row<S: Host>(k: &Kit, mail: &Mail, account: &str, hidden: &[&ReaderMessa
     for m in hidden {
         // Names only: an address belongs on the message, not in the summary of a run.
         let n = sender_name(mail, account, m);
+        // "You", as on the messages themselves.
+        let n = if is_me(mail, m) && n == "Me" { "You".to_owned() } else { n };
         if !names.contains(&n) {
             names.push(n);
         }
@@ -1487,7 +1534,7 @@ fn images_line<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &Reader
     let manual = !mail.auto_images() || guarded;
     // In the default automatic case, stay quiet while images load (they fade in smoothly).
     if html.images_loading(id) {
-        return manual.then(|| text("Loading images…").key("images").font(ty::META).color(i.faint));
+        return manual.then(|| text("Loading images…").key("images").role("status").font(ty::META).color(i.faint));
     }
     let failed = html.images_failed(id);
     let counts = html.picture_counts(id);
@@ -1539,7 +1586,7 @@ fn images_line<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &Reader
         // Only offer "Always show from this sender" when automatic images are off (and never for
         // Spam or suspicious/impostor mail).
         let always = always.filter(|_| !mail.auto_images() && !guarded && mail.showed_images(id) && counts.total > 0)?;
-        return Some(row().key("images").gap(2.0).my(-4.0).center_y().child(text("Images shown  ·").font(ty::META).color(i.faint).label("Images shown")).child(always));
+        return Some(row().key("images").gap(2.0).my(-4.0).center_y().child(text("Images shown  ·").role("status").font(ty::META).color(i.faint).label("Images shown")).child(always));
     }
     let target = id.to_owned();
     let show = row()
@@ -1617,6 +1664,53 @@ thread_local! {
     static ROOMS: std::cell::RefCell<std::collections::HashMap<String, (f32, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static VIEW_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
+
+/// A conversation being opened on one of its messages, until its page has been laid out once.
+struct Opened {
+    message: String,
+    at: rune::time::Instant,
+    /// The page's top, and the message's top and height, as laid out (window points).
+    page: Option<f32>,
+    card: Option<(f32, f32)>,
+}
+
+thread_local! {
+    static OPENED: std::cell::RefCell<Option<Opened>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A conversation opens on its message `id` (its first new one, else its newest): once it's laid out
+/// it goes to its top instead, where that message can be read from there (`reads_from_top`).
+pub fn opened_on(id: &str) {
+    OPENED.set(Some(Opened { message: id.to_owned(), at: rune::time::Instant::now(), page: None, card: None }));
+}
+
+/// Whether the message a conversation opens on can be read with the page at its top, the subject in
+/// sight: all of it but its last line or two, or a good start of a long one. `top` and `tall`: where
+/// it is on the page; `view`: what shows of the page over the action bar.
+fn reads_from_top(top: f32, tall: f32, view: f32) -> bool {
+    top + (tall - 60.0).clamp(0.0, 240.0) <= view
+}
+
+/// What was laid out of the conversation being opened; with both known, its page is placed, once.
+/// Only a few points taller than the window, it used to open at its very end, its subject out of
+/// sight and the room kept for a notice standing empty.
+fn place_opened(tx: &mut Tx, seen: impl FnOnce(&mut Opened)) {
+    let top = OPENED.with_borrow_mut(|o| {
+        let opened = o.as_mut()?;
+        seen(opened);
+        let (page, (card, tall)) = opened.page.zip(opened.card)?;
+        // One that took its time to come has been scrolled by the person since, perhaps.
+        let fresh = opened.at.elapsed().as_secs_f32() < 1.0;
+        *o = None;
+        Some(fresh && reads_from_top(card - page, tall, page_least() - BAR_ROOM))
+    });
+    if top == Some(true) {
+        tx.scroll_to_y(KEY, 0.0);
+    }
+}
+
+/// The action bar's height at the foot of a conversation, with the gap over it.
+const BAR_ROOM: f32 = 46.0;
 
 thread_local! {
     /// Each message shown in full: its top where it was last drawn (window points).
@@ -2326,7 +2420,7 @@ fn fold_control<S: Host>(k: &Kit, id: &str, fold: Fold, open: bool) -> El {
         .label(said.clone())
         .help(said)
         .expanded(open)
-        .h(22.0)
+        .h(24.0)
         .px(8.0)
         .gap(4.0)
         .center_y()
@@ -2344,7 +2438,8 @@ fn fold_control<S: Host>(k: &Kit, id: &str, fold: Fold, open: bool) -> El {
             s.send(Event::ToggleQuoted(target.clone()), tx);
         });
     target_el = if open { target_el.fill(i.selected).hover(i.list_cursor) } else { target_el.hover(i.chip) };
-    row().child(target_el)
+    // Its dots stand on the words' own edge; the fill under the pointer reaches past it.
+    row().ml(-8.0).child(target_el)
 }
 
 thread_local! {
@@ -2600,6 +2695,8 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
                         .label(label)
                         .h(28.0)
                         .px(6.0)
+                        // Alone on its line, its word starts where the sender's name does.
+                        .ml(if notes == 1 { -6.0 } else { 0.0 })
                         .my(-4.0)
                         .center()
                         .radius(6.0)
@@ -2620,10 +2717,10 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     let fold_id = h.id.clone();
     // Its first line centred where the folded line's middle is, from the card's top.
     let top = row().key("header").w_full().gap(12.0).items_start().mt(FOLDED_H / 2.0 - MESSAGE_PAD - look.sender.line_height / 2.0);
-    let top = if mail.is_newest_id(&h.id) { top } else { top.cursor(rune::Cursor::Pointer).on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::FlipMessage(fold_id.clone()), tx)) };
-    // The date in the list's short form ("9:16 PM", "Sat", "28 Nov"), as Superhuman's "JUN 13";
-    // the exact time under the pointer and in the details.
-    let when = mail.clock().list_date(h.date);
+    let top = if mail.is_newest_id(&h.id) { top } else { top.cursor(rune::Cursor::Pointer).on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::FlipMessage(fold_id.clone()), tx)).label(format!("Fold {who_said}'s message")).expanded(true) };
+    // The list's short date with its time ("9:16 PM", "Sat 9:16 PM", "28 Nov, 9:16 PM"); the
+    // exact time under the pointer and in the details.
+    let when = mail.clock().message_date(h.date);
     // The actions fold into "More" before the sender's name would show fewer than ten
     // characters beside them and the date.
     let buttons = 1 + if mail.directory().rights(&key.account).reply { 2 + usize::from(h.to.len() + h.cc.len() > 1) } else { 0 };
@@ -2646,7 +2743,9 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
 /// characters that could disguise it (direction controls, other invisible controls); the
 /// safe `name` is only what it's saved as.
 pub(crate) fn file_name(name: &str, original: Option<&str>) -> String {
-    let raw = original.filter(|n| !n.trim().is_empty()).unwrap_or(name);
+    // "unnamed part" is what a mail source calls a file that came without a name: it goes by the
+    // name it's saved as.
+    let raw = original.filter(|n| !n.trim().is_empty() && !n.trim().eq_ignore_ascii_case("unnamed part")).unwrap_or(name);
     let clean: String = raw.chars().filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{feff}')).collect();
     if clean.trim().is_empty() { name.to_owned() } else { clean }
 }
@@ -2755,11 +2854,14 @@ fn details(k: &Kit, mail: &Mail, m: &ReaderMessage, pad: f32) -> El {
     let to: Vec<(&str, Option<&str>)> = h.to.iter().map(|p| (p.name.as_str(), p.address.as_deref())).filter(|(n, a)| real(n, *a)).collect();
     let cc: Vec<(&str, Option<&str>)> = h.cc.iter().map(|p| (p.name.as_str(), p.address.as_deref())).filter(|(n, a)| real(n, *a)).collect();
     let fallback = to.is_empty() && cc.is_empty();
+    // A crowd's addresses scroll in a few lines of their own, so the message stays in sight.
+    const CROWD: usize = 20;
+    let crowd = |key: &str, n: usize, e: El| if n > CROWD { col().key(format!("details-{key}-{}", h.id)).label(format!("{n} recipients")).w_full().max_h(112.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(e) } else { e };
     if !to.is_empty() {
-        c = c.child(line("To", list(to)));
+        c = c.child(crowd("to", to.len(), line("To", list(to))));
     }
     if !cc.is_empty() {
-        c = c.child(line("Cc", list(cc)));
+        c = c.child(crowd("cc", cc.len(), line("Cc", list(cc))));
     }
     // No To or Cc with an address (a Bcc, undisclosed recipients): where it came, as the line
     // above the details names it.
@@ -2770,7 +2872,8 @@ fn details(k: &Kit, mail: &Mail, m: &ReaderMessage, pad: f32) -> El {
     if let Some(kind) = h.attachments.iter().find_map(|f| files::signature_part(&f.name, &f.mime)) {
         c = c.child(line("Signed", format!("{kind} · not checked by Aplos Mail")));
     }
-    if let Some(subject) = mail.reader().page.as_ref().map(|p| p.title.clone()).filter(|t| !t.trim().is_empty()) {
+    // The message's own, which a reply can change; the conversation's where it isn't kept.
+    if let Some(subject) = m.headers.subject.clone().or_else(|| mail.reader().page.as_ref().map(|p| p.title.clone())).filter(|t| !t.trim().is_empty()) {
         c = c.child(line("Subject", subject));
     }
     // Between hairlines across the whole card (the caller reaches it out to the card's edges,
@@ -2807,6 +2910,8 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
     // what's never shown there (the address, details, unsubscribing).
     let more = {
         let target = id.clone();
+        // Everything with whoever wrote it (parts/between.rs), when that's someone else.
+        let with = m.header.from.address.clone().filter(|a| a.contains('@') && !mail.is_mine(a) && mail.own_account(a).is_none()).map(|a| (w::everything_with(m.header.from.name.split_whitespace().next().unwrap_or(&a)), a));
         let unsub = mail.unsubscribe_of(&id).is_some() && mail.unsub_state(&id).is_none_or(|st| matches!(st, crate::mail::UnsubState::Failed(_)));
         let b = row()
             .key("msg-more")
@@ -2841,6 +2946,9 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
                     menu = menu.item(PopupItem::new("plain", w::title(structured_label, false))).separator();
                 }
                 menu = menu.item(PopupItem::new("details", w::title(w::MESSAGE_DETAILS, false))).item(PopupItem::new("copy", w::title(w::COPY_SENDER, false)));
+                if let Some((words, _)) = &with {
+                    menu = menu.item(PopupItem::new("with", words.clone()));
+                }
                 if let Some((on, _)) = &trust {
                     menu = menu.item(PopupItem::new("trust", w::title(if *on { "Stop always showing images from this sender" } else { "Always show images from this sender" }, false)));
                 }
@@ -2849,6 +2957,7 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
                 }
                 let t = target.clone();
                 let trust = trust.clone();
+                let with = with.clone();
                 tx.popup_menu(menu, "msg-more", move |s: &mut S, picked, tx| {
                     let e = match picked.as_deref() {
                         Some("reply") => Event::ReplyTo(t.clone(), Mode::Reply),
@@ -2858,6 +2967,10 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
                         Some("browser") => Event::OpenInBrowserOf(t.clone()),
                         Some("details") => Event::ToggleDetails(t.clone()),
                         Some("copy") => Event::CopySenderOf(t.clone()),
+                        Some("with") => match &with {
+                            Some((_, a)) => Event::FindWith(format!("with:{a} ")),
+                            None => return,
+                        },
                         Some("trust") => match &trust {
                             Some((on, _)) => Event::AllowImages(t.clone(), !on),
                             None => return,
@@ -2998,7 +3111,8 @@ pub fn ready_to_show(mail: &Mail, html: &Html, key: &Key, look: ReaderLook) -> b
 /// where the real header puts them.
 fn pending_header(k: &Kit, mail: &Mail, s: &Summary, look: ReaderLook) -> El {
     let i = theme::ink(k.dark);
-    let when = if look.measure < reading::NARROW { mail.clock().list_date(s.facts.date) } else { mail.clock().full_date(s.facts.date) };
+    // As the header that replaces it says it, so nothing moves when the message arrives.
+    let when = mail.clock().message_date(s.facts.date);
     let who = if s.facts.sender.trim().is_empty() { s.facts.sender_address.clone().unwrap_or_default() } else { s.facts.sender.clone() };
     row()
         .key("pending-header")
@@ -3039,6 +3153,13 @@ fn draft_message<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderL
     if !shown.is_empty() {
         body = body.child(text(shown).font(look.body).color(i.muted).wrap().w_full().a11y_hidden());
     }
+    // The reader has only the start of a long one: carried on from here, the rest would be gone
+    // without a word. Drafts takes up the whole where it's on this computer.
+    if crate::compose::cut_here(m) {
+        let said = if m.text_cut.is_some() { crate::words::DRAFT_TOO_LONG } else { crate::words::DRAFT_LONG };
+        body = body.child(text(said).key("draft-cut").font(ty::UI).color(i.muted).role("status").wrap().w_full());
+        return col().key(format!("m-{}", h.id)).w_full().gap(12.0).py(8.0).role("group").label("Your draft").child(top).child(body);
+    }
     body = body.child(row().gap(6.0).center_y().child(icon(&icons::REPLY, 13.0).color(i.faint).a11y_hidden()).child(text("Continue writing").font(ty::UI).color(i.faint).a11y_hidden()));
     // Its heading reads as every message's does; what's written and "Continue writing" are one
     // button under it.
@@ -3059,12 +3180,13 @@ fn draft_message<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderL
         .cursor(rune::Cursor::Pointer)
         .child(body)
         .on_press_tx({
-            let (parent, kept) = (parent.clone(), kept.clone());
-            move |s: &mut S, tx: &mut Tx| continue_draft::<S>(s, tx, &parent, &kept)
+            let (entry, parent, kept) = (h.id.clone(), parent.clone(), kept.clone());
+            move |s: &mut S, tx: &mut Tx| continue_draft::<S>(s, tx, &entry, &parent, &kept)
         });
     // The heading is part of what continues it under the pointer, and stays a heading of its
     // own for VoiceOver; the keys use the button.
     let i2 = theme::ink(k.dark);
+    let entry = h.id.clone();
     let whole = col()
         .key(format!("m-{}", h.id))
         .w_full()
@@ -3077,7 +3199,7 @@ fn draft_message<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderL
         .hover(i2.hover)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| continue_draft::<S>(s, tx, &parent, &kept))
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| continue_draft::<S>(s, tx, &entry, &parent, &kept))
         // A pointer target for the eye; to VoiceOver a group holding the heading and the button.
         .role("group")
         .label("Your draft")
@@ -3086,9 +3208,21 @@ fn draft_message<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderL
     whole
 }
 
-/// Carries on writing a draft in the composer in place, as a reply to the message it answers,
-/// with its words where the composer opened empty.
-fn continue_draft<S: Host>(s: &mut S, tx: &mut Tx, parent: &Option<String>, kept: &Option<String>) {
+/// Carries on writing a draft in the composer in place: the one kept here, else the account's own
+/// (`entry`) as Drafts opens it, with its people, subject and files. A new reply with only its words
+/// went to whoever wrote before, though it may be a forward to somebody else. (The demo's accounts
+/// have no drafts to take up: there it is a reply with its words.)
+fn continue_draft<S: Host>(s: &mut S, tx: &mut Tx, entry: &str, parent: &Option<String>, kept: &Option<String>) {
+    let key = s.mail().open_key().cloned();
+    if let Some((key, id)) = key.and_then(|k| s.composer().outbox.draft_for(&k).map(|d| d.id.clone()).map(|id| (k, id))) {
+        s.send(Event::OpenOwnDraft { id, account: key.account, conversation: Some(key.id) }, tx);
+        return;
+    }
+    let own = s.mail().open_key().and_then(|k| s.mail().directory().account(&k.account)).is_some_and(|a| a.info.kind != "synthetic");
+    if own {
+        s.send(Event::ContinueDraft { entry: entry.to_owned(), had_text: kept.is_some() }, tx);
+        return;
+    }
     match parent {
         Some(p) => s.send(Event::ReplyTo(p.clone(), Mode::Reply), tx),
         None => s.send(Event::OpenReply, tx),
@@ -3140,7 +3274,7 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
     // the invitation's own page (Google's grid, Outlook's text) folds under them.
     let facts = mail.invitation(m);
     let invited = facts.is_some();
-    let fold_original = facts.as_ref().is_some_and(|f| f.says_all(h.from.address.as_deref()));
+    let fold_original = facts.as_ref().is_some_and(|f| f.says_all(h.from.address.as_deref()) && !crate::mail::invite::has_note(h.text.as_deref().unwrap_or(""), &f.summary));
     let original_folded = fold_original && !mail.is_invitation_original_open(&h.id);
     body = body.children(invite::<S>(k, mail, key, m, look, fold_original.then_some(!original_folded)));
     // Inline `glance::card` renders only when no eligible Aplos summary exists (short human mail,
@@ -3329,6 +3463,9 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
                     }
                     m.insert(id.clone(), r[1])
                 });
+                if OPENED.with_borrow(|o| o.as_ref().is_some_and(|o| o.message == id)) {
+                    place_opened(tx, |o| o.card = Some((r[1], r[3])));
+                }
                 tx.live_only();
             }
         })
@@ -3416,7 +3553,7 @@ fn unshowable<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderLook
             let px = (look.body.size * 0.82).round();
             text(raw).font(TextStyle::new(px, 400.0).lh((look.body.size * 1.25).round()).family(rune::Family::SystemMono)).color(i.muted).selectable(true).selection_color(k.selection())
         });
-        c = c.child(shown.unwrap_or_else(|| text("Its original couldn't be shown either. File › Save Original… keeps it as it was sent.").font(ty::META).color(i.muted)));
+        c = c.child(shown.unwrap_or_else(|| text("Its original couldn't be shown either. File › Save Original… keeps it as it was sent.").role("alert").font(ty::META).color(i.muted)));
     } else {
         c = c.child(
             row()
@@ -3545,7 +3682,7 @@ fn action_bar<S: Host>(
     mail: &Mail,
     key: &Key,
     to: &str,
-    draft: Option<&str>,
+    draft: Option<&crate::compose::Draft>,
     has_draft: bool,
     group: bool,
     can_reply: bool,
@@ -3558,11 +3695,21 @@ fn action_bar<S: Host>(
     let card_hov = card_hover(k.dark);
     let mut left_items = Vec::new();
 
+    // An issue from Newsletters: how much of it the person reads, and what to do about it.
+    left_items.extend(crate::parts::reading::foot::<S>(k, mail, key));
+
     // Keep 1-click draft resume visible on the left whenever an unsent draft exists.
     if can_reply && has_draft {
         let words = draft
-            .map(|b| b.split_whitespace().take(12).collect::<Vec<_>>().join(" "))
+            .map(|d| d.fields.body.split_whitespace().take(12).collect::<Vec<_>>().join(" "))
             .filter(|w| !w.is_empty());
+        // The key that carries this one on, and its picture.
+        let (cap, picture) = match draft.map(|d| crate::to_choice::People::of(mail, d).map_or(d.mode, |p| p.kind(d))) {
+            Some(Mode::ReplyAll) => ("A", &actions::REPLY_ALL),
+            Some(Mode::Forward) => ("F", &FORWARD),
+            _ => ("R", &icons::REPLY),
+        };
+        let own = draft.map(|d| Event::OpenOwnDraft { id: d.id.clone(), account: key.account.clone(), conversation: Some(key.id.clone()) });
         let spoken = match (&words, to.is_empty()) {
             (Some(w), _) => format!("Continue your draft: {w}"),
             (None, true) => "Continue your draft".to_owned(),
@@ -3573,7 +3720,7 @@ fn action_bar<S: Host>(
             .key("reply-closed")
             .role("button")
             .label(spoken)
-            .shortcut_hint("R")
+            .shortcut_hint(cap)
             .h(30.0)
             .pl(10.0)
             .pr(if show_cap { 7.0 } else { 10.0 })
@@ -3591,7 +3738,7 @@ fn action_bar<S: Host>(
             .focus_ring(2.0, 2.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(icon(&icons::REPLY, 14.0).color(i.text).a11y_hidden())
+            .child(icon(picture, 14.0).color(i.text).a11y_hidden())
             .child(text("Continue").font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
             .children(words.as_ref().map(|w| {
                 text(format!("· {w}"))
@@ -3602,9 +3749,44 @@ fn action_bar<S: Host>(
                     .min_w(0.0)
                     .a11y_hidden()
             }))
-            .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenReply, tx));
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(own.clone().unwrap_or(Event::OpenReply), tx));
         if show_cap {
-            b = b.child(keycap::chip(k, "R").ml(2.0));
+            b = b.child(keycap::chip(k, cap).ml(2.0));
+        }
+        left_items.push(k.interactive(theme::craft::press(b)));
+    }
+
+    // Reply, first and in the same place under every mail that can be answered, whatever is suggested
+    // after it. Under mail that looks like someone it isn't it's there, and quieter.
+    if can_reply && !has_draft && crate::parts::chips::replies_here(mail, key) {
+        let posing = mail.reader().page.as_ref().is_some_and(|p| p.key == *key && p.messages.iter().any(|m| m.impostor.is_some()));
+        let ink = if posing { i.muted } else { i.text };
+        // Its key answers the mail the keys are on: with them on an older one, that's another answer
+        // than this button's, and it doesn't show the key.
+        let cap = mail.reply_key_answers_newest() && !theme::frame::touch();
+        let mut b = row()
+            .key("reply-first")
+            .role("button")
+            .label(if to.is_empty() { "Reply".to_owned() } else { format!("Reply to {to}") })
+            .h(30.0)
+            .pl(10.0)
+            .pr(if cap { 8.0 } else { 10.0 })
+            .gap(7.0)
+            .center_y()
+            .radius(theme::craft::KEY)
+            .border(1.0, i.rule)
+            .hover(card_hov)
+            .press(i.pressed)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::REPLY, 14.0).color(i.muted).a11y_hidden())
+            .child(text("Reply").font(ty::UI_MEDIUM).color(ink).a11y_hidden())
+            .children(cap.then(|| keycap::words(k, "R")))
+            .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ReplyNewest, tx));
+        if mail.reply_key_answers_newest() {
+            b = b.shortcut_hint("R");
         }
         left_items.push(k.interactive(theme::craft::press(b)));
     }
@@ -3744,6 +3926,79 @@ pub fn reaches_others(mail: &Mail, key: &Key) -> bool {
     })
 }
 
+/// Whether the opened mail gives a bill and when it's due by itself: its summary, or the card on a
+/// message shown in full.
+fn bill_below(mail: &Mail, key: &Key, page: Option<&inbox_api::ReaderPage>) -> bool {
+    use crate::mail::glance::{Glance, TotalKind};
+    use inbox_api::{HeroFact, HeroTotalKind};
+    if let Some(t) = summary::eligible_triage(mail, key) {
+        let hero = t.summary.as_ref().and_then(|s| s.hero.as_ref());
+        return matches!(hero, Some(HeroFact::Total { kind: HeroTotalKind::Invoice, due: Some(_), .. }));
+    }
+    page.is_some_and(|p| p.messages.iter().enumerate().any(|(n, m)| mail.shows_in_full(p, n) && matches!(crate::mail::smart::of_message(mail, m), Some(Glance::Total(t)) if t.kind == TotalKind::Invoice && t.due.is_some())))
+}
+
+/// Why an opened bill has no button to pay it, in the engine's words.
+fn pay_note(page: Option<&inbox_api::ReaderPage>) -> Option<String> {
+    let row = &page?.triage.as_ref()?.row;
+    row.row_actions.iter().find(|a| a.live() && a.kind == inbox_api::ActionKind::PayInvoice && a.confirm == inbox_api::ConfirmationPolicy::Blocked).and_then(|a| a.detail.clone())
+}
+
+/// Why the conversation is in Needs you, under its subject, with one press to take it out: None
+/// anywhere else, and over mail that looks like someone it isn't, which has its own line.
+fn why_line<S: Host>(k: &Kit, mail: &Mail, key: &Key, page: Option<&inbox_api::ReaderPage>) -> Option<El> {
+    if !mail.in_needs_you(key) || page.is_some_and(|p| p.messages.iter().any(|m| m.impostor.is_some())) {
+        return None;
+    }
+    let triage = page.and_then(|p| p.triage.as_ref());
+    // "Invitation to answer" over one that's called off, or for someone else, isn't so.
+    if triage.is_some_and(|t| t.row.row_actions.iter().any(|a| a.kind.answered().is_some())) && page.is_some_and(|p| mail.invitation_wants_answer(p) == Some(false)) {
+        return None;
+    }
+    let summary = mail.summary(key);
+    let row_triage = triage.map(|t| &t.row).or_else(|| summary.and_then(|s| s.triage.as_ref()))?;
+    let who = summary.map(|s| crate::parts::rows::who(s).0).unwrap_or_default();
+    let said = crate::parts::why::over_mail(crate::parts::why::of(row_triage, &who, mail.clock())?, bill_below(mail, key, page));
+    let i = theme::ink(k.dark);
+    // With nothing more to say, where it is: the button beside it answers that.
+    let words = text(said.unwrap_or_else(|| crate::words::IN_NEEDS_YOU.to_owned())).font(ty::UI).color(i.muted);
+    let words = match triage {
+        Some(t) => words.help(summary::format_why_explanation(t)),
+        None => words,
+    };
+    Some(
+        row()
+            .key("why-here")
+            .gap(4.0)
+            .center_y()
+            .child(words)
+            .child(
+                k.interactive(
+                    row()
+                        .key("not-needed")
+                        .role("button")
+                        .label(crate::words::NOT_NEEDED)
+                        .h(24.0)
+                        .px(8.0)
+                        .center_y()
+                        .radius(theme::craft::KEYCAP)
+                        .focusable(true)
+                        .focus_ring(2.0, 1.0, i.accent)
+                        .hover(i.hover)
+                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                        .cursor(rune::Cursor::Pointer)
+                        .help("Move it to Updates")
+                        .shortcut_hint("-")
+                        .child(text(crate::words::NOT_NEEDED).font(ty::UI_MEDIUM).color(i.faint).a11y_hidden())
+                        .on_press_tx({
+                            let event = Event::NotNeeded(key.clone());
+                            move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)
+                        }),
+                ),
+            ),
+    )
+}
+
 /// The title, its byline, the summary/full two-card pair, and the messages.
 #[allow(clippy::too_many_arguments)]
 fn page<S: Host>(
@@ -3777,12 +4032,19 @@ fn page<S: Host>(
     meta.extend(crate::parts::quiet::byline(mail, key));
     let watched = mail.is_watched(key);
     let mut byline = row().key("byline").w_full().gap(8.0).center_y().flex_wrap();
-    let has_byline = !meta.is_empty() || watched;
+    // Why it's in Needs you, and the way to say it shouldn't be (parts/why.rs).
+    let why = why_line::<S>(k, mail, key, page);
+    let pay = pay_note(page);
+    let has_byline = !meta.is_empty() || watched || why.is_some() || pay.is_some();
     let mut spoken = meta.clone();
     if watched {
         spoken.push("Watching".to_owned());
     }
-    byline = byline.label(spoken.join(", "));
+    byline = byline.label(spoken.join(", ")).children(why);
+    // Under a title that starts at the right (Arabic, Hebrew), it starts there too.
+    if rune::Direction::of(&subject).is_some_and(rune::Direction::is_rtl) {
+        byline = byline.justify_end();
+    }
     if !meta.is_empty() {
         byline = byline.child(text(meta.join("  ·  ")).font(ty::UI).color(i.muted).a11y_hidden());
     }
@@ -3791,7 +4053,7 @@ fn page<S: Host>(
             row()
                 .key("thread-watching")
                 .role("button")
-                .label("Watching thread — stop watching")
+                .label("Stop watching this conversation")
                 .h(22.0)
                 .px(8.0)
                 .gap(4.0)
@@ -3807,6 +4069,9 @@ fn page<S: Host>(
             k.dark,
         );
         byline = byline.child(k.interactive(pill));
+    }
+    if let Some(pay) = pay {
+        byline = byline.child(text(pay).key("why-no-pay").font(ty::UI).color(i.text).w_full());
     }
     // A short window has room for two lines of it.
     let short = pane_height() < 560.0;
@@ -3829,7 +4094,7 @@ fn page<S: Host>(
     // A short window (split view, a laptop's half): the subject is one line in the action line
     // instead of a title block, so the message starts in the window's top third (74).
     let mut title = Some(title);
-    let mut doc = col().key("messages").w_full().children(if short { None } else { title.take() });
+    let mut doc = col().key("messages").w_full().children(if short || look.title_in_band { None } else { title.take() });
     if short {
         // The frame's band carries the subject in a short window (frame round 9).
         doc = doc
@@ -4133,6 +4398,24 @@ pub(crate) fn card_slot(look: ReaderLook) -> (El, f32) {
     (row().w(reach_width(look, reach)).ml(-reach), CARD_PAD)
 }
 
+/// The bar at a conversation's foot: its reply suggestions, Done and More.
+pub(crate) const REPLY_BAR: &str = "reply-bar-dock";
+/// How far over the pane's foot it holds while the conversation runs past it.
+pub(crate) const BAR_FOOT: f32 = 12.0;
+
+/// The page's own tone under a bar stuck at the pane's foot, down to the pane's edge: a line of the mail
+/// showed there cut in half. It reaches up behind the bar's round corners.
+fn foot_cover(page: rune::Color) -> El {
+    // A hair past the edge: the bar's place is rounded, and a hair of the mail showed under it.
+    let down = BAR_FOOT + theme::frame::safe()[2] + 2.0;
+    el().key("foot-cover").pin(Some(0.0), None, Some(0.0), Some(-down)).h(down + CARD_R).fill(page).a11y_hidden()
+}
+
+/// How far a card's words stand in from the reading column's edge, for a heading over a card.
+pub(crate) fn card_text_x(look: ReaderLook) -> f32 {
+    CARD_PAD - bleed(look, 0.0)
+}
+
 /// One of the person's messages on its way (parts/compose.rs `outgoing`), drawn as the message
 /// its sent copy will be: the same card, header and text, its original folded behind the same
 /// "…", so the copy takes its place in the conversation with nothing moving (W5: the borderless
@@ -4157,13 +4440,20 @@ pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: 
     });
     let (beside, below) = if narrow { (None, line) } else { (line, None) };
     let first = row().w_full().gap(8.0).min_w(0.0).center_y().h(look.sender.line_height).child(name).children(beside);
+    let ticking = !problem && (crate::words::is_sends_in(&when) || when.contains('%'));
+    let mut state_el = text(when).key("send-state").font(ty::META).color(if problem { k.c.danger.fg } else { i.faint }).ml(6.0);
+    if problem {
+        state_el = state_el.role("alert");
+    } else if !ticking {
+        state_el = state_el.role("status");
+    }
     let header = row()
         .key("header")
         .w_full()
         .gap(12.0)
         .items_start()
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(first).children(below.map(|e| row().min_w(0.0).child(e))))
-        .child(row().h(look.sender.line_height).center_y().child(text(when).key("send-state").font(ty::META).color(if problem { k.c.danger.fg } else { i.faint }).ml(6.0)));
+        .child(row().h(look.sender.line_height).center_y().child(state_el));
     // Its text as the copy's will read (`read_text`): the words, then the original folded.
     let quote_font = if look.body.size < reading::BODY.size { reading::QUOTE_NARROW } else { reading::QUOTE };
     let whole = if quote_text.trim().is_empty() { words.to_owned() } else { format!("{}\n\n{quote_text}", words.trim_end()) };
@@ -4227,6 +4517,7 @@ fn notice_room(mail: &Mail, shown: &str, composing: bool) -> f32 {
 /// The conversation the reader shows (key), in a scroll view that fills the height it's given.
 pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate::compose::Composer, key: &Key, look: ReaderLook) -> El {
     set_text_size(mail.settings().text_size);
+    set_calm(mail.at_newsletters());
     let pane = pane();
     let look = fit(look, pane);
     let summary = mail.summary(key);
@@ -4267,7 +4558,9 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         .page
         .as_ref()
         .filter(|p| p.key == *key)
-        .and_then(|p| p.messages.last())
+        // Whom the button answers (`Event::ReplyNewest`): the newest that surely came or went, not what
+        // only stands last.
+        .and_then(|p| mail.to_answer(&p.messages, None))
         .map(|m| {
             // Replying to one's own message goes to whoever it went to.
             // This account's own message (another of the person's accounts is someone to answer).
@@ -4298,8 +4591,8 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     let shown_key = crate::mail::key_str(key);
     let room = notice_room(mail, &shown_key, composing);
     let line = look.body.line_height;
-    let draft_words = (!composing).then(|| composer.outbox.draft_for(key).map(|d| d.fields.body.as_str())).flatten();
-    let has_draft = !composing && (mail.has_draft(key) || draft_words.is_some());
+    let own_draft = (!composing).then(|| composer.outbox.draft_for(key)).flatten();
+    let has_draft = !composing && (mail.has_draft(key) || own_draft.is_some());
     let can_remind = mail.can_remind(key);
     let can_archive = mail.rights(key).archive;
     let outgoing_list: Vec<_> = composer
@@ -4324,7 +4617,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             mail,
             key,
             &to,
-            draft_words,
+            own_draft,
             has_draft,
             group,
             can_reply,
@@ -4333,14 +4626,16 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             promote_done,
             look.measure,
         );
-        // Borderless frosted pill matching the sticky compose card (~40% pass-through, blur 20):
-        // stays invisible while resting below the last card (`shift == 0`), fading in smoothly
-        // over the first 16pt once stuck to the viewport bottom.
+        // Borderless frosted pill matching the sticky compose card (blur 20, a little of the page
+        // through it; in the dark almost none: a letter keeps its white page there, and through it
+        // the bar was a smoky grey its own words couldn't be read on): stays invisible while
+        // resting below the last card (`shift == 0`), fading in smoothly over the first 16pt once
+        // stuck to the viewport bottom.
         let frost_back = el()
             .key("reply-bar-back")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .radius(CARD_R)
-            .fill(i.page.alpha(if k.dark { 0.375 } else { 0.72 }))
+            .fill(i.page.alpha(if k.dark { 0.94 } else { 0.72 }))
             .backdrop_blur(FROST_BLUR)
             .stuck_reveal(16.0)
             .a11y_hidden();
@@ -4354,34 +4649,38 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .a11y_hidden();
         let (slot, _) = card_slot(look);
         let dock = slot
-            .key("reply-bar-dock")
+            .key(REPLY_BAR)
             .px(PAD_X)
             .py(PAD_Y)
             .mt(SPACE + 4.0 - PAD_Y)
             .center_y()
+            // It only keeps a press off the message behind it: not a button to a screen reader.
             .on_press(|_: &mut S| {})
+            .role("group")
+            .child(foot_cover(i.page).stuck_reveal(16.0))
             .child(frost_back)
             .child(frost_well)
             .child(inner);
-        if composer.gliding() { dock } else { dock.sticky_bottom(12.0 + theme::frame::safe()[2]) }
+        if composer.gliding() { dock } else { dock.sticky_bottom(BAR_FOOT + theme::frame::safe()[2]) }
     });
     let sticky_composer = show_composer.then(|| {
         let i = theme::ink(k.dark);
-        // Translucent `i.page` backing + borderless `i.well` (~30% pass-through, blur 20):
+        // Translucent `i.page` backing + borderless `i.well` (blur 20; as the bar's, above):
         // composites to the exact same solid tone over bare `i.page` at rest, while cards
         // scrolling behind gently frost through.
         let back = el()
             .key("reply-well-back")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .radius(CARD_R)
-            .fill(i.page.alpha(if k.dark { 0.53 } else { 0.76 }))
+            .fill(i.page.alpha(if k.dark { 0.94 } else { 0.76 }))
             .backdrop_blur(FROST_BLUR)
             .a11y_hidden();
         let well = col()
             .key("reply-well")
             .w_full()
             .radius(CARD_R)
-            .fill(i.well)
+            // A new message's ground: it's the same box, and in the dark one was black and one grey.
+            .fill(card_ink(k.dark))
             .pt(4.0)
             .pb(4.0)
             .child(crate::parts::compose::area::<S>(k, mail, composer, look));
@@ -4391,9 +4690,11 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .radius(CARD_R)
             .mt(SPACE)
             .on_press(|_: &mut S| {})
+            .role("group")
+            .child(foot_cover(i.page).stuck_reveal(16.0))
             .child(back)
             .child(well);
-        if composer.gliding() { dock } else { dock.sticky_bottom(12.0 + theme::frame::safe()[2]) }
+        if composer.gliding() { dock } else { dock.sticky_bottom(BAR_FOOT + theme::frame::safe()[2]) }
     });
     let doc = col()
         .key("page")
@@ -4404,7 +4705,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         .pb(if composing { 12.0 + theme::frame::safe()[2] } else if mail.reader().keep_room { 96.0 + pane_height() } else { 96.0 })
         // While a reply is written the page is at least the pane's height, the reply filling
         // what the conversation leaves, Send at its foot (a short window's too, B1).
-        .min_h(if composing { (theme::frame::body() - room).max(0.0) } else { 0.0 })
+        .min_h(if composing { (page_least() - room).max(0.0) } else { 0.0 })
         .opacity(if unseen { 0.0 } else { 1.0 })
         .child(rune::memo("messages", messages_v, || {
             // Past the per-message boundaries, the conversation's own parts (its title, the
@@ -4578,7 +4879,10 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         // always drawn whole and where it ends up.
         // The notice's room goes under the page, not on the reader's frame: the viewport's
         // height stays put as the notice comes and goes, and the page still scrolls clear of it.
-        .child(col().key(format!("conversation-{shown_key}")).w_full().min_h(theme::frame::body()).fill(theme::ink(k.dark).page).pb(room).transition(rune::Transition::none()).instant_changes().child({
+        .child(col().key(format!("conversation-{shown_key}")).w_full().min_h(page_least()).fill(theme::ink(k.dark).page).pb(room).transition(rune::Transition::none()).instant_changes().on_layout_tx(|_s: &mut S, r: [f32; 4], tx: &mut Tx| {
+            place_opened(tx, |o| o.page = Some(r[1]));
+            tx.live_only();
+        }).child({
             // The column at its leading edge (`lead`), the pane's gutter kept past it.
             let (at, _) = column_edges(look, pane);
             row().w_full().pl(at).pr(margin(pane)).child(doc.w_full().max_w(width + 24.0)).child(el().grow(1.0).a11y_hidden())
@@ -4823,6 +5127,27 @@ mod tests {
     use super::*;
     use inbox_api::{ContentState, Header, MessageHeaders, ReaderMessage, ReaderPage, TextState};
     use inbox_api::mail::Person;
+
+    #[test]
+    fn a_program_sent_as_a_forwarded_message_is_called_a_program() {
+        assert_eq!(row_kind("message/rfc822", "invoice.pdf.exe", None).0, "A program, not a document");
+        assert_eq!(row_kind("message/rfc822", "note.eml", Some("application/x-executable")).0, "Program");
+        assert_eq!(row_kind("message/rfc822", "note.eml", None).0, "Forwarded message");
+        // A sender's own type names no program: what's pressed goes by the name and the bytes.
+        assert_eq!(row_kind("application/x-executable", "report.pdf", None).0, "PDF");
+    }
+
+    #[test]
+    fn a_conversation_a_little_taller_than_the_window_opens_at_its_subject() {
+        let view = 648.0 - BAR_ROOM;
+        // Ana's three messages: the newest whole but for its fold, from the top.
+        assert!(reads_from_top(488.0, 152.0, view));
+        // One long newest message after two folded ones: its start is enough.
+        assert!(reads_from_top(300.0, 4000.0, view));
+        // Six messages: the newest is out of sight from the top, so it opens there.
+        assert!(!reads_from_top(900.0, 152.0, view));
+        assert!(!reads_from_top(560.0, 152.0, view));
+    }
 
     struct HeaderTestHost {
         mail: Mail,

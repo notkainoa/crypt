@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::quiet_hours::QuietHours;
 use crate::views::{Density, PresetChanges, PresetId, ReaderPosition, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -42,7 +43,7 @@ impl Appearance {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Badge {
-    /// Important's unread conversations: the number its tab and the menu bar item show. The default.
+    /// Needs you's unread conversations: the number its tab and the menu bar item show. The default.
     #[default]
     Important,
     /// Every inbox's unread conversations.
@@ -64,7 +65,7 @@ impl Badge {
 
     pub fn name(self) -> &'static str {
         match self {
-            Badge::Important => "Important",
+            Badge::Important => "Needs you",
             Badge::All => "All unread",
             Badge::Off => "Off",
         }
@@ -232,6 +233,15 @@ impl TextSize {
     }
 }
 
+/// A sender the person keeps unfolded: their name and the addresses they wrote from then, so a
+/// new name on their mail doesn't fold it again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Unfolded {
+    pub name: String,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "version")]
@@ -293,6 +303,12 @@ pub struct Settings {
     /// Automatically archive sign-in / 2FA code and magic-link emails once they expire; on by default.
     #[serde(default = "on", alias = "auto_archive_expired_signin")]
     pub auto_archive_signin_codes: bool,
+    /// Updates, Newsletters and Everything Else show one row a sender; on by default.
+    #[serde(default = "on")]
+    pub fold_senders: bool,
+    /// Senders the person unfolded for good, by the engine's id for each.
+    #[serde(default)]
+    pub never_fold: BTreeMap<String, Unfolded>,
     /// How the window lays out the list and a conversation: Split (the default, auto-Zen when narrow) or Always Zen.
     #[serde(default)]
     pub view_layout: ViewLayout,
@@ -315,6 +331,10 @@ pub struct Settings {
     /// the rest into the sidebar buckets; on by default (off: deterministic filing only).
     #[serde(default = "on")]
     pub ai_home_sorting: bool,
+    /// Scheduled quiet hours during which new-mail notifications are silenced and summarized once
+    /// the quiet window ends; off by default.
+    #[serde(default)]
+    pub quiet_hours: QuietHours,
 }
 
 /// How the reader opens a conversation (Settings › AI › Reading). `Smart`, the default, opens
@@ -549,6 +569,8 @@ impl Default for Settings {
             open_motion: OpenMotion::Instant,
             reduce_motion: false,
             auto_archive_signin_codes: true,
+            fold_senders: true,
+            never_fold: Default::default(),
             view_layout: ViewLayout::Split,
             row_lines: RowLines::TwoLine,
             split_width: SPLIT_WIDTH,
@@ -556,6 +578,7 @@ impl Default for Settings {
             ai_row_summaries: true,
             ai_row_actions: true,
             ai_home_sorting: true,
+            quiet_hours: QuietHours::default(),
         }
     }
 }
@@ -684,6 +707,8 @@ mod aplos_tests {
         assert_eq!(s.thread_read_mode, ThreadReadMode::Smart);
         assert!(s.ai_row_summaries && s.ai_row_actions && s.ai_home_sorting);
         assert!(s.auto_archive_signin_codes && s.auto_archive_expired_signin());
+        assert_eq!(s.quiet_hours, QuietHours::default());
+        assert!(!s.quiet_hours.enabled);
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).expect("ser")).expect("de");
         assert_eq!(back, s);
 

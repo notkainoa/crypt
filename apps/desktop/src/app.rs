@@ -39,17 +39,55 @@ mod reminders;
 mod write;
 // Reply chips' requests (mail/chips.rs).
 mod chips;
+// Words typed where every letter is a command (app/typing.rs).
+mod typing;
+// Return on a focused button (app/enter.rs).
+mod enter;
 // Aplos suggested action execution, URL verification, and safe AI draft insertion.
 mod triage_actions;
+pub(crate) use triage_actions::{SIGN_IN, sign_in};
+#[cfg(test)]
+mod left_drafts;
+#[cfg(test)]
+mod far_row;
+#[cfg(test)]
+mod private_draft;
+#[cfg(test)]
+mod held_rows;
+#[cfg(test)]
+mod box_quick;
+#[cfg(test)]
+mod questions;
+#[cfg(test)]
+mod found_keys;
+#[cfg(test)]
+mod box_words;
+#[cfg(test)]
+mod went_on;
+#[cfg(test)]
+mod undo_moves;
+#[cfg(test)]
+mod rows_spoken;
+#[cfg(test)]
+mod no_nudges;
+#[cfg(test)]
+mod refused;
+#[cfg(test)]
+mod asked;
 // Snippets: the message's offer and Settings › Snippets (parts/snippets.rs).
 mod snippets;
 /// Autopilot rules' asks and answers (app/rules.rs).
 mod rules;
+#[cfg(test)]
+mod quiet_rounds;
 
 pub const APP_ID: &str = "me.kainoa.aplos";
 
 /// How long one poll spends draining the engine before it leaves the rest for the next frame.
 const DRAIN: Duration = Duration::from_millis(2);
+/// How long, in seconds, the settings file goes between two writes of when each account last
+/// synced (an account's first time is written at once). They're only read at launch.
+const SYNCED_EVERY: f64 = 600.0;
 
 pub struct App {
     pub mail: Mail,
@@ -136,6 +174,8 @@ pub struct App {
     placed: Option<inbox_api::Key>,
     /// A draft deleted from the Drafts list is on its way back: it returns to the list, closed.
     quiet_back: bool,
+    /// The refused messages the last such notice was about, and what it said.
+    refused_said: (Vec<String>, String),
     /// The window's width as the view last laid it out (0 before the first frame).
     pub window_width: std::cell::Cell<f32>,
     /// Split view (shell/split.rs): where its divider is being dragged to, and whether the
@@ -156,6 +196,12 @@ pub struct App {
     images_asked: bool,
     /// The letter that last opened a field, and whether it has come back up (`App::blocks_opener`).
     opener: Option<(char, bool)>,
+    /// The tab last brought into sight, its place among the tabs, and the window's width then.
+    tab_in_sight: Option<(String, usize, i32)>,
+    /// A Return that went on to a button as Space (app/enter.rs).
+    entered: Option<enter::Sent>,
+    /// The button a sheet was opened from by the keys, which it gives them back to (app/enter.rs).
+    from_button: enter::From,
     /// A mailbox just opened: its list holds its top until then while its pages land, unless
     /// the person moves the cursor off its first row.
     top_until: f64,
@@ -170,8 +216,16 @@ pub struct App {
     unsent: Vec<crate::compose::Draft>,
     /// "Remind me if no reply" chosen on a conversation: its words, for the engine's answer.
     followup_notice: Option<(String, Option<String>)>,
+    /// The pages it opened.
+    #[cfg(test)]
+    pages: Vec<String>,
+    /// The mail's own files it opened, asked where to save, or brought the keys to.
+    #[cfg(test)]
+    files_opened: Vec<String>,
     /// What was asked of a conversation just opened, whose messages aren't here yet.
     when_read: Option<(inbox_api::Key, Event, Instant)>,
+    /// The keys pressed one after another with no field to take them.
+    typed_run: typing::Run,
     /// The row chosen for a list that had none (rest_cursor): not the person's choice.
     rested: Option<crate::mail::Item>,
     /// The notice's emptying bar, for the notice it belongs to.
@@ -218,6 +272,8 @@ pub struct App {
     /// frames as a window does, rather than waiting for it.
     realtime: bool,
     store: Store,
+    /// When the sync times were last written to the settings file, on the window's clock.
+    synced_saved: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     control: control::Control,
     #[cfg(not(target_arch = "wasm32"))]
@@ -225,6 +281,10 @@ pub struct App {
     metrics: Metrics,
     /// Sender HTML: the documents the reader shows and their preparation.
     pub html: Html,
+    /// The last conversation or sender filed by hand (app/triage_actions.rs).
+    filings: Vec<triage_actions::Filing>,
+    /// The next one's number: never one used before.
+    next_filing: u64,
     /// The engine request that opened the conversation in the reader, which closing it names.
     open_request: Option<u64>,
     /// The message being written and those on their way.
@@ -269,6 +329,8 @@ pub struct App {
     pub agents: crate::agents::Agents,
     /// User themes watcher has been started (deferred to `on_ready` when using a built-in theme).
     themes_started: bool,
+    /// The next view loads the fallback fonts.
+    warm_fonts: std::cell::Cell<bool>,
 }
 
 /// Timings for INBOX_METRICS=1: launch to the first list landing and to the frame after it,
@@ -453,6 +515,7 @@ impl App {
             reader_place: None,
             placed: None,
             quiet_back: false,
+            refused_said: (Vec::new(), String::new()),
             window_width: std::cell::Cell::new(0.0),
             split_drag: std::cell::Cell::new(None),
             split_fits: std::cell::Cell::new(None),
@@ -462,14 +525,22 @@ impl App {
             swallow_until: f64::NEG_INFINITY,
             images_asked: false,
             opener: None,
+            entered: None,
+            from_button: enter::From::default(),
+            tab_in_sight: None,
             top_until: f64::NEG_INFINITY,
             stick_until: f64::NEG_INFINITY,
             restore_scroll: None,
             restore_cursor: None,
             rested: None,
             when_read: None,
+            typed_run: typing::Run::default(),
             unsent: Vec::new(),
             followup_notice: None,
+            #[cfg(test)]
+            pages: Vec::new(),
+            #[cfg(test)]
+            files_opened: Vec::new(),
             notice_timer: None,
             notice_stamp: None,
             send_notice: None,
@@ -492,11 +563,14 @@ impl App {
             preview_ready: None,
             realtime: headless && std::env::args().any(|a| a == "--realtime"),
             store,
+            synced_saved: None,
             #[cfg(not(target_arch = "wasm32"))]
             control: control::Control::default(),
             #[cfg(not(target_arch = "wasm32"))]
             native_control: native_control::NativeControl::default(),
             html,
+            filings: Vec::new(),
+            next_filing: 1,
             open_request: None,
             opened_files: std::cell::RefCell::new(Vec::new()),
             find_marks_for: None,
@@ -513,6 +587,8 @@ impl App {
             metrics: Metrics { launch_reader: false, stage: [None; 3], stepped: None, opened: None, formatted: None, launched, landed: None, painted: false, report: std::env::var_os("INBOX_METRICS").is_some(), window: None, longest_poll: Duration::ZERO, polls: 0 },
             agents: crate::agents::Agents::new(headless),
             themes_started,
+            // A headless run has no first frame to keep quick, and its captures want the fonts.
+            warm_fonts: std::cell::Cell::new(headless),
         };
         app.sync_drafts();
         if let Some(frame) = frame {
@@ -534,6 +610,7 @@ impl App {
             let ids = app.accounts.ms_accounts.iter().map(|(n, _)| n.clone()).collect();
             app.mail.set_microsoft(ids);
             app.mail.set_agent_unsub_ok(frame.agent_unsubscribe);
+            app.mail.set_sorted_again_read(frame.sorted_again_read);
         }
         // OpenCode's state, for what uses it outside Settings (unsubscribing through its agent),
         // and the screener's.
@@ -543,11 +620,7 @@ impl App {
         app.native.prefs = mac.unwrap_or_default();
         // The mailbox the person left, before the first list is asked for (`native::session`).
         crate::native::begin(&mut app, session);
-        // In headless runs, pre-warm fallback font tables synchronously for deterministic captures;
-        // in windowed launches, `native::run`'s `on_ready` runs `prewarm_fallback_fonts()` right
-        // after frame 1 so CoreText fallback loading (~70 ms) never blocks the first frame.
         if headless {
-            prewarm_fallback_fonts();
             app.settle(Duration::from_secs(30));
         }
         app
@@ -556,6 +629,7 @@ impl App {
     /// Deferred post-first-frame startup work invoked from `on_ready` (user themes folder watcher
     /// when a built-in theme was active at launch).
     pub(crate) fn on_window_ready(&mut self) {
+        self.warm_fonts.set(true);
         if !self.themes_started {
             self.themes_started = true;
             let wake = self.wake_up();
@@ -596,7 +670,7 @@ impl App {
             }
         }
         if self.composer.draft.is_none() {
-            return true;
+            return self.composer.outbox.keep_words(true);
         }
         // What's typed in To, Cc or Bcc and not yet a token is kept only in memory for an
         // account's draft (the engine stores recipients): it becomes tokens first, as closing the
@@ -604,7 +678,7 @@ impl App {
         self.composer.settle();
         self.composer.save_now();
         self.pump_compose();
-        let Some(limit) = wait else { return !self.native.draft_unsaved };
+        let Some(limit) = wait else { return self.composer.outbox.keep_words(true) && !self.native.draft_unsaved };
         let end = Instant::now() + limit;
         let saving = |s: &App| s.pending.values().any(|p| matches!(p, Pending::Compose(_)));
         for round in 0..2 {
@@ -618,7 +692,8 @@ impl App {
                 self.pump_compose();
             }
         }
-        !saving(self) && !self.native.draft_unsaved
+        // What the service hasn't answered for is written down here, for the next start.
+        self.composer.outbox.keep_words(true) && !self.native.draft_unsaved
     }
 
     /// Wakes the window's poll from another thread.
@@ -646,7 +721,7 @@ impl App {
 
     /// Keeps the frame as the person left it (store::Frame).
     pub fn save_panes(&self) {
-        self.store.save_frame(crate::store::Frame { nav_hidden: self.mail.nav_hidden(), sidebar: self.mail.sidebar_pinned(), sidebar_docked: self.mail.sidebar_docked(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached });
+        self.store.save_frame(crate::store::Frame { nav_hidden: self.mail.nav_hidden(), sidebar: self.mail.sidebar_pinned(), sidebar_docked: self.mail.sidebar_docked(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached, sorted_again_read: self.mail.sorted_again_read() });
     }
 
     /// A notice that came where none was up isn't drawn until the next frame (`notice_entering`).
@@ -683,7 +758,7 @@ impl App {
 
     /// A message's notice follows it (W5): in its hold, when it goes, counting down, with Undo;
     /// past it, "Sending…" while it's handed over; "Sent" a moment once the server has it, or
-    /// "Waiting to send" when it can't go yet. The same notice saying the next thing, in place:
+    /// that it waits when it can't go yet. The same notice saying the next thing, in place:
     /// none comes afresh, and Z's history is untouched. A refusal or a doubt says itself
     /// (`happened`): "Sending…" makes way for it.
     fn tend_send_notice(&mut self, now: f64, tx: &mut Tx) {
@@ -721,7 +796,7 @@ impl App {
             }
             Some(SendState::Held { .. }) => (crate::words::SENDING.to_owned(), Some(UndoRef::None), Some(SENDING_SECS)),
             Some(SendState::Sent) => (crate::words::SENT.to_owned(), Some(UndoRef::None), Some(SENT_SECS)),
-            Some(SendState::Waiting) => ("Waiting to send".to_owned(), Some(UndoRef::None), Some(crate::mail::NOTICE_SECS)),
+            Some(SendState::Waiting) => (crate::words::NOT_SENT_YET.to_owned(), Some(UndoRef::None), Some(crate::mail::NOTICE_SECS)),
             // Refused, not sure it went, back as a draft, going up in parts: its own notice says
             // so, which "Sending…" was keeping waiting.
             _ => {
@@ -761,10 +836,24 @@ impl App {
     fn place_page(&mut self, place: crate::mail::Opening, tx: &mut Tx) {
         let Some(key) = self.mail.shown_key().cloned() else { return };
         if crate::shell::reader_drawn(self) {
+            if self.placed.as_ref() != Some(&key) {
+                self.opens_by_itself(&place);
+            }
             self.scroll_reader(&place, tx);
             self.placed = Some(key);
         } else {
             self.reader_place = Some((key, place));
+        }
+    }
+
+    /// A conversation that opens on the message it picks itself (`Mail::opens_on`), not one a search
+    /// or a notification asked for, stays at its top where that message can be read from there.
+    fn opens_by_itself(&self, place: &crate::mail::Opening) {
+        if let crate::mail::Opening::Message(id) = place
+            && self.mail.finder().is_none()
+            && self.mail.opens_on().as_ref() == Some(id)
+        {
+            thread::opened_on(id);
         }
     }
 
@@ -801,6 +890,7 @@ impl App {
         }
         let place = self.reader_place.take().map(|(_, p)| p).or_else(|| self.mail.opening());
         if let Some(p) = place {
+            self.opens_by_itself(&p);
             self.scroll_reader(&p, tx);
         }
         self.placed = Some(key);
@@ -811,7 +901,7 @@ impl App {
     fn rest_cursor(&mut self) -> Option<String> {
         let m = &self.mail;
         // Drafts has its own cursor over the drafts.
-        if m.cursor().is_some() || !m.list_shown() || *m.overlay() != Overlay::None || m.list().items().is_empty() || m.arriving() || (m.in_drafts() && m.finder().is_none()) {
+        if m.cursor().is_some() || !m.list_shown() || *m.overlay() != Overlay::None || m.list().items().is_empty() || m.finder().is_some_and(|f| f.query.trim().is_empty()) || m.arriving() || (m.in_drafts() && m.finder().is_none()) {
             return None;
         }
         // Put there for the first key, not shown filled until one moves it (nor chosen for
@@ -820,6 +910,14 @@ impl App {
         self.run(fx, None);
         self.rested = self.mail.cursor();
         self.mail.cursor().map(|i| crate::mail::item_key(&i))
+    }
+
+    /// Says how something the person asked for went, in the one notice.
+    pub(crate) fn say(&mut self, kind: NoticeKind, words: String, tx: &mut Tx) {
+        // What went wrong stays twice as long, as every other failure does.
+        let secs = if kind == NoticeKind::Failed { 2.0 * crate::mail::NOTICE_SECS } else { crate::mail::NOTICE_SECS };
+        let fx = self.mail.compose_notice(kind, words, None, UndoRef::None, secs, tx.clock());
+        self.run(fx, Some(tx));
     }
 
     fn run(&mut self, effects: Vec<Effect>, mut tx: Option<&mut Tx>) {
@@ -873,6 +971,7 @@ impl App {
                 Effect::HtmlLanded => self.sync_html(true),
                 Effect::AllowChanges(account) => self.allow_changes(account),
                 Effect::Label(act) => self.label(act, tx.as_deref_mut()),
+                Effect::TakeBackFiling(id) => self.take_back_filing(id),
                 Effect::KeepAccount => {
                     self.accounts.held_remove = None;
                     self.accounts.revision += 1;
@@ -902,7 +1001,15 @@ impl App {
                 Effect::OpenFile { path, name, .. } => crate::web::download(&path.to_string_lossy(), &name),
                 #[cfg(not(target_arch = "wasm32"))]
                 Effect::OpenFile { path, name, detected } => {
-                    let Some(copy) = crate::mail::files::named_copy(&path, &name, detected.as_deref()) else { continue };
+                    let Some(copy) = crate::mail::files::named_copy(&path, &name, detected.as_deref()) else {
+                        // Its copy couldn't be made: the disk is full, or the download has gone.
+                        let now = self.mail.last_now();
+                        let fx = self.mail.compose_notice(NoticeKind::Failed, crate::words::file_not_opened(&name), None, UndoRef::None, crate::mail::NOTICE_SECS, now);
+                        self.run(fx, tx.as_deref_mut());
+                        continue;
+                    };
+                    #[cfg(test)]
+                    self.files_opened.push(format!("file {name}"));
                     if self.headless {
                         eprintln!("inbox: open attachment {}", copy.display());
                     } else {
@@ -974,6 +1081,8 @@ impl App {
                 }
                 Effect::QuickLookClose => self.close_quick_look(),
                 Effect::SaveDialog { message, part, name } => {
+                    #[cfg(test)]
+                    self.files_opened.push(format!("save {name}"));
                     let Some(tx) = tx.as_deref_mut() else { continue };
                     let options = rune::FileDialogOptions { title: "Save Attachment".to_owned(), directory: dirs_downloads(), file_name: Some(name), filters: Vec::new() };
                     tx.save_file(options, move |s: &mut App, result: rune::FileDialogResult, tx: &mut Tx| match result {
@@ -1002,6 +1111,8 @@ impl App {
                     }
                 }
                 Effect::OpenUrl(url) => {
+                    #[cfg(test)]
+                    self.pages.push(url.clone());
                     if self.headless {
                         eprintln!("inbox: open link {url}");
                     }
@@ -1010,6 +1121,8 @@ impl App {
                     }
                 }
                 Effect::Quiet(act) => self.quiet_act(act),
+                Effect::AnswerAsked { key, message, subject } => self.composer.outbox.answer_asked(&key, message, subject, crate::compose::now_ms()),
+                Effect::AnswerHeard(message) => self.composer.outbox.answer_heard(&message),
                 Effect::FollowOutgoing(id) => {
                     // An invitation's answer: its hold says what it is, Undo takes it back, and a
                     // changed answer takes the held one's place (round 18).
@@ -1061,10 +1174,16 @@ impl App {
                     }
                 }
                 // Asked for outside a handler (an engine's answer): given on the next poll, not lost.
-                Effect::FocusKey(key) => match tx.as_deref_mut() {
-                    Some(tx) => tx.focus_when_shown(key, true),
-                    None => self.focus_next = Some(key),
-                },
+                Effect::FocusKey(key) => {
+                    #[cfg(test)]
+                    if key.starts_with("file-") {
+                        self.files_opened.push(format!("at {key}"));
+                    }
+                    match tx.as_deref_mut() {
+                        Some(tx) => tx.focus_when_shown(key, true),
+                        None => self.focus_next = Some(key),
+                    }
+                }
                 Effect::FocusMessage(id) => {
                     if let Some(tx) = tx.as_deref_mut() {
                         tx.focus_when_shown(format!("m-{id}"), false);
@@ -1088,14 +1207,21 @@ impl App {
                     self.stick_until = f64::NEG_INFINITY;
                     if let Some(tx) = tx.as_deref_mut() {
                         // While searching, the row to show is a result's, not the mailbox's
-                        // underneath.
-                        if self.mail.browsing() {
+                        // underneath. Drafts and Scheduled have lists of their own.
+                        if key.starts_with("draft-row-") {
+                            tx.scroll_into_view(format!("draft-rows/{key}"));
+                        } else if key.starts_with("sched-row-") {
+                            tx.scroll_into_view(format!("sched-rows/{key}"));
+                        } else if self.mail.browsing() {
                             // The attachment browser's tiles: the row of them it's in.
                             if let Some(row) = crate::parts::browse::reveal_key(&key) {
                                 tx.scroll_into_view(format!("{}/{row}", crate::parts::browse::ROWS_KEY));
                             }
                         } else if self.mail.searching() {
                             tx.scroll_into_view(format!("{}/{key}", self.mail.found_key()));
+                        } else if let Some(row) = self.mail.receipt_row(&key) {
+                            // Receipts' rows stand under their months.
+                            tx.scroll_into_view(row);
                         } else {
                             tx.scroll_into_view(format!("{}/{key}", list::rows_key(&self.mail)));
                         }
@@ -1112,7 +1238,7 @@ impl App {
                 }
                 Effect::RevealTab(key) => {
                     if let Some(tx) = tx.as_deref_mut() {
-                        tx.scroll_into_view_in("tabs", key);
+                        tx.scroll_into_view_in("tabs", crate::shell::zen::tab_key(&key));
                     }
                 }
                 Effect::CheckMail => self.check_mail(),
@@ -1209,6 +1335,26 @@ impl App {
         self.pump_rules();
     }
 
+    /// An account's sync moved on. Returns whether the window has something to draw for it.
+    fn account_synced(&mut self, account: &str, state: inbox_api::SyncState, delta: &inbox_api::Delta, now: f64) -> bool {
+        let before = self.mail.directory().progress(account).synced_ms;
+        if state == inbox_api::SyncState::Removed {
+            self.account_left(account, now);
+        }
+        let news = self.mail.sync(account, state, delta);
+        let dir = self.mail.directory();
+        if dir.progress(account).synced_ms != before && (before.is_none() || self.synced_saved.is_none_or(|t| now - t >= SYNCED_EVERY)) {
+            // When each account last finished a sync outlives this run.
+            let times = dir.accounts.iter().filter_map(|a| dir.progress(&a.info.id).synced_ms.map(|ms| (a.info.id.clone(), ms))).collect();
+            self.store.save_synced(times);
+            self.synced_saved = Some(now);
+        }
+        if news {
+            self.accounts.revision += 1;
+        }
+        news
+    }
+
     /// Takes what the engine sent since the last frame, for at most `DRAIN`. Returns whether
     /// anything changed and whether more is waiting.
     fn drain(&mut self, now: f64, mut tx: Option<&mut Tx>) -> (bool, bool) {
@@ -1292,27 +1438,20 @@ impl App {
                 }
                 EngineEvent::TriageProgress(progress) => {
                     changed = true;
+                    // Said once, as it begins: the AI was asked a few times and didn't answer in time.
+                    let gave_up = |p: &Option<inbox_api::TriageProgress>| p.as_ref().is_some_and(|p| p.reason.as_deref() == Some("timeout"));
+                    let before = gave_up(&self.mail.ai.progress);
                     self.mail.ai.on_progress(progress);
+                    if !before && gave_up(&self.mail.ai.progress) {
+                        let fx = self.mail.compose_notice(NoticeKind::Info, crate::words::AI_GAVE_UP.to_owned(), None, UndoRef::None, 8.0, now);
+                        self.run(fx, None);
+                    }
                 }
                 EngineEvent::AiChat { run_id, event } => {
                     changed = true;
                     self.mail.ai.chat_event(run_id, event);
                 }
-                EngineEvent::Notice(EngineNotice::Account { account, state, delta }) => {
-                    changed = true;
-                    let before = self.mail.directory().progress(&account).synced_ms;
-                    if state == inbox_api::SyncState::Removed {
-                        self.account_left(&account, now);
-                    }
-                    self.mail.sync(&account, state, &delta);
-                    if self.mail.directory().progress(&account).synced_ms != before {
-                        // When each account last finished a sync outlives this run.
-                        let dir = self.mail.directory();
-                        let times = dir.accounts.iter().filter_map(|a| dir.progress(&a.info.id).synced_ms.map(|ms| (a.info.id.clone(), ms))).collect();
-                        self.store.save_synced(times);
-                    }
-                    self.accounts.revision += 1;
-                }
+                EngineEvent::Notice(EngineNotice::Account { account, state, delta }) => changed |= self.account_synced(&account, state, &delta, now),
                 EngineEvent::Reply { id, result } => {
                     let asked_of = self.asked_of.remove(&id);
                     match self.pending.remove(&id) {
@@ -1346,11 +1485,14 @@ impl App {
                         self.run(fx, tx.as_deref_mut());
                     }
                     // A read-ahead list page buffered off-screen or speculative Ahead cache fill
-                    // changes nothing visible unless revisions, version, or effects moved.
-                    Some(Pending::Mail(req)) if matches!(*req, Req::View { .. } | Req::WarmSplit { .. } | Req::Ahead { .. } | Req::AheadBody { .. } | Req::SignIns) => {
-                        let before = (self.mail.revisions(), self.mail.list().version, self.mail.pick_rev(), self.mail.arriving(), self.mail.signins_rev());
+                    // changes nothing visible unless revisions, version, or effects moved. Nor
+                    // does a message downloaded ahead of its conversation being opened, or a
+                    // change below the rows held but for the list's length; nor a directory that
+                    // says what the last one did.
+                    Some(Pending::Mail(req)) if (matches!(*req, Req::Hydrate { .. }) && self.only_list()) || matches!((&*req, &result), (Req::Directory, Ok(_))) || matches!(*req, Req::View { .. } | Req::WarmSplit { .. } | Req::Ahead { .. } | Req::AheadBody { .. } | Req::Changes { .. } | Req::SignIns | Req::Recommendations) => {
+                        let before = self.mail.sight();
                         let fx = self.mail.answer(*req, result, now);
-                        let moved = !fx.is_empty() || before != (self.mail.revisions(), self.mail.list().version, self.mail.pick_rev(), self.mail.arriving(), self.mail.signins_rev());
+                        let moved = !fx.is_empty() || before != self.mail.sight();
                         if moved {
                             changed = true;
                         }
@@ -1371,10 +1513,7 @@ impl App {
                         self.composer.revision += 1;
                         self.sync_drafts();
                     }
-                    Some(Pending::Native) => {
-                        changed = true;
-                        crate::native::answer(self, id, result);
-                    }
+                    Some(Pending::Native) => changed |= crate::native::answer(self, id, result),
                     Some(Pending::Write) => {
                         changed = true;
                         self.write_answer(id, result);
@@ -1519,7 +1658,7 @@ impl App {
             changed = true;
         }
         if self.html.poll() {
-            changed = true;
+            changed |= !self.only_list();
             // Pictures that landed above the reading place don't move the words being read.
             if let Some(tx) = tx.as_deref_mut() {
                 thread::keep_place(&self.html, tx);
@@ -1588,6 +1727,12 @@ impl App {
         self.frames <= 1
     }
 
+    /// Whether this view should load the fallback fonts (`warm_fallback_fonts`): once, in the
+    /// first view after the window has shown its first frame.
+    pub(crate) fn take_font_warming(&self) -> bool {
+        self.warm_fonts.take()
+    }
+
     /// Where the person is, as one serialisable value (`mail::Place`): the mailbox, the open
     /// conversation or the cursor's, whether the keys are in it, the list's scroll and a draft
     /// open for writing. The Mac app keeps it with the window and hands it back on relaunch.
@@ -1640,6 +1785,12 @@ impl App {
     fn read_now(&mut self, tx: &mut Tx) {
         let Some((key, event, asked)) = self.when_read.take() else { return };
         if self.mail.open_key() != Some(&key) {
+            // Left before the mail showed: an answer nobody gets is never let pass for one sent.
+            if matches!(event, Event::AnswerInvitationAt(_)) {
+                let now = self.mail.last_now();
+                let fx = self.mail.compose_notice(NoticeKind::Failed, "Your answer wasn't sent. Open the invitation to answer it.".to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, now);
+                self.run(fx, Some(tx));
+            }
             return;
         }
         let here = self.mail.reader().page.as_ref().is_some_and(|p| p.key == key && !p.messages.is_empty());
@@ -1704,7 +1855,8 @@ impl App {
     /// offset was clamped to the conversation without it).
     fn glide_to_reply(&mut self, tx: &mut Tx) {
         self.composer.glide_end = true;
-        self.composer.glide_began = Some(rune::time::Instant::now());
+        // With Reduce Motion the page is there at once: nothing glides, so nothing waits for it.
+        self.composer.glide_began = (!crate::shell::turn::reduced()).then(rune::time::Instant::now);
         tx.wake_at(tx.clock() + 1.0 / 120.0);
     }
 
@@ -1729,6 +1881,7 @@ impl App {
         let reader = Layout::of(&self.mail).reader();
         // The body's column and type, as the reader sets them for its pane's width.
         thread::set_text_size(self.mail.settings().text_size);
+        thread::set_calm(self.mail.at_newsletters());
         let (width, body) = thread::body_column(reader, self.reader_width());
         // In dark mode, light mode's style too: a message the dark-mode check sends to light paper
         // is set as light mode sets it.
@@ -1738,6 +1891,13 @@ impl App {
 
     /// Brings the reader's sender HTML up to date; `now` prepares what's missing before the
     /// frame instead of on the worker.
+    /// Nothing of any message's body is on screen: no conversation open or beside the list, no
+    /// message being written, no files. What's prepared ahead then changes no pixel, and drawing
+    /// for it made scrolling a list of designed mail rebuild the window on nearly every frame.
+    fn only_list(&self) -> bool {
+        !reader_shown(&self.mail) && self.composer.draft.is_none() && !self.mail.composing_new() && self.mail.browse_place().is_none()
+    }
+
     fn sync_html(&mut self, now: bool) {
         let look = self.html_look();
         let shown = reader_shown(&self.mail);
@@ -1924,7 +2084,7 @@ impl App {
         let Status::Failed(fault) = f.status else { return };
         if f.step == crate::accounts::Step::Password {
             let edit = match fault {
-                Fault::AuthRequired => &mut f.password,
+                fault if crate::accounts::password_refused(fault) => &mut f.password,
                 fault if crate::accounts::outgoing(fault).is_some() => &mut f.out_server,
                 _ => return,
             };
@@ -2053,6 +2213,38 @@ impl App {
             None => self.accounts.form.status = Status::Failed(Fault::Full),
         }
         self.accounts.revision += 1;
+    }
+
+    /// A change to an account that didn't work, and why: in Settings where it was asked for (its
+    /// sheet covers a notice, which then came long after), elsewhere a notice.
+    fn not_done(&mut self, account: String, what: &str, f: Fault) {
+        let line = format!("{what} {}", crate::mail::dir::sentence(f));
+        let here = match &self.accounts.detail {
+            Some(open) => *open == account,
+            None => self.settings_section == crate::parts::settings::Section::Accounts,
+        };
+        if here && *self.mail.overlay() == Overlay::Settings {
+            self.accounts.not_done = Some((account, line));
+            self.accounts.revision += 1;
+            return;
+        }
+        let now = self.mail.last_now();
+        let fx = self.mail.compose_late_notice(crate::mail::NoticeKind::Failed, line, None, crate::mail::UndoRef::None, crate::mail::NOTICE_SECS * 2.0, now);
+        self.run(fx, None);
+    }
+
+    /// A draft of the account's that can't be taken up: its conversation, and where that is open
+    /// already (Continue writing was pressed in it) that it can't.
+    fn not_continued(&mut self, account: String, conversation: Option<String>) {
+        let Some(conversation) = conversation else { return };
+        if self.mail.open_key().is_some_and(|k| k.account == account && k.id == conversation) {
+            let now = self.mail.last_now();
+            let fx = self.mail.compose_late_notice(crate::mail::NoticeKind::Info, crate::words::NOT_CONTINUED.to_owned(), None, crate::mail::UndoRef::None, crate::mail::NOTICE_SECS, now);
+            self.run(fx, None);
+            return;
+        }
+        let fx = self.mail.step(Event::OpenConversation { account, conversation }, 0.0);
+        self.run(fx, None);
     }
 
     /// The engine's answers about the person's clients.
@@ -2249,7 +2441,7 @@ impl App {
         self.accounts.added = None;
         // Never "Google-2".
         if let Some(name) = if by_address { address } else { name } {
-            let _sent = self.submit(Command::RenameAccount { account: id.clone(), name }, Pending::Rename);
+            let _sent = self.submit(Command::RenameAccount { account: id.clone(), name }, Pending::Rename(id.clone()));
         }
         if google {
             return;
@@ -2263,11 +2455,11 @@ impl App {
             .collect();
         let read_only = dir.account(&id).is_some_and(|a| crate::mail::dir::Rights::of(a).read_only());
         for (role, mailbox) in unnamed {
-            let _ = self.submit(Command::SetMailboxRole { account: id.clone(), role: role.to_owned(), mailbox: Some(mailbox) }, Pending::Role);
+            let _ = self.submit(Command::SetMailboxRole { account: id.clone(), role: role.to_owned(), mailbox: Some(mailbox) }, Pending::Role(id.clone()));
         }
         // Refused, the account stays readable and its row in Settings offers Allow changes.
         if read_only {
-            let _ = self.submit(Command::ConfigureImapWrites { account: id, archive: None, trash: None }, Pending::Role);
+            let _ = self.submit(Command::ConfigureImapWrites { account: id.clone(), archive: None, trash: None }, Pending::Role(id));
         }
     }
 
@@ -2838,6 +3030,7 @@ impl App {
             // the from-Settings AddAccount or Rule sheet so returning lands on the same section.
             if *before == Overlay::Settings {
                 self.accounts.detail = None;
+                self.accounts.not_done = None;
                 self.accounts.advanced = false;
                 if !matches!(now, Overlay::AddAccount { from_settings: true } | Overlay::Rule { from_settings: true }) {
                     self.settings_search = TextEdit::new("");
@@ -3012,6 +3205,35 @@ impl App {
         self.save_panes();
     }
 
+    /// The composer's draft is closed: kept, and said once if it has words in it.
+    fn put_draft_away(&mut self, now: f64) {
+        let Some(draft) = self.composer.draft.as_ref() else { return };
+        let waits = draft.engine && draft.pending();
+        let kept = if draft.engine { crate::words::draft_put_away(crate::compose::on_server(draft), self.composer.saved_on.as_deref()) } else { "Draft saved".to_owned() };
+        // A new message isn't in sight anywhere now: the way back to it. (A reply waits in its
+        // conversation.)
+        let back = if draft.thread.is_none() { UndoRef::Reopen(draft.id.clone()) } else { UndoRef::None };
+        if !self.composer.close() {
+            return;
+        }
+        // Said only when it's true: the demo's file may not have been written, nor the words of one the
+        // mail service hasn't made yet.
+        let safe = !waits || self.composer.outbox.keep_words(false);
+        let fx = if !safe && self.composer.outbox.dir().is_none() {
+            self.mail.compose_notice(NoticeKind::Kept, crate::words::DRAFT_NOT_SAVED_YET.to_owned(), None, back, crate::mail::NOTICE_SECS, now)
+        } else if !safe || self.composer.outbox.write_failed.get() {
+            self.mail.compose_notice(NoticeKind::Failed, concat!("The draft couldn't be saved on ", mac!(), ". The disk may be full: free some space and close it again.").to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, now)
+        } else if back == UndoRef::None && matches!(self.mail.notice(), Notice::Shown { undo, .. } if *undo != UndoRef::None) {
+            // The reply closed with its conversation marked done or moved: that notice, with its
+            // Undo, is the one to read.
+            return;
+        } else {
+            let secs = if back == UndoRef::None { 3.0 } else { crate::mail::UNDO_SECS };
+            self.mail.compose_notice(NoticeKind::Kept, kept, None, back, secs, now)
+        };
+        self.run(fx, None);
+    }
+
     /// Starts a Google sign-in for the form: a new account, or signing one in again.
     /// What the composer was asked to do.
     fn compose(&mut self, act: ComposeAct, mut tx: Option<&mut Tx>) {
@@ -3024,6 +3246,7 @@ impl App {
         let card = self.composer.draft.as_ref().is_some_and(|d| d.thread.is_some()) && !self.mail.composing_new();
         let moves = match &act {
             ComposeAct::Open { thread: Some(_), mode } => *mode != Mode::New,
+            ComposeAct::OpenKept { .. } => true,
             ComposeAct::Close | ComposeAct::Send | ComposeAct::SendLater(_) | ComposeAct::SendDone => card,
             // Undo brings a sent reply's card back into its conversation the way it came.
             ComposeAct::UndoSend(id) => self.composer.outbox.outgoing.iter().any(|o| o.id == *id && o.draft.thread.is_some()),
@@ -3042,7 +3265,7 @@ impl App {
                 if self.composer.draft.is_some() {
                     self.composer.close();
                 }
-                let draft = match thread.as_ref().and_then(|t| self.composer.outbox.draft_for(t).cloned()) {
+                let draft = match thread.as_ref().and_then(|t| self.composer.outbox.draft_to_open(t, mode, |d| crate::to_choice::People::of(&self.mail, d).map_or_else(|| crate::to_choice::kind_alone(d), |p| p.kind(d))).cloned()) {
                     // A reply that has to go as a new message (begun_in) opens where it was
                     // begun, as it was written: under this conversation.
                     Some(mut d) => {
@@ -3051,11 +3274,38 @@ impl App {
                         }
                         d
                     }
+                    // Nothing there that surely went out or came in: no mail to answer, unless picked.
+                    None if self.mail.reader().page.as_ref().is_some_and(|p| Some(&p.key) == thread.as_ref() && !p.messages.is_empty() && self.mail.to_answer(&p.messages, self.mail.reply_parent()).is_none()) => {
+                        let drafts = self.mail.reader().page.as_ref().is_some_and(|p| p.messages.iter().all(|m| crate::parts::thread::is_draft(&self.mail, m)));
+                        let words = if drafts { crate::words::only_a_draft(mode == Mode::Forward) } else { crate::words::pick_what_to_answer(mode == Mode::Forward) };
+                        self.mail.compose_closed();
+                        let fx = self.mail.compose_notice(NoticeKind::Failed, words.to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, now);
+                        self.run(fx, None);
+                        return;
+                    }
                     None => self.begin_draft(mode, thread.as_ref()),
                 };
                 self.composer.load(draft);
                 self.say_why_not_sent();
                 self.focus_compose(mode);
+            }
+            // This very draft, in its conversation, which can have a reply and a forward kept.
+            ComposeAct::OpenKept { id, thread } => {
+                if self.composer.draft.is_some() {
+                    self.composer.close();
+                }
+                match self.composer.outbox.draft(&id).cloned() {
+                    Some(mut d) => {
+                        if d.thread.is_none() {
+                            d.thread = d.begun_in.clone();
+                        }
+                        let mode = d.mode;
+                        self.composer.load(d);
+                        self.say_why_not_sent();
+                        self.focus_compose(mode);
+                    }
+                    None => self.compose(ComposeAct::Open { mode: Mode::Reply, thread: Some(thread) }, tx.as_deref_mut()),
+                }
             }
             ComposeAct::OpenDraft(id) => {
                 if let Some(d) = self.composer.outbox.draft(&id).cloned() {
@@ -3069,16 +3319,7 @@ impl App {
             }
             ComposeAct::Close => {
                 self.unfocus_compose(None, was_new);
-                let kept = self.composer.draft.as_ref().map(|d| if d.engine { crate::words::draft_saved(crate::compose::on_server(d), self.composer.saved_on.as_deref()) } else { "Draft saved".to_owned() });
-                if self.composer.close() {
-                    // Said only when it's true: the demo's file may not have been written.
-                    let fx = if self.composer.outbox.write_failed.get() {
-                        self.mail.compose_notice(NoticeKind::Failed, concat!("The draft couldn't be saved on ", mac!(), ". The disk may be full: free some space and close it again.").to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, now)
-                    } else {
-                        self.mail.compose_notice(NoticeKind::Sent, kept.unwrap_or_else(|| "Draft saved".to_owned()), None, UndoRef::None, 3.0, now)
-                    };
-                    self.run(fx, None);
-                }
+                self.put_draft_away(now);
             }
             ComposeAct::SendLater(at) => {
                 self.composer.later_at = Some(at);
@@ -3115,6 +3356,20 @@ impl App {
                 self.sync_drafts();
             }
             ComposeAct::Send => {
+                if self.composer.just_asked() {
+                    return;
+                }
+                // A time typed over Send is when it goes: pressing Send sent it at once.
+                if self.composer.later_open && self.composer.later_at.is_none() && !self.composer.later.text.trim().is_empty() {
+                    match self.mail.clock().parse_when(&self.composer.later.text) {
+                        Some(at) => self.compose(ComposeAct::SendLater(at), tx),
+                        None => {
+                            self.composer.later_unread = Some(self.composer.later.text.clone());
+                            self.composer.revision += 1;
+                        }
+                    }
+                    return;
+                }
                 // Sent from another device while open here: never a second time.
                 if self.composer.draft.as_ref().is_some_and(crate::compose::sent_elsewhere) {
                     self.composer.line = Some((crate::words::DRAFT_SENT_ELSEWHERE.to_owned(), true));
@@ -3150,7 +3405,11 @@ impl App {
                 }
                 // It was another account's, which was removed: the From it has now is asked about once.
                 if let Some(line) = self.composer.asked_from.take() {
-                    let line = format!("{line} {} sends it.", crate::words::send_key_text());
+                    self.composer.asked_now();
+                    let mut line = format!("{line} {} sends it.", crate::words::send_key_text());
+                    if self.composer.kept_later.is_some() {
+                        line = format!("{line} {}", crate::words::STILL_LATER);
+                    }
                     if let Some(tx) = tx.as_deref_mut() {
                         tx.announce(line.clone(), rune::LiveRegion::Assertive);
                     }
@@ -3179,37 +3438,44 @@ impl App {
                     }
                     return;
                 }
-                // The words speak of a file and none is attached: asked once, as for a subject.
-                let no_files = self.composer.draft.as_ref().is_none_or(|d| d.fields.attachments.is_empty());
-                if no_files && !self.composer.asked_no_file && crate::compose::mentions_attachment(&self.composer.body.text) {
-                    self.composer.asked_no_file = true;
-                    self.composer.line = Some((format!("You mention an attachment, but nothing is attached. {} attaches a file; {} sends it as it is.", crate::words::attach_key_hint(), crate::words::send_key_text()), false));
+                // Pre-send checks (attachment mention, unfilled placeholders, greeting mismatch,
+                // near-miss recipient domain, missing subject, an empty reply): asked once together in the same
+                // line beside Send; pressing Send again sends, and editing so the problem is gone
+                // clears the ask.
+                let known_domains = self.known_correspondent_domains();
+                self.composer.doubts = self.mail.pretenders().to_vec();
+                let issues = self.composer.check_send(&known_domains);
+                self.composer.asked_checks.retain(|i| issues.contains(i));
+                let unasked: Vec<_> = issues.iter().filter(|i| !self.composer.asked_checks.contains(i)).cloned().collect();
+                if !unasked.is_empty() {
+                    self.composer.asked_now();
+                    let (visual, spoken) = self.composer.ask_words(&unasked);
+                    self.composer.asked_domains = known_domains;
+                    for i in unasked {
+                        if !self.composer.asked_checks.contains(&i) {
+                            self.composer.asked_checks.push(i);
+                        }
+                    }
+                    self.composer.showing_send_check = true;
+                    self.composer.line = Some((visual, false));
                     self.composer.revision += 1;
                     if let Some(tx) = tx.as_deref_mut() {
-                        tx.announce(format!("You mention an attachment, but nothing is attached. {} attaches a file; {} sends it as it is.", crate::words::attach_key_spoken(), crate::words::send_key_spoken()), rune::LiveRegion::Assertive);
+                        let head = crate::words::not_yet(self.composer.kept_later.is_some());
+                        tx.announce(format!("{head}. {spoken}"), rune::LiveRegion::Assertive);
                     }
                     return;
                 }
-                // No subject on a new message or a forward: asked once, beside Send; ⌘↩ again
-                // sends it. A message without text but with a subject goes.
-                let no_subject = self.composer.draft.as_ref().is_some_and(|d| matches!(d.mode, Mode::New | Mode::Forward) && self.composer.subject.text.trim().is_empty());
-                if no_subject && !self.composer.asked_no_subject {
-                    self.composer.asked_no_subject = true;
-                    self.composer.line = Some((format!("No subject. Send anyway? {} sends it.", crate::words::send_key_text()), false));
-                    self.composer.revision += 1;
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.announce(format!("No subject. Send anyway? {} sends it.", crate::words::send_key_spoken()), rune::LiveRegion::Assertive);
-                    }
-                    return;
-                }
+                self.composer.greeting_was_fine(&issues);
+                // Send later: the time it was asked for (`ComposeAct::SendLater`), before a
+                // question too.
+                let later = self.composer.goes_at(crate::compose::now_ms());
+                self.composer.clear_send_ask();
                 self.composer.save_now();
                 self.composer.keep_body();
                 let Some(d) = self.composer.draft.take() else { return };
                 let subject = crate::compose::named(&d);
                 // Its conversation (or, in Drafts, the draft's own row) going is the app's doing.
                 self.mail.leaving_by_own(d.thread_key());
-                // Send later: the time it was asked for (`ComposeAct::SendLater`).
-                let later = self.composer.later_at;
                 let out = match later {
                     Some(at) => self.composer.outbox.send_later(&d.id, at, crate::compose::now_ms()),
                     None => self.composer.outbox.send(&d.id, crate::compose::now_ms()),
@@ -3236,10 +3502,17 @@ impl App {
                         None => self.mail.compose_notice(NoticeKind::Sent, crate::words::sends_in(crate::compose::HOLD_SECS as u64), subject, UndoRef::Send(out), crate::compose::HOLD_SECS, now),
                     };
                     self.run(fx, None);
+                    // The page keeps room under its end for the notice (`thread::notice_room`): it goes
+                    // there, so "Sends in 10 s" stands under the reply and its buttons, not over them.
+                    if !was_new && let Some(tx) = tx.as_deref_mut() {
+                        tx.scroll_to_bottom(crate::parts::thread::KEY);
+                    }
                 }
             }
             ComposeAct::Discard => {
-                self.composer.collect();
+                // Its last words first, as Send does: Undo brings back what was saved, and the
+                // pause that saves hadn't come yet.
+                self.composer.save_now();
                 self.composer.keep_body();
                 if let Some(d) = self.composer.draft.take() {
                     self.mail.leaving_by_own(d.thread_key());
@@ -3298,6 +3571,41 @@ impl App {
         self.sync_drafts();
     }
 
+    /// Collects only domains the person has written to or owns (outgoing recipients, own
+    /// addresses, and accounts' addresses/send-as identities). Incoming senders are deliberately
+    /// excluded so an impostor or phishing domain (e.g. `paypa1.com`) can never become a "known"
+    /// domain that steers a real address (`paypal.com`) toward the attacker.
+    fn known_correspondent_domains(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_addr = |addr: &str| {
+            if let Some((_, d)) = crate::compose::address_of(addr).trim().rsplit_once('@') {
+                let d = d.trim_end_matches('.').to_ascii_lowercase();
+                if d.contains('.') && !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+        };
+        for o in &self.composer.outbox.outgoing {
+            for t in o.draft.fields.to.iter().chain(&o.draft.fields.cc).chain(&o.draft.fields.bcc) {
+                push_addr(t);
+            }
+        }
+        for addr in &self.composer.own {
+            push_addr(addr);
+        }
+        for acc in &self.mail.directory().accounts {
+            if let Some(addr) = acc.info.address.as_deref() {
+                push_addr(addr);
+            }
+            for id in &acc.identities {
+                if id.verified {
+                    push_addr(&id.address);
+                }
+            }
+        }
+        out
+    }
+
     /// The composer closed: its fields let go of the keyboard, which goes back to the
     /// conversation (or the list, after a new message).
     /// What's being written is on screen: a new message, or a reply in the conversation open.
@@ -3309,8 +3617,9 @@ impl App {
         }
     }
 
-    /// The conversation being answered isn't on screen any more (marked done, deleted, stepped
-    /// past, unread): its reply is put away as Escape puts it away, saved, and gives up the keys.
+    /// What was being written isn't on screen any more (its conversation marked done, deleted, stepped
+    /// past or unread; a new message left by a tab or the sidebar): it's put away as Escape puts it
+    /// away, saved and said, and gives up the keys.
     fn leave_composer(&mut self, tx: &mut Tx) {
         if self.composer.draft.is_none() || self.composer_in_sight() {
             return;
@@ -3323,13 +3632,22 @@ impl App {
         if matches!(self.asked, Some((Wanted::Compose(_), _))) {
             self.asked = None;
         }
-        self.composer.close();
+        self.put_draft_away(tx.clock());
         self.mail.compose_closed();
         self.sync_drafts();
         // Its field took the focus with it.
         if tx.focused().is_none_or(crate::parts::compose::holds) {
             tx.focus_when_shown(if self.mail.list_shown() { list::KEY } else { thread::KEY }, false);
         }
+    }
+
+    /// What became of a message that was to go: news waits behind an Undo, but not behind the "Sends
+    /// in 10 s" or "Scheduled for…" of a message that isn't going any more. That one is untrue now,
+    /// and its Undo does nothing.
+    fn say_of_a_send(&mut self, words: String, secs: f64, now: f64) {
+        let over = matches!(self.mail.notice(), Notice::Shown { undo: UndoRef::Send(id), .. } if !self.composer.outbox.outgoing.iter().any(|o| o.id == *id));
+        let fx = if over { self.mail.compose_own_notice(NoticeKind::Failed, words, None, UndoRef::None, secs, now) } else { self.mail.compose_late_notice(NoticeKind::Failed, words, None, UndoRef::None, secs, now) };
+        self.run(fx, None);
     }
 
     fn unfocus_compose(&mut self, tx: Option<&mut Tx>, new: bool) {
@@ -3354,6 +3672,41 @@ impl App {
         c.revision += 1;
     }
 
+    /// Replies and forwards begun on a row whose mail wasn't read yet, once it is: filled in from it,
+    /// with what was typed meanwhile, and begun with the engine. It was asked without saying which mail,
+    /// refused, and the words were gone (Dec 24).
+    pub(crate) fn begin_waiting(&mut self, now: f64) -> bool {
+        let mut any = false;
+        for (id, mode, key) in self.composer.outbox.waiting_for_mail() {
+            let open = self.composer.draft.as_ref().is_some_and(|d| d.id == id);
+            let Some(page) = self.mail.page_for(&key).filter(|p| !p.messages.is_empty()) else {
+                // Left meanwhile: its mail is read all the same.
+                if self.mail.open_key() != Some(&key) {
+                    self.mail.prepare_at_launch(key);
+                }
+                continue;
+            };
+            any = true;
+            if self.mail.to_answer(&page.messages, self.mail.reply_parent().filter(|_| open)).is_none() {
+                // Nothing there but the person's own draft.
+                self.composer.outbox.waited(&id);
+                self.composer.outbox.happened_not_begun(id, crate::words::only_a_draft(mode == Mode::Forward));
+                continue;
+            }
+            // It's about the message that is open.
+            let kept = (!open).then(|| std::mem::take(&mut self.composer.original));
+            let new = self.begin_draft(mode, Some(&key));
+            if let Some(original) = kept {
+                self.composer.original = original;
+            }
+            crate::write::renamed(&mut self.composer, &id, &new.id);
+            self.mail.draft_renamed(&id, &new.id);
+            self.composer.fill_in(&id, new);
+        }
+        let _ = now;
+        any
+    }
+
     /// A new draft, filled in from the conversation: who it goes to, the subject, the original
     /// quoted below.
     fn begin_draft(&mut self, mode: Mode, thread: Option<&inbox_api::Key>) -> crate::compose::Draft {
@@ -3363,9 +3716,9 @@ impl App {
         let can = |id: &str| crate::compose::can_compose(dir, id) == crate::compose::Can::Yes;
         let in_view = dir.account_of(&self.mail.route().scope).map(|a| a.info.id.clone()).filter(|id| can(id));
         let account = thread.map(|t| t.account.clone()).or(in_view).or_else(|| dir.accounts.iter().find(|a| can(&a.info.id)).map(|a| a.info.id.clone())).unwrap_or_default();
-        let page = self.mail.reader().page.as_ref().filter(|p| Some(&p.key) == thread);
+        let page = thread.and_then(|t| self.mail.page_for(t));
         // The message the person replied to from its header, else the newest.
-        let answered = page.and_then(|p| self.mail.reply_parent().and_then(|id| p.messages.iter().find(|m| m.header.id == id)).or(p.messages.last()));
+        let answered = page.and_then(|p| self.mail.to_answer(&p.messages, self.mail.reply_parent()));
         let engine = dir.account(&account).is_some_and(|a| a.info.kind != "synthetic");
         let own = dir.account(&account).and_then(|a| a.info.address.clone()).unwrap_or_default();
         // Filled in at once from what's on screen, so writing starts now; an account of the
@@ -3391,39 +3744,22 @@ impl App {
             }
             let token = |n: &str, a: &str| if n.is_empty() || n == a { a.to_owned() } else { format!("{n} <{a}>") };
             let from = h.from.address.clone().unwrap_or_default();
-            // The person's own addresses never stay in a reply's To or Cc (`without_own`); a
-            // reply to their own message goes to its recipients.
-            // The sending account's addresses; the person's other accounts stay where they were.
-            let mut owned = crate::compose::own_addresses_of(dir, &account);
-            if !own.is_empty() {
-                owned.push(own.to_lowercase());
-            }
             let original: Vec<String> = h.to.iter().filter_map(|x| x.address.as_ref().map(|a| token(&x.name, a))).collect();
             if matches!(mode, Mode::Reply | Mode::ReplyAll) {
-                if !last.from_me && !from.is_empty() {
-                    f.to = vec![token(&h.from.name, &from)];
-                }
-                if mode == Mode::ReplyAll {
-                    // To stays To and Cc stays Cc, as Gmail, Outlook and Apple Mail keep them.
-                    for x in &h.to {
-                        if let Some(a) = x.address.as_ref()
-                            && !f.to.iter().any(|t| crate::compose::address_of(t).eq_ignore_ascii_case(a))
-                        {
-                            f.to.push(token(&x.name, a));
-                        }
-                    }
-                    f.cc = h.cc.iter().filter_map(|x| x.address.as_ref().map(|a| token(&x.name, a))).collect();
-                }
-                crate::compose::without_own(&mut f.to, &mut f.cc, &owned, &original);
+                // Whom the engine will name too: its own rule, on what the page knows.
+                let people = crate::to_choice::People::of_message(&self.mail, &account, last);
+                (f.to, f.cc) = people.fills(if mode == Mode::ReplyAll { &crate::to_choice::Choice::Everyone } else { &crate::to_choice::Choice::Reply });
                 f.show_cc = !f.cc.is_empty();
             }
             self.composer.original = original;
             // "Re: " or "Fwd: " once; the sender's own prefixes stay (`compose::prefixed`).
-            f.subject = crate::compose::prefixed(mode, &p.title);
+            // An account's comes with the engine's draft where the title is another message's.
+            let title = if !engine || self.mail.titled_by(&p.messages, &h.id) { p.title.as_str() } else { "" };
+            f.subject = if title.is_empty() && engine { String::new() } else { crate::compose::prefixed(mode, title) };
             f.given_subject = f.subject.clone();
             // The message as the person reads it: its text, else its formatted body as text,
             // else the start the list shows.
-            let text = h.text.clone().filter(|t| !t.trim().is_empty()).or_else(|| self.mail.html_body(&h.id).map(|b| inbox_core::html_to_text(&String::from_utf8_lossy(&b.html)))).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| h.preview.clone());
+            let text = self.text_here(h).unwrap_or_else(|| h.preview.clone());
             // With its year: the mail is read elsewhere and later.
             let when = self.mail.clock().mail_date(h.date);
             // The person who wrote it by name: the header's, else a name seen for that address,
@@ -3437,15 +3773,23 @@ impl App {
             if mode == Mode::Forward && known && !engine {
                 f.attachments = forwarded_files(p, h);
             }
-            f.quote = if mode == Mode::Forward {
-                self.forward_block(&p.title, h)
+            // Quoted here only if all of it is here: the reader may hold a long message's start alone, or
+            // the one line the list shows, and that would go out as all of it. The engine's own copy is
+            // the whole, and comes with the draft.
+            let whole = !engine || known && !crate::compose::cut_here(last) && self.text_here(h).is_some();
+            f.quote = if mode == Mode::Forward && !whole {
+                String::new()
+            } else if mode == Mode::Forward {
+                self.forward_block(title, h)
             } else {
                 // The person by name, and their address, as careful clients write it.
                 let who = if who.eq_ignore_ascii_case(&from) || from.is_empty() { who } else { format!("{who} <{from}>") };
-                format!("On {when}, {who} wrote:\n{}", text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"))
+                f.attribution = format!("On {when}, {who} wrote:");
+                if whole { format!("{}\n{}", f.attribution, text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n")) } else { String::new() }
             };
             f.given_quote = f.quote.clone();
         }
+        f.given_from = f.from.clone();
         // The From's signature under the words to come (a new message's text, a reply's above
         // its quote): put once, here, so reopening a draft never doubles it.
         let signer = if f.from.is_empty() { own.as_str() } else { f.from.as_str() };
@@ -3456,21 +3800,28 @@ impl App {
         if engine {
             let parent = answered.map(|m| m.header.id.clone());
             // What's filled in now is replaced by the engine's lists when it answers.
-            self.composer.prefill = Some([f.to.clone(), f.cc.clone(), f.bcc.clone()]);
+            f.given_people = [f.to.clone(), f.cc.clone(), f.bcc.clone()];
             return self.composer.outbox.begin(&account, true, mode, thread, parent, f);
         }
-        self.composer.prefill = None;
         self.composer.outbox.begin(&account, false, mode, thread, None, f)
+    }
+
+    /// A message's text as the person reads it, or its formatted body as text. None while neither is here.
+    fn text_here(&self, h: &inbox_api::Header) -> Option<String> {
+        let some = |t: &String| !t.trim().is_empty();
+        h.text.clone().filter(some).or_else(|| self.mail.html_body(&h.id).map(|b| inbox_core::html_to_text(&String::from_utf8_lossy(&b.html)))).filter(some)
     }
 
     /// The forwarded-message block: From, Date, Subject and To over the message's text, unquoted.
     fn forward_block(&self, title: &str, h: &inbox_api::Header) -> String {
         let token = |n: &str, a: &str| if n.is_empty() || n == a { a.to_owned() } else { format!("{n} <{a}>") };
         let from = h.from.address.clone().unwrap_or_default();
-        let text = h.text.clone().filter(|t| !t.trim().is_empty()).or_else(|| self.mail.html_body(&h.id).map(|b| inbox_core::html_to_text(&String::from_utf8_lossy(&b.html)))).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| h.preview.clone());
+        let text = self.text_here(h).unwrap_or_else(|| h.preview.clone());
         let when = self.mail.clock().mail_date(h.date);
         let to = h.to.iter().filter_map(|x| x.address.as_ref().map(|a| token(&x.name, a))).collect::<Vec<_>>().join(", ");
         let to = if to.is_empty() { String::new() } else { format!("\nTo: {to}") };
+        let cc = h.cc.iter().filter_map(|x| x.address.as_ref().map(|a| token(&x.name, a))).collect::<Vec<_>>().join(", ");
+        let to = if cc.is_empty() { to } else { format!("{to}\nCc: {cc}") };
         format!("{}\nFrom: {}\nDate: {when}\nSubject: {title}{to}\n\n{text}", crate::compose::FORWARD_MARK, token(&h.from.name, &from))
     }
 
@@ -3484,7 +3835,7 @@ impl App {
             return false;
         }
         let Some(p) = self.mail.reader().page.as_ref().filter(|p| p.key == key) else { return false };
-        let Some(m) = msg.as_ref().and_then(|id| p.messages.iter().find(|m| &m.header.id == id)).or(p.messages.last()) else { return false };
+        let Some(m) = self.mail.to_answer(&p.messages, msg.as_deref()) else { return false };
         match &m.content {
             inbox_api::ContentState::Loaded => {
                 let (files, block) = (forwarded_files(p, &m.header), self.forward_block(&p.title, &m.header));
@@ -3624,6 +3975,10 @@ impl App {
             changed = true;
             self.composer.revision += 1;
             self.happened(h, now);
+        }
+        if self.begin_waiting(now) {
+            changed = true;
+            self.pump_compose();
         }
         if changed {
             self.sync_drafts();
@@ -3834,7 +4189,7 @@ impl App {
     /// in to.
     #[cfg(not(target_arch = "wasm32"))]
     fn still(&self) -> bool {
-        let undo = matches!(self.mail.notice(), Notice::Shown { undo, .. } if !matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::AlwaysFile { .. }));
+        let undo = matches!(self.mail.notice(), Notice::Shown { undo, .. } if !matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::Reopen(_) | UndoRef::AlwaysFile { .. }));
         self.pending.is_empty() && self.parted.is_empty() && self.mail.idle() && !self.mail.actions_on_the_way() && !undo && self.composer.outbox.quiet() && !self.accounts.form.busy()
     }
 
@@ -3950,12 +4305,40 @@ impl App {
         self.engine.as_ref().filter(|e| e.remote()).and_then(|_| self.service_failure.get())
     }
 
+    /// What went unanswered with the service, once the engine here has its mail: asked of that, as
+    /// of a service that came back. Left alone it was waited for to the end of the run, a message at
+    /// "Waiting to send" and every later word of its draft kept nowhere. `own`: this Mac's service.
+    fn settle_here(&mut self, own: Option<&str>) {
+        for (at, p) in std::mem::take(&mut self.parted) {
+            let here = own.is_none() || at.is_none() || at.as_deref() == own;
+            match p {
+                Parted::Mail(req) if here => self.mail.unsent(*req),
+                Parted::Mail(req) => {
+                    let now = self.mail.last_now();
+                    let fx = self.mail.answer(*req, Err(Fault::Closed), now);
+                    self.run(fx, None);
+                }
+                Parted::Compose(ask) if here => self.composer.outbox.answer(ask, Err(Fault::Closed), crate::compose::now_ms()),
+                Parted::Compose(ask) => {
+                    let mac = at.as_deref().map(|a| self.mac_name(a)).unwrap_or_else(|| crate::words::OTHER_MAC.to_owned());
+                    self.composer.outbox.parted(ask, at.as_deref(), &mac, crate::compose::now_ms());
+                }
+            }
+        }
+        self.composer.revision += 1;
+        self.sync_drafts();
+    }
+
     /// The service couldn't be started and nothing holds the profile: the engine opens it in this
     /// process for the rest of the run, so the mail is here all the same. Settings › Remote access
     /// says why.
     fn take_over(&mut self, why: String) {
         eprintln!("inbox: the service couldn't be started ({why}): the mail is opened in this process");
         let wake = self.wake_up();
+        #[cfg(not(target_arch = "wasm32"))]
+        let own = self.engine.as_ref().and_then(Mailer::links).and_then(|l| l.own());
+        #[cfg(target_arch = "wasm32")]
+        let own: Option<String> = None;
         match Mailer::here(&self.profile, self.headless, move || wake()) {
             Ok(m) => {
                 self.outgoing_sub = Some(m.subscribe_outgoing());
@@ -3969,6 +4352,7 @@ impl App {
                 self.native.forget_foreground();
                 self.mail.say_scopes_again();
                 self.open_request = None;
+                self.settle_here(own.as_deref());
                 self.composer.outbox.comes_back = false;
                 self.composer.outbox.relist();
                 self.composer.outbox.relist_drafts();
@@ -4104,10 +4488,11 @@ impl App {
             s.run(fx, None);
         };
         match h {
-            Happened::Began { local, draft } => {
+            Happened::Began { local, draft, again } => {
                 let own = crate::compose::own_addresses_of(self.mail.directory(), &draft.account);
                 let original = std::mem::take(&mut self.composer.original);
-                self.composer.adopt(&local, &draft, &own, &original);
+                self.composer.adopt(&local, &draft, &own, &original, again);
+                self.mail.draft_renamed(&local, &draft.id);
                 crate::write::renamed(&mut self.composer, &local, &draft.id);
                 // A forward's or a continued draft's files, as the engine has them (5N1): listed
                 // now, "Getting it…" while fetched.
@@ -4125,8 +4510,24 @@ impl App {
                     c.revision += 1;
                 }
             }
+            Happened::Without { id, words } => {
+                if self.composer.draft.as_ref().is_some_and(|d| d.id == id) {
+                    self.composer.line = Some((words, false));
+                    self.composer.revision += 1;
+                } else {
+                    self.composer.outbox.tell_later(id, words);
+                }
+            }
             Happened::NotBegun { local, why } => {
                 if self.composer.draft.as_ref().is_some_and(|d| d.id == local) {
+                    // Typed since the last save: it stays, whatever became of the engine's draft.
+                    self.composer.collect();
+                    if let Some(d) = self.composer.draft.clone().filter(|d| !d.is_empty()) {
+                        self.composer.outbox.keep_unbegun(&d);
+                        self.composer.line = Some((crate::words::NOT_KEPT_YET.to_owned(), true));
+                        self.composer.revision += 1;
+                        return;
+                    }
                     self.composer.draft = None;
                     self.mail.compose_closed();
                 }
@@ -4152,23 +4553,46 @@ impl App {
                 self.mail.send_failed(d.id.clone(), why.clone());
                 self.sync_drafts();
                 self.composer.revision += 1;
-                let text = subject.map_or_else(|| why.clone(), |s| format!("“{s}”: {why}"));
-                let fx = self.mail.compose_late_notice(NoticeKind::Failed, text, None, UndoRef::None, crate::mail::NOTICE_SECS * 2.0, now);
-                self.run(fx, None);
+                // One notice takes another's place, so refusals that come together are said together.
+                let (ids, said) = &mut self.refused_said;
+                if !self.mail.says(said, now) {
+                    ids.clear();
+                }
+                if !ids.contains(&d.id) {
+                    ids.push(d.id.clone());
+                }
+                *said = match ids.len() {
+                    1 => subject.map_or_else(|| why.clone(), |s| format!("“{s}”: {why}")),
+                    n => crate::words::not_sent(n),
+                };
+                let text = said.clone();
+                self.say_of_a_send(text, crate::mail::NOTICE_SECS * 2.0, now);
             }
-            Happened::Unclear(_) => late_notice(self, NoticeKind::Failed, "Not sure it was sent", UndoRef::None, crate::mail::NOTICE_SECS),
-            Happened::TooLate(_) => notice(self, NoticeKind::Failed, "Too late to undo: it's on its way", UndoRef::None, crate::mail::NOTICE_SECS),
+            Happened::StillNotSent(d, why) => {
+                self.mail.send_failed(d.id, why);
+                self.sync_drafts();
+                self.composer.revision += 1;
+            }
+            Happened::Unclear(_) => late_notice(self, NoticeKind::Failed, crate::words::SENDING_UNSURE, UndoRef::None, crate::mail::NOTICE_SECS * 2.0),
+            Happened::TooLate(_) => notice(self, NoticeKind::Failed, "Too late to undo. It's already being sent.", UndoRef::None, crate::mail::NOTICE_SECS),
             Happened::HeldAgain(out, secs) | Happened::Resumed(out, secs) => notice(self, NoticeKind::Sent, &crate::words::sends_in(secs.ceil() as u64), UndoRef::Send(out), secs),
             Happened::Answered(out, words, secs) => notice(self, NoticeKind::Sent, words, UndoRef::Send(out), secs),
             Happened::TakenBack(eid) => {
                 self.mail.invite_taken_back(eid);
                 self.undo_settled(true, now);
             }
-            Happened::Note(line) => late_notice(self, NoticeKind::Failed, &line, UndoRef::None, crate::mail::NOTICE_SECS),
+            Happened::AnswerRefused { eid, subject, why } => {
+                self.mail.invite_taken_back(eid);
+                self.sync_drafts();
+                self.composer.revision += 1;
+                late_notice(self, NoticeKind::Failed, &crate::words::answer_refused(&subject, &why), UndoRef::None, crate::mail::NOTICE_SECS * 2.0);
+            }
+            Happened::AnswerLost { subject } => late_notice(self, NoticeKind::Failed, &crate::words::answer_lost(&subject), UndoRef::None, crate::mail::NOTICE_SECS * 2.0),
+            Happened::Note(line) => self.say_of_a_send(line, crate::mail::NOTICE_SECS, now),
             Happened::Gone(subject) => self.composer.said = Some(if subject.trim().is_empty() { "Sent".to_owned() } else { format!("Sent: {subject}") }),
             Happened::NeedsSignIn { account, subject } => {
                 let words = crate::words::fill("Couldn't send: sign in to {account} again. It's in Sent, under On its way.", &[("account", &self.account_name(&account))]);
-                let fx = self.mail.compose_late_notice(NoticeKind::Failed, words, (!subject.trim().is_empty()).then_some(subject), UndoRef::None, crate::mail::NOTICE_SECS * 2.0, now);
+                let fx = self.mail.compose_late_notice(NoticeKind::Failed, words, (!subject.trim().is_empty()).then_some(subject), UndoRef::SignIn(account), crate::mail::NOTICE_SECS * 2.0, now);
                 self.run(fx, None);
             }
             Happened::Waiting(subject) => self.composer.said = Some(if subject.trim().is_empty() { "Waiting to send".to_owned() } else { format!("Waiting to send: {subject}") }),
@@ -4193,14 +4617,20 @@ impl App {
                         self.composer.line = Some((crate::words::DRAFT_TOO_LARGE.to_owned(), false));
                         self.composer.revision += 1;
                     }
+                    // The account has no room for it: said the same way.
+                    Ds::Off { why } if why == "mailboxFull" && open && self.composer.line.is_none() && self.composer.told_large.insert(id.clone()) => {
+                        self.composer.line = Some((crate::words::DRAFT_NO_ROOM.to_owned(), false));
+                        self.composer.revision += 1;
+                    }
                     // Sent elsewhere (round 15): the engine ended the draft. Open here, the
                     // composer closes on its conversation; open or not, words written only here
                     // are kept as a new draft, and the notice says so.
                     Ds::SentElsewhere => {
+                        let kept = self.composer.outbox.draft(&id).and_then(|d| d.other.clone());
                         let d = if open { self.composer.take_ended() } else { self.composer.outbox.draft(&id).cloned() };
                         if let Some(d) = d {
                             let thread = d.thread.clone();
-                            let kept = self.composer.outbox.ended_elsewhere(d).is_some();
+                            let kept = self.composer.outbox.ended_elsewhere(d, kept).is_some();
                             self.happened(crate::compose::Happened::SentElsewhere { thread, entry: None, kept }, now);
                         }
                     }
@@ -4242,15 +4672,19 @@ impl App {
     /// The draft just opened is one a send came back from: why, under it.
     fn say_why_not_sent(&mut self) {
         let Some(id) = self.composer.draft.as_ref().map(|d| d.id.clone()) else { return };
+        if let Some(words) = self.composer.outbox.tell(&id) {
+            self.composer.line = Some((words, false));
+        }
         if let Some(why) = self.mail.draft_failure(&id) {
             self.composer.line = Some((format!("Couldn't send. {why}"), true));
         }
     }
 
-    fn sync_drafts(&mut self) {
+    pub(crate) fn sync_drafts(&mut self) {
         let threads = self.composer.outbox.threads();
         let new = self.composer.outbox.new_drafts().map(|d| (d.id.clone(), d.label())).collect();
         self.mail.set_drafts(threads, new, self.composer.outbox.unclear());
+        self.mail.set_waiting_drafts(self.composer.outbox.waiting_rows(), crate::compose::now_ms());
         // Messages on their way, for the rows, Sent and Drafts.
         let sending = self
             .composer
@@ -4268,8 +4702,11 @@ impl App {
                     crate::compose::SendState::Maybe => crate::mail::SendingState::MaybeSent,
                     _ => return None,
                 };
-                let to = o.draft.fields.to.iter().map(|t| crate::compose::address_of(t).to_owned()).collect::<Vec<_>>().join(", ");
+                // Someone only in Cc or Bcc is a recipient too.
+                let f = &o.draft.fields;
+                let to = [&f.to, &f.cc, &f.bcc].into_iter().find(|l| !l.is_empty()).into_iter().flatten().map(|t| crate::compose::address_of(t).to_owned()).collect::<Vec<_>>().join(", ");
                 let waiting = match state {
+                    crate::mail::SendingState::MaybeSent => Some(crate::compose::may_have_gone(&o.draft).to_owned()),
                     crate::mail::SendingState::Waiting if let Some(a) = &o.away => Some(crate::words::waiting_from(&a.mac)),
                     crate::mail::SendingState::Waiting if o.draft.engine => Some(o.why.as_ref().map_or_else(|| "Waiting to send".to_owned(), |(r, n)| crate::words::waiting(r, *n, self.mail.clock()))),
                     crate::mail::SendingState::Holding if let crate::compose::SendState::Relayed { mac } = &o.state => Some(crate::words::sending_from(mac)),
@@ -4874,10 +5311,7 @@ impl App {
                 // put an empty message where the person's was, so its conversation opens instead.
                 Ok(Answer::Draft(d)) if had_text && d.authored_body().trim().is_empty() => {
                     eprintln!("inbox: a continued draft came back without its text; showing its conversation");
-                    if let Some(conversation) = conversation {
-                        let fx = self.mail.step(Event::OpenConversation { account, conversation }, 0.0);
-                        self.run(fx, None);
-                    }
+                    self.not_continued(account, conversation);
                 }
                 Ok(Answer::Draft(mut d)) => {
                     let id = d.id.clone();
@@ -4896,12 +5330,7 @@ impl App {
                     let fx = self.mail.step(Event::OpenOwnDraft { id, account, conversation }, 0.0);
                     self.run(fx, None);
                 }
-                _ => {
-                    if let Some(conversation) = conversation {
-                        let fx = self.mail.step(Event::OpenConversation { account, conversation }, 0.0);
-                        self.run(fx, None);
-                    }
-                }
+                _ => self.not_continued(account, conversation),
             }
             return;
         }
@@ -5002,7 +5431,17 @@ impl App {
                     Err(f) => form.status = Status::Failed(f),
                 }
             }
-            Pending::Role => self.mail.want_directory(),
+            Pending::Role(account) => {
+                self.mail.want_directory();
+                if let Err(f) = result {
+                    self.not_done(account, "That change wasn't saved.", f);
+                }
+            }
+            Pending::Rename(account) => {
+                if let Err(f) = result {
+                    self.not_done(account, "Couldn't rename the account.", f);
+                }
+            }
             Pending::Sync(account) => {
                 self.accounts.busy.retain(|a| *a != account);
                 self.accounts.failed.retain(|(a, _)| *a != account);
@@ -5025,7 +5464,7 @@ impl App {
                     // Still here: what was taken back is its drafts again.
                     self.unsent.clear();
                     self.composer.outbox.relist_drafts();
-                    self.accounts.failed.push((account, f));
+                    self.not_done(account, "Couldn't remove the account.", f);
                 } else {
                     // A Microsoft account's registration goes with it.
                     if self.accounts.ms_accounts.iter().any(|(x, _)| *x == account) {
@@ -5213,6 +5652,7 @@ impl Host for App {
         self.composer.moving = Some(0);
     }
     fn compose_line(&mut self, line: &str) {
+        self.composer.showing_send_check = false;
         self.composer.line = Some((line.to_owned(), false));
         self.composer.revision += 1;
     }
@@ -5428,6 +5868,8 @@ impl Host for App {
         }
     }
     fn send(&mut self, event: Event, tx: &mut Tx) {
+        self.mail.did(&event);
+        enter::on_a_button(self, tx);
         // The coach counts the press its lesson asks for; the event goes on as it would.
         let at = self.coach_place();
         if let Some(c) = self.coach.as_mut()
@@ -5474,11 +5916,21 @@ impl Host for App {
             Event::CommandPick(i) => Some(*i),
             _ => None,
         } && let Some(cmd) = self.mail.filtered_commands().into_iter().nth(index)
-            && let Event::RunAiAction { key, action } = cmd.event
         {
-            self.send(Event::CloseOverlay, tx);
-            self.send(Event::RunAiAction { key, action }, tx);
-            return;
+            match cmd.event {
+                event @ (Event::RunAiAction { .. } | Event::RunRowAction { .. } | Event::MoveTriage { .. } | Event::Glance(crate::mail::smart::Act::SignIn(_, Some(_))) | Event::NotNeeded(_) | Event::RetriageThread(_)) => {
+                    let alone = self.mail.alone_target().is_some();
+                    if matches!(event, Event::RunRowAction { .. } | Event::MoveTriage { .. }) && !alone && self.mail.menu_moved() {
+                        let fx = self.mail.target_gone(tx.clock());
+                        self.run(fx, Some(tx));
+                        return;
+                    }
+                    self.send(Event::CloseOverlay, tx);
+                    self.run_found(event, alone, tx);
+                    return;
+                }
+                _ => {}
+            }
         }
         match event {
             Event::OpenUnifiedSearch => {
@@ -5490,10 +5942,23 @@ impl Host for App {
                 return;
             }
             Event::RunAiAction { key, action } => {
-                let anchor = format!("row-act-{}-{}-{}", key.account, key.id, action.id);
-                self.execute_suggested_action(key, &action, anchor, false, Some(tx));
+                // The open mail's button for it (the command menu's too).
+                let at = crate::parts::chips::element_key(&self.mail, &key, &action.id);
+                self.execute_suggested_action(key, &action, triage_actions::Press { on_row: false, at }, false, Some(tx));
                 self.pump();
                 tx.wake_at(tx.clock());
+                return;
+            }
+            Event::RunRowAction { key, action } => {
+                let at = Some(crate::parts::rows::action_pill::element_key(&key, &action.id));
+                self.press_on_row(key, &action, at, tx);
+                return;
+            }
+            // From the sign-in message at the foot, or by key: of a mail nobody has opened, so its
+            // page is asked about as from its row.
+            Event::Glance(crate::mail::smart::Act::SignIn(key, Some(link))) => {
+                let at = crate::parts::signin::open_button(&self.mail, &key).map(str::to_owned);
+                self.press_on_row(key, &sign_in(link), at, tx);
                 return;
             }
             Event::DismissAiAction { key, action_id } => {
@@ -5511,7 +5976,15 @@ impl Host for App {
                 return;
             }
             Event::MoveTriage { key, bucket, section, label } => {
-                self.move_triage_thread(key, bucket, section, label, Some(tx));
+                // One of several picked, dragged onto a place: they go together, as onto a label.
+                let keys = if self.mail.picking() && self.mail.is_picked(&key) { self.mail.picked().to_vec() } else { vec![key] };
+                self.move_triage(keys, bucket, section, label, Some(tx));
+                self.pump();
+                tx.wake_at(tx.clock());
+                return;
+            }
+            Event::NotNeeded(key) => {
+                self.not_needed(key, Some(tx));
                 self.pump();
                 tx.wake_at(tx.clock());
                 return;
@@ -5538,7 +6011,9 @@ impl Host for App {
                 | Event::PrintAll
                 | Event::Compose(_)
                 | Event::OpenReply
+                | Event::ReplyNewest
                 | Event::ReplyTo(_, _)
+                | Event::ContinueDraft { .. }
         ) && let Some(key) = self.mail.open_key().cloned()
         {
             crate::parts::thread::summary::ensure_full(&key);
@@ -5764,16 +6239,7 @@ impl Host for App {
         if let Overlay::Commands { active, .. } = self.mail.overlay() {
             tx.scroll_into_view(commands::active_row_key(&self.mail, *active));
         }
-        // Fresh sign-ins count down by the minute and go when they end (mail/signin.rs).
-        let wall = inbox_core::time::now_ms();
-        if let Some(due) = self.mail.signin_tick(wall) {
-            tx.wake_at(tx.clock() + (due - wall).max(250) as f64 / 1000.0);
-        }
-        crate::parts::signin::tend_arrival(&mut self.mail, Instant::now(), tx);
-        if self.mail.in_signins_tab() && self.mail.signins().is_empty() {
-            crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::TopTabs);
-            self.send(Event::SetTab(inbox_core::views::HOME_NEEDS_YOU), tx);
-        }
+        tend_signins(self, tx);
         // A conversation opened, closed or stepped: its motion goes in this change (shell/turn.rs).
         crate::shell::turn::tend_reader(self, tx);
         self.place_reader(tx);
@@ -5799,6 +6265,9 @@ impl Host for App {
     fn visible_rows(&mut self, range: std::ops::Range<usize>) {
         self.mail.set_visible(range);
         self.pump();
+    }
+    fn receipt_seen(&mut self, key: &Key, on: bool) {
+        self.mail.receipt_seen(key, on);
     }
     fn accounts(&self) -> &Accounts {
         &self.accounts
@@ -5866,6 +6335,7 @@ impl Host for App {
         {
             self.accounts.confirm = None;
             self.accounts.renaming = None;
+            self.accounts.not_done = None;
             self.focus_next = Some(format!("account-row-{account}"));
             self.accounts.revision += 1;
             return true;
@@ -5896,6 +6366,9 @@ impl Host for App {
     fn account(&mut self, action: Action, tx: &mut Tx) {
         // "Copied" says the last thing done: any other action ends it.
         if !matches!(action, Action::CopyClientId(_) | Action::CopyLink(_)) && self.accounts.copied.take().is_some() {
+            self.accounts.revision += 1;
+        }
+        if self.accounts.not_done.take().is_some() {
             self.accounts.revision += 1;
         }
         match action {
@@ -6030,7 +6503,9 @@ impl Host for App {
                 // An account with a password: the password, nothing of Google's.
                 if found.as_ref().is_some_and(|i| i.kind != "google") {
                     let reauth_address = found.and_then(|i| i.address);
-                    self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Imap, reauth: Some(account), reauth_address, step: crate::accounts::Step::Password, ..Default::default() };
+                    // Its server, for what is said when that is the trouble.
+                    let server = self.mail.directory().accounts.iter().find(|a| a.info.name == account || a.info.id == account).and_then(|a| a.server.clone()).unwrap_or_default();
+                    self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Imap, reauth: Some(account), reauth_address, server: TextEdit::new(server), step: crate::accounts::Step::Password, ..Default::default() };
                     self.send(Event::AddAccount, tx);
                     return;
                 }
@@ -6089,7 +6564,7 @@ impl Host for App {
                     let name = edit.text.trim().to_owned();
                     let current = self.mail.directory().account(&account).map(|a| a.info.name.clone());
                     if !name.is_empty() && current.as_deref() != Some(name.as_str()) {
-                        let _sent = self.submit(Command::RenameAccount { account, name }, Pending::Rename);
+                        let _sent = self.submit(Command::RenameAccount { account: account.clone(), name }, Pending::Rename(account));
                     }
                 }
             }
@@ -6328,7 +6803,7 @@ impl Host for App {
                 }
             }
             Action::SetRole { account, role, mailbox } => {
-                let _ = self.submit(Command::SetMailboxRole { account, role: role.to_owned(), mailbox }, Pending::Role);
+                let _ = self.submit(Command::SetMailboxRole { account: account.clone(), role: role.to_owned(), mailbox }, Pending::Role(account));
             }
             Action::CancelRemove => self.accounts.confirm = None,
             Action::OpenDetail(account) => {
@@ -6383,6 +6858,7 @@ impl Host for App {
         self.settings_section = section;
         self.settings_search = TextEdit::new("");
         self.accounts.detail = None;
+        self.accounts.not_done = None;
         self.accounts.confirm = None;
         self.accounts.renaming = None;
         self.remote.leave();
@@ -6441,7 +6917,7 @@ impl App {
             let now = tx.clock();
             let fx = self.mail.compose_notice(
                 NoticeKind::Info,
-                "AI triage is already running.".to_owned(),
+                "The AI is already sorting your mail.".to_owned(),
                 None,
                 UndoRef::None,
                 3.0,
@@ -6470,7 +6946,7 @@ impl App {
             let now = tx.clock();
             let fx = self.mail.compose_notice(
                 NoticeKind::Info,
-                "AI triage is already running.".to_owned(),
+                "The AI is already sorting your mail.".to_owned(),
                 None,
                 UndoRef::None,
                 3.0,
@@ -6483,7 +6959,7 @@ impl App {
             let now = tx.clock();
             let fx = self.mail.compose_notice(
                 NoticeKind::Info,
-                "Demo mode — connect an account to triage real mail.".to_owned(),
+                "This is made-up mail. Add an account to sort your own.".to_owned(),
                 None,
                 UndoRef::None,
                 4.0,
@@ -6499,12 +6975,15 @@ impl App {
 
     /// Opens & focuses the Unified Sidebar in SearchAndCommands mode.
     fn open_unified_search(&mut self, tx: &mut Tx) {
+        self.mail.looked(tx.clock());
         self.mail.close_overlays();
         self.blur_overlay_fields();
         if !self.mail.unified_chat.open {
             crate::parts::unified_sidebar::begin_slide(true, tx.clock());
         }
         self.mail.unified_chat.open_search();
+        self.mail.unified_chat.aimed = None;
+        self.mail.unified_chat.aim(self.mail.cursor_target());
         self.mail.on_ask_opened(Some(tx.clock()));
         self.unified_search.focused = true;
         self.unified_chat.focused = false;
@@ -6516,6 +6995,7 @@ impl App {
     /// Toggles or focuses the Unified Sidebar in AiChat mode (seeded with active thread if open).
     fn toggle_ai_chat(&mut self, tx: &mut Tx) {
         use crate::mail::unified_chat::SidebarMode;
+        self.mail.looked(tx.clock());
         self.mail.close_overlays();
         self.blur_overlay_fields();
         let focused_in_unified = tx.focused().is_some_and(|k| focus_has_prefix(k, "unified-"));
@@ -6627,6 +7107,7 @@ impl App {
             changed = true;
         }
 
+        changed |= self.filings_answered(tx.as_deref_mut());
         if let Some(summary) = self.mail.ai.pending_retriage_toast.take() {
             let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
             let fx = self.mail.compose_notice(
@@ -6749,6 +7230,21 @@ impl App {
 }
 
 impl crate::parts::unified_sidebar::UnifiedHost for App {
+    fn unified_focus_mail(&mut self, tx: &mut Tx) {
+        // The Ask fields let go, or the letters typed next go back to them.
+        self.unified_chat.focused = false;
+        self.unified_search.focused = false;
+        if matches!(self.asked, Some((Wanted::UnifiedSearch | Wanted::UnifiedChat, _))) {
+            self.asked = None;
+        }
+        // A message being written is what covers the list: the keys go back to its words.
+        if self.composer.draft.is_some() {
+            self.composer.focus(ComposeField::Body);
+            tx.focus(crate::parts::compose::BODY_KEY, false);
+        } else {
+            self.restore_main_focus(Some(tx));
+        }
+    }
     fn unified(&self) -> &crate::mail::unified_chat::UnifiedSidebarState {
         &self.mail.unified_chat
     }
@@ -6866,15 +7362,46 @@ impl crate::parts::unified_sidebar::UnifiedHost for App {
                 Some(crate::mail::Item::Thread(k)) => Some(k),
                 _ => None,
             });
+        let last = self.mail.last_change();
         if let Some(key) = target_key {
+            // Its card asks whether, not where to: a page is asked about once more, by the name of its
+            // site, and counts as done once it was opened (`open_page`).
+            if proposal.action.url.is_some() {
+                self.press_on_row(key, &proposal.action, None, tx);
+                return;
+            }
             let anchor = format!("unified-proposal-{}", proposal.id);
-            self.execute_suggested_action(key, &proposal.action, anchor, true, Some(tx));
+            self.execute_suggested_action(key, &proposal.action, triage_actions::Press { on_row: false, at: Some(anchor) }, true, Some(tx));
         }
-        self.mail
-            .unified_chat
-            .mark_proposal_executed(&proposal.id);
+        // A Done that was refused says so in its notice, and its card doesn't say "Done".
+        if proposal.action.kind != inbox_api::triage::ActionKind::Archive || self.mail.last_change() != last {
+            self.mail.unified_chat.mark_proposal_executed(&proposal.id);
+        }
         self.pump();
         tx.wake_at(tx.clock());
+    }
+    fn unified_meant(&mut self, event: &Event, tx: &mut Tx) -> bool {
+        // Never on a mail out of sight, as by its key: it's brought into view, and the next press acts.
+        if let Some(row) = self.mail.out_of_sight(event, tx.clock()) {
+            self.run(vec![crate::mail::Effect::Reveal(row)], Some(tx));
+            return false;
+        }
+        let now = self.mail.cursor_target();
+        if self.mail.picking() || !crate::mail::for_this_mail(event) || self.mail.unified_chat.aimed.as_ref().is_none_or(|at| *at == now) {
+            return true;
+        }
+        // That mail left meanwhile, and what's listed is its neighbour's: said, and nothing done. The
+        // next press is for the one the keys are on now.
+        self.mail.unified_chat.aimed = Some(now);
+        self.mail.unified_chat.rev += 1;
+        let fx = self.mail.compose_own_notice(NoticeKind::Info, crate::words::TARGET_GONE.to_owned(), None, UndoRef::None, 5.0, tx.clock());
+        self.run(fx, Some(tx));
+        false
+    }
+    fn unified_run(&mut self, event: Event, tx: &mut Tx) {
+        self.run_found(event, false, tx);
+        // The keys may be on another mail by that, which the next one is for.
+        self.mail.unified_chat.aimed = None;
     }
     fn unified_closed(&mut self, tx: &mut Tx) {
         self.mail.on_ask_closed(Some(tx.clock()));
@@ -6961,22 +7488,25 @@ impl App {
         if self.mail.composing_new() {
             return;
         }
-        let anything = self.mail.open_key().is_some() || self.mail.cursor().is_some();
         // V on a Gmail conversation: Gmail has labels where other mail has folders.
         let here = self.mail.open_key().cloned().or_else(|| match self.mail.cursor() {
             Some(crate::mail::Item::Thread(k)) => Some(k),
             _ => None,
         });
+        // (On a sender's folded row there's no one conversation to answer.)
+        let anything = here.is_some();
         let gmail = here.as_ref().and_then(|k| self.mail.directory().account(&k.account)).is_some_and(|a| a.info.kind == "google");
         let why = match key.key {
             // Several picked: a reply or a forward is to one conversation (4R1).
-            inbox_core::Key::Char('r' | 'a') if self.mail.picking() && !key.primary => Some(if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) { "Replies go to one conversation." } else { "Replies go to one conversation. Escape lets the selection go." }),
-            inbox_core::Key::Char('f') if self.mail.picking() && !key.primary => Some(if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) { "Forward one conversation at a time." } else { "Forward one conversation at a time. Escape lets the selection go." }),
-            inbox_core::Key::Char('v') if anything && gmail && !key.primary => Some("Gmail has labels, not folders: L adds or changes one."),
+            inbox_core::Key::Char('r' | 'a') if self.mail.picking() && !key.primary => Some(if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) { "You can reply to one conversation at a time." } else { "You can reply to one conversation at a time. Press Escape to clear the selection." }),
+            inbox_core::Key::Char('f') if self.mail.picking() && !key.primary => Some(if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) { "You can forward one conversation at a time." } else { "You can forward one conversation at a time. Press Escape to clear the selection." }),
+            inbox_core::Key::Char('v') if anything && gmail && !key.primary => Some("Gmail uses labels instead of folders. Press L to add or change one."),
             // No Gmail account: there are only folders, and L files as V does.
             inbox_core::Key::Char('l') if !anything && !key.primary && !self.mail.directory().any_labels() => crate::mail::commands::refused_why(inbox_core::Hotkey::plain(inbox_core::Key::Char('v')), false),
             _ => crate::mail::commands::refused_why(key, anything),
         };
+        // Made-up mail: it's not this conversation that can't.
+        let why = why.map(|w| if anything && self.mail.directory().demo() && matches!(key.key, inbox_core::Key::Char('h' | 'b')) { crate::words::DEMO_REMINDER } else { w });
         if let Some(why) = why {
             // The rest of the word meant for the field that didn't open goes nowhere (4W3); only
             // with this line saying why, and only for a key that would have opened a field.
@@ -6986,6 +7516,26 @@ impl App {
             let fx = self.mail.compose_notice(NoticeKind::Failed, why.to_owned(), None, UndoRef::None, 3.0, now);
             self.run(fx, Some(tx));
             tx.announce(why, rune::LiveRegion::Polite);
+        }
+    }
+
+    /// A command found by its words, in the command menu or in the box. `alone`: the menu was opened on
+    /// one mail, whatever is picked.
+    fn run_found(&mut self, event: Event, alone: bool, tx: &mut Tx) {
+        match event {
+            // A row's button, from here: its row may be out of sight, and its button shows only under
+            // the pointer. An answer to an invitation tells someone else: asked first, as by its key.
+            Event::RunRowAction { key, action } if action.kind.answered().is_some() => self.ask_row_answer(key, action, None, tx),
+            Event::RunRowAction { key, action } => self.press_on_row(key, &action, None, tx),
+            Event::Glance(crate::mail::smart::Act::SignIn(key, Some(link))) => self.press_on_row(key, &sign_in(link), None, tx),
+            // A tab or a place of the sidebar, for all that are picked or for the one mail.
+            Event::MoveTriage { key, bucket, section, label } => {
+                let keys = if alone || !self.mail.picking() { vec![key] } else { self.mail.picked().to_vec() };
+                self.move_triage(keys, bucket, section, label, Some(tx));
+                self.pump();
+                tx.wake_at(tx.clock());
+            }
+            event => self.send(event, tx),
         }
     }
 
@@ -7074,6 +7624,7 @@ impl App {
                 let has_strong = matched.first().is_some_and(crate::parts::commands::MatchedCommand::is_strong);
                 let top_key = matched.first().map(|m| m.row_key.as_str());
                 self.mail.unified_chat.set_query(q.clone(), has_strong, false, top_key);
+                self.mail.unified_chat.aim(self.mail.cursor_target());
                 if !trimmed.is_empty() && !trimmed.starts_with('>') {
                     let limit = self.mail.unified_chat.search_limit.max(crate::parts::unified_sidebar::UNIFIED_SEARCH_INITIAL_LIMIT);
                     self.mail.ai.ask(crate::mail::ai_state::AiReq::UnifiedSearch {
@@ -7345,6 +7896,9 @@ pub(crate) fn route_number_key(mail: &crate::mail::Mail, idx: usize) -> NumberKe
 
 /// Keys the focused control passed on, or every key while nothing has focus.
 pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    s.mail.leave_hidden(ev.mods.cmd);
+    let Some(ev) = enter::heard(s, ev, tx) else { return true };
+    let ev = &ev;
     // The key that just opened a field doesn't type into it (4N7, 4B2): held, or pressed twice.
     if s.blocks_opener(ev, tx) {
         return true;
@@ -7378,16 +7932,10 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
     }
-    // F6: the keys to the notice's button (Try again, Next…; Undo has Z too), and back.
-    if ev.key == rune::Key::Function(6) && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift) {
-        if tx.focused().is_some_and(|f| f.contains(crate::parts::notice::LAYER)) {
-            tx.focus(list::KEY, false);
-            return true;
-        }
-        if let Some(key) = crate::parts::notice::action_key(&s.mail) {
-            tx.focus(key, true);
-            return true;
-        }
+    // F6 with nothing focused: the keys to the notice's button. (With something focused the window's
+    // panes take F6 before this hears it: the list and the notice listen for themselves.)
+    if crate::parts::notice::reach(&s.mail, ev, tx) {
+        return true;
     }
     #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
     if crate::native::on_ctrl_chord(s, ev, tx) {
@@ -7459,8 +8007,8 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         // 1. Popovers / menus / active AI stream.
-        if s.composer.from_open {
-            s.composer.from_open = false;
+        if s.composer.from_open || s.composer.to_open {
+            (s.composer.from_open, s.composer.to_open) = (false, false);
             s.composer.revision += 1;
             return true;
         }
@@ -7603,7 +8151,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.send(Event::Go('\0'), tx);
                 }
                 let target_tab = if tab_idx == 4 {
-                    (!s.mail.signins().is_empty()).then_some(crate::mail::signin::HOME_SIGNINS)
+                    (s.mail.signins_here() > 0).then_some(crate::mail::signin::HOME_SIGNINS)
                 } else if s.mail.settings().ai_home_sorting {
                     inbox_core::views::HOME_SECTIONS.get(tab_idx).copied()
                 } else if tab_idx == 0 {
@@ -7686,8 +8234,8 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         // Escape closes the innermost thing: an open From list alone.
-        if ev.key == rune::Key::Escape && s.composer.from_open {
-            s.composer.from_open = false;
+        if ev.key == rune::Key::Escape && (s.composer.from_open || s.composer.to_open) {
+            (s.composer.from_open, s.composer.to_open) = (false, false);
             s.composer.revision += 1;
             return true;
         }
@@ -7762,6 +8310,9 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.clock() < s.swallow_until && !matches!(ev.key, rune::Key::Modifier { .. }) {
         s.swallow_until = f64::NEG_INFINITY;
     }
+    if !typing(tx) && !tx.key_repeat() && *s.mail.overlay() == Overlay::None && matches!(holder(s, tx), Holder::App) {
+        s.key_heard(ev, keys::hotkey(ev), tx);
+    }
     let Some(key) = keys::hotkey(ev) else { return false };
     // In a field only the menu, settings and Escape act; the field types the rest.
     if typing(tx) && !(key.primary || key.key == inbox_core::Key::Escape) {
@@ -7781,6 +8332,12 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     let Some(event) = s.mail.event_for_key(key) else {
+        // The row's key with no row meant: said, or it seems not to work at all.
+        if let Some(why) = s.mail.why_no_row_key(key) {
+            let fx = s.mail.compose_notice(NoticeKind::Info, why, None, UndoRef::None, crate::mail::NOTICE_SECS, tx.clock());
+            s.run(fx, Some(tx));
+            return true;
+        }
         // A letter command that can't run here: the letters after it mustn't act either.
         if letter {
             s.refused(key, tx);
@@ -7788,6 +8345,17 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     };
+    // Accept and Decline tell someone else: by key they ask first, as Pay does.
+    if crate::mail::commands::is_row_action(key)
+        && let crate::mail::Event::RunRowAction { key: row, action } = &event
+        && action.kind.answered().is_some()
+        && s.mail.out_of_sight(&event, tx.clock()).is_none()
+    {
+        let (row, action) = (row.clone(), action.clone());
+        let at = Some(crate::parts::rows::action_pill::element_key(&row, &action.id));
+        s.ask_row_answer(row, action, at, tx);
+        return true;
+    }
     // N and P from a file row or a link: from the message it's in, not the one the reader's
     // cursor last stood on.
     // (A file row says which message it's in itself, from its own key handler.)
@@ -7802,6 +8370,14 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let before = notice_id(&s.mail);
+    // A step through the list from a button (a place in the sidebar, Reply) takes the keys with it.
+    if matches!(event, crate::mail::Event::Move(_))
+        && *s.mail.overlay() == Overlay::None
+        && matches!(holder(s, tx), Holder::App)
+        && tx.focused().is_some_and(|k| !enter::page(k))
+    {
+        s.restore_main_focus(Some(tx));
+    }
     s.send(event, tx);
     // A letter that opened a field: its repeats and a quick second press don't type there.
     if opens_field(key)
@@ -7950,6 +8526,8 @@ fn wake_for_outbox(c: &Composer, tx: &mut Tx) {
 struct TroubleSaid {
     what: String,
     over: Option<f64>,
+    /// Only the line over the list has said it: its notice is still to come, where that line isn't.
+    by_line: bool,
 }
 
 /// One that comes back within this long of being over isn't said again (an account's tries).
@@ -7962,13 +8540,17 @@ const RETRY_SETTLE: f64 = 1.5;
 /// (sign in again, a refused password) is a notice once as it starts (or as the app opens with
 /// it), and again only when a Try again they asked for ends with it still there; its notice goes
 /// the moment it's over. One the app works through itself is never a notice. Its account's own
-/// line (the drawer's, Settings) says it for as long as it lasts, with the same action; nothing
-/// sits over or above the list, nor in the band, for as long as it lasts.
+/// line (the drawer's, Settings) says it for as long as it lasts, with the same action, and once
+/// it has lasted so does one line above the list (`Mail::tend_stopped`).
 fn tend_troubles(s: &mut App, now: f64, tx: &mut Tx) {
     if !s.mail.ready() {
         return;
     }
     let now_troubles = crate::shell::places::troubles(&s.mail);
+    let now_ms = crate::compose::now_ms();
+    if let Some(due) = s.mail.tend_stopped(&now_troubles, now_ms) {
+        tx.wake_at(tx.clock() + ((due - now_ms) as f64 / 1000.0).max(0.0) + 0.02);
+    }
     // Which accounts the person acted on: no longer a reason to say a problem again (said once).
     let _used = s.mail.take_used_accounts();
     // When each Try again ended.
@@ -7991,6 +8573,8 @@ fn tend_troubles(s: &mut App, now: f64, tx: &mut Tx) {
     }
     s.troubles.retain(|_, said| said.over.is_none_or(|t| now - t < TROUBLE_BACK));
     for t in &now_troubles {
+        // The line over the list says it, with the same button: no notice while it's there.
+        let on_line = t.account.as_deref().is_some_and(|id| s.mail.line_says(id));
         let retried = t.account.as_ref().is_some_and(|id| s.retried.iter().any(|(a, ended)| a == id && ended.is_some_and(|e| now - e >= RETRY_SETTLE)));
         let say = match s.troubles.get_mut(&t.account) {
             None => true,
@@ -8001,7 +8585,7 @@ fn tend_troubles(s: &mut App, now: f64, tx: &mut Tx) {
             }
             // A different problem of the same account (not syncing, then signing in).
             Some(said) if said.what != t.what => true,
-            Some(_) => retried,
+            Some(said) => retried || (said.by_line && !on_line),
         };
         // Only a problem the person must act on (sign in again, a refused password, a
         // certificate) is a notice, once as it starts. One the app works through by itself (a
@@ -8013,8 +8597,10 @@ fn tend_troubles(s: &mut App, now: f64, tx: &mut Tx) {
         if retried {
             s.retried.retain(|(id, _)| Some(id) != t.account.as_ref());
         }
-        if say {
-            s.troubles.insert(t.account.clone(), TroubleSaid { what: t.what.clone(), over: None });
+        if say && on_line {
+            s.troubles.insert(t.account.clone(), TroubleSaid { what: t.what.clone(), over: None, by_line: t.needs });
+        } else if say {
+            s.troubles.insert(t.account.clone(), TroubleSaid { what: t.what.clone(), over: None, by_line: false });
             fx.extend(s.mail.trouble_notice(t.words.clone(), t.action.clone(), now));
         } else if let Some(said) = s.troubles.get_mut(&t.account) {
             said.what = t.what.clone();
@@ -8156,6 +8742,22 @@ fn web_poll(s: &mut App, tx: &mut Tx) {
     }
 }
 
+/// Fresh sign-ins count down by the minute and go when they end (mail/signin.rs), whatever else
+/// happens or doesn't; the last one's tab goes with it.
+fn tend_signins(s: &mut App, tx: &mut Tx) {
+    let wall = inbox_core::time::now_ms();
+    if let Some(due) = s.mail.signin_tick(wall) {
+        tx.wake_at(tx.clock() + (due - wall).max(250) as f64 / 1000.0);
+    }
+    crate::parts::signin::tend_arrival(&mut s.mail, Instant::now(), tx);
+    // Once: until Needs you has landed the list is still that tab's, and `send` comes here too.
+    let leaving = s.mail.route().tab == Some(inbox_core::views::HOME_NEEDS_YOU);
+    if !leaving && s.mail.in_signins_tab() && s.mail.signins_here() == 0 {
+        crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::TopTabs);
+        s.send(Event::SetTab(inbox_core::views::HOME_NEEDS_YOU), tx);
+    }
+}
+
 pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // A notice that came where none was up, in an earlier frame: it mounts now, in a change that
     // asks for motion, so it fades and rises whatever landed the change that raised it.
@@ -8190,6 +8792,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let ready = s.preview.as_ref().and_then(crate::preview::Preview::pictures_ready);
     let picture_landed = std::mem::replace(&mut s.preview_ready, ready) != ready;
     s.leave_composer(tx);
+    s.tend_typed(now);
     keys_settle(s, tx);
     #[cfg(target_arch = "wasm32")]
     web_poll(s, tx);
@@ -8259,13 +8862,23 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     debug_notices(s, now, tx);
     tend_troubles(s, now, tx);
     // The keys on the notice's button hold its time, as the pointer over it does.
-    let on_notice = tx.focused().is_some_and(|f| f.contains(crate::parts::notice::LAYER));
+    let on_notice = tx.focused().is_some_and(crate::parts::notice::holds);
     if on_notice != s.notice_focused {
         s.notice_focused = on_notice;
         s.send(Event::NoticeFocus(on_notice), tx);
     }
+    enter::back_to_the_button(s, tx);
     if let Some(key) = s.focus_next.take() {
         tx.focus_when_shown(key, true);
+    }
+    // The chosen tab, in sight in a strip too narrow for them all, however it came to be chosen: the app
+    // opening on Updates, the window made smaller, one more tab before it.
+    let chosen = s.mail.live_tabs().iter().enumerate().find(|(_, t)| t.active).map(|(n, t)| (t.key.clone(), n, s.window_width.get() as i32));
+    if chosen != s.tab_in_sight {
+        if let Some((key, ..)) = &chosen {
+            tx.scroll_into_view_in("tabs", crate::shell::zen::tab_key(key));
+        }
+        s.tab_in_sight = chosen;
     }
     s.writes_settle();
     // After a new account's sheet closed: the list, until it has the keys (or something else is
@@ -8340,8 +8953,15 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         let _refused = tx.open_url(&url);
     }
     s.fixture_paste();
+    // What came while the pointer was on a row.
+    let fx = s.mail.show_waiting(tx.clock());
+    s.run(fx, Some(tx));
     // A change's reload waiting its turn (reloads during a sync are spaced out).
     if let Some(t) = s.mail.reload_wake() {
+        tx.wake_at(t.max(tx.clock()) + 0.01);
+    }
+    // Triage suggestions, asked again once a burst of changes has been gathered.
+    if let Some(t) = s.mail.suggest_wake() {
         tx.wake_at(t.max(tx.clock()) + 0.01);
     }
     // The date bubble goes a second after a long jump ends.
@@ -8368,6 +8988,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         && !s.unified_search.focused
         && !s.unified_chat.focused
         && tx.focused().is_none()
+        && !s.from_button.giving()
     {
         // The attachment browser over the list takes it instead (parts/browse.rs).
         tx.focus(if s.mail.browse_place().is_some() { crate::parts::browse::GRID_KEY } else { list::KEY }, false);
@@ -8483,7 +9104,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(due.max(now));
     }
     // Fresh sign-in arrival toast reverts to the resting summary pill once its 8 s window elapses.
-    crate::parts::signin::tend_arrival(&mut s.mail, Instant::now(), tx);
+    tend_signins(s, tx);
     // Another conversation in the reader: Quick Look over the last one's files closes.
     if s.quick_look_over.is_some() && s.quick_look_over.as_ref() != s.mail.reader().key.as_ref() {
         s.close_quick_look();
@@ -8494,8 +9115,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         // Scroll all the way to the bottom so the full compose card lands docked at the foot
         // (not sticky over the conversation); wake once the glide finishes to arm sticky_bottom.
         tx.scroll_to_bottom(crate::parts::thread::KEY);
-        s.composer.gliding_until = now + 0.55;
-        tx.wake_at(now + 0.56);
+        s.composer.gliding_until = if crate::shell::turn::reduced() { now } else { now + 0.55 };
+        tx.wake_at(s.composer.gliding_until + 0.01);
     }
     if std::mem::take(&mut s.composer.reveal) {
         s.reveal_composer(tx);
@@ -8607,10 +9228,11 @@ fn run_id() -> u32 {
     (crate::web::random() as u32)
 }
 
-/// Pre-warms `rune::text::measure`'s thread-local fallback font tables (Emoji, Math, CJK,
-/// Cyrillic, Arabic) on the main thread so scrolling onto the first non-ASCII subject never drops
-/// a frame. Invoked from `on_ready` after the first frame paints in windowed runs.
-pub(crate) fn prewarm_fallback_fonts() {
+/// Loads the window's fallback fonts (emoji, maths, CJK, Cyrillic, Arabic), so the first subject
+/// that needs one doesn't drop a frame. Only from the view: there `measure` uses the window's own
+/// text system, while anywhere else it fills a second one this thread would keep for good, with
+/// every font again, that nothing is drawn with.
+pub(crate) fn warm_fallback_fonts() {
     let _ = rune::text::measure("\u{034F}\u{2500}\u{2728}\u{1F384}\u{FE0F}🎉∑中あ한Аب", &[], crate::parts::rows::column::ROW_TEXT, None);
 }
 

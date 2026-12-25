@@ -31,6 +31,8 @@ impl Worker {
             if let Some(w) = self.accounts.get_mut(&a) {
                 if !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero() { continue; }
                 w.attempt = 0;
+                w.sends.clear();
+                w.changes.clear();
                 if w.state == SyncState::SignInNeeded {
                     continue;
                 }
@@ -75,7 +77,8 @@ impl Worker {
             }
             let skip = if !matches!(w.state, SyncState::Idle | SyncState::Syncing { .. }) {
                 Some("not syncing")
-            } else if now - w.fresh_ms < FRESH_FOR {
+            // (A clock set back leaves the last look in the future: not fresh.)
+            } else if (0..FRESH_FOR).contains(&(now - w.fresh_ms)) {
                 Some("fresh")
             } else if self.heads.contains_key(&a) || (w.job.is_some() && !w.deep) {
                 Some("looking")
@@ -93,7 +96,7 @@ impl Worker {
             let imap = self.google_config(&a).ok().flatten().is_none();
             let started = if imap && w.job.is_none() && w.fresh_ms != 0 && self.fetches(&a) {
                 crate::log::ok_or_note("start_idle failed", self.start_idle(&a));
-                self.look_inbox(&a, None)
+                self.look_inbox(&a, None, None)
             } else {
                 self.check_head(&a, None)
             };
@@ -144,10 +147,12 @@ impl Worker {
         let dir = self.dir.clone();
         let fixture = self.fixture;
         let account = a.to_owned();
+        let told = self.accounts.get(a).and_then(|w| w.stood);
         let job = self.jobs.spawn(async move {
             let result = async {
-                let imap = connect(c, dir, fixture, vec![], false).await?;
-                Ok(imap.idle_inbox(IDLE_MAX).await?)
+                let imap = connect(c, dir.clone(), fixture, vec![], false).await?;
+                let seen = Store::open(&dir, false)?.progress(&account, imap.inbox_key().ok_or(Fault::Invalid)?)?;
+                Ok(imap.idle_inbox(IDLE_MAX, &seen, told).await?)
             }
             .await;
             Done::Idle { a: account, result }
@@ -173,22 +178,29 @@ impl Worker {
             }
         }
     }
-    pub(super) fn finish_idle(&mut self, a: String, result: Result<bool>) {
+    pub(super) fn finish_idle(&mut self, a: String, result: Result<Option<source_imap::Stand>>) {
         if self.idlers.remove(&a).is_none() || !self.accounts.contains_key(&a) {
             return;
         }
         match result {
-            // New mail (or a change): fetch it now; the round's end waits in IDLE again.
-            Ok(true) => {
-                if let Err(f) = self.check_head(&a, None)
-                    && f != Fault::Full
+            // New mail (or a change), just told or come before anyone listened: fetch it now; the
+            // round's end waits in IDLE again.
+            Ok(before) => {
+                if let Some(w) = self.accounts.get_mut(&a)
+                    && before.is_some()
                 {
-                    self.sync_end(&a, Err(f));
+                    w.stood = before;
                 }
-            }
-            // Renewed after IDLE_MAX.
-            Ok(false) => {
-                crate::log::ok_or_note("start_idle failed", self.start_idle(&a));
+                match self.check_head(&a, None) {
+                    Ok(()) => {}
+                    // A change is being made: between it and the next.
+                    Err(Fault::Full) => {
+                        if let Some(w) = self.accounts.get_mut(&a) {
+                            w.news = true;
+                        }
+                    }
+                    Err(f) => self.sync_end(&a, Err(f)),
+                }
             }
             // The next successful round tries IDLE again; polling covers the gap.
             // While foreground, shorten the next poll to the non-idling interval at once.

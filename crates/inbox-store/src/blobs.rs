@@ -101,6 +101,14 @@ pub fn read(dir: &Path, a: &DraftAttachment, mut digest: Box<dyn Digest>) -> Res
 /// (messages.send itself takes 35 MB raw; nothing over 25 MB is sent.)
 pub const GMAIL_RAW: u64 = 25 * 1024 * 1024;
 pub const GMAIL_FILES: u64 = (GMAIL_RAW - 64 * 1024) / 78 * 57;
+/// Where drafts keep their files, as (table, column, which rows): drafts, discarded ones in their
+/// undo window, and messages held, being handed over or uncertain (a refusal puts the draft back),
+/// or refused because they may already have been sent, which the person may still edit.
+const KEPT: [(&str, &str, &str); 3] = [
+    ("compose_draft", "data", ""),
+    ("discarded_draft", "data", ""),
+    ("submission", "draft", "(t.state NOT IN ('accepted','canceled','rejected') OR t.state='rejected' AND instr(coalesce(t.failure,''),'MaybeSentElsewhere')>0)"),
+];
 impl Store {
     pub fn init_blobs(&self) -> Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS smtp_size(a TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,size INTEGER,at_ms INTEGER NOT NULL);
@@ -173,6 +181,20 @@ impl Store {
             Ok(())
         }, true)
     }
+    /// A file by its ID, wherever a draft still keeps it (as `referenced_blobs` counts them), with
+    /// that draft's account.
+    pub fn held_attachment(&self, att: &str) -> Result<Option<(String, DraftAttachment)>> {
+        for (table, col, filter) in KEPT {
+            let sql = format!("SELECT t.{col} FROM {table} t WHERE instr(t.{col},?1)>0{}{filter}", if filter.is_empty() { "" } else { " AND " });
+            for d in self.db.prepare(&sql)?.query_map([att], |r| r.get::<_, String>(0))? {
+                let Ok(d) = serde_json::from_str::<Draft>(&d?) else { continue };
+                if let Some(a) = d.attachments.into_iter().find(|a| a.id == att) {
+                    return Ok(Some((d.account, a)));
+                }
+            }
+        }
+        Ok(None)
+    }
     pub fn remove_attachment(&self, id: &str, att: &str) -> Result<Draft> {
         self.draft_tx(id, |d| {
             let n = d.attachments.len();
@@ -221,11 +243,20 @@ impl Store {
     /// Forwarded parts not copied yet: (draft, attachment, account, message, part).
     #[allow(clippy::type_complexity, reason = "rows as SQLite returns them, read once")]
     pub fn fetching_attachments(&self) -> Result<Vec<(String, String, String, String, String)>> {
+        self.parts_to_fetch("Fetching", |s| matches!(s, AttachState::Fetching { .. }))
+    }
+    /// The same for those that couldn't be had.
+    #[allow(clippy::type_complexity, reason = "rows as SQLite returns them, read once")]
+    pub fn failed_attachments(&self) -> Result<Vec<(String, String, String, String, String)>> {
+        self.parts_to_fetch("Failed", |s| matches!(s, AttachState::Failed { .. }))
+    }
+    #[allow(clippy::type_complexity, reason = "rows as SQLite returns them, read once")]
+    fn parts_to_fetch(&self, word: &str, state: impl Fn(&AttachState) -> bool) -> Result<Vec<(String, String, String, String, String)>> {
         let mut out = vec![];
-        for d in self.db.prepare("SELECT data FROM compose_draft WHERE data LIKE '%Fetching%'")?.query_map([], |r| r.get::<_, String>(0))? {
+        for d in self.db.prepare("SELECT data FROM compose_draft WHERE instr(data,?1)>0")?.query_map([word], |r| r.get::<_, String>(0))? {
             let Ok(d) = serde_json::from_str::<Draft>(&d?) else { continue };
             for a in &d.attachments {
-                if let (AttachState::Fetching { .. }, Some((m, p))) = (&a.state, &a.source) {
+                if let (true, Some((m, p))) = (state(&a.state), &a.source) {
                     out.push((d.id.clone(), a.id.clone(), d.account.clone(), m.clone(), p.clone()));
                 }
             }
@@ -233,11 +264,11 @@ impl Store {
         Ok(out)
     }
     /// Every blob a draft, a discarded draft (in its undo window) or a message not yet sent names
-/// (held, being handed over, or uncertain: a refusal puts its draft back).
+    /// (`KEPT`).
     pub fn referenced_blobs(&self) -> Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
-        for (table, col, filter) in [("compose_draft", "data", ""), ("discarded_draft", "data", ""), ("submission", "draft", " WHERE state NOT IN ('accepted','canceled','rejected')")] {
-            let sql = format!("SELECT json_extract(a.value,'$.blob') FROM {table} t, json_each(t.{col}, '$.attachments') a{}", filter.replace("WHERE ", "WHERE t."));
+        for (table, col, filter) in KEPT {
+            let sql = format!("SELECT json_extract(a.value,'$.blob') FROM {table} t, json_each(t.{col}, '$.attachments') a{}{filter}", if filter.is_empty() { "" } else { " WHERE " });
             for b in self.db.prepare(&sql)?.query_map([], |r| r.get::<_, Option<String>>(0))? {
                 if let Some(b) = b? {
                     out.insert(b);

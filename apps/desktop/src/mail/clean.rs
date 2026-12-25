@@ -26,16 +26,19 @@ pub enum Act {
     Show,
     /// Z: a keep taken back here; a done by its bulk's own undo, its row listed again.
     Undo,
+    /// A row's own button: this account's sender, whatever row the cursor is on (the list scrolls
+    /// under a pointer that rests, and the cursor stays behind).
+    On(String, String, Box<Act>),
 }
 
 /// Cleanup's state on the list's place.
 #[derive(Clone, Debug, Default)]
 pub struct Clean {
     /// Opened on this route: going anywhere else closes it.
-    route: Option<Route>,
+    pub(super) route: Option<Route>,
     /// Asked for on this route, its groups not here yet: it takes the list's place in the frame
     /// they come in, so nothing blank shows first (a local read).
-    opening: Option<Route>,
+    pub(super) opening: Option<Route>,
     /// The engine's groups, as last answered; None until the first answer.
     groups: Option<Vec<SenderGroup>>,
     at: usize,
@@ -139,6 +142,13 @@ impl Mail {
                     self.clean.at = (self.clean.at as i64 + i64::from(d)).clamp(0, n as i64 - 1) as usize;
                 }
             }
+            Act::On(account, sender, act) => {
+                let at = self.clean_groups().and_then(|gs| gs.iter().position(|g| g.account == account && g.sender == sender));
+                // (Their row has left meanwhile: nothing, and never the one that took its place.)
+                let Some(at) = at else { return fx };
+                self.clean.at = at;
+                return self.clean_step(*act, now);
+            }
             Act::At(n) => self.clean.at = n,
             Act::Point(n, at) => {
                 if self.clean.point != Some(at) {
@@ -157,7 +167,7 @@ impl Mail {
                     // The reader's own question, at the row's Unsubscribe.
                     (Some(way), Some((message, _, _))) => fx.push(Effect::ConfirmUnsubscribe(message.clone(), way)),
                     _ => {
-                        let said = format!("{}'s mail has no way to unsubscribe. E marks it all done.", g.name);
+                        let said = format!("{}'s mail has no way to unsubscribe. Press E to mark it all done.", g.name);
                         self.show_notice_for(NoticeKind::Info, said, None, UndoRef::None, 4.0, now, &mut fx);
                     }
                 }
@@ -266,6 +276,17 @@ impl Mail {
         fx
     }
 
+    /// Out of Cleanup, the screener, the suggestions or the newsletters, to the list under them.
+    pub(super) fn leave_senders(&mut self) {
+        if self.sender_overlay() {
+            self.clean.route = None;
+            self.screen.route = None;
+            self.suggest.route = None;
+            self.newsletter_reading.route = None;
+            self.revs.list += 1;
+        }
+    }
+
     /// The right column's person while Cleanup or the screener is on screen: the sender under the
     /// cursor.
     pub(super) fn senders_person(&self) -> Option<(String, Option<String>)> {
@@ -320,5 +341,47 @@ impl Mail {
         self.clean_settle();
         self.revs.list += 1;
         fx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail::screen;
+    use inbox_api::Answer;
+
+    fn group(name: &str) -> SenderGroup {
+        SenderGroup { account: "a".into(), sender: format!("{name}@shop.example"), name: name.into(), conversations: vec![format!("{name}-1"), format!("{name}-2")], unread: 0, latest_ms: 1, subject: "Hello".into(), unsubscribe: None }
+    }
+    fn choices(m: &mut Mail) -> Vec<(String, Option<SenderChoiceKind>)> {
+        m.pump().into_iter().filter_map(|r| if let Req::SenderChoice { sender, choice, .. } = r { Some((sender, choice)) } else { None }).collect()
+    }
+    fn mail() -> Mail {
+        let mut m = Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(1_000, 0), &std::collections::HashMap::new());
+        m.engine_ready();
+        m
+    }
+
+    /// The cursor stayed on the first row as the list scrolled under a resting pointer: the button of
+    /// the third acts on the third. One whose row has left does nothing.
+    #[test]
+    fn a_rows_button_acts_on_its_own_sender() {
+        let groups = || ["one", "two", "three"].map(group).to_vec();
+        let three = |act| Event::Clean(Act::On("a".into(), "three@shop.example".into(), Box::new(act)));
+        let mut m = mail();
+        let _ = m.step(Event::Clean(Act::Open), 1.0);
+        let _ = m.answer(Req::SenderGroups, Ok(Answer::SenderGroups(groups())), 1.1);
+        assert_eq!((m.cleaning(), m.clean_at()), (true, 0));
+        let _ = m.step(three(Act::Keep), 2.0);
+        assert_eq!(choices(&mut m), [("three@shop.example".to_owned(), Some(SenderChoiceKind::Keep))]);
+        let _ = m.step(three(Act::Keep), 3.0);
+        assert!(choices(&mut m).is_empty());
+        assert_eq!(m.clean_groups().map(|g| g.len()), Some(2));
+
+        let mut m = mail();
+        let _ = m.step(Event::Screen(screen::Act::Open), 1.0);
+        let _ = m.answer(Req::ScreenedSenders, Ok(Answer::Screened { on: true, senders: groups() }), 1.1);
+        let _ = m.step(Event::Screen(screen::Act::On("a".into(), "three@shop.example".into(), Box::new(screen::Act::No))), 2.0);
+        assert_eq!(choices(&mut m), [("three@shop.example".to_owned(), Some(SenderChoiceKind::No))]);
     }
 }

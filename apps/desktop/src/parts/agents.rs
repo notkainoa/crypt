@@ -37,8 +37,11 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, lead: Option<El>, act: Act) 
     k.interactive(b)
 }
 
-/// One agent that has connected: its name and when it was last used, then what it may do, each a
-/// box on the same row ("Can send mail", "Can change setup": what the choice allows, said whole).
+/// Where an agent's own lines start: under its name, past its logo.
+const INSET: f32 = 24.0 + 28.0 + 12.0;
+
+/// One agent that has connected: its name and when it was last used, then what it may do, both
+/// boxes on one line under the name ("Can send mail", "Can change setup": what the choice allows, said whole).
 fn agent<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, client: &Client) -> El {
     let i = theme::ink(k.dark);
     let key = format!("agent-{}", client.id);
@@ -48,19 +51,19 @@ fn agent<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, client: &Client) -> El 
     // Its logo, on the first line as an account's is.
     let mark = super::mark::on_first_line(super::mark::agent_mark(k, &client.id, &name, 28.0), 28.0, ty::CONTROL.line_height).a11y_hidden();
     let who = row().grow(1.0).min_w(160.0).gap(12.0).center_y().child(mark).child(words);
-    let mut r = row().key(key.clone()).role("group").label(name.clone()).w_full().min_h(48.0).px(24.0).py(4.0).gap(16.0).center_y().flex_wrap().child(who);
+    let mut may_do = row().w_full().min_h(32.0).pl(INSET).pr(24.0).gap(20.0).center_y().flex_wrap();
     for (may, label, part) in [(May::Send, w::CAN_SEND, "send"), (May::Manage, w::CAN_MANAGE, "manage")] {
         let (id, on) = (client.id.clone(), agents.may(client, may));
         let b = Checkbox::new(on)
             .on_toggle_tx(move |s: &mut S, tx: &mut Tx| s.agents_act(Act::Set(id.clone(), may, !on), tx))
-            .build(k)
+            .build(&theme::box_kit(k))
             .key(format!("{key}-{part}"))
             .label(format!("{label}, {name}"))
             .cursor(rune::Cursor::Pointer)
             .child(text(label).font(ty::UI).color(i.text).a11y_hidden());
-        r = r.child(b);
+        may_do = may_do.child(b);
     }
-    r
+    col().key(key).role("group").label(name).w_full().pt(6.0).child(row().w_full().min_h(44.0).px(24.0).center_y().child(who)).child(may_do)
 }
 
 /// One checkbox of an agent's mail access.
@@ -73,7 +76,7 @@ fn check<S: Host>(k: &Kit, key: String, label: &str, said: String, on: bool, act
                 s.agents_act(act, tx);
             }
         })
-        .build(k)
+        .build(&theme::box_kit(k))
         .key(key)
         .label(said)
         .cursor(rune::Cursor::Pointer)
@@ -90,9 +93,11 @@ fn access<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, client: &Client) -> El
     let scope = agents.scope(client);
     let open = agents.access.as_deref() == Some(client.id.as_str());
     let summary = if scope.is_open() { w::ALL_MAIL.to_owned() } else { scope.summary() };
-    // Under the agent's name, past its logo.
-    const INSET: f32 = 24.0 + 28.0 + 12.0;
-    let line = |key: String, label: &str, control: El| row().key(key).w_full().min_h(36.0).pr(24.0).gap(16.0).center_y().flex_wrap().child(text(label.to_owned()).font(ty::UI).color(i.muted).pl(INSET).w(INSET + 96.0).a11y_hidden()).child(control);
+    // What's chosen keeps to its own column beside its name, on as many lines as it takes.
+    let line = |key: String, label: &str, control: El| {
+        let name = row().w(INSET + 96.0).min_h(28.0).pl(INSET).center_y().child(text(label.to_owned()).font(ty::UI).color(i.muted).a11y_hidden());
+        row().key(key).w_full().min_h(36.0).py(4.0).pr(24.0).gap(8.0).items_start().child(name).child(row().grow(1.0).shrink().min_w(0.0).min_h(28.0).center_y().child(control))
+    };
     let toggle = button::<S>(k, &format!("{key}-toggle"), &summary, None, Act::Access(client.id.clone())).label(format!("{}, {}, {summary}", w::MAIL_ACCESS, client.name));
     let mut c = col().key(key.clone()).w_full().child(line(format!("{key}-line"), w::MAIL_ACCESS, toggle));
     if !open {
@@ -102,7 +107,7 @@ fn access<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, client: &Client) -> El
     // The accounts there are, each by its name (its address when two share one).
     let accounts = &mail.directory().accounts;
     let all: Vec<String> = accounts.iter().map(|a| a.info.id.clone()).collect();
-    let mut boxes = row().gap(16.0).center_y().flex_wrap().role("group").label(w::ACCESS_ACCOUNTS);
+    let mut boxes = row().w_full().gap(16.0).center_y().flex_wrap().role("group").label(w::ACCESS_ACCOUNTS);
     for a in accounts {
         let shared = accounts.iter().filter(|x| x.info.name.trim().eq_ignore_ascii_case(a.info.name.trim())).count() > 1;
         let name = if shared { a.info.address.clone().unwrap_or_else(|| a.info.name.clone()) } else { a.info.name.clone() };
@@ -115,7 +120,7 @@ fn access<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, client: &Client) -> El
         c = c.child(line(format!("{key}-accounts"), w::ACCESS_ACCOUNTS, boxes));
     }
     let splits: Vec<String> = inbox_core::hooks::SPLITS.iter().map(|s| (*s).to_owned()).collect();
-    let mut boxes = row().gap(16.0).center_y().flex_wrap().role("group").label(w::ACCESS_SPLITS);
+    let mut boxes = row().w_full().gap(16.0).center_y().flex_wrap().role("group").label(w::ACCESS_SPLITS);
     for (id, name) in [("important", w::SPLIT_IMPORTANT), ("feed", w::SPLIT_FEED), ("other", w::SPLIT_OTHER)] {
         let on = scope.allowed_splits.as_ref().is_none_or(|allowed| allowed.iter().any(|s| s == id));
         let act = Scope::toggled(scope.allowed_splits.as_ref(), &splits, id).map(|allowed| set(Scope { allowed_splits: allowed, ..scope.clone() }));
@@ -144,7 +149,7 @@ fn prompts<S: Host>(k: &Kit, agents: &Agents) -> El {
     c = c.child(row().key("agents-prompts-note").w_full().px(24.0).pb(4.0).child(text(w::PROMPTS_NOTE).font(ty::UI).color(i.muted).wrap().shrink()));
     for prompt in inbox_core::agent_prompts::PROMPTS {
         let copied = agents.copied_prompt(prompt.id);
-        let words = col().grow(1.0).min_w(0.0).gap(1.0).child(text(prompt.title).font(ty::CONTROL).color(i.text).truncate().a11y_hidden()).child(text(prompt.about).font(ty::META).color(i.muted).wrap().a11y_hidden());
+        let words = col().grow(1.0).min_w(0.0).gap(1.0).child(text(prompt.title).font(ty::CONTROL).color(i.text).wrap().a11y_hidden()).child(text(prompt.about).font(ty::META).color(i.muted).wrap().a11y_hidden());
         let copy = button::<S>(k, &format!("agents-prompt-{}-copy", prompt.id), if copied { w::COPIED } else { w::COPY_PROMPT }, None, Act::CopyPrompt(prompt.id)).label(format!("{}, {}", if copied { w::COPIED } else { w::COPY_PROMPT }, prompt.title)).help(prompt.about);
         c = c.child(row().key(format!("agents-prompt-{}", prompt.id)).w_full().min_h(52.0).px(24.0).py(4.0).gap(16.0).center_y().child(words).child(copy));
     }

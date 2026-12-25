@@ -9,13 +9,27 @@ pub struct Linked {
 
 fn url_end(s: &str) -> usize {
     let mut end = s.find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"').unwrap_or(s.len());
+    let (mut open_p, mut close_p, mut open_b, mut close_b) = (0usize, 0usize, 0usize, 0usize);
+    for b in s[..end].bytes() {
+        match b {
+            b'(' => open_p += 1,
+            b')' => close_p += 1,
+            b'[' => open_b += 1,
+            b']' => close_b += 1,
+            _ => {}
+        }
+    }
     // Trailing punctuation belongs to the sentence; a closing bracket only when it opened in it.
     loop {
-        let t = &s[..end];
-        let Some(c) = t.chars().last() else { break };
-        let unopened = |o: char, cl: char| t.matches(o).count() < t.matches(cl).count();
-        if ".,;:!?'*".contains(c) || (c == ')' && unopened('(', ')')) || (c == ']' && unopened('[', ']')) {
+        let Some(c) = s[..end].chars().last() else { break };
+        if ".,;:!?'*".contains(c) {
             end -= c.len_utf8();
+        } else if c == ')' && open_p < close_p {
+            close_p -= 1;
+            end -= 1;
+        } else if c == ']' && open_b < close_b {
+            close_b -= 1;
+            end -= 1;
         } else {
             break;
         }
@@ -59,24 +73,27 @@ fn angle_label_range(text: &str, links: &[(Range<usize>, String)]) -> Option<(Ra
         return None;
     };
 
-    let line_start = text[..sep_start].rfind('\n').map_or(0, |p| p + 1);
-    let prev_link_end = links.last().map_or(0, |(r, _)| r.end);
-    let mut start = line_start.max(prev_link_end);
+    let prev_link_end = links.last().map_or(0, |(r, _)| r.end).min(sep_start);
+    let (mut start, after_prev_link) = match text[prev_link_end..sep_start].rfind('\n') {
+        Some(p) => (prev_link_end + p + 1, false),
+        None => (prev_link_end, prev_link_end > 0 && text.as_bytes()[prev_link_end - 1] != b'\n'),
+    };
+    let base_start = start;
 
     // Stop after clause/sentence boundaries within the same line.
     let slice = &text[start..sep_start];
     for delim in [". ", "! ", "? ", ": ", "; ", "• ", "· ", "| ", "— ", "– ", " - ", " (", " ["] {
         if let Some(pos) = slice.rfind(delim) {
-            start = start.max(line_start.max(prev_link_end) + pos + delim.len());
+            start = start.max(base_start + pos + delim.len());
         }
     }
     // Trim leading spaces and conjunctions left right after a previous link on the same line.
     while start < sep_start && matches!(text.as_bytes()[start], b' ' | b'\t' | b',' | b';' | b'(' | b'[') {
         start += 1;
     }
-    if prev_link_end > line_start && start >= prev_link_end {
+    if after_prev_link && start >= prev_link_end {
         for conj in ["and ", "or ", "& "] {
-            if text[start..sep_start].to_ascii_lowercase().starts_with(conj) {
+            if text[start..sep_start].get(..conj.len()).is_some_and(|p| p.eq_ignore_ascii_case(conj)) {
                 start += conj.len();
                 while start < sep_start && matches!(text.as_bytes()[start], b' ' | b'\t') {
                     start += 1;
@@ -133,8 +150,10 @@ pub fn linkify(s: &str, refs: &[(String, String)]) -> Linked {
     while i < s.len() {
         let rest = &s[i..];
         if b[i] == b'<'
-            && let Some(close) = rest[1..].find('>').map(|p| p + 1)
-            && !rest[1..close].contains(['\n', '\r', '<'])
+            && let Some(close) = rest[1..]
+                .find(['>', '\n', '\r', '<'])
+                .filter(|&p| rest.as_bytes()[1 + p] == b'>')
+                .map(|p| p + 1)
         {
             let inside = rest[1..close].trim();
             if (inside.starts_with("https://") || inside.starts_with("http://"))
@@ -286,4 +305,42 @@ pub fn destinations(html: Option<&str>, plain: &str) -> (Vec<String>, bool) {
         links
     };
     (links.urls, links.truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn linkify_trailing_parens_does_not_hang() {
+        let balanced = linkify("See (https://example.com/a(b)).", &[]);
+        assert_eq!(balanced.links.len(), 1);
+        assert_eq!(balanced.links[0].1, "https://example.com/a(b)");
+
+        let input = format!("https://example.com/{}", ")".repeat(50_000));
+        let t = Instant::now();
+        let linked = linkify(&input, &[]);
+        assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
+        assert_eq!(linked.links.len(), 1);
+        assert_eq!(linked.links[0].1, "https://example.com/");
+    }
+
+    #[test]
+    fn linkify_unclosed_angle_brackets_do_not_hang() {
+        let input = "<".repeat(400_000);
+        let t = Instant::now();
+        let linked = linkify(&input, &[]);
+        assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
+        assert!(linked.links.is_empty());
+    }
+
+    #[test]
+    fn linkify_many_angle_links_on_long_line_do_not_hang() {
+        let input = format!("{}{}", "a".repeat(800_000), " <https://x.co>".repeat(60_000));
+        let t = Instant::now();
+        let linked = linkify(&input, &[]);
+        assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
+        assert_eq!(linked.links.len(), 60_000);
+    }
 }

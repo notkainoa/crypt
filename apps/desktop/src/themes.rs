@@ -1,6 +1,7 @@
 //! A person's own themes: the JSON files in the themes folder beside the profile
 //! (`inbox_core::themes` has the format, docs/themes.md the reference). They're read at launch and again
-//! whenever one changes (a thread looks every 3/4 s), so a saved file shows at once. A file that
+//! whenever one changes (a thread looks every 3/4 s while one could show: [`in_sight`]), so a saved
+//! file shows at once. A file that
 //! can't be read or isn't right is left out, with one line in Settings saying which and why; one
 //! whose colours fall under WCAG AA loads anyway, with a line naming the pairs that do.
 //!
@@ -118,7 +119,44 @@ pub fn take_change() -> bool {
     SEEN.with(|s| s.replace(now) != now)
 }
 
-/// Reads the folder beside `profile` and keeps watching it; `wake` asks for a frame when a file
+/// Whether the folder is worth looking at: its thread sleeps until it is.
+struct Watch {
+    on: std::sync::Mutex<bool>,
+    turned: std::sync::Condvar,
+}
+
+static WATCH: Watch = Watch { on: std::sync::Mutex::new(false), turned: std::sync::Condvar::new() };
+
+impl Watch {
+    fn set(&self, on: bool) {
+        let mut now = self.on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *now != on {
+            *now = on;
+            self.turned.notify_all();
+        }
+    }
+
+    /// Returns at once while it's on, else when it's turned on.
+    fn wait(&self) {
+        let on = self.on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(self.turned.wait_while(on, |on| !*on).unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
+}
+
+/// Watches the folder only while a change to it could show (`in_sight`). Turning it on looks at
+/// once. Otherwise the app would wake the disk for as long as it's open.
+pub fn watch(on: bool) {
+    WATCH.set(on);
+}
+
+/// Whether anything on screen could show a theme file: one of them is chosen, or something that
+/// lists them is open. That is a sheet (Settings, the command menu) or the side panel, which is
+/// where Cmd-K lists its commands and isn't a sheet.
+pub fn in_sight(mail: &crate::mail::Mail) -> bool {
+    mail.settings().theme.built_in().is_none() || *mail.overlay() != crate::mail::Overlay::None || mail.unified_chat.open
+}
+
+/// Reads the folder beside `profile` and keeps watching it (`watch`); `wake` asks for a frame when a file
 /// changed. A throwaway profile (a headless run's own) has no themes.
 pub fn start(profile: &Path, disposable: bool, wake: Arc<dyn Fn() + Send + Sync>) {
     #[cfg(target_arch = "wasm32")]
@@ -133,13 +171,14 @@ pub fn start(profile: &Path, disposable: bool, wake: Arc<dyn Fn() + Send + Sync>
         publish(load(&folder));
         let spawned = std::thread::Builder::new().name("themes".into()).spawn(move || {
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(750));
+                WATCH.wait();
                 let now = stamp(&folder);
                 if now != seen {
                     seen = now;
                     publish(load(&folder));
                     wake();
                 }
+                std::thread::sleep(std::time::Duration::from_millis(750));
             }
         });
         if let Err(e) = spawned {
@@ -314,4 +353,35 @@ fn reveal(path: &Path) {
     let _shown = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).status();
     #[cfg(not(target_os = "macos"))]
     inbox_platform::reveal_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail::{Event, Mail};
+
+    #[test]
+    fn theme_files_are_watched_wherever_they_can_be_seen() {
+        let mail = || Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(1_700_000_000_000, 0), &std::collections::HashMap::new());
+        assert!(!in_sight(&mail()), "the list alone, in a built-in theme");
+        let mut m = mail();
+        m.unified_chat.open = true;
+        assert!(in_sight(&m), "Cmd-K's panel lists them");
+        m.unified_chat.open = false;
+        assert!(!in_sight(&m), "and closed, it doesn't");
+        let mut m = mail();
+        let _fx = m.step(Event::OpenSettings, 1.0);
+        assert!(in_sight(&m), "Settings lists them");
+        let own = inbox_core::Settings { theme: ThemeId("my-theme".to_owned()), ..Default::default() };
+        let m = Mail::new(own, inbox_core::LocalClock::new(1_700_000_000_000, 0), &std::collections::HashMap::new());
+        assert!(in_sight(&m), "the person's own theme is on");
+    }
+
+    #[test]
+    fn a_theme_file_that_changed_is_drawn_once() {
+        let _seen = take_change();
+        publish(Loaded::default());
+        assert!(take_change());
+        assert!(!take_change());
+    }
 }

@@ -26,6 +26,8 @@ use tokio::sync::Semaphore;
 
 /// Maximum concurrent prefetch HTTP downloads across all accounts.
 const CONCURRENCY: usize = 4;
+/// Maximum name lookups running at once, counting those whose download has given up.
+const LOOKUPS: usize = 4;
 /// Only prefetch messages received within the last 7 days.
 const RECENCY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Maximum recent HTML messages inspected per prefetch pass.
@@ -490,7 +492,9 @@ fn build_client(fixture: bool, ca: Option<&Path>) -> Option<reqwest::Client> {
     let builder = if fixture {
         builder
     } else {
-        builder.dns_resolver(Arc::new(PublicOnly))
+        builder.dns_resolver(Arc::new(PublicOnly {
+            lookups: Arc::new(Semaphore::new(LOOKUPS)),
+        }))
     };
     builder
         .use_preconfigured_tls(tls)
@@ -507,20 +511,22 @@ fn build_client(fixture: bool, ca: Option<&Path>) -> Option<reqwest::Client> {
         .ok()
 }
 
-struct PublicOnly;
+struct PublicOnly {
+    lookups: Arc<Semaphore>,
+}
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
+        let lookups = self.lookups.clone();
         Box::pin(async move {
-            let found = tokio::task::spawn_blocking(move || {
+            let found = look_up(lookups, move || {
                 use std::net::ToSocketAddrs;
                 (host.as_str(), 443)
                     .to_socket_addrs()
                     .map(|a| a.collect::<Vec<_>>())
             })
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)??;
+            .await?;
             if found.is_empty() || found.iter().any(|a| inbox_domain::refused_address(a.ip())) {
                 return Err("refused: the name resolves to a private or local address".into());
             }
@@ -528,6 +534,20 @@ impl reqwest::dns::Resolve for PublicOnly {
             Ok(addrs)
         })
     }
+}
+
+/// Runs one name lookup on a blocking thread. A download that gives up can't stop a lookup that
+/// has started, so the permit goes with the lookup and comes back when that really ends.
+async fn look_up(
+    lookups: Arc<Semaphore>,
+    find: impl FnOnce() -> std::io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
+) -> std::result::Result<Vec<std::net::SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let permit = lookups.acquire_owned().await?;
+    let found = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        find()
+    });
+    Ok(found.await??)
 }
 
 fn read_policy(profile_dir: &Path) -> Option<bool> {
@@ -551,5 +571,94 @@ fn write_policy(profile_dir: &Path, on: bool) {
         if r.is_err() {
             let _removed = std::fs::remove_file(&tmp);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// Jobs that stay on their thread until the gate opens, counted as they start.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+        started: AtomicUsize,
+    }
+
+    impl Gate {
+        fn park(&self) {
+            self.started.fetch_add(1, SeqCst);
+            let open = self.open.lock().unwrap();
+            drop(self.opened.wait_while(open, |open| !*open).unwrap());
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        /// How many have started, once `n` have or five seconds are up.
+        async fn started(&self, n: usize) -> usize {
+            let until = Instant::now() + Duration::from_secs(5);
+            while self.started.load(SeqCst) < n && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.started.load(SeqCst)
+        }
+    }
+
+    /// A name server that never answers: each picture gives up on its lookup, but the lookup
+    /// keeps its thread. Sign-in, the daily check and the rest must still get theirs.
+    #[test]
+    fn stuck_picture_lookups_leave_threads_for_other_work() {
+        let runtime = io_runtime().unwrap();
+        let (stuck, others) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let lookups = Arc::new(Semaphore::new(LOOKUPS));
+        let address = std::net::SocketAddr::from(([192, 0, 2, 1], 443));
+
+        let (gave_up, at_once, beside, in_all, after) = runtime.block_on(async {
+            let mut pictures = JoinSet::new();
+            for _ in 0..MAX_URLS_PER_MESSAGE {
+                let (stuck, lookups) = (stuck.clone(), lookups.clone());
+                pictures.spawn(async move {
+                    let find = move || {
+                        stuck.park();
+                        Ok(Vec::new())
+                    };
+                    tokio::time::timeout(Duration::from_millis(50), look_up(lookups, find))
+                        .await
+                        .is_err()
+                });
+            }
+            let gave_up = pictures.join_all().await;
+            let at_once = stuck.started(LOOKUPS).await;
+
+            // Four other jobs, all on a thread at the same moment.
+            let mut jobs = JoinSet::new();
+            for _ in 0..4 {
+                let others = others.clone();
+                jobs.spawn_blocking(move || others.park());
+            }
+            let beside = others.started(4).await;
+
+            // The name server is back: nothing abandoned runs late, and lookups work again.
+            others.open();
+            stuck.open();
+            jobs.join_all().await;
+            let after = tokio::time::timeout(
+                Duration::from_secs(5),
+                look_up(lookups, move || Ok(vec![address])),
+            )
+            .await;
+            (gave_up, at_once, beside, stuck.started.load(SeqCst), after)
+        });
+
+        assert_eq!(gave_up, [true; MAX_URLS_PER_MESSAGE]);
+        assert_eq!((at_once, beside, in_all), (4, 4, 4));
+        assert_eq!(after.unwrap().unwrap(), [address]);
     }
 }

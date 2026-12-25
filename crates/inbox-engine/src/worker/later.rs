@@ -2,6 +2,7 @@
 //! the commands, and the tick that returns snoozed conversations and releases scheduled
 //! messages when their time comes (at once at start for anything overdue).
 use super::*;
+use inbox_core::signin::Stops;
 use inbox_store::later::SNOOZE_LABEL;
 
 impl Worker {
@@ -71,6 +72,68 @@ impl Worker {
         self.changed(vec![key.account.clone()], vec![key.clone()], true, true, true, false)?;
         Ok(op.map_or(Answer::NoChange, Answer::Action))
     }
+    /// Done, Delete or Spam on conversations that wait in Later: out of there with whatever `op` did to
+    /// their other mail, and they don't come back at their time. The action, one Undo for all of it,
+    /// and those that nothing else was done to. Undone, they wait again.
+    pub(super) fn end_waits(&mut self, op: Option<i64>, of: &[(String, String)], act: &MailAction, now: i64) -> Result<(Option<i64>, Vec<(String, String)>)> {
+        let mut ended = vec![];
+        let mut ops = match op {
+            Some(op) => self.store.bundled_or_self(op)?,
+            None => vec![],
+        };
+        for (a, conversation) in of {
+            match self.end_wait(a, conversation, act, now) {
+                Ok(None) => {}
+                Ok(Some(more)) => {
+                    ended.push((a.clone(), conversation.clone()));
+                    ops.push(more);
+                }
+                // The rest of it is on its way: that is what is answered, not that nothing was done.
+                Err(f) if !ops.is_empty() => crate::log::note("a wait in Later wasn't ended", f),
+                Err(f) => return Err(f),
+            }
+        }
+        if ended.is_empty() {
+            return Ok((op, ended));
+        }
+        // (The first leads: undoing it undoes them all.)
+        if ops.len() > 1 {
+            self.store.bundle(&ops)?;
+        }
+        Ok((ops.first().copied(), ended))
+    }
+    fn end_wait(&mut self, a: &str, conversation: &str, act: &MailAction, now: i64) -> Result<Option<i64>> {
+        if !matches!(act, MailAction::Archive | MailAction::Trash | MailAction::Spam(true)) {
+            return Ok(None);
+        }
+        let Some(z) = self.store.snooze_of(a, conversation)? else { return Ok(None) };
+        let ids = self.store.waiting_targets(&z)?;
+        let op = if ids.is_empty() {
+            None
+        } else {
+            // Gmail's Done takes mail out of the inbox, where this isn't: its label comes off. A folder
+            // account's moves it to its Archive. (Gmail by IMAP files by labels all the same.)
+            let folders = self.store.catalog()?.accounts.iter().any(|x| x.id == a && x.filing == "folders");
+            let act = if matches!(act, MailAction::Archive) && !folders { MailAction::Label { collection: z.label.clone(), apply: false } } else { act.clone() };
+            let op = self.store.queue_mail(a, conversation, &ids, &act, now)?;
+            if op.is_none() {
+                return Ok(None);
+            }
+            op
+        };
+        self.store.snooze_done(a, conversation, now)?;
+        Ok(op)
+    }
+    /// The move a reminder began with was undone: the reminder goes too, or the conversation comes
+    /// back at its time though it was dealt with since. Never stops the undo.
+    pub(super) fn snooze_undone(&mut self, op: i64) {
+        crate::log::ok_or_note("reminder not set aside with its undo", self.store.snoozes_set_aside(op));
+        self.snoozes_settle();
+    }
+    /// After an undo, and as each round of an account's writes ends.
+    pub(super) fn snoozes_settle(&mut self) {
+        crate::log::ok_or_note("undone reminders not settled", self.store.snoozes_settle());
+    }
     /// The snooze label was made (or making it failed): the snoozes waiting on it.
     pub(super) fn snooze_label_made(&mut self, a: &str, result: &Result<Answer>) {
         let waiting = self.snooze_waiting.remove(a).unwrap_or_default();
@@ -92,11 +155,11 @@ impl Worker {
     fn return_snoozed(&mut self, z: &inbox_store::later::Snooze, unread: bool) -> Result<()> {
         let now = submission::now();
         let catalog = self.store.catalog()?;
-        let imap = catalog.accounts.iter().any(|a| a.id == z.a && a.kind == "imap");
+        let folders = catalog.accounts.iter().any(|a| a.id == z.a && a.filing == "folders");
         let inbox = catalog.boxes.into_iter().find(|b| b.account == z.a && b.role == "inbox").map(|b| b.id);
-        let ids = self.store.scoped_targets(&z.label, &z.a, &z.conversation)?;
+        let ids = self.store.waiting_targets(z)?;
         if let Some(inbox) = inbox.filter(|_| !ids.is_empty()) {
-            if imap {
+            if folders {
                 self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Move { collection: inbox }, now)?;
             } else {
                 self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Label { collection: inbox, apply: true }, now)?;
@@ -141,7 +204,11 @@ impl Worker {
     /// The next time something here is due (a snooze's return, a scheduled send, a follow-up, a
     /// quiet-hour release, or the soonest fresh sign-in code/link expiry).
     pub(super) fn next_later(&self) -> Option<i64> {
-        let a = self.store.next_snooze().ok().flatten();
+        // One that is due and can't come back yet is asked again in its own time.
+        let a = self.store.next_snooze().ok().flatten().map(|t| match self.snooze_held.told() {
+            Some((_, left)) if t <= submission::now() => submission::now() + left.as_millis() as i64,
+            _ => t,
+        });
         let b = self.store.next_scheduled().ok().flatten();
         let signin = self.next_signin_expiry();
         a.into_iter().chain(b).chain(self.next_followup()).chain(self.next_quiet()).chain(signin).min()
@@ -149,12 +216,16 @@ impl Worker {
     /// What is due now: scheduled messages into the ordinary send (sent at once: due now), snoozes
     /// back to the inbox, snoozes moved back elsewhere forgotten. Each at most once.
     pub(super) fn later_tick(&mut self) -> Result<usize> {
+        // First, not in the sweep alone: with something failing before that, the time kept would stay
+        // in the past, and the engine would try again at once, over and over.
+        self.next_signin_cache.set(None);
         // What was due before this start waits until the others were listened for.
         if self.mesh_starting() {
             return Ok(0);
         }
         let now = submission::now();
         let mut n = 0;
+        let mut stuck = None;
         let mut accounts = BTreeSet::new();
         for op in self.store.scheduled_due(now)? {
             if self.store.release_scheduled(op, now)? {
@@ -169,10 +240,17 @@ impl Worker {
             crate::log::note("snooze ended elsewhere", format!("{a} {c}"));
         }
         for z in self.store.snoozes(None)?.into_iter().filter(|z| z.until_ms <= now) {
-            if self.require_mail_writes(&z.a).is_ok() {
-                self.return_snoozed(&z, true)?;
-                n += 1;
+            match self.require_mail_writes(&z.a).and_then(|()| self.return_snoozed(&z, true).map(|_| ())) {
+                Ok(()) => n += 1,
+                Err(f) => stuck = Some(f),
             }
+        }
+        match stuck {
+            Some(f) => {
+                crate::log::note("a snooze couldn't come back yet", f.code());
+                self.snooze_held.failed(self.poll, f);
+            }
+            None => self.snooze_held.clear(),
         }
         // Follow-ups whose time came with no reply (worker/followup.rs).
         n += self.followup_tick(now)?;
@@ -186,22 +264,13 @@ impl Worker {
         Ok(n)
     }
 }
-/// Verified ephemeral sign-in fact extracted from a single active inbox message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct VerifiedSignin {
-    /// Stated expiry timestamp (ms since epoch), if the message explicitly stated one.
-    pub(super) stated_expires: Option<i64>,
-    /// Exact timestamp (ms since epoch) when this sign-in expires (`inbox_core::signin::ends`).
-    pub(super) ends: i64,
-}
-
 /// Verify whether a candidate active inbox message holds a real ephemeral sign-in code (OTP or
 /// device code) or a verified magic sign-in link (never a security alert, impostor, or self-sent
-/// note), and compute its exact expiry timestamp (`signin::ends`).
+/// note), and what it says of when that stops working (`inbox_core::signin::life`).
 pub(super) fn classify_ephemeral_signin_in(
     store: &Store,
     cand: &inbox_store::pins::ExpiredSigninCandidate,
-) -> Result<Option<VerifiedSignin>> {
+) -> Result<Option<inbox_core::signin::Stops>> {
     const HTML_MAX: usize = 512 * 1024;
     let own: Vec<String> = store.own_addresses(&cand.account).unwrap_or_default();
     if let Some(addr) = cand.from_addr.as_deref() {
@@ -218,19 +287,25 @@ pub(super) fn classify_ephemeral_signin_in(
     if !inbox_core::signin::intent(&cand.subject, body) {
         return Ok(None);
     }
+    // Somebody the person writes to sends mail, not sign-ins.
+    if let Some(addr) = cand.from_addr.as_deref()
+        && store.has_written_to(&cand.account, addr)?
+    {
+        return Ok(None);
+    }
     let has_code = inbox_core::signin::device_code(&cand.subject, body).is_some()
         || crate::ai::glance::code(&cand.subject, body).is_some();
+    let original = || {
+        let html = store.html_original(&cand.account, &cand.conversation, &cand.entry).ok().flatten();
+        html.map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]).into_owned())
+    };
     let mut html_text: Option<String> = None;
     let has_link = if has_code {
         false
     } else if inbox_core::signin::is_security_alert(&cand.subject, body) {
         false
     } else {
-        let html = store
-            .html_original(&cand.account, &cand.conversation, &cand.entry)
-            .ok()
-            .flatten();
-        html_text = html.map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]).into_owned());
+        html_text = original();
         inbox_core::signin::link(html_text.as_deref(), body, cand.from_addr.as_deref()).is_some()
     };
     if !has_code && !has_link {
@@ -240,16 +315,31 @@ pub(super) fn classify_ephemeral_signin_in(
     if crate::read::newest_impostor(store, &cand.account, &cand.conversation, &own)?.is_some() {
         return Ok(None);
     }
-    let stated_expires = inbox_core::signin::lasts(body)
-        .or_else(|| inbox_core::signin::lasts(&cand.preview))
-        .or_else(|| html_text.as_deref().and_then(inbox_core::signin::lasts))
-        .map(|ms| cand.date_ms.saturating_add(ms));
-    let ends = inbox_core::signin::ends(cand.date_ms, stated_expires);
-    Ok(Some(VerifiedSignin { stated_expires, ends }))
+    // Its text isn't here yet: it may say anything of when it stops working. (An IMAP mail has no
+    // preview either until it is.)
+    let mut stops = if cand.text.is_empty() { Stops::Unsaid } else { inbox_core::signin::life(&cand.text).stops };
+    if stops == Stops::Unclear {
+        return Ok(Some(stops));
+    }
+    // Its HTML may say what its text leaves out.
+    let html = html_text.or_else(original);
+    if let Some(html) = html.as_deref() {
+        stops = stops.or_longer(inbox_core::signin::life(&inbox_core::html_to_text(html)).stops);
+    }
+    let unread = cand.text.is_empty() && html.is_none();
+    if unread || (stops == Stops::Unsaid && !store.missing_parts(&cand.account, &cand.conversation, &cand.entry)?.is_empty()) {
+        stops = Stops::Unclear;
+    }
+    // Mail that only asks to log in for something, or has a code for something else, stays.
+    if !inbox_core::signin::only_signs_in(&cand.subject, body, has_code, stops) {
+        return Ok(None);
+    }
+    Ok(Some(stops))
 }
 
-/// Earliest `signin::ends(...)` timestamp among all currently-fresh active inbox sign-in messages
-/// in `store` for accounts where `can_archive(account)` is true.
+/// When the first of the sign-ins that came in the last hour expires (`inbox_core::signin::expires_at`),
+/// for accounts where `can_archive(account)` is true. One that lasts longer is found by the sweep
+/// each hour (`next_signin_expiry`): this is asked after every change to the mail.
 pub(super) fn next_signin_expiry_in(
     store: &Store,
     clock_now: i64,
@@ -263,13 +353,11 @@ pub(super) fn next_signin_expiry_in(
         if !can_archive(&cand.account) {
             continue;
         }
-        let Some(verified) = classify_ephemeral_signin_in(store, &cand)? else {
+        let Some(stops) = classify_ephemeral_signin_in(store, &cand)? else {
             continue;
         };
-        if verified.ends > clock_now
-            && inbox_core::signin::fresh(cand.date_ms, verified.stated_expires, clock_now)
-        {
-            soonest = Some(soonest.map_or(verified.ends, |prev| prev.min(verified.ends)));
+        if let Some(at) = inbox_core::signin::expires_at(cand.date_ms, stops).filter(|at| *at > clock_now) {
+            soonest = Some(soonest.map_or(at, |prev| prev.min(at)));
         }
     }
     Ok(soonest)
@@ -299,8 +387,9 @@ impl Worker {
         }
     }
 
-    /// Exact timestamp when the soonest currently-fresh active inbox sign-in expires (cached by
-    /// store revision so idle loop turns stay O(1)).
+    /// When to look for expired sign-ins next: as the first of the last hour's expires, or at the
+    /// next whole hour, for the ones that said they last longer (cached by store revision so idle
+    /// loop turns stay O(1)).
     pub(super) fn next_signin_expiry(&self) -> Option<i64> {
         if !self.auto_archive_signin {
             return None;
@@ -314,6 +403,9 @@ impl Worker {
         let next = next_signin_expiry_in(&self.store, now, |a| self.can_archive_signin_account(a))
             .ok()
             .flatten();
+        const HOUR: i64 = 3_600_000;
+        let hour = (now.div_euclid(HOUR) + 1) * HOUR;
+        let next = Some(next.map_or(hour, |at| at.min(hour)));
         self.next_signin_cache.set(Some((self.revision, next)));
         next
     }
@@ -330,6 +422,8 @@ impl Worker {
         if !self.auto_archive_signin {
             return Ok(0);
         }
+        // Codes are put away as they run out. Older mail is never touched: clearing out what has been
+        // lying in the inbox is the person's to ask for.
         let oldest = clock_now.saturating_sub(7 * 86_400_000);
         let candidates = self.store.expired_signin_candidates(clock_now, oldest)?;
         if candidates.is_empty() {
@@ -344,10 +438,10 @@ impl Worker {
             if !self.can_archive_signin_account(&cand.account) {
                 continue;
             }
-            let Some(verified) = classify_ephemeral_signin_in(&self.store, &cand)? else {
+            let Some(stops) = classify_ephemeral_signin_in(&self.store, &cand)? else {
                 continue;
             };
-            if !inbox_core::signin::expired(cand.date_ms, verified.stated_expires, clock_now) {
+            if !inbox_core::signin::expired(cand.date_ms, stops, clock_now) {
                 continue;
             }
             let provider = self.accounts.contains_key(&cand.account);
@@ -366,12 +460,17 @@ impl Worker {
                     &ids,
                     &MailAction::Archive,
                     sub_now,
-                )? {
-                    Some(op) => {
+                ) {
+                    Ok(Some(op)) => {
                         self.schedule_mail(&cand.account)?;
                         inbox_store::autopilot::RunOp::Mail(op)
                     }
-                    None => continue,
+                    Ok(None) => continue,
+                    // One account without an archive folder doesn't hold up the others'.
+                    Err(e) => {
+                        crate::log::note("sign-in mail not put away", e);
+                        continue;
+                    }
                 }
             } else {
                 let targets = vec![(cand.account.clone(), cand.entry.clone())];
@@ -437,11 +536,14 @@ mod wishlist_tests {
     struct TempProfile(PathBuf);
     impl TempProfile {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             Self(std::env::temp_dir().join(format!(
-                "crypt-wishlist-{name}-{}-{stamp}",
+                "crypt-wishlist-{name}-{}-{stamp}-{n}",
                 std::process::id()
             )))
         }
@@ -591,6 +693,233 @@ mod wishlist_tests {
     }
 
 
+
+    /// Mail with a day still to come stands first behind its sender's row and isn't among what is done
+    /// to the rest, and Cleanup leaves it out; once the day is over it is one of the rest.
+    #[test]
+    fn what_is_still_to_come_is_nobodys_to_clear() {
+        let tmp = TempProfile::new("ahead");
+        let now = LocalClock::now().now_ms;
+        let day = inbox_core::time::DAY_MS;
+        let named = |ms: i64| jiff::Timestamp::from_millisecond(ms).expect("a time").to_zoned(inbox_core::time::zone()).strftime("%-d %B").to_string();
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            let mut changes = vec![inbox_source::Change::Collection(inbox_source::Collection { key: "demo:INBOX".into(), name: "Inbox".into(), role: inbox_source::Role::Inbox })];
+            let mail = [
+                ("next", format!("Your tickets for {}", named(now + 5 * day)), "Doors open at 19:00."),
+                ("past", format!("Your tickets for {}", named(now - 5 * day)), "Doors open at 19:00."),
+                ("news", "What is on this month".to_owned(), "Three new shows."),
+                ("more", "A new season".to_owned(), "Twelve evenings in the old theatre."),
+            ];
+            for (n, (id, name, from, subject, preview)) in [
+                ("bill", "Harbor Power", "bills@harborpower.example", "Your bill for last month".to_owned(), format!("Amount due: $96.42. Please pay by {}.", named(now - 5 * day))),
+                ("meter", "Harbor Power", "news@harborpower.example", "A new meter is on the way".to_owned(), "We are changing them street by street.".to_owned()),
+                ("water", "City Water", "billing@citywater.example", "Your water bill".to_owned(), format!("Amount due: $40.10, due {}.", named(now - 5 * day))),
+                ("thanks", "City Water", "billing@citywater.example", "Thank you for your payment".to_owned(), "We have received $40.10. There is nothing more to do.".to_owned()),
+            ]
+            .iter()
+            .enumerate()
+            {
+                // (The thanks came after the bill.)
+                let sent = now - (if *id == "thanks" { 2 } else { n as i64 + 12 }) * day;
+                changes.extend(make_entry("demo", &format!("c-{id}"), &format!("e-{id}"), name, from, "me@demo.test", subject, preview, sent, "Promotions"));
+            }
+            for (n, (id, subject, preview)) in mail.iter().enumerate() {
+                changes.extend(make_entry("demo", &format!("c-{id}"), &format!("e-{id}"), "Lantern Arts", "box@lanternarts.example", "me@demo.test", subject, preview, now - (n as i64 + 10) * day, "Promotions"));
+            }
+            store.ingest("demo", "seed", inbox_source::ChangePage { changes, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+        }
+        let mail_named = format!("Your tickets for {}", named(now + 5 * day));
+        let mut engine = start_engine(&tmp.0);
+        let query = ViewQuery {
+            route: Route { scope: inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new(inbox_api::BUCKET_EVERYTHING_ELSE)), ..Route::default() },
+            fold: Some(inbox_api::Fold::default()),
+            limit: 200,
+            ..ViewQuery::new(PresetId::Column)
+        };
+        let rows = match ask(&mut engine, Command::View(query)) {
+            Ok(Answer::View(v)) => v.rows,
+            other => panic!("expected View, got {other:?}"),
+        };
+        let theirs = rows.iter().find_map(|r| if let Row::Sender(s) = r { (s.name == "Lantern Arts").then_some(s) } else { None }).expect("the theatre's row");
+        let ids = |keys: Vec<Key>| keys.into_iter().map(|k| k.id).collect::<Vec<_>>();
+        assert_eq!(ids(theirs.keys()), ["c-next", "c-past", "c-news", "c-more"]);
+        assert_eq!(ids(theirs.rest()), ["c-past", "c-news", "c-more"]);
+        let on = |days: i64| LocalClock { now_ms: now + days * day, ..LocalClock::now() }.today();
+        let coming = theirs.next_ahead().expect("the tickets");
+        assert_eq!((coming.when, coming.subject.as_str()), (inbox_api::Ahead::Day(on(5)), mail_named.as_str()), "the closed row shows them, not the newest");
+        // A bill five days late stands, and is not cleared; one whose payment was thanked for doesn't.
+        let of = |name: &str| rows.iter().find_map(|r| if let Row::Sender(s) = r { (s.name == name).then_some(s) } else { None }).expect("the sender's row");
+        assert_eq!((of("Harbor Power").next_ahead().map(|c| c.when), ids(of("Harbor Power").rest())), (Some(inbox_api::Ahead::Due(on(-5))), vec!["c-meter".to_owned()]));
+        assert_eq!((of("City Water").next_ahead(), of("City Water").rest().len()), (None, 2));
+        let groups = match ask(&mut engine, Command::SenderGroups) {
+            Ok(Answer::SenderGroups(g)) => g,
+            other => panic!("expected SenderGroups, got {other:?}"),
+        };
+        let theirs = groups.iter().find(|g| g.sender == "box@lanternarts.example").expect("the theatre");
+        assert_eq!(theirs.conversations, ["c-past", "c-news", "c-more"]);
+    }
+
+    /// Everything Else folded by sender, page by page: every conversation is behind exactly one row
+    /// or is one, counts and unread are the unfolded list's, and an open sender's stand under it.
+    #[test]
+    fn a_folded_list_holds_what_the_unfolded_one_does() {
+        let tmp = TempProfile::new("fold");
+        let now = LocalClock::now().now_ms;
+        let hour = 3_600_000;
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            let mut changes = vec![inbox_source::Change::Collection(inbox_source::Collection { key: "demo:INBOX".into(), name: "Inbox".into(), role: inbox_source::Role::Inbox })];
+            for n in 0..132i64 {
+                // A shop on three addresses, a sender who wrote twice, forty who wrote once, and
+                // one who wrote twice pretending to be somebody else.
+                let (name, from) = match n {
+                    0..88 => ("Loud Shop".to_owned(), format!("n{}@loudshop.com", n % 3)),
+                    88..90 => ("Quill Club".to_owned(), "club@quill.example".to_owned()),
+                    130..132 => ("PayPal".to_owned(), "service@paypa1.com".to_owned()),
+                    _ => (format!("Once {n}"), format!("hi@once{n}.example")),
+                };
+                changes.extend(make_entry("demo", &format!("c{n:03}"), &format!("e{n:03}"), &name, &from, "me@demo.test", &format!("Offer {n}"), "Half price until Friday.", now - (n + 1) * 5 * hour, "Promotions"));
+            }
+            // Three more of the shop's, which the person moved to Needs you.
+            for n in 0..3i64 {
+                changes.extend(make_entry("demo", &format!("moved{n}"), &format!("moved-e{n}"), "Loud Shop", "n0@loudshop.com", "me@demo.test", "About your order", "Which size did you want?", now - (n + 1) * hour, "Promotions"));
+            }
+            store.ingest("demo", "seed", inbox_source::ChangePage { changes, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+            for n in 0..3 {
+                let moved = inbox_api::TriageFeedback { thread_key: Key::new("demo", format!("moved{n}")), bucket: None, section: Some(inbox_api::HomeSection::NeedsYou), treatment: None, remember_sender: false };
+                store.set_triage_override(&moved, now).expect("moved by hand");
+            }
+        }
+        let mut engine = start_engine(&tmp.0);
+        let query = |fold: Option<inbox_api::Fold>| ViewQuery {
+            route: Route { scope: inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new(inbox_api::BUCKET_EVERYTHING_ELSE)), ..Route::default() },
+            fold,
+            limit: 7,
+            ..ViewQuery::new(PresetId::Column)
+        };
+        let mut whole = |fold: Option<inbox_api::Fold>| {
+            let mut q = query(fold);
+            let (mut rows, mut page) = (vec![], None);
+            loop {
+                let p = match ask(&mut engine, Command::View(q.clone())) {
+                    Ok(Answer::View(v)) => v,
+                    other => panic!("expected View, got {other:?}"),
+                };
+                rows.extend(p.rows.clone());
+                q.after = p.next.clone();
+                q.at_revision = Some(p.revision);
+                let more = p.next.is_some();
+                page.get_or_insert(p);
+                if !more {
+                    return (rows, page.expect("a page"));
+                }
+            }
+        };
+        let (flat, flat_page) = whole(None);
+        let (rows, page) = whole(Some(inbox_api::Fold::default()));
+        assert_eq!(rows.len(), page.rows_total);
+        assert_eq!((page.count.total, page.count.unread), (flat_page.count.total, flat_page.count.unread), "folding changes no count");
+        let ids = |rows: &[Row]| -> Vec<String> {
+            let mut v: Vec<String> = rows
+                .iter()
+                .flat_map(|r| match r {
+                    Row::Thread(t) | Row::Member { row: t, .. } => vec![t.key.id.clone()],
+                    Row::Sender(s) if !s.open => s.keys().into_iter().map(|k| k.id).collect(),
+                    _ => vec![],
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(&rows), ids(&flat));
+        assert_eq!(ids(&flat).len(), 132);
+        let senders: Vec<(&str, usize, usize)> = rows.iter().filter_map(|r| if let Row::Sender(s) = r { Some((s.name.as_str(), s.count.total, s.count.unread)) } else { None }).collect();
+        assert_eq!(senders, [("Loud Shop", 88, 88), ("Quill Club", 2, 2)]);
+        // A scam's warning is on its row, so the row is there to carry it.
+        let warned: Vec<&str> = rows.iter().filter_map(|r| if let Row::Thread(t) = r { t.warning.as_deref() } else { None }).collect();
+        assert_eq!(warned, ["Pretends to be paypal.com"; 2]);
+        // Never two headings of the same words, nor one with nothing under it.
+        assert!(rows.windows(2).all(|w| !matches!((&w[0], &w[1]), (Row::Heading { .. }, Row::Heading { .. }))) && !matches!(rows.last(), Some(Row::Heading { .. })));
+        // Open: the shop's 88 follow its row, newest first, the last one marked.
+        let (open, _) = whole(Some(inbox_api::Fold { open: vec!["co:loudshop.com".into()], never: vec![] }));
+        assert_eq!(open.len(), rows.len() + 88);
+        assert_eq!(ids(&open), ids(&flat));
+        let at = open.iter().position(|r| matches!(r, Row::Sender(s) if s.open)).expect("the shop's row");
+        let under: Vec<(i64, bool)> = open[at + 1..].iter().map_while(|r| if let Row::Member { row, last, .. } = r { Some((row.facts.date, *last)) } else { None }).collect();
+        assert_eq!(under.len(), 88);
+        assert!(under.windows(2).all(|w| w[0].0 >= w[1].0) && under.iter().filter(|u| u.1).count() == 1 && under[87].1);
+        // Never folded: all of its mail is back among the days.
+        let (never, _) = whole(Some(inbox_api::Fold { open: vec![], never: vec!["co:loudshop.com".into()] }));
+        assert_eq!(ids(&never), ids(&flat));
+        assert!(!never.iter().any(|r| matches!(r, Row::Sender(s) if s.name == "Loud Shop")));
+        // All of the shop's done at once, from its row: one change, gone from here, one Undo.
+        let mut shown = || match ask(&mut engine, Command::View(ViewQuery { limit: 200, ..query(Some(inbox_api::Fold::default())) })) {
+            Ok(Answer::View(v)) => v,
+            other => panic!("expected View, got {other:?}"),
+        };
+        let before = shown();
+        let shop = before.rows.iter().find_map(|r| if let Row::Sender(s) = r { (s.name == "Loud Shop").then(|| s.keys()) } else { None }).expect("the shop's row");
+        assert_eq!(shop.len(), 88);
+        // Asked of a list that has changed since, nothing is done: it is asked again, of the same ones.
+        let old = Command::Act { target: inbox_api::Target::Threads(shop.clone()), view: query(None), revision: before.revision - 1, edit: inbox_api::Edit::Archive };
+        assert!(matches!(ask(&mut engine, old), Err(inbox_api::Fault::Stale)));
+        // Its newest came as the key was pressed: only what the row stood for then is done.
+        let (late, seen) = shop.split_first().map(|(l, s)| (l.clone(), s.to_vec())).expect("88 of them");
+        let act = Command::Act { target: inbox_api::Target::Threads(seen), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive };
+        let op = match ask(&mut engine, act) {
+            Ok(Answer::Action(op)) => op,
+            other => panic!("expected Action, got {other:?}"),
+        };
+        let left = match ask(&mut engine, Command::View(ViewQuery { limit: 200, ..query(Some(inbox_api::Fold::default())) })) {
+            Ok(Answer::View(v)) => v,
+            other => panic!("expected View, got {other:?}"),
+        };
+        assert_eq!(left.count.total, before.count.total - 87);
+        assert!(left.rows.iter().any(|r| matches!(r, Row::Thread(t) if t.key == late)), "the one that had just come is still here");
+        assert!(ask(&mut engine, Command::Undo(op)).is_ok());
+        let before = match ask(&mut engine, Command::View(ViewQuery { limit: 200, ..query(Some(inbox_api::Fold::default())) })) {
+            Ok(Answer::View(v)) => v,
+            other => panic!("expected View, got {other:?}"),
+        };
+        assert!(before.rows.iter().any(|r| matches!(r, Row::Sender(s) if s.keys() == shop)), "exactly those are back");
+        let act = Command::Act { target: inbox_api::Target::Threads(shop), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive };
+        let op = match ask(&mut engine, act) {
+            Ok(Answer::Action(op)) => op,
+            other => panic!("expected Action, got {other:?}"),
+        };
+        let mut shown = || match ask(&mut engine, Command::View(ViewQuery { limit: 200, ..query(Some(inbox_api::Fold::default())) })) {
+            Ok(Answer::View(v)) => v,
+            other => panic!("expected View, got {other:?}"),
+        };
+        let done = shown();
+        assert_eq!((done.count.total, done.count.unread), (before.count.total - 88, before.count.unread - 88));
+        assert!(!done.rows.iter().any(|r| matches!(r, Row::Sender(s) if s.name == "Loud Shop")));
+        assert!(ask(&mut engine, Command::Undo(op)).is_ok());
+        let back = match ask(&mut engine, Command::View(ViewQuery { limit: 200, ..query(Some(inbox_api::Fold::default())) })) {
+            Ok(Answer::View(v)) => v,
+            other => panic!("expected View, got {other:?}"),
+        };
+        assert_eq!(back.count, before.count);
+        assert_eq!(ids(&back.rows), ids(&before.rows));
+        // Pinned, one of the shop's keeps a row of its own there too.
+        assert!(matches!(ask(&mut engine, Command::Pin { keys: vec![Key::new("demo", "c005")], on: true }), Ok(Answer::Action(_))));
+        let pinned = match ask(&mut engine, Command::View(ViewQuery { limit: 200, ..query(Some(inbox_api::Fold::default())) })) {
+            Ok(Answer::View(v)) => v,
+            other => panic!("expected View, got {other:?}"),
+        };
+        assert!(pinned.rows.iter().any(|r| matches!(r, Row::Thread(t) if t.key.id == "c005")));
+        assert!(pinned.rows.iter().any(|r| matches!(r, Row::Sender(s) if s.name == "Loud Shop" && s.count.total == 87)));
+        // What needs the person never folds, whatever is asked.
+        let needs = match ask(&mut engine, Command::View(ViewQuery { route: Route { tab: Some("needs_you"), ..Route::default() }, fold: Some(inbox_api::Fold::default()), ..ViewQuery::new(PresetId::Splits) })) {
+            Ok(Answer::View(v)) => v,
+            other => panic!("expected View, got {other:?}"),
+        };
+        assert!(!needs.rows.iter().any(|r| matches!(r, Row::Sender(_))));
+        assert_eq!(needs.rows.iter().filter(|r| matches!(r, Row::Thread(t) if t.key.id.starts_with("moved"))).count(), 3, "each its own row, moved there by hand");
+    }
 
     #[test]
     fn pin_orders_above_today_and_undo_restores() {
@@ -849,16 +1178,7 @@ mod wishlist_tests {
                 now - 60_000,
                 "People",
             ));
-            store
-                .ingest(
-                    "demo",
-                    "seed",
-                    inbox_source::ChangePage {
-                        changes,
-                        end: inbox_source::PageEnd::Complete("1".into()),
-                    },
-                )
-                .expect("ingest");
+            arrive(&mut store, changes);
         }
 
         let mut engine = start_engine(&tmp.0);
@@ -1024,6 +1344,24 @@ mod wishlist_tests {
         ]
     }
 
+    /// A page of mail and then the text of each message, as its preview has it, where that is the whole
+    /// of its first part.
+    fn arrive(store: &mut Store, changes: Vec<inbox_source::Change>) {
+        let texts: Vec<(String, String)> = changes
+            .iter()
+            .filter_map(|c| match c {
+                inbox_source::Change::Entry(e) if e.parts.first().is_some_and(|p| p.bytes == e.preview.len() as u64) => Some((e.key.clone(), e.preview.clone())),
+                _ => None,
+            })
+            .collect();
+        store
+            .ingest("demo", "seed", inbox_source::ChangePage { changes, end: inbox_source::PageEnd::Complete("1".into()) })
+            .expect("ingest");
+        for (entry, text) in texts {
+            store.cache_message_parts("demo", &entry, None, vec![("1".into(), text.clone().into_bytes(), Some(text))], None, false).expect("its text");
+        }
+    }
+
     fn inbox_thread_ids(engine: &mut Engine) -> Vec<String> {
         let page = match ask(
             engine,
@@ -1107,9 +1445,9 @@ mod wishlist_tests {
                 now - 11 * min, "Notifications",
             ));
 
-            // 5. Expired 2FA code past 60m cap (65m old, stated "expires in 2 hours") -> MUST ARCHIVE
+            // 5. 2FA code that says it works for 2 hours, 65m old -> MUST STAY
             changes.extend(make_entry(
-                "demo", "c_code_cap_exp", "e_code_cap_exp",
+                "demo", "c_code_2h", "e_code_2h",
                 "Atlas", "auth@atlas.example", "me@demo.test",
                 "Your Atlas security code",
                 "Your security code is 612390. Expires in 2 hours.",
@@ -1132,7 +1470,7 @@ mod wishlist_tests {
                 "Forgeline", "noreply@forgeline.example", "me@demo.test",
                 "Your Forgeline device code",
                 "Someone is signing in on another device. Code: W3K9-QT2F. The code expires in 15 minutes.",
-                88,
+                89,
                 now - 18 * min, "Notifications", false, false,
             ));
 
@@ -1142,7 +1480,7 @@ mod wishlist_tests {
                 "Lumen", "no-reply@lumen.example", "me@demo.test",
                 "Your Lumen sign-in code",
                 "Your sign-in code is 112233. It expires in 10 minutes.",
-                55,
+                54,
                 now - 30 * min, "Notifications", true, true,
             ));
 
@@ -1229,16 +1567,7 @@ mod wishlist_tests {
                 now - 30 * min, "People",
             ));
 
-            store
-                .ingest(
-                    "demo",
-                    "seed",
-                    inbox_source::ChangePage {
-                        changes,
-                        end: inbox_source::PageEnd::Complete("1".into()),
-                    },
-                )
-                .expect("ingest");
+            arrive(&mut store, changes);
 
             // Cache HTML originals for the two Harbor magic-link messages.
             store
@@ -1287,7 +1616,7 @@ mod wishlist_tests {
             assert_eq!(
                 actual_soonest,
                 Some(expected_soonest),
-                "next wake-up timer must equal exact signin::ends() of soonest fresh sign-in"
+                "next wake-up timer must equal when the soonest fresh sign-in expires"
             );
         }
 
@@ -1306,7 +1635,7 @@ mod wishlist_tests {
         assert!(before.contains(&"c_code_10m_exp".to_owned()));
         assert!(before.contains(&"c_link_exp".to_owned()));
 
-        // Re-enable -> sweeps the 4 truly expired sign-in emails immediately, leaves all others!
+        // Re-enable -> sweeps the 3 truly expired sign-in emails immediately, leaves all others!
         assert!(matches!(
             ask(&mut engine, Command::SetAutoArchiveSignin(true)),
             Ok(Answer::Configured)
@@ -1315,13 +1644,13 @@ mod wishlist_tests {
 
         // Expired codes & magic links MUST be archived:
         assert!(!after.contains(&"c_code_10m_exp".to_owned()), "10m stated-expiry code must be archived");
-        assert!(!after.contains(&"c_code_cap_exp".to_owned()), "60m-capped code must be archived");
         assert!(!after.contains(&"c_link_exp".to_owned()), "expired read HTML magic link must be archived");
         assert!(!after.contains(&"c_device_exp".to_owned()), "expired read device code must be archived");
 
         // Fresh sign-ins MUST remain in inbox:
         assert!(after.contains(&"c_code_fresh".to_owned()), "fresh 10m code must stay");
         assert!(after.contains(&"c_code_30m_fresh".to_owned()), "fresh 30m-expiry code at 20m must stay");
+        assert!(after.contains(&"c_code_2h".to_owned()), "a code good for 2 hours must stay after one");
         assert!(after.contains(&"c_link_fresh".to_owned()), "fresh HTML magic link must stay");
 
         // Protected / non-ephemeral mail MUST remain in inbox:
@@ -1344,7 +1673,7 @@ mod wishlist_tests {
     }
 
     #[test]
-    fn expired_signin_auto_archive_enabled_by_default_and_wake_timer_respects_60m_cap() {
+    fn expired_signin_auto_archive_enabled_by_default_and_wakes_when_the_stated_time_is_over() {
         let tmp = TempProfile::new("signin-default");
         let now = LocalClock::now().now_ms;
         let min = 60_000_i64;
@@ -1371,34 +1700,20 @@ mod wishlist_tests {
                 "Enter 123456 to sign in.",
                 now - 16 * min, "Notifications",
             ));
-            // Fresh code with 2h stated expiry (10m old) -> capped at date + 60m = now + 50m
+            // Fresh code with 2h stated expiry (10m old) -> over at now + 110m
             changes.extend(make_entry(
-                "demo", "c_long_cap", "e_long_cap",
+                "demo", "c_long", "e_long",
                 "Harbor", "auth@harbor.example", "me@demo.test",
                 "Your verification code is 654321",
                 "Your verification code is 654321. Valid for 2 hours.",
                 now - 10 * min, "Notifications",
             ));
-            store
-                .ingest(
-                    "demo",
-                    "seed",
-                    inbox_source::ChangePage {
-                        changes,
-                        end: inbox_source::PageEnd::Complete("1".into()),
-                    },
-                )
-                .expect("ingest");
+            arrive(&mut store, changes);
 
-            // Next wake-up timer for c_long_cap must be capped at date + LONGEST_MS (now + 50m).
-            let capped_ends = inbox_core::signin::ends(
-                now - 10 * min,
-                Some((now - 10 * min) + 120 * min),
-            );
-            assert_eq!(capped_ends, (now - 10 * min) + inbox_core::signin::LONGEST_MS);
+            // Woken when its own time is over, not an hour after it came.
             assert_eq!(
                 super::next_signin_expiry_in(&store, now, |_| true).expect("next"),
-                Some(capped_ends),
+                Some(now + 110 * min),
             );
         }
 
@@ -1410,7 +1725,215 @@ mod wishlist_tests {
         ));
         let ids = inbox_thread_ids(&mut engine);
         assert!(!ids.contains(&"c_default_exp".to_owned()), "default-on must archive expired code");
-        assert!(ids.contains(&"c_long_cap".to_owned()), "capped-60m fresh code must stay");
+        assert!(ids.contains(&"c_long".to_owned()), "a code good for 2 hours must stay");
         engine.stop_within(std::time::Duration::from_secs(2));
+    }
+
+    /// A sign-in leaves the inbox once the time it says is over, and not before: a link that still
+    /// works is never put away, nor one whose time can't be read.
+    #[test]
+    fn a_sign_in_that_still_works_is_never_archived() {
+        const HOUR: i64 = 3_600_000;
+        const DAY: i64 = 24 * HOUR;
+        // What it says, how old it is, whether it goes.
+        let cases: &[(&str, &str, i64, bool)] = &[
+            ("day_new", "Valid for 24 hours.", 2 * HOUR, false),
+            ("day_nearly", "Valid for 24 hours.", 23 * HOUR, false),
+            ("day_over", "Valid for 24 hours.", 25 * HOUR, true),
+            ("days_new", "Good for 3 days.", 2 * DAY, false),
+            ("days_over", "Good for 3 days.", 3 * DAY + HOUR, true),
+            ("days_six", "Good for 6 days.", 6 * DAY + HOUR, true),
+            ("month", "Good for 30 days.", 6 * DAY, false),
+            ("tomorrow", "It expires tomorrow at 9 AM.", 6 * DAY, false),
+            ("two_new", "The code expires in 10 minutes. The link is valid for 24 hours.", 5 * HOUR, false),
+            ("two_over", "The code expires in 10 minutes. The link is valid for 24 hours.", 25 * HOUR, true),
+            ("two_odd", "The code expires in 10 minutes. The link expires on Friday.", 5 * HOUR, false),
+            ("nothing", "Enter it to sign in.", HOUR, true),
+        ];
+        let tmp = TempProfile::new("signin-stated");
+        let now = LocalClock::now().now_ms;
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            let mut changes = Vec::new();
+            for (id, says, age, _) in cases {
+                changes.extend(make_entry(
+                    "demo", &format!("c_{id}"), &format!("e_{id}"), "Harbor", "auth@harbor.example", "me@demo.test",
+                    "Your verification code is 482913", &format!("Your verification code is 482913. {says}"), now - age, "Notifications",
+                ));
+            }
+            arrive(&mut store, changes);
+        }
+        let mut engine = start_engine(&tmp.0);
+        // Switched off, all of it stays.
+        assert!(matches!(ask(&mut engine, Command::SetAutoArchiveSignin(false)), Ok(Answer::Configured)));
+        assert!(matches!(ask(&mut engine, Command::SweepExpiredSignin), Ok(Answer::Count(0))));
+        assert_eq!(inbox_thread_ids(&mut engine).len(), cases.len());
+        assert!(matches!(ask(&mut engine, Command::SetAutoArchiveSignin(true)), Ok(Answer::Configured)));
+        let _swept = ask(&mut engine, Command::SweepExpiredSignin);
+        let left = inbox_thread_ids(&mut engine);
+        for (id, says, age, goes) in cases {
+            assert_eq!(left.contains(&format!("c_{id}")), !goes, "{id}: {says:?} after {} h", age / HOUR);
+        }
+        engine.stop_within(std::time::Duration::from_secs(2));
+    }
+
+    /// Mail that only asks the person to log in for something is no sign-in mail: it never leaves the
+    /// inbox by itself, however old it is.
+    #[test]
+    fn mail_that_asks_to_log_in_for_something_stays() {
+        const HOUR: i64 = 3_600_000;
+        let cases: &[(&str, &str, &str, &str, bool)] = &[
+            ("lab", "results@harbor.example", "New lab results are ready", "Your results from Tuesday are ready. Log in to view them: https://portal.harbor.example/results", false),
+            ("pay", "hr@harbor.example", "Your payslip for December", "Your payslip is ready. Log in to download it: https://harbor.example/pay", false),
+            ("school", "office@harbor.example", "Message from Mr. Hall about Friday", "Mr. Hall has sent you a message about Friday's trip. Sign in to read it: https://harbor.example/m/1", false),
+            ("visit", "care@harbor.example", "Please confirm your visit on Monday", "We have you down for Monday at 9. Log in to confirm or change it: https://harbor.example/visits/7", false),
+            ("colleague", "ben@harbor.example", "Can you help me?", "Hi, I can't log in since Monday, the page just stays empty. It's this one: https://harbor.example/status Could you look at it today?", false),
+            ("alert", "no-reply@harbor.example", "Security alert", "The verification code 482913 was used on a new device in Oslo. If this wasn't you, change your password now.", false),
+            ("activate", "hello@harbor.example", "Welcome to Harbor", "Please verify your email to keep your account: https://harbor.example/verify/abc", false),
+            ("meeting", "ben@harbor.example", "Planning on Friday", "Join us on Friday at 10: https://meet.harbor.example/j/88122 Meeting ID: 881 2245 9012 Passcode: 482913", false),
+            ("door", "stay@harbor.example", "Your stay from Friday", "Check-in is from 4 PM. The passcode for the front door is 482913. We look forward to seeing you.", false),
+            ("person", "ben@harbor.example", "Shared calendar", "Hi, the login is ana and the passcode is 482913. Tell me if it works.", false),
+            ("view", "care@harbor.example", "Log in to view your results", "Log in here: https://harbor.example/results", false),
+            ("wiki", "ben@harbor.example", "How do I sign in to the wiki?", "I tried to sign in here: https://harbor.example/wiki", false),
+            ("link", "auth@harbor.example", "Sign in to Harbor", "Use this link to sign in: https://harbor.example/magic/abc", true),
+            ("code", "auth@harbor.example", "Your verification code is 482913", "Enter 482913 to sign in.", true),
+        ];
+        let tmp = TempProfile::new("signin-not");
+        let now = LocalClock::now().now_ms;
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            let mut changes = Vec::new();
+            for (id, from, subject, text, _) in cases {
+                changes.extend(make_entry("demo", &format!("c_{id}"), &format!("e_{id}"), "Harbor", from, "me@demo.test", subject, text, now - HOUR, "Notifications"));
+            }
+            arrive(&mut store, changes);
+        }
+        let mut engine = start_engine(&tmp.0);
+        let _swept = ask(&mut engine, Command::SweepExpiredSignin);
+        let left = inbox_thread_ids(&mut engine);
+        let wrong: Vec<String> = cases.iter().filter(|(id, _, _, _, goes)| left.contains(&format!("c_{id}")) == *goes).map(|(id, _, s, _, goes)| format!("{id} ({s}): {}", if *goes { "stayed" } else { "PUT AWAY" })).collect();
+        engine.stop_within(std::time::Duration::from_secs(2));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What a mail's text would say isn't known until it's here: until then it stays, whatever its
+    /// subject and preview say.
+    #[test]
+    fn a_sign_in_whose_text_has_not_come_is_not_archived() {
+        use inbox_core::signin::Stops;
+        const HOUR: i64 = 3_600_000;
+        let tmp = TempProfile::new("signin-unread");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        let text = "Enter it to sign in. It expires in 10 minutes.";
+        let html = "<p>Enter it to sign in, or use this link. It is valid for 24 hours.</p>";
+        let mut changes = Vec::new();
+        for id in ["imap", "gmail", "html"] {
+            let mut made = make_entry("demo", &format!("c_{id}"), &format!("e_{id}"), "Harbor", "auth@harbor.example", "me@demo.test", "Your sign-in code is 482913", "Enter it to sign in.", now - HOUR, "Notifications");
+            let Some(inbox_source::Change::Entry(e)) = made.last_mut() else { panic!("an entry") };
+            // Mail read over IMAP has no preview until its text is here.
+            if id == "imap" {
+                e.preview = String::new();
+            }
+            e.parts[0].bytes = text.len() as u64;
+            if id == "html" {
+                e.parts[0].bytes = "Enter it to sign in.".len() as u64;
+                e.parts.push(inbox_source::Part {
+                    charset: None,
+                    cid: None,
+                    key: "2".into(),
+                    media_type: "text/html".into(),
+                    filename: None,
+                    bytes: html.len() as u64,
+                    size_estimated: false,
+                    downloadable: true,
+                });
+            }
+            changes.extend(made);
+        }
+        store.ingest("demo", "seed", inbox_source::ChangePage { changes, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+        let says = |store: &Store, id: &str| {
+            let found = store.expired_signin_candidates(now, now - 2 * HOUR).expect("candidates");
+            let cand = found.iter().find(|c| c.conversation == format!("c_{id}")).expect("in the inbox");
+            super::classify_ephemeral_signin_in(store, cand).expect("read").expect("a sign-in")
+        };
+        for id in ["imap", "gmail", "html"] {
+            assert_eq!(says(&store, id), Stops::Unclear, "{id}: only its subject is here");
+        }
+        let mut comes = |id: &str, part: &str, bytes: &str, text: &str| {
+            store.cache_message_parts("demo", &format!("e_{id}"), None, vec![(part.into(), bytes.as_bytes().to_vec(), Some(text.into()))], None, false).expect("its text");
+            says(&store, id)
+        };
+        assert_eq!(comes("imap", "1", text, text), Stops::After(600_000));
+        assert_eq!(comes("gmail", "1", text, text), Stops::After(600_000));
+        // The text says nothing of it, and there is HTML still to come, which says a day.
+        assert_eq!(comes("html", "1", "Enter it to sign in.", "Enter it to sign in."), Stops::Unclear);
+        assert_eq!(comes("html", "2", html, "Enter it to sign in, or use this link. It is valid for 24 hours."), Stops::After(24 * HOUR));
+        drop(store);
+        // So the two whose ten minutes are over go, and the one good for a day stays.
+        let mut engine = start_engine(&tmp.0);
+        let _swept = ask(&mut engine, Command::SweepExpiredSignin);
+        assert_eq!(inbox_thread_ids(&mut engine), ["c_html"]);
+        engine.stop_within(std::time::Duration::from_secs(2));
+    }
+
+    /// Mail older than a week is never touched, in a new account or one that has been here for years:
+    /// not a code from last year, whatever it says and whether its text is here or not.
+    #[test]
+    fn a_mailbox_with_old_codes_opens_unchanged() {
+        const HOUR: i64 = 3_600_000;
+        const DAY: i64 = 24 * HOUR;
+        let tmp = TempProfile::new("signin-old");
+        let now = LocalClock::now().now_ms;
+        let texts = [None, Some("Enter it to sign in."), Some("Enter it to sign in. It expires in 10 minutes."), Some("Enter it to sign in. Good for 3 days.")];
+        let mut ids = Vec::new();
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            let mut changes = Vec::new();
+            let mut here = Vec::new();
+            for (n, age) in [7 * DAY + HOUR, 8 * DAY, 30 * DAY, 366 * DAY, 4_000 * DAY].into_iter().enumerate() {
+                for (m, text) in texts.iter().enumerate() {
+                    let (id, entry) = (format!("c_{n}_{m}"), format!("e_{n}_{m}"));
+                    let mut made = make_entry("demo", &id, &entry, "Harbor", "auth@harbor.example", "me@demo.test", "Your verification code is 482913", "", now - age, "Notifications");
+                    let Some(inbox_source::Change::Entry(e)) = made.last_mut() else { panic!("an entry") };
+                    e.parts[0].bytes = text.map_or(900, str::len) as u64;
+                    changes.extend(made);
+                    here.extend(text.map(|text| (entry, text)));
+                    ids.push(id);
+                }
+            }
+            store.ingest("demo", "seed", inbox_source::ChangePage { changes, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+            for (entry, text) in here {
+                store.cache_message_parts("demo", &entry, None, vec![("1".into(), text.as_bytes().to_vec(), Some(text.into()))], None, false).expect("its text");
+            }
+        }
+        ids.sort();
+        // What is in the inbox and hasn't been put away, as stored: the list leaves out what is older
+        // than a month.
+        let in_inbox = || {
+            let store = Store::open(&tmp.0, false).expect("the mailbox");
+            let mut there: Vec<String> = store.expired_signin_candidates(now, 0).expect("its inbox").into_iter().map(|c| c.conversation).collect();
+            there.sort();
+            there
+        };
+        assert_eq!(in_inbox(), ids);
+        // Opened, looked through, switched off and on, and opened again.
+        for _ in 0..2 {
+            let mut engine = start_engine(&tmp.0);
+            for _ in 0..2 {
+                assert!(matches!(ask(&mut engine, Command::SweepExpiredSignin), Ok(Answer::Count(0))));
+                assert!(matches!(ask(&mut engine, Command::SetAutoArchiveSignin(false)), Ok(Answer::Configured)));
+                assert!(matches!(ask(&mut engine, Command::SetAutoArchiveSignin(true)), Ok(Answer::Configured)));
+            }
+            assert_eq!(inbox_thread_ids(&mut engine).len(), 8, "this month's are listed");
+            let Ok(Answer::Autopilot(autopilot)) = ask(&mut engine, Command::Rules) else { panic!("what was done") };
+            assert!(autopilot.runs.is_empty(), "nothing was done to any");
+            engine.stop_within(std::time::Duration::from_secs(2));
+            assert_eq!(in_inbox(), ids, "every one is still in the inbox");
+        }
     }
 }

@@ -478,8 +478,11 @@ mod tests {
     use super::*;
 
     fn temp_profile(name: &str) -> PathBuf {
+        // Counted: a Mac's clock can give two threads the same number.
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "inbox-imgcache-test-{name}-{}-{}",
+            "inbox-imgcache-test-{name}-{}-{}-{n}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
         ));

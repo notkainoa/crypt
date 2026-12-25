@@ -1,0 +1,1840 @@
+//! The engine against a mail server that misbehaves (tests/mailserver/chaos.py, which
+//! needs Python 3.10 or later; without one these tests say so and pass).
+//!
+//! `random_changes_and_failures_end_in_step` makes random changes from the app and from "another
+//! device" while connections drop, answers are lost and the app is restarted, then lets the
+//! server behave and compares the two mailboxes message by message. Its seed is printed; play one
+//! again, or run for longer, with:
+//!
+//!   HOSTILE_SEED=123 HOSTILE_ROUNDS=400 cargo test -p inbox-engine --test hostile random -- --nocapture
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command as Program, Stdio},
+    time::{Duration, Instant},
+};
+
+use inbox_api::{AccountInput, Answer, BackfillState, Command, ComposeMode, DraftFields, Event, Fault, ImapInput, Key, MailAction, NetworkPath, SmtpServer, SyncState, Tls, Trouble};
+use inbox_engine::{Engine, Options};
+use inbox_source as s;
+use inbox_store::Store;
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+const USER: &str = "bea@mail.test";
+
+struct Folder(PathBuf);
+impl Folder {
+    fn new(name: &str) -> Self {
+        // Counted: a Mac's clock tells whole microseconds, and two tests that began in the same one
+        // shared a mailbox and a server's certificate.
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("aplos-hostile-{name}-{}-{stamp}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a folder of its own");
+        Self(dir)
+    }
+}
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _gone = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Server {
+    child: Child,
+    to: Option<ChildStdin>,
+    from: BufReader<ChildStdout>,
+    ports: Value,
+    /// Where its error output goes, for the test that finds it gone.
+    said: PathBuf,
+}
+/// Why the mail server ended: its last words, in the failure itself.
+fn last_words(said: &Path) -> String {
+    let all = std::fs::read(said).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let lines: Vec<&str> = all.lines().collect();
+    format!("the mail server said:\n{}", lines[lines.len().saturating_sub(25)..].join("\n"))
+}
+impl Server {
+    /// None: no Python here.
+    fn start(folder: &Folder, seed: u64, caps: Option<&str>) -> Option<Self> {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mailserver/chaos.py");
+        for python in ["python3", "python"] {
+            let recent = Program::new(python).args(["-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            if !recent.is_ok_and(|s| s.success()) {
+                continue;
+            }
+            let mut c = Program::new(python);
+            c.arg("-B").arg(&script).args(["--seed", &seed.to_string(), "--state"]).arg(folder.0.join("server"));
+            if let Some(caps) = caps {
+                c.arg(format!("--caps={caps}"));
+            }
+            let said = folder.0.join("server-said.log");
+            let errors = std::fs::File::create(&said).expect("the server's log");
+            let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(errors).spawn().expect("chaos.py");
+            let to = child.stdin.take();
+            let mut from = BufReader::new(child.stdout.take().expect("stdout"));
+            let mut line = String::new();
+            if !from.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let _ended = child.wait();
+                panic!("chaos.py ended before it began; {}", last_words(&said));
+            }
+            return Some(Self { child, to, from, ports: serde_json::from_str(&line).expect("the server's ports"), said });
+        }
+        eprintln!("SKIPPED: the hostile mail server needs Python 3.10 or later");
+        None
+    }
+    fn ask(&mut self, command: Value) -> Value {
+        let sent = writeln!(self.to.as_mut().expect("stdin"), "{command}");
+        let mut line = String::new();
+        if sent.is_err() || !self.from.read_line(&mut line).is_ok_and(|n| n > 0) {
+            panic!("no answer to {command}; {}", last_words(&self.said));
+        }
+        let answer: Value = serde_json::from_str(&line).expect("JSON");
+        assert_eq!(answer["ok"], json!(true), "{command}: {answer}");
+        answer
+    }
+    /// How many of a command it has had, and how often it made this trouble.
+    fn count(&mut self, command: &str) -> u64 {
+        self.ask(json!({"do": "stats"}))["stats"]["commands"][command].as_u64().unwrap_or(0)
+    }
+    fn made(&mut self, trouble: &str) -> u64 {
+        self.ask(json!({"do": "stats"}))["faults"][trouble].as_u64().unwrap_or(0)
+    }
+    /// How often SMTP accepted the message.
+    fn sent(&mut self, mid: &str) -> usize {
+        self.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").iter().filter(|s| s["message_id"].as_str().is_some_and(|m| m.trim_matches(['<', '>']) == mid)).count()
+    }
+    fn others(&mut self, n: u64) {
+        self.ask(json!({"do": "others", "user": USER, "n": n}));
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        drop(self.to.take());
+        let _killed = self.child.kill();
+        let _ended = self.child.wait();
+    }
+}
+
+/// A message as both sides have it: folder, UIDVALIDITY, UID, seen, flagged.
+type Row = (String, u32, u32, bool, bool);
+
+struct App {
+    engine: Option<Engine>,
+    profile: PathBuf,
+    account: String,
+    poll: Duration,
+}
+impl App {
+    fn added(folder: &Folder, server: &Server, poll: Duration) -> Self {
+        Self::add(folder, server, poll, false)
+    }
+    fn add(folder: &Folder, server: &Server, poll: Duration, sends: bool) -> Self {
+        let port = |name: &str| u16::try_from(server.ports[name].as_u64().expect("port")).expect("port");
+        let mut app = Self { engine: None, profile: folder.0.join("profile"), account: String::new(), poll };
+        app.start();
+        app.ask(Command::Add(AccountInput::Imap(ImapInput {
+            name: "bea".into(),
+            host: "127.0.0.1".into(),
+            user: USER.into(),
+            port: port("imap_tls"),
+            tls: Tls::Implicit,
+            password: Zeroizing::new("app-pass-1234".into()),
+            test_ca: Some(server.ports["cert"].as_str().expect("cert").into()),
+            fixture_secret_file: true,
+            smtp: sends.then(|| SmtpServer { host: "127.0.0.1".into(), port: port("smtp_tls"), tls: Tls::Implicit, chosen: true }),
+            receive_only: !sends,
+        })))
+        .expect("added");
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        app.account = d.accounts.first().expect("the account").info.id.clone();
+        app
+    }
+    fn start(&mut self) {
+        let mut options = Options::new(&self.profile);
+        options.fixture = true;
+        options.demo = false;
+        options.poll_interval = self.poll;
+        options.network_path = NetworkPath::Unmetered;
+        let mut engine = Engine::start(options, || {}).expect("start");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < until, "the engine didn't start");
+            match engine.try_event() {
+                Some(Event::Ready) => break,
+                Some(Event::StartupFailed(f)) => panic!("start: {f:?}"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        self.engine = Some(engine);
+    }
+    fn restart(&mut self) {
+        self.engine.take().expect("running").join();
+        self.start();
+    }
+    fn ask(&mut self, command: Command) -> Result<Answer, Fault> {
+        let engine = self.engine.as_mut().expect("running");
+        let id = engine.submit(command)?;
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < until, "no answer");
+            match engine.try_event() {
+                Some(Event::Reply { id: got, result }) if got == id => return result,
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+    /// A message written and sent, as the app does it: its number here.
+    fn send(&mut self, subject: &str) -> i64 {
+        let begin = Command::BeginDraft { from: None, account: self.account.clone(), mode: ComposeMode::New, parent: None, id: None, went: false };
+        let Ok(Answer::Draft(d)) = self.ask(begin) else { panic!("no draft") };
+        let fields = DraftFields { to: vec!["cid@mail.test".into()], cc: vec![], bcc: vec![], subject: subject.into(), body: "Hello".into() };
+        let Ok(Answer::Draft(d)) = self.ask(Command::SaveDraft { from: None, id: d.id, revision: d.revision, fields }) else { panic!("not saved") };
+        match self.ask(Command::SendDraft { id: d.id, revision: d.revision }) {
+            Ok(Answer::Submission(o)) => o.id,
+            other => panic!("not sent: {other:?}"),
+        }
+    }
+    /// Its state and its Message-ID.
+    fn sending(&mut self, op: i64) -> (String, String) {
+        match self.ask(Command::Outgoing(op)) {
+            Ok(Answer::Submission(o)) => (o.state.clone(), o.mid.trim_matches(['<', '>']).to_owned()),
+            other => panic!("outgoing: {other:?}"),
+        }
+    }
+    fn state(&mut self) -> (SyncState, Option<Trouble>, u64) {
+        let Ok(Answer::Directory(d)) = self.ask(Command::Directory) else { panic!("no directory") };
+        let a = d.accounts.iter().find(|a| a.info.id == self.account).expect("the account");
+        (a.sync.clone(), a.trouble, d.revision)
+    }
+    fn store(&self) -> Store {
+        Store::open(&self.profile, false).expect("the local mailbox")
+    }
+    fn rows(&self) -> BTreeSet<Row> {
+        self.store()
+            .known(&self.account)
+            .expect("known")
+            .into_iter()
+            .map(|(place, entry, unread, starred, _)| {
+                let mut end = entry.rsplit(':');
+                let uid = end.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let validity = end.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                (folder_name(&place), validity, uid, !unread, starred)
+            })
+            .collect()
+    }
+    /// Until the local mailbox is the server's and nothing waits to be sent to it.
+    fn in_step(&mut self, server: &mut Server, limit: Duration, what: &str) {
+        let until = Instant::now() + limit;
+        // What it was doing meanwhile, each once: a run that never ends well should say why.
+        let mut seen = Vec::<String>::new();
+        loop {
+            let dump = server.ask(json!({"do": "dump", "user": USER}));
+            let (there, here) = (server_rows(&dump), self.rows());
+            let waiting = self.store().pending_changes(&self.account).expect("pending");
+            let (state, trouble, _) = self.state();
+            let doing = match &state { SyncState::Syncing { .. } => "Syncing".to_owned(), s => format!("{s:?} {:?}", trouble.map(|t| (t.kind, t.reason))) };
+            if seen.last() != Some(&doing) && seen.len() < 40 {
+                seen.push(doing);
+            }
+            if there == here && waiting == 0 && trouble.is_none() && state == SyncState::Idle {
+                return;
+            }
+            if Instant::now() >= until {
+                let show = |a: &BTreeSet<Row>, b: &BTreeSet<Row>| a.difference(b).take(12).map(|r| format!("{r:?}")).collect::<Vec<_>>().join("\n    ");
+                panic!(
+                    "{what}: not in step after {limit:?}: {state:?} {trouble:?}, {waiting} changes waiting, {} there, {} here\n  only on the server:\n    {}\n  only here:\n    {}\n  {}\n  meanwhile: {}",
+                    there.len(), here.len(), show(&there, &here), show(&here, &there), server.ask(json!({"do": "stats"}))["faults"], seen.join(" > "),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+fn folder_name(place: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let name = place.rsplit(':').next().unwrap_or_default();
+    URL_SAFE_NO_PAD.decode(name).ok().and_then(|v| String::from_utf8(v).ok()).unwrap_or_else(|| place.to_owned())
+}
+fn server_rows(dump: &Value) -> BTreeSet<Row> {
+    let folders: BTreeMap<String, Value> = serde_json::from_value(dump["folders"].clone()).expect("folders");
+    folders
+        .into_iter()
+        .flat_map(|(name, f)| {
+            let validity = f["validity"].as_u64().expect("validity") as u32;
+            f["messages"].as_array().expect("messages").iter().map(|m| (name.clone(), validity, m[0].as_u64().expect("uid") as u32, m[1] == json!(true), m[2] == json!(true))).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// xorshift64*: the test's own dice, the same everywhere.
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % below.max(1)
+    }
+}
+
+fn random_run(seed: u64, rounds: usize, caps: Option<&str>) {
+    eprintln!("HOSTILE_SEED={seed} HOSTILE_ROUNDS={rounds} caps={caps:?}");
+    let folder = Folder::new("random");
+    let Some(mut server) = Server::start(&folder, seed, caps) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 60}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(100));
+    app.in_step(&mut server, Duration::from_secs(60), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut last_op = None;
+    let mut done = (0, 0);
+    for round in 0..rounds {
+        let chance = |d: &mut Dice| if d.roll(3) == 0 { d.roll(12) as f64 / 100.0 } else { 0.0 };
+        let faults = json!({
+            "do": "chaos", "drop_before": chance(&mut dice), "drop_after": chance(&mut dice), "cut": chance(&mut dice),
+            "stall": chance(&mut dice) / 4.0, "stall_ms": 300, "busy": chance(&mut dice), "bye": chance(&mut dice),
+        });
+        server.ask(faults);
+        server.others(1 + dice.roll(8) as u64);
+        done.0 += 1;
+        for _ in 0..dice.roll(5) {
+            let known = app.store().known(&app.account).expect("known");
+            if known.is_empty() {
+                break;
+            }
+            let (place, entry, ..) = known[dice.roll(known.len())].clone();
+            let Some(conversation) = app.store().conversation_for(&app.account, &entry).expect("conversation") else { continue };
+            let action = match dice.roll(8) {
+                0 | 1 => MailAction::Read(dice.roll(2) == 0),
+                2 => MailAction::Star(dice.roll(2) == 0),
+                3 | 4 => MailAction::Archive,
+                5 => MailAction::Trash,
+                6 => {
+                    let to = known[dice.roll(known.len())].0.clone();
+                    MailAction::Move { collection: to }
+                }
+                _ => {
+                    if let Some(op) = last_op.take() {
+                        // A change made elsewhere meanwhile may rightly refuse it.
+                        let _undone = app.ask(Command::UndoMail(op));
+                    }
+                    continue;
+                }
+            };
+            let revision = app.state().2;
+            // Refused where it doesn't apply (archiving what is archived) or the list moved on.
+            if let Ok(Answer::Action(op)) = app.ask(Command::SubmitMail { key: Key::new(&app.account, conversation), scope: place, revision, action }) {
+                last_op = Some(op);
+                done.1 += 1;
+            }
+        }
+        match dice.roll(30) {
+            0 => app.restart(),
+            1 => {
+                app.ask(Command::NetworkChanged(NetworkPath::Offline)).expect("offline");
+                server.others(5);
+                std::thread::sleep(Duration::from_millis(100));
+                app.ask(Command::NetworkChanged(NetworkPath::Unmetered)).expect("online");
+            }
+            _ => std::thread::sleep(Duration::from_millis(dice.roll(150) as u64)),
+        }
+        if round % 25 == 24 || round + 1 == rounds {
+            server.ask(json!({"do": "calm"}));
+            let _checked = app.ask(Command::CheckNow(None));
+            app.in_step(&mut server, Duration::from_secs(60), &format!("seed {seed}, round {round}"));
+            let dump = server.ask(json!({"do": "dump", "user": USER}));
+            assert_eq!((&dump["lost"], &dump["doubled"]), (&json!([]), &json!([])), "seed {seed}, round {round}: mail lost or doubled on the server");
+        }
+    }
+    eprintln!("in step after {} rounds and {} changes made here; faults: {}", done.0, done.1, server.ask(json!({"do": "stats"}))["faults"]);
+}
+fn seed() -> u64 {
+    std::env::var("HOSTILE_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| u64::from(std::process::id()) ^ (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs()) % 100_000))
+}
+fn rounds() -> usize {
+    std::env::var("HOSTILE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(50)
+}
+
+#[test]
+fn random_changes_and_failures_end_in_step() {
+    random_run(seed(), rounds(), None);
+}
+/// CONDSTORE without QRESYNC: what was deleted is never named.
+#[test]
+fn random_changes_without_qresync_end_in_step() {
+    random_run(seed(), rounds(), Some("-QRESYNC"));
+}
+/// Neither: every round reads the folders' flags. (With MOVE: without it, a move cut short leaves the
+/// mail in both places.)
+#[test]
+fn random_changes_on_a_plain_server_end_in_step() {
+    random_run(seed(), rounds(), Some("-QRESYNC,-CONDSTORE,-ENABLE"));
+}
+
+/// One message gone and one come between two looks: the count is the same and the mail isn't.
+#[test]
+fn a_message_that_takes_a_deleted_ones_place_is_fetched() {
+    let folder = Folder::new("swap");
+    let Some(mut server) = Server::start(&folder, 1, Some("-QRESYNC,-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 5}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(600));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "swap", "user": USER}));
+    app.ask(Command::Sync(app.account.clone())).expect("a round");
+    app.in_step(&mut server, Duration::from_secs(20), "one deleted, one new");
+}
+
+/// A folder this account may not open (shared by a colleague, a leftover) is that folder's
+/// trouble: the inbox stays in step, listens for new mail and announces it.
+#[test]
+fn a_folder_that_cannot_be_opened_holds_nothing_else_back() {
+    let folder = Folder::new("refused");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    server.ask(json!({"do": "folder", "user": USER, "make": "Shared"}));
+    server.ask(json!({"do": "quirk", "refuse": ["Shared"]}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(30));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    assert!(server.made("refused folder") > 0, "the folder was tried");
+    // New mail comes by IDLE, well before the next poll.
+    let until = Instant::now() + Duration::from_secs(10);
+    while server.count("IDLE") == 0 {
+        assert!(Instant::now() < until, "nothing listens for new mail");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    app.in_step(&mut server, Duration::from_secs(20), "new mail while a folder is refused");
+    let (arrivals, _) = app.store().arrivals(0, 10).expect("arrivals");
+    assert_eq!(arrivals.len(), 1, "new mail is announced");
+    // And it is done: not in its first download for good, nor going round for the closed folder.
+    let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+    let whole = d.accounts.iter().find(|a| a.info.id == app.account).map(|a| a.backfill);
+    assert_eq!(whole, Some(BackfillState::Complete), "still downloading for a folder that can't be opened");
+    // Each round asks for the closed folder once. (Not every EXAMINE: the previews of the inbox are
+    // read by it too, and on a busy machine still are.) One round may be an ordinary check.
+    let rounds = server.made("refused folder");
+    std::thread::sleep(Duration::from_secs(8));
+    let more = server.made("refused folder") - rounds;
+    assert!(more <= 1, "it keeps going round while a folder is refused: {more} rounds in 8 seconds");
+}
+
+/// A folder that can't be opened isn't updated, and the places say so of that folder alone, once
+/// it has been refused twice; opened again, they say no more.
+#[test]
+fn a_folder_that_cannot_be_opened_is_told_apart() {
+    let folder = Folder::new("refused-told");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "folder", "user": USER, "make": "Shared"}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(300));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    let refused = |app: &mut App| {
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        d.boxes.iter().filter(|b| b.refused).map(|b| b.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(refused(&mut app), Vec::<String>::new());
+    for (quirk, told) in [(json!(["Shared"]), vec!["Shared".to_owned()]), (json!([]), vec![])] {
+        server.ask(json!({"do": "quirk", "refuse": quirk}));
+        let until = Instant::now() + Duration::from_secs(20);
+        while refused(&mut app) != told {
+            assert!(Instant::now() < until, "refusing {quirk}: {:?}", refused(&mut app));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// The server says no to the inbox at first and opens the other folders. The account is not whole
+/// for that, and says something is wrong; once the inbox opens, its mail is here and all is well.
+#[test]
+fn an_inbox_refused_at_first_is_waited_for() {
+    let folder = Folder::new("refused-inbox");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 5}));
+    server.ask(json!({"do": "quirk", "refuse": ["INBOX"]}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(300));
+    let told = |app: &mut App| {
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        let a = d.accounts.iter().find(|a| a.info.id == app.account).expect("the account");
+        (a.backfill, a.trouble)
+    };
+    // Until every other folder has been read, and the inbox refused more than once.
+    let dump = server.ask(json!({"do": "dump", "user": USER}));
+    let others = server_rows(&dump).into_iter().filter(|r| r.0 != "INBOX").collect::<BTreeSet<_>>();
+    assert!(!others.is_empty(), "the seed has mail elsewhere");
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.rows() != others || server.made("refused folder") < 3 || told(&mut app).1.is_none() {
+        assert_ne!(told(&mut app).0, BackfillState::Complete, "called whole without its inbox");
+        assert!(Instant::now() < until, "{:?}, {} refused", told(&mut app), server.made("refused folder"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_ne!(told(&mut app).0, BackfillState::Complete, "called whole without its inbox");
+    server.ask(json!({"do": "quirk", "refuse": []}));
+    app.in_step(&mut server, Duration::from_secs(30), "once the inbox opens");
+    assert!(app.rows().iter().any(|r| r.0 == "INBOX"), "its mail is here");
+    let (whole, trouble) = told(&mut app);
+    assert_eq!((whole, trouble.is_none()), (BackfillState::Complete, true));
+}
+
+/// A read mark that is wrong here, whatever made it so, is put right by the check of the counts: on
+/// a server that only tells what has changed nothing else finds it. What the person changes
+/// meanwhile stays as they made it.
+#[test]
+fn a_wrong_mark_is_put_right_by_the_check() {
+    let folder = Folder::new("marks");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(600));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    for place in ["INBOX", "Archive"] {
+        server.ask(json!({"do": "silent", "user": USER, "in": place}));
+    }
+    app.ask(Command::Sync(app.account.clone())).expect("a round");
+    app.restart();
+    app.ask(Command::Sync(app.account.clone())).expect("a round after a start");
+    let wrong = |app: &App, server: &mut Server| {
+        let there = server_rows(&server.ask(json!({"do": "dump", "user": USER})));
+        there.symmetric_difference(&app.rows()).filter(|r| r.0 == "INBOX" || r.0 == "Archive").count() / 2
+    };
+    assert_eq!(wrong(&app, &mut server), 2, "no round finds them");
+    // The oldest of the three just delivered gets a star as the check goes on.
+    let mut inbox: Vec<_> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").collect();
+    inbox.sort_by_key(|k| std::cmp::Reverse(k.1.rsplit(':').next().and_then(|n| n.parse::<u32>().ok())));
+    let (place, entry) = (inbox[2].0.clone(), inbox[2].1.clone());
+    let conversation = app.store().conversation_for(&app.account, &entry).expect("conversation").expect("a conversation");
+    let Ok(Answer::StepChecked(check)) = app.ask(Command::CheckStep { account: app.account.clone() }) else { panic!("no check") };
+    assert_eq!((check.in_step, check.differences.len()), (false, 2), "{check:?}");
+    assert!(app.change(&conversation, &place, &MailAction::Star(true)), "a star");
+    app.in_step(&mut server, Duration::from_secs(10), "after the check");
+    assert!(app.store().known(&app.account).expect("known").iter().any(|k| k.1 == entry && k.3), "the star stays");
+    let Ok(Answer::StepChecked(check)) = app.ask(Command::CheckStep { account: app.account.clone() }) else { panic!("no check") };
+    assert!(check.in_step, "{check:?}");
+}
+
+/// Mail that comes after a round has read the inbox and before the app listens again is told by
+/// nobody: the server only reports what happens while somebody listens. (Found by the performance
+/// track: a second mail three seconds after the first came a quarter of a minute late.)
+#[test]
+fn mail_that_comes_before_anyone_listens_is_not_missed() {
+    let folder = Folder::new("unheard");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    // No round comes by itself in this test's time.
+    let mut app = App::added(&folder, &server, Duration::from_secs(600));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "chaos", "slow_ms": 150}));
+    let asked = |server: &mut Server| server.ask(json!({"do": "stats"}))["signed_in"].as_array().expect("sign-ins").iter().map(|s| (s["until"].as_f64().unwrap_or(0.0), s["last"].as_str().unwrap_or("").to_owned())).collect::<Vec<_>>();
+    // It listens: told of the first mail, it goes round the folders.
+    let until = Instant::now() + Duration::from_secs(20);
+    while !asked(&mut server).iter().any(|(_, last)| last.starts_with("IDLE")) {
+        assert!(Instant::now() < until, "nobody listens");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let before = asked(&mut server).iter().map(|s| s.0).fold(0.0, f64::max);
+    server.ask(json!({"do": "deliver", "user": USER}));
+    // Past the inbox, the second comes.
+    while !asked(&mut server).iter().any(|(at, last)| *at > before && last.starts_with("EXAMINE") && !last.contains("INBOX")) {
+        assert!(Instant::now() < until, "no round came for the first mail");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server.ask(json!({"do": "deliver", "user": USER}));
+    app.in_step(&mut server, Duration::from_secs(10), "the second mail");
+    // And once it is in, the app only listens.
+    server.ask(json!({"do": "calm"}));
+    let quiet = |server: &mut Server| server.ask(json!({"do": "stats"}))["signed_in"].as_array().expect("sign-ins").iter().map(|s| s["asked"].as_u64().unwrap_or(0)).sum::<u64>();
+    // (On a busy computer the last round ends late: it has ten times two seconds to come to rest.)
+    let asks = (0..10).map(|_| {
+        let then = quiet(&mut server);
+        std::thread::sleep(Duration::from_secs(2));
+        quiet(&mut server) - then
+    });
+    let mut last = 0;
+    assert!(asks.inspect(|n| last = *n).any(|n| n <= 5), "it goes on asking: {last} questions in two seconds");
+}
+
+/// A quick look at new mail that answers late doesn't bring an older read mark back. Its answer is
+/// kept while another device turns the mark and a whole round takes that in; the round has gone on
+/// from there, so what the late answer put back would stay wrong for good.
+#[test]
+fn a_look_that_answers_late_leaves_the_newer_read_mark() {
+    for seen in [true, false] {
+        let folder = Folder::new("late-look");
+        let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+        let mut app = App::added(&folder, &server, Duration::from_secs(600));
+        app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+        // A look is made beside a round that is under way: here one that is past the inbox.
+        server.ask(json!({"do": "chaos", "slow_ms": 250}));
+        let round = app.engine.as_mut().expect("running").submit(Command::Sync(app.account.clone())).expect("a round");
+        let until = Instant::now() + Duration::from_secs(20);
+        while !server.ask(json!({"do": "stats"}))["signed_in"].as_array().expect("sign-ins").iter().any(|s| s["last"].as_str().is_some_and(|l| l.starts_with("EXAMINE") && l.contains("Archive"))) {
+            assert!(Instant::now() < until, "round {round} never got past the inbox");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (Only the look asks for new mail by its day, so only its answer is kept.)
+        server.ask(json!({"do": "hold", "asked": r"^UID FETCH .*HEADER", "after": r"^UID SEARCH .*SINCE", "in": "INBOX", "user": USER}));
+        server.ask(json!({"do": "deliver", "user": USER, "seen": seen}));
+        app.ask(Command::CheckNow(None)).expect("a look");
+        let until = Instant::now() + Duration::from_secs(20);
+        while server.made("held") == 0 {
+            assert!(Instant::now() < until, "nobody looked for the new mail");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.ask(json!({"do": "calm"}));
+        server.ask(json!({"do": "mark", "user": USER, "in": "INBOX", "seen": !seen}));
+        while matches!(app.state().0, SyncState::Syncing { .. }) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.ask(Command::Sync(app.account.clone())).expect("the next round");
+        app.in_step(&mut server, Duration::from_secs(10), "after the round, the look still waiting");
+        server.ask(json!({"do": "let_go"}));
+        std::thread::sleep(Duration::from_millis(700));
+        // Neither another round nor a new start would find it.
+        app.ask(Command::Sync(app.account.clone())).expect("another round");
+        app.restart();
+        app.ask(Command::Sync(app.account.clone())).expect("a round after the start");
+        app.in_step(&mut server, Duration::from_secs(5), &format!("new mail {}, then turned", if seen { "read" } else { "unread" }));
+    }
+}
+
+/// A LIST that leaves a folder out for once says nothing about the folder's mail.
+#[test]
+fn a_short_folder_list_takes_no_mail_away() {
+    let folder = Folder::new("short");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    let mut app = App::added(&folder, &server, Duration::from_secs(600));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    let sent = app.rows().iter().filter(|r| r.0 == "Sent").count();
+    assert!(sent > 0, "the seed has sent mail");
+    server.ask(json!({"do": "quirk", "unlisted": ["Sent"], "one_list": 1}));
+    app.ask(Command::Sync(app.account.clone())).expect("a round");
+    assert!(server.made("short list") > 0, "the list was short");
+    assert_eq!(app.rows().iter().filter(|r| r.0 == "Sent").count(), sent, "sent mail is still here");
+    app.in_step(&mut server, Duration::from_secs(20), "after the short list");
+    // Left out for good, and there all the same.
+    server.ask(json!({"do": "quirk", "unlisted": ["Sent"]}));
+    app.ask(Command::Sync(app.account.clone())).expect("a round");
+    app.in_step(&mut server, Duration::from_secs(20), "while the folder stays unlisted");
+}
+
+/// Folder names no parser agrees on, and folders that are only names, don't keep an account out.
+#[test]
+fn odd_folder_names_do_not_keep_the_account_out() {
+    let folder = Folder::new("names");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    server.ask(json!({"do": "folder", "user": USER, "make": "R&AOk-sum&AOk-s"}));
+    server.ask(json!({"do": "folder", "user": USER, "make": "Odd \"quoted\" \\ name"}));
+    server.ask(json!({"do": "quirk", "list_extra": ["* LIST () \"/\" \"Caf\u{e9}\"", "* LIST (\\NonExistent) \"/\" \"Gone\"", "* LIST (\\Noselect) \"/\" \"Parent\""]}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(30));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+}
+
+/// A message the outgoing server puts off again and again waits by itself: mail still comes in,
+/// and the message goes, once, when the server takes it.
+#[test]
+fn a_send_that_is_put_off_holds_up_no_mail() {
+    let folder = Folder::new("putoff");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(500), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "reject": "451 4.3.0 Try again later"}));
+    let op = app.send("Put off");
+    // The undo time (10 s) runs out and the server says "later" at least twice.
+    let until = Instant::now() + Duration::from_secs(60);
+    while server.count("DATA") < 2 {
+        assert!(Instant::now() < until, "it was never tried twice: {:?}", app.sending(op));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let before = app.rows().len();
+    server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.rows().len() < before + 3 {
+        assert!(Instant::now() < until, "new mail waits behind the send: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (state, mid) = app.sending(op);
+    assert_ne!(state, "accepted");
+    assert_eq!(server.sent(&mid), 0);
+    server.ask(json!({"do": "smtp", "reject": null}));
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.sending(op).0 != "accepted" {
+        assert!(Instant::now() < until, "it never went: {:?} {:?}", app.sending(op), app.state());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(server.sent(&mid), 1);
+}
+
+/// Over a connection that drops, before the message is taken or after, nothing goes twice, what
+/// the app calls sent was sent, and what it can't know it says ("unconfirmed").
+#[test]
+fn nothing_is_sent_twice_over_a_bad_connection() {
+    let seed = seed();
+    eprintln!("HOSTILE_SEED={seed}");
+    let folder = Folder::new("sends");
+    let Some(mut server) = Server::start(&folder, seed, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(200), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "chaos", "smtp_drop_before": 0.06, "smtp_drop_after": 0.06}));
+    let ops: Vec<i64> = (0..12).map(|n| app.send(&format!("Message {n}"))).collect();
+    let until = Instant::now() + Duration::from_secs(180);
+    loop {
+        let states: Vec<(String, String)> = ops.iter().map(|op| app.sending(*op)).collect();
+        for (state, mid) in &states {
+            let times = server.sent(mid);
+            assert!(times <= 1, "seed {seed}: sent {times} times ({state})");
+            assert!(state != "accepted" || times == 1, "seed {seed}: called sent, and it wasn't");
+        }
+        if states.iter().all(|(s, _)| s == "accepted" || s == "unconfirmed") {
+            eprintln!("{} sent, {} for the person to look at", states.iter().filter(|s| s.0 == "accepted").count(), states.iter().filter(|s| s.0 == "unconfirmed").count());
+            return;
+        }
+        assert!(Instant::now() < until, "seed {seed}: still going: {states:?} {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// A draft begun in another program, with a file, and opened here without a network: the file stands
+/// on it as missing, the draft isn't sent without it, and it is fetched once the network is back. (It
+/// was left out without a word, the message went without it, and the copy that had it was removed.)
+#[test]
+fn a_draft_opened_without_a_network_keeps_its_files() {
+    let folder = Folder::new("draft-files");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let raw = "From: Bea <bea@mail.test>\r\nTo: Cid <cid@mail.test>\r\nSubject: The lease\r\nMessage-ID: <lease@mail.test>\r\nDate: Wed, 23 Dec 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHere it is.\r\n--b1\r\nContent-Type: application/pdf; name=\"lease.pdf\"\r\nContent-Disposition: attachment; filename=\"lease.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b1--\r\n";
+    server.ask(json!({"do": "put", "user": USER, "in": "Drafts", "raw": raw}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(100));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let uid = |e: &str| e.rsplit(':').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    let known = app.store().known(&app.account).expect("known");
+    let entry = known.iter().filter(|k| folder_name(&k.0) == "Drafts").map(|k| k.1.clone()).max_by_key(|e| uid(e)).expect("the draft");
+    let conversation = app.store().conversation_for(&app.account, &entry).expect("conversation").expect("its conversation");
+    let key = Key::new(&app.account, conversation);
+    app.ask(Command::Hydrate { key, message: entry.clone() }).expect("its text");
+
+    app.ask(Command::NetworkChanged(NetworkPath::Offline)).expect("no network");
+    let Ok(Answer::Draft(d)) = app.ask(Command::ContinueDraft { account: app.account.clone(), entry }) else { panic!("not opened") };
+    assert!(d.fields.body.contains("Here it is."));
+    let files: Vec<&str> = d.attachments.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(files, ["lease.pdf"], "the file is gone without a word");
+    assert!(app.ask(Command::SendDraft { id: d.id.clone(), revision: d.revision }).is_err(), "never sent without it");
+
+    app.ask(Command::NetworkChanged(NetworkPath::Unmetered)).expect("back");
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let Ok(Answer::Draft(d)) = app.ask(Command::GetDraft(d.id.clone())) else { panic!("no draft") };
+        if format!("{:?}", d.attachments[0].state) == "Ready" {
+            break;
+        }
+        assert!(Instant::now() < until, "never fetched: {:?}", d.attachments[0].state);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What the screener holds comes back to the inbox with Yes, on an ordinary server too, which has
+/// folders and no labels. (It stayed in the Archive, and out of the screener's list.)
+#[test]
+fn the_screener_gives_back_what_it_held() {
+    let folder = Folder::new("screener");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::added(&folder, &server, Duration::from_millis(100));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    app.ask(Command::Screener { on: true }).expect("on");
+    // Only who writes after that is new, and a mail's date knows no parts of a second.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let raw = "From: Dana Lee <dana.lee@quietmail.example>\r\nTo: Bea <bea@mail.test>\r\nSubject: Coffee next week?\r\nMessage-ID: <dana-1@quietmail.example>\r\nDate: {now}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi Bea,\r\n\r\nWe met at the choir on Sunday. Would you like to have a coffee next week?\r\n\r\nDana\r\n";
+    server.ask(json!({"do": "put", "user": USER, "in": "INBOX", "raw": raw}));
+    let at = |server: &mut Server| {
+        let dump = server.ask(json!({"do": "dump", "user": USER}));
+        let folders: BTreeMap<String, Value> = serde_json::from_value(dump["folders"].clone()).expect("folders");
+        folders.into_iter().filter(|(_, f)| f["messages"].as_array().expect("messages").iter().any(|m| m[3].as_str().is_some_and(|m| m.contains("dana-1@")))).map(|(n, _)| n).collect::<Vec<_>>()
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while at(&mut server) != ["Archive"] {
+        assert!(Instant::now() < until, "never held: in {:?}", at(&mut server));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let held = |app: &mut App| match app.ask(Command::ScreenedSenders) {
+        Ok(Answer::Screened { senders, .. }) => senders.iter().map(|s| s.sender.clone()).collect::<Vec<_>>(),
+        other => panic!("the screener: {other:?}"),
+    };
+    assert_eq!(held(&mut app), ["dana.lee@quietmail.example"]);
+    let yes = Command::SenderChoice { account: app.account.clone(), sender: "dana.lee@quietmail.example".into(), choice: Some(inbox_api::SenderChoiceKind::Yes) };
+    let said = app.ask(yes);
+    let until = Instant::now() + Duration::from_secs(20);
+    while at(&mut server) != ["INBOX"] {
+        assert!(Instant::now() < until, "after Yes ({said:?}) it is in {:?}, and listed: {:?}", at(&mut server), held(&mut app));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A mailbox just copied from elsewhere, 6,000 messages all of today: the first of them show
+/// after a few questions to the server, not after the date of each has been asked for.
+#[test]
+fn a_large_new_mailbox_shows_its_first_mail_at_once() {
+    let folder = Folder::new("large");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 6000}));
+    // A distant server, so that each question counts.
+    server.ask(json!({"do": "chaos", "slow_ms": 40}));
+    let began = Instant::now();
+    let mut app = App::added(&folder, &server, Duration::from_millis(500));
+    let inbox = |app: &App| app.rows().iter().filter(|r| r.0 == "INBOX").map(|r| r.2).max();
+    while inbox(&app).is_none() {
+        assert!(began.elapsed() < Duration::from_secs(60), "nothing after a minute");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asked = server.count("UID FETCH") + server.count("FETCH") + server.count("UID SEARCH");
+    eprintln!("first mail after {:?} and {asked} questions", began.elapsed());
+    assert!(asked <= 12, "{asked} questions before the first mail");
+    let dump = server.ask(json!({"do": "dump", "user": USER}));
+    let newest = server_rows(&dump).iter().filter(|r| r.0 == "INBOX").map(|r| r.2).max();
+    assert_eq!(inbox(&app), newest, "the newest comes first");
+    server.ask(json!({"do": "calm"}));
+    // Closed and opened again on the way, it goes on from where it was.
+    app.restart();
+    app.in_step(&mut server, Duration::from_secs(400), "the rest of the mailbox");
+    let dump = server.ask(json!({"do": "dump", "user": USER}));
+    assert_eq!((&dump["lost"], &dump["doubled"]), (&json!([]), &json!([])));
+}
+
+/// The server takes a message, files the copy under a sender of its own and is gone before it
+/// answers. The copy carries this send's Message-ID: it went, and Send again would send it twice.
+#[test]
+fn a_copy_filed_under_another_sender_is_not_sent_again() {
+    let folder = Folder::new("rewritten");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(200), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "file_as": "Bea <relay@host.example>"}));
+    let op = app.send("Rewritten");
+    let until = Instant::now() + Duration::from_secs(60);
+    let mid = loop {
+        let (state, mid) = app.sending(op);
+        if !matches!(state.as_str(), "held" | "submitting" | "uncertain") {
+            assert_ne!(state, "unconfirmed", "said not to be in Sent, and Send again offered");
+            break mid;
+        }
+        assert!(Instant::now() < until, "still {state}: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(server.made("filed as another") > 0);
+    // Whatever is tried after it, one message arrived.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(server.sent(&mid), 1);
+}
+
+impl App {
+    /// The newest message of the inbox: its place, its key and its conversation.
+    fn newest(&self) -> (String, String, String) {
+        let (place, entry, ..) = self.store().known(&self.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").max_by_key(|k| k.1.rsplit(':').next().and_then(|n| n.parse::<u32>().ok())).expect("a message");
+        let conversation = self.store().conversation_for(&self.account, &entry).expect("conversation").expect("has one");
+        (place, entry, conversation)
+    }
+    /// A change as the app makes it, asked again where the list has moved on.
+    fn change(&mut self, conversation: &str, place: &str, action: &MailAction) -> bool {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let revision = self.state().2;
+            match self.ask(Command::SubmitMail { key: Key::new(&self.account, conversation), scope: place.to_owned(), revision, action: action.clone() }) {
+                Ok(Answer::Action(_)) => return true,
+                Ok(Answer::NoChange) => return false,
+                Err(Fault::Stale) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+                other => panic!("{action:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// The rule every order of work must keep: what the person last did stays until the server has been
+/// asked after it was made. A round has asked for the inbox's flags and waits for the answer, which
+/// is from before the star; the star is made and accepted; then the old answer comes. (Two things
+/// keep it today, and either is enough: a change ends the round, and an answer from an earlier job
+/// isn't taken. The answer must have news, here that the message was read on another device: a round
+/// tells only what differs from what it knew, and then the whole of the message, star and all.)
+#[test]
+fn an_answer_from_before_a_star_does_not_take_it_away() {
+    let folder = Folder::new("old-answer");
+    let Some(mut server) = Server::start(&folder, 1, Some("-QRESYNC,-CONDSTORE,-ENABLE,-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(400));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (place, entry, conversation) = app.newest();
+    let starred = |app: &App| app.store().known(&app.account).expect("known").iter().any(|k| k.1 == entry && k.3);
+    assert!(!starred(&app), "it has no star yet");
+    server.ask(json!({"do": "hold", "asked": r"^UID FETCH \S*:\S* \( UID FLAGS", "in": "INBOX", "user": USER, "seen": true}));
+    let until = Instant::now() + Duration::from_secs(20);
+    while server.made("held") == 0 {
+        assert!(Instant::now() < until, "no round asked for the inbox's flags");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.change(&conversation, &place, &MailAction::Star(true)), "starred");
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.store().pending_changes(&app.account).expect("pending") > 0 || !starred(&app) {
+        assert!(Instant::now() < until, "the star was never accepted: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let dump = server.ask(json!({"do": "dump", "user": USER}));
+    assert_eq!(server_rows(&dump).iter().filter(|r| r.0 == "INBOX" && r.4).count(), app.rows().iter().filter(|r| r.0 == "INBOX" && r.4).count(), "the server has the star");
+    server.ask(json!({"do": "let_go"}));
+    // Taken away for a moment only (the next round puts it back) is taken away.
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        assert!(starred(&app), "an answer from before the star took it away");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    app.in_step(&mut server, Duration::from_secs(20), "at the end");
+}
+
+/// A mail whose undo time is over doesn't wait for a look between two changes, however long the
+/// server takes to answer that.
+#[test]
+fn a_mail_that_is_due_does_not_wait_for_a_look() {
+    let folder = Folder::new("due");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 12}));
+    let mut app = App::add(&folder, &server, Duration::from_secs(1), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let inbox: Vec<(String, String)> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").filter_map(|k| Some((k.0, app.store().conversation_for(&app.account, &k.1).ok()??))).collect();
+    // Slow enough that the next change is there before the last is made: looks go only between two.
+    server.ask(json!({"do": "chaos", "slow_ms": 80}));
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let mut turn = 0;
+    // Whether a look is under way as the mail comes due is the machine's doing too. Where none was,
+    // there was nothing to wait for, and the next mail tries it.
+    let late = (1..=3).find_map(|mail| {
+        let op = app.send("Its time comes");
+        let Ok(Answer::Submission(o)) = app.ask(Command::Outgoing(op)) else { panic!("no mail") };
+        let (due, looks, mut held) = (o.due_ms, server.made("held"), false);
+        // Changes all the while. From eight seconds before its time the next look's answer is kept
+        // back; it may take ten, so one that began is still under way when the time comes.
+        while app.sending(op).0 != "accepted" {
+            let (place, conversation) = &inbox[turn % inbox.len()];
+            app.change(conversation, place, &MailAction::Star((turn / inbox.len()) % 2 == 0));
+            turn += 1;
+            if !held && now() > due - 8_000 {
+                held = true;
+                server.ask(json!({"do": "hold", "asked": r"^UID SEARCH .*SINCE", "in": "INBOX", "user": USER}));
+            }
+            assert!(now() < due + 20_000, "the mail never went");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let (late, looks) = (now() - due, server.made("held") - looks);
+        // Nothing is kept back any more, and nothing will be.
+        server.ask(json!({"do": "let_go"}));
+        server.ask(json!({"do": "hold", "asked": "^nothing asks this", "in": "INBOX", "user": USER}));
+        eprintln!("mail {mail}: {turn} changes so far, {looks} look kept back, and it went {late} ms after its time");
+        (looks > 0).then_some(late)
+    });
+    let late = late.expect("couldn't be checked: for none of three mails a look was under way as it came due");
+    assert!(late < 5_000, "the mail waited {late} ms for a look");
+    server.ask(json!({"do": "calm"}));
+    app.in_step(&mut server, Duration::from_secs(60), "at the end");
+}
+
+/// Not a check: how long new mail waits while a person works steadily, a change every PACE ms, on a
+/// server that answers after PACE_SLOW ms. No change waits behind another then, so no look goes between
+/// two, and each change ends the round that would have read the inbox.
+/// `cargo test --test hostile steady_work -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn how_long_new_mail_waits_behind_steady_work() {
+    let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let (pace, slow, idle) = (number("PACE", 1_500), number("PACE_SLOW", 100), number("PACE_IDLE", 0) == 1);
+    let folder = Folder::new("steady");
+    let Some(mut server) = Server::start(&folder, 1, (!idle).then_some("-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 12}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(15));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let inbox: Vec<(String, String)> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").filter_map(|k| Some((k.0, app.store().conversation_for(&app.account, &k.1).ok()??))).collect();
+    server.ask(json!({"do": "chaos", "slow_ms": slow}));
+    let (began, mut next, mut turn) = (Instant::now(), Instant::now(), 0);
+    let (mut sent, mut late, mut busy, mut took) = (None, None, 0, vec![]);
+    while began.elapsed() < Duration::from_secs(50) && late.is_none() {
+        if Instant::now() >= next {
+            let waiting = app.store().pending_changes(&app.account).expect("pending");
+            busy += usize::from(waiting > 0);
+            let (place, conversation) = &inbox[turn % inbox.len()];
+            app.change(conversation, place, &MailAction::Star((turn / inbox.len()) % 2 == 0));
+            (turn, next) = (turn + 1, next + Duration::from_millis(pace));
+            took.push((Instant::now(), None));
+        }
+        if let Some((at, done @ None)) = took.last_mut() && app.store().pending_changes(&app.account).expect("pending") == 0 {
+            *done = Some(at.elapsed());
+        }
+        if sent.is_none() && turn == 3 {
+            sent = Some((Instant::now(), app.rows().len()));
+            server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+        }
+        if let Some((at, before)) = sent && app.rows().len() > before {
+            late = Some(at.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut each: Vec<Duration> = took.iter().filter_map(|t| t.1).collect();
+    each.sort();
+    let waited = late.map_or_else(|| format!("not here after {:.0?}, when the work stopped", sent.expect("sent").0.elapsed()), |l| format!("{l:.1?} late"));
+    eprintln!("a change every {pace} ms, answers after {slow} ms, listening {idle}: a change takes {:.1?}, {busy} of {turn} met one still waiting; new mail {waited}", each.get(each.len() / 2).copied().unwrap_or_default());
+    server.ask(json!({"do": "calm"}));
+}
+
+/// Not a check: how long new mail waits while single changes keep coming, on a server that answers
+/// after CHANGES_SLOW ms. `cargo test --test hostile new_mail_waits -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn how_long_new_mail_waits_behind_changes() {
+    let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let (count, slow) = (number("CHANGES", 60) as usize, number("CHANGES_SLOW", 40));
+    let folder = Folder::new("waits");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 12}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(1));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let inbox: Vec<(String, String)> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").filter_map(|k| Some((k.0, app.store().conversation_for(&app.account, &k.1).ok()??))).collect();
+    server.ask(json!({"do": "chaos", "slow_ms": slow}));
+    let (began, mut made, mut arrives, mut here) = (Instant::now(), 0, None, None);
+    let mut look = |app: &App, arrives: &Option<(Instant, usize)>| {
+        if here.is_none() && let Some((at, before)) = arrives && app.rows().len() > *before { here = Some(at.elapsed()); }
+        here
+    };
+    'all: for turn in 0..1000 {
+        for (i, (place, conversation)) in inbox.iter().enumerate() {
+            if made >= count { break 'all; }
+            let on = (i / 2 + turn) % 2 == 0;
+            made += usize::from(app.change(conversation, place, &if i % 2 == 0 { MailAction::Star(on) } else { MailAction::Read(on) }));
+            if arrives.is_none() && began.elapsed() > Duration::from_millis(500) {
+                arrives = Some((Instant::now(), app.rows().len()));
+                server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+            }
+            look(&app, &arrives);
+        }
+    }
+    let making = began.elapsed();
+    if arrives.is_none() {
+        arrives = Some((Instant::now(), app.rows().len()));
+        server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    }
+    let waiting = app.store().pending_changes(&app.account).expect("pending");
+    let until = Instant::now() + Duration::from_secs(60);
+    let late = loop {
+        if let Some(late) = look(&app, &arrives) { break late; }
+        assert!(Instant::now() < until, "it never came");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    eprintln!("{made} changes in {making:?}, {waiting} still waiting then, answers after {slow} ms: new mail late by {late:?}");
+}
+
+/// Changes go to the server before new mail is looked for, and while one kept coming after another
+/// no new mail came in at all. Now it is looked for between two of them. Every change still gets
+/// there, and what the person last did is what both sides have at the end.
+#[test]
+fn new_mail_comes_in_between_changes() {
+    let folder = Folder::new("between");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 12}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(1));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    // The twelve just delivered, each a conversation of its own.
+    let mut inbox: Vec<(String, String, String)> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").filter_map(|k| Some((k.0, k.1.clone(), app.store().conversation_for(&app.account, &k.1).ok()??))).collect();
+    inbox.sort_by_key(|(_, entry, _)| std::cmp::Reverse(entry.rsplit(':').next().and_then(|n| n.parse::<u32>().ok())));
+    inbox.truncate(12);
+    // A distant server, so that changes are always waiting.
+    server.ask(json!({"do": "chaos", "slow_ms": 40}));
+    let began = Instant::now();
+    let (mut made, mut sent, mut late, mut idle) = (0, None, None, 0);
+    let mut last = BTreeMap::new();
+    'all: for turn in 0..10_000 {
+        for (i, (place, entry, conversation)) in inbox.iter().enumerate() {
+            let on = (i / 2 + turn) % 2 == 0;
+            if i % 2 == 0 && app.change(conversation, place, &MailAction::Star(on)) {
+                last.insert(entry.clone(), on);
+                made += 1;
+            } else if i % 2 == 1 {
+                made += usize::from(app.change(conversation, place, &MailAction::Read(on)));
+            }
+            idle += usize::from(app.store().pending_changes(&app.account).expect("pending") == 0);
+            if sent.is_none() && began.elapsed() > Duration::from_secs(1) {
+                sent = Some((Instant::now(), app.rows().len()));
+                server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+            }
+            if late.is_none() && let Some((at, before)) = sent && app.rows().len() > before {
+                late = Some(at.elapsed());
+            }
+            if began.elapsed() > Duration::from_secs(16) {
+                break 'all;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    eprintln!("{made} changes in 16 seconds, none waiting {idle} times: new mail late by {late:?}");
+    let late = late.expect("no new mail came while changes kept coming");
+    // Five seconds since the last look, the change under way, and the look.
+    assert!(late < Duration::from_secs(8), "new mail came {late:?} late");
+    server.ask(json!({"do": "calm"}));
+    app.in_step(&mut server, Duration::from_secs(60), "once the changes stopped");
+    let here: BTreeMap<String, bool> = app.store().known(&app.account).expect("known").into_iter().map(|k| (k.1, k.3)).collect();
+    for (entry, on) in last {
+        assert_eq!(here.get(&entry), Some(&on), "the last star of {entry}");
+    }
+}
+
+/// A start asks for the new mail first. Which folders may be written to is one question for each
+/// folder, and with thirty of them the night's mail waited for all the answers. A folder that may
+/// not be written to is asked about once, not in every round.
+#[test]
+fn a_start_asks_for_the_new_mail_before_every_folders_rights() {
+    let folder = Folder::new("rights");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    for n in 0..30 {
+        server.ask(json!({"do": "folder", "user": USER, "make": format!("Folder {n:02}")}));
+    }
+    server.ask(json!({"do": "quirk", "read_only": ["Folder 07"]}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(100));
+    app.in_step(&mut server, Duration::from_secs(60), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let order = |server: &mut Server| server.ask(json!({"do": "order"}))["order"].as_array().expect("order").iter().map(|v| v.as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+    let rights = |asked: &[String]| asked.iter().filter(|c| c.contains(": SELECT ")).count();
+
+    drop(app.engine.take().expect("running").join());
+    server.ask(json!({"do": "deliver", "user": USER, "n": 5}));
+    order(&mut server);
+    app.start();
+    app.in_step(&mut server, Duration::from_secs(30), "after a start");
+    std::thread::sleep(Duration::from_millis(500));
+    let asked = order(&mut server);
+    let mail = asked.iter().position(|c| c.starts_with("INBOX: UID FETCH")).expect("the inbox was asked");
+    assert!(rights(&asked[..mail]) == 0, "{} folders were asked about before the new mail: {:?}", rights(&asked[..mail]), &asked[..mail]);
+    assert!(rights(&asked) >= 30, "the rights are asked for all the same: {}", rights(&asked));
+
+    // Rounds go on, ten a second.
+    std::thread::sleep(Duration::from_secs(2));
+    let asked = order(&mut server);
+    assert!(asked.iter().any(|c| c.contains(": EXAMINE ") || c.contains("STATUS")), "rounds went on: {asked:?}");
+    assert!(rights(&asked) <= 3, "asked again without a reason: {}", rights(&asked));
+}
+
+/// New mail found between two changes can bring a change of its own (here the screener's): that one
+/// goes next. It was begun twice, and the second begin called the account in trouble, with the first
+/// still on its way.
+#[test]
+fn a_change_that_new_mail_brings_is_begun_once() {
+    let folder = Folder::new("brings");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 8}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(1));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    app.ask(Command::Screener { on: true }).expect("on");
+    std::thread::sleep(Duration::from_millis(1_500));
+    let inbox: Vec<(String, String)> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").filter_map(|k| Some((k.0, app.store().conversation_for(&app.account, &k.1).ok()??))).take(8).collect();
+    server.ask(json!({"do": "chaos", "slow_ms": 40}));
+    let (began, mut strangers) = (Instant::now(), 0);
+    let mut troubles = vec![];
+    for turn in 0.. {
+        for (i, (place, conversation)) in inbox.iter().enumerate() {
+            let _made = app.change(conversation, place, &MailAction::Star((i + turn) % 2 == 0));
+            if strangers < 6 && began.elapsed() > Duration::from_millis(1_000 + 2_000 * strangers) {
+                strangers += 1;
+                let raw = format!("From: New {strangers} <new{strangers}@stranger{strangers}.example>\r\nTo: Bea <bea@mail.test>\r\nSubject: Hello {strangers}\r\nMessage-ID: <stranger-{strangers}@x.example>\r\nDate: {{now}}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi Bea, we met on Sunday. Coffee next week?\r\n");
+                server.ask(json!({"do": "put", "user": USER, "in": "INBOX", "raw": raw}));
+            }
+            if let (SyncState::Retry { cause, .. }, ..) = app.state() {
+                troubles.push(format!("{cause:?} after {:?}", began.elapsed()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if began.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+    }
+    assert!(troubles.is_empty(), "in trouble with nothing wrong: {troubles:?}");
+    server.ask(json!({"do": "calm"}));
+    app.in_step(&mut server, Duration::from_secs(60), "once the changes stopped");
+}
+
+/// A draft begun in another program and open here; `mid` is the other program's.
+struct Elsewhere {
+    server: Server,
+    app: App,
+    draft: inbox_api::Draft,
+    _folder: Folder,
+}
+const BEGUN: &str = "lease@mail.test";
+impl Elsewhere {
+    fn raw(mid: &str) -> String {
+        format!("From: Bea <bea@mail.test>\r\nTo: Cid <cid@mail.test>\r\nSubject: The lease\r\nMessage-ID: <{mid}>\r\nDate: {{now}}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHere it is.\r\n")
+    }
+    fn opened(name: &str) -> Option<Self> {
+        let folder = Folder::new(name);
+        let mut server = Server::start(&folder, 1, None)?;
+        server.ask(json!({"do": "put", "user": USER, "in": "Drafts", "raw": Self::raw(BEGUN)}));
+        // (It looks for mail once, at first: whatever happens elsewhere, it hasn't seen.)
+        let mut app = App::add(&folder, &server, Duration::from_secs(3_600), true);
+        app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+        app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+        let known = app.store().known(&app.account).expect("known");
+        // (The newest: there are others.)
+        let uid = |e: &str| e.rsplit(':').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        let entry = known.iter().filter(|k| folder_name(&k.0) == "Drafts").map(|k| k.1.clone()).max_by_key(|e| uid(e)).expect("the draft");
+        let conversation = app.store().conversation_for(&app.account, &entry).expect("conversation").expect("its conversation");
+        app.ask(Command::Hydrate { key: Key::new(&app.account, conversation), message: entry.clone() }).expect("its text");
+        let Ok(Answer::Draft(draft)) = app.ask(Command::ContinueDraft { account: app.account.clone(), entry }) else { panic!("not opened") };
+        assert_eq!(draft.fields.subject, "The lease");
+        Some(Self { server, app, draft, _folder: folder })
+    }
+    /// The other program sends what it has: out of Drafts, into Sent, under this Message-ID.
+    fn goes_out(&mut self, mid: &str) {
+        self.gone();
+        self.server.ask(json!({"do": "put", "user": USER, "in": "Sent", "raw": Self::raw(mid)}));
+    }
+    fn gone(&mut self) {
+        self.server.ask(json!({"do": "take", "user": USER, "in": "Drafts", "mid": BEGUN}));
+    }
+    /// A line more, here.
+    fn write(&mut self) {
+        let mut fields = self.draft.fields.clone();
+        fields.body.push_str("\nAnd the keys.");
+        let Ok(Answer::Draft(d)) = self.app.ask(Command::SaveDraft { from: None, id: self.draft.id.clone(), revision: self.draft.revision, fields }) else { panic!("not kept") };
+        self.draft = d;
+    }
+    /// The save to the account that follows, and what it says of the draft ("Gone": it is no more).
+    fn saved(&mut self) -> String {
+        self.app.ask(Command::FlushDraft { id: self.draft.id.clone() }).expect("saved now");
+        self.after_the_save()
+    }
+    fn after_the_save(&mut self) -> String {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let said = match self.app.ask(Command::GetDraft(self.draft.id.clone())) {
+                Ok(Answer::Draft(d)) => format!("{:?}", d.server),
+                _ => return "Gone".into(),
+            };
+            let word = said.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_owned();
+            if !matches!(word.as_str(), "Pending" | "Saving" | "Local") {
+                return word;
+            }
+            assert!(Instant::now() < until, "never saved: {said}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// Send, and how it ends: "accepted", or why not.
+    fn send(&mut self) -> String {
+        match self.app.ask(Command::SendDraft { id: self.draft.id.clone(), revision: self.draft.revision }) {
+            Ok(Answer::Submission(o)) => self.ends(o.id),
+            _ => "no draft".into(),
+        }
+    }
+    fn ends(&mut self, op: i64) -> String {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let Ok(Answer::Submission(o)) = self.app.ask(Command::Outgoing(op)) else { panic!("outgoing") };
+            match (o.state.as_str(), &o.failure) {
+                ("held" | "submitting" | "uncertain", _) => {}
+                ("rejected", Some(inbox_api::SendFailure::SentElsewhere { .. })) => return "sent already".into(),
+                ("rejected", Some(inbox_api::SendFailure::MaybeSentElsewhere { .. })) => return format!("asked {op}"),
+                (state, _) => return state.to_owned(),
+            }
+            assert!(Instant::now() < until, "still {}: {:?}", o.state, self.app.state());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    /// The person says: send it anyway.
+    fn anyway(&mut self, asked: &str) -> String {
+        let op: i64 = asked.strip_prefix("asked ").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("not asked: {asked}"));
+        self.app.ask(Command::SendAnyway(op)).expect("anyway");
+        self.ends(op)
+    }
+    /// The drafts here that have the line written here.
+    fn kept(&mut self) -> usize {
+        let Ok(Answer::DraftIds(ids)) = self.app.ask(Command::ListDrafts(self.app.account.clone())) else { panic!("no drafts") };
+        ids.into_iter().filter(|id| matches!(self.app.ask(Command::GetDraft(id.clone())), Ok(Answer::Draft(d)) if d.fields.body.contains("And the keys."))).count()
+    }
+    /// Whether the other program's draft is still listed here.
+    fn listed(&self) -> bool {
+        let st = self.app.store();
+        st.known(&self.app.account).expect("known").iter().any(|k| folder_name(&k.0) == "Drafts" && st.conversation_for(&self.app.account, &k.1).expect("conversation") == self.draft.thread)
+    }
+    /// How many went out from here.
+    fn went(&mut self) -> usize {
+        self.server.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").len()
+    }
+}
+
+/// The other program sent it. Whether or not something was written here since, and whether or not that
+/// was saved to the account, it doesn't go a second time. (The save made a new draft of it, and Send
+/// took that for a draft nobody had sent.)
+#[test]
+fn a_draft_sent_from_elsewhere_is_not_sent_again() {
+    let Some(mut e) = Elsewhere::opened("sent-as-it-was") else { return };
+    e.goes_out(BEGUN);
+    assert_eq!((e.send().as_str(), e.went()), ("sent already", 0), "nothing written since");
+    let Ok(Answer::DraftIds(left)) = e.app.ask(Command::ListDrafts(e.app.account.clone())) else { panic!("no drafts") };
+    assert!(left.is_empty(), "and nothing is kept");
+
+    // The same when this one has heard of it, and the draft was saved here as it was (Send does).
+    let Some(mut e) = Elsewhere::opened("sent-and-heard-of") else { return };
+    e.goes_out(BEGUN);
+    let thread = e.draft.thread.clone();
+    let sent = |app: &App| app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "Sent").map(|k| k.1).find(|m| app.store().conversation_for(&app.account, m).expect("conversation") == thread);
+    let until = Instant::now() + Duration::from_secs(30);
+    let message = loop {
+        e.app.ask(Command::CheckNow(None)).expect("looked");
+        if let Some(m) = sent(&e.app) {
+            break m;
+        }
+        assert!(Instant::now() < until, "never heard of it");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let conversation = e.draft.thread.clone().expect("its conversation");
+    e.app.ask(Command::Hydrate { key: Key::new(&e.app.account, conversation), message }).expect("its text");
+    let fields = e.draft.fields.clone();
+    let Ok(Answer::Draft(d)) = e.app.ask(Command::SaveDraft { from: None, id: e.draft.id.clone(), revision: e.draft.revision, fields }) else { panic!("not kept") };
+    e.draft = d;
+    assert_eq!((e.send().as_str(), e.went()), ("sent already", 0), "heard of, nothing written since");
+    let Ok(Answer::DraftIds(left)) = e.app.ask(Command::ListDrafts(e.app.account.clone())) else { panic!("no drafts") };
+    assert!(left.is_empty(), "a second draft of what was sent");
+
+    let Some(mut e) = Elsewhere::opened("sent-then-written") else { return };
+    e.goes_out(BEGUN);
+    e.write();
+    assert_eq!((e.send().as_str(), e.went()), ("sent already", 0), "written, not saved to the account yet");
+    assert_eq!((e.kept(), e.listed()), (1, false), "what was written here isn't lost, and is the one draft there is");
+
+    let Some(mut e) = Elsewhere::opened("sent-then-saved") else { return };
+    e.goes_out(BEGUN);
+    e.write();
+    let saved = e.saved();
+    assert_eq!((e.send().as_str(), e.went()), ("no draft", 0), "written and saved: {saved}");
+    assert_eq!(saved, "Gone", "it says that the draft was sent");
+    assert_eq!((e.kept(), e.listed()), (1, false), "what was written here isn't lost, and is the one draft there is");
+
+    // No network here while the other program sends it and a line is written.
+    let Some(mut e) = Elsewhere::opened("sent-while-offline") else { return };
+    e.app.ask(Command::NetworkChanged(NetworkPath::Offline)).expect("no network");
+    e.goes_out(BEGUN);
+    e.write();
+    e.app.ask(Command::FlushDraft { id: e.draft.id.clone() }).expect("saved once it can be");
+    e.app.ask(Command::NetworkChanged(NetworkPath::Unmetered)).expect("back");
+    let saved = e.after_the_save();
+    assert_eq!((e.send().as_str(), e.went()), ("no draft", 0), "back again: {saved}");
+    assert_eq!(e.kept(), 1, "what was written here isn't lost");
+}
+
+impl Elsewhere {
+    /// Saved here to the account, and another program sends just that, as it stands there.
+    fn goes_out_as_saved(&mut self) {
+        assert_eq!(self.saved(), "Saved");
+        self.server.ask(json!({"do": "send_draft", "user": USER}));
+    }
+    /// A reply to the newest message in the Inbox, with a line of its own over what it quotes.
+    fn replying(&mut self) {
+        // (The one begun in the other program isn't needed.)
+        self.app.ask(Command::DiscardDraft { id: self.draft.id.clone(), revision: self.draft.revision }).expect("put away");
+        let uid = |e: &str| e.rsplit(':').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        let entry = self.app.store().known(&self.app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").map(|k| k.1).max_by_key(|e| uid(e)).expect("a message");
+        let conversation = self.app.store().conversation_for(&self.app.account, &entry).expect("conversation").expect("its conversation");
+        self.app.ask(Command::Hydrate { key: Key::new(&self.app.account, conversation), message: entry.clone() }).expect("its text");
+        let Ok(Answer::Draft(d)) = self.app.ask(Command::BeginDraft { from: None, account: self.app.account.clone(), mode: inbox_api::ComposeMode::Reply, parent: Some(entry), id: None, went: false }) else { panic!("no reply") };
+        assert!(!d.quote.trim().is_empty(), "it quotes");
+        self.draft = d;
+        self.says("Here it is.\nAnd the keys.");
+    }
+    /// The words over the quote, saved here as the app saves them.
+    fn says(&mut self, words: &str) {
+        let fields = inbox_api::DraftFields { body: words.into(), ..self.draft.fields.clone() };
+        let Ok(Answer::Draft(d)) = self.app.ask(Command::SaveDraftParts { id: self.draft.id.clone(), revision: self.draft.revision, fields, quote: self.draft.quote.clone(), from: None }) else { panic!("not kept") };
+        self.draft = d;
+    }
+    fn drafts(&mut self) -> Vec<String> {
+        let Ok(Answer::DraftIds(ids)) = self.app.ask(Command::ListDrafts(self.app.account.clone())) else { panic!("no drafts") };
+        ids.into_iter().filter_map(|id| if let Ok(Answer::Draft(d)) = self.app.ask(Command::GetDraft(id)) { Some(d.authored_body().to_owned()) } else { None }).collect()
+    }
+}
+
+/// Another program sends the draft word for word as it was saved from here. The app saves it once more
+/// unchanged (a quit does), or the person presses Send: it went, and there is no second draft of it, which
+/// one Send would have sent again. A word taken out here since is a correction, and stays.
+#[test]
+fn a_draft_sent_from_elsewhere_word_for_word_leaves_no_second_one() {
+    let words = "Here it is.\nAnd the keys.";
+    for reply in [false, true] {
+        for then in ["saved", "sent", "corrected"] {
+            let Some(mut e) = Elsewhere::opened(&format!("whole-{reply}-{then}")) else { return };
+            if reply {
+                e.replying();
+            } else {
+                e.write();
+            }
+            e.goes_out_as_saved();
+            match then {
+                "sent" => assert_eq!((e.send().as_str(), e.went()), ("sent already", 0), "reply {reply}"),
+                _ => {
+                    e.says(if then == "saved" { words } else { "Here it is.\nAnd keys." });
+                    assert_eq!(e.saved(), "Gone", "reply {reply}, {then}");
+                }
+            }
+            let left: Vec<String> = e.drafts().iter().map(|d| d.trim().to_owned()).collect();
+            assert_eq!(left, if then == "corrected" { vec!["Here it is.\nAnd keys.".to_owned()] } else { vec![] }, "reply {reply}, {then}");
+            assert_eq!(e.went(), 0);
+        }
+    }
+}
+
+/// Whatever was done here that the sent message doesn't show stays: words typed while the two are being
+/// compared, somebody added in Bcc (Sent doesn't say whether they got it). Saved here twice before another
+/// program sends it, it is still one draft, and goes.
+#[test]
+fn what_a_sent_draft_does_not_show_stays() {
+    let words = "Here it is.\nAnd the keys.";
+    let Some(mut e) = Elsewhere::opened("typed-meanwhile") else { return };
+    e.write();
+    e.goes_out_as_saved();
+    e.says(words);
+    e.server.ask(json!({"do": "hold", "asked": r"^UID FETCH .*PEEK", "after": "^EXAMINE", "in": "Sent", "user": USER}));
+    e.app.ask(Command::FlushDraft { id: e.draft.id.clone() }).expect("saved now");
+    let until = Instant::now() + Duration::from_secs(10);
+    while e.server.made("held") == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    e.says(&format!("{words} One more."));
+    e.server.ask(json!({"do": "let_go"}));
+    assert_eq!(e.after_the_save(), "Gone");
+    assert_eq!(e.drafts().iter().map(|d| d.trim()).collect::<Vec<_>>(), [format!("{words} One more.")], "typed while it was compared");
+
+    let Some(mut e) = Elsewhere::opened("saved-twice") else { return };
+    e.write();
+    assert_eq!(e.saved(), "Saved");
+    e.says(&format!("{words} One more."));
+    e.goes_out_as_saved();
+    e.says(&format!("{words} One more."));
+    assert_eq!(e.saved(), "Gone");
+    assert!(e.drafts().is_empty(), "saved twice before: {:?}", e.drafts());
+
+    let Some(mut e) = Elsewhere::opened("bcc-since") else { return };
+    e.write();
+    e.goes_out_as_saved();
+    let fields = inbox_api::DraftFields { bcc: vec!["eve@mail.test".into()], body: words.into(), ..e.draft.fields.clone() };
+    let Ok(Answer::Draft(d)) = e.app.ask(Command::SaveDraftParts { id: e.draft.id.clone(), revision: e.draft.revision, fields, quote: String::new(), from: None }) else { panic!("not kept") };
+    e.draft = d;
+    assert_eq!(e.saved(), "DeletedElsewhere", "it says that it's gone there");
+    assert_eq!(e.drafts().len(), 1, "Eve hasn't got it, as far as anybody knows");
+    let asked = e.send();
+    assert_eq!(e.went(), 0, "and nothing goes by itself: {asked}");
+    assert_eq!((e.anyway(&asked).as_str(), e.went()), ("accepted", 1));
+}
+
+/// The other program sends other words and only marks the draft deleted. What stands there still is our own
+/// draft: it proves nothing about what went, and the words here stay. Sent as it was, it goes all the same.
+#[test]
+fn a_draft_only_marked_deleted_is_not_what_went() {
+    let words = "Here it is.\nAnd the keys.";
+    for changed in [true, false] {
+        let Some(mut e) = Elsewhere::opened(&format!("marked-{changed}")) else { return };
+        e.write();
+        assert_eq!(e.saved(), "Saved");
+        let changes = if changed { json!([["And the keys.", "And the car."]]) } else { json!([]) };
+        e.server.ask(json!({"do": "send_draft", "user": USER, "marks": true, "changed": changes}));
+        e.says(words);
+        assert_eq!(e.saved(), "Gone", "changed {changed}");
+        let left: Vec<String> = e.drafts().iter().map(|d| d.trim().to_owned()).collect();
+        assert_eq!(left, if changed { vec![words.to_owned()] } else { vec![] }, "changed {changed}");
+    }
+}
+
+/// Found gone from the account because it was sent there, what was changed here stays as a draft. That one says
+/// where it comes from for as long as it stands, also after a restart, and Send asks each time: with somebody
+/// added in Bcc, with other words, and where the sent message can't be read.
+#[test]
+fn what_is_left_of_a_draft_sent_from_elsewhere_is_asked_about_each_time() {
+    // (Whether a draft, or its row in Drafts, says that it may have gone.)
+    let says = |v: serde_json::Value| v["went"].is_string() || v["went"] == json!(true);
+    let one = |way: &str| {
+        let Some(mut e) = Elsewhere::opened(&format!("left-{way}")) else { return };
+        if matches!(way, "bcc-saved" | "unread") {
+            e.write();
+            e.goes_out_as_saved();
+        } else {
+            e.goes_out(BEGUN);
+        }
+        let mut fields = e.draft.fields.clone();
+        match way {
+            "words" => fields.body.push_str("\nAnd the car."),
+            "unread" => drop(e.server.ask(json!({"do": "unread", "in": "Sent"}))),
+            _ => fields.bcc = vec!["eve@mail.test".into()],
+        }
+        let Ok(Answer::Draft(d)) = e.app.ask(Command::SaveDraft { from: None, id: e.draft.id.clone(), revision: e.draft.revision, fields }) else { panic!("not kept") };
+        e.draft = d;
+        let said = e.saved();
+        assert!(matches!(said.as_str(), "Gone" | "DeletedElsewhere" | "Waiting"), "{way}: {said}");
+        let mut left = |e: &mut Elsewhere, when: &str| {
+            let Ok(Answer::DraftIds(ids)) = e.app.ask(Command::ListDrafts(e.app.account.clone())) else { panic!("no drafts") };
+            assert_eq!(ids.len(), 1, "{way}, {when}");
+            let Ok(Answer::Draft(d)) = e.app.ask(Command::GetDraft(ids[0].clone())) else { panic!("no draft") };
+            assert!(says(serde_json::to_value(&d).expect("json")), "{way}, {when}: the draft doesn't say it");
+            let Ok(Answer::DraftRows(rows)) = e.app.ask(Command::DraftRows { account: Some(e.app.account.clone()), limit: 50 }) else { panic!("no rows") };
+            let row = rows.iter().find(|r| r.id == d.id).expect("its row");
+            assert!(says(serde_json::to_value(row).expect("json")), "{way}, {when}: Drafts doesn't say it");
+            e.draft = d;
+        };
+        left(&mut e, "found");
+        // Written in again, and saved to the account as any draft is.
+        let mut fields = e.draft.fields.clone();
+        fields.subject.push_str(", again");
+        let Ok(Answer::Draft(d)) = e.app.ask(Command::SaveDraft { from: None, id: e.draft.id.clone(), revision: e.draft.revision, fields }) else { panic!("not kept") };
+        e.draft = d;
+        if said == "Gone" {
+            assert_eq!(e.saved(), "Saved", "{way}");
+        }
+        left(&mut e, "written in again");
+        e.app.restart();
+        left(&mut e, "after a restart");
+        let asked = e.send();
+        assert_eq!(e.went(), 0, "{way}: it went by itself: {asked}");
+        // Edit: the app begins a draft of its own with the words, and Send asks again.
+        let op: i64 = asked.strip_prefix("asked ").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{way}, not asked: {asked}"));
+        e.app.ask(Command::DiscardHeldSend(op)).expect("ended");
+        let begin = Command::BeginDraft { from: None, account: e.app.account.clone(), mode: ComposeMode::New, parent: None, id: Some(inbox_mail::new_id()), went: true };
+        let Ok(Answer::Draft(d)) = e.app.ask(begin) else { panic!("no draft") };
+        let Ok(Answer::Draft(d)) = e.app.ask(Command::SaveDraft { from: None, id: d.id, revision: d.revision, fields: e.draft.fields.clone() }) else { panic!("not kept") };
+        e.draft = d;
+        left(&mut e, "a draft again");
+        let asked = e.send();
+        assert_eq!(e.went(), 0, "{way}: it went by itself, the second time: {asked}");
+        assert_eq!((e.anyway(&asked).as_str(), e.went()), ("accepted", 1), "{way}");
+    };
+    // (Two at a time: each has a mail server of its own.)
+    std::thread::scope(|all| {
+        for ways in [["bcc", "words"], ["bcc-saved", "unread"]] {
+            all.spawn(move || ways.into_iter().for_each(one));
+        }
+    });
+}
+
+/// Such a draft given to another server, which never heard of it (the app went over to another of the
+/// person's computers): it goes on saying so there, and Send asks.
+#[test]
+fn what_is_left_is_asked_about_on_another_server_too() {
+    let Some(mut e) = Elsewhere::opened("carried") else { return };
+    let fields = inbox_api::DraftFields { to: vec!["ben@mail.test".into()], subject: "The keys".into(), body: "Here it is.".into(), ..Default::default() };
+    let put = Command::PutDraft { id: inbox_mail::new_id(), account: e.app.account.clone(), mode: ComposeMode::New, parent: None, from: None, revision: 3, fields, quote: String::new(), went: true };
+    let Ok(Answer::Draft(d)) = e.app.ask(put) else { panic!("not taken") };
+    assert!(d.went.is_some());
+    e.draft = d;
+    let asked = e.send();
+    assert_eq!(e.went(), 0, "it went by itself: {asked}");
+    assert_eq!((e.anyway(&asked).as_str(), e.went()), ("accepted", 1));
+}
+
+/// The message in Sent can't be read, so nobody can say whether these words are in it: the person is asked,
+/// and what they say counts, once.
+#[test]
+fn a_sent_message_that_cannot_be_read_is_asked_about_once() {
+    let Some(mut e) = Elsewhere::opened("unread") else { return };
+    e.write();
+    e.goes_out_as_saved();
+    e.server.ask(json!({"do": "unread", "in": "Sent"}));
+    let asked = e.send();
+    assert_eq!(e.went(), 0, "it went by itself: {asked}");
+    assert_eq!((e.anyway(&asked).as_str(), e.went()), ("accepted", 1));
+    // The same on saving: tried again a few times, for it may be readable then. After that the draft stands, and
+    // says that it's gone there.
+    let Some(mut e) = Elsewhere::opened("unread-saved") else { return };
+    e.write();
+    e.goes_out_as_saved();
+    e.server.ask(json!({"do": "unread", "in": "Sent"}));
+    e.says("Here it is.\nAnd the keys.");
+    let (mut said, mut waited) = (e.saved(), 0);
+    while said == "Waiting" && waited < 40 {
+        waited += 1;
+        std::thread::sleep(Duration::from_millis(250));
+        said = e.saved();
+    }
+    assert_eq!(said, "DeletedElsewhere", "the tries end");
+    assert!(waited > 0, "it is tried again first");
+    let tries = e.server.made("unread");
+    assert!((2..=6).contains(&tries), "tried {tries} times");
+    assert_eq!(e.drafts().len(), 1);
+}
+
+/// Many programs send under a new Message-ID. Then nobody can be sure, and the person is asked; also
+/// after they kept a draft that was said to be gone. If they say so, it goes, once.
+#[test]
+fn a_draft_that_may_have_been_sent_from_elsewhere_is_asked_about() {
+    let Some(mut e) = Elsewhere::opened("other-id") else { return };
+    e.goes_out("another@mail.test");
+    e.write();
+    assert_eq!(e.saved(), "DeletedElsewhere");
+    let asked = e.send();
+    assert_eq!(e.went(), 0, "it went a second time by itself: {asked}");
+    assert_eq!((e.anyway(&asked).as_str(), e.went()), ("accepted", 1));
+
+    let Some(mut e) = Elsewhere::opened("other-id-kept") else { return };
+    e.goes_out("another@mail.test");
+    e.write();
+    assert_eq!(e.saved(), "DeletedElsewhere");
+    e.app.ask(Command::ResolveDraft { id: e.draft.id.clone(), keep: inbox_api::DraftKeep::Local }).expect("kept");
+    assert_eq!(e.after_the_save(), "Saved");
+    let asked = e.send();
+    assert_eq!(e.went(), 0, "it went a second time by itself: {asked}");
+    assert_eq!((e.anyway(&asked).as_str(), e.went()), ("accepted", 1));
+}
+
+/// The other program still had it open when it was saved from here, and sends what it had: the draft
+/// saved from here stays in Drafts, and the message is in Sent all the same.
+#[test]
+fn a_draft_sent_from_elsewhere_after_it_was_saved_here_is_asked_about() {
+    let Some(mut e) = Elsewhere::opened("sent-later") else { return };
+    e.write();
+    assert_eq!(e.saved(), "Saved");
+    e.goes_out(BEGUN);
+    let asked = e.send();
+    assert_eq!(e.went(), 0, "it went a second time by itself: {asked}");
+    assert_eq!((e.anyway(&asked).as_str(), e.went()), ("accepted", 1));
+}
+
+/// It goes out in the very moment it is being saved from here.
+#[test]
+fn a_draft_sent_from_elsewhere_while_it_is_saved_is_not_sent_again() {
+    let Some(mut e) = Elsewhere::opened("sent-meanwhile") else { return };
+    e.write();
+    e.server.ask(json!({"do": "hold", "asked": r"^UID SEARCH UID", "in": "Drafts", "user": USER}));
+    e.app.ask(Command::FlushDraft { id: e.draft.id.clone() }).expect("saved now");
+    let until = Instant::now() + Duration::from_secs(10);
+    while e.server.made("held") == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    e.goes_out("another@mail.test");
+    e.server.ask(json!({"do": "let_go"}));
+    let saved = e.after_the_save();
+    let asked = e.send();
+    assert_eq!(e.went(), 0, "it went a second time by itself: {saved}, {asked}");
+    assert_eq!((e.anyway(&asked).as_str(), e.went()), ("accepted", 1));
+}
+
+/// Only deleted there, or moved: nothing was sent. The draft says that it is gone, and Send sends it.
+#[test]
+fn a_draft_only_deleted_elsewhere_can_be_sent() {
+    let Some(mut e) = Elsewhere::opened("deleted") else { return };
+    // Something else went to the same person, and an older message had the same subject.
+    e.server.ask(json!({"do": "put", "user": USER, "in": "Sent", "raw": Elsewhere::raw("other@mail.test").replace("The lease", "The garden")}));
+    e.gone();
+    e.write();
+    assert_eq!(e.saved(), "DeletedElsewhere");
+    assert_eq!((e.send().as_str(), e.went()), ("accepted", 1));
+}
+
+impl App {
+    /// The newest `n` conversations of the Inbox, and each one's Message-ID on the server.
+    fn newest_of(&self, server: &mut Server, n: usize) -> (Vec<Key>, BTreeSet<String>) {
+        let uid = |e: &str| e.rsplit(':').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+        let mut known: Vec<String> = self.store().known(&self.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").map(|k| k.1).collect();
+        known.sort_by_key(|e| std::cmp::Reverse(uid(e)));
+        known.truncate(n);
+        let keys = known.iter().map(|e| Key::new(&self.account, self.store().conversation_for(&self.account, e).expect("conversation").expect("has one"))).collect();
+        let dump = server.ask(json!({"do": "dump", "user": USER}));
+        let uids: BTreeSet<u64> = known.iter().map(|e| uid(e)).collect();
+        let ids = dump["folders"]["INBOX"]["messages"].as_array().expect("messages").iter().filter(|m| uids.contains(&m[0].as_u64().expect("uid"))).map(|m| m[3].as_str().expect("id").to_owned()).collect();
+        (keys, ids)
+    }
+    fn change_all(&mut self, keys: &[Key], action: &MailAction) {
+        self.change_in("@inboxes", keys, action);
+    }
+    /// The number to undo it by.
+    fn change_in(&mut self, scope: &str, keys: &[Key], action: &MailAction) -> i64 {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let revision = self.state().2;
+            match self.ask(Command::SubmitMailKeys { scope: scope.into(), revision, action: action.clone(), keys: keys.to_vec() }) {
+                Err(Fault::Stale) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+                Ok(Answer::Bulk { op, .. } | Answer::Action(op)) => return op,
+                Ok(other) => panic!("{action:?} in {scope}: {other:?}"),
+                Err(f) => panic!("{action:?}: {f:?}"),
+            }
+        }
+    }
+}
+impl Server {
+    /// Which of these messages are in this folder.
+    fn has(&mut self, folder: &str, ids: &BTreeSet<String>) -> usize {
+        let dump = self.ask(json!({"do": "dump", "user": USER}));
+        dump["folders"][folder]["messages"].as_array().map_or(0, |l| l.iter().filter(|m| m[3].as_str().is_some_and(|m| ids.contains(m))).count())
+    }
+}
+
+/// Four mails are done at once while the server can't be reached for a moment. Nothing of it was sent
+/// yet, so nothing has changed elsewhere: they go when it is back, all of them. (That both sides agree
+/// isn't enough: they do too when what the person did is dropped.)
+#[test]
+fn changes_made_while_the_server_is_away_arrive() {
+    for (action, place) in [(MailAction::Archive, "Archive"), (MailAction::Trash, "Trash")] {
+        for n in [4, 6] {
+            let folder = Folder::new("away");
+            let Some(mut server) = Server::start(&folder, 1, None) else { return };
+            let mut app = App::added(&folder, &server, Duration::from_millis(300));
+            app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+            app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+            server.ask(json!({"do": "deliver", "user": USER, "n": n}));
+            app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+            let (keys, ids) = app.newest_of(&mut server, n);
+            assert_eq!((keys.len(), ids.len()), (n, n));
+            server.ask(json!({"do": "chaos", "drop_before": 1.0}));
+            app.change_all(&keys, &action);
+            std::thread::sleep(Duration::from_secs(2));
+            server.ask(json!({"do": "calm"}));
+            let until = Instant::now() + Duration::from_secs(40);
+            while app.store().pending_changes(&app.account).expect("pending") > 0 {
+                assert!(Instant::now() < until, "still on their way: {:?}", app.state());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!((server.has(place, &ids), server.has("INBOX", &ids)), (n, 0), "{action:?} on {n}");
+        }
+    }
+}
+
+/// A mail went missing here in the very moment another was deleted there: the folder's count is right,
+/// its change number too, and round after round says all is well. The first start of a build that knows
+/// of it compares each folder whole, once.
+#[test]
+fn a_gap_nobody_notices_is_closed_at_the_first_start() {
+    let folder = Folder::new("gap");
+    let Some(mut server) = Server::start(&folder, 1, Some("-QRESYNC")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 20}));
+    // One was deleted there, so its number is free.
+    server.ask(json!({"do": "take", "user": USER, "in": "INBOX", "mid": "chaos-7@shop.example"}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(200));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.engine.take().expect("running").join();
+    let mut inbox: Vec<String> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").map(|k| k.1).collect();
+    inbox.sort_by_key(|e| e.rsplit(':').next().and_then(|n| n.parse::<u32>().ok()));
+    let missing = inbox[inbox.len() - 2].clone();
+    let number = |e: &str| e.rsplit(':').next().and_then(|n| n.parse::<u32>().ok()).expect("a number");
+    let free = (number(&inbox[0])..number(&missing)).find(|n| !inbox.iter().any(|e| number(e) == *n)).expect("a free number");
+    let place = missing.rsplit_once(':').expect("a key").0.to_owned();
+    {
+        // This one is missing here, and the deleted one is here still.
+        let mut st = Store::open(&app.profile, true).expect("open");
+        st.enable_projection(0).expect("projection");
+        let conversation = st.conversation_for(&app.account, &inbox[0]).expect("conversation").expect("has one");
+        let deleted = s::Entry {
+            size_estimate: None,
+            key: format!("{place}:{free}"),
+            conversation,
+            author: s::Actor { name: "Sender".into(), endpoint: Some("sender0@shop.example".into()) },
+            to: vec![],
+            cc: vec![],
+            date_ms: 1_798_000_000_000,
+            preview: "Deleted there".into(),
+            unread: false,
+            starred: false,
+            collections: vec![place.rsplit_once(':').expect("a folder").0.to_owned()],
+            parts: vec![],
+            quoted: None,
+            invite: None,
+        };
+        st.ingest_target(&app.account, vec![s::Change::RemoveEntry(missing.clone()), s::Change::Entry(deleted)]).expect("a gap");
+    }
+    let away = |app: &App| !app.store().known(&app.account).expect("known").iter().any(|k| k.1 == missing);
+    app.start();
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(away(&app), "it was noticed all the same: this test shows nothing");
+    app.engine.take().expect("running").join();
+    std::fs::remove_file(app.profile.join("folders-compared-1")).expect("compared once");
+    let before = server.count("UID SEARCH") + server.count("SEARCH") + server.count("UID FETCH") + server.count("FETCH");
+    app.start();
+    app.in_step(&mut server, Duration::from_secs(20), "after one whole look");
+    eprintln!("{} questions for it", server.count("UID SEARCH") + server.count("SEARCH") + server.count("UID FETCH") + server.count("FETCH") - before);
+}
+
+/// Done, and then something else with the same mails, all while the server is away: they end where the
+/// person put them last. (The second change was taken for the first being taken back: neither was made,
+/// and nobody was told.) For four at once, and for one whose connection goes in the very moment its move
+/// is sent.
+#[test]
+fn a_second_change_made_while_the_server_is_away_arrives() {
+    let inbox = |app: &App| app.store().known(&app.account).expect("known").into_iter().find(|k| folder_name(&k.0) == "INBOX").expect("a mail").0;
+    let runs: Vec<_> = [4, 1].into_iter().flat_map(|n| ["Trash", "Projects", "INBOX", "Archive", "Trash after Undo"].map(|place| (n, place))).collect();
+    std::thread::scope(|all| {
+        for (n, place) in runs {
+            all.spawn(move || {
+                let folder = Folder::new("behind");
+                let Some(mut server) = Server::start(&folder, 1, None) else { return };
+                server.ask(json!({"do": "folder", "user": USER, "make": "Projects"}));
+                server.ask(json!({"do": "deliver", "user": USER, "n": 5}));
+                let mut app = App::added(&folder, &server, Duration::from_millis(400));
+                app.in_step(&mut server, Duration::from_secs(60), "the first sync");
+                app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+                app.in_step(&mut server, Duration::from_secs(60), "with changes allowed");
+                let (keys, ids) = app.newest_of(&mut server, n);
+                let here = inbox(&app);
+                let first;
+                if n == 1 {
+                    // The folder is open for the move, and then the connection goes.
+                    server.ask(json!({"do": "hold", "asked": "^UID FETCH", "after": "^SELECT", "in": "INBOX", "user": USER}));
+                    first = app.change_in("@inboxes", &keys, &MailAction::Archive);
+                    let until = Instant::now() + Duration::from_secs(30);
+                    while server.made("held") == 0 {
+                        assert!(Instant::now() < until, "the move never began");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    server.ask(json!({"do": "chaos", "drop_before": 1.0}));
+                    server.ask(json!({"do": "let_go"}));
+                } else {
+                    server.ask(json!({"do": "chaos", "drop_before": 1.0}));
+                    first = app.change_in("@inboxes", &keys, &MailAction::Archive);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                // Taken back first, and then deleted.
+                let undone = place == "Trash after Undo";
+                let place = if undone { "Trash" } else { place };
+                if undone {
+                    app.ask(Command::UndoMail(first)).expect("undone");
+                }
+                let second = match place {
+                    "Trash" | "Archive" => MailAction::Trash,
+                    "INBOX" => MailAction::Move { collection: here },
+                    _ => {
+                        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+                        let to = d.boxes.iter().find(|b| b.name == place).unwrap_or_else(|| panic!("no {place}")).id.clone();
+                        MailAction::Move { collection: to }
+                    }
+                };
+                let op = app.change_in(if undone { "@inboxes" } else { "@archive" }, &keys, &second);
+                if place == "Archive" {
+                    // Taken back: they are done, as before.
+                    app.ask(Command::UndoMail(op)).expect("undone");
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                server.ask(json!({"do": "calm"}));
+                let until = Instant::now() + Duration::from_secs(60);
+                while app.store().pending_changes(&app.account).expect("pending") > 0 {
+                    assert!(Instant::now() < until, "{n} to {place}: still on their way: {:?}", app.state());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let found: Vec<(&str, usize)> = ["INBOX", "Archive", "Trash", "Projects"].into_iter().map(|f| (f, server.has(f, &ids))).filter(|(_, n)| *n > 0).collect();
+                assert_eq!(found, [(place, n)], "{n} to {place}, undone before: {undone}");
+            });
+        }
+    });
+}

@@ -268,6 +268,12 @@ pub(crate) struct Wire {
     client: Client,
     reply_items: usize,
     _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// What the server said as it refused the last command (its code's word and its text), for a
+    /// refused sign-in: read once, never kept or logged.
+    refusal: Option<(String, String)>,
+    /// Gmail ends a session that has read too much with a BYE and few words; any other server's
+    /// BYE is a restart or its own idle limit, and it is there again in a moment.
+    gmail: bool,
 }
 fn options(discard: bool, preview: bool) -> Options {
     let mut o = Options::default();
@@ -600,6 +606,11 @@ fn throttle(code: Option<&Code<'_>>, text: &str) -> bool {
         || text.contains("throttl")
         || (text.contains("exceeded") && (text.contains("connection") || text.contains("limit")))
 }
+/// (Gmail says OVERQUOTA of its bandwidth limits too; `throttle` has those first.)
+fn mailbox_full(code: Option<&Code<'_>>, text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    matches!(code, Some(Code::OverQuota)) || code_word(code).is_some_and(|c| c.eq_ignore_ascii_case(b"OVERQUOTA")) || text.contains("quota exceeded") || text.contains("over quota") || text.contains("mailbox is full")
+}
 fn unavailable(code: Option<&Code<'_>>, text: &str) -> bool {
     let code = code_word(code).is_some_and(|c| {
         c.eq_ignore_ascii_case(b"UNAVAILABLE")
@@ -617,8 +628,58 @@ fn unavailable(code: Option<&Code<'_>>, text: &str) -> bool {
         || text.contains("system error")
         || text.contains("internal server error")
 }
+/// Why a server refused a password, where it says: its own words name an app password, a web
+/// sign-in, IMAP being off, or passwords not being taken at all. Anything else is a password that
+/// wasn't accepted (`Authorization`), which is all most servers say.
+fn sign_in_refusal(host: &str, code: &str, text: &str) -> Error {
+    let named = |reason| Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Permission, reason));
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let text = text.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&["application-specific password", "app-specific password", "app password", "application password"]) {
+        named("appPasswordRequired")
+    } else if code.eq_ignore_ascii_case("WEBALERT") || has(&["via your web browser", "web login required"]) {
+        named("webSignInRequired")
+    } else if has(&["account locked", "is locked", "been locked", "temporarily locked", "suspended", "too many failed", "too many attempts"]) {
+        named("accountLocked")
+    } else if has(&["basic auth", "basicauth", "5.7.139"])
+        // Microsoft's servers say only "LOGIN failed." and take no password from anyone.
+        || host == "outlook.com" || host.ends_with(".outlook.com") || host.ends_with(".office365.com")
+    {
+        named("passwordsBlocked")
+    } else if text.contains("imap") && has(&["disabled", "not enabled", "not allowed", "turned off", "switched off"]) {
+        named("imapOff")
+    } else {
+        Error::Authorization
+    }
+}
+/// What was wrong the last time a server's encryption was refused, by server: `Error::Tls` alone
+/// says that nothing was sent, this says why (a person adding the account can act on it).
+static TLS_PROBLEMS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(String, u16), &'static str>>> = std::sync::LazyLock::new(Default::default);
+fn note_problem(host: &str, port: u16, reason: &'static str) {
+    TLS_PROBLEMS.lock().unwrap_or_else(|p| p.into_inner()).insert((host.to_ascii_lowercase(), port), reason);
+}
+pub fn tls_problem(host: &str, port: u16) -> Option<&'static str> {
+    TLS_PROBLEMS.lock().unwrap_or_else(|p| p.into_inner()).get(&(host.to_ascii_lowercase(), port)).copied()
+}
+fn note_tls(host: &str, port: u16, e: &std::io::Error) {
+    use rustls::{CertificateError as C, Error as T};
+    let Some(cause) = e.get_ref().and_then(|e| e.downcast_ref::<T>()) else { return };
+    note_problem(host, port, match cause {
+        T::InvalidCertificate(C::Expired | C::ExpiredContext { .. }) => "certificateExpired",
+        T::InvalidCertificate(C::NotValidForName | C::NotValidForNameContext { .. }) => "certificateOtherName",
+        T::InvalidCertificate(_) | T::NoCertificatesPresented => "certificateUntrusted",
+        // Not TLS at all: the other kind of security, or another service, on this port.
+        _ => "notEncrypted",
+    });
+}
 fn slow_down() -> Error {
     Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::RateLimited, "rateLimited"))
+}
+/// The round under way is told that the server took its sign-in: whatever goes wrong from here on, the
+/// server is there.
+fn let_in() {
+    let _told = crate::HISTORY.try_with(|p| p.let_in());
 }
 /// What a BYE while listening for new mail means: too much, busy or shutting down (both say when to come
 /// back: not at once), or only gone.
@@ -764,12 +825,13 @@ impl Wire {
         // hydration and writes cannot pile onto a server's connection cap (e.g. iCloud, Dovecot,
         // Gmail). Gmail permits 15 simultaneous IMAP connections; general IMAP servers often cap
         // closer to 10 across all devices, so keep one Crypt instance at most 4 per account.
-        type SlotMap = std::collections::HashMap<(String, String), Arc<tokio::sync::Semaphore>>;
+        type SlotMap = std::collections::HashMap<(String, u16, String), Arc<tokio::sync::Semaphore>>;
         static SLOTS: std::sync::LazyLock<std::sync::Mutex<SlotMap>> =
             std::sync::LazyLock::new(|| std::sync::Mutex::new(SlotMap::new()));
         let host = c.host.trim_end_matches('.').to_ascii_lowercase();
         let gmail = host == "imap.gmail.com" || host == "imap.googlemail.com";
-        let key = (host, c.user.to_ascii_lowercase());
+        // (Two servers can stand behind one name.)
+        let key = (host, c.port, c.user.to_ascii_lowercase());
         let sem = {
             let mut map = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
             map.entry(key)
@@ -779,7 +841,8 @@ impl Wire {
         let slot = Some(
             timeout(Duration::from_secs(15), sem.acquire_owned())
                 .await
-                .map_err(|_| slow_down())?
+                // Our own limit, not the server's word: tried again soon, and nobody is blamed.
+                .map_err(|_| Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Unavailable, "connectionsInUse")))?
                 .map_err(|_| Error::Offline)?,
         );
         let connected = std::sync::atomic::AtomicBool::new(false);
@@ -787,12 +850,14 @@ impl Wire {
         match timeout(Duration::from_secs(15), Self::open(c, password, preview, &connected, &signing_in)).await {
             Ok(result) => result.map(|(mut w, caps)| {
                 w._slot = slot;
+                w.gmail = gmail;
                 (w, caps)
             }),
             Err(_) => Err(out_of_time(connected.load(std::sync::atomic::Ordering::Relaxed), signing_in.load(std::sync::atomic::Ordering::Relaxed))),
         }
     }
     async fn open(c: &Config, password: &str, preview: bool, connected: &std::sync::atomic::AtomicBool, signing_in: &std::sync::atomic::AtomicBool) -> Result<(Self, Vec<String>)> {
+        TLS_PROBLEMS.lock().unwrap_or_else(|p| p.into_inner()).remove(&(c.host.to_ascii_lowercase(), c.port));
         let address = if c.host.eq_ignore_ascii_case("localhost") {
             "127.0.0.1"
         } else {
@@ -810,6 +875,8 @@ impl Wire {
             let mut clear = Wire {
                 stream: Stream::insecure(tcp),
                 _slot: None,
+                refusal: None,
+                gmail: false,
                 reply_items: if preview { 128 } else { 100_000 },
                 client: Client::new(options(false, preview)),
             };
@@ -818,6 +885,7 @@ impl Wire {
                 None => clear.capabilities().await?,
             };
             if !clear_caps.iter().any(|x| x == "STARTTLS") {
+                note_problem(&c.host, c.port, "noStarttls");
                 return Err(Error::Tls);
             }
             clear.command(CommandBody::StartTLS).await?;
@@ -855,6 +923,7 @@ impl Wire {
         let mut secure = TlsConnector::from(Arc::new(cfg))
             .connect(name, tcp)
             .await
+            .inspect_err(|e| note_tls(&c.host, c.port, e))
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::UnexpectedEof
                 | std::io::ErrorKind::ConnectionReset
@@ -870,6 +939,8 @@ impl Wire {
         let mut w = Wire {
             stream: Stream::tls(secure.into()),
             _slot: None,
+            refusal: None,
+            gmail: false,
             reply_items: if preview { 128 } else { 100_000 },
             client: Client::new(options(upgrade, preview)),
         };
@@ -883,6 +954,7 @@ impl Wire {
             signing_in.store(true, std::sync::atomic::Ordering::Relaxed);
             w.xoauth2(&c.user, password).await.map_err(at_sign_in)?;
             signing_in.store(false, std::sync::atomic::Ordering::Relaxed);
+            let_in();
             let caps = w.capabilities().await?;
             return Ok((w, caps));
         }
@@ -890,20 +962,23 @@ impl Wire {
             Some(caps) => caps,
             None => w.capabilities().await?,
         };
+        // On a connection that is already encrypted: this server takes no plain password.
         if pre_caps.iter().any(|x| x == "LOGINDISABLED") {
-            return Err(Error::Authorization);
+            return Err(sign_in_refusal(&c.host, "", "basic authentication"));
         }
         let login = CommandBody::login(c.user.clone(), password.to_owned())
             .map_err(|_| Error::Authorization)?;
         signing_in.store(true, std::sync::atomic::Ordering::Relaxed);
-        let login_reply = w.command(login).await.map_err(|e| {
-            if matches!(e, Error::Refused) {
-                Error::Authorization
-            } else {
-                at_sign_in(e)
+        let login_reply = match w.command(login).await {
+            Ok(reply) => reply,
+            Err(Error::Refused) => {
+                let (code, text) = w.refusal.take().unwrap_or_default();
+                return Err(sign_in_refusal(&c.host, &code, &text));
             }
-        })?;
+            Err(e) => return Err(at_sign_in(e)),
+        };
         signing_in.store(false, std::sync::atomic::Ordering::Relaxed);
+        let_in();
         let caps = match Self::caps_from_reply(&login_reply) {
             Some(caps) => caps,
             None => w.capabilities().await?,
@@ -984,6 +1059,20 @@ impl Wire {
         Ok((generation.ok_or_else(|| Error::Provider(crate::reply_problem("IMAP EXAMINE", "UIDVALIDITY")))?,
             exists.ok_or_else(|| Error::Provider(crate::reply_problem("IMAP EXAMINE", "EXISTS")))?, modseq))
     }
+    /// EXAMINE, and where the folder stands: its numbering, the next UID it gives, its MODSEQ.
+    pub async fn examine_stand(&mut self, name: &str) -> Result<crate::Stand> {
+        let r = self.command(CommandBody::examine(name.to_owned()).map_err(|_| Error::Protocol)?).await?;
+        let mut stand = crate::Stand { generation: 0, next: None, modseq: None };
+        for c in &r.codes {
+            match c {
+                Code::UidValidity(u) => stand.generation = u.get(),
+                Code::UidNext(n) => stand.next = Some(n.get()),
+                Code::HighestModSeq(m) => stand.modseq = Some(m.get()),
+                _ => {}
+            }
+        }
+        Ok(stand)
+    }
     /// STATUS UNSEEN is a count; EXAMINE's UNSEEN code is the first unread position.
     pub async fn unseen_count(&mut self, name: &str) -> Result<Option<u32>> {
         use imap_next::imap_types::status::{StatusDataItem, StatusDataItemName};
@@ -1033,7 +1122,11 @@ impl Wire {
         if qresync {
             caps.push(CapabilityEnable::try_from("QRESYNC").map_err(|_| Error::Protocol)?);
         }
-        let r = self.command(CommandBody::Enable { capabilities: Vec1::try_from(caps).map_err(|_| Error::Protocol)? }).await?;
+        let r = match self.command(CommandBody::Enable { capabilities: Vec1::try_from(caps).map_err(|_| Error::Protocol)? }).await {
+            // Said it could and won't: the mail is read without it.
+            Err(Error::Refused) => return Ok(false),
+            r => r?,
+        };
         Ok(qresync && r.data.iter().any(|d| matches!(d, Data::Enabled { capabilities } if capabilities.iter().any(|c| c.to_string().eq_ignore_ascii_case("QRESYNC")))))
     }
     pub async fn query(&mut self, input: &str) -> Result<Reply> {
@@ -1217,6 +1310,7 @@ impl Wire {
     }
     async fn run_command(&mut self, body: Option<CommandBody<'static>>, mode: QueryMode, extension: Option<Vec<u8>>) -> Result<Reply> {
         let gmail = extension.is_some();
+        let gmail_host = self.gmail;
         let inventory = matches!(mode, QueryMode::Inventory);
         let message_id_search = matches!(mode, QueryMode::MessageId);
         // Apply unified UID SEARCH accumulation, ESEARCH/SEARCH recovery, and empty-result
@@ -1229,6 +1323,8 @@ impl Wire {
             self.reply_items == 128 && matches!(body, Some(CommandBody::Fetch { uid: true, .. }));
         let sync = crate::INVENTORY_READ.try_with(Clone::clone).ok();
         let download = sync.as_ref().and_then(Option::as_ref);
+        self.refusal = None;
+        let mut refusal = None;
         if let Some(d) = download { d.wait(0).await; }
         if let Some(body) = body {
             self.client.enqueue_command(Command::new("G", body).map_err(|_| Error::Protocol)?);
@@ -1315,7 +1411,7 @@ impl Wire {
                 };
                 match ev {
                     Event::StatusReceived { status: Status::Bye(b) } => {
-                        return Err(if sync.is_some() || throttle(b.code.as_ref(), b.text.inner()) {
+                        return Err(if gmail_host && sync.is_some() || throttle(b.code.as_ref(), b.text.inner()) {
                             slow_down()
                         } else {
                             Error::Offline
@@ -1375,7 +1471,7 @@ impl Wire {
                     Event::CommandRejected { .. } if message_id_search => return Err(search_failure("literal")),
                     Event::CommandRejected { status, .. } => match status {
                         Status::Bye(b) => {
-                            return Err(if sync.is_some() || throttle(b.code.as_ref(), b.text.inner()) {
+                            return Err(if gmail_host && sync.is_some() || throttle(b.code.as_ref(), b.text.inner()) {
                                 slow_down()
                             } else {
                                 Error::Offline
@@ -1387,13 +1483,31 @@ impl Wire {
                         Status::Untagged(b) if unavailable(b.code.as_ref(), b.text.inner()) => return Err(server_unavailable()),
                         _ => return Err(Error::Refused),
                     },
-                    Event::StatusReceived { status: Status::Tagged(t) } if t.tag.inner() == "G" => return Err(Error::Refused),
+                    // Exchange takes the sign-in and then refuses everything: IMAP is off for this
+                    // mailbox (the default for new Outlook.com accounts).
+                    Event::StatusReceived { status: Status::Tagged(t) } if t.tag.inner() == "G" && t.body.text.inner().to_ascii_lowercase().contains("authenticated but not connected") => {
+                        return Err(Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Permission, "msImapRefused")));
+                    }
+                    // The mailbox is full (a copy, a move, a draft): asking again won't help.
+                    Event::StatusReceived { status: Status::Tagged(t) } if t.tag.inner() == "G" && t.body.kind == StatusKind::No && mailbox_full(t.body.code.as_ref(), t.body.text.inner()) => {
+                        return Err(Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Refused, "mailboxFull")));
+                    }
+                    Event::StatusReceived { status: Status::Tagged(t) } if t.tag.inner() == "G" => {
+                        let word = match t.body.code.as_ref() {
+                            Some(Code::Alert) => "ALERT".into(),
+                            code => code_word(code).map(|w| String::from_utf8_lossy(w).into_owned()).unwrap_or_default(),
+                        };
+                        refusal = Some((word, t.body.text.inner().to_owned()));
+                        return Err(Error::Refused);
+                    }
                     Event::CommandSent { .. } => (),
                     _ => return Err(Error::Protocol),
                 }
             }
         };
-        if download.is_some() { work.await } else { timeout(Duration::from_secs(30), work).await.map_err(|_| Error::Offline)? }
+        let done = if download.is_some() { work.await } else { timeout(Duration::from_secs(30), work).await.map_err(|_| Error::Offline)? };
+        self.refusal = refusal;
+        done
     }
 }
 
@@ -1590,6 +1704,8 @@ mod gmail_tests {
                 client: Client::new(options(true, false)),
                 reply_items: 100_000,
                 _slot: None,
+                refusal: None,
+                gmail: false,
             };
 
             assert_eq!(w.inventory("UID SEARCH UID 144350").await?.uids()?, Vec::<u32>::new());
@@ -1609,6 +1725,73 @@ mod gmail_tests {
                 Err(Error::Offline)
             ));
 
+            server.await??;
+            Ok(())
+        })
+    }
+
+    /// Each line as the provider's server says it; what is kept is only the reason.
+    #[test]
+    fn a_refused_password_keeps_the_reason_the_server_gave() {
+        let why = |host: &str, code: &str, text: &str| match sign_in_refusal(host, code, text) {
+            Error::Provider(p) if p.needs_person() => p.reason,
+            Error::Authorization => "password",
+            other => panic!("{other:?}"),
+        };
+        for (host, code, text, reason) in [
+            ("imap.gmail.com", "AUTHENTICATIONFAILED", "Invalid credentials (Failure)", "password"),
+            ("imap.gmail.com", "ALERT", "Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)", "appPasswordRequired"),
+            ("imap.gmail.com", "ALERT", "Please log in via your web browser: https://support.google.com/mail/accounts/answer/78754 (Failure)", "webSignInRequired"),
+            ("imap.gmail.com", "WEBALERT", "Web login required.", "webSignInRequired"),
+            ("imap.gmail.com", "ALERT", "Your account is not enabled for IMAP use. Please visit your Gmail settings page and enable your account for IMAP access. (Failure)", "imapOff"),
+            ("imap.gmail.com", "ALERT", "IMAP access is disabled for your domain. Please contact your domain administrator for questions about this feature. (Failure)", "imapOff"),
+            ("outlook.office365.com", "", "LOGIN failed.", "passwordsBlocked"),
+            ("imap-mail.outlook.com", "", "LOGIN failed.", "passwordsBlocked"),
+            ("mail.school.example", "", "Basic authentication is disabled.", "passwordsBlocked"),
+            ("imap.gmail.com", "ALERT", "IMAP access is not allowed for this account. (Failure)", "imapOff"),
+            ("127.0.0.1", "", "no such user", "password"),
+            ("mail.example.org", "", "Account is temporarily locked.", "accountLocked"),
+            ("mail.example.org", "AUTHENTICATIONFAILED", "Too many failed login attempts.", "accountLocked"),
+            ("imap.mail.me.com", "AUTHENTICATIONFAILED", "Authentication Failed", "password"),
+            ("mail.example.org", "AUTHENTICATIONFAILED", "Authentication failed.", "password"),
+            ("notoutlook.com", "", "LOGIN failed.", "password"),
+        ] {
+            assert_eq!(why(host, code, text), reason, "{host}: {text}");
+        }
+    }
+
+    /// The same through a connection: LOGIN's own reply is what is read.
+    #[test]
+    fn a_login_refused_for_an_app_password_says_so() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+            let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])?.self_signed(&key)?;
+            let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(vec![CertificateDer::from(cert.der().to_vec())], rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der())?)?;
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await?;
+                let mut r = BufReader::new(acceptor.accept(socket).await?);
+                r.get_mut().write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n").await?;
+                let mut line = String::new();
+                r.read_line(&mut line).await?;
+                assert!(line.starts_with("G LOGIN"), "got: {line}");
+                r.get_mut().write_all(b"G NO [ALERT] Application-specific password required: https://support.example/185833 (Failure)\r\n").await?;
+                r.get_mut().flush().await?;
+                // Held open until the client is done with it.
+                let _closed = r.read_line(&mut line).await;
+                Ok::<_, std::io::Error>(())
+            });
+            let cfg = Config { name: "t".into(), host: "127.0.0.1".into(), port: addr.port(), tls: crate::Tls::Implicit, user: "bea@mail.test".into(), test_ca: None, fixture: false, xoauth2: false, writes: false, at: vec![] };
+            let got = Wire::connect(&cfg, "usual-password", false).await.err();
+            assert!(matches!(&got, Some(Error::Provider(p)) if p.reason == "appPasswordRequired"), "got: {got:?}");
             server.await??;
             Ok(())
         })

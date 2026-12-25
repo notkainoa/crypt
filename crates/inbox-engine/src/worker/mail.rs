@@ -117,10 +117,10 @@ async fn perform(
     epoch: u64,
     send: mpsc::Sender<Push>,
 ) -> Result<Settlement> {
-    if j.state == "uncertain" && j.verb == "move" {
-        let Some(w) = &j.witness else {
-            return Ok(Settlement::new("conflict"));
-        };
+    // A move's witness is kept before the move is sent. Without one it never was (the connection failed
+    // first), and it is made now like a new one: called changed elsewhere, what the person did was lost.
+    let tried = j.state == "uncertain" && !(j.verb == "move" && j.witness.is_none());
+    if tried && j.verb == "move" && let Some(w) = &j.witness {
         match src.locate_move(&j.entry, &j.dest, w).await? {
             s::MoveLocation::Destination(k) => {
                 return Ok(Settlement {
@@ -134,7 +134,7 @@ async fn perform(
     }
     let Some(base) = inspect(src, &j.entry).await? else {
         return Ok(Settlement::new(
-            if j.verb == "move" && j.state == "uncertain" {
+            if j.verb == "move" && tried {
                 "conflict"
             } else {
                 "gone"
@@ -156,7 +156,7 @@ async fn perform(
         }
     }
     if needs.is_empty() {
-        return Ok(Settlement::new(if j.state == "uncertain" {
+        return Ok(Settlement::new(if tried {
             "applied"
         } else {
             "satisfied"
@@ -165,10 +165,12 @@ async fn perform(
     if j.state == "uncertain" && j.undo_requested && needs.len() == intent.len() {
         return Ok(Settlement::new("canceled"));
     }
-    if j.inverse.is_some() && needs.len() != intent.len() {
+    // (Half as asked already is somebody else's doing, but where this undo had begun: Gmail by IMAP puts
+    // labels on and takes them off in two steps. The rest of it is done now.)
+    if j.inverse.is_some() && !tried && needs.len() != intent.len() {
         return Ok(Settlement::new("conflict"));
     }
-    let fields = if j.state == "uncertain" {
+    let fields = if tried {
         &j.patches
     } else {
         &needs
@@ -242,7 +244,20 @@ async fn perform(
     Err(Fault::Invalid)
 }
 
+/// Beside the mailbox once its folders have been compared whole.
+const COMPARED: &str = "folders-compared-1";
 impl Worker {
+    /// The build of Dec 24 could lose sight of a mail whose move lost its answer (finish_in in
+    /// store/outbox.rs), and no later round noticed. One whole look at each folder brings it back.
+    pub(super) fn compare_folders_once(&self) {
+        let done = self.dir.join(COMPARED);
+        if !self.auto || done.exists() {
+            return;
+        }
+        if crate::log::ok_or_note("folders not marked to be compared", self.store.compare_folders_whole()).is_some() {
+            crate::log::ok_or_note("folders compared again at the next start", std::fs::write(&done, b"1"));
+        }
+    }
     pub(super) fn require_mail_writes(&self, a: &str) -> Result<()> {
         let r = self.store.write_rights(a)?;
         if r.upgrade {
@@ -326,6 +341,11 @@ impl Worker {
         if self.path == NetworkPath::Offline {
             return Ok(());
         }
+        // A look between two changes changes nothing, and a server that is slow to answer it would
+        // keep a mail waiting whose time has come.
+        if self.accounts.get(a).is_some_and(|w| w.between.is_some() && w.sends.ready()) && self.store.next_hold(a)?.is_some_and(|due| due <= submission::now()) {
+            self.drop_head(a);
+        }
         // Never interrupt a claimed writer. A normal scan can resume from committed cursors.
         let w = self.accounts.get_mut(a).ok_or(Fault::Invalid)?;
         if w.writing {
@@ -341,8 +361,15 @@ impl Worker {
         self.cancel_spec(a);
         if (self.auto || req.is_some())
             && let Err(f) = self.start_sync(a, req, limit) {
+                let poll = self.poll;
                 if let Some(w) = self.accounts.get_mut(a) {
                     w.request = req;
+                    // The other accounts have every place just now: in a moment, not a failure.
+                    if f == Fault::Full && req.is_none() {
+                        w.sends.pause(poll.min(Duration::from_secs(1)));
+                        w.due = Instant::now();
+                        return Ok(());
+                    }
                 }
                 self.sync_end(a, Err(f));
             }
@@ -431,14 +458,105 @@ impl Worker {
         let Some(w) = self.accounts.get_mut(a) else { crate::log::note("account removed while its job ran", "finish"); return; };
         w.writing = false;
         w.job = None;
-        if let Err(f) = result {
-            self.sync_end(a, Err(f));
-            return;
+        w.after_change = true;
+        match result {
+            Ok(()) => {
+                w.changes.clear();
+                w.batch_max = w.batch_max.saturating_mul(4).min(batch::MOST);
+            }
+            // It goes again in its own time; the mail is looked at meanwhile.
+            Err(f) if self.auto && !outgoing::of_the_account(&f) => w.changes.failed(self.poll, f),
+            Err(f) => {
+                self.sync_end(a, Err(f));
+                return;
+            }
         }
         let req = w.request;
         let limit = w.limit;
         if let Err(f) = self.start_sync(a, req, limit) {
             self.sync_end(a, Err(f))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    /// One mail on a server that puts labels on and takes them off in two steps, as Gmail does by IMAP.
+    struct Labels(Mutex<BTreeSet<String>>);
+    impl Source for Labels {
+        fn discover(&self) -> s::Call<'_, s::Discovery> {
+            Box::pin(async { Err(s::SourceError::Unsupported) })
+        }
+        fn pull(&self, _: s::PullRequest) -> s::Call<'_, s::ChangePage> {
+            Box::pin(async { Err(s::SourceError::Unsupported) })
+        }
+        fn hydrate<'a>(&'a self, _: s::PartRequest, _: &'a mut dyn s::PartSink) -> s::Call<'a, s::PartReceipt> {
+            Box::pin(async { Err(s::SourceError::Unsupported) })
+        }
+        fn apply(&self, op: s::BoundOperation) -> s::Call<'_, s::ApplyReport> {
+            Box::pin(async move {
+                let mut on = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                for m in &op.memberships {
+                    if m.desired { on.insert(m.collection.clone()); } else { on.remove(&m.collection); }
+                }
+                Ok(s::ApplyReport { targets: op.targets.into_iter().map(|t| s::TargetResult { key: t.key, outcome: s::Outcome::Changed, replacement: None }).collect() })
+            })
+        }
+        fn probe(&self, _: s::ProbeRequest) -> s::Call<'_, s::Evidence> {
+            Box::pin(async {
+                let collections = self.0.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
+                Ok(s::Evidence::Present(vec![s::Change::Placements { entry: "g:gm:1".into(), collections, unread: false, starred: false }]))
+            })
+        }
+    }
+    /// How the undo of a delete ends that finds the mail under these labels, and where the mail is then.
+    fn undo(state: &str, labels: &[&str]) -> (&'static str, Vec<String>) {
+        let job = Job {
+            id: 2,
+            op: 2,
+            a: "g".into(),
+            entry: "g:gm:1".into(),
+            thread: "t".into(),
+            verb: "labels".into(),
+            dest: String::new(),
+            state: state.into(),
+            inverse: Some(1),
+            patches: vec![("box:inbox".into(), false, true), ("box:trash".into(), true, false)],
+            witness: None,
+            undo_requested: false,
+            reason: None,
+            detail: None,
+        };
+        let server = Labels(Mutex::new(labels.iter().map(|l| (*l).to_owned()).collect()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let ended = runtime.block_on(async {
+            let (send, mut heard) = mpsc::channel(4);
+            let owner = tokio::spawn(async move {
+                while let Some(p) = heard.recv().await {
+                    if let Push::Claim { ack, .. } = p {
+                        let _taken = ack.send(Ok(true));
+                    }
+                }
+            });
+            let ended = perform(&server, &job, 1, send).await.expect("settled").state;
+            owner.abort();
+            ended
+        });
+        (ended, server.0.into_inner().unwrap_or_else(|p| p.into_inner()).into_iter().collect())
+    }
+
+    /// The connection went after Inbox was put back on and before Trash came off: the rest is done at
+    /// the next try. It was taken for a change made elsewhere, and the mail stayed in the Trash, which
+    /// Gmail empties.
+    #[test]
+    fn an_undo_cut_short_is_finished() {
+        assert_eq!(undo("uncertain", &["inbox", "trash"]), ("applied", vec!["inbox".to_owned()]));
+        assert_eq!(undo("uncertain", &["trash"]), ("applied", vec!["inbox".to_owned()]));
+        // Not begun yet, and half as it was already: somebody else's doing, and left alone.
+        assert_eq!(undo("queued", &["inbox", "trash"]).0, "conflict");
     }
 }

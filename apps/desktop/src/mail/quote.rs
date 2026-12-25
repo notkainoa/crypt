@@ -524,8 +524,9 @@ pub fn has_image_placeholder(s: &str) -> bool {
             let tail = &s[i..];
             let head = &tail[..tail.floor_char_boundary(tail.len().min(8))];
             let low = head.to_ascii_lowercase();
+            let window = &tail[1..tail.floor_char_boundary(tail.len().min(222))];
             if (low.starts_with("[image:") || low.starts_with("[image]") || low.starts_with("[cid:"))
-                && tail[1..].find(']').is_some_and(|c| c <= 220 && !tail[1..1 + c].contains(['\n', '\r', '[']))
+                && window.find(']').is_some_and(|c| c <= 220 && !window[..c].contains(['\n', '\r', '[']))
             {
                 return true;
             }
@@ -546,7 +547,8 @@ pub fn split_image_placeholders(s: &str) -> Vec<TextSegment<'_>> {
             let tail = &s[i..];
             let head = &tail[..tail.floor_char_boundary(tail.len().min(8))];
             let low = head.to_ascii_lowercase();
-            let matched = if let Some(close) = tail[1..].find(']').map(|c| c + 1)
+            let window = &tail[1..tail.floor_char_boundary(tail.len().min(222))];
+            let matched = if let Some(close) = window.find(']').map(|c| c + 1)
                 && close <= 220
                 && !tail[1..close].contains(['\n', '\r', '['])
             {
@@ -830,19 +832,31 @@ pub fn split(text: &str) -> Split {
     let own_end = trailer_at(&ls).unwrap_or(n);
     let authored_before = |at: usize| ls[..at].iter().any(|l| !l.blank() && l.level == 0);
 
+    // Precompute suffix indices over 0..own_end so checking each attribution is O(1) instead of
+    // rescanning the remainder of the message.
+    let mut first_quoted = vec![own_end; own_end + 1];
+    for idx in (0..own_end).rev() {
+        first_quoted[idx] = if ls[idx].level > 0 { idx } else { first_quoted[idx + 1] };
+    }
+    let last_non_blank = (0..own_end).rev().find(|&idx| !ls[idx].blank());
+    let last_answer = (1..own_end).rev().find(|&idx| {
+        ls[idx].level == 0 && ls[idx].text.chars().any(char::is_alphanumeric) && ls[idx - 1].blank()
+    });
+
     // The quoted history: the earliest of an attribution over the rest, an Outlook header, and
     // a trailing run of quoted lines.
     let mut history: Option<usize> = None;
     let mut i = 0;
     while i < n && history.is_none() {
         if let Some(span) = attribution(&ls, i) {
-            let after = &ls[i + span..own_end.max(i + span)];
-            let quoted = after.iter().any(|l| l.level > 0);
+            let start = i + span;
+            let has_content = last_non_blank.is_some_and(|nb| nb >= start);
             // The person's own text set between the quoted lines (an answer under each
             // question) keeps the quote in place.
             // (A rule like "---" between quoted lines isn't anyone's text.)
-            let interleaved = quoted && after.iter().enumerate().any(|(k, l)| l.level == 0 && l.text.chars().any(char::is_alphanumeric) && (k == 0 || after[k - 1].blank()) && after[..k].iter().any(|x| x.level > 0));
-            if after.iter().any(|l| !l.blank()) && !interleaved {
+            let first_q = if start < own_end { first_quoted[start] } else { own_end };
+            let interleaved = first_q < own_end && last_answer.is_some_and(|a| a > first_q);
+            if has_content && !interleaved {
                 history = Some(i);
             }
         } else if let Some(at) = outlook(&ls, i) {
@@ -960,7 +974,7 @@ pub fn trim_html(html: &[u8], split: Option<&Split>) -> Option<Vec<u8>> {
         }
     }
     cut = climb(&lower, cut);
-    cut = attribution_start(s, &lower, cut);
+    cut = attribution_start(s, &lower, &line_tags(&lower), cut);
     // The text says there's no quoted history (a forward is the message itself): nothing goes.
     if split.is_some_and(|sp| !sp.history() || sp.own.chars().count() < 2) {
         return None;
@@ -1092,16 +1106,35 @@ fn quote_mark(lower: &str) -> Option<(usize, bool)> {
         consider(start, true);
     }
     // Outlook for Windows and Mac: everything after a box with a top rule in its colours.
+    let lb = lower.as_bytes();
     for colour in ["#e1e1e1", "#b5c4df"] {
         let mut from = 0;
+        let mut scanned = 0;
+        let mut last_lt: Option<usize> = None;
+        let mut last_gt: Option<usize> = None;
+        let mut checked_div: Option<(usize, usize)> = None;
         while let Some(at) = lower[from..].find(colour).map(|i| from + i) {
-            if let Some(start) = lower[..at].rfind('<')
+            while scanned < at {
+                match lb[scanned] {
+                    b'<' => last_lt = Some(scanned),
+                    b'>' => last_gt = Some(scanned),
+                    _ => {}
+                }
+                scanned += 1;
+            }
+            if let Some(start) = last_lt
+                && last_gt.is_none_or(|g| g < start)
                 && lower[start..at].starts_with("<div")
-                && lower[start..at].contains("border-top")
-                && !lower[start..at].contains('>')
             {
-                consider(start, true);
-                break;
+                let scan_from = match checked_div {
+                    Some((div_start, prev_at)) if div_start == start => lower.floor_char_boundary(prev_at.saturating_sub(10)).max(start),
+                    _ => start,
+                };
+                if lower[scan_from..at].contains("border-top") {
+                    consider(start, true);
+                    break;
+                }
+                checked_div = Some((start, at));
             }
             from = at + colour.len();
         }
@@ -1120,11 +1153,18 @@ fn quote_mark(lower: &str) -> Option<(usize, bool)> {
 /// quotation (or a forward's), not their history.
 fn bare_quote(s: &str, lower: &str) -> Option<(usize, bool)> {
     let mut from = 0;
+    let mut tags = None;
+    let mut tries = 0;
     while let Some(at) = lower[from..].find("<blockquote").map(|i| from + i) {
         // Only a blockquote with an attribution just above it: "wrote" in the few bytes before.
         let near = lower.floor_char_boundary(at.saturating_sub(1000));
         if lower[near..at].contains("wrote") {
-            let above = attribution_start(s, lower, at);
+            // A message where a thousand of them aren't one has none.
+            tries += 1;
+            if tries > 1000 {
+                return None;
+            }
+            let above = attribution_start(s, lower, tags.get_or_insert_with(|| line_tags(lower)), at);
             if above < at && wrote(visible_text(&s[above..at]).trim().trim_end_matches(['-', ' ']).trim()) {
                 return Some((at, false));
             }
@@ -1166,16 +1206,24 @@ fn climb(lower: &str, mut cut: usize) -> usize {
     }
 }
 
+/// Where each element that begins a line or a piece of one starts, in order: listed once, so
+/// looking up from every quote of a long message doesn't read it again from each.
+fn line_tags(lower: &str) -> Vec<usize> {
+    lower.match_indices('<').map(|(i, _)| i).filter(|&i| ["<div", "<p", "<br", "<span", "<tr"].iter().any(|t| lower[i..].starts_with(t))).collect()
+}
+
 /// The attribution just above the cut, if there is one: a line "On Tue, …, Robin wrote:" ("---- On
 /// … wrote ---"), or a header block a mail program writes over its quote with no mark ("From:"
 /// through "Subject:", perhaps under "Replying to …"): the cut moves up to its start.
-fn attribution_start(s: &str, lower: &str, cut: usize) -> usize {
-    let before = &lower[..cut];
+fn attribution_start(s: &str, lower: &str, tags: &[usize], cut: usize) -> usize {
     let mut at = cut;
     let mut best = cut;
     let (mut from, mut subject) = (false, false);
-    for _ in 0..12 {
-        let Some(b) = ["<div", "<p", "<br", "<span", "<tr"].iter().filter_map(|t| before[..at].rfind(t)).max() else { break };
+    for &b in tags[..tags.partition_point(|&b| b < cut)].iter().rev().take(12) {
+        // Longer than any line over a quote, markup and all: it isn't one.
+        if at - b > 16 * 1024 {
+            break;
+        }
         let text = visible_text(&s[b..at]);
         at = b;
         let t = text.trim().trim_end_matches(['-', ' ']).trim();
@@ -1234,13 +1282,14 @@ fn element_end(lower: &str, start: usize) -> Option<usize> {
 /// HTML without the empty lines and spaces it ends with (the breaks a mail program leaves
 /// before its quote), so nothing blank sits between the text and what folds.
 fn trim_end(html: &str) -> &str {
-    let mut s = html;
+    let lower_full = html.to_ascii_lowercase();
+    let mut end = html.len();
     loop {
-        let before = s.len();
-        s = s.trim_end();
-        let lower = s.to_ascii_lowercase();
+        let before = end;
+        end = html[..end].trim_end().len();
+        let lower = &lower_full[..end];
         if lower.ends_with("&nbsp;") {
-            s = &s[..s.len() - 6];
+            end -= 6;
         } else if lower.ends_with('>')
             && let Some(open) = lower.rfind('<')
         {
@@ -1249,23 +1298,23 @@ fn trim_end(html: &str) -> &str {
             let closing = tag.starts_with("</");
             // A break, or an opening tag nothing follows.
             if name == "br" || (!closing && matches!(name.as_str(), "div" | "p" | "span" | "font" | "b" | "i")) {
-                s = &s[..open];
+                end = open;
             } else if closing && matches!(name.as_str(), "div" | "p" | "span" | "font") {
                 // An element with nothing in it: its opening tag right before.
                 let inner = &lower[..open];
                 match inner.rfind('<') {
-                    Some(o) if inner[o..].starts_with(&format!("<{name}")) && inner[o..].ends_with('>') => s = &s[..o],
+                    Some(o) if inner[o..].starts_with(&format!("<{name}")) && inner[o..].ends_with('>') => end = o,
                     _ => break,
                 }
             } else {
                 break;
             }
         }
-        if s.len() == before {
+        if end == before {
             break;
         }
     }
-    s
+    &html[..end]
 }
 
 /// The text of some HTML, roughly: tags, styles, scripts and entities gone.
@@ -1308,19 +1357,39 @@ impl Known {
 fn norm(line: &str) -> String {
     let mut s = String::with_capacity(line.len());
     let mut rest = line;
+    let mut no_gt = false;
+    let mut no_rb = false;
     while let Some(i) = rest.find(['<', '[']) {
         s.push_str(&rest[..i]);
         let tail = &rest[i..];
         let lower = tail[..tail.floor_char_boundary(8)].to_ascii_lowercase();
-        let close = if tail.starts_with('<') { '>' } else { ']' };
-        let close_at = tail.find(close);
+        let is_angle = tail.starts_with('<');
+        let close_at = if is_angle {
+            if no_gt {
+                None
+            } else {
+                let found = tail.find('>');
+                if found.is_none() {
+                    no_gt = true;
+                }
+                found
+            }
+        } else if no_rb {
+            None
+        } else {
+            let found = tail.find(']');
+            if found.is_none() {
+                no_rb = true;
+            }
+            found
+        };
         let inside = close_at.map_or("", |e| &tail[1..e]);
         let address = lower.starts_with("<mailto:")
             || lower.starts_with("<http")
             || lower.starts_with("<tel:")
             || lower.starts_with("<sip:")
             || lower.starts_with("[cid:")
-            || (tail.starts_with('<') && inside.contains('%'));
+            || (is_angle && inside.contains('%'));
         if address && let Some(e) = close_at {
             rest = &tail[e + 1..];
         } else {
@@ -1458,17 +1527,23 @@ fn lines_known<'a>(lines: impl Iterator<Item = &'a str>, known: &Known) -> bool 
 
 /// An HTML fragment's visible text, a line per block (paragraphs, divisions, breaks, rows).
 fn visible_lines(html: &str) -> Vec<String> {
+    const SKIP: [(&str, &str); 4] = [("<style", "</style"), ("<script", "</script"), ("<head", "</head"), ("<title", "</title")];
     let lower = html.to_ascii_lowercase();
     let mut out = String::new();
+    let mut missing_close = [false; 4];
     let mut i = 0;
     while i < html.len() {
         let rest = &lower[i..];
         if rest.starts_with('<') {
-            for skip in ["<style", "<script", "<head", "<title"] {
-                if rest.starts_with(skip)
-                    && let Some(e) = rest.find(&format!("</{}", &skip[1..]))
-                {
-                    i += e;
+            for (idx, &(open, close)) in SKIP.iter().enumerate() {
+                if rest.starts_with(open) {
+                    if !missing_close[idx] {
+                        if let Some(e) = rest.find(close) {
+                            i += e;
+                        } else {
+                            missing_close[idx] = true;
+                        }
+                    }
                     break;
                 }
             }
@@ -1500,17 +1575,23 @@ pub fn html_text_lines(html: &[u8]) -> String {
 }
 
 fn visible_text(html: &str) -> String {
+    const SKIP: [(&str, &str); 4] = [("<style", "</style"), ("<script", "</script"), ("<head", "</head"), ("<title", "</title")];
     let lower = html.to_ascii_lowercase();
     let mut out = String::new();
+    let mut missing_close = [false; 4];
     let mut i = 0;
     while i < html.len() {
         let rest = &lower[i..];
         if rest.starts_with('<') {
-            for skip in ["<style", "<script", "<head", "<title"] {
-                if rest.starts_with(skip)
-                    && let Some(e) = rest.find(&format!("</{}", &skip[1..]))
-                {
-                    i += e;
+            for (idx, &(open, close)) in SKIP.iter().enumerate() {
+                if rest.starts_with(open) {
+                    if !missing_close[idx] {
+                        if let Some(e) = rest.find(close) {
+                            i += e;
+                        } else {
+                            missing_close[idx] = true;
+                        }
+                    }
                     break;
                 }
             }
@@ -1574,41 +1655,54 @@ pub fn literal_strikes<'a>(html: &'a [u8], text: Option<&str>) -> std::borrow::C
     if !has_strike_tag(html) {
         return std::borrow::Cow::Borrowed(html);
     }
+    const NAMES: [&str; 3] = ["s", "strike", "del"];
     let lower = html.to_ascii_lowercase();
-    let written = |name: &str| text.is_some_and(|t| t.to_ascii_lowercase().contains(&format!("<{name}>")));
-    // (offset of '<', end of the tag, name, is opener) for each strike tag, in order.
-    let mut tags: Vec<(usize, usize, &'static str, bool)> = Vec::new();
-    for name in ["s", "strike", "del"] {
+    let text_lower = text.map(str::to_ascii_lowercase);
+    let written = [
+        text_lower.as_deref().is_some_and(|t| t.contains("<s>")),
+        text_lower.as_deref().is_some_and(|t| t.contains("<strike>")),
+        text_lower.as_deref().is_some_and(|t| t.contains("<del>")),
+    ];
+    // (offset of '<', end of the tag, tag index into NAMES, is opener) for each strike tag, in order.
+    let mut tags: Vec<(usize, usize, usize, bool)> = Vec::new();
+    for (idx, name) in NAMES.iter().enumerate() {
         for (pat, opener) in [(format!("<{name}"), true), (format!("</{name}"), false)] {
             let mut at = 0;
+            let mut no_gt = false;
             while let Some(i) = find(&lower[at..], pat.as_bytes()).map(|i| at + i) {
                 let after = lower.get(i + pat.len()).copied();
                 if matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
-                    let end = find(&lower[i..], b">").map_or(lower.len(), |e| i + e + 1);
-                    tags.push((i, end, name, opener));
+                    let end = if no_gt {
+                        lower.len()
+                    } else if let Some(e) = find(&lower[i..], b">") {
+                        i + e + 1
+                    } else {
+                        no_gt = true;
+                        lower.len()
+                    };
+                    tags.push((i, end, idx, opener));
                 }
                 at = i + pat.len();
             }
         }
     }
     tags.sort();
-    let mut open: Vec<(usize, usize, &str)> = Vec::new();
+    let mut open: [Vec<(usize, usize)>; 3] = Default::default();
     let mut literal: Vec<(usize, usize)> = Vec::new();
     let mut drop: Vec<(usize, usize)> = Vec::new();
-    for (i, end, name, opener) in tags {
+    for (i, end, idx, opener) in tags {
         if opener {
-            open.push((i, end, name));
-        } else if let Some(p) = open.iter().rposition(|(_, _, n)| *n == name) {
-            let (oi, oend, _) = open.remove(p);
+            open[idx].push((i, end));
+        } else if let Some((oi, oend)) = open[idx].pop() {
             // A bare opener the text part writes out: the sender's text.
-            if oend - oi == name.len() + 2 && written(name) {
+            if oend - oi == NAMES[idx].len() + 2 && written[idx] {
                 literal.push((oi, oend));
                 drop.push((i, end));
             }
         }
     }
-    for (i, end, _) in open {
-        literal.push((i, end));
+    for stack in open {
+        literal.extend(stack);
     }
     if literal.is_empty() {
         return std::borrow::Cow::Borrowed(html);
@@ -1639,4 +1733,200 @@ pub fn literal_strikes<'a>(html: &'a [u8], text: Option<&str>) -> std::borrow::C
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn run_within<F>(name: &str, limit: Duration, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            f();
+            let _ = tx.send(t0.elapsed());
+        });
+        match rx.recv_timeout(limit) {
+            Ok(elapsed) => eprintln!("quote probe {name}: {:.3}s", elapsed.as_secs_f64()),
+            Err(_) => panic!("quote probe {name} hung past {:.1}s", limit.as_secs_f64()),
+        }
+    }
+
+    #[test]
+    fn trim_html_many_trailing_br_does_not_hang() {
+        run_within("trim_html 50k trailing <br>", Duration::from_secs(4), || {
+            let html = format!(
+                "<p>Hello friend</p>{}<div class=\"gmail_quote\"><blockquote>Old text here</blockquote></div>",
+                "<br>".repeat(50_000)
+            );
+            let out = trim_html(html.as_bytes(), None);
+            assert!(out.is_some());
+        });
+    }
+
+    #[test]
+    fn split_many_blank_paragraphs_before_quote_does_not_hang() {
+        run_within("split 25k blank paragraphs before quote", Duration::from_secs(4), || {
+            let mut text = String::from("Hi there\n\n");
+            for _ in 0..40 {
+                text.push_str("On 1 Jan 2026 Alice <a@example.com> wrote:\n");
+            }
+            for _ in 0..10_000 {
+                text.push_str("\nreply line\n");
+            }
+            text.push_str("> quoted line\n\nfinal answer\n");
+            let sp = split(&text);
+            assert!(!sp.shown.is_empty());
+        });
+    }
+
+    #[test]
+    fn bare_quote_many_blockquotes_after_wrote_does_not_hang() {
+        run_within("bare_quote 20k wrote<blockquote>", Duration::from_secs(4), || {
+            let html = format!("<p>Hello world</p>{}", "wrote<blockquote>".repeat(20_000));
+            let _ = trim_html(html.as_bytes(), None);
+        });
+    }
+
+    #[test]
+    fn visible_text_many_unclosed_style_tags_does_not_hang() {
+        run_within("visible_lines 100k unclosed <style>", Duration::from_secs(4), || {
+            let html = "<style>".repeat(100_000);
+            let _ = html_text_lines(html.as_bytes());
+        });
+    }
+
+    #[test]
+    fn image_placeholders_many_unclosed_markers_does_not_hang() {
+        run_within("image placeholders 200k unclosed [image:", Duration::from_secs(4), || {
+            let text = "[image:".repeat(200_000);
+            assert!(!has_image_placeholder(&text));
+            let segs = split_image_placeholders(&text);
+            assert_eq!(segs.len(), 1);
+        });
+    }
+
+    #[test]
+    fn literal_strikes_many_pairs_with_large_text_does_not_hang() {
+        run_within("literal_strikes 20k <s></s> with 200KB text", Duration::from_secs(4), || {
+            let html = format!("<p>{}</p>", "<s>x</s>".repeat(20_000));
+            let text = "hello world ".repeat(20_000);
+            let _ = literal_strikes(html.as_bytes(), Some(&text));
+        });
+    }
+
+    #[test]
+    fn literal_strikes_many_unclosed_tags_does_not_hang() {
+        run_within("literal_strikes 50k unclosed <s ", Duration::from_secs(4), || {
+            let html = "<s ".repeat(50_000);
+            let _ = literal_strikes(html.as_bytes(), None);
+        });
+    }
+
+    #[test]
+    fn known_norm_many_unclosed_angle_brackets_does_not_hang() {
+        run_within("Known::new 400k '<'", Duration::from_secs(4), || {
+            let text = "<".repeat(400_000);
+            let _ = Known::new(&text);
+        });
+    }
+
+    #[test]
+    fn quote_mark_many_outlook_colours_does_not_hang() {
+        run_within("trim_html 320k #e1e1e1", Duration::from_secs(4), || {
+            let html = "#e1e1e1 ".repeat(320_000);
+            let _ = trim_html(html.as_bytes(), None);
+        });
+    }
+
+    #[test]
+    fn stress_deep_quotes_odd_dates_unicode_and_large_inputs() {
+        // 500 levels of quoting.
+        let t0 = Instant::now();
+        let mut deep = String::from("Top reply.\n\nOn Tue, 24 Nov 2026 10:00 Alice <a@b.c> wrote:\n");
+        for lvl in 1..=500 {
+            deep.push_str(&"> ".repeat(lvl));
+            deep.push_str("quoted turn\n");
+        }
+        let sp = split(&deep);
+        assert!(sp.history());
+        eprintln!("quote 500-level deep reply: {:.3}s", t0.elapsed().as_secs_f64());
+
+        // Odd dates, Kelvin sign, dotted I, NULs, RTL, combining marks.
+        let weird_texts = [
+            "Hi\n\nOn 99/99/999999999999999999999 at 99:99, \u{0130}stanbul <\u{212a}@ex.com> wrote:\n> old\n> line\n",
+            "Hi\n\nAm 0:00 schrieb :::\n> old\n",
+            "Hi\n\nFrom: a@b\nSent: 19999999999999\nTo: c@d\nSubject: test\n\nbody\n",
+            "Hi\0there\n\n--\0\nsig\n",
+            "Check https://\u{0130}stanbul.example/\u{212a}elvin and a\u{0301}\u{0301}\u{202e}rtl.exe",
+        ];
+        for txt in weird_texts {
+            let sp = split(txt);
+            let mut linked = linkify(txt, &[]);
+            let _ = keep_tokens(&linked.text, &mut linked.links, 72);
+            let _ = split_image_placeholders(txt);
+            let k = Known::new(txt);
+            let _ = history_in(&sp.folded, &k);
+        }
+
+        // 5 MB unbroken word.
+        let t0 = Instant::now();
+        let word = "w".repeat(5_000_000);
+        let _ = split(&word);
+        let mut links = Vec::new();
+        let _ = keep_tokens(&word, &mut links, 72);
+        eprintln!("quote 5MB unbroken word: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+
+    #[test]
+    fn seeded_mutation_fuzz() {
+        let plain_seeds = [
+            "Thanks!\n\nOn Mon, 1 Jan 2026 at 09:00, Alice <a@b.com> wrote:\n> Hello\n> World\n--\nBob",
+            "Looks good.\n\nFrom: Alice <a@b.com>\nSent: Monday, March 2, 2026 9:14 AM\nTo: Bob\nSubject: Re: Hi\n\nEarlier",
+            "See file.pdf\nhttps://drive.google.com/file/d/123/view\n[image: Logo] [cid:abc@1]",
+        ];
+        let html_seeds = [
+            "<p>Thanks!</p><div class=\"gmail_quote\"><div>On Mon, 1 Jan 2026 Alice wrote:</div><blockquote>Old</blockquote></div>",
+            "<p>Reply</p><blockquote type=\"cite\"><p>Old</p></blockquote>",
+            "<p><s>strike</s> <del>del</del></p><div style=\"border-top:solid #e1e1e1 1pt\">From: A</div>",
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let tokens = ["\u{0130}", "\u{212a}", "\u{202e}", "\u{0301}", "\0", "<", ">", "[", "]", "<blockquote>", "</blockquote>", "<br>", "&nbsp;", "<s>", "</s>", "wrote:", "--\n", "\r\n", "  \t "];
+        let t0 = Instant::now();
+        for i in 0..400 {
+            let mut p = plain_seeds[i % plain_seeds.len()].to_owned();
+            let mut h = html_seeds[i % html_seeds.len()].to_owned();
+            for _ in 0..(next() % 8 + 1) {
+                let tok = tokens[(next() as usize) % tokens.len()];
+                let pp = p.floor_char_boundary((next() as usize) % (p.len() + 1));
+                p.insert_str(pp, tok);
+                let hp = h.floor_char_boundary((next() as usize) % (h.len() + 1));
+                h.insert_str(hp, tok);
+            }
+            let sp = split(&p);
+            let k = Known::new(&p);
+            let _ = history_in(&sp.folded, &k);
+            let _ = split_image_placeholders(&p);
+            let mut linked = linkify(&p, &[]);
+            let _ = keep_tokens(&linked.text, &mut linked.links, 60);
+            let fixed = literal_strikes(h.as_bytes(), Some(&p));
+            if let Some(cut) = trim_html(&fixed, Some(&sp)) {
+                let _ = cut_history_in(&fixed, &cut, &k);
+            }
+            let _ = trim_html(&fixed, None);
+            let _ = html_text_lines(&fixed);
+        }
+        eprintln!("quote 400 seeded mutations: {:.3}s", t0.elapsed().as_secs_f64());
+    }
 }

@@ -9,7 +9,7 @@ use crate::{Result, Store};
 use rusqlite::{OptionalExtension, params};
 
 /// Index version: raise to rebuild every profile's search index once.
-const SEARCH_INDEX: i64 = 4;
+pub(crate) const SEARCH_INDEX: i64 = 4;
 /// Messages indexed per writer transaction; the rest follow in later ones.
 pub const INDEX_BATCH: usize = 2000;
 
@@ -54,7 +54,8 @@ pub struct Filters {
     pub after_ms: Option<i64>,
     /// filename:VALUE: an attachment whose file name holds it ("pdf", "invoice"), lowercased.
     pub filename: Vec<String>,
-    /// is:unanswered (someone's waiting on the person) or is:waiting (the person on someone).
+    /// is:unanswered (someone's waiting on the person), is:waiting (the person on someone) or
+    /// is:promised (the person said they'd do something).
     pub waiting: Option<crate::know::Waiting>,
 }
 /// A parsed query: FTS terms (each a word, a phrase, or the prefix being typed), and filters.
@@ -66,7 +67,7 @@ pub struct Parsed {
     /// Every word, for highlighting.
     pub words: Vec<String>,
     /// Operators that were not used, with why: (the token, "badDate" | "badAge" | "unknownIs" |
-    /// "unknownHas" | "noSuchMailbox" | "orNeedsText").
+    /// "unknownHas" | "noSuchMailbox" | "orNeedsText" | "leftOut" | "noWords").
     pub rejected: Vec<(String, &'static str)>,
     /// The text parts in the order typed, each with whether an OR joins it to the one before:
     /// (kind, index into terms or the filter's list). Words, phrases, from:, to: and subject:
@@ -105,7 +106,8 @@ fn age_ms(v: &str) -> Option<i64> {
 /// Split a query like Gmail's: quoted phrases, operator:value (value may be quoted), and words.
 pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
     let mut p = Parsed::default();
-    let mut tokens: Vec<(String, bool)> = vec![];
+    // (text, holds a quoted run, starts with one, a minus before it)
+    let mut tokens: Vec<(String, bool, bool, bool)> = vec![];
     let chars: Vec<char> = q.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -115,6 +117,8 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
         }
         let mut tok = String::new();
         let mut quoted = false;
+        let opens_quoted = chars[i] == '"';
+        let minus = chars[i] == '-' && chars.get(i + 1).is_some_and(|c| !c.is_whitespace());
         while i < chars.len() && !chars[i].is_whitespace() {
             if chars[i] == '"' {
                 quoted = true;
@@ -130,14 +134,21 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
             }
         }
         if !tok.is_empty() {
-            tokens.push((tok, quoted));
+            tokens.push((tok, quoted, opens_quoted, minus));
         }
     }
     let last = tokens.len().saturating_sub(1);
     let typing = !q.ends_with(char::is_whitespace) && !q.ends_with('"');
     // "a OR b" (upper case, as Gmail): the next text part joins the one before with OR.
     let mut or_next = false;
-    for (n, (tok, quoted)) in tokens.into_iter().enumerate() {
+    for (n, (tok, quoted, opens_quoted, minus)) in tokens.into_iter().enumerate() {
+        // "-acme" is meant to leave a word out, which this can't: said, and never looked for, which
+        // would find exactly what was to be spared.
+        if minus {
+            p.rejected.push((tok, "leftOut"));
+            or_next = false;
+            continue;
+        }
         if !quoted && tok == "OR" && n != last {
             if p.order.is_empty() {
                 p.rejected.push((tok, "orNeedsText"));
@@ -148,7 +159,8 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
         }
         let joined = std::mem::take(&mut or_next);
         let before = (p.terms.len(), p.filters.from.len(), p.filters.to.len(), p.filters.subject.len());
-        let op = (!quoted || tok.contains(':')).then(|| tok.split_once(':')).flatten().filter(|(k, v)| !v.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic() || c == '_'));
+        // What's in quotes is only ever words (from:"Ana Lima" is still who it's from).
+        let op = (!opens_quoted).then(|| tok.split_once(':')).flatten().filter(|(k, v)| !v.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic() || c == '_'));
         if let Some((k, v)) = op {
             let v = v.trim_matches('"').to_string();
             let f = &mut p.filters;
@@ -172,6 +184,7 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
                     "unstarred" => f.starred = Some(false),
                     "unanswered" => f.waiting = Some(crate::know::Waiting::OnYou),
                     "waiting" => f.waiting = Some(crate::know::Waiting::OnThem),
+                    "promised" => f.waiting = Some(crate::know::Waiting::Promised),
                     _ => p.rejected.push((tok.clone(), "unknownIs")),
                 },
                 "in" | "label" => f.mailbox.push(v.to_lowercase()),
@@ -215,6 +228,23 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
         let prefix = n == last && typing && !quoted;
         p.order.push((Part::Term, p.terms.len(), joined));
         p.terms.push((tok, quoted, prefix));
+    }
+    // Signs alone ("$", "???") are no words: said, or everything would be found.
+    if !p.order.is_empty() && match_expr(&p).is_none() {
+        for (part, i, _) in std::mem::take(&mut p.order) {
+            let text = match part {
+                Part::Term => p.terms[i].0.clone(),
+                Part::From => p.filters.from[i].clone(),
+                Part::To => p.filters.to[i].clone(),
+                Part::Subject => p.filters.subject[i].clone(),
+            };
+            p.rejected.push((text, "noWords"));
+        }
+        p.words.clear();
+        p.terms.clear();
+        p.filters.from.clear();
+        p.filters.to.clear();
+        p.filters.subject.clear();
     }
     p
 }
@@ -584,6 +614,31 @@ impl Store {
     pub fn search_all_with(&self, p: &Parsed, scope: &str, now_ms: i64, cache: &crate::intent::Cache) -> Result<HitPage> {
         self.search_all_in(p, scope, now_ms, Some(cache))
     }
+    /// Which of these conversations a search finds in one of their messages, wherever they are filed,
+    /// with its words' other forms and near spellings: every one, however many it finds in all. None
+    /// when it has words and a message of one of them isn't in the index yet: it can't be told then.
+    pub fn found_among(&self, p: &Parsed, keys: &[inbox_api::Key], now_ms: i64) -> Result<Option<Vec<inbox_api::Key>>> {
+        use rusqlite::types::Value;
+        let mut args = vec![Value::Text(crate::submission::json(&keys)?)];
+        let mut cond = vec![];
+        let from = "json_each(?1) k CROSS JOIN entries e ON (e.a,e.conversation)=(k.value->>'account',k.value->>'id')";
+        if let Some(plain) = match_expr(p) {
+            if self.search_backlog()? > 0 && self.db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {from} WHERE e.row_id IN (SELECT row FROM search_dirty))"), [&args[0]], |r| r.get(0))? {
+                return Ok(None);
+            }
+            args.push(Value::Text(ranked_expr(self, p)?.0.unwrap_or(plain)));
+            cond.push("EXISTS(SELECT 1 FROM mail_fts WHERE mail_fts MATCH ?2 AND rowid=e.row_id)".to_owned());
+        }
+        // A mailbox that isn't there narrows nothing, as in the search itself.
+        self.entry_filters(p, now_ms, &mut args, &mut cond, &mut vec![])?;
+        let filt = if cond.is_empty() { "1".to_owned() } else { cond.join(" AND ") };
+        let found = self
+            .db
+            .prepare(&format!("SELECT DISTINCT e.a,e.conversation FROM {from} WHERE {filt}"))?
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| Ok(inbox_api::Key::new(r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(found))
+    }
     fn search_all_in(&self, p: &Parsed, scope: &str, now_ms: i64, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
         let mut page = self.search_query(p, scope, 0, TOTAL_CAP + 1, now_ms, false, cache)?;
         page.capped = page.hits.len() > TOTAL_CAP;
@@ -655,6 +710,10 @@ impl Store {
     #[allow(clippy::too_many_arguments, reason = "one query, each argument a distinct part of it")]
     fn search_query(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, count: bool, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
         use rusqlite::types::Value;
+        // Something was asked for and none of it can be looked for: nothing, never the whole mailbox.
+        if p.order.is_empty() && p.filters == Filters::default() && !p.rejected.is_empty() {
+            return Ok(HitPage { rejected: vec![], hits: vec![], total: 0, capped: false, ranked: false });
+        }
         let mut rejected = vec![];
         let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
         let mut args: Vec<Value> = vec![];
@@ -721,7 +780,16 @@ impl Store {
             } else {
                 args.push(Value::Text(scope.to_string()));
                 let n = args.len();
+                if let Some(kind) = f0.waiting {
+                    // These name a few conversations, each once: start from them rather than look
+                    // for them among all of the place's.
+                    let named: std::collections::BTreeSet<(String, String)> = self.waiting(kind, now_ms)?.into_iter().map(|(a, c, _)| (a, c)).collect();
+                    args.push(Value::Text(serde_json::to_string(&named).unwrap_or_else(|_| "[]".into())));
+                    let w = args.len();
+                    format!("SELECT x.a,x.id,x.date d FROM json_each(?{w}) w CROSS JOIN scope_slot x ON (x.scope,x.a,x.id)=(?{n},w.value->>0,w.value->>1) CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(x.a,x.id){matched} AND {filt}){recent_date} ORDER BY x.date DESC,x.a,x.id")
+                } else {
                 format!("SELECT x.a,x.id,x.date d FROM scope_slot x INDEXED BY slot_date CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE x.scope=?{n}{recent_date} AND EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(x.a,x.id){matched} AND {filt}) ORDER BY x.date DESC,x.a,x.id")
+                }
             };
             (format!("{with}SELECT count(*) FROM ({walk} LIMIT {})", TOTAL_CAP + 1), format!("{with}{walk} LIMIT ?L OFFSET ?O"))
         } else {
@@ -1046,7 +1114,7 @@ impl Store {
         let row = self
             .db
             .prepare_cached(
-                "SELECT nullif(mid,''),reply_to,unsub,delivered_to
+                "SELECT nullif(mid,''),reply_to,unsub,delivered_to,nullif(trim(subject),'')
             FROM compose_headers WHERE a=?1 AND entry=?2",
             )?
             .query_row([account, id], |r| {
@@ -1055,10 +1123,11 @@ impl Store {
                     r.get::<_, String>(1)?,
                     r.get(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             })
             .optional()?;
-        let Some((mid, reply, list_unsubscribe, delivery)) = row else {
+        let Some((mid, reply, list_unsubscribe, delivery, subject)) = row else {
             return Ok(Default::default());
         };
         let parse = |s: &str| {
@@ -1073,6 +1142,7 @@ impl Store {
             },
             list_unsubscribe,
             delivered_to: delivery.as_deref().map(parse).transpose()?,
+            subject,
         })
     }
 
@@ -1206,5 +1276,101 @@ impl Store {
             });
         }
         Ok((hits, total))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "invoice -acme" never looks for acme, which would find just the mail that was to be spared: the
+    /// word is dropped, and said.
+    #[test]
+    fn a_word_to_leave_out_is_never_looked_for() {
+        for (q, lost) in [("invoice -acme", "-acme"), ("invoice -\"acme tools\"", "-acme tools"), ("-from:acme.example invoice", "-from:acme.example"), ("invoice OR -acme", "-acme")] {
+            let p = parse(&format!("{q} "), 0, 0);
+            assert_eq!(p.rejected, [(lost.to_owned(), "leftOut")], "{q}");
+            assert_eq!(match_expr(&p), match_expr(&parse("invoice ", 0, 0)), "{q}");
+            assert!(p.filters.from.is_empty() && p.words == ["invoice"], "{q}: {p:?}");
+        }
+        // A minus alone, inside a word or in quotes is what it is.
+        for q in ["invoice - acme ", "e-mail ", "\"-acme\" "] {
+            assert!(parse(q, 0, 0).rejected.is_empty(), "{q}");
+        }
+    }
+
+    #[test]
+    fn what_is_in_quotes_is_only_ever_words() {
+        for q in ["\"from: Alice\" ", "\"to: follow up\" ", "\"is: urgent\" ", "\"before: noon\" ", "\"from:ana@x.test\" ", "\"has:attachment\" "] {
+            let p = parse(q, 0, 0);
+            assert!(p.filters == Filters::default() && p.rejected.is_empty(), "{q}: {p:?}");
+            assert_eq!(p.terms, [(q.trim().trim_matches('"').to_owned(), true, false)], "{q}");
+        }
+        // Quotes round an operator's value are its value's.
+        assert_eq!(parse("from:\"Ana Lima\" ", 0, 0).filters.from, ["ana lima"]);
+    }
+
+    #[test]
+    fn signs_alone_are_said() {
+        for (q, lost) in [("$ ", "$"), ("??? ", "???"), ("from:@ ", "@"), ("\"--\" ", "--")] {
+            let p = parse(q, 0, 0);
+            assert_eq!(p.rejected, [(lost.to_owned(), "noWords")], "{q}");
+            assert!(p.order.is_empty() && p.filters == Filters::default(), "{q}: {p:?}");
+        }
+        assert_eq!(parse("$ is:unread ", 0, 0).rejected, [("$".to_owned(), "noWords")]);
+        // Beside words they're only signs.
+        assert!(parse("Smith & Co ", 0, 0).rejected.is_empty());
+    }
+
+    /// Which of the conversations asked about a search finds: also the oldest of far more than its own
+    /// pages show, wherever they are, and in another form of the word. What isn't in the index yet
+    /// can't be told.
+    #[test]
+    fn a_search_among_conversations_has_no_end() -> Result<()> {
+        const A: &str = "me@x.test";
+        let dir = std::env::temp_dir().join(format!("inbox-found-among-{}", std::process::id()));
+        let _gone = std::fs::remove_dir_all(&dir);
+        let mut store = Store::create(&dir, None, true)?;
+        store.init_credentials()?;
+        store.init_google()?;
+        store.init_outbox()?;
+        store.init_submissions()?;
+        store.init_attachments()?;
+        store.init_search()?;
+        store.db.execute("INSERT INTO accounts VALUES(?1,?1,'imap',?1,?1,0,'labels',0)", [A])?;
+        let many = TOTAL_CAP as i64 + 400;
+        let mail = |store: &Store, n: i64, title: &str, from: &str| -> Result<()> {
+            store.db.execute("INSERT INTO conversations VALUES(?1,?2,?3,?4,'People',0)", params![A, format!("c{n}"), title, n])?;
+            store.db.execute("INSERT INTO entries(row_id,a,id,conversation,author,endpoint,date_ms,preview,unread,starred) VALUES(?1,?2,?3,?4,'Sam',?5,?1,'',0,0)", params![n, A, format!("e{n}"), format!("c{n}"), from])?;
+            Ok(())
+        };
+        store.db.execute_batch("BEGIN")?;
+        for n in 1..=many {
+            mail(&store, n, if n == 2 { "Your invoices" } else { "Invoice" }, "sam@x.test")?;
+        }
+        mail(&store, many + 1, "Lunch", "hr@y.test")?;
+        store.db.execute_batch("COMMIT")?;
+        while store.index_some()? > 0 {}
+        assert_eq!(store.search_backlog()?, 0);
+        let key = |n: i64| inbox_api::Key::new(A, format!("c{n}"));
+        let q = |text: &str| parse(text, 0, 0);
+        let all = store.search_all(&q("subject:invoice "), "@everywhere", many)?;
+        assert!(all.capped && !all.hits.iter().any(|h| h.conversation == "c1"), "a search's own list ends before the oldest");
+        let mut found = store.found_among(&q("subject:invoice "), &[key(1), key(2), key(many + 1), key(many + 9)], many)?.expect("all of them are indexed");
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(found, [key(1), key(2)]);
+        assert_eq!(store.found_among(&q("from:hr@y.test "), &[key(1), key(many + 1)], many)?, Some(vec![key(many + 1)]));
+        // Nothing that can be looked for finds nothing, not everything; a quoted colon is words.
+        for text in ["$ ", "??? ", "from:@ ", "is:urgent ", "\"from: sam\" "] {
+            assert_eq!(store.search_all(&q(text), "@everywhere", many)?.hits.len(), 0, "{text}");
+        }
+        // Filters alone need no index.
+        store.db.execute("INSERT INTO search_dirty VALUES(1)", [])?;
+        assert_eq!(store.found_among(&q("is:unread "), &[key(1)], many)?, Some(vec![]));
+        assert_eq!(store.found_among(&q("subject:invoice "), &[key(1), key(2)], many)?, None, "not in the index yet");
+        assert_eq!(store.found_among(&q("subject:invoice "), &[key(2)], many)?, Some(vec![key(2)]), "that is another's");
+        drop(store);
+        let _gone = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

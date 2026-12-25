@@ -932,6 +932,28 @@ fn triage_overrides_survive_conversation_deletion_and_repoint_on_merge() {
 // -----------------------------------------------------------------------------
 
 #[test]
+fn a_senders_rule_is_for_whoever_wrote_last() {
+    let (_dir, mut st) = open_test_store("rule-sender");
+    let t = now_ms();
+    // David starts a conversation, Priya answers in it, and the person files Priya's mail.
+    ingest_mail_at(&mut st, "budget", "e1", "david", "People", true, true, t - 2_000);
+    ingest_mail_at(&mut st, "budget", "e2", "priya", "People", true, true, t - 1_000);
+    st.set_triage_override(
+        &TriageFeedback {
+            thread_key: Key::new("acct1", "budget"),
+            bucket: Some(SidebarBucket::Home),
+            section: Some(HomeSection::Updates),
+            treatment: None,
+            remember_sender: true,
+        },
+        t,
+    )
+    .unwrap();
+    let senders: Vec<String> = st.list_triage_sender_rules().unwrap().into_iter().map(|r| r.sender).collect();
+    assert_eq!(senders, ["priya@example.com"], "the sorting looks rules up by who wrote last");
+}
+
+#[test]
 fn record_triage_signal_offers_once_on_third_distinct_see_full_and_sender_rules_match() {
     assert_eq!(LEARNING_OFFER_AT, 3);
     let (_dir, mut st) = open_test_store("learning-and-rules");
@@ -986,7 +1008,8 @@ fn record_triage_signal_offers_once_on_third_distinct_see_full_and_sender_rules_
     st.ingest("acct1", "main", self_page).unwrap();
     assert_eq!(st.record_triage_signal("acct1", "self-only", "see_full", t + 7).unwrap(), (0, false));
 
-    // Sender rules: exact `shape` rule beats wildcard `""`, falls back to `""`, delete tombstones.
+    // Sender rules: what the person said of all of a sender's mail beats what was learned of one shape,
+    // which beats a wider rule that was learned too; delete tombstones.
     st.put_sender_rule(&SenderRule {
         account: "acct1".into(),
         sender: "Digest-Bot@Example.com".into(), // normalized to lowercase
@@ -1014,7 +1037,9 @@ fn record_triage_signal_offers_once_on_third_distinct_see_full_and_sender_rules_
     })
     .unwrap();
 
-    let exact = st.sender_rule("acct1", "digest-bot@example.com", "invoice #N").unwrap().expect("exact shape");
+    let said = st.sender_rule("acct1", "digest-bot@example.com", "invoice #N").unwrap().expect("what they said");
+    assert_eq!((said.bucket, said.shape.as_str()), (Some(SidebarBucket::Newsletters), ""));
+    let exact = st.sender_rule_of("acct1", "digest-bot@example.com", "invoice #N").unwrap().expect("exact shape");
     assert_eq!(exact.bucket, Some(SidebarBucket::ReceiptsRecords));
     assert_eq!(exact.shape, "invoice #N");
 
@@ -1186,6 +1211,25 @@ fn ai_config_queue_and_action_state_persistence() {
     assert!(eff.row.row_actions.is_empty());
     assert!(eff.reader_actions.is_empty());
     assert!(eff.quick_replies.is_empty());
+}
+
+/// Opening the page isn't paying: Pay stays, and what's known is when it was opened.
+#[test]
+fn pay_stays_after_its_page_was_opened() {
+    let (_dir, mut st) = open_test_store("pay");
+    let t = now_ms();
+    ingest_mail(&mut st, "c-pay", "e-pay", "billing", "People", true);
+    let mut rec = make_record("c-pay", AplosJob::Ask);
+    let pay = SuggestedAction::new(action_id(ActionKind::PayInvoice, "https://pay.test/1"), ActionKind::PayInvoice, ActionSlot::RowPrimary, "Pay");
+    rec.row_actions = vec![pay.clone()];
+    st.put_thread_triage(&rec, None, t).unwrap();
+    assert!(st.mark_triage_action("acct1", "c-pay", &pay.id, true, t + 1).unwrap());
+    let opened = |st: &Store| st.thread_triage("acct1", "c-pay").unwrap().unwrap().row.row_actions.iter().map(|a| a.opened_ms).collect::<Vec<_>>();
+    assert_eq!(opened(&st), [Some(t + 1)]);
+    // Decided again, as when the mail's text arrives.
+    rec.why = Some("Asks you to pay something".into());
+    st.put_thread_triage(&rec, None, t + 2).unwrap();
+    assert_eq!(opened(&st), [Some(t + 1)]);
 }
 
 #[test]
@@ -1391,6 +1435,32 @@ fn triage_fts_search_prefix_facts_injection_exclusion_and_rebuild() {
     // Even after rebuild_triage_fts(), prompt-injection rows remain excluded from triage_search().
     st.rebuild_triage_fts().unwrap();
     assert!(st.triage_search("canary", 10).unwrap().is_empty());
+}
+
+#[test]
+fn the_sentence_that_asks_is_kept_and_an_earlier_builds_mail_reads_without_one() {
+    let (dir, mut st) = open_test_store("quote");
+    let t = now_ms();
+    let quote = "Could you sign 4.2 before Friday?";
+    let row = |st: &Store, c: &str| st.thread_triage("acct1", c).unwrap().expect("kept").row;
+    for c in ["c-ask", "c-old", "c-trick", "c-update"] {
+        ingest_mail(&mut st, c, &format!("e-{c}"), "elena", "People", true);
+        let mut rec = make_record(c, if c == "c-update" { AplosJob::Update } else { AplosJob::Ask });
+        rec.quote = Some(quote.into());
+        rec.prompt_injection_suspected = c == "c-trick";
+        st.put_thread_triage(&rec, Some(0), t).unwrap();
+    }
+    assert_eq!(row(&st, "c-ask").quote.as_deref(), Some(quote));
+    assert_eq!(st.triage_rows(&[("acct1".into(), "c-ask".into())]).unwrap()[&("acct1".to_owned(), "c-ask".to_owned())].quote.as_deref(), Some(quote));
+    // Mail that tries to instruct the model shows none of its words, and what isn't an ask has none.
+    assert_eq!(row(&st, "c-trick").quote, None);
+    assert_eq!(row(&st, "c-update").quote, None);
+
+    drop(st);
+    Connection::open(dir.db_path()).unwrap().execute("UPDATE thread_triage SET detail_json='{\"v\":1}' WHERE conversation='c-old'", []).unwrap();
+    let st = Store::open(dir.path(), true).unwrap();
+    let old = row(&st, "c-old");
+    assert_eq!((old.section, old.quote), (Some(HomeSection::NeedsYou), None));
 }
 
 #[test]
@@ -1659,6 +1729,178 @@ fn pass3_scoped_counts_coverage_targets_and_disabled_accounts() {
         .unwrap();
     assert_eq!(targets_all.len(), 6);
     assert!(targets_all.iter().all(|(a, _)| a == "acct1"));
+}
+
+/// A conversation the catch-up scopes may take, read straight from the mailbox's rows.
+struct LiveRow {
+    key: (String, String),
+    date: i64,
+    in_inbox: bool,
+    state: Option<String>,
+}
+
+fn live_rows(dir: &TempProfile) -> Vec<LiveRow> {
+    let conn = Connection::open_with_flags(dir.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open ro conn");
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.a, s.id, s.date, \
+             EXISTS(SELECT 1 FROM scope_slot i WHERE (i.scope, i.a, i.id) = ('@inboxes', s.a, s.id)), \
+             (SELECT t.state FROM thread_triage t WHERE (t.a, t.conversation) = (s.a, s.id)) \
+             FROM scope_slot s WHERE s.scope = '@live'",
+        )
+        .expect("prepare");
+    stmt.query_map([], |r| {
+        Ok(LiveRow {
+            key: (r.get(0)?, r.get(1)?),
+            date: r.get(2)?,
+            in_inbox: r.get(3)?,
+            state: r.get(4)?,
+        })
+    })
+    .expect("query")
+    .collect::<rusqlite::Result<_>>()
+    .expect("collect")
+}
+
+/// The scopes' own rule, over every conversation: what a run takes, what it counts, in order.
+#[test]
+fn catchup_scopes_take_the_same_conversations_as_a_look_through_all_mail() {
+    let (dir, mut st) = open_test_store("scopes-all-mail");
+    st.init_local_journal().unwrap(); // for the snoozes below
+    let day = 86_400_000_i64;
+    let t = now_ms();
+    let none = std::collections::BTreeSet::new();
+    for scope in TriageCatchupScope::ALL {
+        assert_eq!(st.triage_coverage_for(&none, scope, t).unwrap().total, 0, "an empty mailbox");
+        assert!(st.inbox_triage_targets_scoped(TriageRunMode::RetriageAll, scope, &none, t, None).unwrap().is_empty());
+    }
+
+    // The same dates in three accounts, two conversations each in the inbox and out of it: new and
+    // old mail, and a millisecond before, on and after each bound.
+    let mut ages = vec![3_600_000, 45 * day, 400 * day, 2_000 * day];
+    for days in [14, 30, 90] {
+        ages.extend([days * day - 1, days * day, days * day + 1]);
+    }
+    for account in ["acct1", "acct2", "acct3"] {
+        st.register(&s::Discovery {
+            account: account.into(),
+            name: account.into(),
+            source_kind: "synthetic".into(),
+            identity: s::Actor { name: "Owner".into(), endpoint: Some(format!("{account}@example.test")) },
+            mark_hue: 0.2,
+            filing: s::Filing::Labels,
+            capabilities: vec![(s::Feature::Archive, s::Support::Native)],
+            stream: "main".into(),
+            collections: vec![
+                s::Collection { key: format!("{account}:inbox"), name: "Inbox".into(), role: s::Role::Inbox },
+                s::Collection { key: format!("{account}:all"), name: "All Mail".into(), role: s::Role::All },
+            ],
+            label_colors: vec![],
+        })
+        .unwrap();
+        let mut changes = vec![];
+        for (i, age) in ages.iter().enumerate() {
+            for (place, inbox) in [("in", true), ("in2", true), ("arch", false), ("arch2", false)] {
+                let conv = format!("c{i}-{place}");
+                let mut collections = vec![format!("{account}:all")];
+                if inbox {
+                    collections.push(format!("{account}:inbox"));
+                }
+                changes.push(s::Change::Conversation(s::Conversation {
+                    key: conv.clone(),
+                    title: "Subject".into(),
+                    last_ms: t - age,
+                    category: "People".into(),
+                    team: false,
+                }));
+                changes.push(s::Change::Entry(s::Entry {
+                    size_estimate: None,
+                    key: format!("{conv}-m"),
+                    conversation: conv,
+                    author: s::Actor { name: "Ann".into(), endpoint: Some("ann@example.com".into()) },
+                    to: vec![],
+                    cc: vec![],
+                    date_ms: t - age,
+                    preview: "Hello".into(),
+                    unread: true,
+                    starred: false,
+                    collections,
+                    parts: vec![],
+                    quoted: None,
+                    invite: None,
+                }));
+            }
+        }
+        st.ingest(account, "main", s::ChangePage { changes, end: s::PageEnd::Complete("1".into()) }).unwrap();
+        // One of each pair sorted, in every state a decision can be in.
+        let states = [TriageState::Ready, TriageState::Seeded, TriageState::Stale, TriageState::Failed, TriageState::Pending];
+        for i in 0..ages.len() {
+            for (n, place) in ["in", "arch"].into_iter().enumerate() {
+                let mut rec = make_record(&format!("c{i}-{place}"), AplosJob::Update);
+                rec.account = account.into();
+                rec.state = states[(i + n) % states.len()];
+                st.put_thread_triage(&rec, None, t).unwrap();
+            }
+        }
+    }
+
+    // Mail 400 days old that was snoozed: one came back a second ago, one is still away.
+    st.local_snooze("acct1", "c2-in2", t - 1_000, t - day).unwrap().expect("snoozed");
+    st.local_snooze_return("acct1", "c2-in2", t - 1_000).unwrap().expect("returned");
+    st.local_snooze("acct1", "c2-arch2", t + day, t - day).unwrap().expect("snoozed");
+    let rows = live_rows(&dir);
+    assert_eq!(rows.len(), 3 * 4 * ages.len());
+    let back = rows.iter().find(|r| r.key == ("acct1".into(), "c2-in2".into())).unwrap();
+    assert_eq!((back.date, back.in_inbox), (t - 1_000, true), "listed at the time it returned");
+
+    let sorted = |r: &LiveRow| matches!(r.state.as_deref(), Some("ready" | "seeded"));
+    for off in [vec![], vec!["acct2"], vec!["acct1", "acct2", "acct3"]] {
+        let off: std::collections::BTreeSet<String> = off.into_iter().map(str::to_owned).collect();
+        let mut totals = vec![];
+        for scope in TriageCatchupScope::ALL {
+            let mut takes: Vec<&LiveRow> = rows
+                .iter()
+                .filter(|r| !off.contains(&r.key.0))
+                .filter(|r| {
+                    scope.days().is_none_or(|d| r.date >= t - d * day)
+                        || (scope == TriageCatchupScope::ActiveAnd14Days && r.in_inbox && r.date >= t - 30 * day)
+                })
+                .collect();
+            takes.sort_by(|x, y| y.date.cmp(&x.date).then_with(|| x.key.cmp(&y.key)));
+
+            for mode in [TriageRunMode::CatchUp, TriageRunMode::RetriageAll] {
+                let wanted: Vec<_> = takes
+                    .iter()
+                    .filter(|r| mode == TriageRunMode::RetriageAll || !sorted(r))
+                    .map(|r| r.key.clone())
+                    .collect();
+                assert_eq!(wanted.is_empty(), off.len() == 3);
+                for limit in [None, Some(7)] {
+                    let found = st.inbox_triage_targets_scoped(mode, scope, &off, t, limit).unwrap();
+                    assert_eq!(found, wanted[..limit.unwrap_or(wanted.len()).min(wanted.len())], "{scope:?} {mode:?} {limit:?}");
+                }
+            }
+
+            let done = takes.iter().filter(|r| sorted(r)).count() as u64;
+            let coverage = st.triage_coverage_for(&off, scope, t).unwrap();
+            assert_eq!((coverage.total, coverage.triaged), (takes.len() as u64, done), "{scope:?}");
+            assert_eq!(coverage.failed, takes.iter().filter(|r| r.state.as_deref() == Some("failed")).count() as u64);
+            totals.push((coverage.total, coverage.untriaged));
+        }
+        // The four counts in Settings look past both cutoffs: 90 days and everything stay whole.
+        let c = st.triage_scope_counts(&off, t).unwrap();
+        assert_eq!(
+            vec![
+                (c.active_14d, c.active_14d_untriaged),
+                (c.last_30d, c.last_30d_untriaged),
+                (c.last_90d, c.last_90d_untriaged),
+                (c.everything, c.everything_untriaged),
+            ],
+            totals
+        );
+        assert!(off.len() == 3 || (c.last_30d < c.last_90d && c.last_90d < c.everything));
+    }
 }
 
 #[test]

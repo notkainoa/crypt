@@ -203,6 +203,7 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
                 mode,
                 parent,
                 id: None,
+                went: false,
             })?)?;
             print_draft(&d);
         }
@@ -520,8 +521,8 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
             if let e::Answer::Invitations(v) = cl.ask(e::Command::Invitation { key: e::Key::new(*a, &thread), message: message.to_string() })? {
                 for f in &v {
                     let i = &f.invitation;
-                    println!("invitation uid={} method={:?} kind={:?} sequence={} summary={:?} start={:?} local_start={:?} zone={:?} all_day={} location={:?} organizer={:?} attendees={} repeats={:?} url={:?}",
-                        i.uid, i.method, i.kind, i.sequence, i.summary, i.start.as_ref().map(|w| &w.wall), f.local_start, i.start.as_ref().and_then(|w| w.zone.as_ref()), i.all_day, i.location,
+                    println!("invitation uid={} instance={:?} method={:?} kind={:?} sequence={} summary={:?} start={:?} local_start={:?} zone={:?} all_day={} location={:?} organizer={:?} attendees={} repeats={:?} url={:?}",
+                        i.uid, f.instance, i.method, i.kind, i.sequence, i.summary, i.start.as_ref().map(|w| &w.wall), f.local_start, i.start.as_ref().and_then(|w| w.zone.as_ref()), i.all_day, i.location,
                         i.organizer.as_ref().map(|o| &o.address), i.attendees.len(), i.recurrence.as_ref().map(|r| r.words.clone().unwrap_or_else(|| "repeats".into())), i.url);
                     // Round 13: the answer kept.
                     if let Some(k) = &f.answer {
@@ -531,7 +532,8 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
                 println!("invitations={}", v.len());
             }
         }
-        ["invitation-answer", a, message, uid, answer] => {
+        // INSTANCE as `invitation` prints it: which date, when a series and moved dates share a uid.
+        ["invitation-answer", a, message, uid, answer, instance @ ..] if instance.len() < 2 => {
             let thread = inbox_store::Store::open(&cl.path, false)?.conversation_for(a, message)?.ok_or("message not synced")?;
             let answer = match *answer {
                 "accepted" => e::InvitationAnswer::Accepted,
@@ -539,7 +541,7 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
                 "declined" => e::InvitationAnswer::Declined,
                 _ => return Err("accepted, tentative or declined".into()),
             };
-            status(&outgoing(cl.ask(e::Command::RespondInvitation { key: e::Key::new(*a, &thread), message: message.to_string(), uid: uid.to_string(), answer })?)?);
+            status(&outgoing(cl.ask(e::Command::RespondInvitation { key: e::Key::new(*a, &thread), message: message.to_string(), uid: uid.to_string(), instance: instance.first().map(|v| v.to_string()), answer })?)?);
         }
         // Round 12: refused as maybe sent elsewhere: send it anyway.
         ["send-anyway", op] => status(&outgoing(cl.ask(e::Command::SendAnyway(op.parse()?))?)?),

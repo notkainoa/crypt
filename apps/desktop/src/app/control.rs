@@ -11,8 +11,8 @@ use super::*;
 use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
-const KEYS: [&str; 28] = [
-    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "reduce_motion", "view_layout", "row_lines", "split_width",
+const KEYS: [&str; 30] = [
+    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "fold_senders", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "reduce_motion", "view_layout", "row_lines", "split_width", "quiet_hours",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -52,6 +52,7 @@ impl Known {
         values.insert("density".to_owned(), json(s.mail.view().density));
         values.insert("bundles".to_owned(), json(s.mail.bundles()));
         values.insert("done_after_copy".to_owned(), json(crate::mail::smart::done_after_copy()));
+        values.insert("fold_senders".to_owned(), json(settings.fold_senders));
         values.insert("auto_archive_signin_codes".to_owned(), json(settings.auto_archive_signin_codes));
         values.insert("keybindings_preset".to_owned(), json(crate::keybindings::preset()));
         values.insert("notify".to_owned(), json(s.native.prefs.notify));
@@ -73,6 +74,7 @@ impl Known {
         values.insert("view_layout".to_owned(), json(settings.view_layout));
         values.insert("row_lines".to_owned(), json(settings.row_lines));
         values.insert("split_width".to_owned(), json(settings.split_width));
+        values.insert("quiet_hours".to_owned(), json(settings.quiet_hours));
         Known {
             values,
             settings: s.mail.revisions().settings,
@@ -229,6 +231,13 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         s.send(Event::SetSplitWidth(v), tx);
         changed = true;
     }
+    if !holds("quiet_hours")
+        && let Some(v) = values.get("quiet_hours").and_then(|v| serde_json::from_value::<inbox_core::QuietHours>(v.clone()).ok())
+        && s.mail.settings().quiet_hours != v
+    {
+        s.send(Event::SetQuietHours(v), tx);
+        changed = true;
+    }
     if !holds("contact_pictures")
         && let Some(v) = values.get("contact_pictures").and_then(Value::as_bool)
         && s.mail.settings().contact_pictures != v
@@ -262,6 +271,13 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         && crate::mail::smart::done_after_copy() != v
     {
         s.send(Event::Glance(crate::mail::smart::Act::DoneAfterCopy(v)), tx);
+        changed = true;
+    }
+    if !holds("fold_senders")
+        && let Some(v) = values.get("fold_senders").and_then(Value::as_bool)
+        && s.mail.settings().fold_senders != v
+    {
+        s.send(Event::FoldSenders(v), tx);
         changed = true;
     }
     if !holds("auto_archive_signin_codes")

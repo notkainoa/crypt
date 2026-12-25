@@ -175,6 +175,52 @@ impl Worker {
         self.copy_when_fetched(rx, draft.to_owned(), att.id.clone());
         Ok((att, d))
     }
+    /// The same for a file that comes along with a message continued or forwarded: where it can't be
+    /// had just now (offline) it stands on the draft all the same, as Failed. Left out, nobody would
+    /// know, and a continued draft would go out without it and take the only copy with it. While it
+    /// stands there the draft is neither sent nor saved over the one on the server.
+    fn carry_part(&mut self, draft: &str, key: Key, message: String, part: String) -> Result<Draft> {
+        match self.attach_part(draft, key.clone(), message.clone(), part.clone()) {
+            Ok((_, d)) => Ok(d),
+            Err(f) => {
+                let facts = self.store.part_facts(&key.account, &message)?.into_iter().find(|(p, _)| *p == part).map(|(_, f)| f).ok_or(Fault::Stale)?;
+                let att = row(&facts.name, facts.mime.clone(), String::new(), facts.bytes, AttachState::Failed { reason: f.to_string() }, Some((message, part)));
+                self.store.add_attachment(draft, att).map_err(store_fault)
+            }
+        }
+    }
+    /// The files that couldn't be had, tried again: `draft`'s, or every draft's.
+    pub(super) fn fetch_failed(&mut self, draft: Option<&str>) {
+        let Ok(rows) = self.store.failed_attachments() else { return };
+        for (id, att, account, message, part) in rows.into_iter().filter(|r| draft.is_none_or(|d| d == r.0)) {
+            let Ok(Some(c)) = self.store.conversation_for(&account, &message) else { continue };
+            let Ok(rx) = self.start_fetch(Key::new(&account, c), message, part) else { continue };
+            crate::log::ok_or_note("store: settle_attachment failed", self.store.settle_attachment(&id, &att, AttachState::Fetching { received: 0, total: None }, None));
+            self.copy_when_fetched(rx, id, att);
+        }
+    }
+    /// AttachCopy: a file another draft holds, on this one too. Both name the same copy, which goes
+    /// once neither does.
+    pub(super) fn attach_held(&mut self, draft: &str, file: &str) -> Result<(DraftAttachment, Draft)> {
+        let to = self.attachable(draft)?;
+        let (account, mut att) = self.store.held_attachment(file)?.ok_or(Fault::Stale)?;
+        if att.state != AttachState::Ready {
+            // A forwarded file still on its way (or that failed) is fetched for this draft.
+            let (message, part) = att.source.ok_or(Fault::Stale)?;
+            let c = self.store.conversation_for(&account, &message)?.ok_or(Fault::Stale)?;
+            return self.attach_part(draft, Key::new(&account, c), message, part);
+        }
+        if !blobs::path(&self.dir, &att.blob).is_some_and(|p| p.is_file()) {
+            return Err(Fault::Stale);
+        }
+        att.id = inbox_mail::new_id();
+        // The message it came from is the other account's.
+        if to.account != account {
+            att.source = None;
+        }
+        let d = self.store.add_attachment(draft, att.clone()).map_err(store_fault)?;
+        Ok((att, d))
+    }
     /// The part's fetch (or cache hit), answered on a channel of its own.
     fn start_fetch(&mut self, key: Key, message: String, part: String) -> Result<oneshot::Receiver<Result<Answer>>> {
         let (tx, rx) = oneshot::channel();
@@ -246,8 +292,7 @@ impl Worker {
     }
     /// A forward carries the original's files, then its inline pictures of 2 KB or more (the
     /// body is plain text, so a picture reaches the recipient only as a file), each as
-    /// AttachPart. A file that can't be had now (offline, too large) is left out; the person
-    /// can add it.
+    /// AttachPart. One that can't be had now (offline) stands there as Failed (carry_part).
     pub(super) fn forward_files(&mut self, d: Draft, a: &str, parent: &str) -> Result<Draft> {
         let Some(conversation) = self.store.conversation_for(a, parent)? else { return Ok(d) };
         let key = Key::new(a, conversation);
@@ -261,9 +306,7 @@ impl Worker {
             if out.attachments.len() >= blobs::FILES_PER_DRAFT {
                 continue;
             }
-            if let Ok((_, nd)) = self.attach_part(&out.id, key.clone(), parent.to_owned(), part.clone()) {
-                out = nd;
-            }
+            out = self.carry_part(&out.id, key.clone(), parent.to_owned(), part.clone())?;
         }
         Ok(out)
     }
@@ -335,7 +378,8 @@ impl Worker {
         let entries: Vec<String> = match message {
             Some(m) if all.contains(&m) => vec![m],
             Some(_) => return Err(Fault::Stale),
-            None => all,
+            // The whole conversation: what was sent and received, never one's own unsent draft.
+            None => self.store.letter_ids(&key.account, &key.id)?,
         };
         if entries.is_empty() || entries.len() > 500 {
             return Err(Fault::Invalid);

@@ -9,23 +9,46 @@ pub fn registrable(host: &str) -> Option<String> {
     inbox_domain::registrable(host)
 }
 
+/// A header's value without its comments, or None for one that could be read two ways. What a sender
+/// chooses is repeated in the lines a server writes (the technical sender's address, the name a machine
+/// gives itself, a signature's identity), and in quotes it may hold anything, a bracket or a semicolon
+/// too. So quotes are only for plain words, nothing is escaped, and every bracket has its other half.
+fn plain(v: &str) -> Option<String> {
+    let mut plain = String::with_capacity(v.len());
+    let (mut depth, mut quoted, mut before) = (0usize, false, ' ');
+    for (n, c) in v.chars().enumerate() {
+        if n == 8192 || c == '\\' {
+            return None;
+        }
+        if quoted {
+            match c {
+                '"' => quoted = false,
+                _ if c.is_ascii_alphanumeric() || "+/=._-@:*".contains(c) => {}
+                _ => return None,
+            }
+        } else {
+            match c {
+                // After a closing quote a word ends: "a"@b is an address, not a word in quotes.
+                _ if before == '"' && !(c.is_whitespace() || c == ';' || c == ')') => return None,
+                '"' if before == '=' || before == '(' || before.is_whitespace() => quoted = true,
+                '"' => return None,
+                '(' => depth += 1,
+                ')' => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        if depth == 0 && c != ')' {
+            plain.push(if c.is_control() { ' ' } else { c });
+        }
+        before = c;
+    }
+    (depth == 0 && !quoted).then_some(plain)
+}
+
 /// Authentication-Results (RFC 8601) without its comments, split into the authserv-id and each
 /// result's words.
 fn parse(v: &str) -> Option<(String, Vec<Vec<String>>)> {
-    let mut plain = String::with_capacity(v.len());
-    let (mut depth, mut quoted) = (0usize, false);
-    for c in v.chars().take(8192) {
-        match c {
-            '"' if depth == 0 => {
-                quoted = !quoted;
-                plain.push(c)
-            }
-            '(' if !quoted => depth += 1,
-            ')' if !quoted && depth > 0 => depth -= 1,
-            _ if depth == 0 => plain.push(if c.is_control() { ' ' } else { c }),
-            _ => {}
-        }
-    }
+    let plain = plain(v)?;
     let mut parts = plain.split(';');
     let id = parts.next()?.split_whitespace().next()?.to_ascii_lowercase();
     let results = parts.take(32).map(|p| p.split_whitespace().map(|w| w.trim_matches('"').to_owned()).collect::<Vec<_>>()).filter(|w| !w.is_empty()).collect();
@@ -37,7 +60,8 @@ fn parse(v: &str) -> Option<(String, Vec<Vec<String>>)> {
 /// sender's own writing, so nothing below it is read). DMARC pass names it (header.from); else
 /// a DKIM pass whose signing domain (header.d, or header.i's domain) shares the From address's
 /// registrable domain; else an SPF pass whose smtp.mailfrom does (relaxed alignment, RFC 7489).
-/// None: no such header, not the receiving server's, or nothing aligned passed.
+/// None: no such header, not the receiving server's, or nothing aligned passed. Nor where it says two
+/// things of DMARC, or that it failed: one of a kind is all a server writes.
 pub fn authenticated(results: &[&str], from: &str, trusted: impl Fn(&str) -> bool) -> Option<String> {
     let (id, results) = parse(results.first()?)?;
     if !trusted(&id) {
@@ -46,8 +70,18 @@ pub fn authenticated(results: &[&str], from: &str, trusted: impl Fn(&str) -> boo
     let from_domain = registrable(from.rsplit_once('@')?.1.trim_end_matches('>'))?;
     let aligned = |d: &str| registrable(d.rsplit('@').next().unwrap_or(d)).filter(|r| *r == from_domain);
     let mut best: [Option<String>; 3] = [None, None, None];
+    let mut dmarc = 0;
     for words in &results {
-        let Some((method, result)) = words[0].split_once('=') else { continue };
+        let Some((method, result)) = words[0].split_once('=') else {
+            // "none" alone, where nothing was checked. Anything else isn't a result.
+            if results.len() == 1 && words[0].eq_ignore_ascii_case("none") { continue } else { return None }
+        };
+        if method.split('/').next().is_some_and(|m| m.eq_ignore_ascii_case("dmarc")) {
+            dmarc += 1;
+            if dmarc > 1 || ["fail", "reject", "quarantine"].iter().any(|r| result.eq_ignore_ascii_case(r)) {
+                return None;
+            }
+        }
         if !result.eq_ignore_ascii_case("pass") {
             continue;
         }
@@ -64,6 +98,46 @@ pub fn authenticated(results: &[&str], from: &str, trusted: impl Fn(&str) -> boo
         }
     }
     best.into_iter().flatten().next()
+}
+
+/// How Google signs what it found of a message.
+pub const GOOGLE: &str = "mx.google.com";
+
+/// What Google found of a message it took in, from its headers as Gmail's own server gives them:
+/// the copy it seals (ARC-Authentication-Results), which it writes above the Received line of the
+/// handover. All that came with the message, whatever it says of itself, is below that line, so
+/// nothing a sender writes is ever read. None where the lines above aren't all such as Google writes
+/// there, once: mail brought over from another server has that server's first. (One copied in as it
+/// came, by a program that adds no line at all, looks no different; every server adds one.)
+pub fn google_results(fields: &[(String, String)]) -> Option<&str> {
+    let mut sealed = None;
+    let mut delivered = false;
+    for (name, value) in fields {
+        if name.eq_ignore_ascii_case("ARC-Authentication-Results") {
+            sealed = sealed.or_else(|| value.split_once(';').filter(|(i, _)| i.trim().starts_with("i=")).map(|(_, results)| results));
+        } else if name.eq_ignore_ascii_case("Received") {
+            let value = plain(value)?;
+            let words: Vec<&str> = value.split([' ', '\t', ';']).filter(|w| !w.is_empty()).collect();
+            let mut by = words.windows(2).filter(|w| w[0].eq_ignore_ascii_case("by")).map(|w| w[1]);
+            // By SMTP, from whoever sent it. What Gmail fetches from another mailbox itself (POP3) was
+            // taken in elsewhere, and Google has checked nothing of its sender.
+            let mut with = words.windows(2).filter(|w| w[0].eq_ignore_ascii_case("with")).map(|w| w[1]);
+            let sent = with.next().is_some_and(|p| ["SMTP", "SMTPS", "ESMTP", "ESMTPS"].iter().any(|own| p.eq_ignore_ascii_case(own))) && with.next().is_none();
+            match (by.next(), by.next()) {
+                (Some(host), None) if host.eq_ignore_ascii_case(GOOGLE) => return sealed.filter(|_| sent),
+                // On its way inside Google, from one of its machines to another.
+                (Some(host), None) if sent && words[0].eq_ignore_ascii_case("by") && host.starts_with("2002:a05:") => {}
+                _ => return None,
+            }
+        } else if name.eq_ignore_ascii_case("Delivered-To") {
+            if std::mem::replace(&mut delivered, true) {
+                return None;
+            }
+        } else if !["X-Google-Smtp-Source", "X-Received", "ARC-Seal", "ARC-Message-Signature", "Return-Path", "X-Forwarded-To", "X-Forwarded-For"].iter().any(|own| name.eq_ignore_ascii_case(own)) {
+            return None;
+        }
+    }
+    None
 }
 
 /// RFC 8058's condition for one-click unsubscribe (round 10): a DKIM signature that the receiving

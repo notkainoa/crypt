@@ -1,5 +1,5 @@
 //! Aplos reader summary mode: two-card toggle between structured Summary and Full email cards,
-//! triage provenance badge, untriaged `"Triage now"` strip, key facts with 1-click copy,
+//! triage provenance badge, untriaged `"Sort now"` strip, key facts with 1-click copy,
 //! open questions, settled items, thread-wide files strip, and `"Why it's here"` disclosure.
 //!
 //! Layout & Rune invariants:
@@ -380,7 +380,14 @@ pub fn should_show_reader_summary(page: &ReaderPage, triage: &ThreadTriage) -> b
 /// display in the reader.
 pub fn eligible_triage<'a>(mail: &'a Mail, key: &Key) -> Option<&'a ThreadTriage> {
     let page = mail.reader().page.as_ref().filter(|p| p.key == *key)?;
-    eligible_triage_for_page(page)
+    if guess_unasked(mail, page) { None } else { eligible_triage_for_page(page) }
+}
+
+/// Whether the summary of `page` is only this computer's, for a person who has AI off. It's a line of
+/// the message said again over it, so the message stands alone; what was read as a fact (a parcel, a
+/// code, a total) still has its card on the message (`glance::card`).
+fn guess_unasked(mail: &Mail, page: &ReaderPage) -> bool {
+    !mail.ai.sorts_new_mail() && page.triage.as_ref().is_some_and(|t| crate::parts::rows::guessed_here(&t.row))
 }
 
 fn eligible_triage_for_page(page: &ReaderPage) -> Option<&ThreadTriage> {
@@ -408,7 +415,7 @@ pub fn default_opens_in_summary(mail: &Mail, key: &Key) -> bool {
     let Some(page) = mail.reader().page.as_ref().filter(|p| p.key == *key) else {
         return false;
     };
-    default_opens_in_summary_for_page(mail.settings().thread_read_mode, page)
+    !guess_unasked(mail, page) && default_opens_in_summary_for_page(mail.settings().thread_read_mode, page)
 }
 
 /// Whether `key` supports toggling between the Summary Card and Full email views (clicking the
@@ -497,7 +504,7 @@ pub fn is_summary(mail: &Mail, key: &Key, _show_composer: bool) -> bool {
     };
     let setting = mail.settings().thread_read_mode;
     let ks = key_str(key);
-    if !default_opens_in_summary_for_page(setting, page) {
+    if guess_unasked(mail, page) || !default_opens_in_summary_for_page(setting, page) {
         // Latch `Full` once the page is loaded without a summary (or when it opens in Full by
         // default) so late-arriving triage does not cause a layout jump.
         OPENED_AS.with_borrow_mut(|o| {
@@ -531,7 +538,7 @@ pub fn format_provenance(triage: &ThreadTriage) -> Option<String> {
     // Real mail sorted on this device is seeded too, but no model decided it.
     let by_model = matches!(triage.row.decided_by, DecidedBy::Decisions | DecidedBy::Thinking);
     if model == Some("aplos-demo-seed-v1") || (triage.row.state == TriageState::Seeded && by_model) {
-        return Some("Triaged · Demo".to_owned());
+        return Some("Sorted · Demo".to_owned());
     }
     match triage.row.decided_by {
         DecidedBy::Decisions | DecidedBy::Thinking => {
@@ -557,7 +564,7 @@ pub fn format_provenance(triage: &ThreadTriage) -> Option<String> {
                 }
                 None => "AI",
             };
-            Some(format!("Triaged · {provider}"))
+            Some(format!("Sorted by {provider}"))
         }
         DecidedBy::Heuristic | DecidedBy::Facts => Some("Heuristic".to_owned()),
         DecidedBy::KindMemory => Some("Learned rule".to_owned()),
@@ -573,7 +580,7 @@ pub fn format_due_chip_value(due_ms: i64, due_date_only: bool, clock: &LocalCloc
     if due_date_only {
         const DAY_MS: i64 = 86_400_000;
         const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        let today_days = (clock.now_ms + i64::from(clock.offset_s) * 1000).div_euclid(DAY_MS);
+        let today_days = clock.today();
         let due_days = due_ms.div_euclid(DAY_MS);
         match due_days - today_days {
             0 => "Today".to_owned(),
@@ -609,29 +616,38 @@ pub struct CodeStatus {
     pub expiry_note: Option<String>,
 }
 
-/// Evaluates whether a `HeroFact::Code` is still fresh at `now_ms`, matching `smart::fresh_code`
-/// and `inbox_core::signin` rules (5 min clock skew, 60 min max window, plus any stated expiry).
-pub fn code_status(now_ms: i64, date_ms: i64, stated_expires_ms: Option<i64>) -> CodeStatus {
+/// Whether a `HeroFact::Code` may still work at `now_ms`, and how long it says it has. It's expired
+/// once the time its mail says is over (`inbox_core::signin::Life`), however long that is, or an hour
+/// after it came when it says none; never while what it says can't be read.
+pub fn code_status(now_ms: i64, date_ms: i64, life: inbox_core::signin::Life) -> CodeStatus {
+    use inbox_core::signin::{AHEAD_MS, Stops};
     let age = now_ms.saturating_sub(date_ms);
-    if !(-inbox_core::signin::AHEAD_MS..crate::mail::smart::CODE_FRESH_MS).contains(&age) {
-        return CodeStatus { fresh: false, expiry_note: None };
-    }
-    if let Some(exp) = stated_expires_ms {
-        let ends = inbox_core::signin::ends(date_ms, Some(exp));
-        if now_ms >= ends {
-            return CodeStatus { fresh: false, expiry_note: None };
-        }
-        let left = ((ends - now_ms).max(0) + 59_999) / 60_000;
-        return CodeStatus {
-            fresh: true,
-            expiry_note: Some(format!("expires in {left} min")),
+    let fresh = age >= -AHEAD_MS
+        && match life.stops {
+            Stops::Unsaid => age < crate::mail::smart::CODE_FRESH_MS,
+            Stops::After(ms) => age < ms,
+            Stops::Unclear => true,
         };
+    // Told in minutes, so only in its last hour.
+    let left = life.told.filter(|_| fresh).map(|ms| ms - age).filter(|left| (1..=3_600_000).contains(left));
+    CodeStatus { fresh, expiry_note: left.map(|left| format!("expires in {} min", (left + 59_999) / 60_000)) }
+}
+
+/// What a code's mail says of when it stops working: its whole `text`, when that is here, and how long
+/// the row says it has, which the engine may have read in its HTML. From a preview alone nothing is
+/// known to be over: the rest may give it longer.
+pub(crate) fn code_life(text: Option<&str>, preview: &str, row: Option<i64>) -> inbox_core::signin::Life {
+    use inbox_core::signin::{Life, Stops, life};
+    let read = life(text.unwrap_or(preview));
+    match (text, row.filter(|ms| *ms > 0)) {
+        (None, _) => Life { stops: Stops::Unclear, ..read },
+        (Some(_), Some(ms)) if read.stops == Stops::Unsaid => Life { stops: Stops::After(ms), told: Some(ms) },
+        _ => read,
     }
-    CodeStatus { fresh: true, expiry_note: None }
 }
 
 /// Resolves `CodeStatus` for `page`/`triage` using the provenance (or newest external) message's
-/// timestamp and any stated expiry from `Summary.signin` or the message body.
+/// timestamp and what the message says of when it stops working (else `Summary.signin`).
 pub(crate) fn code_status_for_page(
     mail: &Mail,
     key: &Key,
@@ -649,16 +665,9 @@ pub(crate) fn code_status_for_page(
         return CodeStatus { fresh: true, expiry_note: None };
     };
     let date_ms = m.header.date;
-    let stated_expires = mail
-        .summary(key)
-        .and_then(|s| s.signin.as_ref().and_then(|si| si.expires))
-        .or_else(|| {
-            let text = m.header.text.as_deref().unwrap_or(&m.header.preview);
-            inbox_core::signin::lasts(text)
-                .or_else(|| inbox_core::signin::lasts(&m.header.preview))
-                .map(|dur| date_ms.saturating_add(dur))
-        });
-    code_status(mail.clock().now_ms, date_ms, stated_expires)
+    let row = mail.summary(key).and_then(|s| s.signin.as_ref()?.expires).map(|at| at - date_ms);
+    let life = code_life(m.header.text.as_deref().filter(|_| !m.header.clipped), &m.header.preview, row);
+    code_status(mail.clock().now_ms, date_ms, life)
 }
 
 fn hero_glyph(hero: &HeroFact) -> &'static Icon {
@@ -1338,7 +1347,7 @@ fn compact_strip_content(
                 .font(ty::UI)
                 .color(i.muted)
                 .group_color(i.text)
-                .truncate_fade()
+                .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -1641,7 +1650,7 @@ fn compact_full_strip_content(k: &Kit, meta: &str) -> El {
                 .font(ty::META)
                 .color(i.faint)
                 .group_color(i.muted)
-                .truncate_fade()
+                .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -1709,7 +1718,7 @@ pub fn compact_full_strip<S: Host>(
 }
 
 /// Quiet slim bar shown above untriaged (`page.triage.is_none()` or `Pending` / `Failed`) emails
-/// with a 1-click `"Triage now"` action guarded against concurrent triage runs.
+/// with a 1-click `"Sort now"` action guarded against concurrent triage runs.
 pub fn untriaged_strip<S: Host>(
     k: &Kit,
     mail: &Mail,
@@ -1721,6 +1730,10 @@ pub fn untriaged_strip<S: Host>(
     if matches!(state, Some(TriageState::Ready | TriageState::Seeded | TriageState::Stale)) {
         return None;
     }
+    // With AI off a message it never saw is only a message.
+    if state.is_none() && !mail.ai.sorts_new_mail() {
+        return None;
+    }
     let i = theme::ink(k.dark);
     let reach = bleed(look, 0.0);
     let is_pending = state == Some(TriageState::Pending);
@@ -1730,9 +1743,9 @@ pub fn untriaged_strip<S: Host>(
     let status_text = if is_pending {
         "Triaging…"
     } else if is_failed && !busy {
-        "Triage failed"
+        "The AI couldn't sort this"
     } else {
-        "Not triaged yet"
+        "Not sorted yet"
     };
 
     let key_clone = key.clone();
@@ -1754,7 +1767,7 @@ pub fn untriaged_strip<S: Host>(
         let btn = row()
             .key("triage-now-btn")
             .role("button")
-            .label("Triage now")
+            .label("Sort now")
             .h(22.0)
             .px(8.0)
             .center_y()
@@ -1769,7 +1782,7 @@ pub fn untriaged_strip<S: Host>(
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(
-                text("Triage now")
+                text("Sort now")
                     .font(ty::META)
                     .color(i.muted)
                     .group_color(i.text)
@@ -1798,6 +1811,7 @@ pub fn untriaged_strip<S: Host>(
             .child(icon(&SUMMARY_LINES, 13.0).color(i.faint).a11y_hidden())
             .child(
                 text(status_text)
+                    .role(if is_failed && !busy { "alert" } else { "status" })
                     .font(ty::META)
                     .color(i.faint)
                     .truncate()
@@ -1904,7 +1918,7 @@ pub fn format_why_explanation(triage: &ThreadTriage) -> String {
         DecidedBy::Unknown => None,
         DecidedBy::Facts => Some("from message facts"),
         DecidedBy::Heuristic => Some("by inbox rules"),
-        DecidedBy::Decisions | DecidedBy::Thinking => Some("by AI triage"),
+        DecidedBy::Decisions | DecidedBy::Thinking => Some("by AI"),
         DecidedBy::KindMemory => Some("from earlier mail from this sender"),
         DecidedBy::User => Some("chosen by you"),
     };
@@ -1912,14 +1926,14 @@ pub fn format_why_explanation(triage: &ThreadTriage) -> String {
     if let Some(src) = source {
         parts.push(src.to_owned());
     }
-    if let Some(why) = triage.row.why.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+    if let Some(why) = triage.row.why.as_deref().map(str::trim).filter(|w| !w.is_empty()).and_then(crate::parts::why::may_say) {
         parts.push(why.to_owned());
     }
     parts.join("  ·  ")
 }
 
 /// Builds the inner body of `summary_card`:
-/// - Zero noisy chrome (no "Summary" header, no "Triaged · Demo" badge, no "Why it's here",
+/// - Zero noisy chrome (no "Summary" header, no "Sorted · Demo" badge, no "Why it's here",
 ///   no separate "Open questions" or redundant human "Facts" table).
 /// - Consistent top-right dark well-chip for due dates across every card shape.
 /// - Structured Hero layout (Concept A) with dark well-chips & real attachment filenames (Concept D).
@@ -1945,7 +1959,7 @@ fn summary_card_body<S: Host>(
         .or_else(|| {
             summary.and_then(|s| match s.hero.as_ref() {
                 Some(HeroFact::Total { kind: HeroTotalKind::Invoice, due: Some(w), .. }) => {
-                    Some(format_due_chip_value(w.ms, w.date_only, clock))
+                    Some(format_due_chip_value(w.ms, true, clock))
                 }
                 _ => None,
             })
@@ -2072,7 +2086,7 @@ pub fn summary_card<S: Host>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use inbox_api::{SummaryFact, ThreadSummary, ThreadTriageRow};
 
@@ -2171,7 +2185,7 @@ mod tests {
         );
         let text = format_why_explanation(&triage);
         assert!(text.contains("Inbox · Needs you"));
-        assert!(text.contains("by AI triage"));
+        assert!(text.contains("by AI"));
         assert!(text.contains("Direct question about Friday's launch"));
     }
 
@@ -2189,15 +2203,15 @@ mod tests {
         t.model = Some("gemini-2.5-flash".into());
         assert_eq!(format_provenance(&t).as_deref(), Some("Updating…"));
 
-        // Demo seed model or a seeded model decision -> "Triaged · Demo"
+        // Demo seed model or a seeded model decision -> "Sorted · Demo"
         t.row.state = TriageState::Ready;
         t.model = Some("aplos-demo-seed-v1".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Demo"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted · Demo"));
 
         t.row.state = TriageState::Seeded;
         t.row.decided_by = DecidedBy::Decisions;
         t.model = None;
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Demo"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted · Demo"));
 
         // Real mail sorted on this device while AI is off never reads as demo.
         t.row.decided_by = DecidedBy::Heuristic;
@@ -2207,32 +2221,32 @@ mod tests {
         t.row.state = TriageState::Ready;
         t.row.decided_by = DecidedBy::Decisions;
         t.model = Some("gemini-2.5-flash".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Gemini"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by Gemini"));
 
         t.model = Some("google/gemini-2.5-pro".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Gemini"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by Gemini"));
 
         t.row.decided_by = DecidedBy::Thinking;
         t.model = Some("claude-sonnet-4-5".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · Claude"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by Claude"));
 
         t.model = Some("gpt-4o-mini".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · OpenAI"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by OpenAI"));
 
         t.model = Some("o3-mini".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · OpenAI"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by OpenAI"));
 
         t.model = Some("o4-mini".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · OpenAI"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by OpenAI"));
 
         t.model = Some("o1".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · OpenAI"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by OpenAI"));
 
         t.model = Some("llama-3.3-70b".into());
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · AI"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by AI"));
 
         t.model = None;
-        assert_eq!(format_provenance(&t).as_deref(), Some("Triaged · AI"));
+        assert_eq!(format_provenance(&t).as_deref(), Some("Sorted by AI"));
 
         // Deterministic / learned / user sources
         t.row.decided_by = DecidedBy::Heuristic;
@@ -2350,6 +2364,7 @@ mod tests {
         fields.from = "me@example.com".into();
         fields.body = "Sounds good, let's do Thursday at 3pm!".into();
         let draft = crate::compose::Draft {
+            went: false,
             id: "draft-1".into(),
             account: "acct-1".into(),
             server: inbox_api::DraftServer::Local,
@@ -2362,6 +2377,7 @@ mod tests {
             engine: false,
             parent: Some("m-1".into()),
             begun_in: None,
+            answers: None,
         };
         composer.load(draft);
         assert_eq!(
@@ -2753,8 +2769,8 @@ mod tests {
 
     #[test]
     fn hero_code_fresh_vs_expired_routes_copy_code_and_hides_when_expired() {
+        let says = inbox_core::signin::life;
         let base_ms = 1_800_000_000_000_i64;
-        let expires_ms = base_ms + 15 * 60_000;
         let clock = LocalClock::new(base_ms + 5 * 60_000, 0);
         let key = Key::new("acct-1", "otp-1");
         let hero = HeroFact::Code {
@@ -2764,7 +2780,7 @@ mod tests {
         };
 
         // 5 min after arrival with 15 min expiry -> fresh, "expires in 10 min".
-        let st_fresh = code_status(base_ms + 5 * 60_000, base_ms, Some(expires_ms));
+        let st_fresh = code_status(base_ms + 5 * 60_000, base_ms, says("It expires in 15 minutes."));
         assert!(st_fresh.fresh);
         assert_eq!(st_fresh.expiry_note.as_deref(), Some("expires in 10 min"));
         assert_eq!(compact_hero_label(&hero, &clock, true).as_deref(), Some("Code 482913"));
@@ -2782,7 +2798,7 @@ mod tests {
         );
 
         // Past stated expiry (16 min later) -> expired, muted, no Copy button, hidden from compact strip.
-        let st_expired = code_status(base_ms + 16 * 60_000, base_ms, Some(expires_ms));
+        let st_expired = code_status(base_ms + 16 * 60_000, base_ms, says("It expires in 15 minutes."));
         assert!(!st_expired.fresh);
         assert_eq!(compact_hero_label(&hero, &clock, false), None);
 
@@ -2791,8 +2807,39 @@ mod tests {
         assert_eq!(d_expired.quiet, vec!["Harbor · Sign-in code · expired"]);
         assert!(d_expired.buttons.is_empty());
 
+        // One that says it works for longer isn't expired, and can be copied, until that is over.
+        let (hour, day) = (3_600_000, 24 * 3_600_000);
+        for (text, age, fresh, note) in [
+            ("Valid for 24 hours.", hour / 12, true, None),
+            ("Valid for 24 hours.", 5 * hour, true, None),
+            ("Valid for 24 hours.", day - hour / 3, true, Some("expires in 20 min")),
+            ("Valid for 24 hours.", day, false, None),
+            ("Good for 3 days.", 2 * day, true, None),
+            ("Good for 3 days.", 3 * day, false, None),
+            // When it can't be read, it isn't said.
+            ("It expires tomorrow at 9 AM.", 5 * hour, true, None),
+            // Two times: which one is the code's isn't known, so none is told, and it goes by the later.
+            ("The code expires in 10 minutes. The link is valid for 24 hours.", hour / 12, true, None),
+            ("The code expires in 10 minutes. The link is valid for 24 hours.", 5 * hour, true, None),
+            ("The code expires in 10 minutes. The link is valid for 24 hours.", day, false, None),
+        ] {
+            let st = code_status(base_ms + age, base_ms, says(text));
+            assert_eq!((st.fresh, st.expiry_note.as_deref()), (fresh, note), "{text:?} after {} min", age / 60_000);
+            let shown = build_hero_display(&hero, &key, &LocalClock::new(base_ms + age, 0), &st);
+            assert_eq!((shown.muted_expired, shown.buttons.is_empty()), (!fresh, !fresh), "{text:?}: Copy stays while it may work");
+        }
+
+        // Only its start is here: not said to be expired, whatever that says. The row's time is its
+        // HTML's, for a text that says none.
+        let start = "Your code is 482913. It expires in 10 minutes.";
+        assert!(code_status(base_ms + hour, base_ms, code_life(None, start, None)).fresh);
+        assert!(code_status(base_ms + 2 * hour, base_ms, code_life(None, "", None)).fresh);
+        assert!(!code_status(base_ms + hour, base_ms, code_life(Some(start), start, Some(day))).fresh);
+        assert!(code_status(base_ms + 2 * hour, base_ms, code_life(Some("Your code is 482913."), "", Some(day))).fresh);
+        assert!(!code_status(base_ms + day, base_ms, code_life(Some("Your code is 482913."), "", Some(day))).fresh);
+
         // No stated expiry, > 60 min old -> expired.
-        let st_old = code_status(base_ms + 65 * 60_000, base_ms, None);
+        let st_old = code_status(base_ms + 65 * 60_000, base_ms, says("Enter it to sign in."));
         assert!(!st_old.fresh);
     }
 
@@ -2838,18 +2885,42 @@ mod tests {
         }
     }
 
-    struct ReaderTestHost {
-        mail: Mail,
+    pub(crate) struct ReaderTestHost {
+        pub(crate) mail: Mail,
         html: crate::html::Html,
-        composer: crate::compose::Composer,
+        pub(crate) composer: crate::compose::Composer,
         key: Key,
-        pane_w: f32,
+        pub(crate) pane_w: f32,
         pane_h: f32,
+        /// How many times something asked for a rewrite from the notes.
+        pub(crate) rewrites: usize,
+    }
+
+    impl ReaderTestHost {
+        /// A host with `composer` open over an empty mailbox.
+        pub(crate) fn writing(composer: crate::compose::Composer) -> ReaderTestHost {
+            ReaderTestHost {
+                mail: Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new()),
+                html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+                composer,
+                key: Key::new("a1", "c1"),
+                pane_w: 840.0,
+                pane_h: 560.0,
+                rewrites: 0,
+            }
+        }
     }
 
     impl Host for ReaderTestHost {
         fn mail(&self) -> &Mail { &self.mail }
-        fn send(&mut self, event: Event, _tx: &mut Tx) { let _ = self.mail.step(event, 0.0); }
+        fn send(&mut self, event: Event, _tx: &mut Tx) {
+            if matches!(event, Event::ComposeFromNotes { .. }) {
+                // Counted, not run: nothing here reaches a provider.
+                self.rewrites += 1;
+                return;
+            }
+            let _ = self.mail.step(event, 0.0);
+        }
         fn send_quiet(&mut self, event: Event) { let _ = self.mail.step(event, 0.0); }
         fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
         fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
@@ -2874,7 +2945,7 @@ mod tests {
         fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
         fn composer(&self) -> &crate::compose::Composer { &self.composer }
         fn compose_mut(&mut self) -> &mut crate::compose::Composer { &mut self.composer }
-        fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+        fn compose_edit(&mut self, field: crate::compose::Field) -> &mut rune::TextEdit { self.composer.edit(field) }
         fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
         fn compose_enter(&mut self, _: crate::compose::Field) {}
         fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
@@ -3012,7 +3083,7 @@ mod tests {
             boxes: Vec::new(),
             unified: Vec::new(),
             inbox: inbox_api::Count { total: 1, unread: 1 },
-            provider_inbox: None,
+            provider_inbox: None, needs_you: vec![],
             provider_starred: None,
             starred: inbox_api::Count::default(),
         };
@@ -3160,6 +3231,7 @@ mod tests {
             mailboxes: vec!["inbox".into()],
             fresh: false,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,
@@ -3180,6 +3252,7 @@ mod tests {
             key: key.clone(),
             pane_w: 840.0,
             pane_h: 560.0,
+            rewrites: 0,
         };
         let mut rt = rune::Runtime::new(host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
@@ -3276,6 +3349,7 @@ mod tests {
             key: nl_key.clone(),
             pane_w: 460.0,
             pane_h: 560.0,
+            rewrites: 0,
         };
         let mut nl_rt = rune::Runtime::new(nl_host, reader_test_view, (460.0, 560.0), rune::Env::new(true, 1.0));
         nl_rt.frame(0.0);
@@ -3334,6 +3408,7 @@ mod tests {
             key: full_key.clone(),
             pane_w: 840.0,
             pane_h: 560.0,
+            rewrites: 0,
         };
         let mut full_rt = rune::Runtime::new(full_host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
         full_rt.frame(0.0);
@@ -3380,6 +3455,7 @@ mod tests {
             key: inv_key.clone(),
             pane_w: 840.0,
             pane_h: 560.0,
+            rewrites: 0,
         };
         let mut inv_rt = rune::Runtime::new(inv_host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
         inv_rt.frame(0.0);
@@ -3446,6 +3522,7 @@ mod tests {
             key: empty_key.clone(),
             pane_w: 840.0,
             pane_h: 560.0,
+            rewrites: 0,
         };
         let mut empty_rt = rune::Runtime::new(empty_host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
         empty_rt.frame(0.0);
@@ -3453,6 +3530,26 @@ mod tests {
         assert!(!empty_elems.iter().any(|e| e.key.as_deref() == Some("summary-static-strip")));
         assert!(!empty_elems.iter().any(|e| e.key.as_deref() == Some("summary-compact-strip")));
         assert!(!empty_elems.iter().any(|e| e.key.as_deref() == Some("untriaged-strip")));
+
+        // Never triaged: the strip offers it only where AI sorts new mail by itself.
+        for auto_triage in [false, true] {
+            let key = Key::new("acct-1", "conv-untriaged");
+            let page = make_custom_page(&key, "Lunch?", "Sam", "sam@example.com", "Thai place at 12:30?", now_ms, None);
+            let mut mail = make_mail_with_page(ThreadReadMode::Smart, now_ms, &key, page);
+            mail.ai.config = Some(inbox_api::AiConfigView { auto_triage, ..Default::default() });
+            let host = ReaderTestHost {
+                mail,
+                html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+                composer: crate::compose::Composer::new(None),
+                key,
+                pane_w: 840.0,
+                pane_h: 560.0,
+                rewrites: 0,
+            };
+            let mut rt = rune::Runtime::new(host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert_eq!(rt.elements().iter().any(|e| e.key.as_deref() == Some("untriaged-strip")), auto_triage);
+        }
 
         // 2. Impostor-flagged message with Ready triage -> zero summary box, zero untriaged strip.
         let imp_key = Key::new("acct-1", "conv-impostor-no-summary");
@@ -3487,6 +3584,7 @@ mod tests {
             key: imp_key.clone(),
             pane_w: 840.0,
             pane_h: 560.0,
+            rewrites: 0,
         };
         let mut imp_rt = rune::Runtime::new(imp_host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
         imp_rt.frame(0.0);
@@ -3539,6 +3637,7 @@ mod tests {
             key: key.clone(),
             pane_w: 840.0,
             pane_h: 560.0,
+            rewrites: 0,
         };
         let mut rt = rune::Runtime::new(host, reader_test_view, (840.0, 560.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);

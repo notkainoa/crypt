@@ -20,6 +20,13 @@ pub fn automated(category: &str, address: Option<&str>) -> bool {
     filed || robot
 }
 
+/// An address whose mail nobody reads, by its own name (no-reply@, do-not-reply@, mailer-daemon@). Not
+/// every robot's: a shop's orders@ or billing@ may well be read by someone.
+pub fn unread_address(address: &str) -> bool {
+    let local: String = address.trim().split(['@', '+']).next().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    ["noreply", "donotreply", "mailerdaemon"].iter().any(|w| local.contains(w)) || matches!(local.as_str(), "postmaster" | "bounce" | "bounces" | "nobody")
+}
+
 /// A line that reads as code or a program's output: indented four spaces or a tab, a command's
 /// option at its start, a long unbroken token, or dense with symbols.
 pub fn code_line(l: &str) -> bool {

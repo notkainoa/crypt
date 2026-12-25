@@ -58,6 +58,8 @@ pub struct TriageRecord {
     pub awaiting_reply: bool,
     pub waiting_overdue: bool,
     pub why: Option<String>,
+    /// The sentence that asks, as the sender wrote it (`ThreadTriageRow::quote`).
+    pub quote: Option<String>,
     pub prompt_injection_suspected: bool,
     pub model: Option<String>,
     pub prompt_version: u32,
@@ -330,6 +332,19 @@ const LIVE_CONVS_SLOT_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox) AS 
       AND s.a NOT IN (SELECT value FROM json_each(?1))
 )";
 
+/// `LIVE_CONVS_SLOT_CTE` from the older of the two cutoffs (`?2`, `?3`) on, so `slot_date` skips the
+/// mail before both. Only for questions that take nothing older than either: `triage_scope_counts`
+/// also counts 90 days and everything.
+const LIVE_CONVS_SINCE_SLOT_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox) AS (
+    SELECT s.a, s.id, s.date,
+           EXISTS(SELECT 1 FROM scope_slot i WHERE i.scope = '@inboxes' AND i.a = s.a AND i.id = s.id)
+    FROM scope_slot s
+    WHERE s.scope = '@live'
+      AND s.date >= min(?2,?3)
+      AND s.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+      AND s.a NOT IN (SELECT value FROM json_each(?1))
+)";
+
 const LIVE_CONVS_FALLBACK_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox) AS (
     SELECT c.a, c.id, c.last_ms,
            EXISTS(
@@ -411,6 +426,9 @@ struct Detail {
     quick_replies: Vec<SuggestedAction>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     waiting_overdue: bool,
+    /// Absent in what an earlier build kept, which an earlier build in turn leaves out unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quote: Option<String>,
 }
 
 impl TriageRecord {
@@ -452,6 +470,7 @@ impl TriageRecord {
             reader_actions,
             quick_replies,
             waiting_overdue: self.waiting_overdue,
+            quote: self.quote.clone(),
         })
         .unwrap_or_default()
     }
@@ -557,7 +576,18 @@ impl Store {
     /// (0 for none); another one by now refuses it. Marks the conversation for the projection.
     pub fn put_thread_triage(&mut self, rec: &TriageRecord, expect_rev: Option<u64>, now_ms: i64) -> Result<TriageCommit> {
         let tx = self.db.transaction()?;
-        let commit = put_record(&tx, rec, expect_rev, now_ms)?;
+        // Deciding again doesn't forget that a payment page was opened.
+        let mut rec = std::borrow::Cow::Borrowed(rec);
+        if rec.row_actions.iter().chain(&rec.reader_actions).any(|x| x.kind == ActionKind::PayInvoice)
+            && let Some(was) = read_record(&tx, &rec.account, &rec.conversation)?
+        {
+            let opened = |id: &str| was.row_actions.iter().chain(&was.reader_actions).find(|x| x.id == id).and_then(|x| x.opened_ms);
+            let rec = rec.to_mut();
+            for act in rec.row_actions.iter_mut().chain(&mut rec.reader_actions) {
+                act.opened_ms = act.opened_ms.or_else(|| opened(&act.id));
+            }
+        }
+        let commit = put_record(&tx, &rec, expect_rev, now_ms)?;
         if matches!(commit, TriageCommit::Written { .. }) && self.indexed {
             tx.execute("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)", params![rec.account, rec.conversation])?;
             Self::publish(&tx, false)?;
@@ -755,6 +785,7 @@ impl Store {
     /// it is also kept as the sender's rule. Republishes the conversation.
     pub fn set_triage_override(&mut self, fb: &TriageFeedback, now_ms: i64) -> Result<()> {
         let (a, c) = (&fb.thread_key.account, &fb.thread_key.id);
+        let own = if fb.remember_sender { self.own_addresses(a).unwrap_or_default() } else { vec![] };
         let tx = self.db.transaction()?;
         let clear = fb.bucket.is_none() && fb.section.is_none() && fb.treatment.is_none();
         // A Home section implies Home; a bucket other than Home has no section.
@@ -767,7 +798,7 @@ impl Store {
         )?;
         if fb.remember_sender
             && !clear
-            && let Some(sender) = conversation_sender(&tx, a, c)?
+            && let Some(sender) = conversation_sender(&tx, a, c, &own)?
         {
             put_rule(&tx, &SenderRule { account: a.clone(), sender, shape: String::new(), job: None, bucket, section, treatment: fb.treatment, source: "user".into(), hits: 0, at_ms: now_ms })?;
         }
@@ -777,6 +808,97 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// What the person files by hand, all of it or none: every conversation there, and with
+    /// `remember_sender` the first one's sender from now on. Answers what undoes it
+    /// (`take_back_triage`), as it all was before.
+    pub fn file_triage(&mut self, file: &TriageFile, now_ms: i64) -> Result<TriageFiled> {
+        let Some(first) = file.keys.first() else { return Ok(TriageFiled::default()) };
+        let stood = self.thread_triage(&first.account, &first.id)?.map(|t| TriagePlace { bucket: Some(t.row.bucket), section: t.row.section });
+        let to = file.to.kept();
+        let own = if file.remember_sender { self.own_addresses(&first.account).unwrap_or_default() } else { vec![] };
+        let tx = self.db.transaction()?;
+        let mut back = TriageTakeBack { from: to, moves: Vec::with_capacity(file.keys.len()), rule: None };
+        for key in &file.keys {
+            // One that's gone (deleted on another device meanwhile) isn't moved, nor counted as if it was.
+            if !tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM conversations WHERE a=?1 AND id=?2)")?.query_row(params![key.account, key.id], |r| r.get::<_, bool>(0))? {
+                continue;
+            }
+            let was = live_override(&tx, key)?.unwrap_or_default();
+            back.moves.push(TriageMoveBack { key: key.clone(), to: TriagePlace { bucket: was.bucket, section: was.section }, treatment: was.treatment });
+            put_override(&tx, key, to, None, now_ms)?;
+            if self.indexed {
+                tx.prepare_cached("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)")?.execute(params![key.account, key.id])?;
+            }
+        }
+        if file.remember_sender
+            && let Some(sender) = conversation_sender(&tx, &first.account, &first.id, &own)?
+        {
+            let was = tx
+                .prepare_cached("SELECT job,bucket,section,treatment,source,hits FROM triage_sender_rules WHERE a=?1 AND sender=?2 AND shape='' AND deleted=0")?
+                .query_row(params![first.account, sender], |r| {
+                    let slug = |at: usize| r.get::<_, Option<String>>(at);
+                    Ok(TriageRuleWas {
+                        job: slug(0)?.as_deref().and_then(AplosJob::from_slug),
+                        place: TriagePlace { bucket: slug(1)?.as_deref().and_then(SidebarBucket::from_slug), section: slug(2)?.as_deref().and_then(HomeSection::from_slug) },
+                        treatment: slug(3)?.as_deref().and_then(Treatment::from_slug),
+                        source: r.get(4)?,
+                        hits: r.get::<_, i64>(5)?.max(0) as u64,
+                    })
+                })
+                .optional()?;
+            put_rule(&tx, &SenderRule { account: first.account.clone(), sender: sender.clone(), shape: String::new(), job: None, bucket: to.bucket, section: to.section, treatment: None, source: "user".into(), hits: 0, at_ms: now_ms })?;
+            back.rule = Some(TriageRuleBack { account: first.account.clone(), sender, was });
+        }
+        if self.indexed {
+            Self::publish(&tx, false)?;
+        }
+        tx.commit()?;
+        Ok(TriageFiled { back, stood })
+    }
+
+    /// Undo of a filing, all of it or none: every conversation back to where the person had it before,
+    /// or to what sorts the mail, and the sender's rule as it was. One moved again since (another
+    /// device, another choice) isn't where the filing put it any more: it stays, and is answered. A
+    /// rule changed since stays too.
+    pub fn take_back_triage(&mut self, back: &TriageTakeBack, now_ms: i64) -> Result<Vec<inbox_api::Key>> {
+        let from = back.from.kept();
+        let tx = self.db.transaction()?;
+        let mut left = Vec::new();
+        for m in &back.moves {
+            if live_override(&tx, &m.key)?.map(|o| TriagePlace { bucket: o.bucket, section: o.section }) != Some(from) {
+                left.push(m.key.clone());
+                continue;
+            }
+            put_override(&tx, &m.key, m.to.kept(), m.treatment, now_ms)?;
+            if self.indexed {
+                tx.prepare_cached("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)")?.execute(params![m.key.account, m.key.id])?;
+            }
+        }
+        if let Some(r) = &back.rule {
+            let sender = r.sender.trim().to_lowercase();
+            let now: Option<(Option<String>, Option<String>)> = tx
+                .prepare_cached("SELECT bucket,section FROM triage_sender_rules WHERE a=?1 AND sender=?2 AND shape='' AND source='user' AND deleted=0")?
+                .query_row(params![r.account, sender], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            if now == Some((from.bucket.map(|b| b.slug().to_owned()), from.section.map(|s| s.slug().to_owned()))) {
+                match &r.was {
+                    Some(was) => {
+                        let rule = SenderRule { account: r.account.clone(), sender, shape: String::new(), job: was.job, bucket: was.place.bucket, section: was.place.section, treatment: was.treatment, source: was.source.clone(), hits: was.hits, at_ms: now_ms };
+                        put_rule(&tx, &rule)?;
+                    }
+                    None => {
+                        tx.execute("UPDATE triage_sender_rules SET deleted=1,revision=revision+1,at_ms=?3 WHERE a=?1 AND sender=?2 AND shape=''", params![r.account, sender, now_ms])?;
+                    }
+                }
+            }
+        }
+        if self.indexed {
+            Self::publish(&tx, false)?;
+        }
+        tx.commit()?;
+        Ok(left)
     }
 
     /// The person's live move of a conversation, if any.
@@ -818,15 +940,26 @@ impl Store {
         Ok(())
     }
 
-    /// The rule for a sender's mail of one shape, else for all of it.
+    /// The rule for a sender's mail of one shape, else for all of it. What the person said of where it
+    /// goes comes before anything learned, and of what they said the latest.
     pub fn sender_rule(&self, a: &str, sender: &str, shape: &str) -> Result<Option<SenderRule>> {
+        const SAID: &str = "source IN ('user','accepted_offer') AND (bucket IS NOT NULL OR job IS NOT NULL)";
+        self.rule_where(a, sender, shape, &format!("shape IN (?3,'') AND deleted=0 ORDER BY {SAID} DESC,CASE WHEN {SAID} THEN at_ms END DESC,shape=''"))
+    }
+
+    /// The rule kept for a sender's mail of exactly this shape, whatever else is kept of them.
+    pub fn sender_rule_of(&self, a: &str, sender: &str, shape: &str) -> Result<Option<SenderRule>> {
+        self.rule_where(a, sender, shape, "shape=?3 AND deleted=0")
+    }
+
+    fn rule_where(&self, a: &str, sender: &str, shape: &str, which: &str) -> Result<Option<SenderRule>> {
         if !self.has_table("triage_sender_rules")? {
             return Ok(None);
         }
         let sender = sender.trim().to_lowercase();
         Ok(self
             .db
-            .prepare_cached("SELECT a,sender,shape,job,bucket,section,treatment,source,hits,at_ms FROM triage_sender_rules WHERE a=?1 AND sender=?2 AND shape IN (?3,'') AND deleted=0 ORDER BY shape='' LIMIT 1")?
+            .prepare_cached(&format!("SELECT a,sender,shape,job,bucket,section,treatment,source,hits,at_ms FROM triage_sender_rules WHERE a=?1 AND sender=?2 AND {which} LIMIT 1"))?
             .query_row(params![a, sender, shape], |r| {
                 Ok(SenderRule {
                     account: r.get(0)?,
@@ -904,8 +1037,9 @@ impl Store {
     /// Answers the count now and whether it just reached `LEARNING_OFFER_AT` (offer the rule
     /// once: the offer is remembered).
     pub fn record_triage_signal(&mut self, a: &str, c: &str, signal: &str, now_ms: i64) -> Result<(u32, bool)> {
+        let own = self.own_addresses(a).unwrap_or_default();
         let tx = self.db.transaction()?;
-        let Some(sender) = conversation_sender(&tx, a, c)? else {
+        let Some(sender) = conversation_sender(&tx, a, c, &own)? else {
             return Ok((0, false));
         };
         tx.execute(
@@ -1021,15 +1155,25 @@ impl Store {
     /// Release holds that ended by `now_ms` (or every hold with `i64::MAX`), republishing those
     /// conversations. Answers the released keys.
     pub fn release_triage_holds(&mut self, now_ms: i64) -> Result<Vec<(String, String)>> {
+        self.release_holds("until_ms<=?1", params![now_ms])
+    }
+
+    /// Release an account's holds on conversations no longer on screen (`seen`: those that are),
+    /// republishing them. Answers the released keys.
+    pub fn release_unseen_holds(&mut self, a: &str, seen: &[String]) -> Result<Vec<(String, String)>> {
+        let seen = serde_json::to_string(seen).map_err(|_| Error::Invalid("conversations on screen"))?;
+        self.release_holds("a=?1 AND conversation NOT IN (SELECT value FROM json_each(?2))", params![a, seen])
+    }
+
+    fn release_holds(&mut self, which: &str, with: &[&dyn rusqlite::ToSql]) -> Result<Vec<(String, String)>> {
         if !self.has_table("ai_thread_held")? {
             return Ok(vec![]);
         }
         let tx = self.db.transaction()?;
         let keys: Vec<(String, String)> = {
-            let mut st = tx.prepare("SELECT a,conversation FROM ai_thread_held WHERE until_ms<=?1")?;
-            st.query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+            let mut st = tx.prepare(&format!("DELETE FROM ai_thread_held WHERE {which} RETURNING a,conversation"))?;
+            st.query_map(with, |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
         };
-        tx.execute("DELETE FROM ai_thread_held WHERE until_ms<=?1", [now_ms])?;
         if self.indexed && !keys.is_empty() {
             for (a, c) in &keys {
                 tx.execute("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)", params![a, c])?;
@@ -1093,6 +1237,14 @@ impl Store {
         Ok(())
     }
 
+    /// The conversations a Home tab holds, as the list has them.
+    pub fn home_members(&self, section: HomeSection) -> Result<BTreeSet<(String, String)>> {
+        if !self.has_table("scope_slot")? {
+            return Ok(BTreeSet::new());
+        }
+        Ok(self.db.prepare_cached("SELECT a,id FROM scope_slot WHERE scope=?1 AND kind=?2")?.query_map(params![HOME_SCOPE, section.slug()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Triage's counts for `TriageStatus`: (queued, decided).
     pub fn triage_counts(&self) -> Result<(u64, u64)> {
         if !self.has_table("thread_triage")? {
@@ -1113,6 +1265,15 @@ impl Store {
     fn live_convs_cte(&self) -> Result<&'static str> {
         if self.has_table("scope_slot")? {
             Ok(LIVE_CONVS_SLOT_CTE)
+        } else {
+            Ok(LIVE_CONVS_FALLBACK_CTE)
+        }
+    }
+
+    /// `live_convs_cte` for a question whose cutoffs are `?2` and `?3`.
+    fn live_convs_since_cte(&self) -> Result<&'static str> {
+        if self.has_table("scope_slot")? {
+            Ok(LIVE_CONVS_SINCE_SLOT_CTE)
         } else {
             Ok(LIVE_CONVS_FALLBACK_CTE)
         }
@@ -1189,29 +1350,13 @@ impl Store {
         })
     }
 
-    /// Triage coverage for a specific catch-up scope, excluding `disabled_accounts`.
-    pub fn triage_coverage_for(
-        &self,
-        disabled_accounts: &BTreeSet<String>,
-        scope: TriageCatchupScope,
-        now_ms: i64,
-    ) -> Result<TriageCoverage> {
-        let cte = self.live_convs_cte()?;
-        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
-        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
-        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
-        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+    fn triage_coverage_sql(&self) -> Result<String> {
+        let cte = self.live_convs_since_cte()?;
         let scope_where = "((?4 = 1 AND lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2)";
         if !self.has_table("thread_triage")? {
-            let sql = format!("{cte} SELECT count(*) FROM live_convs lc WHERE {scope_where}");
-            let total: i64 = self
-                .db
-                .prepare_cached(&sql)?
-                .query_row(params![disabled_json, scope_cutoff, active_cutoff, include_active], |r| r.get(0))?;
-            let total = total.max(0) as u64;
-            return Ok(TriageCoverage { total, triaged: 0, untriaged: total, failed: 0, pending: 0 });
+            return Ok(format!("{cte} SELECT count(*) FROM live_convs lc WHERE {scope_where}"));
         }
-        let sql = format!(
+        Ok(format!(
             "{cte}
              SELECT
                count(*),
@@ -1220,7 +1365,29 @@ impl Store {
              FROM live_convs lc
              LEFT JOIN thread_triage t ON (t.a, t.conversation) = (lc.a, lc.id)
              WHERE {scope_where}"
-        );
+        ))
+    }
+
+    /// Triage coverage for a specific catch-up scope, excluding `disabled_accounts`.
+    pub fn triage_coverage_for(
+        &self,
+        disabled_accounts: &BTreeSet<String>,
+        scope: TriageCatchupScope,
+        now_ms: i64,
+    ) -> Result<TriageCoverage> {
+        let sql = self.triage_coverage_sql()?;
+        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
+        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
+        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+        if !self.has_table("thread_triage")? {
+            let total: i64 = self
+                .db
+                .prepare_cached(&sql)?
+                .query_row(params![disabled_json, scope_cutoff, active_cutoff, include_active], |r| r.get(0))?;
+            let total = total.max(0) as u64;
+            return Ok(TriageCoverage { total, triaged: 0, untriaged: total, failed: 0, pending: 0 });
+        }
         let (total, triaged, failed): (i64, i64, i64) = self
             .db
             .prepare_cached(&sql)?
@@ -1241,26 +1408,10 @@ impl Store {
         Ok(TriageCoverage { total, triaged, untriaged: total.saturating_sub(triaged), failed, pending })
     }
 
-    /// Scoped conversations eligible for a triage run, newest first, excluding `disabled_accounts`.
-    pub fn inbox_triage_targets_scoped(
-        &self,
-        mode: TriageRunMode,
-        scope: TriageCatchupScope,
-        disabled_accounts: &BTreeSet<String>,
-        now_ms: i64,
-        limit: Option<usize>,
-    ) -> Result<Vec<(String, String)>> {
-        if limit == Some(0) {
-            return Ok(vec![]);
-        }
-        let cte = self.live_convs_cte()?;
-        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
-        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
-        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
-        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
-        let limit_sql = limit.map_or(-1_i64, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    fn inbox_triage_targets_sql(&self, mode: TriageRunMode) -> Result<String> {
+        let cte = self.live_convs_since_cte()?;
         let scope_where = "((?4 = 1 AND lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2)";
-        let sql = match mode {
+        Ok(match mode {
             TriageRunMode::RetriageAll => format!(
                 "{cte}
                  SELECT lc.a, lc.id
@@ -1287,12 +1438,63 @@ impl Store {
                  ORDER BY lc.sort_ms DESC, lc.a, lc.id
                  LIMIT ?5"
             ),
-        };
+        })
+    }
+
+    /// Scoped conversations eligible for a triage run, newest first, excluding `disabled_accounts`.
+    pub fn inbox_triage_targets_scoped(
+        &self,
+        mode: TriageRunMode,
+        scope: TriageCatchupScope,
+        disabled_accounts: &BTreeSet<String>,
+        now_ms: i64,
+        limit: Option<usize>,
+    ) -> Result<Vec<(String, String)>> {
+        if limit == Some(0) {
+            return Ok(vec![]);
+        }
+        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
+        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
+        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+        let limit_sql = limit.map_or(-1_i64, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let sql = self.inbox_triage_targets_sql(mode)?;
         let mut st = self.db.prepare_cached(&sql)?;
         Ok(st
             .query_map(params![disabled_json, scope_cutoff, active_cutoff, include_active, limit_sql], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Conversations this device sorted by rules older than `rules`, newest first, as far back as a
+    /// catch-up reaches. They keep their place until they are sorted again. What a model or the
+    /// person decided isn't among them, nor mail suspected of prompt injection.
+    pub fn outdated_triage_targets(&self, rules: u32, scope: TriageCatchupScope, disabled_accounts: &BTreeSet<String>, now_ms: i64, limit: usize) -> Result<Vec<(String, String)>> {
+        if limit == 0 || !self.has_table("thread_triage")? {
+            return Ok(vec![]);
+        }
+        let cte = self.live_convs_cte()?;
+        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
+        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
+        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+        let sql = format!(
+            "{cte}
+             SELECT lc.a, lc.id
+             FROM live_convs lc
+             JOIN thread_triage t ON (t.a, t.conversation) = (lc.a, lc.id)
+             WHERE ((?4 = 1 AND lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2)
+               AND t.prompt_version < ?6 AND t.model IS NULL AND t.prompt_injection = 0
+               AND t.state IN ('ready','seeded') AND t.decided_by IN ('facts','heuristic','kind_memory')
+             ORDER BY lc.sort_ms DESC, lc.a, lc.id
+             LIMIT ?5"
+        );
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        Ok(self
+            .db
+            .prepare_cached(&sql)?
+            .query_map(params![disabled_json, scope_cutoff, active_cutoff, include_active, limit, rules], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1407,7 +1609,9 @@ impl Store {
         let mut found = false;
         for list in [&mut rec.row_actions, &mut rec.reader_actions, &mut rec.quick_replies] {
             for act in list.iter_mut().filter(|x| x.id == action_id) {
-                if executed {
+                if executed && act.kind == ActionKind::PayInvoice {
+                    act.opened_ms = Some(now_ms);
+                } else if executed {
                     act.executed = true;
                 } else {
                     act.dismissed = true;
@@ -1576,6 +1780,15 @@ impl Store {
     /// conversation, bm25 rank; lower is better). `query` is plain words; each is matched as a
     /// prefix. Empty for words with nothing to match.
     pub fn triage_search(&self, query: &str, limit: usize) -> Result<Vec<(String, String, f64)>> {
+        self.triage_found(query, limit, "")
+    }
+
+    /// The same among what a search looks through: accounts that are shown, and nothing in Spam or Trash.
+    pub fn triage_search_live(&self, query: &str, limit: usize) -> Result<Vec<(String, String, f64)>> {
+        self.triage_found(query, limit, " AND t.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',t.a,t.conversation))")
+    }
+
+    fn triage_found(&self, query: &str, limit: usize, among: &str) -> Result<Vec<(String, String, f64)>> {
         if !self.has_table("thread_triage")? {
             return Ok(vec![]);
         }
@@ -1584,7 +1797,7 @@ impl Store {
             return Ok(vec![]);
         }
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut st = self.db.prepare_cached("SELECT t.a,t.conversation,bm25(triage_fts) r FROM triage_fts f CROSS JOIN thread_triage t ON t.rowid=f.rowid WHERE triage_fts MATCH ?1 AND t.prompt_injection=0 ORDER BY r LIMIT ?2")?;
+        let mut st = self.db.prepare_cached(&format!("SELECT t.a,t.conversation,bm25(triage_fts) r FROM triage_fts f CROSS JOIN thread_triage t ON t.rowid=f.rowid WHERE triage_fts MATCH ?1 AND t.prompt_injection=0{among} ORDER BY r LIMIT ?2"))?;
         Ok(st.query_map(params![words.join(" "), limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1657,6 +1870,7 @@ fn effective_row(rec: &TriageRecord, rev: u64, over: Option<&TriageOverride>, pl
         awaiting_reply: rec.awaiting_reply,
         waiting_overdue: rec.waiting_overdue,
         row_actions: rec.row_actions.clone(),
+        quote: rec.quote.clone(),
         why: rec.why.clone(),
         triage_rev: rev,
     };
@@ -1682,6 +1896,7 @@ fn effective_row(rec: &TriageRecord, rev: u64, over: Option<&TriageOverride>, pl
         row.short_summary = None;
         row.row_actions.clear();
         row.why = None;
+        row.quote = None;
     }
     row.normalized()
 }
@@ -1706,6 +1921,7 @@ fn record_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriageRecord> {
         due_date_only: r.get(24)?,
         awaiting_reply: r.get(12)?,
         waiting_overdue: detail.waiting_overdue,
+        quote: detail.quote,
         why: r.get(13)?,
         prompt_injection_suspected: r.get(14)?,
         model: r.get(15)?,
@@ -1723,6 +1939,25 @@ fn read_record(db: &rusqlite::Connection, a: &str, c: &str) -> Result<Option<Tri
     Ok(db.prepare_cached(&format!("SELECT {RECORD_COLUMNS} FROM thread_triage t WHERE t.a=?1 AND t.conversation=?2"))?.query_row(params![a, c], record_from_row).optional()?)
 }
 
+/// The person's live move of a conversation, in a transaction.
+fn live_override(tx: &Transaction<'_>, key: &inbox_api::Key) -> Result<Option<TriageOverride>> {
+    Ok(tx
+        .prepare_cached("SELECT bucket,section,treatment,revision,at_ms FROM triage_overrides WHERE a=?1 AND conversation=?2 AND deleted=0")?
+        .query_row(params![key.account, key.id], |r| override_from_row(r, 0))
+        .optional()?)
+}
+
+/// Keeps the person's move of a conversation, or takes it back: a tombstone where nothing is set.
+fn put_override(tx: &Transaction<'_>, key: &inbox_api::Key, to: TriagePlace, treatment: Option<Treatment>, now_ms: i64) -> Result<()> {
+    let clear = to.bucket.is_none() && treatment.is_none();
+    tx.prepare_cached(
+        "INSERT INTO triage_overrides(a,conversation,bucket,section,treatment,upto_ms,revision,deleted,at_ms) VALUES(?1,?2,?3,?4,?5,?6,1,?7,?6)
+         ON CONFLICT(a,conversation) DO UPDATE SET bucket=excluded.bucket,section=excluded.section,treatment=excluded.treatment,upto_ms=excluded.upto_ms,revision=revision+1,deleted=excluded.deleted,at_ms=excluded.at_ms",
+    )?
+    .execute(params![key.account, key.id, to.bucket.map(SidebarBucket::slug), to.section.map(HomeSection::slug), treatment.map(Treatment::slug), now_ms, clear])?;
+    Ok(())
+}
+
 fn override_from_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<TriageOverride> {
     Ok(TriageOverride {
         bucket: r.get::<_, Option<String>>(at)?.as_deref().and_then(SidebarBucket::from_slug),
@@ -1737,11 +1972,15 @@ fn newest_entry(db: &rusqlite::Connection, a: &str, c: &str) -> Result<Option<St
     Ok(db.prepare_cached(&format!("SELECT {}", crate::projection::newest("?1,?2", "e.id")))?.query_row(params![a, c], |r| r.get(0)).optional()?.flatten())
 }
 
-/// The conversation's sender: the earliest message's address that isn't the account's own.
-fn conversation_sender(db: &rusqlite::Connection, a: &str, c: &str) -> Result<Option<String>> {
+/// Whose mail a conversation is: the last to write in it but the person (`own`: every address of
+/// theirs). The sender the sorting
+/// rules are looked up by (inbox-engine's `snapshot_thread`), so a rule kept here is found again;
+/// kept for whoever began the conversation, one made on a colleague's reply never matched.
+fn conversation_sender(db: &rusqlite::Connection, a: &str, c: &str, own: &[String]) -> Result<Option<String>> {
+    let own = own.iter().map(|o| o.trim().to_lowercase()).collect::<Vec<_>>();
     Ok(db
-        .prepare_cached("SELECT lower(trim(e.endpoint)) FROM entries e LEFT JOIN accounts ac ON ac.id=e.a WHERE e.a=?1 AND e.conversation=?2 AND e.endpoint IS NOT NULL AND lower(trim(e.endpoint))!=lower(trim(coalesce(ac.endpoint,''))) ORDER BY e.date_ms,e.id LIMIT 1")?
-        .query_row(params![a, c], |r| r.get(0))
+        .prepare_cached("SELECT lower(trim(e.endpoint)) FROM entries e WHERE e.a=?1 AND e.conversation=?2 AND e.endpoint IS NOT NULL AND lower(trim(e.endpoint)) NOT IN(SELECT value FROM json_each(?3)) ORDER BY e.date_ms DESC,e.id DESC LIMIT 1")?
+        .query_row(params![a, c, crate::submission::json(&own)?], |r| r.get(0))
         .optional()?)
 }
 
@@ -1859,6 +2098,10 @@ fn put_record(tx: &Transaction<'_>, rec: &TriageRecord, expect_rev: Option<u64>,
 /// The Aplos scopes for the dirty conversations, in `Store::publish`'s transaction, right after
 /// their base rows (`@inboxes`, `@live`) are written and before the change feed is read.
 pub(crate) fn publish_aplos(tx: &Transaction<'_>) -> Result<()> {
+    // Some of conversation `d` was deleted or is spam, and what isn't is only the person's own: in
+    // no inbox, archive, folder or label. (`@archive` has a labels account's archived mail.)
+    const REMNANT: &str = "EXISTS(SELECT 1 FROM scope_slot g WHERE (g.a,g.id)=(d.a,d.id) AND g.scope IN ('@junk','@trash'))
+           AND NOT EXISTS(SELECT 1 FROM scope_slot g LEFT JOIN collections b ON (b.a,b.id)=(g.a,g.scope) WHERE (g.a,g.id)=(d.a,d.id) AND (g.scope IN ('@inboxes','@archive') OR b.role IN ('inbox','archive','custom')))";
     let ready: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_thread_held')", [], |r| r.get(0))?;
     if !ready {
         return Ok(());
@@ -1885,7 +2128,7 @@ pub(crate) fn publish_aplos(tx: &Transaction<'_>) -> Result<()> {
          INSERT OR IGNORE INTO scope_slot SELECT CASE WHEN d.dest LIKE '@bucket:%' THEN d.dest ELSE '{HOME_SCOPE}' END,s.a,s.id,CASE WHEN d.dest LIKE '@bucket:%' THEN s.kind ELSE d.dest END,s.team,s.invite,s.u,s.f,s.date
            FROM temp.aplos_dest d CROSS JOIN scope_slot s ON (s.scope,s.a,s.id)=('@inboxes',d.a,d.id) WHERE d.dest!='{BUCKET_RECORDS}';
          INSERT OR IGNORE INTO scope_slot SELECT '{BUCKET_RECORDS}',s.a,s.id,s.kind,s.team,s.invite,s.u,s.f,s.date
-           FROM temp.aplos_dest d CROSS JOIN scope_slot s ON (s.scope,s.a,s.id)=('@live',d.a,d.id) WHERE d.dest='{BUCKET_RECORDS}';
+           FROM temp.aplos_dest d CROSS JOIN scope_slot s ON (s.scope,s.a,s.id)=('@live',d.a,d.id) WHERE d.dest='{BUCKET_RECORDS}' AND NOT ({REMNANT});
          DELETE FROM temp.aplos_dest;",
         over_bucket = bucket_scope_sql("o.bucket"),
         over_section = section_sql("o.section"),
@@ -1916,14 +2159,18 @@ pub(crate) fn reconcile_aplos(tx: &Transaction<'_>) -> Result<()> {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use inbox_api::mail::MailAction;
     use inbox_source as s;
     use std::path::PathBuf;
 
     struct Profile(PathBuf);
     impl Profile {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-            Self(std::env::temp_dir().join(format!("inbox-triage-{name}-{}-{stamp}", std::process::id())))
+            Self(std::env::temp_dir().join(format!("inbox-triage-{name}-{}-{stamp}-{n}", std::process::id())))
         }
     }
     impl Drop for Profile {
@@ -2056,6 +2303,592 @@ mod tests {
         assert_eq!(st.aplos_scope_count(BUCKET_NEWSLETTERS, t).unwrap().unread, 1);
     }
 
+    /// Done, a star or Read asked for in Home or one of the sidebar's places reaches the mail
+    /// it is about: those scopes are no mailbox a message is in, so they name the same messages
+    /// the inbox (or, for Receipts, All mail) does.
+    #[test]
+    fn an_action_in_a_sidebar_place_takes_its_messages() {
+        let (_d, mut st) = store("targets");
+        st.init_local_journal().unwrap();
+        mail(&mut st, "c-person", "e1", "ann", "People", true);
+        mail(&mut st, "c-news", "e2", "news", "Newsletters", true);
+        mail(&mut st, "c-promo", "e3", "promo", "Promotions", true);
+        // An older message of the same conversation, filed already: not the inbox's to take.
+        mail(&mut st, "c-promo", "e3-filed", "promo", "Promotions", false);
+        mail(&mut st, "c-receipt", "e4", "shop", "Receipts", true);
+        mail(&mut st, "c-old-receipt", "e5", "shop", "Receipts", false);
+        for (scope, conv, ids) in [
+            (HOME_SCOPE, "c-person", vec!["e1"]),
+            (BUCKET_NEWSLETTERS, "c-news", vec!["e2"]),
+            (BUCKET_EVERYTHING_ELSE, "c-promo", vec!["e3"]),
+            (BUCKET_RECORDS, "c-receipt", vec!["e4"]),
+            (BUCKET_RECORDS, "c-old-receipt", vec!["e5"]),
+        ] {
+            assert_eq!(st.scoped_targets(scope, "acct1", conv).unwrap(), ids, "{conv} in {scope}");
+        }
+        // Nothing is taken from a place it isn't in.
+        assert!(st.scoped_targets(BUCKET_NEWSLETTERS, "acct1", "c-promo").unwrap().is_empty());
+        // And it is done: the promotion leaves its place, and Undo brings it back.
+        let op = st.local_edit(&[("acct1".into(), "e3".into())], BUCKET_EVERYTHING_ELSE, inbox_api::mail::Edit::Archive).unwrap().expect("something changed");
+        assert!(rows(&st, "c-promo").is_empty());
+        st.local_undo(op).unwrap();
+        assert_eq!(rows(&st, "c-promo"), [("@bucket:everything_else".into(), "Promotions".into())]);
+    }
+
+    /// One account that files in folders and one with labels, both of which the app may change.
+    fn real_accounts(name: &str) -> (Profile, Store) {
+        let (dir, mut st) = store(name);
+        st.db.execute("INSERT INTO accounts VALUES('im','Work','imap','im','im@example.com',180,'folders',1)", []).unwrap();
+        st.db.execute("INSERT INTO imap_accounts(a,host,port,tls,username,credential,fixture_file,server_caps) VALUES('im','imap.example.com',993,'implicit','im','cred-im',0,'UIDPLUS MOVE')", []).unwrap();
+        st.db.execute("INSERT INTO accounts VALUES('gg','Home','google','gg','gg@example.com',220,'labels',1)", []).unwrap();
+        st.db.execute("INSERT INTO google_accounts VALUES('gg','client.json',NULL,'cred-gg',0)", []).unwrap();
+        st.db.execute("INSERT INTO modify_grant(a,enabled) VALUES('gg',1)", []).unwrap();
+        let folders = [("im:inbox", "inbox"), ("im:archive", "archive"), ("im:trash", "trash"), ("im:sent", "sent"), ("im:junk", "junk"), ("im:taxes", "custom")];
+        let labels = [("gg:g:l:INBOX", "inbox"), ("gg:g:l:TRASH", "trash"), ("gg:g:l:SENT", "sent"), ("gg:g:l:SPAM", "junk")];
+        for (a, boxes) in [("im", &folders[..]), ("gg", &labels[..])] {
+            for (id, role) in boxes {
+                st.db.execute("INSERT INTO collections VALUES(?1,?2,?3,?4)", params![a, id, role, role]).unwrap();
+            }
+        }
+        let writable: Vec<s::WritableFolder> = folders.iter().map(|(id, _)| s::WritableFolder { id: (*id).into(), read: true, star: true }).collect();
+        st.set_write_folders("im", Some("im:archive"), Some("im:trash"), &writable).unwrap();
+        (dir, st)
+    }
+
+    /// A conversation the person put in a place: its messages and the mailbox each is in.
+    fn put(st: &mut Store, a: &str, conv: &str, bucket: SidebarBucket, mail: &[(&str, &str)], t: i64) {
+        let mut changes = vec![s::Change::Conversation(s::Conversation { key: conv.into(), title: conv.into(), last_ms: t - 60_000, category: "Promotions".into(), team: false })];
+        changes.extend(mail.iter().map(|(entry, held)| {
+            s::Change::Entry(s::Entry {
+                size_estimate: None,
+                key: (*entry).into(),
+                conversation: conv.into(),
+                author: s::Actor { name: "Shop".into(), endpoint: Some("shop@example.com".into()) },
+                to: vec![],
+                cc: vec![],
+                date_ms: t - 60_000,
+                preview: "Hello".into(),
+                unread: true,
+                starred: false,
+                collections: held.split(' ').filter(|b| !b.is_empty()).map(Into::into).collect(),
+                parts: vec![],
+                quoted: None,
+                invite: None,
+            })
+        }));
+        st.ingest(a, "main", s::ChangePage { changes, end: s::PageEnd::Complete("1".into()) }).unwrap();
+        st.set_triage_override(&TriageFeedback { thread_key: inbox_api::Key::new(a, conv), bucket: Some(bucket), section: None, treatment: None, remember_sender: false }, t).unwrap();
+    }
+
+    /// From All mail, Done and a search of all mail, the person's own mail stays in Sent and in
+    /// Drafts: marked as spam, done or moved, and by one conversation or all of them at once. Delete
+    /// takes the conversation whole.
+    #[test]
+    fn ones_own_mail_stays_where_it_is_from_all_mail_and_done() {
+        let (_d, mut st) = real_accounts("own");
+        let t = now();
+        for (a, id) in [("im", "im:drafts"), ("gg", "gg:g:l:DRAFT")] {
+            st.db.execute("INSERT INTO collections VALUES(?1,?2,'Drafts','drafts')", [a, id]).unwrap();
+        }
+        let role = |st: &Store, a: &str, conv: &str, scope: &str| st.scoped_targets(scope, a, conv).unwrap();
+        for a in ["im", "gg"] {
+            let (inbox, filed, sent, drafts) = if a == "im" { ("im:inbox", "im:archive", "im:sent", "im:drafts") } else { ("gg:g:l:INBOX", "", "gg:g:l:SENT", "gg:g:l:DRAFT") };
+            let moved = MailAction::Move { collection: "im:taxes".into() };
+            for (n, scope) in ["@live", "@archive"].into_iter().enumerate() {
+                for (i, act) in [MailAction::Spam(true), moved.clone(), MailAction::Archive].into_iter().enumerate() {
+                    if a == "gg" && act == moved {
+                        continue;
+                    }
+                    let conv = format!("{a}-{n}-{i}");
+                    let id = |place: &str| format!("{a}:{place}:1:{n}{i}");
+                    let (came, old, reply, draft) = (id("inbox"), id("archive"), id("sent"), id("drafts"));
+                    // In All mail one message is in the inbox still; in Done all that came is filed.
+                    let mut mail = vec![(old.as_str(), filed), (reply.as_str(), sent), (draft.as_str(), drafts)];
+                    if scope == "@live" {
+                        mail.push((came.as_str(), inbox));
+                    }
+                    put(&mut st, a, &conv, SidebarBucket::EverythingElse, &mail, t);
+                    let ids = st.action_targets(scope, &act, a, &conv).unwrap();
+                    assert!(!ids.contains(&reply) && !ids.contains(&draft), "{act:?} of {conv} in {scope}: {ids:?}");
+                    if act == MailAction::Archive {
+                        assert_eq!(ids, if scope == "@live" { vec![came.clone()] } else { vec![] }, "{conv}: the inbox's alone");
+                    } else {
+                        assert!(ids.contains(&old), "{act:?} of {conv} in {scope}: {ids:?}");
+                    }
+                    let all = st.action_targets_all(scope, &act, a).unwrap();
+                    assert_eq!(all.iter().find(|(c, _)| *c == conv).map_or(&[][..], |(_, ids)| ids), ids, "{act:?} of all in {scope}");
+                    if !ids.is_empty() {
+                        st.queue_mail(a, &conv, &ids, &act, t).unwrap();
+                    }
+                    assert_eq!((role(&st, a, &conv, "@sent"), role(&st, a, &conv, "@drafts")), (vec![reply.clone()], vec![draft.clone()]), "{act:?} of {conv} in {scope}");
+                }
+            }
+            // Deleted, it goes whole.
+            let conv = format!("{a}-gone");
+            let (came, reply) = (format!("{a}:inbox:1:90"), format!("{a}:sent:1:90"));
+            put(&mut st, a, &conv, SidebarBucket::EverythingElse, &[(&came, inbox), (&reply, sent)], t);
+            assert_eq!(st.action_targets("@live", &MailAction::Trash, a, &conv).unwrap(), [came, reply]);
+            // Nothing in it but what the person sent: that is what they mean, but never a draft.
+            let conv = format!("{a}-own");
+            let (reply, draft) = (format!("{a}:sent:1:91"), format!("{a}:drafts:1:91"));
+            put(&mut st, a, &conv, SidebarBucket::EverythingElse, &[(&reply, sent), (&draft, drafts)], t);
+            assert_eq!(st.action_targets("@live", &MailAction::Spam(true), a, &conv).unwrap(), [reply]);
+        }
+    }
+
+    /// All of a place moved, on an account with labels: out of the label it was picked in, and the
+    /// inbox keeps it; out of the inbox from there; out of nothing from All mail.
+    #[test]
+    fn all_of_a_label_moved_leaves_that_label_and_not_the_inbox() {
+        for (n, (from, stays)) in [("gg:g:l:Work", ["gg:g:l:INBOX"].as_slice()), ("@inboxes", &["gg:g:l:Work"]), ("@live", &["gg:g:l:INBOX", "gg:g:l:Work"])].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("move-{n}"));
+            let t = now();
+            for id in ["gg:g:l:Work", "gg:g:l:Home"] {
+                st.db.execute("INSERT INTO collections VALUES('gg',?1,?1,'custom')", [id]).unwrap();
+            }
+            put(&mut st, "gg", "c", SidebarBucket::EverythingElse, &[("gg:m:1", "gg:g:l:INBOX gg:g:l:Work")], t);
+            let act = MailAction::Move { collection: "gg:g:l:Home".into() };
+            let targets = st.action_targets_all(from, &act, "gg").unwrap();
+            assert_eq!(targets.len(), 1, "{from}");
+            let (op, _) = st.queue_mail_set("gg", &targets, &act, Some(from), t).unwrap().expect("queued for the server");
+            let held = |st: &Store| ["gg:g:l:INBOX", "gg:g:l:Work", "gg:g:l:Home"].into_iter().filter(|b| !st.scoped_targets(b, "gg", "c").unwrap().is_empty()).collect::<Vec<_>>();
+            assert_eq!(held(&st), [stays, &["gg:g:l:Home"]].concat(), "from {from}");
+            st.undo_mail(op, t).unwrap();
+            assert_eq!(held(&st), ["gg:g:l:INBOX", "gg:g:l:Work"], "undone, from {from}");
+        }
+    }
+
+    /// On the accounts people really have, one that files in folders and one with labels: from each
+    /// of the sidebar's places, what Done and Delete take, that it is queued for the server, and
+    /// that Undo puts it all back.
+    #[test]
+    fn done_delete_and_undo_from_the_sidebar_on_real_accounts() {
+        let (_d, mut st) = real_accounts("real");
+        let t = now();
+        let places = |st: &Store, a: &str, conv: &str| -> Vec<String> {
+            st.db.prepare("SELECT scope FROM scope_slot WHERE a=?1 AND id=?2 AND (scope LIKE '@bucket:%' OR scope='@sent') ORDER BY scope").unwrap().query_map([a, conv], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let three = [("news", BUCKET_NEWSLETTERS, SidebarBucket::Newsletters), ("receipt", BUCKET_RECORDS, SidebarBucket::ReceiptsRecords), ("other", BUCKET_EVERYTHING_ELSE, SidebarBucket::EverythingElse)];
+        for a in ["im", "gg"] {
+            let (inbox, sent, filed) = if a == "im" { ("im:inbox", "im:sent", "im:taxes") } else { ("gg:g:l:INBOX", "gg:g:l:SENT", "") };
+            for (n, (conv, scope, bucket)) in three.into_iter().enumerate() {
+                let conv = format!("{a}-{conv}");
+                // It came to the inbox, and the person answered it.
+                let (came, reply) = (format!("{a}:inbox:1:{n}"), format!("{a}:sent:1:{n}"));
+                put(&mut st, a, &conv, bucket, &[(&came, inbox), (&reply, sent)], t);
+                let there = places(&st, a, &conv);
+                assert_eq!(there, [scope, "@sent"], "{conv}");
+                let records = scope == BUCKET_RECORDS;
+
+                // Done: what came, never the person's answer. A receipt stays in Receipts.
+                let ids = st.action_targets(scope, &MailAction::Archive, a, &conv).unwrap();
+                assert_eq!(ids, [came.clone()], "{conv}");
+                let op = st.queue_mail(a, &conv, &ids, &MailAction::Archive, t).unwrap().expect("Done is queued for the server");
+                assert_eq!(places(&st, a, &conv), if records { vec![scope, "@sent"] } else { vec!["@sent"] }, "{conv} done");
+                assert!(st.scoped_targets("@inboxes", a, &conv).unwrap().is_empty());
+                st.undo_mail(op, t).unwrap();
+                assert_eq!(places(&st, a, &conv), there, "{conv} undone");
+                assert_eq!(st.scoped_targets("@inboxes", a, &conv).unwrap(), [came.clone()]);
+
+                // Delete: the inbox's from the two places made of it; the whole of a receipt.
+                let ids = st.action_targets(scope, &MailAction::Trash, a, &conv).unwrap();
+                assert_eq!(ids, if records { vec![came.clone(), reply.clone()] } else { vec![came.clone()] }, "{conv}");
+                let op = st.queue_mail(a, &conv, &ids, &MailAction::Trash, t).unwrap().expect("Delete is queued for the server");
+                assert_eq!(places(&st, a, &conv), if records { vec![] } else { vec!["@sent"] }, "{conv} deleted");
+                st.undo_mail(op, t).unwrap();
+                assert_eq!(places(&st, a, &conv), there, "{conv} back");
+
+                // A move takes the answer along only where it is a label.
+                let to = MailAction::Move { collection: "im:taxes".into() };
+                let ids = st.action_targets(scope, &to, a, &conv).unwrap();
+                assert_eq!(ids.contains(&reply), records && a == "gg", "{conv} moved");
+            }
+            // A receipt filed long ago: Done has nothing left to do, and changes nothing.
+            let (conv, old) = (format!("{a}-old"), format!("{a}:filed:1:9"));
+            put(&mut st, a, &conv, SidebarBucket::ReceiptsRecords, &[(&old, filed)], t);
+            assert_eq!(places(&st, a, &conv), [BUCKET_RECORDS]);
+            assert!(st.action_targets(BUCKET_RECORDS, &MailAction::Archive, a, &conv).unwrap().is_empty());
+            assert_eq!(st.queue_mail(a, &conv, &[], &MailAction::Archive, t).unwrap(), None);
+            assert_eq!(st.action_targets(BUCKET_RECORDS, &MailAction::Star(true), a, &conv).unwrap(), [old]);
+            // All of Receipts at once: Done finds the one still in the inbox, Delete both.
+            assert_eq!(st.action_targets_all(BUCKET_RECORDS, &MailAction::Archive, a).unwrap().len(), 1);
+            assert_eq!(st.action_targets_all(BUCKET_RECORDS, &MailAction::Trash, a).unwrap().len(), 2);
+        }
+    }
+
+    /// The answer to a move is lost, and both folders are read before the move is looked for: the mail is
+    /// gone from the first and new in the other. Then the move is found. The mail stays, once.
+    #[test]
+    fn a_move_found_after_both_folders_were_read_keeps_its_mail() {
+        for (n, read) in ["neither", "first", "second", "both"].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("found-{n}"));
+            let (t, came, went) = (now(), "im:inbox:1:1", "im:archive:1:7");
+            put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+            let done = st.queue_mail("im", "c", &[came.to_owned()], &MailAction::Archive, t).unwrap().unwrap();
+            st.db.execute("UPDATE write_job SET state='uncertain'", []).unwrap();
+            if matches!(read, "second" | "both") {
+                put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(went, "im:archive")], t);
+            }
+            if matches!(read, "first" | "both") {
+                st.ingest_target("im", vec![s::Change::RemoveEntry(came.into())]).unwrap();
+            }
+            let job = st.receipt(done).unwrap().remove(0);
+            st.finish_write(&job, "applied", Some(went)).unwrap();
+            let here: Vec<String> = st.known("im").unwrap().into_iter().map(|k| k.1).collect();
+            // (Not here yet: the folder's next round brings it, as any new mail.)
+            let expected: &[&str] = if read == "first" { &[] } else { &[went] };
+            assert_eq!(here, expected, "{read} read before");
+        }
+    }
+
+    /// Done, and then deleted while that is still on its way: it goes to the Trash behind it, from where
+    /// it is then. It was refused, and with it all that was picked beside it.
+    #[test]
+    fn a_second_move_goes_behind_the_first() {
+        for (n, (state, ends)) in [("queued", "applied"), ("handed", "applied"), ("sending", "applied"), ("uncertain", "satisfied")].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("behind-{n}"));
+            let (t, came) = (now(), "im:inbox:1:1");
+            put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+            let ids = [came.to_owned()];
+            let done = st.queue_mail("im", "c", &ids, &MailAction::Archive, t).unwrap().unwrap();
+            st.db.execute("UPDATE write_job SET state=?1", [state]).unwrap();
+            let op = st.queue_mail("im", "c", &ids, &MailAction::Trash, t).unwrap().unwrap_or_else(|| panic!("nothing asked while its move is {state}"));
+            assert_eq!(st.scoped_targets("@trash", "im", "c").unwrap(), [came], "{state}");
+            assert_eq!(st.queue_mail("im", "c", &ids, &MailAction::Trash, t).unwrap(), None, "once is enough");
+            let first = st.receipt(done).unwrap().remove(0);
+            st.db.execute("UPDATE write_job SET state='sending' WHERE j=?1", [first.id]).unwrap();
+            st.finish_write(&first, ends, Some("im:archive:1:7")).unwrap();
+            let next = st.next_write("im", 0).unwrap().expect("the Trash");
+            assert_eq!((next.op, next.entry.as_str(), next.dest.as_str(), next.state.as_str()), (op, "im:archive:1:7", "im:trash", "queued"), "{state}");
+            assert_eq!(next.patches, [("box:im:archive".into(), true, false), ("box:im:trash".into(), false, true)]);
+        }
+    }
+
+    /// Done, taken back, and deleted, before any of it has gone through. The Done never happened, so there
+    /// is nothing to undo, and the mail is where it was: the Delete goes from there. (It was said to have
+    /// changed on the server.) Where the Done did happen elsewhere, nobody can say, and they are told.
+    #[test]
+    fn a_change_behind_an_undo_of_nothing_is_made() {
+        for (n, (ends, expected)) in [("canceled", "queued"), ("rejected", "queued"), ("applied", "waiting"), ("satisfied", "conflict"), ("gone", "conflict")].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("behind-undo-{n}"));
+            let (t, came) = (now(), "im:inbox:1:1");
+            put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+            let ids = [came.to_owned()];
+            let done = st.queue_mail("im", "c", &ids, &MailAction::Archive, t).unwrap().unwrap();
+            st.db.execute("UPDATE write_job SET state='uncertain'", []).unwrap();
+            st.undo_mail(done, t).unwrap().unwrap();
+            let op = st.queue_mail("im", "c", &ids, &MailAction::Trash, t).unwrap().unwrap();
+            let first = st.receipt(done).unwrap().remove(0);
+            assert!(first.undo_requested);
+            let (state, why) = if ends == "rejected" { ("conflict", Some("no")) } else { (ends, None) };
+            st.finish_write_reason(&first, state, (ends == "applied").then_some("im:archive:1:7"), why).unwrap();
+            let last = st.receipt(op).unwrap().remove(0);
+            assert_eq!(last.state, expected, "the first was {ends}");
+            if expected == "queued" {
+                let next = st.next_write("im", 0).unwrap().expect("the Delete");
+                assert_eq!((next.op, next.entry.as_str(), next.dest.as_str()), (op, came, "im:trash"));
+                assert_eq!(next.patches, [("box:im:inbox".into(), true, false), ("box:im:trash".into(), false, true)]);
+            }
+        }
+    }
+
+    /// Whatever the second change is, it goes from where the first takes the mail.
+    #[test]
+    fn spam_and_every_move_go_behind_the_first() {
+        let to = |b: &str| MailAction::Move { collection: b.into() };
+        for (n, (act, dest)) in [(MailAction::Spam(true), "im:junk"), (to("im:taxes"), "im:taxes"), (to("im:inbox"), "im:inbox")].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("each-behind-{n}"));
+            let (t, came) = (now(), "im:inbox:1:1");
+            put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+            let ids = [came.to_owned()];
+            let done = st.queue_mail("im", "c", &ids, &MailAction::Archive, t).unwrap().unwrap();
+            st.db.execute("UPDATE write_job SET state='uncertain'", []).unwrap();
+            let op = st.queue_mail("im", "c", &ids, &act, t).unwrap().unwrap_or_else(|| panic!("{act:?} did nothing"));
+            let first = st.receipt(done).unwrap().remove(0);
+            assert!(!first.undo_requested, "{act:?} doesn't take it back");
+            st.finish_write(&first, "applied", Some("im:archive:1:7")).unwrap();
+            let next = st.next_write("im", 0).unwrap().expect("the second");
+            assert_eq!((next.op, next.entry.as_str(), next.dest.as_str()), (op, "im:archive:1:7", dest));
+        }
+    }
+
+    /// Out of the Trash, and deleted or done again before that has gone through: it isn't in the Trash
+    /// any more, whatever its key says. It was refused as "already in Trash".
+    #[test]
+    fn mail_on_its_way_out_of_the_trash_can_be_deleted_or_done() {
+        for (n, (act, dest)) in [(MailAction::Trash, "im:trash"), (MailAction::Archive, "im:archive")].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("out-of-trash-{n}"));
+            let (t, there) = (now(), "im:trash:1:1");
+            put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(there, "im:trash")], t);
+            let ids = [there.to_owned()];
+            if act == MailAction::Trash {
+                assert!(st.queue_mail("im", "c", &ids, &act, t).is_err(), "there it does nothing to see");
+            }
+            let back = st.queue_mail("im", "c", &ids, &MailAction::Move { collection: "im:inbox".into() }, t).unwrap().unwrap();
+            st.db.execute("UPDATE write_job SET state='sending'", []).unwrap();
+            let op = st.queue_mail("im", "c", &ids, &act, t).unwrap_or_else(|e| panic!("{act:?}: {e}")).unwrap_or_else(|| panic!("{act:?} did nothing"));
+            let first = st.receipt(back).unwrap().remove(0);
+            st.finish_write(&first, "applied", Some("im:inbox:1:9")).unwrap();
+            let next = st.next_write("im", 0).unwrap().expect("the second");
+            assert_eq!((next.op, next.entry.as_str(), next.dest.as_str()), (op, "im:inbox:1:9", dest));
+        }
+    }
+
+    /// The same between two computers: a change that waits comes over after the one before it has ended
+    /// there. An undo of nothing is nothing; what the person asked for goes on, or they are told.
+    #[test]
+    fn a_change_that_waits_comes_over_as_what_it_is() {
+        use crate::repl::HandedJob;
+        for (n, (ended, change, undo)) in [("applied", "queued", "queued"), ("satisfied", "queued", "canceled"), ("canceled", "conflict", "canceled"), ("conflict", "conflict", "conflict")].into_iter().enumerate() {
+            for (is_undo, expected) in [(false, change), (true, undo)] {
+                let (_d, mut st) = real_accounts(&format!("over-{n}-{is_undo}"));
+                let (t, came) = (now(), "im:inbox:1:1");
+                put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+                st.init_mesh_store().unwrap();
+                st.set_led("im", &crate::repl::Led { term: 1, server: "here".into() }).unwrap();
+                let job = |j: i64, dest: &str, from: &str| HandedJob {
+                    j,
+                    group: j,
+                    entry: came.into(),
+                    thread: "c".into(),
+                    verb: "move".into(),
+                    dest: dest.into(),
+                    patches: vec![(format!("box:{from}"), true, false), (format!("box:{dest}"), false, true)],
+                    inverse: None,
+                    wait_for: None,
+                    created_ms: t,
+                    term: 1,
+                };
+                st.accept_jobs("im", "other", &[job(1, "im:archive", "im:inbox")], t).unwrap();
+                st.db.execute("UPDATE write_job SET state=?1", [ended]).unwrap();
+                let second = HandedJob { inverse: is_undo.then_some(1), wait_for: Some(1), ..job(2, if is_undo { "im:inbox" } else { "im:trash" }, "im:archive") };
+                st.accept_jobs("im", "other", &[second], t).unwrap();
+                let state: String = st.db.query_row("SELECT state FROM write_job ORDER BY j DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+                assert_eq!(state, expected, "the first was {ended}, undo: {is_undo}");
+            }
+        }
+    }
+
+    /// Three changes to one mail, each behind the one before. Only an undo of the first says that it is
+    /// taken back. Where the first comes to nothing, the person hears of each of the others.
+    #[test]
+    fn what_waits_behind_a_change_is_never_dropped_without_a_word() {
+        for (n, (ends, expected)) in [("applied", ["queued", "waiting"]), ("satisfied", ["queued", "waiting"]), ("conflict", ["conflict", "conflict"]), ("canceled", ["conflict", "conflict"])].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("three-{n}"));
+            let (t, came) = (now(), "im:inbox:1:1");
+            put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+            let ids = [came.to_owned()];
+            let first = st.queue_mail("im", "c", &ids, &MailAction::Archive, t).unwrap().unwrap();
+            st.db.execute("UPDATE write_job SET state='uncertain'", []).unwrap();
+            let second = st.queue_mail("im", "c", &ids, &MailAction::Trash, t).unwrap().unwrap();
+            let third = st.queue_mail("im", "c", &ids, &MailAction::Move { collection: "im:taxes".into() }, t).unwrap().unwrap();
+            let job = st.receipt(first).unwrap().remove(0);
+            assert!(!job.undo_requested, "nobody took it back");
+            st.finish_write(&job, ends, matches!(ends, "applied" | "satisfied").then_some("im:archive:1:7")).unwrap();
+            assert_eq!([second, third].map(|op| st.receipt(op).unwrap().remove(0).state), expected, "the first was {ends}");
+        }
+        let (_d, mut st) = real_accounts("taken-back");
+        let (t, came) = (now(), "im:inbox:1:1");
+        put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+        let first = st.queue_mail("im", "c", &[came.to_owned()], &MailAction::Archive, t).unwrap().unwrap();
+        st.db.execute("UPDATE write_job SET state='uncertain'", []).unwrap();
+        let undo = st.undo_mail(first, t).unwrap().unwrap();
+        let job = st.receipt(first).unwrap().remove(0);
+        assert!(job.undo_requested, "it was taken back");
+        st.finish_write(&job, "canceled", None).unwrap();
+        assert_eq!(st.receipt(undo).unwrap().remove(0).state, "canceled", "nothing was done, so nothing is undone");
+    }
+
+    /// Undo on a change that waits for the one before it: it is taken back, and the one before it stands.
+    /// It was refused until the server had answered.
+    #[test]
+    fn a_change_that_waits_can_be_undone() {
+        for (n, (act, back)) in [(MailAction::Move { collection: "im:inbox".into() }, "@inboxes"), (MailAction::Trash, "@trash")].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("undo-waits-{n}"));
+            let (t, came) = (now(), "im:inbox:1:1");
+            put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+            let ids = [came.to_owned()];
+            let done = st.queue_mail("im", "c", &ids, &MailAction::Archive, t).unwrap().unwrap();
+            st.db.execute("UPDATE write_job SET state='sending'", []).unwrap();
+            let op = st.queue_mail("im", "c", &ids, &act, t).unwrap().unwrap();
+            assert_eq!(st.scoped_targets(back, "im", "c").unwrap(), [came]);
+            st.undo_mail(op, t).unwrap_or_else(|e| panic!("{act:?}: {e}"));
+            assert!(st.scoped_targets(back, "im", "c").unwrap().is_empty(), "{act:?}");
+            assert_eq!(st.scoped_targets("@archive", "im", "c").unwrap(), [came], "it is done, as before");
+            let first = st.receipt(done).unwrap().remove(0);
+            st.finish_write(&first, "applied", Some("im:archive:1:7")).unwrap();
+            assert!(st.next_write("im", 0).unwrap().is_none(), "and nothing more is sent");
+        }
+    }
+
+    /// Mail asked back into the inbox while its move out is still on its way: it comes back behind
+    /// that move, wherever the move is just then. It was called done, and the mail stayed away.
+    #[test]
+    fn mail_asked_back_while_it_leaves_comes_back() {
+        for (n, state) in ["queued", "handed", "sending", "uncertain"].into_iter().enumerate() {
+            let (_d, mut st) = real_accounts(&format!("back-{n}"));
+            let (t, came, back) = (now(), "im:inbox:1:1", MailAction::Move { collection: "im:inbox".into() });
+            put(&mut st, "im", "c", SidebarBucket::Newsletters, &[(came, "im:inbox")], t);
+            let ids = [came.to_owned()];
+            assert_eq!(st.queue_mail("im", "c", &ids, &back, t).unwrap(), None, "it is there");
+            let out = st.queue_mail("im", "c", &ids, &MailAction::Archive, t).unwrap().unwrap();
+            st.db.execute("UPDATE write_job SET state=?1", [state]).unwrap();
+            assert!(st.scoped_targets("@inboxes", "im", "c").unwrap().is_empty());
+            let op = st.queue_mail("im", "c", &ids, &back, t).unwrap().unwrap_or_else(|| panic!("lost while its move is {state}"));
+            assert_eq!(st.scoped_targets("@inboxes", "im", "c").unwrap(), [came], "{state}");
+            assert_eq!(st.queue_mail("im", "c", &ids, &back, t).unwrap(), None, "once is enough");
+            // The server has taken the first: the way back is next, from where the mail is now.
+            let first = st.receipt(out).unwrap().remove(0);
+            st.db.execute("UPDATE write_job SET state='sending' WHERE j=?1", [first.id]).unwrap();
+            st.finish_write(&first, "applied", Some("im:archive:1:7")).unwrap();
+            let next = st.next_write("im", 0).unwrap().expect("the way back");
+            assert_eq!((next.op, next.entry.as_str(), next.dest.as_str(), next.state.as_str()), (op, "im:archive:1:7", "im:inbox", "queued"));
+            assert_eq!(next.patches, [("box:im:archive".into(), true, false), ("box:im:inbox".into(), false, true)]);
+        }
+    }
+
+    /// A receipt the person answered, then deleted or marked as spam, is gone from Receipts: their
+    /// own answer alone is no receipt, whether it was left behind or came later. A star is for what
+    /// came, not for their answer.
+    #[test]
+    fn an_answer_alone_is_no_receipt() {
+        let (_d, mut st) = real_accounts("remnants");
+        let t = now();
+        for a in ["im", "gg"] {
+            let (inbox, sent) = if a == "im" { ("im:inbox", "im:sent") } else { ("gg:g:l:INBOX", "gg:g:l:SENT") };
+            let listed = |st: &Store, conv: &str| -> bool { st.db.query_row("SELECT EXISTS(SELECT 1 FROM scope_slot WHERE (scope,a,id)=(?1,?2,?3))", [BUCKET_RECORDS, a, conv], |r| r.get(0)).unwrap() };
+            let act = |st: &mut Store, conv: &str, act: MailAction| {
+                let ids = st.action_targets(BUCKET_RECORDS, &act, a, conv).unwrap();
+                let op = st.queue_mail(a, conv, &ids, &act, t).unwrap().expect("queued for the server");
+                (ids, op)
+            };
+            let conv = format!("{a}-spam");
+            let (came, reply) = (format!("{a}:inbox:1:1"), format!("{a}:sent:1:1"));
+            put(&mut st, a, &conv, SidebarBucket::ReceiptsRecords, &[(&came, inbox), (&reply, sent)], t);
+            let (ids, op) = act(&mut st, &conv, MailAction::Star(true));
+            assert_eq!(ids, [came.clone()], "{conv}");
+            st.undo_mail(op, t).unwrap();
+            assert_eq!(st.action_targets(BUCKET_RECORDS, &MailAction::Star(false), a, &conv).unwrap().len(), 2, "a star comes off all of it");
+            let (_, op) = act(&mut st, &conv, MailAction::Spam(true));
+            assert!(!listed(&st, &conv), "{conv}: spam leaves Receipts");
+            st.undo_mail(op, t).unwrap();
+            assert!(listed(&st, &conv), "{conv}: and Undo brings it back");
+
+            // Deleted before the answer had been fetched from Sent.
+            let conv = format!("{a}-late");
+            let (came, reply) = (format!("{a}:inbox:1:2"), format!("{a}:sent:1:2"));
+            put(&mut st, a, &conv, SidebarBucket::ReceiptsRecords, &[(&came, inbox)], t);
+            act(&mut st, &conv, MailAction::Trash);
+            assert!(!listed(&st, &conv));
+            put(&mut st, a, &conv, SidebarBucket::ReceiptsRecords, &[(&reply, sent)], t);
+            assert!(!listed(&st, &conv), "{conv}: the answer doesn't bring it back");
+
+            // One of two messages deleted: the other is still a receipt, in the inbox or filed.
+            let conv = format!("{a}-half");
+            let (one, two) = (format!("{a}:inbox:1:3"), format!("{a}:inbox:1:4"));
+            put(&mut st, a, &conv, SidebarBucket::ReceiptsRecords, &[(&one, inbox), (&two, inbox)], t);
+            st.queue_mail(a, &conv, &[one], &MailAction::Trash, t).unwrap().expect("queued");
+            assert!(listed(&st, &conv));
+            act(&mut st, &conv, MailAction::Archive);
+            assert!(listed(&st, &conv), "{conv}: filed, it is a receipt still");
+
+            // Something the person sent and nobody answered is as it was: listed, and theirs to file.
+            let conv = format!("{a}-own");
+            let own = format!("{a}:sent:1:5");
+            put(&mut st, a, &conv, SidebarBucket::ReceiptsRecords, &[(&own, sent)], t);
+            assert!(listed(&st, &conv));
+            assert_eq!(st.action_targets(BUCKET_RECORDS, &MailAction::Star(true), a, &conv).unwrap(), [own]);
+        }
+    }
+
+    fn filing(st: &mut Store, convs: &[&str], section: HomeSection, remember_sender: bool) -> TriageFiled {
+        let keys = convs.iter().map(|c| inbox_api::Key::new("acct1", *c)).collect();
+        st.file_triage(&TriageFile { keys, to: TriagePlace { bucket: None, section: Some(section) }, remember_sender }, now()).unwrap()
+    }
+
+    fn sender_rule_of(st: &Store) -> Option<HomeSection> {
+        st.sender_rule("acct1", "ann@example.com", "").unwrap().and_then(|r| r.section)
+    }
+
+    #[test]
+    fn a_filing_is_taken_back_whole_but_for_what_moved_since() {
+        let (_d, mut st) = store("take-back");
+        for (c, e) in [("c1", "e1"), ("c2", "e2")] {
+            mail(&mut st, c, e, "ann", "People", true);
+            st.put_thread_triage(&rec(c, AplosJob::Other), None, now()).unwrap();
+        }
+        let key = |c: &str| inbox_api::Key::new("acct1", c);
+        let before = rows(&st, "c1");
+
+        // Both back to where the sorting has them, and the rule gone.
+        let filed = filing(&mut st, &["c1", "c2"], HomeSection::Updates, true);
+        assert_eq!(filed.stood.and_then(|p| p.bucket), Some(SidebarBucket::EverythingElse));
+        assert_eq!((rows(&st, "c1"), rows(&st, "c2")), (vec![("@home".into(), "updates".into())], vec![("@home".into(), "updates".into())]));
+        assert_eq!(sender_rule_of(&st), Some(HomeSection::Updates));
+        assert_eq!(st.take_back_triage(&filed.back, now()).unwrap(), []);
+        assert_eq!((rows(&st, "c1"), rows(&st, "c2")), (before.clone(), before.clone()));
+        assert!(st.triage_override("acct1", "c1").unwrap().is_none(), "nobody has moved it");
+        assert_eq!(sender_rule_of(&st), None);
+
+        // The rule before comes back as it was, and one moved again since stays, and is named.
+        filing(&mut st, &["c1"], HomeSection::WaitingOn, true);
+        let filed = filing(&mut st, &["c1", "c2"], HomeSection::Updates, true);
+        filing(&mut st, &["c2"], HomeSection::NeedsYou, false);
+        assert_eq!(st.take_back_triage(&filed.back, now()).unwrap(), [key("c2")]);
+        assert_eq!((rows(&st, "c1"), rows(&st, "c2")), (vec![("@home".into(), "waiting_on".into())], vec![("@home".into(), "needs_you".into())]));
+        assert_eq!(sender_rule_of(&st), Some(HomeSection::WaitingOn));
+
+        // One that's gone isn't counted as moved.
+        let some = filing(&mut st, &["c1", "gone"], HomeSection::WaitingOn, false);
+        assert_eq!(some.back.moves.iter().map(|m| m.key.id.as_str()).collect::<Vec<_>>(), ["c1"]);
+        st.take_back_triage(&some.back, now()).unwrap();
+
+        // Taken back twice does nothing more: neither the mail nor the rule is where it put them.
+        assert_eq!(st.take_back_triage(&filed.back, now()).unwrap(), [key("c1"), key("c2")]);
+        assert_eq!(sender_rule_of(&st), Some(HomeSection::WaitingOn));
+    }
+
+    /// Mail that stood somewhere by its sender's rule goes back to the rule, not to a move of the
+    /// person's own: they never moved it.
+    #[test]
+    fn mail_a_rule_had_placed_goes_back_to_the_rule() {
+        let (_d, mut st) = store("back-to-rule");
+        mail(&mut st, "c1", "e1", "ann", "People", true);
+        let mut by_rule = rec("c1", AplosJob::Other);
+        (by_rule.bucket, by_rule.section, by_rule.decided_by) = (SidebarBucket::Home, Some(HomeSection::WaitingOn), DecidedBy::User);
+        by_rule.why = Some("Matched remembered rule for ann@example.com".into());
+        st.put_thread_triage(&by_rule, None, now()).unwrap();
+        let before = st.thread_triage("acct1", "c1").unwrap().expect("sorted").row;
+        assert_eq!(before.section, Some(HomeSection::WaitingOn));
+
+        let filed = filing(&mut st, &["c1"], HomeSection::Updates, false);
+        assert_eq!(filed.back.moves[0].to, TriagePlace::default(), "the person hadn't moved it");
+        st.take_back_triage(&filed.back, now()).unwrap();
+        assert!(st.triage_override("acct1", "c1").unwrap().is_none());
+        let after = st.thread_triage("acct1", "c1").unwrap().expect("sorted").row;
+        assert_eq!((after.section, after.why), (before.section, before.why));
+    }
+
+    /// The most that goes at once: there and back in one step each, the rule with it.
+    #[test]
+    fn a_sender_with_thousands_goes_there_and_back_in_one_step() {
+        let (_d, mut st) = store("thousands");
+        let convs: Vec<String> = (0..3_000).map(|n| format!("c{n}")).collect();
+        for (n, c) in convs.iter().enumerate() {
+            mail(&mut st, c, &format!("e{n}"), "ann", "People", true);
+        }
+        let all: Vec<&str> = convs.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        let filed = filing(&mut st, &all, HomeSection::Updates, true);
+        let there = started.elapsed();
+        let moved = |st: &Store| all.iter().filter(|c| st.triage_override("acct1", c).unwrap().is_some()).count();
+        assert_eq!((moved(&st), sender_rule_of(&st)), (3_000, Some(HomeSection::Updates)));
+        let started = std::time::Instant::now();
+        assert_eq!(st.take_back_triage(&filed.back, now()).unwrap(), []);
+        eprintln!("3,000 conversations: there in {there:?}, back in {:?}", started.elapsed());
+        assert_eq!((moved(&st), sender_rule_of(&st)), (0, None));
+    }
+
     #[test]
     fn triage_then_the_person_decide_and_injection_never_places() {
         let (_d, mut st) = store("precedence");
@@ -2115,6 +2948,10 @@ mod tests {
         r.summary = Some(ThreadSummary { lead: "Invoice from Acme due Friday".into(), facts: vec![SummaryFact { label: "Amount".into(), value: "$42.10".into(), copyable: true }], ..ThreadSummary::default() });
         st.put_thread_triage(&r, None, t).unwrap();
         assert_eq!(st.triage_search("acme invo", 5).unwrap().first().map(|h| h.1.clone()), Some("c1".into()));
+        // A search has it while it's in the mail searched, and no longer once it's in Trash or Spam.
+        assert_eq!(st.triage_search_live("acme invo", 5).unwrap().len(), 1);
+        st.db.execute("DELETE FROM scope_slot WHERE scope='@live' AND id='c1'", []).unwrap();
+        assert!(st.triage_search_live("acme invo", 5).unwrap().is_empty());
         assert!(st.mark_triage_action("acct1", "c1", &pay.id, false, t).unwrap());
         let row = st.thread_triage("acct1", "c1").unwrap().expect("triage").row;
         assert!(row.row_actions.is_empty(), "a dismissed action is no longer offered");
@@ -2129,6 +2966,49 @@ mod tests {
         assert_eq!(st.record_triage_signal("acct1", "c1", "see_full", t).unwrap(), (2, false));
         assert_eq!(st.record_triage_signal("acct1", "c1", "see_full", t).unwrap(), (3, true));
         assert_eq!(st.record_triage_signal("acct1", "c1", "see_full", t).unwrap(), (4, false));
+    }
+
+    /// "Always move this sender" comes before what was learned of one kind of their mail, and before what
+    /// was agreed to of it earlier.
+    #[test]
+    fn what_the_person_says_of_a_sender_wins() {
+        let (_d, mut st) = store("said");
+        mail(&mut st, "c1", "e1", "ann", "People", true);
+        let t = now();
+        let rule = |source: &str, at_ms| SenderRule { account: "acct1".into(), sender: "ann@example.com".into(), shape: "invoice #".into(), job: Some(AplosJob::Record), bucket: Some(SidebarBucket::ReceiptsRecords), section: None, treatment: None, source: source.into(), hits: 9, at_ms };
+        let always = |st: &mut Store| st.file_triage(&TriageFile { keys: vec![inbox_api::Key::new("acct1", "c1")], to: TriagePlace { bucket: Some(SidebarBucket::Newsletters), section: None }, remember_sender: true }, t).unwrap();
+        let goes = |st: &Store| st.sender_rule("acct1", "ann@example.com", "invoice #").unwrap().and_then(|r| r.bucket);
+        for source in ["kind_memory", "accepted_offer"] {
+            st.put_sender_rule(&rule(source, t - 1_000)).unwrap();
+            assert_eq!(goes(&st), Some(SidebarBucket::ReceiptsRecords), "{source}");
+            let filed = always(&mut st);
+            assert_eq!(goes(&st), Some(SidebarBucket::Newsletters), "{source}");
+            // Learned again since: still what they said.
+            if source == "kind_memory" {
+                st.put_sender_rule(&rule(source, t + 1_000)).unwrap();
+                assert_eq!(goes(&st), Some(SidebarBucket::Newsletters));
+            }
+            // Taken back, what was there counts again.
+            st.take_back_triage(&filed.back, t).unwrap();
+            assert_eq!(goes(&st), Some(SidebarBucket::ReceiptsRecords), "{source}");
+        }
+        // How it's shown says nothing of where it goes.
+        st.put_sender_rule(&rule("kind_memory", t)).unwrap();
+        st.put_sender_rule(&SenderRule { shape: String::new(), job: None, bucket: None, treatment: Some(Treatment::Full), ..rule("user", t) }).unwrap();
+        assert_eq!(goes(&st), Some(SidebarBucket::ReceiptsRecords));
+    }
+
+    /// The person answered from their second address: the rule is still for whoever wrote to them.
+    #[test]
+    fn a_rule_is_never_for_the_persons_own_other_address() {
+        let (_d, mut st) = store("alias");
+        mail(&mut st, "c1", "e1", "ann", "People", true);
+        mail(&mut st, "c1", "e2", "me.too", "People", true);
+        st.db.execute_batch("UPDATE accounts SET kind='google' WHERE id='acct1'; PRAGMA foreign_keys=OFF; INSERT INTO send_as VALUES('acct1','Me.Too@example.com','Me',0,1); PRAGMA foreign_keys=ON;").unwrap();
+        assert!(st.own_addresses("acct1").unwrap().iter().any(|o| o.eq_ignore_ascii_case("me.too@example.com")));
+        let filed = st.file_triage(&TriageFile { keys: vec![inbox_api::Key::new("acct1", "c1")], to: TriagePlace { bucket: Some(SidebarBucket::Newsletters), section: None }, remember_sender: true }, now()).unwrap();
+        assert_eq!(filed.back.rule.map(|r| r.sender).as_deref(), Some("ann@example.com"));
+        assert!(st.sender_rule("acct1", "me.too@example.com", "").unwrap().is_none());
     }
 
     #[test]
@@ -2308,6 +3188,32 @@ mod tests {
     }
 
     #[test]
+    fn only_this_devices_own_older_decisions_are_outdated() {
+        let (_d, mut st) = store("outdated-rules");
+        let t = now();
+        for (c, e) in [("c-old", "e1"), ("c-new", "e2"), ("c-model", "e3"), ("c-user", "e4"), ("c-injected", "e5")] {
+            mail(&mut st, c, e, "ann", "People", true);
+            let mut r = rec(c, AplosJob::Update);
+            r.model = None;
+            r.state = TriageState::Ready;
+            r.decided_by = DecidedBy::Heuristic;
+            r.prompt_version = 1;
+            match c {
+                "c-new" => r.prompt_version = 2,
+                "c-model" => (r.model, r.decided_by) = (Some("m".into()), DecidedBy::Decisions),
+                "c-user" => r.decided_by = DecidedBy::User,
+                "c-injected" => r.prompt_injection_suspected = true,
+                _ => {}
+            }
+            st.put_thread_triage(&r, None, t).unwrap();
+        }
+        let due = |st: &Store, limit| st.outdated_triage_targets(2, TriageCatchupScope::default(), &BTreeSet::new(), t, limit).unwrap();
+        assert_eq!(due(&st, 200), [("acct1".to_owned(), "c-old".to_owned())]);
+        assert!(due(&st, 0).is_empty());
+        assert_eq!(st.triage_record("acct1", "c-old").unwrap().unwrap().0.state, TriageState::Ready, "it keeps its place meanwhile");
+    }
+
+    #[test]
     fn mark_local_triage_stale_only_touches_on_device_decisions() {
         let (_d, mut st) = store("local-stale");
         let t = now();
@@ -2375,5 +3281,79 @@ mod tests {
         let limited = st.inbox_triage_targets(TriageRunMode::RetriageAll, Some(2)).unwrap();
         assert_eq!(limited.len(), 2);
         assert!(st.inbox_triage_targets(TriageRunMode::RetriageAll, Some(0)).unwrap().is_empty());
+    }
+
+    /// `messages` made-up messages in 5/8 as many conversations, spread evenly over five years: a
+    /// mailbox of mostly old mail, a quarter of it in the inbox and all but one in eleven sorted.
+    fn settled(st: &Store, messages: i64, t: i64) {
+        let all = "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<?1)";
+        let run = |sql: &str, p: &[&dyn rusqlite::ToSql]| st.db.execute(&format!("{all} {sql}"), p).unwrap();
+        let convs = messages * 5 / 8;
+        let step = 5 * 365 * DAY_MS / convs;
+        run("INSERT INTO conversations(a,id,title,last_ms,category,team) SELECT 'acct1','c'||i,'Subject',?2-i*?3,'People',0 FROM n WHERE true", &[&convs, &t, &step]);
+        run("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) SELECT 'acct1','e'||i,'c'||(i%?4),'Ann','ann@example.com',?2-(i%?4)*?3,'Hello',0,0 FROM n WHERE true", &[&messages, &t, &step, &convs]);
+        run("INSERT INTO memberships(a,entry,box) SELECT 'acct1','e'||i,'acct1:all' FROM n WHERE true", &[&messages]);
+        run("INSERT INTO memberships(a,entry,box) SELECT 'acct1','e'||i,'acct1:inbox' FROM n WHERE (i%?2)%4=0", &[&messages, &convs]);
+        run("INSERT INTO thread_triage(a,conversation,rev,content_hash,job,bucket,treatment,state,decided_by,updated_ms) SELECT 'acct1','c'||i,i+1,'h','update','home','row',CASE WHEN i%11=10 THEN 'stale' ELSE 'ready' END,'facts',?2 FROM n WHERE true", &[&convs, &t]);
+    }
+
+    /// A statement's answer, the steps SQLite took for it, and its plan.
+    fn ask(st: &Store, sql: &str, p: &[&dyn rusqlite::ToSql]) -> (Vec<Vec<rusqlite::types::Value>>, i32, String) {
+        let mut q = st.db.prepare(sql).unwrap();
+        let n = q.column_count();
+        let rows = q.query_map(p, |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect()).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let steps = q.get_status(rusqlite::StatementStatus::VmStep);
+        let plan: Vec<String> = st.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map(p, |r| r.get(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        (rows, steps, plan.join("\n"))
+    }
+
+    /// The search and the count over a settled mailbox, with the date floor and without it (as
+    /// before): the same answers. Steps for the default scope: [search before, after, count before, after].
+    fn floor_steps(name: &str, messages: i64) -> [i32; 4] {
+        let (_d, mut st) = store(name);
+        let t = now();
+        settled(&st, messages, t);
+        st.refresh_projection().unwrap();
+        let floor = "\n      AND s.date >= min(?2,?3)";
+        assert_eq!(LIVE_CONVS_SINCE_SLOT_CTE.replace(floor, ""), LIVE_CONVS_SLOT_CTE, "the floor is the only difference");
+        let active = t - ACTIVE_INBOX_DAYS * DAY_MS;
+        let mut out = [0; 4];
+        for scope in TriageCatchupScope::ALL {
+            let cutoff = scope.days().map_or(i64::MIN, |d| t - d * DAY_MS);
+            let inbox = i64::from(scope == TriageCatchupScope::ActiveAnd14Days);
+            let with_limit: &[&dyn rusqlite::ToSql] = &[&"[]", &cutoff, &active, &inbox, &200];
+            for (at, sql, p) in [
+                (0, st.inbox_triage_targets_sql(TriageRunMode::CatchUp).unwrap(), with_limit),
+                (4, st.inbox_triage_targets_sql(TriageRunMode::RetriageAll).unwrap(), with_limit),
+                (2, st.triage_coverage_sql().unwrap(), &with_limit[..4]),
+            ] {
+                let (rows, steps, plan) = ask(&st, &sql, p);
+                let (rows_before, steps_before, plan_before) = ask(&st, &sql.replace(floor, ""), p);
+                assert_eq!(rows, rows_before, "{scope:?}");
+                assert!(!rows.is_empty());
+                assert!(plan.contains("date>?"), "from the floor on, not all mail: {plan}");
+                assert!(!plan_before.contains("date>?"), "{plan_before}");
+                if scope == TriageCatchupScope::default() && at < 4 {
+                    out[at] = steps_before;
+                    out[at + 1] = steps;
+                }
+            }
+        }
+        println!("{messages} messages, default scope: search {} -> {} steps, count {} -> {}", out[0], out[1], out[2], out[3]);
+        out
+    }
+
+    #[test]
+    fn a_settled_mailbox_is_searched_and_counted_from_the_floor_on() {
+        let [search_before, search, count_before, count] = floor_steps("floor", 4_000);
+        // A sixtieth of the conversations is inside the 30 days.
+        assert!(search * 20 < search_before, "{search_before} -> {search}");
+        assert!(count * 20 < count_before, "{count_before} -> {count}");
+    }
+
+    #[test]
+    #[ignore = "100,000 messages, for the numbers: run with --ignored --nocapture"]
+    fn a_large_settled_mailbox_is_searched_and_counted_from_the_floor_on() {
+        floor_steps("floor-large", 100_000);
     }
 }

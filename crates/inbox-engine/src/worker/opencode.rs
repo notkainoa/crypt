@@ -227,6 +227,26 @@ impl Open {
     fn answered(&mut self) {
         self.backoff = BACKOFF_FROM;
     }
+    /// Whether a turn could read anything now: connected, with automatic sync on and a network.
+    fn can_run(&self, auto: bool, path: NetworkPath) -> bool {
+        self.link.on && auto && path != NetworkPath::Offline
+    }
+    /// When the next turn is due: at the free tier's end, now when one is wished for, after a
+    /// backoff, or at the next poll. None while a turn couldn't run: it would return at once with
+    /// the wish still there, and the engine's loop would never rest. The wish is kept, and the
+    /// loop asks again after every event, so it is due the moment the network is back.
+    fn due(&self, auto: bool, path: NetworkPath, now: Instant, now_ms: i64) -> Option<Instant> {
+        if !self.can_run(auto, path) {
+            return None;
+        }
+        if let Some(until) = self.link.until_ms.filter(|t| *t > now_ms) {
+            return Some(now + Duration::from_millis((until - now_ms) as u64));
+        }
+        if self.immediate {
+            return Some(now);
+        }
+        Some(self.retry_at.max(now + POLL))
+    }
 }
 
 /// "provider<TAB>id<TAB>name" as the store keeps a model.
@@ -799,19 +819,10 @@ impl Worker {
         self.store.save_opencode(&self.open.link)?;
         Ok(Answer::OpenCode(self.open_status()))
     }
-    /// When to look again: at the free tier's end, after a backoff, or at the next poll.
+    /// When to look for new mail to read again (Open::due).
     pub(super) fn open_due(&self) -> Option<Instant> {
-        if !self.open.link.on {
-            return None;
-        }
-        let now = submission::now();
-        if let Some(until) = self.open.link.until_ms.filter(|t| *t > now) {
-            return Some(Instant::now() + Duration::from_millis((until - now) as u64));
-        }
-        if self.open.immediate {
-            return Some(Instant::now());
-        }
-        Some(self.open.retry_at.max(Instant::now() + POLL))
+        self.open
+            .due(self.auto, self.path, Instant::now(), submission::now())
     }
     /// Whether a message's text is being read ahead for this account now (the only fetch it
     /// could be classified from).
@@ -824,7 +835,9 @@ impl Worker {
     /// brought it and its list waits up to `budget` for an answer, so what comes in time is filed
     /// before it first shows; anything read later is held and never moves a row on screen.
     pub(super) async fn open_turn(&mut self, budget: Option<Duration>, arrival: bool) {
-        if !self.open.link.on || !self.auto || self.path == NetworkPath::Offline {
+        #[cfg(test)]
+        tests::count_turn(&self.dir);
+        if !self.open.can_run(self.auto, self.path) {
             return;
         }
         let now = submission::now();
@@ -845,7 +858,9 @@ impl Worker {
         let deadline = budget.map(|b| Instant::now() + b);
         let mut letters;
         loop {
-            let mut found = match self.store.to_verdict(since, BATCH) {
+            // (Mail of an account the AI is off for is never read, and mustn't fill the turn.)
+            let Ok(off) = self.store.ai_config().map(|c| c.disabled_accounts) else { return };
+            let mut found = match self.store.to_verdict(since, if off.is_empty() { BATCH } else { BATCH * 25 }) {
                 Ok(v) => v,
                 Err(e) => {
                     crate::log::note("OpenCode: new mail not read", e);
@@ -860,7 +875,9 @@ impl Worker {
                     .asked
                     .contains(&(l.account.clone(), l.entry.clone()))
                     && self.fetches(&l.account)
+                    && !off.contains(&l.account)
             });
+            found.truncate(BATCH);
             letters = found;
             if !letters.is_empty() || !arrival || deadline.is_none_or(|d| Instant::now() >= d) {
                 break;
@@ -1089,5 +1106,175 @@ impl Worker {
             return None;
         }
         self.open.client.as_ref().map(|c| (c.base.clone(), c.password.clone()))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::{Engine, Event, Options};
+    use std::sync::Mutex;
+
+    /// Turns each test engine's loop took, by profile folder.
+    static TURNS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+    pub(super) fn count_turn(dir: &Path) {
+        let mut turns = TURNS.lock().unwrap_or_else(|p| p.into_inner());
+        *turns.entry(dir.to_path_buf()).or_default() += 1;
+    }
+    fn turns(dir: &Path) -> usize {
+        let turns = TURNS.lock().unwrap_or_else(|p| p.into_inner());
+        turns.get(dir).copied().unwrap_or(0)
+    }
+
+    const NOW_MS: i64 = 1_800_000_000_000;
+    /// A connection with nothing to wait for, and a turn wished for or not.
+    fn connected(immediate: bool, now: Instant) -> Open {
+        Open {
+            link: Link {
+                on: true,
+                ..Link::default()
+            },
+            client: None,
+            absent: false,
+            problem: None,
+            retry_at: now,
+            backoff: BACKOFF_FROM,
+            asked: BTreeSet::new(),
+            generation: Arc::new(AtomicU64::new(0)),
+            immediate,
+        }
+    }
+
+    #[test]
+    fn a_wish_made_offline_waits_for_the_network() {
+        let now = Instant::now();
+        let mut open = connected(true, now);
+        // Before, this was "now" at every look, and the turn then did nothing.
+        assert_eq!(open.due(true, NetworkPath::Offline, now, NOW_MS), None);
+        assert!(open.immediate, "the wish is kept");
+        for path in [
+            NetworkPath::Unknown,
+            NetworkPath::Metered,
+            NetworkPath::Constrained,
+            NetworkPath::Unmetered,
+        ] {
+            assert_eq!(open.due(true, path, now, NOW_MS), Some(now));
+        }
+        // The turn takes the wish, so "now" is said once: then the poll.
+        open.immediate = false;
+        let poll = Some(now + POLL);
+        assert_eq!(open.due(true, NetworkPath::Unmetered, now, NOW_MS), poll);
+        assert_eq!(open.due(true, NetworkPath::Offline, now, NOW_MS), None);
+    }
+
+    #[test]
+    fn a_wish_without_automatic_sync_has_no_due_time() {
+        let now = Instant::now();
+        let mut open = connected(true, now);
+        assert_eq!(open.due(false, NetworkPath::Unmetered, now, NOW_MS), None);
+        assert_eq!(open.due(false, NetworkPath::Offline, now, NOW_MS), None);
+        assert_eq!(
+            open.due(true, NetworkPath::Unmetered, now, NOW_MS),
+            Some(now)
+        );
+        open.link.on = false;
+        assert_eq!(open.due(true, NetworkPath::Unmetered, now, NOW_MS), None);
+    }
+
+    #[test]
+    fn the_pauses_are_as_they_were() {
+        let now = Instant::now();
+        let online = NetworkPath::Unmetered;
+        for wish in [false, true] {
+            // The free tier's end comes before everything else, a wish too.
+            let mut open = connected(wish, now);
+            open.link.until_ms = Some(NOW_MS + 30_000);
+            let end = Some(now + Duration::from_secs(30));
+            assert_eq!(open.due(true, online, now, NOW_MS), end);
+            // Once it has passed: a wish now, the poll otherwise.
+            let next = if wish { now } else { now + POLL };
+            assert_eq!(open.due(true, online, now, NOW_MS + 30_000), Some(next));
+        }
+        // A backoff longer than the poll is kept; a shorter one waits for the poll.
+        let mut open = connected(false, now);
+        open.retry_at = now + BACKOFF_MAX;
+        assert_eq!(open.due(true, online, now, NOW_MS), Some(now + BACKOFF_MAX));
+        open.retry_at = now + BACKOFF_FROM;
+        assert_eq!(open.due(true, online, now, NOW_MS), Some(now + POLL));
+    }
+
+    struct Profile(PathBuf);
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// OpenCode turns a real engine takes in its first second, on a made-up profile without
+    /// accounts that was connected last run (so a turn is wished for at the start). Its server has
+    /// no kept password, so nothing is ever called.
+    fn turns_in_a_second(name: &str, auto: bool, path: NetworkPath) -> usize {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let profile = Profile(std::env::temp_dir().join(format!(
+            "inbox-engine-opencode-{name}-{}-{stamp}",
+            std::process::id()
+        )));
+        {
+            let store = Store::create(&profile.0, None, true).expect("create");
+            store.init_credentials().expect("credentials");
+            store.init_google().expect("google");
+            store.init_outbox().expect("outbox");
+            store.init_submissions().expect("submissions");
+            store.init_attachments().expect("attachments");
+            store.init_search().expect("search");
+            store
+                .save_opencode(&Link {
+                    on: true,
+                    address: Some("http://127.0.0.1:9".into()),
+                    at_ms: Some(submission::now()),
+                    ..Link::default()
+                })
+                .expect("save the connection");
+        }
+        let mut options = Options::new(profile.0.clone());
+        options.fixture = true;
+        options.demo = false;
+        options.prefetch = false;
+        options.automatic_sync = auto;
+        options.network_path = path;
+        let mut engine = Engine::start(options, || {}).expect("start");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(Instant::now() < deadline, "engine startup timed out");
+            match engine.try_event() {
+                Some(Event::Ready) => break,
+                Some(Event::StartupFailed(f)) => panic!("startup failed: {f:?}"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let count = turns(&profile.0);
+        println!("{name}: {count} OpenCode turns in a second");
+        drop(engine);
+        count
+    }
+
+    #[test]
+    fn an_offline_engine_with_a_wish_rests() {
+        assert_eq!(turns_in_a_second("offline", true, NetworkPath::Offline), 0);
+    }
+
+    #[test]
+    fn an_engine_without_automatic_sync_rests() {
+        assert_eq!(turns_in_a_second("no-auto", false, NetworkPath::Unknown), 0);
+    }
+
+    #[test]
+    fn an_online_engine_takes_the_wished_turn_once() {
+        assert_eq!(turns_in_a_second("online", true, NetworkPath::Unmetered), 1);
     }
 }

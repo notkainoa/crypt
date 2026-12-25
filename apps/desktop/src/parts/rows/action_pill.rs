@@ -37,6 +37,7 @@ use rune_kit::Kit;
 
 use super::{RowLook, RowState};
 use crate::host::Host;
+use crate::mail::ai_state::INVITE_ANSWER;
 use crate::mail::{Event, Mail};
 use crate::theme::{self, frame as f, weight};
 
@@ -59,17 +60,22 @@ const PILL_FONT: TextStyle = TextStyle::new(12.0, 520.0).lh(15.0);
 pub enum Tier {
     /// A phone's width or Split view's column: at most one, 108 pt.
     Narrow,
-    /// 680 to 860 pt: at most one, 120 pt.
+    /// 680 to 860 pt, or two lines in a wide pane: at most one, 144 pt.
     Medium,
-    /// 860 pt and wider: two, 112 and 136 pt.
+    /// 860 pt and wider: two, 112 and 144 pt.
     Wide,
+    /// A narrower Needs you, where the button has a line with room to spare: one, 144 pt.
+    Alone,
 }
 
 pub fn tier(look: RowLook) -> Tier {
     let w = if f::split() { super::split_row::pane_width() } else { f::width() };
-    if look.split || look.narrow || w < 680.0 {
+    if look.needs && (look.split || look.narrow || w < 860.0) {
+        Tier::Alone
+    } else if look.split || w < 680.0 {
         Tier::Narrow
-    } else if w < 860.0 {
+    } else if look.narrow || w < 860.0 {
+        // (An opened sender's rows are two lines in a wide pane too: the button's words fit there.)
         Tier::Medium
     } else {
         Tier::Wide
@@ -83,8 +89,10 @@ impl Tier {
     /// The widest a (secondary, primary) pill is.
     fn max_w(self) -> (f32, f32) {
         match self {
-            Tier::Wide => (112.0, 136.0),
-            Tier::Medium => (0.0, 120.0),
+            // Room for "Track package" with its icon, whole, wherever there's room for the row's words.
+            Tier::Wide => (112.0, 144.0),
+            Tier::Alone => (0.0, 144.0),
+            Tier::Medium => (0.0, 144.0),
             Tier::Narrow => (0.0, 108.0),
         }
     }
@@ -110,6 +118,8 @@ pub enum PillAction {
     SignInCopy { code: String },
     /// A fresh sign-in's link (or its mail where the engine found no link).
     SignInOpen { link: Option<String> },
+    /// Answer it: a person's question the engine offers nothing else for.
+    Reply,
 }
 
 /// One pill, as it's said and what it does.
@@ -189,6 +199,11 @@ fn eligible(mail: &Mail, t: &Summary, _searching: bool) -> bool {
 /// `inbox_core::signin::FRESH_MS` (15 min) and capping at `inbox_core::signin::LONGEST_MS` (60 min).
 pub fn is_fresh_ephemeral(t: &Summary, now_ms: i64) -> bool {
     let date_ms = t.facts.date;
+    // Nothing is fresh past the hour, whatever its words say: every row asks this each time the
+    // list is built, and only mail that just came is worth reading for a stated time.
+    if !(-inbox_core::signin::AHEAD_MS..inbox_core::signin::LONGEST_MS).contains(&now_ms.saturating_sub(date_ms)) {
+        return false;
+    }
     let stated_expires = t
         .signin
         .as_ref()
@@ -307,6 +322,7 @@ pub fn visibility_of(t: &Summary, action: &PillAction, now_ms: i64) -> Visibilit
                 Visibility::HoverOrSelected
             }
         }
+        PillAction::Reply => Visibility::HoverOrSelected,
         PillAction::Suggested(a) => match a.kind {
             ActionKind::CopyCode if is_fresh_ephemeral(t, now_ms) => Visibility::AlwaysVisible,
             ActionKind::OpenLink if is_magic_signin_link(a, t) && is_fresh_ephemeral(t, now_ms) => {
@@ -333,10 +349,23 @@ fn sign_in_pill(mail: &Mail, t: &Summary) -> Option<Pill> {
         }
     };
     let visibility = visibility_of(t, &action, mail.clock().now_ms);
-    Some(Pill { id: "signin".to_owned(), label, detail, primary: true, visibility, glyph: matches!(action, PillAction::SignInOpen { .. }).then_some(&crate::icons::EXTERNAL), shortcut: None, action })
+    Some(Pill { id: crate::app::SIGN_IN.to_owned(), label, detail, primary: true, visibility, glyph: matches!(action, PillAction::SignInOpen { .. }).then_some(&crate::icons::EXTERNAL), shortcut: None, action })
+}
+
+/// The words of a button that holds an answer without saying it.
+const UNSAID: &[&str] = &["Quick reply", "Reply"];
+
+/// Answers in the person's own words, as R does.
+fn reply_pill(primary: bool) -> Pill {
+    Pill { id: "reply".to_owned(), label: "Reply".to_owned(), detail: None, primary, visibility: Visibility::HoverOrSelected, glyph: Some(&crate::icons::REPLY), shortcut: Some("R"), action: PillAction::Reply }
 }
 
 fn suggested_pill(a: &SuggestedAction, primary: bool, visibility: Visibility) -> Pill {
+    // Reply never opens with words the person didn't write: a suggested answer is on a button
+    // that says it, and those are in the open mail.
+    if a.kind == ActionKind::QuickReply && UNSAID.contains(&a.label.trim()) {
+        return reply_pill(primary);
+    }
     Pill { id: a.id.clone(), label: clip(&a.label), detail: a.detail.clone(), primary, visibility, glyph: glyph_of(a.kind), shortcut: None, action: PillAction::Suggested(a.clone()) }
 }
 
@@ -344,43 +373,39 @@ fn suggested_pill(a: &SuggestedAction, primary: bool, visibility: Visibility) ->
 /// the Primary; the engine's suggestions follow it in the slots it gave them. Callers filter with
 /// [`Plan::for_state`] so non-ephemeral pills stay hidden at rest and reveal on hover/selection.
 pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
+    let mut pills = every(mail, t, look.needs, searching);
+    // The tier's most, the Primary kept.
+    let most = tier(look).most();
+    while pills.len() > most {
+        pills.remove(0);
+    }
+    Plan { pills }
+}
+
+/// The same, whatever room the row has: what the command menu offers. `needs`: in Needs you.
+pub fn every(mail: &Mail, t: &Summary, needs: bool, searching: bool) -> Vec<Pill> {
     if !eligible(mail, t, searching) || mail.in_drafts() || mail.in_spam(&t.key) || mail.in_trash(&t.key) {
-        return Plan::default();
+        return Vec::new();
     }
     let now_ms = mail.clock().now_ms;
     let ai = mail.settings().ai_row_actions;
     let mut offered: Vec<SuggestedAction> = Vec::new();
+    // One answer settles an invitation: neither of the others is left where it was pressed.
+    let answering = mail.ai.is_action_in_flight(&t.key, INVITE_ANSWER);
     if ai && says(t) && let Some(r) = &t.triage {
         offered = r
             .row_actions
             .iter()
             .filter(|a| {
                 a.live()
+                    && !(answering && a.kind.answered().is_some())
+                    && crate::parts::chips::leads_somewhere(a)
                     && !mail.ai.is_action_in_flight(&t.key, &a.id)
                     && a.confirm != ConfirmationPolicy::Blocked
                     && matches!(a.slot, ActionSlot::RowPrimary | ActionSlot::RowSecondary)
             })
             .cloned()
             .collect();
-        // Ensure overdue Waiting-on threads always offer a 1-click "Follow up" bump pill.
-        let has_followup = offered.iter().any(|a| {
-            matches!(a.kind, ActionKind::FollowUp | ActionKind::AiDraftReply)
-                || a.label.eq_ignore_ascii_case("Follow up")
-        });
-        if r.waiting_overdue
-            && !has_followup
-            && !mail.ai.is_action_in_flight(&t.key, "waiting-followup")
-        {
-            let mut bump = SuggestedAction::new(
-                "waiting-followup",
-                ActionKind::AiDraftReply,
-                ActionSlot::RowPrimary,
-                "Follow up",
-            );
-            bump.emphasis = ActionEmphasis::Primary;
-            bump.detail = Some("Draft a polite, concise follow-up bump".to_owned());
-            offered.insert(0, bump);
-        }
     }
     // In Newsletters (`@bucket:newsletters`), ensure every active publication row offers a calm
     // hover/selection-only `Unsubscribe` action pill (`Visibility::HoverOrSelected`).
@@ -388,11 +413,15 @@ pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
         && inbox_api::SidebarBucket::from_scope(mail.band_scope().mailbox_id())
             == Some(inbox_api::SidebarBucket::Newsletters)
     {
-        let sender_key = crate::mail::newsletters::normalize_sender_key(t);
+        let sender_key = t.facts.sender_address.as_deref().map(|a| a.trim().to_ascii_lowercase()).unwrap_or_default();
+        let settled = mail.newsletter_settled(&t.key.account, &sender_key);
         let unsub_id = format!("nl-row-unsub-{sender_key}");
+        if settled {
+            offered.retain(|a| a.kind != ActionKind::Unsubscribe);
+        }
         let has_unsub = offered.iter().any(|a| a.kind == ActionKind::Unsubscribe);
         if !has_unsub
-            && !mail.newsletters.is_unsubscribed(&sender_key)
+            && !settled
             && !mail.ai.is_action_in_flight(&t.key, &unsub_id)
         {
             let mut unsub = SuggestedAction::new(
@@ -433,13 +462,43 @@ pub fn plan(mail: &Mail, t: &Summary, look: RowLook, searching: bool) -> Plan {
         }
         pills.push(suggested_pill(primary, true, vis_of_suggested(primary)));
     }
-    pills.truncate(inbox_api::MAX_ROW_ACTIONS);
-    // The tier's most, the Primary kept.
-    let most = tier(look).most();
-    while pills.len() > most {
-        pills.remove(0);
+    if pills.is_empty() && needs && !answering && !settled(mail, t) && answerable(mail, t) {
+        pills.push(reply_pill(true));
     }
-    Plan { pills }
+    pills.truncate(inbox_api::MAX_ROW_ACTIONS);
+    if let Some(asked) = &mail.ai.asking {
+        for p in pills.iter_mut().filter(|p| element_key(&t.key, &p.id) == *asked) {
+            p.visibility = Visibility::AlwaysVisible;
+        }
+    }
+    pills
+}
+
+/// Whether the person has already done what it asked, in a row that keeps its place for a while:
+/// its invitation answered, or a reply of theirs on its way or gone.
+fn settled(mail: &Mail, t: &Summary) -> bool {
+    t.triage.as_ref().is_some_and(|r| r.invite_answered() || r.replied() || r.awaiting_reply) || mail.sending_in(&t.key).is_some()
+}
+
+/// Whether a reply would reach a person: an address that isn't a machine's, on an account that
+/// can send.
+fn answerable(mail: &Mail, t: &Summary) -> bool {
+    !from_a_machine(t) && crate::compose::can_compose(mail.directory(), &t.key.account) != crate::compose::Can::No
+}
+
+/// What a service writes for itself, in the engine's words. From a person the engine says it another
+/// way ("Asks you about a delivery").
+const OF_A_SERVICE: &[&str] = &["Needs a look", "Reports a problem with your account", "Says you owe a payment"];
+
+/// Whether nobody would read a reply, by the address or by what the mail is.
+fn from_a_machine(t: &Summary) -> bool {
+    let machine = |a: &str| {
+        let local = a.split('@').next().unwrap_or("").to_ascii_lowercase().replace(['-', '_', '.'], "");
+        ["noreply", "donotreply", "notif", "alert", "mailer", "automat", "bounce", "newsletter", "billing", "invoice", "receipt", "updates"].iter().any(|w| local.contains(w))
+    };
+    // A bill whose button is kept back is a company's too.
+    let bill = t.triage.as_ref().is_some_and(|r| r.row_actions.iter().any(|a| a.live() && a.kind == ActionKind::PayInvoice));
+    bill || t.facts.sender_address.as_deref().is_none_or(machine) || t.triage.as_ref().and_then(|r| r.why.as_deref()).is_some_and(|w| OF_A_SERVICE.contains(&w))
 }
 
 /// A text's width in this type, kept by words: a row builds every frame it scrolls.
@@ -460,11 +519,25 @@ fn measure(words: &str) -> f32 {
     })
 }
 
+/// The widest a pill with a sign-in code in it is: a code cut short can't be read or checked, so
+/// it has room for the longest one said whole (`LABEL_MAX` characters).
+const CODE_MAX_W: f32 = 168.0;
+
 impl Pill {
+    /// The most room it may take (0: no limit).
+    fn most(&self, tier: Tier) -> f32 {
+        let (second, first) = tier.max_w();
+        match &self.action {
+            PillAction::SignInCopy { .. } => CODE_MAX_W,
+            PillAction::Suggested(a) if a.kind == ActionKind::CopyCode => CODE_MAX_W,
+            _ if self.primary => first,
+            _ => second,
+        }
+    }
+
     /// The pill's width: its words and glyph and the padding round them, held to the tier's most.
     fn wide(&self, tier: Tier) -> f32 {
-        let (second, first) = tier.max_w();
-        let max = if self.primary { first } else { second };
+        let max = self.most(tier);
         let glyph = if self.glyph.is_some() { GLYPH + GLYPH_GAP } else { 0.0 };
         (measure(&self.label) + glyph + 2.0 * PAD).min(if max > 0.0 { max } else { f32::MAX })
     }
@@ -502,6 +575,15 @@ impl Plan {
             if let [only] = self.pills.as_mut_slice() {
                 only.primary = true;
             }
+        }
+        self
+    }
+
+    /// `for_state` where the thing to do is always in sight (Needs you's rows): the Primary at
+    /// rest, both under the hand.
+    pub fn in_sight(mut self, state: RowState) -> Plan {
+        if state == RowState::Rest && self.pills.len() > 1 {
+            self.pills.drain(..self.pills.len() - 1);
         }
         self
     }
@@ -558,9 +640,7 @@ pub fn gate(mail: &Mail, t: &Summary) -> u64 {
     let in_newsletters = inbox_api::SidebarBucket::from_scope(mail.band_scope().mailbox_id())
         == Some(inbox_api::SidebarBucket::Newsletters);
     let nl_unsubbed = in_newsletters
-        && mail
-            .newsletters
-            .is_unsubscribed(&crate::mail::newsletters::normalize_sender_key(t));
+        && t.facts.sender_address.as_deref().is_some_and(|a| mail.newsletter_settled(&t.key.account, a));
     let bits = [
         s.ai_row_actions,
         s.ai_row_summaries,
@@ -579,38 +659,62 @@ pub fn gate(mail: &Mail, t: &Summary) -> u64 {
                 flags |= 1u64 << (16 + idx);
             }
         }
-        if r.waiting_overdue && mail.ai.is_action_in_flight(&t.key, "waiting-followup") {
-            flags |= 1u64 << 24;
-        }
+    }
+    if mail.ai.asking.as_ref().is_some_and(|a| a.starts_with(&element_key(&t.key, ""))) {
+        flags |= 1u64 << 25;
+    }
+    if mail.ai.is_action_in_flight(&t.key, INVITE_ANSWER) {
+        flags |= 1u64 << 26;
+    }
+    if mail.sending_in(&t.key).is_some() {
+        flags |= 1u64 << 27;
     }
     flags
+}
+
+/// What pressing a row's button sends, when the cursor is on the row already.
+pub fn pressed(key: &Key, action: &PillAction) -> Event {
+    use crate::mail::smart;
+    match action {
+        PillAction::SignInCopy { code } => Event::Glance(smart::Act::CopyCode(key.clone(), code.clone())),
+        // Its page is asked about first, as any a row opens, whichever way it's pressed.
+        PillAction::SignInOpen { link: Some(link) } => {
+            Event::RunRowAction { key: key.clone(), action: crate::app::sign_in(link.clone()) }
+        }
+        PillAction::SignInOpen { link: None } => Event::Glance(smart::Act::SignIn(key.clone(), None)),
+        PillAction::Reply => Event::Compose(crate::compose::Mode::Reply),
+        PillAction::Suggested(a) => Event::RunRowAction { key: key.clone(), action: a.clone() },
+    }
 }
 
 /// Connects a pill to what it does (`Event::RunAiAction` executes through `app::triage_actions`
 /// with safe URL checks, confirmation popovers, Never Reply Blind, and Undo).
 pub fn dispatch_row_action<S: Host>(s: &mut S, key: &Key, action: &PillAction, tx: &mut Tx) {
-    use crate::mail::smart;
     match action {
-        PillAction::SignInCopy { code } => s.send(Event::Glance(smart::Act::CopyCode(key.clone(), code.clone())), tx),
-        PillAction::SignInOpen { link } => s.send(Event::Glance(smart::Act::SignIn(key.clone(), link.clone())), tx),
-        PillAction::Suggested(a) => {
-            if !s.mail().ai.is_action_in_flight(key, &a.id) {
-                s.send(Event::RunAiAction { key: key.clone(), action: a.clone() }, tx);
-            }
-        }
+        // As the row's menu does: the cursor on it, then its reply.
+        PillAction::Reply => s.send(Event::Point(crate::mail::Item::Thread(key.clone())), tx),
+        PillAction::Suggested(a) if s.mail().ai.is_action_in_flight(key, &a.id) => return,
+        _ => {}
     }
+    s.send(pressed(key, action), tx);
+}
+
+/// A row's button as an element: what a question about it opens at.
+pub fn element_key(key: &Key, id: &str) -> String {
+    format!("row-act-{}-{}-{id}", key.account, key.id)
 }
 
 /// One pill: a keycap for the Primary, a hairline for the Secondary. Both a quiet 520 weight.
 fn build<S: Host>(k: &Kit, key: &Key, p: &Pill, tier: Tier, height: f32, state: RowState) -> El {
     let i = theme::ink(k.dark);
-    let (second, first) = tier.max_w();
-    let max = if p.primary { first } else { second };
+    let max = p.most(tier);
     let label = text(p.label.clone()).font(weight(PILL_FONT, 520.0)).color(if p.primary { i.text } else { i.muted }).truncate().shrink().min_w(0.0).a11y_hidden();
     let mut b = row()
-        .key(format!("row-act-{}-{}-{}", key.account, key.id, p.id))
+        .key(element_key(key, &p.id))
         .role("button")
         .label(match &p.detail {
+            // Said once when the detail starts with the pill's own words ("Sign in: Harbor").
+            Some(d) if d.starts_with(p.label.as_str()) => d.clone(),
             Some(d) => format!("{}: {d}", p.label),
             None => p.label.clone(),
         })
@@ -636,6 +740,8 @@ fn build<S: Host>(k: &Kit, key: &Key, p: &Pill, tier: Tier, height: f32, state: 
     if !help.is_empty() {
         b = b.help(help);
     }
+    // (Not the key that presses it: that works on the row just moved to by key, not on this one under
+    // the pointer.)
     if let Some(sc) = p.shortcut {
         b = b.shortcut_hint(sc.to_owned());
     }
@@ -651,6 +757,11 @@ fn build<S: Host>(k: &Kit, key: &Key, p: &Pill, tier: Tier, height: f32, state: 
     let b = b
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             let m = tx.mods();
+            // Another row's button, slid under the pointer this moment: not what was pressed.
+            let here = crate::mail::Item::Thread(key.clone());
+            if crate::parts::list::meant(s.mail(), &here, tx.clock()).as_ref() != Some(&here) {
+                return;
+            }
             // The row's own rule: with rows picked, or Shift or Cmd, a press picks its row.
             if m.shift {
                 s.send(Event::PickTo(key.clone()), tx);
@@ -702,6 +813,7 @@ mod tests {
             marks: false,
             headings: true,
             narrow: false,
+            needs: false,
             split: false,
             avatars: true,
         }
@@ -753,6 +865,7 @@ mod tests {
             mailboxes: vec!["inbox".into()],
             fresh: false,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,
@@ -772,6 +885,14 @@ mod tests {
         assert_eq!(clip("Pay $42.10"), "Pay $42.10");
         assert_eq!(clip("Review the signed agreement").chars().count(), LABEL_MAX);
         assert!(clip("Review the signed agreement").ends_with('…'));
+    }
+
+    #[test]
+    fn a_sign_in_code_is_never_cut() {
+        let code = Pill { id: "signin".into(), label: "Copy W3K9-QT2F".into(), detail: None, primary: true, visibility: Visibility::AlwaysVisible, glyph: None, shortcut: None, action: PillAction::SignInCopy { code: "W3K9-QT2F".into() } };
+        for tier in [Tier::Wide, Tier::Medium, Tier::Narrow] {
+            assert!(code.wide(tier) >= measure(&code.label) + 2.0 * PAD, "cut in {tier:?}");
+        }
     }
 
     #[test]
@@ -807,6 +928,48 @@ mod tests {
         assert_eq!(one.pills.len(), 1);
         assert!(one.pills[0].primary);
         assert!(two.fit(look, 100.0).pills.is_empty());
+    }
+
+    #[test]
+    fn one_answer_takes_every_answer_off_the_row() {
+        let now = 1_700_000_000_000_i64;
+        let mut mail = mail_at(now);
+        let look = RowLook { needs: true, ..default_look() };
+        let row = summary_with_actions("invite", "Choir on Sunday", "Kim invites you.", now, vec![action("yes", ActionKind::RsvpAccept, ActionSlot::RowPrimary, "Accept"), action("no", ActionKind::RsvpDecline, ActionSlot::RowSecondary, "Decline")]);
+        assert!(!plan(&mail, &row, look, false).is_empty());
+        let before = gate(&mail, &row);
+        mail.ai.mark_action_in_flight(row.key.clone(), INVITE_ANSWER.to_owned());
+        assert_eq!(plan(&mail, &row, look, false), Plan::default(), "nothing where Accept was pressed");
+        assert_ne!(gate(&mail, &row), before, "the row is drawn again");
+        // It couldn't be sent: both are offered again.
+        mail.ai.action_failed(&row.key, INVITE_ANSWER);
+        assert_eq!(gate(&mail, &row), before);
+        assert!(!plan(&mail, &row, look, false).is_empty());
+    }
+
+    #[test]
+    fn nobody_is_asked_to_reply_to_a_machine() {
+        let row = |address: &str, why: &str| {
+            let mut t = summary_with_actions("parcel", "Delivery problem", "Choose a new day.", 1_700_000_000_000, vec![]);
+            t.facts.sender_address = Some(address.into());
+            t.triage.get_or_insert_default().why = Some(why.into());
+            t
+        };
+        assert!(from_a_machine(&row("service@parcelhop.example", "Needs a look")));
+        assert!(from_a_machine(&row("no-reply@parcelhop.example", "Asks you to do or answer something")));
+        assert!(!from_a_machine(&row("kim@friends.example", "Asks you about a delivery")));
+        assert!(!from_a_machine(&row("service@garage.example", "Asks you to settle a time")));
+    }
+
+    #[test]
+    fn reply_opens_empty_and_a_suggested_answer_says_itself() {
+        let mut quick = action("q", ActionKind::QuickReply, ActionSlot::RowPrimary, "Quick reply");
+        quick.draft_body = Some("Got it, I'll pick up the cake.".into());
+        let p = suggested_pill(&quick, true, Visibility::HoverOrSelected);
+        assert_eq!((p.label.as_str(), &p.action, p.detail.as_deref()), ("Reply", &PillAction::Reply, None));
+        quick.label = "Got it".into();
+        let p = suggested_pill(&quick, true, Visibility::HoverOrSelected);
+        assert_eq!((p.label.as_str(), &p.action), ("Got it", &PillAction::Suggested(quick.clone())));
     }
 
     #[test]
@@ -884,6 +1047,35 @@ mod tests {
         assert_eq!(fact_plan.for_state(RowState::Rest).pills.len(), 1);
     }
 
+    fn addressed(mut a: SuggestedAction) -> SuggestedAction {
+        a.url = Some("https://pay.acme.example/42".into());
+        a
+    }
+
+    #[test]
+    fn a_button_that_leads_nowhere_is_never_shown() {
+        let now = 1_700_000_000_000_i64;
+        let mail = mail_at(now);
+        let shown = |a: &SuggestedAction| !plan(&mail, &summary_with_actions("n", "Invoice", "Due soon.", now, vec![a.clone()]), default_look(), false).is_empty();
+        for kind in [ActionKind::PayInvoice, ActionKind::OpenLink, ActionKind::ReviewDoc, ActionKind::TrackPackage] {
+            let bare = action("x", kind, ActionSlot::RowPrimary, "Go on");
+            assert!(!shown(&bare), "{kind:?} with no address");
+            // Nor one it would refuse to open.
+            for refused in ["http://pay.acme.example/42", "https://user@pay.acme.example/", "https://10.0.0.1/pay", "not an address"] {
+                let mut a = bare.clone();
+                a.url = Some(refused.into());
+                assert!(!shown(&a), "{kind:?} to {refused}");
+            }
+            assert!(shown(&addressed(bare)), "{kind:?} with an address");
+        }
+        // A package's number can be copied without one.
+        let mut track = action("t", ActionKind::TrackPackage, ActionSlot::RowPrimary, "Track");
+        track.code = Some("1Z999".into());
+        assert!(shown(&track));
+        // What needs no address keeps its button.
+        assert!(shown(&action("a", ActionKind::RsvpAccept, ActionSlot::RowPrimary, "Accept")));
+    }
+
     #[test]
     fn ordinary_suggested_pills_hide_at_rest_and_reveal_on_hover_or_selection() {
         let now = 1_700_000_000_000_i64;
@@ -891,9 +1083,8 @@ mod tests {
 
         let cases: Vec<(&str, Vec<SuggestedAction>)> = vec![
             ("quick-reply", vec![action("qr", ActionKind::QuickReply, ActionSlot::RowPrimary, "Quick Reply")]),
-            ("pay", vec![action("pay", ActionKind::PayInvoice, ActionSlot::RowPrimary, "Pay $42.10")]),
-            ("track", vec![action("trk", ActionKind::TrackPackage, ActionSlot::RowPrimary, "Track")]),
-            ("follow-up", vec![action("fu", ActionKind::FollowUp, ActionSlot::RowPrimary, "Follow up")]),
+            ("pay", vec![addressed(action("pay", ActionKind::PayInvoice, ActionSlot::RowPrimary, "Pay $42.10"))]),
+            ("track", vec![addressed(action("trk", ActionKind::TrackPackage, ActionSlot::RowPrimary, "Track"))]),
             (
                 "rsvp",
                 vec![
@@ -901,7 +1092,7 @@ mod tests {
                     action("acc", ActionKind::RsvpAccept, ActionSlot::RowPrimary, "Accept"),
                 ],
             ),
-            ("review", vec![action("rev", ActionKind::ReviewDoc, ActionSlot::RowPrimary, "Review PR")]),
+            ("review", vec![addressed(action("rev", ActionKind::ReviewDoc, ActionSlot::RowPrimary, "Review PR"))]),
             ("ordinary-link", vec![{
                 let mut a = action("lnk", ActionKind::OpenLink, ActionSlot::RowPrimary, "View build");
                 a.url = Some("https://ci.example/builds/42".into());
@@ -1100,9 +1291,26 @@ mod tests {
         assert_eq!(focused.pills.len(), 1);
         assert_eq!(focused.pills[0].label, "Unsubscribe");
 
-        // Once unsubscribed, row gate flips and Unsubscribe pill disappears.
-        let sender_key = crate::mail::newsletters::normalize_sender_key(&nl_row);
-        mail.newsletters.confirm_unsubscribe(&sender_key);
+        // Once the list has answered, the row's gate flips and its Unsubscribe goes.
+        let sender = nl_row.facts.sender_address.clone().expect("a sender's address").to_lowercase();
+        let left = inbox_api::NewsletterReading {
+            account: nl_row.key.account.clone(),
+            sender,
+            name: "Quiet interfaces".into(),
+            issues: 6,
+            opened: 0,
+            last_issue_ms: now,
+            last_opened_ms: None,
+            unopened_in_a_row: 6,
+            per_month: 4.0,
+            since_ms: 0,
+            unsubscribe: Some(("m1".into(), nl_row.key.id.clone(), inbox_api::Unsubscribe { https: vec!["https://quiet.example/u".into()], mailto: vec![], one_click: true, done_ms: Some(now), done_how: None })),
+            still_sending: false,
+            prized: false,
+            advice: inbox_api::Advice::Unsubscribe,
+            because: String::new(),
+        };
+        let _ = mail.answer(crate::mail::Req::NewsletterReading, Ok(inbox_api::Answer::NewsletterReading(vec![left])), 1.0);
         assert_ne!(before_gate, gate(&mail, &nl_row));
         assert!(plan(&mail, &nl_row, look, false).for_state(RowState::Focused).is_empty());
     }

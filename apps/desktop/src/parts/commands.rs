@@ -133,15 +133,23 @@ impl MatchedCommand {
     }
 }
 
-/// Lightweight alias keywords matching the desktop command catalog for fuzzy scoring.
-fn command_aliases(event: &Event) -> &'static str {
+/// The words that mean one command and nothing a person would search their mail for: Return runs it.
+/// The first is its other name in full. Every other word it goes by (`mail::commands::alias`) lists it
+/// too, below the search.
+fn goes_by(event: &Event) -> &'static str {
+    use crate::compose::Mode;
     match event {
         Event::Archive => "archive done",
         Event::Unarchive => "unarchive move back inbox",
-        Event::Delete => "delete trash remove",
-        Event::ToggleStar => "star unstar favorite",
+        Event::Delete => "delete trash bin remove",
+        Event::Spam(true) => "junk spam",
+        Event::ToggleStar => "star unstar flag favorite favourite",
         Event::ToggleRead => "read unread mark",
-        Event::OpenSettings | Event::OpenSettingsAt(_) => "settings preferences options config",
+        Event::Compose(Mode::New) => "compose new write email mail",
+        Event::CommandsWith(v) if v == crate::mail::commands::REMIND_VERB => "remind snooze",
+        Event::OpenSettings => "settings preferences options config",
+        Event::SetAppearance(_) => "mode",
+        Event::SetTextSize(_) => "font size zoom",
         Event::ToggleShortcuts => "shortcuts hotkeys keys help",
         Event::ToggleSidebar => "sidebar navigation panel",
         Event::ToggleViewLayout => "split view zen layout",
@@ -150,6 +158,15 @@ fn command_aliases(event: &Event) -> &'static str {
         Event::Redo => "redo",
         _ => "",
     }
+}
+
+/// Whether `query` is the command's name, or its other name, in full: it comes before one that only
+/// begins with it ("settings" before "Settings: AI", "newsletters" before "Newsletters you read").
+fn named_in_full(c: &Command, query: &str) -> bool {
+    let (q, label) = (query.to_lowercase(), c.label.to_lowercase());
+    // (Its other name also while it's typed, once that can be nothing else: "setting".)
+    let other = goes_by(&c.event).split(' ').next().is_some_and(|w| w == q || q.chars().count() >= 4 && w.starts_with(&q));
+    label == q || label.strip_prefix("go to ") == Some(q.as_str()) || other
 }
 
 /// Scores a single command label/group/alias against `raw_query` using a 4-tier fuzzy matcher.
@@ -173,8 +190,10 @@ pub fn score_command(group_name: &str, label: &str, aliases: &str, raw_query: &s
         .collect();
     let single_alpha = words.len() == 1 && first.chars().count() >= 2 && first.chars().all(char::is_alphabetic);
 
-    // Tier 0: full label starts with query
-    if label_lower.starts_with(&typed) {
+    // Tier 0: full label starts with query, or has its two letters as a word ("ai": "Settings: AI",
+    // before "Accent: Ink" by its initials).
+    let whole_word = single_alpha && first.chars().count() == 2 && label_lower.split(|ch: char| !ch.is_alphanumeric()).any(|w| w == first);
+    if whole_word || label_lower.starts_with(&typed) {
         return Some(0);
     }
 
@@ -193,15 +212,14 @@ pub fn score_command(group_name: &str, label: &str, aliases: &str, raw_query: &s
         return Some(2);
     }
 
-    // Tier 3: ordered subsequence for >= 3 char single-word query
+    // Tier 3: the letters in their order for a query of 3 and more, within one word that begins with
+    // the first of them ("stg", Settings), not strewn over the name ("bin", Rowing club inbox).
     if words.len() == 1 && first.chars().count() >= 3 {
-        let mut needle = first.chars().peekable();
-        for ch in label_lower.chars() {
-            if needle.peek() == Some(&ch) {
-                needle.next();
-            }
-        }
-        if needle.peek().is_none() {
+        let within = |word: &str| {
+            let mut left = word.chars();
+            word.chars().next() == first.chars().next() && first.chars().all(|c| left.any(|l| l == c))
+        };
+        if label_lower.split(|ch: char| !ch.is_alphanumeric()).any(within) {
             return Some(3);
         }
     }
@@ -209,31 +227,57 @@ pub fn score_command(group_name: &str, label: &str, aliases: &str, raw_query: &s
     None
 }
 
+/// Whether a command was found by a label's, a folder's or a tab's name alone. It is listed, and
+/// Return still searches for the words: "work" looks for work, and puts no label Work on the mail
+/// under the cursor. With what to do before it ("label work", "go to work"), it is what's meant.
+fn by_its_name_only(mail: &Mail, c: &Command, query: &str) -> bool {
+    let q = query.to_lowercase();
+    let says = |verbs: &[&str]| verbs.iter().any(|v| q.split_whitespace().next() == Some(*v));
+    match &c.event {
+        Event::Label { .. } | Event::MoveTo(_) | Event::MoveTriage { .. } => !says(&["label", "tag", "move", "file", "remove"]),
+        Event::SetScope(MailScope::Mailbox(id)) => {
+            let theirs = mail.directory().mailbox(id).is_some_and(|b| crate::mail::dir::Role::of(&b.role) == crate::mail::dir::Role::Other);
+            // (Receipts & Records, Newsletters and Other are the app's own, not a label's name.)
+            theirs && crate::mail::dir::bucket_of(&MailScope::Mailbox(id.clone())).is_none() && !says(&["go", "open"])
+        }
+        _ => false,
+    }
+}
+
 /// Reusable 4-tier fuzzy command matcher over [`Mail::commands`] (zero duplication of the catalog).
 ///
 /// Strips an optional leading `'>'` prefix and returns up to `limit` matches sorted by
 /// `(tier, label length)`, each tagged with a unique Rune-safe `row_key`.
 pub fn match_commands(mail: &Mail, query: &str, limit: usize) -> Vec<MatchedCommand> {
-    let commands = mail.commands();
     let q = query.trim().trim_start_matches('>').trim();
-    let mut scored: Vec<(u8, usize, usize, Command)> = Vec::new();
+    let commands = if q.is_empty() { mail.commands() } else { mail.commands_by_words() };
+    let mut scored: Vec<((u8, bool), usize, usize, Command)> = Vec::new();
     for (idx, cmd) in commands.into_iter().enumerate() {
         if q.is_empty() {
-            scored.push((0, idx, cmd.label.chars().count(), cmd));
+            scored.push(((0, false), idx, cmd.label.chars().count(), cmd));
             continue;
         }
-        if let Some(tier) = score_command(cmd.group.name(), &cmd.label, command_aliases(&cmd.event), q) {
-            scored.push((tier, cmd.label.chars().count(), idx, cmd));
+        let known = |q: &str| score_command(cmd.group.name(), &cmd.label, goes_by(&cmd.event), q);
+        let score = |q: &str| known(q).filter(|t| *t < 3).or_else(|| score_command("", &cmd.label, crate::mail::commands::alias(&cmd.event), q).filter(|t| *t < 3).map(|_| 2)).or_else(|| known(q));
+        // "Go to drafts": a place is meant, by its name.
+        let place = q.get(..6).filter(|go| go.eq_ignore_ascii_case("go to ") && cmd.group == inbox_core::Group::GoTo).and_then(|_| score(q[6..].trim()));
+        if let Some(tier) = score(q).into_iter().chain(place).min() {
+            let full = named_in_full(&cmd, q);
+            let tier = if by_its_name_only(mail, &cmd, q) { tier.max(2) } else if full { tier.min(1) } else { tier };
+            scored.push(((tier, !full), cmd.label.chars().count(), idx, cmd));
         }
     }
     if !q.is_empty() {
-        scored.sort_by_key(|(tier, len, idx, _)| (*tier, *len, *idx));
+        scored.sort_by_key(|((tier, other), len, idx, _)| (*other, *tier, *len, *idx));
     }
     let mut seen: HashMap<String, usize> = HashMap::new();
-    scored
+    let (tiers, mut found): (Vec<u8>, Vec<Command>) = scored.into_iter().take(limit).map(|((tier, _), _, _, c)| (tier, c)).unzip();
+    // Changes a command in place here: this list is always typed for.
+    mail.offer_drafting(&mut found, true);
+    tiers
         .into_iter()
-        .take(limit)
-        .map(|(tier, _, _, command)| {
+        .zip(found)
+        .map(|(tier, command)| {
             let base = format!("unified-cmd-{}", command.label.replace('/', "_"));
             let occ = seen.entry(base.clone()).or_insert(0);
             let row_key = if *occ == 0 { base } else { format!("{base}-{}", *occ) };
@@ -243,11 +287,13 @@ pub fn match_commands(mail: &Mail, query: &str, limit: usize) -> Vec<MatchedComm
         .collect()
 }
 
-/// Unread conversations in a mailbox, for the "Go to" rows.
-fn unread_in(mail: &Mail, scope: &MailScope) -> usize {
+/// A mailbox's number, for the "Go to" rows, as the sidebar has it: an inbox's what needs the person
+/// (true), the others' their unread mail.
+fn number_in(mail: &Mail, scope: &MailScope) -> (usize, bool) {
     match scope {
-        MailScope::Starred => 0,
-        other => mail.directory().shown_unread(other),
+        MailScope::Starred => (0, false),
+        inbox if mail.directory().needs_you(inbox).is_some() => mail.inbox_number(inbox),
+        other => (mail.directory().shown_unread(other), false),
     }
 }
 
@@ -301,10 +347,10 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
             .child(text(when).key("conv-when").font(ty::META).color(if active { i.muted } else { i.faint }).a11y_hidden());
     }
     if let Event::SetScope(scope) = &c.event {
-        let n = unread_in(mail, scope);
+        let (n, needs) = number_in(mail, scope);
         if n > 0 {
             // Said as the folders' rows say it ("Work, 15 unread"), not shown alone.
-            r = r.label(format!("{}, {n} unread", c.label));
+            r = r.label(if needs { format!("{}, {}", c.label, crate::words::need_you(n)) } else { format!("{}, {n} unread", c.label) });
             r = r.child(text(n.to_string()).key("cmd-unread").font(ty::META).color(if active { i.muted } else { i.faint }).a11y_hidden());
         }
     }
@@ -412,7 +458,8 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
                     .key(format!("group-{n}-{}", c.group.name()))
                     .h(26.0 + top)
                     .pt(top)
-                    .px(12.0)
+                    // On the rows' words' own edge.
+                    .px(16.0)
                     .center_y()
                     .child(text(c.group.name()).font(ty::HEADING).color(i.faint)),
             );
@@ -495,7 +542,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
         if timed {
             list = list.child(el().h(6.0));
         }
-        list = list.child(row().w_full().min_h(if timed { ROW_H } else { 44.0 }).py(8.0).px(12.0).center_y().child(text(words).font(ty::ROW).color(i.muted).w_full().min_w(0.0).wrap().max_lines(3)));
+        list = list.child(row().w_full().min_h(if timed { ROW_H } else { 44.0 }).py(8.0).px(12.0).center_y().child(text(words).role("status").font(ty::ROW).color(i.muted).w_full().min_w(0.0).wrap().max_lines(3)));
     }
     let close = |s: &mut S| s.send_quiet(Event::CloseOverlay);
     // Superhuman's place: its top at the window's middle less 199 pt (a quarter down at 800 pt),
@@ -504,9 +551,12 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
     // At the window's top, centred, its top where the split pills' track is (it covers the band's
     // row of controls while it's open), and one height whatever matches: the results scroll
     // inside it, so typing never moves its bottom edge (Ryan, 2026-12-02).
-    let window = rune::memo::layout_size("window").map_or(900.0, |[_, h]| h);
-    let (_, row_top) = crate::shell::zen::head(window);
-    let top = theme::frame::safe()[0].max(0.0) + row_top + 9.0;
+    let [wide, window] = rune::memo::layout_size("window").unwrap_or([1180.0, 900.0]);
+    let (band, row_top) = crate::shell::zen::head(window);
+    // Where the window is so narrow that it would lie under the window's own buttons (Windows'
+    // minimize, maximize and close), it starts under the band instead.
+    let under_buttons = (wide + (wide - 32.0).min(PANEL_W)) / 2.0 > wide - crate::shell::dock::caption();
+    let top = if under_buttons { band } else { theme::frame::safe()[0].max(0.0) + row_top + 9.0 };
     let list_h = (window - top - 65.0 - 24.0).clamp(120.0, 8.0 * ROW_H + 12.0);
     let morph = crate::shell::turn::palette_motion() == crate::shell::turn::PaletteMotion::Morph;
     let content = col()
@@ -567,6 +617,9 @@ mod tests {
         assert_eq!(score_command("Mail", "Move to folder", "", "older"), Some(2));
         assert_eq!(score_command("App", "Settings", "", "stg"), Some(3));
         assert_eq!(score_command("App", "Settings", "", "zzzz"), None);
+        // Letters strewn over a name aren't its name.
+        assert_eq!(score_command("Go to", "Rowing club inbox", "", "bin"), None);
+        assert_eq!(score_command("Layout", "Turn bundles on", "", "undo"), None);
         // `>` prefix is stripped cleanly
         assert_eq!(score_command("Mail", "Archive", "", ">arch"), Some(0));
     }

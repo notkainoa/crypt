@@ -3,13 +3,14 @@ pub use inbox_api::provider::Tls;
 /// Round 13: how an account's servers behave (inboxctl provider-facts), read without changing anything.
 pub mod facts;
 mod mime;
+pub mod sent_draft;
 mod gmail;
 /// Round 12: a message's calendar parts, for invitations.
 pub use mime::calendar_parts;
 pub mod secrets;
 pub mod smtp;
 mod wire;
-pub use wire::{SIGN_IN_CUT, SIGN_IN_SILENT};
+pub use wire::{SIGN_IN_CUT, SIGN_IN_SILENT, tls_problem};
 tokio::task_local! { pub static INVENTORY_READ: Option<std::sync::Arc<dyn s::download::Download>>; }
 tokio::task_local! { pub static HISTORY: std::sync::Arc<s::download::Progress>; }
 fn stage(name: &'static str, position: Option<(usize, usize)>) {
@@ -145,6 +146,12 @@ fn uid_set(uids: &[u32]) -> String {
 fn has_header(items: &[Item<'_>]) -> bool {
     items.iter().any(|i| matches!(i, Item::BodyExt { section: Some(Section::Header(None)), origin: None | Some(0), data } if data.0.is_some()))
 }
+/// How many of a large folder's last messages are read first when dates don't tell them apart.
+const FIRST: u32 = 256;
+/// A time as IMAP writes it (whole seconds, UTC).
+fn internal_date(ms: i64) -> Option<imap_next::imap_types::datetime::DateTime> {
+    chrono::DateTime::from_timestamp(ms.div_euclid(1000), 0).and_then(|t| t.fixed_offset().try_into().ok())
+}
 const METADATA: &str = "UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER]<0.262145>";
 struct Plan {
     incomplete: Option<s::ProviderFailure>,
@@ -197,7 +204,7 @@ pub struct Imap {
     writes: bool,
     /// A test profile's loopback server.
     test: bool,
-    /// The server's registrable domain, whose own Authentication-Results are believed.
+    /// Whose word on who sent a message is believed here (`mime::authserv`).
     authserv: Option<String>,
     /// The server's host name as configured (round 11: a test server's own results).
     host: String,
@@ -217,6 +224,26 @@ pub struct Imap {
     pw: zeroize::Zeroizing<String>,
     preview: bool,
 }
+/// Where a folder stands on the server, as EXAMINE says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stand {
+    pub generation: u32,
+    /// The UID the next message gets.
+    pub next: Option<u32>,
+    pub modseq: Option<u64>,
+}
+impl Stand {
+    /// Something has happened there since a round's checkpoint ("generation:high" or
+    /// "generation:high:modseq"). Unsure is no: the next round looks anyway.
+    fn newer_than(&self, seen: &s::Progress) -> bool {
+        let Some(checkpoint) = seen.checkpoint.as_deref().filter(|_| seen.continuation.is_none()) else { return false };
+        let mut parts = checkpoint.split(':');
+        let (Some(Ok(generation)), Some(Ok(high))) = (parts.next().map(str::parse::<u32>), parts.next().map(str::parse::<u32>)) else { return false };
+        let then = parts.next().and_then(|m| m.parse::<u64>().ok());
+        self.generation != 0
+            && (self.generation != generation || self.next.is_some_and(|n| n > high.saturating_add(1)) || self.modseq.zip(then).is_some_and(|(now, then)| now > then))
+    }
+}
 impl Imap {
     pub async fn connect(c: &Config, pw: &str, known: Known) -> Result<Self> {
         Self::session(c, pw, known, false).await.map_err(wire::plainly)
@@ -233,20 +260,24 @@ impl Imap {
     async fn list_folders(wire: &mut wire::Wire, account: &str, caps: &[String]) -> Result<BTreeMap<String, Folder>> {
         let gmail = caps.iter().any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"));
         let mut folders = BTreeMap::new();
-        for d in wire.query("LIST \"\" \"*\"").await?.data {
+        let list = wire.query("LIST \"\" \"*\"").await?;
+        for d in list.data {
             if let Data::List { mailbox, items, delimiter } = d {
                 let attrs = items
                     .iter()
                     .map(|v| v.to_string().to_ascii_lowercase())
                     .collect::<Vec<_>>();
-                if attrs.iter().any(|v| v == "\\noselect") {
+                if attrs.iter().any(|v| v == "\\noselect" || v == "\\nonexistent") {
                     continue;
                 }
                 let name = match mailbox {
                     Mailbox::Inbox => "INBOX".into(),
-                    Mailbox::Other(v) => {
-                        String::from_utf8(v.as_ref().to_vec()).map_err(|_| Error::Protocol)?
-                    }
+                    // A name in neither UTF-7 nor UTF-8 can't be sent back as it came: that folder
+                    // is left out, and the account goes on without it.
+                    Mailbox::Other(v) => match String::from_utf8(v.as_ref().to_vec()) {
+                        Ok(name) => name,
+                        Err(_) => continue,
+                    },
                 };
                 let role = if name.eq_ignore_ascii_case("INBOX") {
                     s::Role::Inbox
@@ -278,12 +309,41 @@ impl Imap {
                 );
             }
         }
+        // Every account has an INBOX (RFC 3501 5.1), listed or not.
+        folders.entry(format!("{account}:box:{}", b64("INBOX"))).or_insert_with(|| Folder { name: "INBOX".into(), display: "INBOX".into(), role: s::Role::Inbox, all_mail: false });
         Ok(folders)
+    }
+    /// The folders that had mail here and aren't in the server's list now: listed again, then
+    /// asked for by name. A list that came up short once must not read as those folders deleted,
+    /// and their mail with them. Only what the server refuses to open is gone.
+    async fn find_unlisted(wire: &mut wire::Wire, account: &str, caps: &[String], folders: &mut BTreeMap<String, Folder>, known: &Known) -> Result<()> {
+        let prefix = format!("{account}:box:");
+        let unlisted = |folders: &BTreeMap<String, Folder>| known.iter().filter(|k| k.0.starts_with(&prefix) && !folders.contains_key(&k.0)).map(|k| k.0.clone()).collect::<std::collections::BTreeSet<_>>();
+        if unlisted(folders).is_empty() {
+            return Ok(());
+        }
+        for (key, folder) in Self::list_folders(wire, account, caps).await? {
+            folders.entry(key).or_insert(folder);
+        }
+        for key in unlisted(folders) {
+            let Some(name) = key.strip_prefix(&prefix).and_then(|v| URL_SAFE_NO_PAD.decode(v).ok()).and_then(|v| String::from_utf8(v).ok()) else { continue };
+            match wire.examine(&name).await {
+                Ok(_) => {
+                    let display = folder_display(&name, None);
+                    // (System: what it is wasn't said; the engine keeps what it knows of it.)
+                    folders.insert(key, Folder { name, display, role: s::Role::System, all_mail: false });
+                }
+                Err(Error::Refused) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
     async fn session(c: &Config, pw: &str, known: Known, preview: bool) -> Result<Self> {
         let (mut wire, caps) = wire::Wire::connect(c, pw, preview).await?;
         stage("IMAP LIST", None);
-        let folders = Self::list_folders(&mut wire, &c.name, &caps).await.map_err(|e| at_stage(e, "IMAP LIST", "mailbox"))?;
+        let mut folders = Self::list_folders(&mut wire, &c.name, &caps).await.map_err(|e| at_stage(e, "IMAP LIST", "mailbox"))?;
+        Self::find_unlisted(&mut wire, &c.name, &caps, &mut folders, &known).await.map_err(|e| at_stage(e, "IMAP LIST", "mailbox"))?;
         // CONDSTORE (round 9): enabled so EXAMINE says HIGHESTMODSEQ; a folder whose modseq and
         // count haven't moved is then not read again at all.
         let mut qresync = false;
@@ -303,7 +363,7 @@ impl Imap {
         Ok(Self {
             writes: c.writes || (c.fixture && loopback(&c.host)),
             test: c.fixture && loopback(&c.host),
-            authserv: s::domain::registrable(&c.host),
+            authserv: mime::authserv(&c.host),
             host: c.host.clone(),
             account: c.name.clone(),
             identity: c.user.clone(),
@@ -401,11 +461,14 @@ impl Imap {
         }
         Ok(())
     }
-    pub async fn append_sent(&self, box_id: &str, raw: &[u8]) -> Result<()> {
+    /// Files a sent message's copy, dated `sent_ms`, when it went. Undated, the server would date it
+    /// now: filed late (the connection was lost, the app was closed), it would come after an answer
+    /// that is already here, and the conversation would seem to have had the person's word last.
+    pub async fn append_sent(&self, box_id: &str, raw: &[u8], sent_ms: Option<i64>) -> Result<()> {
         use imap_next::imap_types::{command::CommandBody, flag::Flag};
         let f = self.folders.get(box_id).ok_or(Error::Gone)?;
         self.check_append(raw.len())?;
-        let cmd = CommandBody::append(f.name.clone(), vec![Flag::Seen], None, raw.to_vec())
+        let cmd = CommandBody::append(f.name.clone(), vec![Flag::Seen], sent_ms.and_then(internal_date), raw.to_vec())
             .map_err(|_| Error::Protocol)?;
         self.state.lock().await.wire.command(cmd).await?;
         Ok(())
@@ -453,19 +516,32 @@ impl Imap {
     /// renewing IDLE on the same connection every `renew` (servers and NATs drop quiet IDLEs
     /// well under 30 minutes; renewing in-place avoids tearing down and re-logging in).
     /// Unsupported without the IDLE capability.
-    pub async fn idle_inbox(&self, renew: std::time::Duration) -> Result<bool> {
+    ///
+    /// A server only reports what happens from here on. What came since the last round looked
+    /// (`seen`, of the inbox as `inbox_key` names it) is told by where the inbox stands as this
+    /// begins: then it returns at once, with that. Not for the same stand twice (`told`), so that
+    /// a server whose numbers never meet the round's isn't asked round after round.
+    pub async fn idle_inbox(&self, renew: std::time::Duration, seen: &s::Progress, told: Option<Stand>) -> Result<Option<Stand>> {
         if !self.caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
             return Err(Error::Unsupported);
         }
         let inbox = self.folders.values().find(|f| f.role == s::Role::Inbox).ok_or(Error::Unsupported)?;
         let mut st = self.state.lock().await;
-        st.wire.examine(&inbox.name).await?;
+        let stand = st.wire.examine_stand(&inbox.name).await?;
+        if stand.newer_than(seen) && told != Some(stand) {
+            st.wire.logout().await;
+            return Ok(Some(stand));
+        }
         loop {
             if st.wire.idle(renew).await? {
                 st.wire.logout().await;
-                return Ok(true);
+                return Ok(None);
             }
         }
+    }
+    /// The inbox, as the store names it.
+    pub fn inbox_key(&self) -> Option<&str> {
+        self.folders.iter().find(|(_, f)| f.role == s::Role::Inbox).map(|(k, _)| k.as_str())
     }
     pub fn capabilities(&self) -> &[String] {
         &self.caps
@@ -796,16 +872,22 @@ impl Imap {
         if modseq == then && exists as usize == here.len() {
             return Ok(Some(empty(high)));
         }
+        // The server began its count again (a restore, a migration): nothing since `then` can be
+        // asked for by it.
+        if modseq < then {
+            return Ok(None);
+        }
         // If a massive burst of >50k new arrivals happened since the last checkpoint, fall back
         // to windowed reconciliation so UID SEARCH UID high+1:* stays well under reply_items.
         if (exists as usize).saturating_sub(here.len()) > 50_000 {
             return Ok(None);
         }
-        // New UIDs: above high (UIDs only grow in a generation). With QRESYNC an expunge may hide
-        // new mail in the count, so they are always asked for when anything changed.
-        let mut new: Vec<u32> = if exists as usize > here.len() || ((self.qresync || self.gmail()) && modseq != then) {
+        // New UIDs: above high (UIDs only grow in a generation). An expunge may hide new mail in
+        // the count (one gone, one come), so they are always asked for when anything changed.
+        let mut new: Vec<u32> = if exists as usize > here.len() || modseq != then {
             match wire.search_uids(&format!("UID SEARCH UID {}:*", high.saturating_add(1))).await {
-                Ok(uids) => uids.into_iter().filter(|u| *u > high).collect(),
+                // (Some are here already: a look at the inbox alone brings mail in ahead of this.)
+                Ok(uids) => uids.into_iter().filter(|u| *u > high && !here.contains_key(u)).collect(),
                 Err(Error::Limit) => return Ok(None),
                 Err(e) => return Err(e),
             }
@@ -818,12 +900,13 @@ impl Imap {
         let mut corrections = VecDeque::new();
         let mut vanished: Vec<SequenceSet> = vec![];
         let mut changed_labels = Vec::new();
-        if modseq != then && high > 0 {
+        let top = here.keys().next_back().copied().unwrap_or(0).max(high);
+        if modseq != then && top > 0 {
             // Partition 1..=high into disjoint UID ranges covering at most 50,000 known UIDs
             // each so CHANGEDSINCE / VANISHED works on >100k-message folders (e.g. large iCloud
             // inboxes) without exceeding Wire's 100k reply_items cap or falling back to a full
             // multi-minute folder rescan on every new message.
-            for (lo, hi) in quick_ranges(here.keys().copied(), high, 50_000) {
+            for (lo, hi) in quick_ranges(here.keys().copied(), top, 50_000) {
                 let q = if self.qresync {
                     format!("UID FETCH {lo}:{hi} (UID FLAGS) (CHANGEDSINCE {then} VANISHED)")
                 } else {
@@ -859,13 +942,13 @@ impl Imap {
             }
         }
         // Expunged since (VANISHED (EARLIER)), of the messages here.
-        let gone: Vec<&String> = here.iter().filter(|(u, _)| vanished.iter().any(|v| in_set(v, **u, high))).map(|(_, (k, _))| k).collect();
+        let gone: Vec<&String> = here.iter().filter(|(u, _)| vanished.iter().any(|v| in_set(v, **u, top))).map(|(_, (k, _))| k).collect();
         if exists as usize != here.len() - gone.len() + new.len() {
             // Doesn't add up (a server that didn't say, or mail moving meanwhile): read it whole.
             return Ok(None);
         }
         corrections.extend(gone.into_iter().map(|k| s::Change::RemoveEntry(k.clone())));
-        let mut p = empty(new.iter().copied().max().unwrap_or(high).max(high));
+        let mut p = empty(new.iter().copied().max().unwrap_or(top).max(top));
         new.extend(changed_labels);
         new.sort_unstable();
         new.dedup();
@@ -1235,7 +1318,22 @@ impl Imap {
         };
         recent.sort_unstable();
         recent.dedup();
-        if recent.is_empty() || recent.len() >= exists as usize { return Ok(None) }
+        // No dates to go by: mail copied in from elsewhere came on one day, all of it; an old
+        // folder has none this month. The last that came in are read first then, and the rest is
+        // put in order of date after them, not before anything shows.
+        if recent.is_empty() || recent.len() >= exists as usize {
+            recent = match state.wire.inventory(&format!("FETCH {}:{exists} (UID FLAGS)", exists - FIRST + 1)).await {
+                Ok(reply) => reply.data.iter().filter_map(|d| if let Data::Fetch { items, .. } = d { mime::flags(items.as_ref()).map(|v| v.0) } else { None }).collect(),
+                Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Refused) => {
+                    self.reconnect(state, &self.folders[stream].name, generation).await?;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            recent.sort_unstable();
+            recent.dedup();
+            if recent.is_empty() { return Ok(None) }
+        }
         let high = recent.last().copied().unwrap_or(0);
         state.recent = Some((stream.into(), generation, recent.clone()));
         self.arrival_order(state, stream, generation, &mut recent).await?;
@@ -1252,7 +1350,15 @@ impl Imap {
             return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete("gmail-labels".into()) });
         }
         stage("IMAP EXAMINE", None);
-        let (generation, exists, modseq) = state.wire.examine_state(&folder.name).await.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?;
+        let (generation, exists, modseq) = match state.wire.examine_state(&folder.name).await {
+            // This folder may not be opened (another person's, one that is only a name): its own
+            // trouble, and the connection is as good as before.
+            Err(Error::Refused) => {
+                let refused = s::ProviderFailure { kind: s::FailureKind::Refused, reason: "folderRefused", ..reply_problem("IMAP EXAMINE", "refused") };
+                return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Deferred(refused) });
+            }
+            other => other.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?,
+        };
         if self.gmail() && let (Some(m), Some(checkpoint)) = (modseq, r.progress.checkpoint.as_deref())
             && r.progress.continuation.is_none() && checkpoint.split(':').count() == 3
             && checkpoint.split(':').next().and_then(|v| v.parse::<u32>().ok()) == Some(generation)
@@ -1305,9 +1411,16 @@ impl Imap {
             let mut ids = self.search_inventory_once(state, &folder.name, generation, &query).await?;
             ids.retain(|u| *u > floor && !self.known.get(&r.stream).is_some_and(|m| m.contains_key(&format!("{}:{generation}:{u}", r.stream))));
             ids.sort_unstable_by(|a,b| b.cmp(a));
+            let more = ids.len() > r.page_size.min(32);
             ids.truncate(r.page_size.min(32));
             let mut fetched = self.read_uids(state, &r.stream, generation, &ids).await?;
             let changes = ids.iter().filter_map(|u| fetched.remove(u)).flatten().collect();
+            // A folder read to its end stays so: its checkpoint still says from where the next
+            // whole round goes on (what came by this look is told apart there).
+            if !more && !self.gmail() && r.progress.continuation.is_none() && let Some(ck) = r.progress.checkpoint.as_ref()
+                && ck.split(':').next().and_then(|g| g.parse::<u32>().ok()) == Some(generation) {
+                return Ok(s::ChangePage { changes, end: s::PageEnd::Complete(ck.clone()) });
+            }
             // A policy-only page must not discard a committed flag scan.
             let cursor = r.progress.continuation.as_deref().filter(|s| s.contains(":f:"))
                 .and_then(|s| Cursor::parse(s).ok()).filter(|c| c.generation == generation)
@@ -1749,7 +1862,10 @@ impl s::Source for Imap {
         Box::pin(self.find_draft_copy(mid, marker))
     }
     fn draft_of<'a>(&'a self, entry: &'a str) -> s::Call<'a, Option<s::DraftCopy>> {
-        Box::pin(async move { Ok(Some(s::DraftCopy { server: entry.to_owned(), entry: entry.to_owned() })) })
+        Box::pin(async move {
+            let stands = self.draft_stands(&mut self.state.lock().await.wire, entry).await?;
+            Ok(stands.then(|| s::DraftCopy { server: entry.to_owned(), entry: entry.to_owned() }))
+        })
     }
     fn delete_draft<'a>(&'a self, entry: &'a str) -> s::Call<'a, ()> {
         Box::pin(self.remove_draft(entry))
@@ -1906,42 +2022,61 @@ impl s::Source for Imap {
             // The account's own server: an authserv-id under its registrable domain (a test
             // profile's loopback server: its own host name or localhost).
             let trusted = |id: &str| {
-                self.authserv.as_deref().is_some_and(|mine| s::domain::registrable(id).as_deref() == Some(mine))
+                self.authserv.as_deref().is_some_and(|mine| mime::signed_by(mine, id))
                     || (self.test && (id.eq_ignore_ascii_case(&self.host) || id.eq_ignore_ascii_case("localhost")))
             };
-            Ok(s::domain::one_click_signed(&pick("DKIM-Signature"), &pick("Authentication-Results"), trusted))
+            Ok(s::domain::one_click_signed(&pick("DKIM-Signature"), &mime::results_of(self.authserv.as_deref(), &fields), trusted))
         })
     }
     fn sent_elsewhere<'a>(&'a self, entries: &'a [String], mids: &'a [String], looks: &'a [s::SentLook], sent: &'a str) -> s::Call<'a, Option<(String, bool)>> {
         Box::pin(async move {
             // A copy still in its folder is still a draft: not sent from anywhere.
             for e in entries {
-                let mut st = self.state.lock().await;
-                let (folder,g,uid) = match self.draft_address(&mut st.wire,e).await {
-                    Ok(location) => location, Err(Error::Gone) => continue, Err(e) => return Err(e),
-                };
-                let (now, _) = st.wire.examine(&folder.name).await?;
-                if now == g && !st.wire.search_uids(&format!("UID SEARCH UID {uid}")).await?.is_empty() {
+                if self.draft_stands(&mut self.state.lock().await.wire, e).await? {
                     return Ok(None);
                 }
             }
+            let Some(f) = self.folders.get(sent) else { return Ok(None) };
             for m in mids {
                 if let Some(found) = s::Source::find_mail(self, m, sent).await? {
                     return Ok(Some((found.entry, false)));
                 }
             }
-            // No Message-ID to go by: Sent since the copy's day, the same subject and recipients.
-            let Some(f) = self.folders.get(sent) else { return Ok(None) };
+            // No Message-ID to go by: in Sent since the copy was made, to the same people, with the
+            // same subject (compared here: a server may not take one that isn't plain ASCII).
             for l in looks {
-                let clean = |v: &str| !v.is_empty() && !v.contains(['"', '\\', '\r', '\n']);
-                if !clean(&l.subject) || l.to.is_empty() || !l.to.iter().all(|t| clean(t)) {
+                let clean = |v: &str| v.is_ascii() && !v.is_empty() && !v.contains(['"', '\\', '\r', '\n']);
+                if l.subject.trim().is_empty() || l.to.is_empty() || !l.to.iter().all(|t| clean(t)) {
                     continue;
                 }
                 let day = imap_day(l.after_ms);
                 let to: String = l.to.iter().map(|t| format!(" TO \"{t}\"")).collect();
                 let mut st = self.state.lock().await;
                 let (g, _) = st.wire.examine(&f.name).await?;
-                if let Some(uid) = st.wire.search_uids(&format!("UID SEARCH SINCE {day} SUBJECT \"{}\"{to}", l.subject)).await?.into_iter().max() {
+                let mut uids = st.wire.search_uids(&format!("UID SEARCH SINCE {day}{to}")).await?;
+                uids.sort_unstable_by(|a, b| b.cmp(a));
+                uids.truncate(25);
+                if uids.is_empty() {
+                    continue;
+                }
+                let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                let mut same = None;
+                for d in st.wire.query(&format!("UID FETCH {set} (UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (SUBJECT)])")).await?.data {
+                    let Data::Fetch { items, .. } = d else { continue };
+                    let (mut uid, mut at, mut subject) = (None, None, None);
+                    for i in items.as_ref() {
+                        match i {
+                            Item::Uid(n) => uid = Some(n.get()),
+                            Item::InternalDate(t) => at = Some(t.as_ref().timestamp_millis()),
+                            Item::BodyExt { data, .. } => subject = data.0.as_ref().and_then(|b| mail_parser::MessageParser::new().parse_headers(b.as_ref())).and_then(|m| m.subject().map(str::to_owned)),
+                            _ => {}
+                        }
+                    }
+                    if subject.is_some_and(|v| v.trim() == l.subject.trim()) && at.is_some_and(|t| t + 60_000 >= l.after_ms) {
+                        same = same.max(uid);
+                    }
+                }
+                if let Some(uid) = same {
                     let copy = self.copy_identity(&mut st.wire,sent,g,uid).await?;
                     return Ok(Some((copy.entry, true)));
                 }
@@ -2053,8 +2188,38 @@ fn imap_day(ms: i64) -> String {
 }
 
 #[cfg(test)]
+mod stand_tests {
+    use super::*;
+
+    #[test]
+    fn what_came_since_the_round_is_news() {
+        let seen = |c: &str| s::Progress { checkpoint: Some(c.into()), continuation: None };
+        let stand = |generation, next, modseq| Stand { generation, next, modseq };
+        let round = seen("7:40:900");
+        assert!(!stand(7, Some(41), Some(900)).newer_than(&round), "as the round left it");
+        assert!(stand(7, Some(42), Some(901)).newer_than(&round), "new mail");
+        assert!(stand(7, Some(41), Some(901)).newer_than(&round), "a mark, a mail moved away");
+        assert!(stand(8, Some(1), Some(1)).newer_than(&round), "numbered anew");
+        // A server that says less.
+        assert!(stand(7, Some(42), None).newer_than(&seen("7:40")));
+        assert!(!stand(7, Some(41), None).newer_than(&seen("7:40")));
+        assert!(!stand(7, None, None).newer_than(&round));
+        // The round isn't over, or there was none: it looks itself.
+        assert!(!stand(7, Some(99), Some(999)).newer_than(&s::Progress { checkpoint: Some("7:40:900".into()), continuation: Some("7:40:3".into()) }));
+        assert!(!stand(7, Some(99), Some(999)).newer_than(&s::Progress { checkpoint: None, continuation: None }));
+    }
+}
+#[cfg(test)]
 mod quick_plan_tests {
-    use super::quick_ranges;
+    use super::{internal_date, quick_ranges};
+
+    /// A sent message's copy is dated when it went, to the second it went in, never later.
+    #[test]
+    fn a_filed_copy_is_dated_when_it_was_sent() {
+        let sent = 1_798_133_532_999;
+        assert_eq!(internal_date(sent).expect("a date").as_ref().timestamp_millis(), 1_798_133_532_000);
+        assert!(internal_date(i64::MAX).is_none());
+    }
 
     #[test]
     fn partitions_large_uid_space_without_gaps_or_overlap() {

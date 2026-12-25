@@ -116,6 +116,10 @@ impl Preview {
 fn load(file: &File) -> Shows {
     let ext = file.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let mime = file.mime.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    // Nothing in it: its name and "Empty", not a blank strip.
+    if file.bytes == 0 {
+        return Shows::Other;
+    }
     let picture = matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp") || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
     if picture && let Some(img) = IMAGES.with_borrow(|c| c.as_ref().map(|c| c.file(&file.path, PICTURE_PT, 2.0))) {
         return Shows::Picture(img);
