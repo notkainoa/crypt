@@ -122,7 +122,7 @@ pub struct Files {
 pub const MANY: usize = 6;
 pub const FEW: usize = 4;
 /// Pictures are made for images up to this size; larger ones keep the glyph.
-const THUMB_MAX: u64 = 24 * 1024 * 1024;
+pub(super) const THUMB_MAX: u64 = 24 * 1024 * 1024;
 
 impl Files {
     /// Where pictures decode, `waker` waking the window as each lands.

@@ -12722,6 +12722,7 @@ impl Mail {
             }
             self.reader.was_open = false;
             self.reader.hold_open_until = None;
+            self.files.leave_page();
             let item = Item::Thread(thread);
             let item = match self.opened_from.take() {
                 Some((from, opened)) if self.finder.is_none() && item == Item::Thread(opened.clone()) && self.list.position(&from).is_some() => from,
