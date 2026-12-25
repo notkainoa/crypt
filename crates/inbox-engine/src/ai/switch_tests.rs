@@ -155,24 +155,7 @@ impl App {
     fn with(name: &str, address: &str, days: i64, trash: bool, scope: TriageCatchupScope) -> App {
         let folder = Folder(std::env::temp_dir().join(format!("aplos-ai-switch-{name}-{}", std::process::id())));
         seed(&folder.0, days, trash);
-        let mut options = Options::new(folder.0.clone());
-        options.fixture = true;
-        options.automatic_sync = false;
-        options.demo = false;
-        options.prefetch = false;
-        options.network_path = inbox_api::NetworkPath::Unmetered;
-        let mut engine = Engine::start(options, || {}).expect("the engine");
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            assert!(Instant::now() < until, "the engine didn't start");
-            match engine.try_event() {
-                Some(Event::Ready) => break,
-                Some(Event::StartupFailed(f)) => panic!("start: {f:?}"),
-                Some(_) => {}
-                None => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
-        let mut app = App { engine, _folder: folder };
+        let mut app = App { engine: App::engine(&folder.0), _folder: folder };
         app.key("sk-one");
         app.set(AiConfigPatch {
             provider: Some(AiProviderId::OpenAi),
@@ -183,6 +166,36 @@ impl App {
             ..AiConfigPatch::default()
         });
         app
+    }
+
+    /// The engine, running on this mailbox.
+    fn engine(folder: &std::path::Path) -> Engine {
+        let start = || {
+            let mut options = Options::new(folder.to_owned());
+            options.fixture = true;
+            options.automatic_sync = false;
+            options.demo = false;
+            options.prefetch = false;
+            options.network_path = inbox_api::NetworkPath::Unmetered;
+            Engine::start(options, || {}).expect("the engine")
+        };
+        let mut engine = start();
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < until, "the engine didn't start");
+            match engine.try_event() {
+                Some(Event::Ready) => break,
+                // One that was just closed may still hold the mailbox.
+                Some(Event::StartupFailed(inbox_api::Fault::Busy)) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    engine = start();
+                }
+                Some(Event::StartupFailed(f)) => panic!("start: {f:?}"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        engine
     }
 
     fn ask(&mut self, command: Command) -> Answer {
@@ -222,6 +235,21 @@ impl App {
                 return began.elapsed();
             }
             assert!(began.elapsed() < Duration::from_secs(90), "never sorted: {status:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Until Apple Intelligence was asked and is away, with the mail still in the queue.
+    #[cfg(target_os = "macos")]
+    fn waits_for_apple(&mut self) {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let Answer::TriageStatus(status) = self.ask(Command::TriageStatus) else { panic!("no status") };
+            if status.reason.as_deref() == Some("notReady") && !status.active {
+                assert_eq!(status.pending_count, 1, "it waits");
+                return;
+            }
+            assert!(Instant::now() < until, "never said why: {status:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -294,6 +322,39 @@ fn a_refused_setting_leaves_the_mail_for_the_next_provider() {
     app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
     app.settled();
     assert_eq!((provider.turned_away(), provider.sorted()), (1, 1));
+}
+
+/// Mail waits for Apple Intelligence while it's away: in the queue, through a restart, with what an AI
+/// said before left as it is. It is sorted once it's back. No other provider is asked meanwhile.
+#[cfg(target_os = "macos")]
+#[test]
+fn mail_waits_for_apple_intelligence_and_keeps_the_answer_it_has() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("apple-away", &provider.address);
+    app.settled();
+    assert_eq!(provider.sorted(), 1);
+    // The stand-in reads this in the question: switched off.
+    let context = |words: &str| AiConfigPatch { provider: Some(AiProviderId::AppleIntelligence), personal_context: Some(words.into()), ..AiConfigPatch::default() };
+    app.set(context("SAY-OFF"));
+    app.ask(Command::TriageRetriage { thread_keys: vec![inbox_api::Key::new("work", "c1")], force: true });
+    app.waits_for_apple();
+    let App { engine, _folder: folder } = app;
+    drop(engine);
+    let decided_by = |folder: &Folder| {
+        let store = inbox_store::Store::open(&folder.0, false).expect("the mailbox");
+        let (record, _) = store.triage_record("work", "c1").expect("read").expect("sorted");
+        (record.model.expect("by a model"), store.triage_counts().expect("counts").0)
+    };
+    assert_eq!(decided_by(&folder), ("made-up".to_owned(), 1), "its answer, and still in the queue");
+    // The app is started again, and asks at once, not when the wait from before is over.
+    let mut app = App { engine: App::engine(&folder.0), _folder: folder };
+    app.waits_for_apple();
+    app.set(context(""));
+    app.settled();
+    let App { engine, _folder: folder } = app;
+    drop(engine);
+    assert_eq!(decided_by(&folder), (inbox_api::APPLE_MODEL.to_owned(), 0));
+    assert_eq!((provider.sorted(), provider.turned_away()), (1, 0), "nobody else was asked");
 }
 
 fn model(name: &str) -> AiConfigPatch {

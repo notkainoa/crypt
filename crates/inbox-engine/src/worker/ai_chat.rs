@@ -46,7 +46,7 @@ impl Worker {
         let (target, reserved_tokens) = match live_target {
             Some(t) => {
                 // Interactive lane gets a 25% headroom reserve above the daily background cap.
-                let est = provider::estimate_tokens(text).saturating_add(2_500);
+                let est = cfg.to_reserve(provider::estimate_tokens(text).saturating_add(2_500));
                 let interactive_cap = cfg.cap_today().saturating_add(cfg.cap_today() / 4);
                 if self
                     .store

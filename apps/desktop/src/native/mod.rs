@@ -14,7 +14,7 @@ mod crash;
 mod instance;
 mod keys;
 mod launch;
-pub(crate) use launch::{Cannot, MailUpgrade, cannot, checking, free_text};
+pub(crate) use launch::{Cannot, MailUpgrade, cannot, checking, free_text, open_apple_intelligence};
 mod mailto;
 mod original;
 mod menu;

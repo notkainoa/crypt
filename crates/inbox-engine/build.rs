@@ -50,11 +50,16 @@ fn main() {
 /// Settings then says this build doesn't have it.
 fn apple_ai(installed: &std::path::Path, arch: &str, minimum: &str) {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("inbox-apple-ai");
+    // Built again with another Xcode: a newer one may have what this one lacks.
+    let sdk = sdk();
+    if let Some(sdk) = &sdk {
+        println!("cargo:rerun-if-changed={}", sdk.join("SDKSettings.json").display());
+    }
     let built = Command::new("xcrun")
         .args(["--sdk", "macosx", "swiftc", "-O", "-swift-version", "5", "-target", &format!("{arch}-apple-macos{minimum}")])
         // Weakly: it has to start on a macOS that doesn't have the framework, and say so. An SDK
         // without it builds the helper that only says so.
-        .args(if sdk_has_foundation_models() { &["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"][..] } else { &[] })
+        .args(if sdk.is_some_and(|sdk| sdk.join("System/Library/Frameworks/FoundationModels.framework").exists()) { &["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"][..] } else { &[] })
         .args(["platform/apple-ai.swift", "-o"])
         .arg(&out)
         .status();
@@ -67,11 +72,11 @@ fn apple_ai(installed: &std::path::Path, arch: &str, minimum: &str) {
         println!("cargo:warning=built without Apple Intelligence: swiftc could not build platform/apple-ai.swift");
     }
 }
-fn sdk_has_foundation_models() -> bool {
+fn sdk() -> Option<PathBuf> {
     Command::new("xcrun")
         .args(["--sdk", "macosx", "--show-sdk-path"])
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .is_some_and(|sdk| PathBuf::from(sdk.trim()).join("System/Library/Frameworks/FoundationModels.framework").exists())
+        .map(|sdk| PathBuf::from(sdk.trim()))
 }

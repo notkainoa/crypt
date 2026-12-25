@@ -749,13 +749,15 @@ async fn fit_for_apple(
     ctx: &RetrievedContext,
     nonce: &str,
     target: &ProviderTarget,
+    cancel: &mut CancelToken,
 ) -> Result<(RetrievedContext, CompletionRequest, bool), crate::ai::provider::ProviderError> {
     let mut left = ctx.clone();
-    let has_history = params.history.iter().any(|m| m.text.trim() != params.query.trim() && !m.text.trim().is_empty());
-    let mut with_history = true;
+    let (mut with_history, mut has_history) = (true, false);
     loop {
         let req = chat_request(params, &left, nonce, target, with_history);
-        if crate::ai::apple::fits(&req).await? {
+        // The last turn is the question itself.
+        has_history |= req.messages.len() > 1;
+        if crate::ai::apple::fits(&req, cancel).await? {
             return Ok((left, req, has_history && !with_history));
         }
         if with_history && has_history {
@@ -786,16 +788,18 @@ async fn run_live_chat(
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let matching = ctx.sources.len();
     let (ctx, req, history_left_out) = if target.provider == inbox_api::AiProviderId::AppleIntelligence {
-        match fit_for_apple(params, ctx, &nonce, target).await {
+        let mut cancel = params.cancel.clone();
+        match fit_for_apple(params, ctx, &nonce, target, &mut cancel).await {
             Ok(fitted) => fitted,
             Err(e) => {
-                emit.error(e.code(), e.to_string());
+                let stopped = matches!(e, crate::ai::provider::ProviderError::Cancelled);
+                if stopped { emit.cancelled() } else { emit.error(e.code(), e.to_string()) }
                 return settled_msg(
                     params,
                     String::new(),
                     vec![],
                     vec![],
-                    AiChatMessageStatus::Failed,
+                    if stopped { AiChatMessageStatus::Cancelled } else { AiChatMessageStatus::Failed },
                     Some(target.model.clone()),
                     TokenUsage::default(),
                     Some(target.provider),

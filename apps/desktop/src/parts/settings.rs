@@ -1565,20 +1565,27 @@ fn apple_row<S: AiSettingsHost>(k: &Kit, mail: &Mail, testing: bool, loading: bo
     let provider = AiProviderId::AppleIntelligence;
     // The model list says it: a live one is ready, and otherwise its error is the reason.
     let list = mail.ai.models.get(&provider);
-    let state = list.and_then(|l| match (&l.error, l.source) {
+    // (A test that found it away knows better than a list from before.)
+    let tested = mail.ai.test.as_ref().filter(|t| t.provider == provider && !t.ok).and_then(|t| AppleAiState::from_sentence(&t.message));
+    let state = tested.or_else(|| list.and_then(|l| match (&l.error, l.source) {
         (None, AiModelsSource::Live | AiModelsSource::Cached) => Some(AppleAiState::Ready),
         (Some(why), _) => AppleAiState::from_sentence(why),
         (None, AiModelsSource::Defaults) => None,
-    });
+    }));
+    // OpenCode has its own switch and sorts new mail whatever is chosen here.
+    let opencode_too = state == Some(AppleAiState::Ready) && mail.opencode_on() == Some(true);
     let line = match (state, list.and_then(|l| l.error.as_deref())) {
+        (Some(_), _) if opencode_too => crate::words::APPLE_AND_OPENCODE.to_owned(),
         (Some(state), _) => state.sentence().to_owned(),
         (None, Some(why)) => why.to_owned(),
         (None, None) => "Checking whether this Mac can use it…".to_owned(),
     };
+    let never = matches!(state, Some(AppleAiState::NotThisMac | AppleAiState::NotInThisBuild));
     let mut buttons = row().gap(6.0).center_y().flex_wrap();
     if state.is_some_and(AppleAiState::is_for_system_settings) {
-        buttons = buttons.child(ai_button::<S>(k, "ai-apple-settings", "Open System Settings", false, false, false, |_s, tx| {
-            let _refused = tx.open_url("x-apple.systempreferences:com.apple.Siri-Settings.extension");
+        buttons = buttons.child(ai_button::<S>(k, "ai-apple-settings", "Open System Settings", false, false, false, |_s, _tx| {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::native::open_apple_intelligence();
         }));
     }
     buttons = buttons.child(if state == Some(AppleAiState::Ready) {
@@ -1586,6 +1593,8 @@ fn apple_row<S: AiSettingsHost>(k: &Kit, mail: &Mail, testing: bool, loading: bo
             AI_UI.with(|u| u.borrow_mut().key_notice = None);
             s.ai_ask(AiReq::TestProvider { provider }, tx);
         })
+    } else if never {
+        el()
     } else {
         ai_button::<S>(k, "ai-apple-check", if loading { "Checking…" } else { "Check again" }, false, false, loading, move |s, tx| {
             s.ai_clear_status();
@@ -1612,11 +1621,13 @@ fn apple_row<S: AiSettingsHost>(k: &Kit, mail: &Mail, testing: bool, loading: bo
                         .min_w(220.0)
                         .gap(2.0)
                         .child(text(line).key("ai-apple-state").role("status").font(ty::CONTROL).color(i.text).wrap())
-                        .child(text(crate::words::APPLE_READS_LITTLE).font(ty::META).color(i.muted).wrap()),
+                        // Not where it can never be used.
+                        .children((!never).then(|| text(crate::words::APPLE_READS_LITTLE).font(ty::META).color(i.muted).wrap())),
                 )
                 .child(buttons),
         )
-        .children(ai_status_banner(k, mail, provider, notice))
+        // (What the row says already isn't said again under it.)
+        .children(if tested.is_some() { None } else { ai_status_banner(k, mail, provider, notice) })
 }
 
 fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Option<(String, bool)>) -> Option<El> {
@@ -2876,6 +2887,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             Some("budget") => "Paused — daily token cap reached",
             Some("auth") => "Paused — check API key",
             Some("offline") => "Paused — offline",
+            Some("busy") => "macOS is holding Apple Intelligence back for now. It goes on by itself",
             Some("notReady") => "Apple Intelligence isn't ready, so mail is sorted without it",
             Some("timeout") => "Paused — the AI took too long to answer",
             Some("off") => "The AI doesn't sort by itself",
@@ -3183,7 +3195,8 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         "ai-usage-grp",
         None,
         Some("How far it is, and what it used"),
-        vec![coverage_row, scope_row, catchup_row, retriage_row, usage_meter],
+        // Apple Intelligence is free and has no limit.
+        [coverage_row, scope_row, catchup_row, retriage_row].into_iter().chain((provider != AiProviderId::AppleIntelligence).then_some(usage_meter)).collect(),
     ));
 
     // ── Card 5: Per-Account AI Toggle ────────────────────────────────────────────────────────

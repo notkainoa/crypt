@@ -4098,8 +4098,8 @@ mod tests {
             assert!(ids.contains(id), "missing required command id `{id}`");
         }
 
-        // All 6 AiProviderId variants are present as provider switch choices.
-        for provider in AiProviderId::ALL {
+        // Every provider offered here is a provider switch choice.
+        for provider in AiProviderId::offered() {
             let pid = format!("ai.switch_provider.{}", provider.slug());
             assert!(ids.contains(pid.as_str()), "missing provider switch `{pid}`");
         }

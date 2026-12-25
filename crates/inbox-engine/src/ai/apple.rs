@@ -5,7 +5,9 @@
 //! - Nothing leaves the Mac, and nothing here ever turns to another provider. Whatever goes wrong is
 //!   an error that says what (`ProviderError::NotReady`, `TooMuch`, `Refused`, `RateLimited`).
 //! - The model reads little at once (`SystemLanguageModel.contextSize`: 4,096 tokens, instructions
-//!   and answer included). The helper counts first; what doesn't fit is `TooMuch`, never cut.
+//!   and answer included). The helper counts first; what doesn't fit is `TooMuch`, not cut to
+//!   fit. (Every provider is given the start of a long email: `triage_prompt::TEXT_LIMIT` and the
+//!   like. That is the callers' doing, before it gets here.)
 
 use super::provider::{CancelToken, ChatRole, CompletionRequest, CompletionResponse, ProviderError, TokenUsage};
 use inbox_api::{APPLE_MODEL, AppleAiState};
@@ -13,12 +15,14 @@ use std::time::Duration;
 
 /// Asking for the state loads no model.
 const STATE_TIMEOUT: Duration = Duration::from_secs(10);
+const STOPPED: &str = "Apple Intelligence couldn't finish its answer. Try again.";
 /// Tries again after macOS held a request back. Apple gives no number for how long it does.
 const BUSY_MS: i64 = 60_000;
 
 /// Whether it can be asked right now.
 pub async fn state() -> AppleAiState {
-    let mut state = AppleAiState::NotReady;
+    // (Nothing said: the helper couldn't start, or crashed.)
+    let mut state = AppleAiState::HelperFailed;
     let question = serde_json::json!({ "op": "state" });
     let asked = ask(&question, STATE_TIMEOUT, None, |line| {
         if let Some(word) = line["state"].as_str() {
@@ -33,10 +37,17 @@ pub async fn state() -> AppleAiState {
 }
 
 /// Whether `req` and its answer fit in what the model reads at once. Where macOS can't count
-/// (before 26.4) it says yes, and the answer itself may still be `TooMuch`.
-pub async fn fits(req: &CompletionRequest) -> Result<bool, ProviderError> {
-    match ask(&request("fits", req), STATE_TIMEOUT, None, |_| Ok(())).await {
-        Ok(()) => Ok(true),
+/// (before 26.4) it is judged by its length, on the careful side.
+pub async fn fits(req: &CompletionRequest, cancel: &mut CancelToken) -> Result<bool, ProviderError> {
+    let mut said = false;
+    let question = request("fits", req);
+    let asked = ask(&question, STATE_TIMEOUT, Some(cancel), |line| {
+        said |= line["fits"].as_bool() == Some(true);
+        Ok(())
+    });
+    match asked.await {
+        Ok(()) if said => Ok(true),
+        Ok(()) => Err(ProviderError::AppleFailed(STOPPED)),
         Err(ProviderError::TooMuch) => Ok(false),
         Err(e) => Err(e),
     }
@@ -66,7 +77,7 @@ pub async fn stream(
     })
     .await?;
     if !done {
-        return Err(ProviderError::Malformed("Apple Intelligence stopped before its answer was finished".into()));
+        return Err(ProviderError::AppleFailed(STOPPED));
     }
     Ok(CompletionResponse { text, model: APPLE_MODEL.into(), usage })
 }
@@ -74,19 +85,20 @@ pub async fn stream(
 /// As `stream`, all at once. Its refusal in words is an error here: it would be sent as the draft.
 pub async fn complete(req: &CompletionRequest, timeout: Duration) -> Result<CompletionResponse, ProviderError> {
     let said = stream(req, timeout, None, |_| {}).await?;
-    if is_refusal(&said.text) { Err(error_of("refused", "")) } else { Ok(said) }
+    if !req.json_mode && is_refusal(&said.text) { Err(error_of("refused", "")) } else { Ok(said) }
 }
 
 /// Apple's way to say no when it is asked for plain text ("Sorry, but I can't assist with that."),
-/// which nothing but the words tells from an answer. A person's own "Sorry, I can't make Friday" isn't.
+/// which nothing but the words tells from an answer. Only when it is all there is: a person's own
+/// "Sorry, I can't help with that this week" is a draft.
 fn is_refusal(text: &str) -> bool {
     let text = text.trim().replace('\u{2019}', "'").to_lowercase();
-    text.len() < 200
-        && ["can't", "cannot", "can not", "unable to"].iter().any(|no| {
-            ["assist with that", "help with that", "assist with this request", "help with this request", "fulfill that request", "fulfill this request", "assist you with that", "help you with that"]
-                .iter()
-                .any(|what| text.contains(&format!("{no} {what}")))
-        })
+    let sorry = ["i'm sorry", "i am sorry", "sorry", "i apologize", "unfortunately"].iter().find_map(|s| text.strip_prefix(s)).unwrap_or(&text);
+    let rest = sorry.trim_start_matches([',', '.', ' ']);
+    let rest = rest.strip_prefix("but ").unwrap_or(rest);
+    let Some(rest) = ["i can't ", "i cannot ", "i'm unable to ", "i am unable to "].iter().find_map(|s| rest.strip_prefix(s)) else { return false };
+    let Some(rest) = ["assist you with ", "assist with ", "help you with ", "help with ", "fulfill "].iter().find_map(|s| rest.strip_prefix(s)) else { return false };
+    matches!(rest.trim_end_matches(['.', '!']), "that" | "this" | "that request" | "this request" | "your request")
 }
 
 fn request(op: &str, req: &CompletionRequest) -> serde_json::Value {
@@ -106,6 +118,7 @@ fn state_of(word: &str) -> Option<AppleAiState> {
         "needs_newer_macos" => AppleAiState::NeedsNewerMacos,
         "not_this_mac" => AppleAiState::NotThisMac,
         "not_ready" => AppleAiState::NotReady,
+        "not_in_this_build" => AppleAiState::NotInThisBuild,
         _ => return None,
     })
 }
@@ -125,7 +138,7 @@ fn error_of(word: &str, detail: &str) -> ProviderError {
         "language" => ProviderError::Refused("Apple Intelligence doesn't know this language yet."),
         _ => {
             crate::log::note("Apple Intelligence failed", detail);
-            ProviderError::Malformed("Apple Intelligence couldn't finish its answer. Try again.".into())
+            ProviderError::AppleFailed(STOPPED)
         }
     }
 }
@@ -158,7 +171,7 @@ async fn ask(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| missing())?;
+        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { missing() } else { ProviderError::NotReady(AppleAiState::HelperFailed) })?;
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(missing());
     };
@@ -166,7 +179,7 @@ async fn ask(
     line.push('\n');
     // Kept open until the end: the helper ends itself when it closes.
     if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-        return Err(ProviderError::Malformed("Apple Intelligence didn't take the question".into()));
+        return Err(ProviderError::AppleFailed(STOPPED));
     }
     let mut lines = BufReader::new(stdout).lines();
     let read = async {
@@ -188,7 +201,7 @@ async fn ask(
     let ended = tokio::select! {
         r = read => r,
         () = cancelled => Err(ProviderError::Cancelled),
-        () = tokio::time::sleep(timeout) => Err(ProviderError::Network("Apple Intelligence took too long to answer. Try again.".into())),
+        () = tokio::time::sleep(timeout) => Err(ProviderError::AppleFailed("Apple Intelligence took too long to answer. Try again.")),
     };
     // An answer that isn't wanted any more doesn't keep the Mac busy.
     let _ended = child.kill().await;
@@ -300,7 +313,7 @@ mod tests {
     #[test]
     fn every_word_of_the_helper_is_known() {
         let helper = include_str!("../../platform/apple-ai.swift");
-        for word in ["ready", "downloading", "off", "needs_newer_macos", "not_this_mac", "not_ready"] {
+        for word in ["ready", "downloading", "off", "needs_newer_macos", "not_this_mac", "not_ready", "not_in_this_build"] {
             assert!(helper.contains(&format!("\"{word}\"")), "{word}");
             assert!(state_of(word).is_some(), "{word}");
         }
@@ -316,7 +329,7 @@ mod tests {
         for no in ["I'm sorry, but I can't assist with that request.", "Sorry, but I can\u{2019}t help with that.", "I apologize, but I cannot fulfill this request."] {
             assert!(is_refusal(no), "{no}");
         }
-        for draft in ["Sorry, I can't make Friday. Does Monday work?", "Thanks, I can help with that on Tuesday.", "Unfortunately I cannot come.", ""] {
+        for draft in ["Sorry, I can't make Friday. Does Monday work?", "Thanks, I can help with that on Tuesday.", "Hi Sam, sorry, I can't help with that this week.", "Sorry, I can't help with that this week, I'm away.", "Unfortunately I cannot come.", ""] {
             assert!(!is_refusal(draft), "{draft}");
         }
     }

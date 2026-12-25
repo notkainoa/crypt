@@ -182,9 +182,38 @@ impl Default for StoredAiConfig {
 }
 
 impl StoredAiConfig {
+    /// These settings as they are written down. A build from before Apple Intelligence can't read its
+    /// name, and would take the defaults for all of them: Gemini, and no account with AI off. So it is
+    /// written as Ollama on this Mac with a model only Aplos knows (`APPLE_MODEL`): that build keeps
+    /// the rest, and asks nobody but this Mac.
+    fn as_kept(&self) -> Self {
+        let mut kept = self.clone();
+        if kept.provider == AiProviderId::AppleIntelligence {
+            kept.provider = AiProviderId::Ollama;
+            (kept.triage_model, kept.chat_model) = (APPLE_MODEL.to_owned(), APPLE_MODEL.to_owned());
+            kept.custom_base_url = None;
+        }
+        kept
+    }
+
+    /// Back from `as_kept`, also once such a build has written them again.
+    fn from_kept(mut self) -> Self {
+        if self.provider == AiProviderId::Ollama && self.triage_model == APPLE_MODEL && self.chat_model == APPLE_MODEL {
+            self.provider = AiProviderId::AppleIntelligence;
+            self.custom_base_url = None;
+        }
+        self
+    }
+
     /// How many tokens a day the provider in use may take: Apple Intelligence is free, so any number.
     pub fn cap_today(&self) -> u64 {
         if self.provider == AiProviderId::AppleIntelligence { u64::MAX } else { self.daily_token_cap }
+    }
+
+    /// What to set aside of the day's tokens for a request of about `estimate`: nothing for Apple
+    /// Intelligence, whose requests must not stand in the way of a paid provider's.
+    pub fn to_reserve(&self, estimate: u64) -> u64 {
+        if self.provider == AiProviderId::AppleIntelligence { 0 } else { estimate }
     }
 
     /// The view any client may read, with today's spend.
@@ -1154,14 +1183,14 @@ impl Store {
             return Ok(StoredAiConfig::default());
         }
         let json: Option<String> = self.db.prepare_cached("SELECT config_json FROM ai_provider_config WHERE id=?1")?.query_row([AI_CONFIG_ROW_ID], |r| r.get(0)).optional()?;
-        let mut c: StoredAiConfig = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        let mut c = json.and_then(|j| serde_json::from_str::<StoredAiConfig>(&j).ok()).unwrap_or_default().from_kept();
         c.replace_retired_defaults();
         Ok(c)
     }
 
     /// Keep the AI settings.
     pub fn put_ai_config(&mut self, config: &StoredAiConfig, now_ms: i64) -> Result<()> {
-        let json = serde_json::to_string(config).map_err(|_| Error::Invalid("ai config"))?;
+        let json = serde_json::to_string(&config.as_kept()).map_err(|_| Error::Invalid("ai config"))?;
         self.db.execute("INSERT INTO ai_provider_config(id,config_json,updated_ms) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json,updated_ms=excluded.updated_ms", params![AI_CONFIG_ROW_ID, json, now_ms])?;
         Ok(())
     }
@@ -1277,6 +1306,14 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Everything queued is due now, whatever it was waiting for.
+    pub fn make_triage_due(&mut self, now_ms: i64) -> Result<usize> {
+        if !self.has_table("triage_queue")? {
+            return Ok(0);
+        }
+        Ok(self.db.execute("UPDATE triage_queue SET not_before_ms=?1 WHERE not_before_ms>?1", params![now_ms])?)
     }
 
     /// Try a queued conversation again later (`not_before_ms`), counting the attempt.
@@ -3057,6 +3094,30 @@ mod tests {
         let filed = st.file_triage(&TriageFile { keys: vec![inbox_api::Key::new("acct1", "c1")], to: TriagePlace { bucket: Some(SidebarBucket::Newsletters), section: None }, remember_sender: true }, now()).unwrap();
         assert_eq!(filed.back.rule.map(|r| r.sender).as_deref(), Some("ann@example.com"));
         assert!(st.sender_rule("acct1", "me.too@example.com", "").unwrap().is_none());
+    }
+
+    /// A build from before Apple Intelligence reads these settings too, after going back to it.
+    #[test]
+    fn an_older_build_keeps_the_settings_when_apple_intelligence_was_chosen() {
+        let (_d, mut st) = store("apple-kept");
+        st.set_ai_key_source(AiProviderId::Gemini, Some("0b6c3f8e-3c4f-4c41-9d0a-6a4e0f1b2c3d".into()), KeySource::Keychain, 1).unwrap();
+        let ollama = AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("qwen2.5:7b".into()), custom_base_url: Some("https://ollama.example.com".into()), ..AiConfigPatch::default() };
+        st.patch_ai_config(&ollama, 2).unwrap();
+        let apple = AiConfigPatch { provider: Some(AiProviderId::AppleIntelligence), auto_triage: Some(true), set_account_enabled: Some(("private".into(), false)), ..AiConfigPatch::default() };
+        let chosen = st.patch_ai_config(&apple, 3).unwrap();
+        assert_eq!(chosen.provider, AiProviderId::AppleIntelligence);
+        assert_eq!(st.ai_config().unwrap(), chosen, "read back as chosen");
+        let kept: serde_json::Value = serde_json::from_str(&st.db.query_row("SELECT config_json FROM ai_provider_config", [], |r| r.get::<_, String>(0)).unwrap()).unwrap();
+        // Only names every earlier build knows, no address, and the rest as it was.
+        assert_eq!((kept["provider"].as_str(), kept["triage_model"].as_str(), kept["chat_model"].as_str()), (Some("ollama"), Some(APPLE_MODEL), Some(APPLE_MODEL)));
+        assert!(kept["custom_base_url"].is_null());
+        assert_eq!(kept["disabled_accounts"], serde_json::json!(["private"]));
+        assert_eq!(kept["keys"]["gemini"]["source"], "keychain");
+        // Ollama itself, chosen after that, has its own model again and not that name.
+        let back = st.patch_ai_config(&AiConfigPatch { provider: Some(AiProviderId::Ollama), ..AiConfigPatch::default() }, 4).unwrap();
+        assert_eq!((back.provider, back.triage_model.as_str()), (AiProviderId::Ollama, "qwen2.5:7b"));
+        assert_eq!(st.ai_config().unwrap().provider, AiProviderId::Ollama);
+        assert_eq!(AiProviderId::Ollama.normalize_model(APPLE_MODEL, false), AiProviderId::Ollama.default_triage_model());
     }
 
     #[test]

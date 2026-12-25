@@ -106,8 +106,9 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/R
 install -m 755 "$out/inbox" "$out/inbox-network-path" "$bundle/Contents/MacOS/"
 install -m 755 "$out/inboxctl" "$out/inbox-network-path" "$bundle/Contents/Helpers/"
 # Asks Apple Intelligence. Without the Swift tools the build has none, and Settings › AI says so.
+# (Beside inboxctl too, which can run the engine itself.)
 apple_ai="$bundle/Contents/MacOS/inbox-apple-ai"
-if [ -f "$out/inbox-apple-ai" ]; then install -m 755 "$out/inbox-apple-ai" "$apple_ai"; fi
+if [ -f "$out/inbox-apple-ai" ]; then install -m 755 "$out/inbox-apple-ai" "$bundle/Contents/MacOS/"; install -m 755 "$out/inbox-apple-ai" "$bundle/Contents/Helpers/"; else echo 'Note: this build has no Apple Intelligence (its helper did not compile; the log says why).'; fi
 
 icon=apps/desktop/assets/Aplos.png
 mkdir "$stage/Aplos.iconset"
@@ -148,7 +149,9 @@ sign() { codesign --force --sign "$certificate" --identifier "$2" --options runt
 # Inside out.
 sign "$bundle/Contents/Helpers/inbox-network-path" "$id.network-path" "$monitor"
 sign "$bundle/Contents/MacOS/inbox-network-path" "$id.network-path" "$monitor"
-if [ -f "$apple_ai" ]; then sign "$apple_ai" "$id.apple-ai" "${mail%% and (identifier*} and identifier \"$id.apple-ai\""; fi
+if [ -f "$apple_ai" ]; then
+    for copy in "$apple_ai" "$bundle/Contents/Helpers/inbox-apple-ai"; do sign "$copy" "$id.apple-ai" "${mail%% and (identifier*} and identifier \"$id.apple-ai\""; done
+fi
 sign "$bundle/Contents/Helpers/inboxctl" "$id.inboxctl" "$mail"
 sign "$bundle" "$id" "$mail"
 codesign --verify --deep --strict "$bundle" || die 'The signature does not verify; nothing was installed.'

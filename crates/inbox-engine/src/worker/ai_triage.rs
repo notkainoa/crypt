@@ -23,6 +23,10 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 const VISIBLE_HOLD_MS: i64 = 30 * 60_000;
 /// Poison-thread threshold: after this many consecutive failures, settle with heuristic for 1h.
 const MAX_THREAD_FAILURES: u32 = 3;
+/// How long Apple Intelligence isn't asked after it said it can't be (switched off, downloading), and
+/// after macOS held a request back. Asking costs next to nothing; Apple gives no number for the second.
+const APPLE_NOT_READY_WAIT: Duration = Duration::from_secs(300);
+const APPLE_BUSY_WAIT: Duration = Duration::from_secs(60);
 const POISON_COOLDOWN_MS: i64 = 3_600_000;
 /// TTL for in-memory cached live provider model catalogs (10 minutes).
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(600);
@@ -101,8 +105,11 @@ pub(super) struct TriageRunner {
     /// Mail that got no answer because the provider doesn't have the model, refuses a setting or took
     /// too long: due again once another model or address is chosen.
     unanswered: BTreeSet<(String, String)>,
-    /// Apple Intelligence was away when mail was to be sorted: that mail is due once it's back.
-    apple_away: bool,
+    /// Apple Intelligence couldn't be asked: until when it isn't tried again, and why
+    /// (`TriageProgress::reason`). The mail waits in the queue meanwhile.
+    apple_away: Option<(Instant, &'static str)>,
+    /// How much mail of this run it left to the rules (too long, or refused).
+    apple_passed: u64,
     /// The last batch that was sent before the provider, model, address or key changed.
     asked_before: u64,
 }
@@ -468,19 +475,56 @@ impl Worker {
         }
         let apple_is_here = provider == AiProviderId::AppleIntelligence && list.source == AiModelsSource::Live;
         self.reply(id, Ok(Answer::AiModels(list)));
-        if apple_is_here {
+        if apple_is_here && self.triage.apple_away.is_some_and(|(_, why)| why == triage_prompt::NOT_READY) {
             self.apple_is_back();
         }
     }
 
-    /// Apple Intelligence answers again: what it couldn't sort while it was away is due.
+    /// Apple Intelligence can be asked again.
     fn apple_is_back(&mut self) {
-        if std::mem::take(&mut self.triage.apple_away)
-            && let Ok(cfg) = self.store.ai_config()
-            && cfg.provider == AiProviderId::AppleIntelligence
-        {
-            self.aplos_asks_another(cfg.auto_triage);
+        self.stop_waiting_for_apple();
+        self.triage_kick();
+        self.emit_triage_progress(true, None);
+    }
+
+    /// Mail that waited for Apple Intelligence when the app was closed is due at once: updating macOS or
+    /// switching it on may be why.
+    pub(super) fn ask_apple_after_start(&mut self) {
+        if self.store.ai_config().is_ok_and(|c| c.provider == AiProviderId::AppleIntelligence) {
+            crate::log::ok_or_note("make waiting triage due", self.store.make_triage_due(submission::now()));
         }
+    }
+
+    /// The mail that waited for Apple Intelligence is due, whoever is asked about it now.
+    fn stop_waiting_for_apple(&mut self) {
+        if self.triage.apple_away.take().is_some() {
+            crate::log::ok_or_note("make waiting triage due", self.store.make_triage_due(submission::now()));
+        }
+    }
+
+    /// Mail Apple Intelligence can't be asked about now. The rules sort it, unless an AI already did
+    /// and nothing has come since. It stays in the queue, which outlives a restart, until `due_ms`.
+    fn keep_for_apple(&mut self, account: &str, conversation: &str, rules: &TriageRecord, expect_rev: u64, due_ms: i64) -> bool {
+        let mut written = false;
+        if self.ai_answer_still_good(rules).is_none() {
+            let mut rules = rules.clone();
+            if rules.state == TriageState::Pending {
+                rules.state = TriageState::Seeded;
+            }
+            self.maybe_hold_visible(account, conversation, &rules, submission::now());
+            let kept = self.store.put_thread_triage(&rules, Some(expect_rev), submission::now());
+            written = matches!(crate::log::ok_or_note("keep the rules' answer", kept), Some(TriageCommit::Written { .. }));
+        }
+        crate::log::ok_or_note("defer_triage", self.store.defer_triage(account, conversation, due_ms));
+        written
+    }
+
+    /// What an AI decided about a conversation before, when it read the same newest message as
+    /// `rules` did.
+    fn ai_answer_still_good(&self, rules: &TriageRecord) -> Option<TriageRecord> {
+        let (was, _) = self.store.triage_record(&rules.account, &rules.conversation).ok().flatten()?;
+        (was.model.is_some() && was.decided_from_entry.is_some() && was.decided_from_entry == rules.decided_from_entry)
+            .then_some(TriageRecord { state: TriageState::Ready, ..was })
     }
 
     /// Lightweight connectivity test against `provider` (runs off-actor in `self.jobs`).
@@ -602,6 +646,7 @@ impl Worker {
             .map(|m| provider::estimate_tokens(&m.text))
             .sum::<u64>()
             .saturating_add(600);
+        let est = cfg.to_reserve(est);
         let target = if self.ai_off_for(&key.account) { Err(crate::ai::chat_engine::ACCOUNT_OFF) } else { self.reserve_writer(&cfg, est)? };
         let reserved_tokens = if target.is_ok() { est } else { 0 };
         let provider_id = target.as_ref().ok().map(|t| t.provider);
@@ -747,6 +792,7 @@ impl Worker {
                     .map_or(0, provider::estimate_tokens),
             )
             .saturating_add(600);
+        let est = cfg.to_reserve(est);
         // None: the demo, which asks no model here.
         // Off for the account it's written from, or for the one of the mail it's about. Where neither is
         // said, any account being off is enough to keep the notes here.
@@ -824,12 +870,12 @@ impl Worker {
         // (First, as it's said also of a run the person asked for, with sorting by itself off.)
         if self.triage_rests() {
             Some("timeout")
+        } else if let Some((_, why)) = self.apple_away(cfg) {
+            Some(why)
         } else if !cfg.auto_triage {
             Some("off")
         } else if self.triage.auth_paused == Some(cfg.provider) {
             Some("auth")
-        } else if self.triage.apple_away && cfg.provider == AiProviderId::AppleIntelligence {
-            Some("notReady")
         } else if used >= cfg.cap_today() {
             Some("budget")
         } else if self.path == NetworkPath::Offline
@@ -847,6 +893,12 @@ impl Worker {
         self.triage.backoff_until = None;
         self.triage.rest_until = None;
         self.triage.timeouts = 0;
+        self.stop_waiting_for_apple();
+    }
+
+    /// Set while Apple Intelligence is in use and isn't to be asked yet.
+    fn apple_away(&self, cfg: &inbox_store::triage::StoredAiConfig) -> Option<(Instant, &'static str)> {
+        self.triage.apple_away.filter(|(until, _)| cfg.provider == AiProviderId::AppleIntelligence && Instant::now() < *until)
     }
 
     fn triage_rests(&self) -> bool {
@@ -1627,7 +1679,8 @@ impl Worker {
 
         let offline_blocks_provider = self.path == NetworkPath::Offline
             && !cfg.provider.answers_here();
-        let live_target = if offline_blocks_provider || self.triage.auth_paused == Some(cfg.provider) || self.triage_rests()
+        let apple_away = self.apple_away(&cfg);
+        let live_target = if offline_blocks_provider || self.triage.auth_paused == Some(cfg.provider) || self.triage_rests() || apple_away.is_some()
         {
             None
         } else {
@@ -1640,6 +1693,7 @@ impl Worker {
         let mut llm_batch_manual = false;
         let mut to_dequeue: Vec<(String, String)> = Vec::new();
         let mut updated_keys: Vec<Key> = Vec::new();
+        let mut kept_waiting = false;
 
         for q in queued {
             let pair = (q.account.clone(), q.conversation.clone());
@@ -1680,12 +1734,20 @@ impl Worker {
             // are queued at 0 too, and they are background work.
             let asked = is_manual || q.reason == "asked";
             let forced_explicit = q.priority == 0 && q.reason == "forced";
-            let can_call_llm = live_target.is_some()
-                && (cfg.auto_triage || asked)
+            let for_ai = (cfg.auto_triage || asked)
                 && (outcome.needs_llm || forced_explicit)
                 && !outcome.record.prompt_injection_suspected
                 && !poisoned
                 && !demo_background_skip;
+            let can_call_llm = live_target.is_some() && for_ai;
+            if let Some((until, _)) = apple_away.filter(|_| for_ai) {
+                kept_waiting = true;
+                let due = now + until.saturating_duration_since(Instant::now()).as_millis() as i64 + 50;
+                if self.keep_for_apple(&q.account, &q.conversation, &outcome.record, snap.expect_rev, due) {
+                    updated_keys.push(Key::new(&q.account, &q.conversation));
+                }
+                continue;
+            }
 
             let room = llm_batch.len() < triage_prompt::batch_size(cfg.provider);
             if can_call_llm && !room && cfg.provider == AiProviderId::AppleIntelligence {
@@ -1738,7 +1800,7 @@ impl Worker {
                 .sum::<u64>()
                 .saturating_add(1200);
             let est_out = (llm_batch.len() as u64) * 350;
-            let reserve = est_in.saturating_add(est_out);
+            let reserve = cfg.to_reserve(est_in.saturating_add(est_out));
 
             match self.store.reserve_ai_tokens(now, lane, reserve, reserve_cap) {
                 Ok(true) => {
@@ -1863,7 +1925,7 @@ impl Worker {
             let ready_now = self.store.triage_ready_count(now2).unwrap_or(0);
             if ready_now > 0 {
                 // V5: if rows were returned but zero progress was made (all skipped), back off 5s.
-                let made_progress = dequeued_count > 0 || llm_dispatched;
+                let made_progress = dequeued_count > 0 || llm_dispatched || kept_waiting;
                 let wait = if made_progress {
                     Duration::from_millis(50)
                 } else {
@@ -1939,10 +2001,14 @@ impl Worker {
             self.triage.backoff_until = Some(Instant::now() + Duration::from_millis(clamped));
         }
 
-        if result.not_ready {
-            self.triage.apple_away = true;
-        } else if provider == AiProviderId::AppleIntelligence && result.items.iter().any(|i| i.record.model.is_some()) {
-            self.apple_is_back();
+        let away = result.away.filter(|_| !old).map(|why| {
+            let wait = if why == triage_prompt::NOT_READY { APPLE_NOT_READY_WAIT } else { APPLE_BUSY_WAIT }.mul_f64(quicker(self.fixture));
+            self.triage.apple_away = Some((Instant::now() + wait, why));
+            now + wait.as_millis() as i64 + 50
+        });
+        if away.is_none() && !old && provider == AiProviderId::AppleIntelligence {
+            // It was asked and it answered, if only to say no.
+            self.triage.apple_away = None;
         }
 
         let mut updated_keys = Vec::new();
@@ -1956,6 +2022,19 @@ impl Worker {
             if old && item.record.model.is_none() && !item.record.prompt_injection_suspected {
                 // It's in the queue still, and due.
                 continue;
+            }
+            if let Some(due) = away {
+                if self.keep_for_apple(&item.account, &item.conversation, &item.record, item.expect_rev, due) {
+                    updated_keys.push(Key::new(&item.account, &item.conversation));
+                }
+                continue;
+            }
+            let mut item = item;
+            if item.refused && provider == AiProviderId::AppleIntelligence {
+                self.triage.apple_passed += 1;
+                if let Some(was) = self.ai_answer_still_good(&item.record) {
+                    item.record = was;
+                }
             }
             if item.refused {
                 self.triage.unanswered.insert(pair.clone());
@@ -2137,10 +2216,13 @@ impl Worker {
             .unwrap_or_default();
         let done = self.triage.in_flight_done;
         let mode = self.triage.in_flight_mode;
+        let passed = std::mem::take(&mut self.triage.apple_passed).min(done);
         let summary = if done > 0 {
             let via = provider
                 .map(|p| format!(" via {}", p.label()))
                 .unwrap_or_default();
+            // (What it was too long for, or refused, it didn't read.)
+            let via = if passed > 0 { format!("{via}, {passed} of them without it") } else { via };
             match mode {
                 Some(TriageRunMode::RetriageAll) => format!(
                     "Re-triaged {} thread{}{via}",

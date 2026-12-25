@@ -178,6 +178,9 @@ pub enum ProviderError {
     /// More than Apple Intelligence reads at once. Nothing was cut to make it fit, and nothing sent.
     #[error("This is more than Apple Intelligence can read at once, so it didn't answer.")]
     TooMuch,
+    /// It took too long, or stopped on the way.
+    #[error("{0}")]
+    AppleFailed(&'static str),
     /// It won't answer this, however often it's asked.
     #[error("{0}")]
     Refused(&'static str),
@@ -199,6 +202,7 @@ impl ProviderError {
             | Self::ContextTooLong(_)
             | Self::Http { .. }
             | Self::ModelGone(_)
+            | Self::AppleFailed(_)
             | Self::Malformed(_) => "provider",
             Self::NotReady(_) => "notReady",
             Self::TooMuch => "tooLong",

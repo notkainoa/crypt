@@ -38,6 +38,11 @@ pub const MAX_BATCH_PROMPT_CHARS: usize = 10_000;
 pub const TEXT_LIMIT: usize = 2_000;
 pub const COMPACT_TEXT_LIMIT: usize = 600;
 
+/// Why Apple Intelligence couldn't be asked, in the app's words' keys (`TriageProgress::reason`):
+/// switched off or downloading, or held back by macOS.
+pub const NOT_READY: &str = "notReady";
+pub const BUSY: &str = "busy";
+
 /// How many conversations go in one request. Apple Intelligence has room for one.
 pub fn batch_size(provider: inbox_api::AiProviderId) -> usize {
     if provider == inbox_api::AiProviderId::AppleIntelligence { 1 } else { BATCH_SIZE }
@@ -58,9 +63,8 @@ pub struct TriageBatchResult {
     pub model: String,
     pub auth_error: Option<String>,
     pub rate_limited_ms: Option<i64>,
-    /// Apple Intelligence couldn't be asked (switched off, still downloading): this mail is due again
-    /// once it can.
-    pub not_ready: bool,
+    /// Apple Intelligence couldn't be asked (`NOT_READY`, `BUSY`): this mail waits until it can.
+    pub away: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -645,7 +649,7 @@ pub async fn run_triage_batch_with_context(
     let mut outcomes = Vec::with_capacity(items.len());
     let mut auth_error = None;
     let mut rate_limited_ms = None;
-    let mut not_ready = false;
+    let mut away = None;
 
     run_recursive(
         target,
@@ -657,7 +661,7 @@ pub async fn run_triage_batch_with_context(
         &mut outcomes,
         &mut auth_error,
         &mut rate_limited_ms,
-        &mut not_ready,
+        &mut away,
     )
     .await;
 
@@ -667,7 +671,7 @@ pub async fn run_triage_batch_with_context(
         model: target.model.clone(),
         auth_error,
         rate_limited_ms,
-        not_ready,
+        away,
     }
 }
 
@@ -682,7 +686,7 @@ fn run_recursive<'a>(
     outcomes: &'a mut Vec<TriageItemOutcome>,
     auth_error: &'a mut Option<String>,
     rate_limited_ms: &'a mut Option<i64>,
-    not_ready: &'a mut bool,
+    away: &'a mut Option<&'static str>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         if slice.is_empty() {
@@ -724,7 +728,7 @@ fn run_recursive<'a>(
                 outcomes,
                 auth_error,
                 rate_limited_ms,
-                not_ready,
+                away,
             )
             .await;
             run_recursive(
@@ -737,7 +741,7 @@ fn run_recursive<'a>(
                 outcomes,
                 auth_error,
                 rate_limited_ms,
-                not_ready,
+                away,
             )
             .await;
             return;
@@ -769,6 +773,13 @@ fn run_recursive<'a>(
                 }
                 return;
             }
+            Err(e) if apple && matches!(e, ProviderError::NotReady(_) | ProviderError::RateLimited { .. }) => {
+                *away = Some(if matches!(e, ProviderError::NotReady(_)) { NOT_READY } else { BUSY });
+                for item in slice {
+                    outcomes.push(fallback_outcome(item, false));
+                }
+                return;
+            }
             Err(ProviderError::RateLimited { retry_after_ms, .. }) => {
                 *rate_limited_ms = Some(retry_after_ms.unwrap_or(30_000));
                 for item in slice {
@@ -789,7 +800,7 @@ fn run_recursive<'a>(
                         outcomes,
                         auth_error,
                         rate_limited_ms,
-                        not_ready,
+                        away,
                     )
                     .await;
                     run_recursive(
@@ -802,7 +813,7 @@ fn run_recursive<'a>(
                         outcomes,
                         auth_error,
                         rate_limited_ms,
-                        not_ready,
+                        away,
                     )
                     .await;
                     return;
@@ -818,7 +829,7 @@ fn run_recursive<'a>(
                         outcomes,
                         auth_error,
                         rate_limited_ms,
-                        not_ready,
+                        away,
                     )
                     .await;
                     return;
@@ -828,10 +839,8 @@ fn run_recursive<'a>(
                 }
                 return;
             }
-            // Asking again can't help: keep the rules' answer. (Mail too long for Apple Intelligence too:
-            // it isn't sorted by its first lines as if they were all of it.)
-            Err(e @ (ProviderError::NotReady(_) | ProviderError::TooMuch | ProviderError::Refused(_))) => {
-                *not_ready |= matches!(e, ProviderError::NotReady(_));
+            // Asking again can't help: keep the rules' answer. (`TooMuch` is Apple Intelligence's.)
+            Err(e @ (ProviderError::TooMuch | ProviderError::Refused(_))) => {
                 crate::log::note("Apple Intelligence didn't sort this", e);
                 for item in slice {
                     outcomes.push(TriageItemOutcome { refused: true, ..fallback_outcome(item, false) });
@@ -875,7 +884,7 @@ fn run_recursive<'a>(
                         outcomes,
                         auth_error,
                         rate_limited_ms,
-                        not_ready,
+                        away,
                     )
                     .await;
                     run_recursive(
@@ -888,7 +897,7 @@ fn run_recursive<'a>(
                         outcomes,
                         auth_error,
                         rate_limited_ms,
-                        not_ready,
+                        away,
                     )
                     .await;
                     return;
@@ -904,7 +913,7 @@ fn run_recursive<'a>(
                         outcomes,
                         auth_error,
                         rate_limited_ms,
-                        not_ready,
+                        away,
                     )
                     .await;
                     return;
@@ -947,7 +956,7 @@ fn run_recursive<'a>(
                     outcomes,
                     auth_error,
                     rate_limited_ms,
-                    not_ready,
+                    away,
                 )
                 .await;
                 run_recursive(
@@ -960,7 +969,7 @@ fn run_recursive<'a>(
                     outcomes,
                     auth_error,
                     rate_limited_ms,
-                    not_ready,
+                    away,
                 )
                 .await;
                 return;
@@ -1871,18 +1880,20 @@ mod tests {
         let res = sort(bill.into()).await;
         assert_eq!(res.items[0].record.decided_by, DecidedBy::Decisions);
         assert_eq!(res.items[0].record.short_summary.as_deref(), Some("$84.00 due Dec 22"));
-        assert_eq!((res.usage.tokens_in, res.usage.tokens_out, res.not_ready), (700, 60, false));
-        // Not ready, too long, refused: the rules' answer, kept, and not asked again and again.
-        for (word, not_ready) in [("SAY-OFF", true), ("SAY-LONG", false), ("SAY-NO", false)] {
+        assert_eq!((res.usage.tokens_in, res.usage.tokens_out, res.away), (700, 60, None));
+        // Too long, refused: the rules' answer, and not asked again and again.
+        for word in ["SAY-LONG", "SAY-NO"] {
             let res = sort(format!("{bill} {word}")).await;
             let item = &res.items[0];
             assert!(item.refused && !item.defer_transient && item.record.model.is_none(), "{word}");
-            assert_eq!(res.not_ready, not_ready, "{word}");
+            assert_eq!(res.away, None, "{word}");
         }
-        // Held back by macOS: later.
-        let res = sort(format!("{bill} SAY-BUSY")).await;
-        assert!(res.items[0].defer_transient);
-        assert_eq!(res.rate_limited_ms, Some(60_000));
+        // Not to be asked now: later, and that says nothing about the email.
+        for (word, away) in [("SAY-OFF", NOT_READY), ("SAY-BUSY", BUSY)] {
+            let res = sort(format!("{bill} {word}")).await;
+            assert_eq!((res.away, res.rate_limited_ms), (Some(away), None), "{word}");
+            assert!(!res.items[0].refused && !res.items[0].defer_transient, "{word}");
+        }
     }
 
     /// It copied the long rules' example as its answer, so its own rules have none.

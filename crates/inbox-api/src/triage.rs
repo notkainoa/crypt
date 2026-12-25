@@ -1453,7 +1453,8 @@ impl AiProviderId {
                     return false;
                 }
                 const CLOUD: &[&str] = &["claude-", "gpt-4", "gpt-5", "gpt-6", "gemini-", "o1-", "o3-", "o4-"];
-                !CLOUD.iter().any(|p| lower.starts_with(p))
+                // (Apple Intelligence is written down under this name: `StoredAiConfig::as_kept`.)
+                model != APPLE_MODEL && !CLOUD.iter().any(|p| lower.starts_with(p))
             }
             AiProviderId::OpenCode => true,
             AiProviderId::AppleIntelligence => model == APPLE_MODEL,
@@ -1488,12 +1489,14 @@ pub enum AppleAiState {
     NotThisMac,
     /// This build of the app came without the helper that asks it.
     NotInThisBuild,
+    /// The helper is there and says nothing.
+    HelperFailed,
     /// macOS says no without a reason this app knows.
     NotReady,
 }
 
 impl AppleAiState {
-    pub const ALL: [AppleAiState; 7] = [AppleAiState::Ready, AppleAiState::Downloading, AppleAiState::SwitchedOff, AppleAiState::NeedsNewerMacos, AppleAiState::NotThisMac, AppleAiState::NotInThisBuild, AppleAiState::NotReady];
+    pub const ALL: [AppleAiState; 8] = [AppleAiState::Ready, AppleAiState::Downloading, AppleAiState::SwitchedOff, AppleAiState::NeedsNewerMacos, AppleAiState::NotThisMac, AppleAiState::NotInThisBuild, AppleAiState::HelperFailed, AppleAiState::NotReady];
 
     pub fn sentence(self) -> &'static str {
         match self {
@@ -1503,6 +1506,7 @@ impl AppleAiState {
             AppleAiState::NeedsNewerMacos => "Apple Intelligence needs macOS 26 or later. Update this Mac to use it.",
             AppleAiState::NotThisMac => "This Mac can't run Apple Intelligence. It needs an Apple chip (M1 or later).",
             AppleAiState::NotInThisBuild => "This copy of Aplos Mail was built without Apple Intelligence.",
+            AppleAiState::HelperFailed => "Aplos Mail couldn't ask Apple Intelligence. Check again, or restart the app.",
             AppleAiState::NotReady => "macOS says Apple Intelligence isn't ready. Check System Settings › Apple Intelligence & Siri.",
         }
     }

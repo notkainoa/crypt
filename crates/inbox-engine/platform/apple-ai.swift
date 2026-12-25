@@ -78,6 +78,7 @@ func answer(_ request: Request) async {
 
     // Counted before anything is asked: what doesn't fit is said, never cut.
     var tokensIn = 0
+    #if compiler(>=6.3) // (the macOS 26.4 SDK)
     if #available(macOS 26.4, *) {
         let all = before + [.prompt(.init(segments: [.text(.init(content: last.text))]))]
         if let count = try? await model.tokenCount(for: all) {
@@ -85,7 +86,15 @@ func answer(_ request: Request) async {
             if count + limit > model.contextSize { fail("too_long", "\(count) + \(limit) of \(model.contextSize)") }
         }
     }
-    if request.op == "fits" { return say(["fits": true]) }
+    #endif
+    if request.op == "fits" {
+        // Where it can't be counted, by length: three bytes to a token is more than most text needs.
+        if tokensIn == 0 {
+            let bytes = (request.system ?? "").utf8.count + turns.reduce(0) { $0 + $1.text.utf8.count }
+            if bytes / 3 + limit > model.contextSize { fail("too_long", "\(bytes) bytes") }
+        }
+        return say(["fits": true])
+    }
 
     let session = LanguageModelSession(model: model, transcript: Transcript(entries: before))
     let options = GenerationOptions(temperature: request.temperature, maximumResponseTokens: limit)
@@ -105,12 +114,16 @@ func answer(_ request: Request) async {
         fail(kind(of: error), "\(plain.domain) \(plain.code)")
     }
     var tokensOut = 0
+    #if compiler(>=6.3)
     if #available(macOS 26.4, *) { tokensOut = (try? await model.tokenCount(for: text)) ?? 0 }
+    #endif
     say(["done": true, "tokens_in": tokensIn, "tokens_out": tokensOut])
 }
 
 @available(macOS 26.0, *)
 func kind(of error: any Error) -> String {
+    // (These came with the macOS 27 SDK, Swift 6.4. An older Xcode builds without them.)
+    #if compiler(>=6.4)
     if #available(macOS 27.0, *) {
         if let e = error as? LanguageModelError {
             switch e {
@@ -123,6 +136,7 @@ func kind(of error: any Error) -> String {
         }
         if error is SystemLanguageModel.Error { return state() == "ready" ? "not_ready" : state() }
     }
+    #endif
     if let e = error as? LanguageModelSession.GenerationError {
         switch e {
         case .exceededContextWindowSize: return "too_long"
@@ -143,10 +157,13 @@ Task {
         if request.op == "state" { say(["state": state()]) } else { await answer(request) }
         exit(0)
     }
+    let builtWithIt = true
+    #else
+    let builtWithIt = false
     #endif
     // An Intel Mac can't have it on any macOS; one with Apple's chip can, once it is updated.
     #if arch(arm64)
-    let why = "needs_newer_macos"
+    let why = builtWithIt ? "needs_newer_macos" : "not_in_this_build"
     #else
     let why = "not_this_mac"
     #endif

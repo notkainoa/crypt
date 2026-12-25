@@ -933,6 +933,8 @@ pub fn took_back(n: usize) -> String {
 pub const CSV_SAVED: &str = "Receipts exported";
 pub const CSV_NOT_SAVED: &str = "Couldn't save the file: it may be open in another app";
 pub const CSV_COPIED: &str = "The save window couldn't open, so the receipts are on the clipboard as CSV.";
+/// Apple Intelligence chosen while OpenCode, which has a switch of its own, still sorts new mail.
+pub const APPLE_AND_OPENCODE: &str = "Ready on this Mac. OpenCode is on too, and new mail still goes to it.";
 /// Under Apple Intelligence in Settings › AI: free, but small.
 pub const APPLE_READS_LITTLE: &str = "Free, with no key. It reads about one email at a time, so a long conversation may not fit.";
 /// Sorting by AI stopped for a while: several batches in a row got no answer in time.
