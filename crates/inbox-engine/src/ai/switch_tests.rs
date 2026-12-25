@@ -198,6 +198,13 @@ impl App {
         }
     }
 
+    /// The mail's row comes on screen, in whatever list. (The answer is a fault: this account has no
+    /// server to read previews from. The row is noted before that.)
+    fn on_screen(&mut self) {
+        let row = Command::RowsInView { account: "work".into(), conversations: vec!["c1".into()] };
+        self.engine.submit(row).expect("taken");
+    }
+
     fn set(&mut self, patch: AiConfigPatch) {
         self.ask(Command::AiConfigSet(patch));
     }
@@ -403,7 +410,6 @@ fn refused_mail_in_trash_or_out_of_range_goes_to_no_other_model() {
         }
         std::thread::sleep(Duration::from_secs(1));
     };
-    let on_screen = || Command::RowsInView { account: "work".into(), conversations: vec!["c1".into()] };
 
     // In Trash. (A test can't move mail beside the running engine: it is asked about there by hand.)
     let provider = Provider::start("model-two", GONE);
@@ -413,7 +419,7 @@ fn refused_mail_in_trash_or_out_of_range_goes_to_no_other_model() {
     app.ask(Command::TriageRetriage { thread_keys: vec![inbox_api::Key::new("work", "c1")], force: true });
     refused(&mut app, &provider);
     app.set(model("model-two"));
-    app.ask(on_screen());
+    app.on_screen();
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!((provider.turned_away(), provider.sorted()), (1, 0), "from Trash");
 
@@ -426,7 +432,7 @@ fn refused_mail_in_trash_or_out_of_range_goes_to_no_other_model() {
             app.set(AiConfigPatch { catchup_scope: Some(TriageCatchupScope::ActiveAnd14Days), ..AiConfigPatch::default() });
         }
         app.set(model("model-two"));
-        app.ask(on_screen());
+        app.on_screen();
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!((provider.turned_away(), provider.sorted()), (1, usize::from(!narrower)), "a smaller range: {narrower}");
     }
