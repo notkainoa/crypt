@@ -7773,7 +7773,7 @@ impl Mail {
                     _ => (None, Vec::new()),
                 };
                 let whole = page.as_ref().is_some_and(|p| p.next.is_none() && p.start.is_none());
-                self.ahead.answered(&key, whole, failed.then_some(now + AHEAD_RETRY));
+                self.ahead.answered(&key, whole, failed.then_some(now.max(self.last_now) + AHEAD_RETRY));
                 if let Some(page) = page
                     && page.next.is_none()
                     && page.start.is_none()
