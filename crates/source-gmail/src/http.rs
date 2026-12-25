@@ -734,6 +734,11 @@ impl Api {
             }
         }
     }
+    /// The pause Google asked for is over.
+    #[cfg(test)]
+    pub(crate) fn pause_over(&self) {
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).blocked = Instant::now();
+    }
     pub async fn get<T: DeserializeOwned>(
         &self,
         path: &str,

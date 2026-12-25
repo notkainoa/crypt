@@ -93,6 +93,12 @@ async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn
         *left = labels(api).await;
     }
     let Some(left) = left else { return };
+    // Read before this was stopped the last time: the Inbox's may have been read and kept again since
+    // (inbox_again), and an old figure would go over the new one.
+    if got.iter().any(|(id, ..)| id == INBOX) {
+        got.retain(|(id, ..)| id != INBOX);
+        left.insert(0, INBOX.to_owned());
+    }
     if left.first().is_some_and(|l| l == INBOX) {
         *api.counted.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     }
@@ -103,19 +109,16 @@ async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn
         })
         .buffer_unordered(AT_ONCE);
     while let Some((id, n)) = answers.next().await {
-        let mut slow_down = false;
         match n {
             Ok(n) => got.push((id.clone(), n.threads_total, n.threads_unread)),
-            // No answer about this label: it and the rest wait for the next call.
+            // No answer about this label: it and the rest wait for the next call. Nor is a refusal of too
+            // many requests, even after waiting, one: the account is left to its mail for now.
+            Err(Error::Provider(p)) if p.retry_after.is_some() => break,
             Err(Error::Offline | Error::NotSent | Error::Tls | Error::Authorization | Error::Credentials | Error::Throttled | Error::RetryAfter(_) | Error::InvalidCheckpoint) => break,
-            // Refused, gone, unreadable: passed over. Too many requests even after waiting: the
-            // rest leaves the account to its mail for now.
-            Err(e) => slow_down = matches!(e, Error::Provider(p) if p.retry_after.is_some()),
+            // Refused, gone, unreadable: passed over.
+            Err(_) => {}
         }
         left.retain(|l| *l != id);
-        if slow_down {
-            break;
-        }
         if id == INBOX && !hand_over(account, left, got, &keep).await {
             return;
         }
@@ -305,7 +308,9 @@ mod tests {
     #[tokio::test]
     async fn the_counts_are_what_they_were() {
         let server = Server::new(Arc::new(mailbox_of_three)).await;
-        server.gate.add_permits(1000);
+        // One answer for each label but the Inbox, which needs none.
+        let others = NAMES.len() - 1;
+        server.gate.add_permits(others);
         let want = one_by_one(&server.api(), "a").await;
         assert_eq!(want.len(), NAMES.len() - 3);
         // Two accounts with the same labels.
@@ -317,12 +322,17 @@ mod tests {
             assert_eq!(labels(&api).await.unwrap().first().map(String::as_str), Some(INBOX));
             let kept = Mutex::new(vec![]);
             count_labels(&api, account, |c| {
-                kept.lock().unwrap().push(rows(&c));
+                let mut kept = kept.lock().unwrap();
+                // The others are answered only once the Inbox's is kept.
+                if kept.is_empty() {
+                    server.gate.add_permits(others);
+                }
+                kept.push(rows(&c));
                 std::future::ready(true)
             }).await;
             let kept = kept.into_inner().unwrap();
             assert_eq!(kept.len(), 2, "the Inbox, then the rest at once");
-            assert!(kept[0].contains_key(&mailbox(account, INBOX)));
+            assert_eq!(kept[0].keys().collect::<Vec<_>>(), [&mailbox(account, INBOX)]);
             let all: Rows = kept.into_iter().flatten().collect();
             assert_eq!(all, want.iter().map(|(k, v)| (k.replacen("a:", &format!("{account}:"), 1), *v)).collect::<Rows>());
             let mut asked = server.counted();
@@ -396,6 +406,58 @@ mod tests {
         count_labels(&api, "a", |_| std::future::ready(true)).await;
         // The first few, and nothing during the pause.
         assert!(server.counted().len() <= AT_ONCE + 1, "{:?}", server.counted());
+    }
+
+    /// The label whose count Google refuses for a while, the Inbox too, is asked for again after it.
+    #[tokio::test]
+    async fn after_a_pause_every_label_has_its_count() {
+        let plain = Server::new(Arc::new(mailbox_of_three)).await;
+        plain.gate.add_permits(1000);
+        let want = one_by_one(&plain.api(), "a").await;
+        for refused in ["labels/INBOX", "labels/Label_1"] {
+            let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let now = slow.clone();
+            let server = Server::new(Arc::new(move |path: &str| if path == refused && now.load(Ordering::SeqCst) { (429, "Retry-After: 60\r\n", "{}".into()) } else { mailbox_of_three(path) })).await;
+            server.gate.add_permits(1000);
+            let api = server.api();
+            Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+            let kept = Mutex::new(Rows::new());
+            let keep = |c: Vec<s::Change>| {
+                kept.lock().unwrap().extend(rows(&c));
+                std::future::ready(true)
+            };
+            count_labels(&api, "a", keep).await;
+            let label = mailbox("a", refused.trim_start_matches("labels/"));
+            assert!(!kept.lock().unwrap().contains_key(&label), "{refused}");
+            assert!(counts_due(&api, &s::Progress { checkpoint: None, continuation: Some("x".into()) }));
+            slow.store(false, Ordering::SeqCst);
+            api.pause_over();
+            count_labels(&api, "a", keep).await;
+            assert_eq!(*kept.lock().unwrap(), want, "{refused}");
+        }
+    }
+
+    /// Stopped just as the Inbox's count was handed over; by the next call a newer one may be kept.
+    #[tokio::test]
+    async fn an_old_count_of_the_inbox_is_read_again() {
+        let server = Server::new(Arc::new(mailbox_of_three)).await;
+        let api = server.api();
+        let handing = Arc::new(AtomicUsize::new(0));
+        let counting = {
+            let (api, handing) = (api.clone(), handing.clone());
+            tokio::spawn(async move {
+                count_labels(&api, "a", |_| {
+                    handing.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<bool>()
+                }).await;
+            })
+        };
+        until(|| handing.load(Ordering::SeqCst) == 1).await;
+        counting.abort();
+        assert!(counting.await.is_err());
+        server.gate.add_permits(1000);
+        count_labels(&api, "a", |_| std::future::ready(true)).await;
+        assert_eq!(server.counted().iter().filter(|l| *l == INBOX).count(), 2);
     }
 
     /// More new mail than one page of history holds, long after the first pass.
