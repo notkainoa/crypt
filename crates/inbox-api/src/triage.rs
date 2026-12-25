@@ -1463,6 +1463,19 @@ pub fn model_requires_min_thinking(model_id: &str) -> bool {
         .any(|m| bare.strip_prefix(m).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
 }
 
+/// Whether an OpenAI model takes a thinking effort: the o-series, and GPT-5 and later. ChatGPT's own
+/// variants (`gpt-5.2-chat`) take none.
+pub fn openai_takes_effort(model_id: &str) -> bool {
+    let bare = bare_model_id(model_id);
+    if bare.contains("-chat") {
+        return false;
+    }
+    if bare.starts_with("gpt-") {
+        return classify_openai_model(&bare, None).1.major >= 5;
+    }
+    ["o1", "o3", "o4"].iter().any(|m| bare.strip_prefix(m).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
+}
+
 /// The effort that stands for "Off" on a hosted model that thinks unless it is told otherwise:
 /// `none`, or the lowest level the model accepts. `None` for a model that doesn't think on its
 /// own, or isn't known: such a request leaves the setting out.
@@ -1482,12 +1495,12 @@ pub fn reasoning_off_effort(model_id: &str) -> Option<&'static str> {
         let (family, rank) = classify_gemini_model(&bare, None);
         return (rank.major >= 3 || family == "gemini-helium").then_some("minimal");
     }
-    if bare.starts_with("gpt-") && !bare.contains("-chat") && !bare.ends_with("-pro") {
+    if openai_takes_effort(&bare) && !bare.ends_with("-pro") {
         let (family, rank) = classify_openai_model(&bare, None);
         return match (rank.major, rank.minor) {
-            (5, 0) => Some("minimal"),
             (5, _) if family == "gpt-codex" => Some("low"),
-            version => (version > (5, 0)).then_some("none"),
+            (5, 0) => Some("minimal"),
+            _ => Some("none"),
         };
     }
     None
@@ -2818,6 +2831,9 @@ mod tests {
             ("gpt-6.2-sol", Some("low")),
             ("gpt-6.3-astra", Some("low")),
             ("o4-mini", Some("low")),
+            ("gpt-5-codex", Some("low")),
+            ("openai/gpt-5-codex", Some("low")),
+            ("gpt-5.1-codex", Some("low")),
             // Doesn't think on its own, or isn't known.
             ("claude-haiku-4-5-20251001", None),
             ("claude-opus-4-8", None),
@@ -2834,6 +2850,16 @@ mod tests {
         }
         for provider in [AiProviderId::Gemini, AiProviderId::Anthropic, AiProviderId::OpenAi, AiProviderId::OpenRouter] {
             assert!(!model_requires_min_thinking(provider.default_triage_model()), "{provider:?} sorts without thinking");
+        }
+    }
+
+    #[test]
+    fn chatgpt_variants_take_no_effort() {
+        for model in ["o3", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5-codex", "gpt-5.5", "gpt-6-luna", "openai/gpt-6.2-sol"] {
+            assert!(openai_takes_effort(model), "{model}");
+        }
+        for model in ["gpt-5-chat-latest", "gpt-5.2-chat", "openai/gpt-5.2-chat", "gpt-6-chat-latest", "gpt-chat-latest", "gpt-4.1", "gpt-4o", "gpt-oss-120b", "claude-opus-5"] {
+            assert!(!openai_takes_effort(model), "{model}");
         }
     }
 

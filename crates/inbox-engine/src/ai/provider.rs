@@ -13,7 +13,10 @@
 pub use inbox_api::{
     AiTaskTier, EffectiveReasoning, ReasoningLevel, curated_latest_models, effective_reasoning,
 };
-use inbox_api::{AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel, reasoning_off_effort};
+use inbox_api::{
+    AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel, model_requires_min_thinking,
+    openai_takes_effort, reasoning_off_effort,
+};
 use inbox_store::triage::StoredAiConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -1178,13 +1181,14 @@ struct AnthropicRequest<'a> {
 }
 
 /// Determines which Anthropic thinking protocol a Claude model supports:
-/// - Claude 4.6+, 4.7+, 5.x, and Fable -> `Adaptive` (`thinking: { type: "adaptive" }` + `output_config: { effort }`)
+/// - Claude 4.6+, 4.7+, 5.x, Fable and Mythos -> `Adaptive` (`thinking: { type: "adaptive" }` + `output_config: { effort }`)
 /// - Legacy extended-thinking Claude 3.7 / 4.0 / 4.1 / 4.5 -> `LegacyEnabled` (`thinking: { type: "enabled", budget_tokens }`)
 /// - Older Claude models (< 3.7) -> `None`
 fn anthropic_thinking_mode(model: &str) -> AnthropicThinkingMode {
     let lower = model.trim().to_ascii_lowercase();
     let lower = lower.strip_prefix("anthropic/").unwrap_or(&lower);
-    if lower.contains("fable") {
+    // Also the names without a version: `claude-fable`, `claude-mythos-preview`.
+    if model_requires_min_thinking(lower) {
         return AnthropicThinkingMode::Adaptive;
     }
     let rest = lower.strip_prefix("claude-").unwrap_or(lower);
@@ -1580,30 +1584,14 @@ struct OpenAiRequest<'a> {
     think: Option<bool>,
 }
 
-fn openai_is_reasoning_model(model: &str) -> bool {
-    let bare = model
-        .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if bare.starts_with("gpt-5-chat") {
-        return false;
-    }
-    bare == "o1"
-        || bare.starts_with("o1-")
-        || bare == "o3"
-        || bare.starts_with("o3-")
-        || bare == "o4"
-        || bare.starts_with("o4-")
-        || bare
-            .strip_prefix("gpt-")
-            .and_then(|v| v.split(['-', '.']).next())
-            .and_then(|major| major.parse::<u32>().ok())
-            .is_some_and(|major| major >= 5)
+/// ChatGPT's own variants after GPT-5 (`gpt-5.2-chat`): like the thinking models, they take
+/// `max_completion_tokens` and no temperature, but no effort either.
+fn openai_is_newer_chat(model: &str) -> bool {
+    let bare = model.rsplit('/').next().unwrap_or("");
+    bare.strip_prefix("gpt-")
+        .and_then(|rest| rest.split_once("-chat"))
+        .and_then(|(version, _)| version.parse::<f32>().ok())
+        .is_some_and(|version| version > 5.0)
 }
 
 /// Extra tokens allowed for thinking, which counts toward the answer's limit.
@@ -1690,7 +1678,8 @@ fn openai_body<'a>(
         Some(EffectiveReasoning::Off) | None => reasoning_off_effort(&req.model),
     };
     let lower_model = req.model.trim().to_ascii_lowercase();
-    let is_openai_reasoning = openai_is_reasoning_model(&lower_model);
+    let takes_effort = openai_takes_effort(&lower_model);
+    let newer_chat = openai_is_newer_chat(&lower_model);
     let mut reasoning_effort = None;
     let mut reasoning = None;
     let mut think = None;
@@ -1700,23 +1689,26 @@ fn openai_body<'a>(
 
     match provider {
         AiProviderId::OpenAi => {
-            if is_openai_reasoning {
+            if takes_effort {
                 omit_temperature = true;
                 reasoning_effort = effort;
                 // Without an effort the model thinks at its own default, usually medium.
                 let room = thinking_room(effort.unwrap_or("medium"));
                 max_completion_tokens = Some(req.max_tokens.saturating_add(room));
                 max_tokens = None;
+            } else if newer_chat {
+                omit_temperature = true;
+                max_completion_tokens = max_tokens.take();
             }
         }
         AiProviderId::OpenRouter => {
-            if let Some(effort) = effort {
+            if let Some(effort) = effort.filter(|_| !newer_chat) {
                 reasoning = Some(OpenRouterReasoning { effort });
                 max_tokens = Some(req.max_tokens.saturating_add(thinking_room(effort)));
                 omit_temperature = !matches!(effort, "none" | "minimal");
             }
             // Also omit temperature when routing to Anthropic or OpenAI reasoning models via OpenRouter.
-            if lower_model.starts_with("anthropic/") || is_openai_reasoning {
+            if lower_model.starts_with("anthropic/") || takes_effort || newer_chat {
                 omit_temperature = true;
             }
         }
@@ -3928,6 +3920,10 @@ mod tests {
             ("claude-haiku-4-6", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Adaptive("low")),
             ("claude-5-opus", Some(EffectiveReasoning::Medium), true, ExpectAnthropic::Adaptive("medium")),
             ("claude-fable", Some(EffectiveReasoning::High), true, ExpectAnthropic::Adaptive("high")),
+            ("claude-mythos-preview", Some(EffectiveReasoning::Off), false, ExpectAnthropic::Adaptive("low")),
+            ("claude-mythos-preview", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Adaptive("low")),
+            ("claude-mythos", Some(EffectiveReasoning::Medium), false, ExpectAnthropic::Adaptive("medium")),
+            ("claude-mythos", Some(EffectiveReasoning::High), true, ExpectAnthropic::Adaptive("high")),
             ("claude-sonnet-4-5", Some(EffectiveReasoning::High), true, ExpectAnthropic::Legacy(10_240)),
             ("claude-haiku-4-5", Some(EffectiveReasoning::Off), false, ExpectAnthropic::None),
             ("claude-opus-4-1-20250805", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Legacy(1_024)),
@@ -4007,6 +4003,23 @@ mod tests {
         assert!(oai_gpt41.get("temperature").is_some());
         assert_eq!(oai_gpt41.get("max_tokens").and_then(|x| x.as_u64()), Some(512), "servers that copy OpenAI's API know max_tokens");
         assert!(oai_gpt41.get("max_completion_tokens").is_none());
+
+        let codex_off = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5-codex", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
+        assert_eq!(codex_off.get("reasoning_effort").and_then(|x| x.as_str()), Some("low"));
+
+        // ChatGPT's own variants: no thinking settings at any level, and the limit as asked for.
+        for level in [EffectiveReasoning::Off, EffectiveReasoning::Low, EffectiveReasoning::Medium, EffectiveReasoning::High] {
+            let chat = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5.2-chat-latest", Some(level)), false, false, false)).unwrap();
+            assert!(chat.get("reasoning_effort").is_none() && chat.get("temperature").is_none() && chat.get("max_tokens").is_none(), "{chat}");
+            assert_eq!(chat.get("max_completion_tokens").and_then(|x| x.as_u64()), Some(512));
+            let routed = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("openai/gpt-5.2-chat", Some(level)), false, false, false)).unwrap();
+            assert!(routed.get("reasoning").is_none() && routed.get("temperature").is_none(), "{routed}");
+            assert_eq!(routed.get("max_tokens").and_then(|x| x.as_u64()), Some(512));
+            // The first one is an ordinary model, as before.
+            let first = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5-chat-latest", Some(level)), false, false, false)).unwrap();
+            assert!(first.get("reasoning_effort").is_none() && first.get("temperature").is_some(), "{first}");
+            assert_eq!(first.get("max_tokens").and_then(|x| x.as_u64()), Some(512));
+        }
 
         // 4. OpenRouter: reasoning: { effort } on Low/Medium/High, omitted on Off; omits temperature when thinking or Anthropic/OpenAI reasoning.
         let or_med = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("google/gemini-2.5-flash", Some(EffectiveReasoning::Medium)), true, false, false)).unwrap();
