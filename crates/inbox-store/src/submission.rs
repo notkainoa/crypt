@@ -552,6 +552,15 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Whether it went isn't known ("uncertain", "unconfirmed"). Kept with it: that there was a Sent
+    /// folder to look in. Where that is gone later, not found there says nothing. (A key beside the
+    /// draft's own, as in `rehold`: a version that doesn't know it passes over it.)
+    pub fn doubt(&self, id: i64, state: &str) -> Result<()> {
+        let a: String = self.db.query_row("SELECT a FROM submission WHERE id=?1", [id], |r| r.get(0))?;
+        let had = self.sent_box(&a).is_ok_and(|sent| !sent.is_empty());
+        self.db.execute("UPDATE submission SET state=?2,draft=CASE WHEN ?3 THEN json_set(draft,'$.hadSent',json('true')) ELSE draft END WHERE id=?1", params![id, state, had])?;
+        Ok(())
+    }
     pub fn filing_state(&self, id: i64, state: &str) -> Result<()> {
         self.db.execute(
             "UPDATE submission SET filing=?2 WHERE id=?1",
@@ -584,7 +593,7 @@ impl Store {
         let f = &p.draft.fields;
         let local = format!("{a}:out:{id}");
         let tx = self.db.transaction()?;
-        if tx.execute("UPDATE submission SET state='accepted',filing=?2,local_entry=?3,remote_entry=?4,thread=?5 WHERE id=?1 AND state IN ('submitting','uncertain','unconfirmed')",params![id,filing,local,remote,thread])?!=1{return Err(Error::Invalid("stale submission"))}
+        if tx.execute("UPDATE submission SET state='accepted',failure=NULL,filing=?2,local_entry=?3,remote_entry=?4,thread=?5 WHERE id=?1 AND (state IN ('submitting','uncertain','unconfirmed') OR state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0)",params![id,filing,local,remote,thread])?!=1{return Err(Error::Invalid("stale submission"))}
         tx.execute("INSERT INTO conversations VALUES(?1,?2,?3,?4,'People',0) ON CONFLICT(a,id) DO UPDATE SET last_ms=max(last_ms,excluded.last_ms)",params![a,thread,f.subject,now])?;
         let addr = |v: &String| {
             inbox_mail::actor(v).map(|(name, email)| inbox_source::Actor {
@@ -757,9 +766,10 @@ impl Store {
         self.db.execute("UPDATE submission SET state='held',due=?2 WHERE id=?1 AND state IN ('submitting','uncertain','unconfirmed')", params![id, now])?;
         Ok(())
     }
+    /// "Send again": held once more, and looked for in Sent right before it goes.
     pub fn rehold(&self, id: i64, now: i64) -> Result<()> {
         if self.db.execute(
-            "UPDATE submission SET state='held',due=?2 WHERE id=?1 AND state='unconfirmed'",
+            "UPDATE submission SET state='held',due=?2,draft=json_set(draft,'$.lookAgain',json('true')) WHERE id=?1 AND state='unconfirmed'",
             params![id, now + 10000],
         )? != 1
         {
@@ -770,6 +780,18 @@ impl Store {
 }
 
 impl Store {
+    /// The sends the person is asked about, of those since `since`: whether they went isn't known.
+    pub fn in_doubt(&self, since: i64) -> Result<Vec<(i64, String)>> {
+        Ok(self.db.prepare_cached("SELECT id,a FROM submission WHERE due>?1 AND check_to IS NULL AND (state='unconfirmed' OR state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0)")?.query_map([since], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+    /// Whether another server gave this message here to be sent.
+    pub fn relayed_here(&self, id: i64) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM relay_origin r JOIN submission s ON s.mid=r.mid AND s.a=r.a WHERE s.id=?1)", [id], |r| r.get(0))?)
+    }
+    /// The newest message that came to an account's Sent, by its number here.
+    pub fn newest_sent(&self, a: &str) -> Result<i64> {
+        Ok(self.db.query_row("SELECT coalesce(max(e.row_id),0) FROM memberships m JOIN entries e ON (e.a,e.id)=(m.a,m.entry) WHERE m.a=?1 AND m.box=?2 AND instr(e.id,':out:')=0", params![a, self.sent_box(a)?], |r| r.get(0))?)
+    }
     pub fn sends_pending(&self, a: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM submission WHERE a=?1 AND (state IN ('held','submitting','uncertain') OR filing IN ('deciding','pending','filing','uncertain')))",[a],|r|r.get(0))?)
     }
@@ -842,7 +864,7 @@ impl Store {
     /// one the person already chose to send anyway. Five minutes early, for a clock that is fast:
     /// one question too many is better than a second copy.
     pub fn unclear_look(&self, id: i64) -> Result<Option<inbox_source::SentLook>> {
-        let row: Option<(String, i64)> = self.db.query_row("SELECT s.draft,s.due FROM submission s JOIN accounts a ON a.id=s.a WHERE s.id=?1 AND s.state IN ('uncertain','unconfirmed') AND s.check_to IS NULL AND NOT s.anyway AND a.kind='google'", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let row: Option<(String, i64)> = self.db.query_row("SELECT s.draft,s.due FROM submission s JOIN accounts a ON a.id=s.a WHERE s.id=?1 AND (s.state IN ('uncertain','unconfirmed') OR s.state='held' AND json_extract(s.draft,'$.lookAgain') IS 1) AND s.check_to IS NULL AND NOT s.anyway AND a.kind='google'", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         let Some((draft, due)) = row else { return Ok(None) };
         let d: Draft = parse(draft)?;
         let to: Vec<String> = d.fields.to.iter().filter_map(|t| inbox_mail::email_of(t)).collect();
@@ -852,7 +874,7 @@ impl Store {
     /// exact checks stay: a copy still a draft, a sent message with its Message-ID).
     pub fn send_anyway(&mut self, id: i64, now: i64) -> Result<()> {
         let tx = self.db.transaction()?;
-        if tx.execute("UPDATE submission SET state='held',due=?2,failure=NULL,anyway=1 WHERE id=?1 AND state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0", params![id, now])? != 1 {
+        if tx.execute("UPDATE submission SET state='held',due=?2,failure=NULL,anyway=1,draft=json_remove(draft,'$.lookAgain') WHERE id=?1 AND state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0", params![id, now])? != 1 {
             return Err(Error::Invalid("not waiting for send anyway"));
         }
         Self::publish(&tx, true)?;
@@ -889,7 +911,7 @@ impl Store {
     /// what is checked before it is sent (round 11).
     pub fn submission_copies(&self, id: i64) -> Result<Copies> {
         let entries: Vec<String> = self.db.prepare("SELECT entry FROM draft_cleanup WHERE after_op=?1")?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        let (draft, kept, anyway): (Option<String>, Option<String>, bool) = self.db.query_row("SELECT draft,copies,anyway FROM submission WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?.unwrap_or((None, None, false));
+        let (draft, kept, anyway, again, had_sent): (Option<String>, Option<String>, bool, bool, bool) = self.db.query_row("SELECT draft,copies,anyway,json_extract(draft,'$.lookAgain') IS 1,json_extract(draft,'$.hadSent') IS 1 FROM submission WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?.unwrap_or((None, None, false, false, false));
         let mut looks: Vec<CopyLook> = kept.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
         if looks.is_empty() {
             looks = copy_looks(&self.db, id)?;
@@ -911,7 +933,7 @@ impl Store {
         mids.retain(|m| !m.trim().is_empty());
         mids.sort();
         mids.dedup();
-        Ok(Copies { entries, mids, looks: looks.into_iter().map(|l| inbox_source::SentLook { subject: l.0, to: l.1, after_ms: l.2 }).collect(), anyway, other, went })
+        Ok(Copies { entries, mids, looks: looks.into_iter().map(|l| inbox_source::SentLook { subject: l.0, to: l.1, after_ms: l.2 }).collect(), anyway, again, had_sent, other, went })
     }
     /// The thread a draft may name when saved or sent (round 11): its own only when the
     /// conversation holds a message that isn't a draft (a reply). A draft begun elsewhere as a
@@ -1153,6 +1175,10 @@ pub struct Copies {
     pub looks: Vec<inbox_source::SentLook>,
     /// The person was asked, and wants it sent.
     pub anyway: bool,
+    /// It may have gone before ("Send again"): looked for once more right before it is sent.
+    pub again: bool,
+    /// There was a Sent folder when it was sent and its end wasn't known.
+    pub had_sent: bool,
     /// There is, or was, another version of the draft than the one saved from here.
     pub other: bool,
     /// The draft says that it may have gone from elsewhere (`Draft::went`).

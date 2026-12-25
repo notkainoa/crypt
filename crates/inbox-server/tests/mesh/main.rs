@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use fixture::*;
-use inbox_engine::{Answer, Command, Key, MailAction};
+use inbox_engine::{Answer, Command, Fault, Key, MailAction};
 use inbox_engine::mesh::Page;
 use inbox_mesh::Identity;
 use reqwest::{Method, StatusCode};
@@ -466,16 +466,16 @@ async fn s07_a_join_leaves_the_account_with_the_inviter_and_the_joiner_pulls_at_
 
 /// 8. Contract A1: a send whose answer is lost may have gone, and is never sent again by itself,
 /// by the server that froze it or by another, across a takeover and a restart. Gmail gives each
-/// send a Message-ID of its own, so the Sent copy can't be found by the one sent: one like it is
-/// there, and the message waits for the person, said to have gone already, maybe. With the
-/// Message-ID kept, the copy is found and the send is done, once.
+/// send a Message-ID of its own, so the Sent copy can't be found by the one sent: it is known by all
+/// the rest of it. With the Message-ID kept, it is found by that. Either way the send is done, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs bun; run with --ignored"]
 async fn s08_a1_a_send_whose_answer_is_lost_is_never_sent_twice() {
     let began = Instant::now();
     tokio::join!(
         lost_with_message_id_rewritten(),
-        lost_with_message_id_kept()
+        lost_with_message_id_kept(),
+        sent_again_with_the_copy_there()
     );
     passed("8 A1", began);
 }
@@ -486,11 +486,11 @@ async fn lost_with_message_id_rewritten() {
     let (a, b) = pair(&w, true, 2).await;
     a.provider().lose_answers(SEND, true);
     let on_a = a.send("lost on the lead").await;
-    let t = a.outgoing_until(on_a, "maybe sent", s(60)).await;
+    let t = a.outgoing_until(on_a, "accepted", s(60)).await;
     assert!(t.is_some(), "the lead's: {}", a.outgoing(on_a).await);
     b.provider().lose_answers(SEND, true);
     let on_b = b.send("lost on the follower").await;
-    let t = b.outgoing_until(on_b, "maybe sent", s(60)).await;
+    let t = b.outgoing_until(on_b, "accepted", s(60)).await;
     assert!(t.is_some(), "the follower's: {}", b.outgoing(on_b).await);
     let sends = |x: &Server| x.provider().count(SEND);
     assert_eq!((sends(&a), sends(&b)), (1, 1), "each sent its own, once");
@@ -503,7 +503,7 @@ async fn lost_with_message_id_rewritten() {
         b.claim()
     );
     tokio::time::sleep(s(10)).await;
-    assert_eq!(b.outgoing(on_b).await, "maybe sent");
+    assert_eq!(b.outgoing(on_b).await, "accepted");
     let a = spec.start().await;
     assert!(
         until(s(40), || a.follows()).await.is_some(),
@@ -513,7 +513,7 @@ async fn lost_with_message_id_rewritten() {
     tokio::time::sleep(s(5)).await;
     assert_eq!(
         (a.outgoing(on_a).await, b.outgoing(on_b).await),
-        ("maybe sent".to_owned(), "maybe sent".to_owned())
+        ("accepted".to_owned(), "accepted".to_owned())
     );
     assert_eq!(
         (sends(&a), sends(&b)),
@@ -523,6 +523,104 @@ async fn lost_with_message_id_rewritten() {
         b.provider().calls()
     );
     finish(vec![a, b]).await;
+}
+
+/// "Send again", pressed until the account has a hand free for it.
+async fn send_again(a: &Server, op: i64) -> Result<Answer, Fault> {
+    for _ in 0..400 {
+        match a.command(Command::RetrySend(op)).await {
+            Err(Fault::Full) => tokio::time::sleep(Duration::from_millis(50)).await,
+            said => return said,
+        }
+    }
+    Err(Fault::Full)
+}
+
+/// The copy is there under Gmail's own Message-ID, and can't be read just then: "Send again" sends
+/// nothing, and once it can be read, it was sent.
+async fn sent_again_with_the_copy_there() {
+    const READ: &str = "GET messages/ID";
+    let w = World::new("a1-again").await;
+    w.gmail.seed("again", 2).await;
+    let a = w.server("a", true).await;
+    assert!(until(s(40), || has(a.dir(), "again 1")).await.is_some(), "the first mail");
+    a.provider().lose_answers(SEND, true);
+    a.provider().lose_answers(READ, true);
+    let op = a.send("there all along").await;
+    assert!(a.outgoing_until(op, "unconfirmed", s(90)).await.is_some(), "{}", a.outgoing(op).await);
+    a.provider().lose_answers(SEND, false);
+    let said = send_again(&a, op).await;
+    // (What is sent again waits ten seconds.)
+    tokio::time::sleep(s(13)).await;
+    assert_eq!((a.outgoing(op).await.as_str(), a.provider().count(SEND)), ("unconfirmed", 1), "{said:?}");
+    assert!(!matches!(said, Ok(_) | Err(Fault::Full | Fault::Invalid)), "it did look, and says that it couldn't: {said:?}");
+    a.provider().lose_answers(READ, false);
+    let _said = send_again(&a, op).await;
+    assert!(a.outgoing_until(op, "accepted", s(60)).await.is_some(), "{}", a.outgoing(op).await);
+    assert_eq!(a.provider().count(SEND), 1, "never again");
+    finish(vec![a]).await;
+}
+
+/// A server that follows and sends by its own sign-in looks again for what it sent, though it
+/// doesn't fetch the account's mail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s08b_the_follower_looks_for_what_it_sent_itself() {
+    const READ: &str = "GET messages/ID";
+    let w = World::new("a1-own").await;
+    w.gmail.seed("own", 2).await;
+    let (a, b) = pair(&w, true, 2).await;
+    b.provider().lose_answers(SEND, true);
+    b.provider().lose_answers(READ, true);
+    let op = b.send("sent by the follower").await;
+    assert!(b.outgoing_until(op, "unconfirmed", s(90)).await.is_some(), "{}", b.outgoing(op).await);
+    b.provider().lose_answers(READ, false);
+    assert!(b.follows());
+    assert!(b.outgoing_until(op, "accepted", s(60)).await.is_some(), "it never looked again: {}", b.outgoing(op).await);
+    assert_eq!((a.provider().count(SEND), b.provider().count(SEND)), (0, 1));
+    finish(vec![a, b]).await;
+}
+
+/// The second look reads only what came to Sent since the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s08c_a_second_look_reads_only_what_is_new() {
+    const READ: &str = "GET messages/ID";
+    let w = World::new("a1-cheap").await;
+    w.gmail.seed("cheap", 2).await;
+    let a = w.server("a", true).await;
+    assert!(until(s(40), || has(a.dir(), "cheap 1")).await.is_some(), "the first mail");
+    for n in 0..20 {
+        let raw = format!("From: Alpha <{ME}>\r\nTo: Cy <cy@quietmail.example>\r\nSubject: Before {n}\r\nMessage-ID: <before-{n}@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nHi {n}.\r\n");
+        w.gmail.api(Method::POST, "messages", Some(json!({"raw": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw), "labelIds": ["SENT"]}))).await;
+    }
+    assert!(until(s(40), || has(a.dir(), "Before 19")).await.is_some(), "the sent mail");
+    a.provider().lose_answers(SEND, true);
+    a.provider().lose_answers(READ, true);
+    let op = a.send("not there any more").await;
+    assert!(a.outgoing_until(op, "unconfirmed", s(90)).await.is_some(), "{}", a.outgoing(op).await);
+    // Its copy goes to the trash in another program, so that no look finds it.
+    let sent = w.gmail.api(Method::GET, "messages?labelIds=SENT&maxResults=1", None).await;
+    let copy = sent["messages"][0]["id"].as_str().unwrap().to_owned();
+    w.gmail.api(Method::POST, &format!("messages/{copy}/trash"), None).await;
+    a.provider().lose_answers(READ, false);
+    let mut reads = vec![];
+    // (Not while Gmail still counts as out of reach: the first look is the first that asks it anything.)
+    const LIST: &str = "GET messages";
+    let started = Instant::now();
+    while reads.len() < 2 {
+        assert!(started.elapsed() < s(60), "it never looked: {:?}", a.provider().calls());
+        let before = (a.provider().count(LIST), a.provider().count(READ));
+        let said = a.command(Command::DriveOutgoing(op)).await;
+        if said.is_ok() && a.provider().count(LIST) >= before.0 + 3 {
+            reads.push(a.provider().count(READ) - before.1);
+        }
+        assert_eq!(a.outgoing(op).await, "unconfirmed");
+        tokio::time::sleep(s(1)).await;
+    }
+    eprintln!("suite: two looks among 20 sent mails read {reads:?} of them");
+    assert!(reads[1] <= 2, "read again: {reads:?}");
+    finish(vec![a]).await;
 }
 
 async fn lost_with_message_id_kept() {

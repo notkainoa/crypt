@@ -294,6 +294,7 @@ impl Worker {
                 true,
                 whole,
             )?;
+            self.sure_round(a);
         }
         let copy = self.store.repl_position(a)?;
         let now = submission::now();

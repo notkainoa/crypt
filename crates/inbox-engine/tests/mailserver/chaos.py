@@ -31,18 +31,25 @@ Commands (every answer has "ok"):
                                     nothing says that it changed
   {"do":"swap", "user":u}           the oldest message in INBOX deleted, a new one delivered
   {"do":"folder", "user":u, "make":name} / "drop":name / "validity":name
+                                    / "rename":[old, new]; "make" with "use":["\\Sent"], what it is for
   {"do":"dump", "user":u}           every folder: its UIDVALIDITY and [uid, seen, flagged, Message-ID];
                                     and of the messages made here, those "lost" (no other device
                                     deleted them) and "doubled"
   {"do":"smtp", "reject":line|null} what SMTP answers to every message ("451 4.3.0 Try later")
   {"do":"smtp", "file_as":address}  the next message is taken, filed in Sent from that address,
                                     and the connection goes before the answer
+  {"do":"smtp", "new_id":true, "late":bool}  the next message is taken, its copy in Sent gets a
+                                    Message-ID of the server's own, and the connection goes before
+                                    the answer. "late": the copy only comes with
+                                    {"do":"file", "words":[old, new]}, with other words if some are given.
+                                    "twice": two copies at once, both with the Message-ID it was sent with
   {"do":"hold", "asked":regex, "after":regex, "in":folder, "user":u, "seen":bool}
                                     the answer to the next command like this (its name and words) in
                                     that folder is made now and kept back, on its connection alone,
                                     ("after": only where the command before it there was like this)
                                     until {"do":"let_go"}. "seen": another device has just read
                                     the newest message there, which is the news in that answer
+  {"do":"deny", "asked":regex}      NO to every command like this; null: to none
   {"do":"sent"}                     what SMTP accepted: from, to, Message-ID
   {"do":"stats"}                    connections, commands by name, faults made, and each sign-in
   {"do":"order"}                    the commands since this was last asked, each with its folder
@@ -105,6 +112,10 @@ class Chaos:
         self.list_extra: list[str] = []
         # The next message SMTP takes: filed in Sent under this sender, its answer lost.
         self.file_as: str | None = None
+        # The next one: filed under a Message-ID of the server's own, at once or when told ("late").
+        self.new_id = ""
+        self.late: list[tuple[str, bytes]] = []
+        self.deny: str | None = None
         # One answer kept back, as it was when it was asked for.
         self.hold: tuple[str, str, str] | None = None
         # A folder whose messages can't be read whole.
@@ -144,6 +155,9 @@ class Chaos:
         if name in ("EXAMINE", "SELECT") and args and self._name(args[0]) in self.refuse:
             self.made["refused folder"] += 1
             return f"{tag} NO [NOPERM] Permission denied\r\n".encode()
+        if self.deny is not None and re.search(self.deny, conn.asked):
+            self.made["denied"] += 1
+            return f"{tag} NO [CANNOT] Not this one\r\n".encode()
         if self.unread and getattr(conn, "selected", None) == self.unread and "PEEK[]" in conn.asked.replace(" ", ""):
             self.made["unread"] += 1
             return f"{tag} NO [SERVERBUG] Can't read it\r\n".encode()
@@ -163,6 +177,9 @@ class Chaos:
         if conn.protocol == "smtp":
             if self.file_as and data.startswith(b"250 2.0.0 OK queued"):
                 self._file(conn.server.store)
+                return False
+            if self.new_id and data.startswith(b"250 2.0.0 OK queued"):
+                self._renamed(conn.server.store)
                 return False
             return False if self.hit("smtp_drop_after") else None
         if self.hold is not None and not data.startswith(b"+ ") and conn.selected == self.hold[1] and re.search(self.hold[0], getattr(conn, "asked", "")) and re.search(self.hold[2], getattr(conn, "before", "")):
@@ -190,6 +207,25 @@ class Chaos:
         store.add_message(sent["from"].strip("<>"), "Sent", raw, flags=["\\Seen"])
         self.file_as = None
         self.made["filed as another"] += 1
+
+    def _renamed(self, store: Any) -> None:
+        sent = store.sent_log[-1]
+        to = sent["delivered_to"][0]
+        raw = store.ensure_user(to).folders["INBOX"].messages[-1].raw_bytes(to)
+        if self.new_id != "twice":
+            raw = re.sub(rb"(?im)^Message-ID:.*(\r?\n[ \t].*)*", b"Message-ID: <own-%d@host.example>" % len(store.sent_log), raw, count=1)
+        self.late.append((sent["from"].strip("<>"), raw))
+        for _ in range({"late": 0, "now": 1, "twice": 2}[self.new_id]):
+            self.file(store)
+        self.new_id = ""
+        self.made["filed under another id"] += 1
+
+    def file(self, store: Any, words: Any = None) -> None:
+        for user, raw in self.late:
+            if words:
+                assert words[0].encode() in raw, raw
+                raw = raw.replace(words[0].encode(), words[1].encode())
+            store.add_message(user, "Sent", raw, flags=["\\Seen"])
 
     @staticmethod
     def _name(token: Any) -> str:
@@ -331,9 +367,11 @@ class Driver:
             self._new("INBOX", user)
         elif what == "folder":
             if "make" in c:
-                store.create_folder(user, c["make"])
+                store.create_folder(user, c["make"], tuple(c.get("use", ())))
             elif "drop" in c:
                 store.delete_folder(user, c["drop"])
+            elif "rename" in c:
+                store.rename_folder(user, *c["rename"])
             else:
                 store.set_uidvalidity(user, c["validity"])
         elif what == "dump":
@@ -353,6 +391,11 @@ class Driver:
         elif what == "smtp":
             self.server.fault.smtp_reject = c.get("reject")
             self.chaos.file_as = c.get("file_as")
+            self.chaos.new_id = "twice" if c.get("twice") else "" if not c.get("new_id") else "late" if c.get("late") else "now"
+        elif what == "deny":
+            self.chaos.deny = c.get("asked")
+        elif what == "file":
+            self.chaos.file(store, c.get("words"))
         elif what == "unread":
             self.chaos.unread = c.get("in")
         elif what == "hold":

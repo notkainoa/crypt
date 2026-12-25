@@ -9,6 +9,7 @@ mod gmail;
 pub use mime::calendar_parts;
 pub mod secrets;
 pub mod smtp;
+pub mod same;
 mod wire;
 pub use wire::{SIGN_IN_CUT, SIGN_IN_SILENT, tls_problem};
 tokio::task_local! { pub static INVENTORY_READ: Option<std::sync::Arc<dyn s::download::Download>>; }
@@ -2026,6 +2027,45 @@ impl s::Source for Imap {
                     || (self.test && (id.eq_ignore_ascii_case(&self.host) || id.eq_ignore_ascii_case("localhost")))
             };
             Ok(s::domain::one_click_signed(&pick("DKIM-Signature"), &mime::results_of(self.authserv.as_deref(), &fields), trusted))
+        })
+    }
+    fn sent_at<'a>(&'a self, date: i64, sent: &'a str, near: bool) -> s::Call<'a, Vec<String>> {
+        Box::pin(async move {
+            let f = self.folders.get(sent).ok_or(Error::Gone)?;
+            // (It searches by the day: there is no nearer.)
+            if near {
+                return Ok(vec![]);
+            }
+            let mut st = self.state.lock().await;
+            let (g, _) = st.wire.examine(&f.name).await?;
+            // It came there when it was sent, a day's room each way for the server's clock and the zone.
+            // An old one isn't lost behind all that was sent since. And the newest: one filed later.
+            let (since, before) = (imap_day(date * 1000), imap_day((date + 3 * 86_400) * 1000));
+            let mut uids = st.wire.search_uids(&format!("UID SEARCH SINCE {since} BEFORE {before}")).await?;
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            uids.truncate(500);
+            let mut newest = st.wire.search_uids(&format!("UID SEARCH SINCE {before}")).await?;
+            newest.sort_unstable_by(|a, b| b.cmp(a));
+            uids.extend(newest.into_iter().take(100));
+            let mut hits = vec![];
+            // (Some servers refuse a long line.)
+            for some in uids.chunks(100) {
+                let set = some.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                for d in st.wire.query(&format!("UID FETCH {set} (UID BODY.PEEK[HEADER.FIELDS (DATE)])")).await?.data {
+                    let Data::Fetch { items, .. } = d else { continue };
+                    let uid = items.as_ref().iter().find_map(|i| if let Item::Uid(n) = i { Some(n.get()) } else { None });
+                    let said = items.as_ref().iter().find_map(|i| if let Item::BodyExt { data, .. } = i { data.0.as_ref().and_then(|b| same::date_of(b.as_ref())) } else { None });
+                    if said == Some(date) {
+                        hits.extend(uid);
+                    }
+                }
+            }
+            hits.sort_unstable_by(|a, b| b.cmp(a));
+            let mut out = vec![];
+            for uid in hits {
+                out.push(self.copy_identity(&mut st.wire, sent, g, uid).await?.entry);
+            }
+            Ok(out)
         })
     }
     fn sent_elsewhere<'a>(&'a self, entries: &'a [String], mids: &'a [String], looks: &'a [s::SentLook], sent: &'a str) -> s::Call<'a, Option<(String, bool)>> {

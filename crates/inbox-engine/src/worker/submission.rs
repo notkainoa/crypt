@@ -456,6 +456,19 @@ impl Worker {
         }));
         Ok(())
     }
+    /// Its copy in Sent was found: it went.
+    pub(super) fn keep_located(&mut self, a: &str, st: &Outgoing, h: s::FoundMail) -> Result<()> {
+        let sent = self.store.sent_box(a)?;
+        if st.state != "accepted" {
+            self.store.accepted(st.id, Some(&h.entry), &h.thread, &sent, "confirmed", now())?;
+        }
+        self.store.ingest_target(a, h.changes)?;
+        if st.filing == "deciding" {
+            self.store.learned_filing(st.id, SentFiling::Provider)?;
+        }
+        self.store.filing_state(st.id, "confirmed")?;
+        Ok(())
+    }
     pub(super) fn finish_delivery(
         &mut self,
         a: &str,
@@ -492,6 +505,7 @@ impl Worker {
                         self.draft_touched(&self.store.draft(&kept)?);
                     }
                 }
+                Delivery::MaybeSentElsewhere(_) if st.state == "accepted" => {}
                 Delivery::MaybeSentElsewhere(entry) => self.store.refuse_maybe_sent(op, entry.as_deref())?,
                 // Back to waiting; the round fails with why, so the account's backoff (and a
                 // returning network path) decides when it goes again.
@@ -500,36 +514,24 @@ impl Worker {
                     self.changed(vec![a.into()], vec![], true, true, true, true)?;
                     return Err(f);
                 }
-                Delivery::Uncertain => self.store.send_state(op, "uncertain")?,
+                Delivery::Uncertain => self.store.doubt(op, "uncertain")?,
                 Delivery::Canceled => {
                     self.store.cancel_submitting(op)?;
                 }
                 Delivery::Located(hit) => {
                     if let Some(h) = hit {
-                        let sent = self.store.sent_box(a)?;
-                        if st.state != "accepted" {
-                            self.store.accepted(
-                                op,
-                                Some(&h.entry),
-                                &h.thread,
-                                &sent,
-                                "confirmed",
-                                now(),
-                            )?
-                        }
-                        self.store.ingest_target(a, h.changes)?;
-                        if st.filing == "deciding" {
-                            self.store.learned_filing(op, SentFiling::Provider)?;
-                        }
-                        self.store.filing_state(op, "confirmed")?;
+                        self.keep_located(a, &st, h)?;
                     } else if st.state == "accepted" {
-                        self.store.filing_state(op, "unconfirmed")?
+                        // (Found by another look meanwhile: what was proven isn't taken back.)
+                        if st.filing != "confirmed" {
+                            self.store.filing_state(op, "unconfirmed")?
+                        }
                     } else if retry {
                         self.store.rehold(op, now())?
                     } else {
                         // Some of it may have left, and not found isn't proof it didn't arrive
                         // (Gmail can keep it under a Message-ID of its own): the person decides.
-                        self.store.send_state(op, "unconfirmed")?
+                        self.store.doubt(op, "unconfirmed")?
                     }
                 }
                 Delivery::Filed(state) => {
@@ -544,6 +546,7 @@ impl Worker {
             crate::log::ok_or_note("store: collect_blobs failed", self.store.collect_blobs(&self.dir));
             Ok(())
         })();
+        self.sure_open();
         let Some(w) = self.accounts.get_mut(a) else { crate::log::note("account removed while its job ran", "finish"); return; };
         w.job = None;
         w.writing = false;
@@ -623,7 +626,7 @@ fn undelivered(e: s::SourceError, begun: bool) -> Delivery {
         _ => Delivery::Uncertain,
     }
 }
-fn matched_author(found: &s::FoundMail, from: &str, to: Option<&str>) -> bool {
+pub(super) fn matched_author(found: &s::FoundMail, from: &str, to: Option<&str>) -> bool {
     found.changes.iter().any(|ch|matches!(ch,s::Change::Entry(e) if e.key==found.entry && e.author.endpoint.as_deref().is_some_and(|v|v.eq_ignore_ascii_case(from)) && to.is_none_or(|addr|e.to.iter().any(|p|p.endpoint.as_deref().is_some_and(|v|v.eq_ignore_ascii_case(addr))))))
 }
 #[allow(clippy::too_many_arguments)]
@@ -640,6 +643,19 @@ async fn deliver(
     look: Option<s::SentLook>,
     sendoff: &Sendoff,
 ) -> Result<Delivery> {
+    // "Send again" found nothing ten seconds ago, and its copy may have come since: once more, right
+    // before it goes. Where that can't be told the question is back; with no connection it waits.
+    if p.status.state == "held" && copies.again {
+        let (src, _, _) = remote.clone().open_source(&dir, false).await?;
+        match in_sent(&*src, &p, look.clone(), sent, Some(copies.had_sent)).await {
+            Ok(Delivery::Located(None)) => {}
+            Err(f) if !super::sure::for_all(&f) => {
+                crate::log::note("the look right before Send again failed", f);
+                return Ok(Delivery::Located(None));
+            }
+            found => return found,
+        }
+    }
     // Round 11: never twice. A draft that has (or had) a copy on the account is checked right
     // before every first transmission (held: also after a cut attempt found nothing of ours in
     // Sent and put it back to held): if every copy is gone and a sent message carries its
@@ -794,24 +810,60 @@ async fn deliver(
         }));
     }
     let (src, _, _) = remote.open_source(&dir, false).await?;
-    // Not found is said, never waited for: the person decides (Located(None)). So is an account
-    // with no Sent folder, or one deleted since.
+    let again = (p.status.state == "unconfirmed").then_some(copies.had_sent);
+    in_sent(&*src, &p, look, sent, again).await
+}
+/// Whether a message is in Sent. Not found is said, never waited for: the person decides
+/// (Located(None)). So is an account with no Sent folder, or one deleted since.
+///
+/// `again`: what isn't found is sent once more. A look that failed has found nothing out then: an
+/// error, and nothing is sent. Neither has one that didn't find the folder, which may never come
+/// back: the person is asked. Only an account that had no Sent folder when it was sent
+/// (Some(false)) has nothing to look in.
+async fn in_sent(src: &dyn Source, p: &Payload, look: Option<s::SentLook>, sent: &str, again: Option<bool>) -> Result<Delivery> {
+    let folderless = sent.is_empty() && again != Some(true);
+    let again = again.is_some();
+    let mut twice = false;
     let hit = match src.find_mail(&p.status.mid, sent).await {
-        Err(s::SourceError::Gone) => None,
+        Err(s::SourceError::Gone) if !again || folderless => None,
+        Err(s::SourceError::Gone) => return Ok(Delivery::MaybeSentElsewhere(None)),
+        // More than one has its Message-ID. The very same message among them is it.
+        Err(s::SourceError::Uncertain) => {
+            twice = true;
+            None
+        }
         // The Message-ID is made for each send, so a copy that carries it went, whoever the server
         // says it is from (some write their own): never offered to be sent again.
         Ok(Some(h)) if !matched_author(&h, &p.from, None) => return Ok(Delivery::MaybeSentElsewhere(Some(h.entry))),
         hit => hit?,
     };
-    // Not under its Message-ID, which Gmail can replace with its own: a sent message that looks
-    // the same may be it, so the person decides, and is never told it isn't in Sent. This look
-    // is extra: when it fails, the message is unconfirmed as before, never stuck behind it.
+    // Not under its Message-ID, which Gmail can replace with its own: the very same message there is it.
+    // (Another look, when this one fails: see sure.rs.)
+    let hit = match hit {
+        None if p.status.state != "accepted" => match super::sure::surely_sent(src, &p.raw, sent).await {
+            Err(s::SourceError::Gone) if folderless => None,
+            Err(s::SourceError::Gone) if again => return Ok(Delivery::MaybeSentElsewhere(None)),
+            Err(e) if again => return Err(e.into()),
+            Err(e) => {
+                crate::log::note("looking for the very message in Sent failed", format!("{e:?}"));
+                None
+            }
+            Ok(hit) => hit,
+        },
+        hit => hit,
+    };
+    if hit.is_none() && twice && p.status.state != "accepted" {
+        return Ok(Delivery::MaybeSentElsewhere(None));
+    }
+    // One that only looks like it may be it, so the person decides, and is never told it isn't in Sent.
+    // This look is extra: when it fails, the message is unconfirmed as before, never stuck behind it.
     if hit.is_none()
         && let Some(look) = look
     {
         match src.sent_elsewhere(&[], &[], &[look], sent).await {
             Ok(Some((entry, _))) => return Ok(Delivery::MaybeSentElsewhere(Some(entry))),
             Ok(None) => {}
+            Err(e) if again => return Err(e.into()),
             Err(e) => crate::log::note("looking for a sent look-alike failed", format!("{e:?}")),
         }
     }
