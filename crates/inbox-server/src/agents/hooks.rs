@@ -50,6 +50,8 @@ const EACH_LOOP: usize = 10;
 const AT_ONCE: usize = 4;
 /// How often the feeds and the file are looked at.
 const EVERY: Duration = Duration::from_secs(3);
+/// How many of the newest arrivals a new hook's first look goes through for those since the last.
+const NEWEST: i64 = 500;
 /// The longest one hook's command or POST may take.
 const LIMIT: Duration = Duration::from_secs(15);
 /// How long after a try that provably didn't arrive the next one waits, by try: 30 s, 2 min,
@@ -229,7 +231,7 @@ impl State {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Log {
     /// The arrivals feed's seq read up to; None while no hook waits for new mail, so mail from
-    /// before a hook was written never fires it.
+    /// before a hook was written never fires it. Kept while hooks.json can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<i64>,
     /// The event feed's cursor read up to, for sends; None while no hook waits for one, so a
@@ -862,14 +864,16 @@ impl Logs {
     }
 
     /// What this look asks the arrivals feed: nothing while no hook that can run waits for new
-    /// mail. The feed's place is forgotten then, so a hook written later starts from then.
-    fn look(&self, hooks: &[Hook]) -> Look {
+    /// mail. The feed's place is forgotten then, so a hook written later starts from then. Not while
+    /// hooks.json can't be read (`broken`): its hooks go on from their place once it's put right.
+    fn look(&self, hooks: &[Hook], broken: bool) -> Look {
         let wanted = hooks.iter().any(|hook| !hook.off && hook.on.contains(&EventKind::Arrived));
         let mut log = self.lock();
         match (wanted, log.after) {
             (true, None) => Look::Begin,
             (true, Some(_)) => Look::Arrivals,
             (false, None) => Look::Nothing,
+            (false, Some(_)) if broken => Look::Nothing,
             (false, Some(_)) => {
                 log.after = None;
                 self.save(&log);
@@ -929,6 +933,9 @@ struct Session {
     allow_urls: Vec<String>,
     /// Why no hook can run, as hooks.json was last read.
     problem: Option<String>,
+    /// When the last look that asked the arrivals feed nothing began: a hook written since is set
+    /// off by mail from then on. None before the first.
+    looked: Option<i64>,
     /// The runs under way.
     running: Vec<JoinHandle<()>>,
 }
@@ -947,7 +954,7 @@ impl Session {
         let logs = agents.hooks.logs.clone();
         logs.interrupted(&loaded.hooks, now());
         served.hub.want_signals(wants_signals(&loaded.hooks));
-        Session { served, agents, profile, logs, seen, hooks: loaded.hooks, allow_urls: loaded.allow_urls, problem: loaded.problem, running: Vec::new() }
+        Session { served, agents, profile, logs, seen, hooks: loaded.hooks, allow_urls: loaded.allow_urls, problem: loaded.problem, looked: None, running: Vec::new() }
     }
 
     /// The hooks that can run and wait for this event.
@@ -957,10 +964,11 @@ impl Session {
 
     /// One look: the file if it changed, what arrived and was sent, and what is due to try again.
     async fn tick(&mut self) {
+        let began = now();
         self.running.retain(|handle| !handle.is_finished());
         self.reread();
-        match self.logs.look(&self.hooks) {
-            Look::Nothing => {}
+        match self.logs.look(&self.hooks, self.problem.is_some()) {
+            Look::Nothing => self.looked = Some(began),
             Look::Begin => self.begin().await,
             Look::Arrivals => self.arrivals().await,
         }
@@ -982,15 +990,22 @@ impl Session {
         self.served.hub.want_signals(wants_signals(&self.hooks));
     }
 
-    /// The first look with a hook that waits for new mail: what came before it doesn't fire, only
-    /// what comes after.
+    /// The first look with a hook that waits for new mail: the hook was written since the look
+    /// before, so what came since then fires, and nothing older. After a start, only what comes next.
     async fn begin(&mut self) {
-        let last = match ask(&self.served, Command::NewMail { after: 0, limit: 1, for_notification: false }).await {
+        let mut place = match ask(&self.served, Command::NewMail { after: 0, limit: 1, for_notification: false }).await {
             Ok(Answer::Arrivals(page)) => page.last,
             Ok(_) | Err(_) => return,
         };
+        if let Some(looked) = self.looked {
+            let newest = Command::NewMail { after: place.saturating_sub(NEWEST).max(0), limit: 500, for_notification: false };
+            match ask(&self.served, newest).await {
+                Ok(Answer::Arrivals(page)) => place = page.items.iter().find(|arrival| arrival.arrived_ms >= looked).map_or(page.last, |arrival| arrival.seq - 1),
+                Ok(_) | Err(_) => return,
+            }
+        }
         let mut log = self.logs.lock();
-        log.after = Some(last);
+        log.after = Some(place);
         self.logs.save(&log);
     }
 
@@ -1769,7 +1784,7 @@ mod tests {
         /// One look, as tick takes it: what it asks, then the place moved and the firings added.
         fn look(&mut self, hooks: &[Hook]) {
             let after = self.logs.lock().after;
-            let look = self.logs.look(hooks);
+            let look = self.logs.look(hooks, false);
             if look == Look::Nothing {
                 return;
             }
@@ -1867,5 +1882,220 @@ mod tests {
         looking.look(&hook);
         assert_eq!(looking.fired(), ["m4", "m10"]);
         Ok(())
+    }
+
+    /// The loop's own looks (Session::tick) with a real engine and made-up mail.
+    #[cfg(feature = "lab")]
+    mod session {
+        use inbox_source::{Actor, Change, ChangePage, Collection, Conversation, Discovery, Entry, Filing, PageEnd, Role};
+
+        use super::*;
+        use crate::mesh::reach::{Lab, Place};
+
+        const ACCOUNT: &str = "made-up";
+        const LETTERS: usize = 12;
+
+        struct World {
+            profile: PathBuf,
+            session: Session,
+            db: rusqlite::Connection,
+        }
+
+        /// A profile with letters that were there before: none is new mail yet.
+        fn seed(profile: &Path) {
+            let mut store = inbox_store::Store::create(profile, None, true).expect("a mailbox");
+            store.init_credentials().expect("credentials");
+            store.init_google().expect("google");
+            store.init_outbox().expect("outbox");
+            store.init_submissions().expect("submissions");
+            store.init_attachments().expect("attachments");
+            store.init_search().expect("search");
+            store.init_local_journal().expect("journal");
+            store.enable_projection(0).expect("lists");
+            let inbox = || Collection { key: format!("{ACCOUNT}:INBOX"), name: "Inbox".into(), role: Role::Inbox };
+            store
+                .register(&Discovery {
+                    account: ACCOUNT.into(),
+                    name: "Made-up".into(),
+                    source_kind: "synthetic".into(),
+                    identity: Actor { name: "Bea".into(), endpoint: Some("bea@home.test".into()) },
+                    mark_hue: 200.0,
+                    filing: Filing::Folders,
+                    capabilities: vec![],
+                    stream: "seed".into(),
+                    collections: vec![inbox()],
+                    label_colors: vec![],
+                })
+                .expect("an account");
+            let mut changes = vec![Change::Collection(inbox())];
+            for n in 0..LETTERS {
+                changes.push(Change::Conversation(Conversation { key: format!("c{n}"), title: format!("Letter {n}"), last_ms: now(), category: "People".into(), team: false }));
+                changes.push(Change::Entry(Entry {
+                    size_estimate: None,
+                    key: format!("m{n}"),
+                    conversation: format!("c{n}"),
+                    author: Actor { name: "Mara".into(), endpoint: Some("mara@friends.test".into()) },
+                    to: vec![Actor { name: "Bea".into(), endpoint: Some("bea@home.test".into()) }],
+                    cc: vec![],
+                    date_ms: now(),
+                    preview: "The beans are up.".into(),
+                    unread: true,
+                    starred: false,
+                    collections: vec![format!("{ACCOUNT}:INBOX")],
+                    parts: vec![],
+                    quoted: None,
+                    invite: None,
+                }));
+            }
+            store.ingest(ACCOUNT, "seed", ChangePage { changes, end: PageEnd::Complete("1".into()) }).expect("the letters");
+        }
+
+        /// The service as `service::start` makes it, on loopback and without a listener.
+        async fn served(profile: &Path) -> Arc<Served> {
+            let handle = tokio::runtime::Handle::current();
+            let place = Place::Lab(Lab { machine: "lab".into(), name: "Lab".into(), ..Lab::default() });
+            let mesh = crate::mesh::Core::open(profile, "lab", false, place, handle.clone()).await;
+            let mut options = inbox_engine::Options::new(profile);
+            options.fixture = true;
+            options.demo = false;
+            options.automatic_sync = false;
+            options.prefetch = false;
+            let hub = crate::hub::Hub::start(options, handle.clone()).expect("the engine");
+            let auth = Arc::new(crate::auth::Auth::open(profile).expect("the password file"));
+            let remote = crate::tunnel::Remote::new(handle, 1, profile.to_owned());
+            let guard = Arc::new(crate::guard::Guard::new(auth.clone(), "secret".to_owned(), 1, remote.status()).expect("the guard"));
+            let served = Arc::new(Served {
+                hub,
+                auth,
+                pairing: crate::pairing::Pairing::new(),
+                remote,
+                guard,
+                mesh,
+                streams: Arc::default(),
+                site: crate::web::Site::find(),
+                images: None,
+                port: 1,
+                version: "lab".to_owned(),
+                stop: tokio::sync::watch::channel(false).0,
+            });
+            for _ in 0..600 {
+                if matches!(ask(&served, Command::Directory).await, Ok(Answer::Directory(_))) {
+                    return served;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the engine didn't start");
+        }
+
+        impl World {
+            async fn new(name: &str) -> World {
+                let profile = std::env::temp_dir().join(format!("aplos-hooks-session-{name}-{}-{}", std::process::id(), now()));
+                seed(&profile);
+                let served = served(&profile).await;
+                let agents = Arc::new(Agents {
+                    profile: profile.clone(),
+                    clients: crate::agents::clients::Clients::open(&profile),
+                    sessions: crate::agents::mcp::Sessions::default(),
+                    desktop: crate::agents::native_controls::Desktop::default(),
+                    preferences: crate::agents::desktop_preferences::Preferences::open(&profile),
+                    owned: crate::agents::scope::Owned::default(),
+                    hooks: Shared::open(&profile),
+                });
+                let db = rusqlite::Connection::open(profile.join("inbox.sqlite")).expect("the mailbox");
+                db.busy_timeout(Duration::from_secs(10)).expect("a wait");
+                World { session: Session::open(served, agents), profile, db }
+            }
+
+            /// The letter comes now. Times count in milliseconds: what is next is later than it.
+            async fn comes(&self, n: usize) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.db.execute("INSERT INTO arrival(a,entry,conversation,at_ms) VALUES(?1,'m'||?2,'c'||?2,?3)", rusqlite::params![ACCOUNT, n, now()]).expect("an arrival");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            /// hooks.json as an editor saves it.
+            async fn write(&self, text: &str) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                std::fs::write(self.profile.join(FILE), text).expect("hooks.json");
+            }
+
+            async fn looks(&mut self, many: usize) {
+                for _ in 0..many {
+                    self.session.tick().await;
+                }
+            }
+
+            fn fired(&self) -> Vec<String> {
+                self.session.logs.lock().firings.iter().map(|firing| firing.key().to_owned()).collect()
+            }
+
+            async fn end(self) {
+                self.session.served.hub.stop(Duration::from_secs(10)).await;
+                let World { profile, session, db } = self;
+                drop((session, db));
+                let _gone = std::fs::remove_dir_all(profile);
+            }
+        }
+
+        fn file(event: &str, off: bool) -> String {
+            json!({"hooks": [{"name": "h", "on": [event], "off": off, "run": {"command": [test_cmd(), "/C", "exit"]}}]}).to_string()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn mail_that_comes_while_the_file_is_broken_fires_once_it_is_put_right() {
+            let mut world = World::new("broken").await;
+            world.comes(0).await;
+            world.write(&file("mail.arrived", false)).await;
+            world.looks(2).await;
+            assert!(world.fired().is_empty(), "from before the first look of all");
+            world.comes(1).await;
+            world.looks(2).await;
+            assert_eq!(world.fired(), ["m1"]);
+
+            // Just before the typo is seen, while it's there, and just before it's seen put right.
+            world.comes(2).await;
+            world.write(r#"{"hooks": [{"name": "h", "#).await;
+            world.looks(1).await;
+            assert!(world.session.problem.is_some());
+            world.comes(3).await;
+            world.looks(3).await;
+            assert_eq!(world.fired(), ["m1"], "nothing runs until it's put right");
+            world.comes(4).await;
+            world.write(&file("mail.arrived", false)).await;
+            world.looks(3).await;
+            assert_eq!(world.fired(), ["m1", "m2", "m3", "m4"], "each once");
+
+            // A mistake is put right by taking the hook out: its place goes too.
+            world.write("{").await;
+            world.looks(1).await;
+            world.comes(5).await;
+            world.write(r#"{"hooks": []}"#).await;
+            world.looks(2).await;
+            assert_eq!(world.session.logs.lock().after, None);
+            world.end().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn mail_right_after_a_hook_is_written_or_switched_on_fires_it() {
+            let mut world = World::new("since").await;
+            let mut expected = Vec::new();
+            for (at, before) in [r#"{"hooks": []}"#.to_owned(), file("mail.arrived", true), file("mail.sent", false), "{".to_owned()].into_iter().enumerate() {
+                // No place kept from the round before.
+                world.write(r#"{"hooks": []}"#).await;
+                world.looks(1).await;
+                world.write(&before).await;
+                world.looks(1).await;
+                world.comes(2 * at).await;
+                world.looks(1).await;
+                assert_eq!(world.fired(), expected, "{before}: nothing waited for it");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                world.write(&file("mail.arrived", false)).await;
+                world.comes(2 * at + 1).await;
+                world.looks(3).await;
+                expected.push(format!("m{}", 2 * at + 1));
+                assert_eq!(world.fired(), expected, "after {before}");
+            }
+            world.end().await;
+        }
     }
 }
