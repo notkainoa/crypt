@@ -305,6 +305,7 @@ mod tests {
             (provider(source_imap::SIGN_IN_CUT), false, Fault::Offline),
             (provider(source_imap::SIGN_IN_SILENT), false, silent),
             (s::SourceError::Authorization, false, Fault::AuthRequired),
+            (source_gmail::microsoft::reason("temporarily_unavailable", ""), false, Fault::from(provider("temporarily_unavailable"))),
             (provider("imapUnavailable"), false, Fault::from(provider("imapUnavailable"))),
         ] {
             let fault = Fault::from(error);
