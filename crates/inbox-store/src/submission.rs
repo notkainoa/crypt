@@ -1424,7 +1424,7 @@ mod tests {
                 &[
                     "SEARCH entry_tally USING PRIMARY KEY (a=?)",
                     "SEARCH e USING COVERING INDEX sqlite_autoindex_entries_1 (a=? AND id>? AND id<?)",
-                    "SEARCH u USING INTEGER PRIMARY KEY (rowid=?)",
+                    "SEARCH u EXISTS USING INTEGER PRIMARY KEY (rowid=?)",
                 ][..],
             ),
             (
