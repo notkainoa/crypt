@@ -1459,6 +1459,7 @@ mod tests {
             mailboxes: vec!["INBOX".to_owned()],
             fresh: false,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,

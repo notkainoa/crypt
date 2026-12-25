@@ -661,6 +661,7 @@ impl App {
         self.composer.revision += 1;
         self.mail.ai.ask(AiReq::ComposeFromNotes {
             thread_key,
+            account: Some(d.account.clone()),
             notes,
             tone,
             subject,

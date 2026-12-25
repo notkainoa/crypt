@@ -229,7 +229,7 @@ A profile from a newer build is refused before the engine starts: "profile is fr
 | `new-mail [--after N]` | arrivals and last (test mail only) |
 | `mail outgoing OP [--sync-first]` | waiting reason and time to the next try |
 | `mail draft-show ID --recipients` | To, Cc, Bcc addresses (test mail only) |
-| `senders` | Cleanup's groups (account, sender, conversations, unread, whether one can be unsubscribed from), then `groups= ms=` |
+| `senders` | Cleanup's groups (account, sender, conversations, unread, whether one can be unsubscribed from), then `groups= ms=`; mail that needs the person and mail with a day still to come are left out |
 | `screener on\|off` | the screener: on holds a first-time sender's mail to Important out of the inbox from now on; off puts back all it holds |
 | `screened` | the senders the screener holds, then `screener= senders=` |
 | `sender ACCOUNT ADDRESS keep\|yes\|no\|none` | the person's choice about a sender (Cleanup's keep, the screener's yes and no) |
@@ -411,7 +411,7 @@ For Ryan, after round 9's adoption left items in the keychain (quit Crypt first)
 | `parse-check FILE` | Kinds now include every Gmail answer the engine reads (getProfile, labels.list, labels.create, messages.list, messages.get, messages.get.raw, messages.attachments.get, messages.send, threads.get, history.list, drafts.create, settings.sendAs.list). |
 | `delivery-check A [B] --cleanup` | Every check's test messages to Trash; exits non-zero when it left something. |
 | `mail send-anyway OP` | Send a message refused as MaybeSentElsewhere. |
-| `mail invitation A MESSAGE`, `mail invitation-answer A MESSAGE UID accepted\|tentative\|declined` | Read and answer an invitation. |
+| `mail invitation A MESSAGE`, `mail invitation-answer A MESSAGE UID accepted\|tentative\|declined [INSTANCE]` | Read and answer an invitation. A series and its moved dates can share a UID in one message: INSTANCE, as `invitation` prints it, says which. |
 | `mail default-from A ADDRESS\|--clear` | The address new mail starts from. |
 | `mail policy A [--archive BOX] [--trash BOX]` | Writes on for an IMAP or Microsoft account. |
 | `account add microsoft --name N [--app ID [--tenant T]] [--paste]` | A Microsoft account (without --app: the built-in registration). |
@@ -463,12 +463,12 @@ Reading and organizing need no additional grant. A desktop, view or account chan
 | Group | Commands (see `inboxctl help GROUP` for arguments) |
 |---|---|
 | Mail | `list_mailboxes`, `list_conversations`, `search_mail`, `read_conversation`, `new_mail`, `update_conversations`, `undo`, `write_draft`, `send_email`, `reply`, `forward`, `send_draft`, `undo_send`, `snooze_conversation`, `list_snoozes`, `unsnooze_conversation`, `list_drafts`, `read_draft`, `discard_draft`, `send_later`, `reschedule_send`, `list_attachments`, `attach_bytes`, `attach_file`, `save_attachments`, `remove_attachment`, `unsubscribe`, `create_label`, `rename_label`, `delete_label`, `label_impact`, `undo_label`, `list_quiet`, `mute_conversation`, `set_follow_up`, `cancel_follow_up`, `list_follow_ups`, `set_screener`, `list_screened`, `choose_sender`, `list_outgoing`, `cancel_scheduled_send`, `browse_files`, `read_attachment` |
-| General | `status`, `get_notify`, `set_notify`, `get_badge`, `set_badge`, `get_keep_running`, `set_keep_running`, `get_spellcheck`, `set_spellcheck`, `get_system_settings`, `set_open_at_login`, `request_default_mail_app`, `feedback_draft`, `issue_url` |
+| General | `status`, `get_notify`, `set_notify`, `get_badge`, `set_badge`, `get_keep_running`, `set_keep_running`, `get_spellcheck`, `set_spellcheck`, `get_quiet_hours`, `set_quiet_hours`, `get_system_settings`, `set_open_at_login`, `request_default_mail_app`, `feedback_draft`, `issue_url` |
 | Advanced | `run_command`, `service` |
 | Accounts | `add_account`, `sign_in_status`, `list_accounts`, `account_state`, `set_account_role`, `rename_account`, `remove_account`, `sync_account`, `allow_account_writes`, `set_imap_password`, `add_imap_account`, `sign_in_again`, `list_sign_in_clients`, `move_google_account`, `set_imap_identity` |
 | Agents | `list_hooks`, `set_hooks`, `upsert_hook`, `remove_hook`, `test_hook`, `hook_runs`, `get_agent_scope`, `set_agent_scope`, `list_actions`, `set_actions`, `list_agents` |
 | Appearance | `get_appearance`, `set_appearance`, `get_theme`, `set_theme`, `list_themes`, `install_theme`, `get_accent`, `set_accent`, `get_text_size`, `set_text_size`, `reset_appearance` |
-| Inbox | `get_done_after_copy`, `set_done_after_copy`, `get_morning_brief`, `set_morning_brief` |
+| Inbox | `get_done_after_copy`, `set_done_after_copy`, `get_fold_senders`, `set_fold_senders`, `get_morning_brief`, `set_morning_brief` |
 | Views | `get_reader`, `set_reader`, `get_open_motion`, `set_open_motion`, `get_view_layout`, `set_view_layout`, `get_split_width`, `set_split_width`, `get_contact_pictures`, `set_contact_pictures`, `get_gravatar`, `set_gravatar`, `get_density`, `set_density`, `get_bundles`, `set_bundles`, `get_splits`, `set_splits`, `get_tab`, `set_tab`, `get_nav_hidden`, `set_nav_hidden`, `current_mailbox`, `open_mailbox`, `list_views`, `get_pinned_labels`, `set_pinned_labels`, `open_split` |
 | Addresses you send from | `get_signatures`, `set_signatures` |
 | Snippets | `get_snippets`, `set_snippets` |

@@ -113,6 +113,11 @@ impl Facts {
         Facts { summary: title.to_owned(), location: location.to_owned(), start: Some(at(start)), end: Some(at(end)), ..Facts::default() }
     }
 
+    /// Which date of a series it is, "" for the event itself, as `InvitationFacts.instance` says it.
+    pub fn instance(&self) -> String {
+        self.recurrence_id.as_ref().map(|w| w.utc_ms.to_string()).unwrap_or_default()
+    }
+
     /// Whether the facts are the engine's whole reading (a kind), so the block says what the
     /// invitation's own page says and that page can fold away.
     pub fn whole(&self) -> bool {

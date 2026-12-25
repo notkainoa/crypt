@@ -3,6 +3,7 @@
 //! the owner's local bridge configuration. Reading and organizing are open to every client, known or
 //! not; sending and the setup only to one the person allowed.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,6 +18,8 @@ const FILE: &str = "agent-clients.json";
 const TMP: &str = "agent-clients.json.tmp";
 /// The most clients kept: a new one past these drops the least recently seen.
 const CLIENTS: usize = 32;
+/// The most clients without a limit whose going is remembered; one with a limit always is.
+const GONE: usize = 256;
 /// The longest an id or a name may be.
 const LEN: usize = 40;
 /// seen_ms is written at most this often.
@@ -47,6 +50,10 @@ pub struct Client {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ClientsFile {
     clients: Vec<Client>,
+    /// What of the mail each client that is no longer listed could see: its row comes back with that,
+    /// and its hooks hear no more. Without it, a limit was gone with its row, and nothing said so.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    gone: BTreeMap<String, Scope>,
 }
 
 pub struct Clients {
@@ -56,16 +63,29 @@ pub struct Clients {
 
 struct State {
     rows: Vec<Client>,
+    gone: BTreeMap<String, Scope>,
     /// When the rows were last saved, or last tried: seen_ms is written at most a minute apart.
     saved_at: Option<Instant>,
+}
+
+impl State {
+    /// Takes a row off the list; what it could see is kept.
+    fn drop_row(&mut self, at: usize) {
+        let row = self.rows.remove(at);
+        self.gone.insert(row.id, row.scope);
+        while self.gone.values().filter(|scope| scope.is_open()).count() > GONE {
+            let Some(id) = self.gone.iter().find(|(_, scope)| scope.is_open()).map(|(id, _)| id.clone()) else { break };
+            self.gone.remove(&id);
+        }
+    }
 }
 
 impl Clients {
     /// The profile's list; empty when there is none or it can't be read.
     pub fn open(profile: &Path) -> Clients {
         let path = profile.join(FILE);
-        let rows = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<ClientsFile>(&bytes).ok()).map_or_else(Vec::new, |file| file.clients);
-        Clients { path, state: Mutex::new(State { rows, saved_at: None }) }
+        let (rows, gone) = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<ClientsFile>(&bytes).ok()).map_or_else(Default::default, |file| (file.clients, file.gone));
+        Clients { path, state: Mutex::new(State { rows, gone, saved_at: None }) }
     }
 
     /// A client connected (or asked something): its row, made on its first time.
@@ -86,9 +106,11 @@ impl Clients {
                 // A full list makes room: the least recently seen goes.
                 while state.rows.len() >= CLIENTS {
                     let Some((at, _)) = state.rows.iter().enumerate().min_by_key(|(_, c)| c.seen_ms) else { break };
-                    state.rows.remove(at);
+                    state.drop_row(at);
                 }
-                let row = Client { id, name, send: false, manage: false, scope: Scope::default(), first_ms: now, seen_ms: now };
+                // One that was here before has the limits it had.
+                let scope = state.gone.remove(&id).unwrap_or_default();
+                let row = Client { id, name, send: false, manage: false, scope, first_ms: now, seen_ms: now };
                 state.rows.push(row.clone());
                 row
             }
@@ -97,9 +119,15 @@ impl Clients {
         if here.is_none() || state.saved_at.is_none_or(|at| at.elapsed() >= SAVED_EVERY) {
             state.saved_at = Some(Instant::now());
             // Best effort: the client is known here whether or not this could be written.
-            let _ignored = self.save(&state.rows);
+            let _ignored = self.save(&state);
         }
         client
+    }
+
+    /// What of the mail a client may see, listed or not any more; None for one never heard of.
+    pub fn scope_of(&self, id: &str) -> Option<Scope> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.rows.iter().find(|c| c.id == id).map(|c| &c.scope).or_else(|| state.gone.get(id)).cloned()
     }
 
     /// Whether the client may do what `tier` names.
@@ -134,7 +162,7 @@ impl Clients {
                 }
                 state.saved_at = Some(Instant::now());
                 // Best effort: what is in force here stands whether or not it could be written.
-                let _ignored = self.save(&state.rows);
+                let _ignored = self.save(&state);
             }
         }
         state.rows.get(at).cloned()
@@ -148,28 +176,29 @@ impl Clients {
         let at = state.rows.iter().position(|c| c.id == id)?;
         let before = std::mem::replace(&mut state.rows[at].scope, scope);
         state.saved_at = Some(Instant::now());
-        if self.save(&state.rows).is_err() {
+        if self.save(&state).is_err() {
             state.rows[at].scope = before;
             return None;
         }
         state.rows.get(at).cloned()
     }
 
-    /// Forgets a client; false when it wasn't known.
+    /// Forgets a client and what it was allowed; false when it wasn't known. Its limits stay for when
+    /// it comes back, and for the hooks it wrote.
     pub fn forget(&self, id: &str) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(at) = state.rows.iter().position(|c| c.id == id) else { return false };
-        state.rows.remove(at);
+        state.drop_row(at);
         state.saved_at = Some(Instant::now());
         // Best effort: one forgotten here stays forgotten whether or not this could be written.
-        let _ignored = self.save(&state.rows);
+        let _ignored = self.save(&state);
         true
     }
 
     /// Writes the list beside itself, flushed, and renames it in: a crash leaves the old file whole.
-    fn save(&self, rows: &[Client]) -> io::Result<()> {
+    fn save(&self, state: &State) -> io::Result<()> {
         use std::io::Write as _;
-        let text = serde_json::to_vec_pretty(&ClientsFile { clients: rows.to_vec() }).map_err(io::Error::other)?;
+        let text = serde_json::to_vec_pretty(&ClientsFile { clients: state.rows.clone(), gone: state.gone.clone() }).map_err(io::Error::other)?;
         let tmp = self.path.with_file_name(TMP);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -219,4 +248,77 @@ pub fn name_of(id: &str, given: &str) -> String {
 /// Unix milliseconds, 0 for a clock set before 1970.
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let dir = std::env::temp_dir().join(format!("inbox-agent-clients-{name}-{}", std::process::id()));
+            let _gone = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a folder");
+            Dir(dir)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn work() -> Scope {
+        Scope { allowed_accounts: Some(vec!["work".into()]), ..Scope::default() }
+    }
+
+    /// Forgotten, a client loses what it was allowed and keeps what it was held to: it is there again
+    /// at its next request.
+    #[test]
+    fn a_limit_outlives_its_entry() {
+        let dir = Dir::new("forget");
+        let clients = Clients::open(&dir.0);
+        clients.seen("claude-code");
+        clients.set("claude-code", Tier::Send, true).expect("known");
+        clients.set_scope("claude-code", work()).expect("kept");
+        assert!(clients.forget("claude-code"));
+        assert!(clients.list().is_empty());
+        assert_eq!(clients.scope_of("claude-code"), Some(work()), "for the hooks it wrote");
+        // Also after a restart.
+        let clients = Clients::open(&dir.0);
+        assert_eq!(clients.scope_of("claude-code"), Some(work()));
+        let back = clients.seen("claude-code");
+        assert_eq!((back.scope, back.send), (work(), false));
+        // The person lifts it, and then it is lifted.
+        clients.set_scope("claude-code", Scope::default()).expect("kept");
+        assert!(clients.forget("claude-code"));
+        assert!(clients.seen("claude-code").scope.is_open());
+    }
+
+    /// Pushed out of a full list, the same.
+    #[test]
+    fn a_limit_outlives_a_full_list() {
+        let dir = Dir::new("full");
+        let clients = Clients::open(&dir.0);
+        clients.seen("limited");
+        clients.set_scope("limited", work()).expect("kept");
+        clients.state.lock().expect("the list").rows[0].seen_ms = 1;
+        for n in 0..CLIENTS + GONE + 10 {
+            clients.seen(&format!("other-{n}"));
+        }
+        assert!(!clients.list().iter().any(|c| c.id == "limited"), "it was pushed out");
+        assert_eq!(clients.scope_of("limited"), Some(work()));
+        assert!(clients.state.lock().expect("the list").gone.len() <= GONE + 1, "the others aren't kept without end");
+        assert_eq!(clients.seen("limited").scope, work());
+        assert_eq!(clients.scope_of("never-here"), None);
+    }
+
+    /// A list from before limits outlived their entry is read as it was.
+    #[test]
+    fn a_list_from_before_still_reads() {
+        let dir = Dir::new("before");
+        std::fs::write(dir.0.join(FILE), r#"{"clients":[{"id":"codex","name":"Codex","scope":{"allowed_accounts":["work"]},"first_ms":1,"seen_ms":2}]}"#).expect("written");
+        assert_eq!(Clients::open(&dir.0).scope_of("codex"), Some(work()));
+    }
 }

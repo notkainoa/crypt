@@ -23,15 +23,18 @@ mod google;
 mod imap;
 mod journal;
 pub mod outbox;
+pub mod payer;
 pub mod people;
 pub mod search;
 pub mod intent;
 pub mod submission;
 pub mod text;
 pub mod unsubscribe;
+pub mod reading;
 pub mod senders;
 pub mod screener;
 pub mod filing;
+pub mod fold;
 pub mod image_cache;
 pub mod images;
 pub mod know;
@@ -45,6 +48,8 @@ pub mod quiet;
 pub mod writing;
 pub mod autopilot;
 pub mod pins;
+pub mod promises;
+pub mod between;
 pub mod files;
 pub mod triage;
 pub mod demo_triage;
@@ -107,6 +112,13 @@ impl From<Error> for inbox_api::Fault {
             // by the person: the app says so (SetMailboxRole chooses one); nothing is expunged.
             Error::Invalid("no trash folder") => Self::Provider(ProviderFailure::local(FailureKind::Permission, "noTrashFolder")),
             Error::Invalid("no archive folder") => Self::Provider(ProviderFailure::local(FailureKind::Permission, "noArchiveFolder")),
+            Error::Invalid("no junk folder") => Self::Provider(ProviderFailure::local(FailureKind::Permission, "noSpamFolder")),
+            Error::Invalid("no inbox folder") => Self::Provider(ProviderFailure::local(FailureKind::Permission, "noInboxFolder")),
+            // Why an undo didn't happen: "can't do that here" left a person to guess.
+            Error::Invalid("newer placement prevents undo" | "newer change prevents undo") => Self::Provider(ProviderFailure::local(FailureKind::InvalidRequest, "changedSince")),
+            Error::Invalid("operation is not undoable" | "expired or already undone" | "unknown or already undone action" | "unknown or already undone pin action") => {
+                Self::Provider(ProviderFailure::local(FailureKind::InvalidRequest, "undoTooLate"))
+            }
             // Not an action for where the mail is (nothing to see would change): said so.
             Error::Invalid(outbox::ARCHIVE_IN_TRASH) => Self::Provider(ProviderFailure::local(FailureKind::InvalidRequest, "archiveInTrash")),
             Error::Invalid(outbox::ARCHIVE_IN_SPAM) => Self::Provider(ProviderFailure::local(FailureKind::InvalidRequest, "archiveInSpam")),
@@ -794,6 +806,21 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+    /// An IMAP account's folders that have been read to their end, whose counts can be held against
+    /// the server's.
+    pub fn read_folders(&self, a: &str) -> Result<Vec<String>> {
+        Ok(self.db.prepare("SELECT p.stream FROM checkpoints p JOIN collections b ON b.a=p.a AND b.id=p.stream WHERE p.a=?1 AND p.checkpoint IS NOT NULL AND p.continuation IS NULL ORDER BY p.stream")?.query_map([a], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+    /// The next round reads every mark of this folder, not only what the server says has changed
+    /// (its checkpoint, "generation:high:modseq", without the modseq). False: it does so anyway, or
+    /// a round there isn't over.
+    pub fn read_marks_again(&self, a: &str, stream: &str) -> Result<bool> {
+        let p = self.progress(a, stream)?;
+        let Some(checkpoint) = p.checkpoint.filter(|_| p.continuation.is_none()) else { return Ok(false) };
+        let mut parts = checkpoint.split(':');
+        let (Some(generation), Some(high), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Ok(false) };
+        Ok(self.db.execute("UPDATE checkpoints SET checkpoint=?3 WHERE a=?1 AND stream=?2 AND checkpoint=?4 AND continuation IS NULL", params![a, stream, format!("{generation}:{high}"), checkpoint])? == 1)
     }
     pub fn progress(&self, a: &str, stream: &str) -> Result<s::Progress> {
         Ok(self

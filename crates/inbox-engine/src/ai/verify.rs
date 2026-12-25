@@ -26,7 +26,7 @@ pub const SHORT_HUMAN_CHARS: usize = inbox_core::settings::SHORT_HUMAN_CHARS;
 pub const MAX_ROW_BUTTON_LABEL_CHARS: usize = 16;
 
 /// Payment processors allowed for `PayInvoice` links when the link domain differs from the sender.
-const PAYMENT_PROCESSORS: &[&str] = &[
+pub(crate) const PAYMENT_PROCESSORS: &[&str] = &[
     "stripe.com",
     "paypal.com",
     "square.com",
@@ -337,6 +337,7 @@ pub fn apply_injection_fallback(mut heuristic_record: TriageRecord) -> TriageRec
     heuristic_record.reader_actions.clear();
     heuristic_record.quick_replies.clear();
     heuristic_record.why = None;
+    heuristic_record.quote = None;
     heuristic_record.treatment = Treatment::Full;
     heuristic_record.decided_by = DecidedBy::Heuristic;
     heuristic_record.model = None;
@@ -737,6 +738,43 @@ pub fn validate_short_summary(
         return None;
     }
     Some(s)
+}
+
+/// Whether words the AI wrote say what the card keeps quiet on purpose: `names_hushed`, or a day by
+/// its name ("by Friday").
+pub fn says_hushed(text: &str, hush: crate::ai::glance::Hush, source: &str) -> bool {
+    const DAYS: &[&str] = &["today", "tonight", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    names_hushed(text, hush, source) || hush.date && text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| DAYS.contains(&w))
+}
+
+/// Whether a line names what the card keeps quiet on purpose (`glance::hush`): an amount, with its
+/// sign or without, or a date. `source`: the mail, whose amounts are known by their number.
+pub fn names_hushed(text: &str, hush: crate::ai::glance::Hush, source: &str) -> bool {
+    use crate::ai::preextract::{MONTHS, extract_amounts, extract_dates};
+    let low = text.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | ',' | '/' | '-'))).map(|w| w.trim_matches(['.', ',', '/', '-'])).filter(|w| !w.is_empty()).collect();
+    let digits = |w: &str| w.chars().filter(char::is_ascii_digit).collect::<String>();
+    if hush.amount {
+        // "2,400.00", "2400" and "2.400" are all the mail's "$2,400.00".
+        let whole = |w: &str| {
+            let cents = w.len() > 3 && w.is_char_boundary(w.len() - 3) && w[w.len() - 3..].starts_with(['.', ',']);
+            digits(if cents { &w[..w.len() - 3] } else { w })
+        };
+        let amounts: Vec<String> = source.lines().flat_map(extract_amounts).map(|a| whole(a.trim_matches(|c: char| !c.is_ascii_digit()))).collect();
+        let known = |w: &&str| w.starts_with(|c: char| c.is_ascii_digit()) && amounts.contains(&whole(w));
+        if !extract_amounts(text).is_empty() || words.iter().any(known) || words.iter().any(|w| matches!(*w, "dollar" | "dollars" | "euro" | "euros" | "usd" | "eur" | "gbp")) {
+            return true;
+        }
+    }
+    let month = |w: &str| MONTHS.iter().any(|(m, _)| *m == w);
+    let day = |w: &&str| w.starts_with(|c: char| c.is_ascii_digit());
+    hush.date
+        && (!extract_dates(text).is_empty()
+            || words.windows(2).any(|w| day(&w[0]) && month(w[1]) || month(w[0]) && day(&w[1]))
+            || words.iter().any(|w| {
+                let parts: Vec<&str> = w.split(['/', '-', '.']).collect();
+                (parts.len() == 3 || parts.len() == 2 && w.contains('/')) && parts.iter().all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+            }))
 }
 
 /// Validate `why` explanation string (no meta filler, no ungrounded numbers).
@@ -1311,6 +1349,15 @@ pub struct ReaderActionContext<'a> {
     pub other_recipient_count: usize,
     pub prompt_injection: bool,
     pub trust_tier: u8,
+    /// `nothing_to_pay` of the mail.
+    pub nothing_to_pay: bool,
+}
+
+/// Whether paying is offered nowhere on this mail, whoever suggests it, the rules or the AI: its bill
+/// is paid by itself, or it's an invented one that has the reader ring a number, or the card keeps its
+/// amount quiet (about something hard, or as from somebody it isn't).
+pub fn nothing_to_pay(pre: &PreExtracted) -> bool {
+    pre.hush.amount || super::owed::pays_itself(&pre.visible_text) || super::glance::undone_by_phone(&pre.visible_text.to_ascii_lowercase())
 }
 
 impl ReaderActionContext<'_> {
@@ -1358,6 +1405,10 @@ pub fn sanitize_reader_actions(
 
     for mut act in candidates {
         if !act.live() || act.label.trim().is_empty() || is_generic_button_label(&act.label) {
+            continue;
+        }
+        // Paying is offered only where the sender is who they say, as on the row.
+        if act.kind == ActionKind::PayInvoice && (ctx.trust_tier <= 1 || ctx.nothing_to_pay) {
             continue;
         }
         if is_reply_like_action(&act) {
@@ -1491,6 +1542,7 @@ pub fn sanitize_row_actions(
                         .as_deref()
                         .is_some_and(|c| !c.is_empty() && numbers_copied(c, &pre.verification_source))
             }
+            ActionKind::PayInvoice if nothing_to_pay(pre) => false,
             ActionKind::PayInvoice | ActionKind::TrackPackage | ActionKind::ReviewDoc | ActionKind::OpenLink => {
                 let Some(url) = a.url.as_deref() else {
                     return false;
@@ -1913,6 +1965,7 @@ mod tests {
                 other_recipient_count: 3,
                 prompt_injection: false,
                 trust_tier: 3,
+                nothing_to_pay: false,
             };
             let cleaned = sanitize_reader_actions(
                 vec![draft.clone(), reply_all.clone(), follow.clone(), unsub.clone(), generic_view.clone()],
@@ -1946,6 +1999,7 @@ mod tests {
             other_recipient_count: 0,
             prompt_injection: false,
             trust_tier: 3,
+            nothing_to_pay: false,
         };
         let single_acts = sanitize_reader_actions(
             vec![draft.clone(), reply_all.clone(), generic_view.clone()],

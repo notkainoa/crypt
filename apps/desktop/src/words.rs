@@ -174,6 +174,7 @@ pub fn waiting(reason: &str, next_try_ms: Option<i64>, clock: &LocalClock) -> St
         ("offline", _) => "Waiting to send · offline",
         ("signIn", _) => "Couldn't send · sign in to this account again in Settings › Accounts",
         ("storage", _) => concat!("Couldn't send · there's no space left on ", mac!(), " to keep it"),
+        ("certificate", _) => "Couldn't send · the server's certificate isn't trusted",
         ("serverRefusing", false) => "Waiting to send · the server refused it",
         ("serverRefusing", true) => "Waiting to send · the server refused it · trying again {time}",
         ("rateLimited", false) => "Waiting to send · the server asked Aplos Mail to slow down",
@@ -201,7 +202,7 @@ pub fn retry_when(next_ms: i64, clock: &LocalClock) -> String {
 
 /// Whether a waiting message needs the person (`waiting` says what): the red tone.
 pub fn waiting_acts(reason: &str) -> bool {
-    matches!(reason, "signIn" | "storage")
+    matches!(reason, "signIn" | "storage" | "certificate")
 }
 
 // A send refused for its files (the engine's reasons, `compose::why`), after "Couldn't send.".
@@ -916,6 +917,34 @@ pub const OUTGOING_REFUSED: &str = "{server} didn't accept this username and pas
 pub const PASSWORD_REFUSED: &str = "That password wasn't accepted.";
 /// The same where the provider takes an app password: the usual one is the likely mistake.
 pub const PASSWORD_REFUSED_APP: &str = "That password wasn't accepted: it takes an app password, not your usual one.";
+/// Why a mail server couldn't be used, where the engine worked it out (its worker/diagnose.rs),
+/// and what to look at. None for any other reason.
+pub fn server_problem(reason: &str, host: &str) -> Option<String> {
+    let template = match reason {
+        "serverNotFound" => "Couldn't find {host}. Check the server's name, and that you're online.",
+        "portClosed" => "{host} doesn't take mail on this port. Check the port and security.",
+        "noAnswer" => "{host} didn't answer. Try again, or check the server's name and port.",
+        "certificateExpired" => "{host}'s certificate has expired, so your password wasn't sent. Whoever runs the server has to renew it.",
+        "certificateOtherName" => "{host}'s certificate is for another name, so your password wasn't sent. Your mail host can tell you the name to use here.",
+        "certificateUntrusted" => "{host}'s certificate isn't trusted, so your password wasn't sent.",
+        "noStarttls" => "{host} doesn't offer STARTTLS on this port, so your password wasn't sent. Try TLS and port 993.",
+        "notEncrypted" => "Couldn't make a secure connection to {host}, so your password wasn't sent. Check the port and security.",
+        _ => return None,
+    };
+    Some(fill(template, &[("host", host)]))
+}
+/// What a mail server said is wrong as it turned a password down (`ProviderFailure::needs_person`),
+/// and what to do about it. None for a reason that isn't about signing in.
+pub fn sign_in_problem(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "appPasswordRequired" => PASSWORD_REFUSED_APP,
+        "webSignInRequired" => "Sign in on your email provider's website first, then try again here.",
+        "passwordsBlocked" => "This server doesn't accept passwords from mail apps, not even app passwords.",
+        "accountLocked" => "Your email provider locked sign-in for this account. Unlock it on their website, then try again.",
+        "imapOff" => "IMAP is turned off for this account. Turn it on in your email settings on the web, or ask your administrator, then try again.",
+        _ => return None,
+    })
+}
 pub const GOOGLE_REFUSED: &str = "Google isn't letting Aplos Mail sign in.";
 // Google sign-in with a client of the person's own.
 pub const CLIENT_NEEDED: &str = "In Google Cloud, turn on the Gmail API and create a Desktop app client, then drop its file here or paste it below.";
@@ -1427,12 +1456,14 @@ pub const WRITE_SAY: &str = "Tell OpenCode what to say";
 pub const WRITING: &str = "Writing…";
 pub const WRITE_CONNECT: &str = "Connect…";
 pub const TRY_AGAIN: &str = "Try again";
+pub const ACCOUNT_OFF: &str = "AI is off for this account. You can turn it on in Settings › AI.";
 pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> String {
     match (problem, until) {
         (inbox_api::WriteProblem::Off, _) => "OpenCode isn't connected.".to_owned(),
         (inbox_api::WriteProblem::Away, _) => "OpenCode didn't answer.".to_owned(),
         (inbox_api::WriteProblem::Limit, Some(time)) => fill("OpenCode's model is at its limit until {time}.", &[("time", time)]),
         (inbox_api::WriteProblem::Limit, None) => "OpenCode's model is at its limit for now.".to_owned(),
+        (inbox_api::WriteProblem::AccountOff, _) => ACCOUNT_OFF.to_owned(),
         (inbox_api::WriteProblem::Empty, _) => "OpenCode didn't write anything.".to_owned(),
     }
 }

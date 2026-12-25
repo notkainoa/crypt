@@ -1938,7 +1938,7 @@ impl App {
         let Status::Failed(fault) = f.status else { return };
         if f.step == crate::accounts::Step::Password {
             let edit = match fault {
-                Fault::AuthRequired => &mut f.password,
+                fault if crate::accounts::password_refused(fault) => &mut f.password,
                 fault if crate::accounts::outgoing(fault).is_some() => &mut f.out_server,
                 _ => return,
             };
@@ -4211,10 +4211,11 @@ impl App {
                     // composer closes on its conversation; open or not, words written only here
                     // are kept as a new draft, and the notice says so.
                     Ds::SentElsewhere => {
+                        let kept = self.composer.outbox.draft(&id).and_then(|d| d.other.clone());
                         let d = if open { self.composer.take_ended() } else { self.composer.outbox.draft(&id).cloned() };
                         if let Some(d) = d {
                             let thread = d.thread.clone();
-                            let kept = self.composer.outbox.ended_elsewhere(d).is_some();
+                            let kept = self.composer.outbox.ended_elsewhere(d, kept).is_some();
                             self.happened(crate::compose::Happened::SentElsewhere { thread, entry: None, kept }, now);
                         }
                     }

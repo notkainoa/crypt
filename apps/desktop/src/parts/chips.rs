@@ -1134,6 +1134,7 @@ mod tests {
             unified: Vec::new(),
             inbox: inbox_api::Count { total: 1, unread: 1 },
             provider_inbox: None,
+            needs_you: Vec::new(),
             provider_starred: None,
             starred: inbox_api::Count::default(),
         };
@@ -1168,6 +1169,7 @@ mod tests {
             mailboxes: vec!["inbox".into()],
             fresh: true,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,

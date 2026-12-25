@@ -858,7 +858,9 @@ impl Worker {
         let deadline = budget.map(|b| Instant::now() + b);
         let mut letters;
         loop {
-            let mut found = match self.store.to_verdict(since, BATCH) {
+            // (Mail of an account the AI is off for is never read, and mustn't fill the turn.)
+            let Ok(off) = self.store.ai_config().map(|c| c.disabled_accounts) else { return };
+            let mut found = match self.store.to_verdict(since, if off.is_empty() { BATCH } else { BATCH * 25 }) {
                 Ok(v) => v,
                 Err(e) => {
                     crate::log::note("OpenCode: new mail not read", e);
@@ -873,7 +875,9 @@ impl Worker {
                     .asked
                     .contains(&(l.account.clone(), l.entry.clone()))
                     && self.fetches(&l.account)
+                    && !off.contains(&l.account)
             });
+            found.truncate(BATCH);
             letters = found;
             if !letters.is_empty() || !arrival || deadline.is_none_or(|d| Instant::now() >= d) {
                 break;

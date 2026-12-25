@@ -1628,12 +1628,27 @@ impl Outbox {
     }
 
     /// The account's copy was sent elsewhere and the engine ended this draft: what was written
-    /// here past the account's words is kept as a new draft (returned), the rest goes.
-    pub fn ended_elsewhere(&mut self, d: Draft) -> Option<Draft> {
+    /// here past the account's words is kept as a new draft (returned), the rest goes. `kept`: the
+    /// engine has made that draft already.
+    pub fn ended_elsewhere(&mut self, mut d: Draft, kept: Option<String>) -> Option<Draft> {
+        // A new message's words stay a new message, and not one in the conversation of the sent one,
+        // where no page shows it.
+        if d.mode == Mode::New {
+            d.thread = None;
+        }
         // The engine already ended it: nothing to discard there.
         self.drafts.retain(|x| x.id != d.id);
         self.forget_files(&d.id);
         save_log(|| format!("ended-elsewhere kept={}", own_words(&d)));
+        if let Some(id) = kept {
+            let d = Draft { id: id.clone(), server: inbox_api::DraftServer::Local, account_words: None, other: None, ..d };
+            self.drafts.retain(|x| x.id != id);
+            self.drafts.push(d.clone());
+            self.keep_files(&d);
+            // What was typed here since the engine last had it.
+            self.queue_save(&id);
+            return Some(d);
+        }
         if !own_words(&d) {
             return None;
         }
@@ -1642,6 +1657,10 @@ impl Outbox {
         kept.server = inbox_api::DraftServer::Local;
         kept.account_words = None;
         kept.other = None;
+        // (Without the message it answers it becomes a new one: `again`.)
+        if kept.parent.is_none() {
+            kept.thread = None;
+        }
         Some(self.again(kept, from))
     }
 
@@ -1660,12 +1679,12 @@ impl Outbox {
         {
             let o = self.outgoing.remove(at);
             let thread = o.draft.thread.clone();
-            let kept = self.ended_elsewhere(o.draft).is_some();
+            let kept = self.ended_elsewhere(o.draft, ch.other).is_some();
             self.happened.push(Happened::SentElsewhere { thread, entry: None, kept });
             return true;
         }
         let Some(x) = self.find_mut(&ch.id) else { return false };
-        if ch.other.is_some() {
+        if ch.other.is_some() || ch.server == inbox_api::DraftServer::SentElsewhere {
             x.other.clone_from(&ch.other);
         }
         if x.server == ch.server {
@@ -1721,7 +1740,7 @@ impl Outbox {
         let d = Draft { other: None, account_words: None, server: inbox_api::DraftServer::Local, id: id.clone(), account: account.to_owned(), mode, thread: thread.map(|k| (k.account.clone(), k.id.clone())), revision: i64::from(!engine), fields, engine, parent: parent.clone(), begun_in: None };
         self.drafts.push(d.clone());
         if engine {
-            self.queue.push((Command::BeginDraft { from: None, account: account.to_owned(), mode: mode.engine(), parent, id: begin_id(&id) }, Ask::Begin { local: id }));
+            self.queue.push((Command::BeginDraft { from: None, account: account.to_owned(), mode: mode.engine(), parent, id: begin_id(&id), went: false }, Ask::Begin { local: id }));
         }
         d
     }
@@ -1737,7 +1756,7 @@ impl Outbox {
         }
         self.keep.insert(d.id.clone());
         self.drafts.push(d.clone());
-        self.queue.push((Command::BeginDraft { from, account: d.account.clone(), mode: d.mode.engine(), parent: d.parent.clone(), id: begin_id(&d.id) }, Ask::Begin { local: d.id.clone() }));
+        self.queue.push((Command::BeginDraft { from, account: d.account.clone(), mode: d.mode.engine(), parent: d.parent.clone(), id: begin_id(&d.id), went: false }, Ask::Begin { local: d.id.clone() }));
         d
     }
 
@@ -1848,7 +1867,7 @@ impl Outbox {
         let said = said(&d.fields);
         let (account, mode, parent, revision, fields, quote) = (d.account.clone(), d.mode.engine(), d.parent.clone(), d.revision, engine_fields(&d.fields), d.fields.quote.clone());
         let cmd = if self.carry.contains(id) {
-            Command::PutDraft { id: id.to_owned(), account, mode, parent, from, revision, fields, quote }
+            Command::PutDraft { id: id.to_owned(), account, mode, parent, from, revision, fields, quote, went: false }
         } else {
             Command::SaveDraftParts { id: id.to_owned(), revision, fields, quote, from }
         };
@@ -2543,7 +2562,7 @@ impl Outbox {
             (Ask::Begin { local }, Err(Fault::Closed)) if self.comes_back => {
                 if let Some(d) = self.drafts.iter().find(|d| d.id == local) {
                     let from = (d.parent.is_none() && !d.fields.from.is_empty()).then(|| d.fields.from.clone());
-                    let cmd = Command::BeginDraft { from, account: d.account.clone(), mode: d.mode.engine(), parent: d.parent.clone(), id: begin_id(&local) };
+                    let cmd = Command::BeginDraft { from, account: d.account.clone(), mode: d.mode.engine(), parent: d.parent.clone(), id: begin_id(&local), went: false };
                     self.queue.push((cmd, Ask::Begin { local }));
                 }
             }
@@ -2697,7 +2716,7 @@ impl Outbox {
                     self.keep.insert(local.clone());
                     // From the address the message was sent to, as the reply would have been.
                     let from = (!from.is_empty()).then_some(from);
-                    self.queue.push((Command::BeginDraft { from, account, mode: ComposeMode::New, parent: None, id: begin_id(&local) }, Ask::Begin { local }));
+                    self.queue.push((Command::BeginDraft { from, account, mode: ComposeMode::New, parent: None, id: begin_id(&local), went: false }, Ask::Begin { local }));
                     self.happened.push(Happened::Line(concat!("The original isn't on ", mac!(), " yet, so this will go as a new message.").to_owned()));
                     return;
                 }
@@ -2716,7 +2735,7 @@ impl Outbox {
             (Ask::Original { local }, _) => {
                 // Fetched or not, the engine tries again; a second refusal sends it as new.
                 if let Some(d) = self.drafts.iter().find(|d| d.id == local) {
-                    let cmd = Command::BeginDraft { from: None, account: d.account.clone(), mode: d.mode.engine(), parent: d.parent.clone(), id: begin_id(&local) };
+                    let cmd = Command::BeginDraft { from: None, account: d.account.clone(), mode: d.mode.engine(), parent: d.parent.clone(), id: begin_id(&local), went: false };
                     self.queue.push((cmd, Ask::Begin { local }));
                 }
             }
@@ -3042,11 +3061,11 @@ impl Outbox {
             "rejected" if matches!(s.failure, Some(inbox_api::SendFailure::SentElsewhere { .. })) => {
                 // Already sent from elsewhere (the engine refused a second send and ended the
                 // draft): never back in the composer with Send; what was only here is kept.
-                let entry = match &s.failure { Some(inbox_api::SendFailure::SentElsewhere { entry }) => entry.clone(), _ => None };
+                let (entry, own) = match &s.failure { Some(inbox_api::SendFailure::SentElsewhere { entry, kept }) => (entry.clone(), kept.clone()), _ => (None, None) };
                 let at = self.outgoing.iter().position(|o| o.id == out).unwrap_or(0);
                 let o = self.outgoing.remove(at);
                 let thread = o.draft.thread.clone();
-                let kept = self.ended_elsewhere(o.draft).is_some();
+                let kept = self.ended_elsewhere(o.draft, own).is_some();
                 self.happened.push(Happened::SentElsewhere { thread, entry, kept });
                 return;
             }
@@ -4182,5 +4201,72 @@ impl Composer {
         // Closed: to the account now, not after its quiet (FlushDraft, after this save).
         self.outbox.flush(&d.id);
         true
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn listed(state: &str, failure: serde_json::Value) -> inbox_api::Outgoing {
+        serde_json::from_value(serde_json::json!({
+            "waiting": null, "progress": null, "scheduled_ms": null, "released_ms": null, "remote_entry": null,
+            "failure": failure, "conversation": null,
+            "draft": {
+                "server": "Local", "other_version": null, "quote": "", "from": "me@example.com", "id": "d1", "account": "a",
+                "revision": 2, "mode": "New", "fields": { "to": ["sam@example.com"], "cc": [], "bcc": [], "subject": "Lease", "body": "Signed." },
+                "thread": null, "parent_id": null, "refs": [], "attachments": []
+            },
+            "sender": "me@example.com", "id": 7, "account": "a", "state": state, "due_ms": 1_000, "mid": "m@example.com",
+            "filing": "none", "check_to": null, "reply": false, "confirmed": false
+        }))
+        .unwrap()
+    }
+
+    /// A reply to Ben begun with the engine, typed, and not answered for yet: the engine's request,
+    /// and what it will make of it (no words, and people of its own).
+    fn quick(o: &mut Outbox, mode: Mode, body: &str) -> (String, Ask, inbox_api::Draft) {
+        let fields = Fields { to: vec!["ben@x.example".into()], subject: "Re: Lunch".into(), quote: "On Monday, Ben wrote:\n> Friday?".into(), ..Fields::default() };
+        let mut d = o.begin("a", true, mode, Some(&Key::new("a", "t")), Some("m1".into()), fields);
+        d.fields.body = body.into();
+        o.save(&mut d);
+        let (_, ask) = o.take_queue().into_iter().find(|(c, _)| matches!(c, Command::BeginDraft { .. })).expect("asked for a draft");
+        let mut made = listed("held", serde_json::Value::Null).draft;
+        (made.id, made.mode) = ("e1".into(), mode.engine());
+        (made.fields.to, made.fields.subject, made.fields.body) = (vec!["ben@x.example".into(), "cat@x.example".into()], "Re: Lunch".into(), String::new());
+        (d.id, ask, made)
+    }
+
+    /// Sent from elsewhere: the engine has kept what was written here, as a draft of its own. It is
+    /// that one here too, with what was typed since, and not a second one.
+    #[test]
+    fn the_words_kept_from_a_draft_sent_elsewhere_are_one_draft() {
+        let mut o = Outbox::open(None);
+        let (id, ask, made) = quick(&mut o, Mode::Reply, "Yes, Friday.");
+        o.answer(ask, Ok(Answer::Draft(made)), 0);
+        assert!(o.draft(&id).is_none());
+        // (What is typed until the engine has answered is the composer's to bring along: written here after.)
+        let mut d = o.draft("e1").cloned().expect("made");
+        d.fields.body = "Yes, Friday.".into();
+        o.save(&mut d);
+        let _asked = o.take_queue();
+        o.draft_changed(inbox_api::DraftChange { id: "e1".into(), account: "a".into(), server: inbox_api::DraftServer::SentElsewhere, other: Some("k1".into()) });
+        let d = o.draft("e1").cloned().expect("still here until the window has heard");
+        assert_eq!(d.other.as_deref(), Some("k1"));
+        assert!(o.ended_elsewhere(d, Some("k1".into())).is_some());
+        assert!(o.draft("e1").is_none());
+        assert_eq!(o.draft("k1").map(|d| (d.fields.body.as_str(), d.other.is_none())), Some(("Yes, Friday.", true)));
+        let asked: Vec<Command> = o.take_queue().into_iter().map(|(c, _)| c).collect();
+        assert!(!asked.iter().any(|c| matches!(c, Command::BeginDraft { .. })), "a second draft of it");
+        assert!(asked.iter().any(|c| matches!(c, Command::SaveDraftParts { id, .. } if id == "k1")));
+        // A new message begun in another program has the conversation it stands in there; what is kept
+        // of it has none, or no page would show it. A reply keeps its own.
+        let there = Some(("a".to_owned(), "c1".to_owned()));
+        for (mode, parent, thread) in [(Mode::New, None, None), (Mode::Reply, Some("m1".to_owned()), there.clone())] {
+            let words = Draft { id: "e2".into(), mode, parent, thread: there.clone(), ..o.draft("k1").cloned().expect("it") };
+            assert_eq!(o.ended_elsewhere(words.clone(), Some("k2".into())).expect("kept").thread, thread, "{mode:?}");
+            assert_eq!(o.ended_elsewhere(words, None).map(|d| d.thread), Some(thread), "{mode:?}");
+        }
     }
 }

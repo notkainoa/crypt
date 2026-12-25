@@ -347,6 +347,7 @@ mod tests {
             mailboxes: vec!["work:inbox".into()],
             fresh: true,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,
@@ -365,6 +366,7 @@ mod tests {
                 waiting_overdue: false,
                 row_actions: actions,
                 why: why.map(str::to_owned),
+                quote: None,
                 triage_rev: 1,
             }),
         };

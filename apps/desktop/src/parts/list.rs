@@ -252,6 +252,8 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         // Newsletters isn't bundled in the default layout (see Mail::bundle_route_open): its
         // bundle row stays out and its conversations show as the list's own.
         Row::Stack(st) if st.id == "newsletters" => return col().h(0.0).a11y_hidden(),
+        // Never here: a list folds by sender only where it's asked to (`ViewQuery::fold`), and this window doesn't yet.
+        Row::Sender(_) => return col().h(0.0).a11y_hidden(),
         Row::Stack(st) => {
             let open = mail.route().open.contains(&st.id);
             let memo_key = (st.count.total, st.count.unread, st.newest, st.senders.len(), state, look, style, open);

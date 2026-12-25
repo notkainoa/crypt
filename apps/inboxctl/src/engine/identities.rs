@@ -41,7 +41,7 @@ fn send(cl: &mut Client, account: &str, from: Option<&str>, to: Option<&str>, su
         }
         None => (e::ComposeMode::New, None),
     };
-    let mut d = draft(cl.ask(e::Command::BeginDraft { from: from.map(str::to_owned), account: account.to_owned(), mode, parent: parent_id, id: None })?)?;
+    let mut d = draft(cl.ask(e::Command::BeginDraft { from: from.map(str::to_owned), account: account.to_owned(), mode, parent: parent_id, id: None, went: false })?)?;
     let chosen = d.from.clone();
     let mut f = d.fields.clone();
     if let Some(t) = to {

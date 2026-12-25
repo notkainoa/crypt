@@ -679,7 +679,7 @@ fn label_row(k: &Kit, key: &str, label: &str, control: El) -> El {
 fn names(status: Status) -> Option<Field> {
     match status {
         Status::Incomplete(field, _) => Some(field),
-        Status::Failed(Fault::AuthRequired) => Some(Field::Password),
+        Status::Failed(f) if crate::accounts::password_refused(f) => Some(Field::Password),
         Status::Failed(f) if crate::accounts::outgoing(f).is_some() => Some(Field::OutServer),
         _ => None,
     }
@@ -694,6 +694,8 @@ fn field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, edit: &TextEdit,
         // Where an app password is the only kind it takes, the usual one is the likely mistake.
         Status::Failed(Fault::AuthRequired) if which == Field::Password && form.app_password().is_some() && !form.two_step() => Some(crate::words::PASSWORD_REFUSED_APP),
         Status::Failed(Fault::AuthRequired) if which == Field::Password => Some(crate::words::PASSWORD_REFUSED),
+        // The server said what is wrong.
+        Status::Failed(Fault::Provider(p)) if which == Field::Password && p.needs_person() => crate::words::sign_in_problem(p.reason),
         _ => typed.filter(|_| !edit.text.trim().is_empty()),
     };
     let mut input = TextInput::new(edit)
@@ -871,7 +873,7 @@ pub(crate) fn problem(form: &Form, ready: bool) -> Option<String> {
     match (form.step, f) {
         (Step::Address, Fault::Offline) => Some(crate::words::YOURE_OFFLINE.to_owned()),
         // Said under the field it names.
-        (Step::Password, f) if f == Fault::AuthRequired || crate::accounts::outgoing(f).is_some() => None,
+        (Step::Password, f) if crate::accounts::password_refused(f) || crate::accounts::outgoing(f).is_some() => None,
         (Step::Password, f) => Some(form_sentence(f, &form.host())),
         (Step::Google | Step::Client, f) if form.kind == Kind::Microsoft => Some(match f {
             Fault::Provider(p) if let Some((words, _)) = crate::words::ms_problem(p.reason) => words.to_owned(),
@@ -916,8 +918,10 @@ pub(crate) fn form_sentence(f: Fault, host: &str) -> String {
     match f {
         Fault::Offline => format!("Couldn't reach {host}."),
         Fault::Certificate => format!("{host}'s certificate isn't trusted, so nothing was sent to it."),
-        // The engine's noAnswer (round 4): it took the connection and then said nothing (2R3).
-        Fault::Provider(p) if p.reason == "noAnswer" => format!("{host} didn't answer."),
+        // Why, where the engine worked it out ("noAnswer": it took the connection and then said
+        // nothing, 2R3).
+        Fault::Provider(p) if let Some(words) = crate::words::server_problem(p.reason, host) => words,
+        Fault::Provider(p) if let Some(words) = crate::words::sign_in_problem(p.reason) => words.to_owned(),
         Fault::ServerRefused => format!("{host} refused the connection."),
         Fault::Invalid => "This account is already here, or a setting isn't valid.".to_owned(),
         other => sentence(other).to_owned(),
@@ -1581,7 +1585,7 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let server_problem = matches!(f.status, Status::Incomplete(Field::Server | Field::Port | Field::Username | Field::OutServer | Field::OutPort | Field::Name, _))
         || names(f.status) == Some(Field::OutServer)
         || (!known && matches!(f.status, Status::Failed(Fault::Offline | Fault::ServerRefused | Fault::Certificate)));
-    let silent = !known && matches!(f.status, Status::Failed(Fault::Provider(ref p)) if p.reason == "noAnswer");
+    let silent = !known && matches!(f.status, Status::Failed(Fault::Provider(ref p)) if crate::words::server_problem(p.reason, "").is_some());
     let open = f.show_server || server_problem || silent;
     let mut body = body.child(address_line::<S>(k, f));
     // IMAP turned on first where the provider keeps it off: the one thing to do before the password.

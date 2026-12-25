@@ -1,4 +1,5 @@
 //! Embedded on-device backend. The handle neither opens files nor waits for the worker.
+mod ahead;
 pub mod ai;
 mod api;
 pub mod hooks;
@@ -10,6 +11,7 @@ pub use log::{LogLine, mirror_to_stderr, mirrored, recent_log};
 mod read;
 mod worker;
 mod impostor;
+mod shown;
 pub use api::*;
 /// The test-only environment readers (inbox-source), for the app.
 pub use inbox_source::{lab_var, lab_var_os};
@@ -350,11 +352,14 @@ mod adaptive_tests {
     struct Profile(PathBuf);
     impl Profile {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             Self(std::env::temp_dir().join(format!(
-                "inbox-engine-adaptive-{name}-{}-{stamp}",
+                "inbox-engine-adaptive-{name}-{}-{stamp}-{n}",
                 std::process::id()
             )))
         }
@@ -789,6 +794,7 @@ mod adaptive_tests {
                 mode: ComposeMode::Reply,
                 parent: Some("oth-e-4".into()),
                 id: None,
+                went: false,
             },
         ) {
             Answer::Draft(d) => d,
@@ -840,7 +846,7 @@ mod adaptive_tests {
         assert_eq!(rec.replied, 1);
         assert!(
             rec.reason
-                .contains("You opened 4 emails and replied to Founder Updates in Other.")
+                .contains("You opened 4 emails and replied to Founder Updates.")
         );
 
         // Accept MoveToImportant -> 5th arrival routes into Important even with Notifications headers!

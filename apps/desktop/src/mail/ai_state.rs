@@ -39,6 +39,7 @@ pub enum AiReq {
     DraftReply { key: Key, instruction: Option<String>, tone: Option<String> },
     ComposeFromNotes {
         thread_key: Option<Key>,
+        account: Option<String>,
         notes: String,
         tone: DraftTone,
         subject: Option<String>,
@@ -75,8 +76,8 @@ impl AiReq {
             AiReq::ChatLoad { session_id } => Command::AiChatLoad { session_id },
             AiReq::ChatDelete { session_id } => Command::AiChatDelete { session_id },
             AiReq::DraftReply { key, instruction, tone } => Command::AiDraftReply { thread_key: key, instruction, tone },
-            AiReq::ComposeFromNotes { thread_key, notes, tone, subject, recipient } => {
-                Command::AiComposeFromNotes { thread_key, notes, tone, subject, recipient }
+            AiReq::ComposeFromNotes { thread_key, account, notes, tone, subject, recipient } => {
+                Command::AiComposeFromNotes { thread_key, account, notes, tone, subject, recipient }
             }
             AiReq::UnifiedSearch { query, limit } => Command::AiUnifiedSearch { query, limit },
             AiReq::RecentSearches => Command::AiRecentSearches,
@@ -922,6 +923,7 @@ mod tests {
         // ComposeFromNotes in-flight guard, Ok result routing, Err clearing, and unsent exclusion.
         let req = AiReq::ComposeFromNotes {
             thread_key: None,
+            account: None,
             notes: "- push meeting to thu\n- ask about Q4 deck".into(),
             tone: DraftTone::Concise,
             subject: Some("Sync".into()),

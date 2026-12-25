@@ -1250,6 +1250,7 @@ impl CachedDecision {
             due_date_only: false,
             awaiting_reply: matches!(section, Some(HomeSection::WaitingOn)),
             waiting_overdue: false,
+            quote: None,
             why: Some(self.why.clone()),
             prompt_injection_suspected: false,
             model: None,
@@ -1433,8 +1434,8 @@ pub fn lookup_kind_memory(
         return Ok(KindMemoryResolution::Miss { shape: Some(shape) });
     };
 
-    // Because `Store::sender_rule` orders exact-shape before `shape = ''`, check whether a
-    // sender-wide user rule (`shape = ''`) exists alongside a shape-specific `kind_memory` rule.
+    // `Store::sender_rule` puts what the person said of where it goes first. One that says only how
+    // it's shown comes after a shape-specific `kind_memory` rule: look for it too.
     let wide_user_rule = if !primary_rule.shape.is_empty()
         && !RuleSource::from_str_lossy(&primary_rule.source).is_user_origin()
     {
@@ -1709,7 +1710,7 @@ pub fn record_kind_memory_hit(
     shape: &str,
     now_ms: i64,
 ) -> Result<bool, KindMemoryError> {
-    let Some(mut rule) = store.sender_rule(account, sender, shape)? else {
+    let Some(mut rule) = store.sender_rule_of(account, sender, shape)? else {
         return Ok(false);
     };
     if rule.shape != shape {
@@ -1781,7 +1782,7 @@ pub fn record_kind_memory(
         ));
     }
 
-    if let Some(existing) = store.sender_rule(&ctx.account, &shape.sender, shape.shape_key())?
+    if let Some(existing) = store.sender_rule_of(&ctx.account, &shape.sender, shape.shape_key())?
         && existing.shape == shape.shape
     {
         if RuleSource::from_str_lossy(&existing.source).is_user_origin() {
@@ -2751,6 +2752,7 @@ fn build_heuristic_record(
         due_date_only: false,
         awaiting_reply: input.awaiting_reply || matches!(section, Some(HomeSection::WaitingOn)),
         waiting_overdue: false,
+        quote: None,
         why: Some(why),
         prompt_injection_suspected: false,
         model: None,
@@ -3075,7 +3077,7 @@ pub fn record_user_override(
         // Tombstone any stale machine `kind_memory` row for this shape so it never shadows the
         // new sender-wide user rule.
         if let (Some(addr), Some(sh)) = (normalized_sender.as_deref(), normalized_shape.as_deref())
-            && let Some(existing) = store.sender_rule(&feedback.thread_key.account, addr, sh)?
+            && let Some(existing) = store.sender_rule_of(&feedback.thread_key.account, addr, sh)?
             && existing.shape == sh
             && !RuleSource::from_str_lossy(&existing.source).is_user_origin()
         {
@@ -3219,7 +3221,7 @@ pub fn accept_learning_offer(
     };
 
     let existing_user = store
-        .sender_rule(&offer.account, &norm_sender, &target_shape)?
+        .sender_rule_of(&offer.account, &norm_sender, &target_shape)?
         .filter(|r| {
             r.shape == target_shape && RuleSource::from_str_lossy(&r.source).is_user_origin()
         });
@@ -3259,7 +3261,7 @@ pub fn accept_learning_offer(
         && offer.proposed_bucket.is_some()
         && let Some(sh) = offer.shape.as_deref()
         && !sh.is_empty()
-        && let Some(km) = store.sender_rule(&offer.account, &norm_sender, sh)?
+        && let Some(km) = store.sender_rule_of(&offer.account, &norm_sender, sh)?
         && km.shape == sh
         && !RuleSource::from_str_lossy(&km.source).is_user_origin()
     {

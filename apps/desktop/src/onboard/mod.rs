@@ -372,7 +372,9 @@ pub fn check_of(form: &Form, connected: bool) -> Check {
     }
     match form.status {
         Status::Testing | Status::Adding => return Check::Checking,
-        Status::Failed(f) if f == Fault::AuthRequired || crate::accounts::outgoing(f) == Some(Fault::AuthRequired) => return Check::Refused,
+        // Something to put right at the provider, not the code: the same one is tried again.
+        Status::Failed(Fault::Provider(p)) if matches!(p.reason, "imapOff" | "webSignInRequired") => {}
+        Status::Failed(f) if crate::accounts::password_refused(f) || crate::accounts::outgoing(f) == Some(Fault::AuthRequired) => return Check::Refused,
         Status::Editing | Status::Looking | Status::Failed(_) | Status::Opening | Status::Browser | Status::Paste | Status::Finishing | Status::Incomplete(_, _) => {}
     }
     // Google shows the sixteen in four groups of four: the spaces aren't letters.

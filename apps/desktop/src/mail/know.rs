@@ -402,6 +402,7 @@ impl Mail {
                 self.know.morning_slot.busy = false;
                 self.know.morning_at = None;
             }
+            Request::Promises | Request::PromiseDone { .. } | Request::Between { .. } => {}
         }
     }
 
@@ -480,6 +481,7 @@ impl Mail {
                     self.revs.list += 1;
                 }
             }
+            Request::Promises | Request::PromiseDone { .. } | Request::Between { .. } => {}
         }
     }
 }

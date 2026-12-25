@@ -20,7 +20,7 @@ pub fn words(m: &ReaderMessage) -> Option<String> {
     let from = m.header.from.address.as_deref().unwrap_or("");
     let name = m.header.from.name.trim();
     Some(match m.impostor.as_ref()? {
-        Impostor::Name { usual } => format!("You write to {name} at {usual}; this came from {from}."),
+        Impostor::Name { usual, .. } => format!("You write to {name} at {usual}; this came from {from}."),
         Impostor::Lookalike { domain, like } => format!("This came from {domain}, which looks like {like} but isn't."),
         // Only said on Google accounts, whose server always says what authenticated a message.
         Impostor::Unverified { domain, money } => {

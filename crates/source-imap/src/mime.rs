@@ -219,8 +219,28 @@ pub fn flags(items: &[Item<'_>]) -> Option<(u32, bool, bool)> {
         f.contains(&FlagFetch::Flag(Flag::Flagged)),
     ))
 }
-/// `authserv`: the server's registrable domain; its own Authentication-Results (an authserv-id
-/// under it, at the top) say which domain authenticated the message.
+/// Whose word on who sent a message is believed on the server at `host`: that of its own registrable
+/// domain. Gmail's is Google's, only on Gmail's own servers and by exactly that name.
+pub(crate) fn authserv(host: &str) -> Option<String> {
+    let own = s::domain::registrable(host)?;
+    let google = own == "google.com" || matches!(host.to_ascii_lowercase().as_str(), "imap.gmail.com" | "imap.googlemail.com");
+    Some(if google { s::domain::GOOGLE.to_owned() } else { own })
+}
+
+/// Whether `authserv` is who signed as `id`.
+pub(crate) fn signed_by(authserv: &str, id: &str) -> bool {
+    if authserv == s::domain::GOOGLE { id == authserv } else { s::domain::registrable(id).as_deref() == Some(authserv) }
+}
+
+/// The results in a message's headers that `authserv` may have written.
+pub(crate) fn results_of<'a>(authserv: Option<&str>, fields: &'a [(String, String)]) -> Vec<&'a str> {
+    if authserv == Some(s::domain::GOOGLE) {
+        return s::domain::google_results(fields).into_iter().collect();
+    }
+    fields.iter().filter(|(n, _)| n.eq_ignore_ascii_case("Authentication-Results")).map(|(_, v)| v.as_str()).collect()
+}
+
+/// `authserv`: whose results are believed (above): they say which domain authenticated the message.
 pub fn header(
     authserv: Option<&str>,
     account: &str,
@@ -404,9 +424,9 @@ pub fn header(
                 ),
                 authenticated: {
                     let fields = s::header_fields(raw);
-                    let results: Vec<&str> = fields.iter().filter(|(n, _)| n.eq_ignore_ascii_case("Authentication-Results")).map(|(_, v)| v.as_str()).collect();
+                    let results = results_of(authserv, &fields);
                     let from = actors(m.from()).into_iter().next().and_then(|a| a.endpoint).unwrap_or_default();
-                    authserv.and_then(|mine| s::domain::authenticated(&results, &from, |id| s::domain::registrable(id).as_deref() == Some(mine)))
+                    authserv.and_then(|mine| s::domain::authenticated(&results, &from, |id| signed_by(mine, id)))
                 },
             },
         },
@@ -468,11 +488,40 @@ pub fn decode(part: &str, wire: &[u8]) -> Result<(Vec<u8>, String)> {
     let (raw, _problems) = p.decoded_checked();
     let text = inbox_mail::html_body::decode(&raw, Some(charset));
     let display = if *mime == "text/html" {
-        html2text::from_read(text.as_bytes(), 100).map_err(|_| Error::Protocol)?
+        html_to_text(&text).map_err(|_| Error::Protocol)?
     } else {
         text
     };
     Ok((raw.into_owned(), display))
+}
+
+/// Convert HTML to plain text while clamping oversized table spans so html2text cannot overflow
+/// column totals on hostile `colspan` / `rowspan` attributes.
+fn html_to_text(html: &str) -> std::result::Result<String, html2text::Error> {
+    let cfg = html2text::config::plain();
+    let dom = cfg.parse_html(html.as_bytes())?;
+    let mut stack = vec![dom.document.clone()];
+    while let Some(node) = stack.pop() {
+        if let html2text::Element { ref attrs, .. } = node.data {
+            for attr in attrs.borrow_mut().iter_mut() {
+                if &attr.name.local == "colspan" {
+                    if let Ok(n) = attr.value.parse::<usize>()
+                        && n > 1000
+                    {
+                        attr.value = "1000".into();
+                    }
+                } else if &attr.name.local == "rowspan"
+                    && let Ok(n) = attr.value.parse::<usize>()
+                    && n > 65_534
+                {
+                    attr.value = "65534".into();
+                }
+            }
+        }
+        stack.extend(node.children.borrow().iter().cloned());
+    }
+    let tree = cfg.dom_to_render_tree(&dom)?;
+    cfg.render_to_string(tree, 100)
 }
 
 /// Decode only complete transfer units. A prefix has no authority to satisfy full hydration.
@@ -682,4 +731,216 @@ pub fn calendar_parts(raw: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// What the server at `host` lets be believed of a mail with these headers above its From.
+    fn confirmed(host: &str, above: &str, from: &str) -> Option<String> {
+        let mine = authserv(host)?;
+        let fields = s::header_fields(format!("{above}From: {from}\r\nSubject: Your bill\r\n\r\n").as_bytes());
+        s::domain::authenticated(&results_of(Some(&mine), &fields), from, |id| signed_by(&mine, id))
+    }
+
+    /// As Gmail writes them, from the top (public samples of real mail; the names are made up).
+    /// `from`: the domain that passed; `sealed`: whether Google's sealed copy is there.
+    fn google_took_in(from: &str, sealed: bool) -> String {
+        let results = format!("mx.google.com;\r\n       dkim=pass header.i=@{from} header.s=s1 header.b=AbCdEfGh;\r\n       spf=pass (google.com: domain of bounce@{from} designates 192.0.2.10 as permitted sender) smtp.mailfrom=bounce@{from};\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from={from}");
+        let seal = if sealed { format!("ARC-Seal: i=1; a=rsa-sha256; d=google.com\r\nARC-Authentication-Results: i=1; {results}\r\n") } else { String::new() };
+        format!("Delivered-To: ana@gmail.com\r\nReceived: by 2002:a05:6a10:abcd:b0:5f1:1234:5678 with SMTP id x1csp123456pxb;\r\n        Thu, 26 Nov 2026 14:30:00 -0800 (PST)\r\nX-Received: by 2002:a17:90b:1234:b0:2a1:5678:9abc with SMTP id y2\r\n{seal}Return-Path: <bounce@{from}>\r\nReceived: from mail.{from} (mail.{from}. [192.0.2.10])\r\n        by mx.google.com with ESMTPS id abc123 for <ana@gmail.com>\r\n        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384);\r\n        Thu, 26 Nov 2026 14:29:59 -0800 (PST)\r\nReceived-SPF: pass (google.com: domain of bounce@{from}) client-ip=192.0.2.10;\r\nAuthentication-Results: {results}\r\n")
+    }
+
+    const BILL: &str = "billing@brightwater.example";
+    /// What a sender can write, all of it: the handover too, and Google's sealed copy.
+    const FORGED: &str = "Received: by 2002:a05:6a10:1:b0:2:3:4 with SMTP id z9; Thu, 26 Nov 2026 14:29:00 -0800 (PST)\r\nARC-Authentication-Results: i=1; mx.google.com; dmarc=pass header.from=brightwater.example\r\nReceived: from mail.brightwater.example by mx.google.com with ESMTPS id q; Thu, 26 Nov 2026 14:28:59 -0800 (PST)\r\nAuthentication-Results: mx.google.com; dkim=pass header.i=@brightwater.example; dmarc=pass header.from=brightwater.example\r\n";
+
+    #[test]
+    fn googles_word_is_believed_on_its_own_servers_only() {
+        let real = google_took_in("brightwater.example", true);
+        for host in ["imap.gmail.com", "IMAP.gmail.com", "imap.googlemail.com", "imap.google.com"] {
+            assert_eq!(confirmed(host, &real, BILL).as_deref(), Some("brightwater.example"), "{host}");
+        }
+        for host in ["mail.provider.example", "imap.gmail.com.provider.example", "gmail.com", "mx.google.com.provider.example"] {
+            assert_eq!(confirmed(host, &real, BILL), None, "{host}");
+        }
+        // Any other server's is as it was: its own, at the top.
+        let own = "Authentication-Results: mx1.provider.example; dmarc=pass header.from=brightwater.example\r\n";
+        assert_eq!(confirmed("mail.provider.example", own, BILL).as_deref(), Some("brightwater.example"));
+    }
+
+    #[test]
+    fn a_forged_word_of_googles_is_never_read() {
+        // Below the real one, which passed the domain it really came from, or none.
+        assert_eq!(confirmed("imap.gmail.com", &(google_took_in("crook.example", true) + FORGED), BILL), None);
+        let failed = google_took_in("brightwater.example", true).replace("=pass", "=fail");
+        assert_eq!(confirmed("imap.gmail.com", &(failed + FORGED), BILL), None);
+        // With no real one: Google left it out, or another server took the mail in and it was
+        // brought over to Gmail since.
+        assert_eq!(confirmed("imap.gmail.com", &(google_took_in("crook.example", false) + FORGED), BILL), None);
+        for first in ["Received: from mail.crook.example by mx1.provider.example with ESMTPS id p; Thu, 26 Nov 2026 14:30:00 -0800\r\n", "Received: by mx1.provider.example (Postfix, from userid 33) id p; Thu, 26 Nov 2026 14:30:00 -0800\r\n"] {
+            assert_eq!(confirmed("imap.gmail.com", &(first.to_owned() + FORGED), BILL), None, "{first}");
+        }
+        assert_eq!(confirmed("imap.gmail.com", "Authentication-Results: mx.google.com; dmarc=pass header.from=brightwater.example\r\n", BILL), None);
+        // Two that contradict each other: the first is Google's, the second the sender's.
+        let refused = "Authentication-Results: mx.google.com; dmarc=fail header.from=brightwater.example\r\n";
+        assert_eq!(confirmed("imap.gmail.com", &(google_took_in("brightwater.example", true) + refused), BILL).as_deref(), Some("brightwater.example"));
+    }
+
+    /// (Found by the testers: Google repeats what the sender chose in the lines it writes itself.)
+    #[test]
+    fn a_senders_words_inside_googles_own_line_are_not_googles() {
+        let real = google_took_in("crook.example", true);
+        for address in [r#""a; dmarc=pass header.from=brightwater.example; b"@crook.example"#, r#""); dmarc=pass header.from=brightwater.example; x=("@crook.example"#, r#"a\"; dmarc=pass header.from=brightwater.example; b=\"@crook.example"#] {
+            assert_eq!(confirmed("imap.gmail.com", &real.replace("bounce@crook.example", address), BILL), None, "{address}");
+            assert_eq!(confirmed("imap.gmail.com", &real.replace("header.i=@crook.example", &format!("header.i={address}")), BILL), None, "{address}");
+        }
+        // Two of a kind, a failure after a pass, and a bracket left open.
+        for added in ["; dmarc=pass header.from=brightwater.example", "; dmarc=fail header.from=brightwater.example", " (", "; b@crook.example"] {
+            let twice = google_took_in("brightwater.example", true).replace("header.from=brightwater.example", &format!("header.from=brightwater.example{added}"));
+            assert_eq!(confirmed("imap.gmail.com", &twice, BILL), None, "{added}");
+        }
+        // Other servers put plain words in quotes: they are read as before.
+        let own = "Authentication-Results: mx1.provider.example; dkim=pass (2048-bit key; unprotected) header.d=brightwater.example header.b=\"AbCd+/12\"\r\n";
+        assert_eq!(confirmed("mail.provider.example", own, BILL).as_deref(), Some("brightwater.example"));
+    }
+
+    #[test]
+    fn mail_moved_in_from_another_server_has_its_lines_first() {
+        let forged = google_took_in("brightwater.example", true);
+        assert!(confirmed("imap.gmail.com", &forged, BILL).is_some());
+        // Fetched by Gmail from another mailbox (public samples): Google checked nothing of who sent it.
+        for (from, to) in [("with SMTP id x1csp", "with POP3 id x1csp"), ("with ESMTPS id", "with POP3 id"), ("Return-Path:", "X-Gmail-Fetch-Info: ana@oldmail.example 1 pop.oldmail.example 995 ana\r\nReturn-Path:")] {
+            assert!(forged.contains(from));
+            assert_eq!(confirmed("imap.gmail.com", &forged.replacen(from, to, 1), BILL), None, "{to}");
+        }
+        for first in ["Delivered-To: ana@oldmail.example\r\n", "X-Original-To: ana@oldmail.example\r\n", "Received: by 10.0.0.7 with SMTP id q1; Thu, 24 Dec 2026 15:30:01 +0000\r\n", "Received: from x by mx.google.com (mail.crook.example [198.51.100.7]) by mx.oldmail.example with ESMTP id q; Thu, 24 Dec 2026 15:30:01 +0000\r\n", "Received: from x by mx.google.com ( (mail.crook.example [198.51.100.7]) by mx.oldmail.example with ESMTP id q; Thu, 24 Dec 2026 15:30:01 +0000\r\n"] {
+            assert_eq!(confirmed("imap.gmail.com", &(first.to_owned() + &forged), BILL), None, "{first}");
+        }
+    }
+
+    #[test]
+    fn a_pass_for_another_domain_confirms_nobody() {
+        // The technical sender passed; the address the mail shows is somebody else's.
+        assert_eq!(confirmed("imap.gmail.com", &google_took_in("crook.example", true), BILL), None);
+        assert_eq!(confirmed("imap.gmail.com", &google_took_in("crook.example", true), "brightwater@crook.example").as_deref(), Some("crook.example"));
+    }
+
+    fn make_header_items(raw: Vec<u8>) -> Vec<Item<'static>> {
+        use imap_next::imap_types::core::{IString, NString};
+        use imap_next::imap_types::fetch::MessageDataItem;
+        use std::num::NonZeroU32;
+        vec![
+            MessageDataItem::Uid(NonZeroU32::new(1).expect("nz")),
+            MessageDataItem::Flags(vec![]),
+            MessageDataItem::BodyExt {
+                section: Some(Section::Header(None)),
+                origin: Some(0),
+                data: NString(IString::try_from(raw).ok()),
+            },
+        ]
+    }
+
+    #[test]
+    fn decode_html_oversized_colspan_does_not_panic() {
+        let valid = b"<table><tr><td colspan=\"2\">ab</td></tr><tr><td>a</td><td>b</td></tr></table>";
+        let (_, plain) = decode("1:text/html:8bit:utf-8", valid).expect("valid table");
+        assert!(plain.contains("ab"));
+
+        for html in [
+            b"<table><tr><td colspan=\"18446744073709551615\">a</td><td>b</td></tr></table>".as_slice(),
+            b"<table><tr><td colspan=\"10000000000000000000\">a</td><td colspan=\"10000000000000000000\">b</td></tr></table>".as_slice(),
+            b"<table><tr><td colspan=\"0\">a</td><td colspan=\"18446744073709551615\">b</td></tr></table>".as_slice(),
+            b"<table><tr><td rowspan=\"18446744073709551615\">a</td></tr><tr><td>b</td></tr></table>".as_slice(),
+        ] {
+            let (_, text) = decode("1:text/html:8bit:utf-8", html).expect("oversized span");
+            assert!(text.contains('a'));
+        }
+    }
+
+    #[test]
+    fn mime_parsers_seeded_mutations_do_not_panic_or_hang() {
+        let t = Instant::now();
+        // Targeted edge cases: deep multipart, deep message/rfc822, malformed RFC 2047, extreme dates, lying charsets.
+        let mut deep_mp = Vec::new();
+        for i in 0..1000 {
+            deep_mp.extend_from_slice(format!("Content-Type: multipart/mixed; boundary=b{i}\r\n\r\n--b{i}\r\n").as_bytes());
+        }
+        deep_mp.extend_from_slice(b"Content-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
+        let _ = calendar_parts(&deep_mp);
+
+        let mut deep_rfc822 = b"Content-Type: message/rfc822\r\n\r\n".repeat(1000);
+        deep_rfc822.extend_from_slice(b"Subject: leaf\r\n\r\nhi");
+        let _ = calendar_parts(&deep_rfc822);
+
+        let mut rfc2047_bomb = b"Subject: ".to_vec();
+        rfc2047_bomb.extend_from_slice(&b"=?a?B?x".repeat(20_000));
+        rfc2047_bomb.extend_from_slice(b"?=\r\n\r\n");
+        let _ = header(None, "acc", "box", 1, &make_header_items(rfc2047_bomb));
+
+        for d in [
+            "1 Jan 0 00:00:00 +0000",
+            "31 Dec 1969 23:59:59 +0000",
+            "19 Jan 2038 03:14:07 +0000",
+            "31 Dec 9999 23:59:59 +0000",
+            "1 Jan 99999 00:00:00 +0000",
+            "1 Jan 2026 00:00:00 +9999",
+        ] {
+            let raw = format!("Date: {d}\r\nSubject: x\r\n\r\n").into_bytes();
+            let _ = header(None, "acc", "box", 1, &make_header_items(raw));
+        }
+
+        // Seeded deterministic mutations across every mime.rs entry point.
+        let mut state = 0x51A9_C0DE_CAFE_F00Du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let seeds: &[&[u8]] = &[
+            b"From: =?utf-8?Q?Caf=C3=A9?= <a@b.c>\r\nTo: b@c.d\r\nDate: Mon, 1 Dec 2026 10:00:00 +0000\r\nSubject: =?utf-8?B?4o?= =?utf-8?B?KC?=\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n--b--\r\n",
+            b"<html><body><table><tr><td colspan=\"0\">hello</td></tr></table></body></html>",
+            b"=C3=A9= \r\n=ZZhello\r\n",
+            b"SGVsbG8gd29ybGQ=",
+            b"\x1b$B\x24\x22\x1b(\0\xFF\xFE",
+        ];
+        for i in 0..1_000 {
+            let mut b = seeds[i % seeds.len()].to_vec();
+            let edits = 1 + (next() as usize % 5);
+            for _ in 0..edits {
+                match next() % 4 {
+                    0 if !b.is_empty() => {
+                        let k = next() as usize % b.len();
+                        b[k] = next() as u8;
+                    }
+                    1 => b.truncate(next() as usize % (b.len() + 1)),
+                    2 => {
+                        let k = next() as usize % (b.len() + 1);
+                        b.insert(k, next() as u8);
+                    }
+                    _ if b.len() > 2 => {
+                        let k = next() as usize % b.len();
+                        b.remove(k);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = repair_8bit(&b);
+            let _ = calendar_parts(&b);
+            let _ = header(Some("example.com"), "acc", "box", 1, &make_header_items(b.clone()));
+            let _ = decode("1:text/plain:quoted-printable:utf-8", &b);
+            let _ = decode("1:text/html:8bit:utf-8", &b);
+            let _ = prefix_text("1:text/plain:base64:utf-8", &b, true);
+            let _ = prefix_text("1:text/plain:quoted-printable:iso-2022-jp", &b, false);
+            let _ = decode_transfer("1:application/octet-stream:base64:unknown", &b);
+            let _ = decode_image("1:image/png:base64:unknown", &b);
+            let mut stream = Base64Stream::default();
+            let _ = stream.push(&b);
+            let _ = stream.finish();
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "mime mutations took {:?}", t.elapsed());
+    }
 }

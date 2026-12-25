@@ -26,6 +26,10 @@ pub struct InvitationFacts {
     pub local_end: Option<String>,
     /// Round 13: the person's answer, kept (it lasts across restarts); None before one.
     pub answer: Option<KeptAnswer>,
+    /// Which date of a series this is, "" for the event itself. `RespondInvitation` wants it back:
+    /// a series and its moved dates share one uid.
+    #[serde(default)]
+    pub instance: String,
 }
 /// Round 13: an invitation's answer as kept: what, when, the SEQUENCE it answered, the reply
 /// while it is still held (DiscardHeldSend takes it back), and for a later version of the
@@ -48,6 +52,9 @@ pub struct MessageHeaders {
     pub reply_to: Vec<String>,
     pub list_unsubscribe: Option<String>,
     pub delivered_to: Option<Vec<String>>,
+    /// The message's own subject, where it's kept: a reply can change it.
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 /// What the reader can show of a message's text, on or offline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,14 +110,68 @@ pub struct ReaderMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Impostor {
     /// The sender's name is someone the person writes to, at another address; `usual` is the
-    /// address the person last wrote to them at.
-    Name { usual: String },
+    /// address the person last wrote to them at. `asks`: whether it wants money (`Some(true)`),
+    /// a password or a sign-in (`Some(false)`), or neither. With neither it is most often that
+    /// person on another address of theirs: worth a line in the reader, not a warning in a list.
+    Name {
+        usual: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asks: Option<bool>,
+    },
     /// The sender's domain looks like `like` (a domain the person writes to, one of their own,
     /// or a well-known one) without being it.
     Lookalike { domain: String, like: String },
     /// Nothing authenticated it as coming from `domain`, the person has never written to the
     /// sender, and it asks for money (`money`) or for a password or a sign-in (`!money`).
     Unverified { domain: String, money: bool },
+}
+
+/// What a warning calls a sender: a person by their first name, and by the whole of it where the
+/// first word says too little ("Dr. Weber", "J. Weber", "The Alder Clinic", "St. Mary's School").
+/// None when there's only an address. Cut where it's long, so what the mail asks for keeps its room.
+fn called(who: &str) -> Option<String> {
+    const ROOM: usize = 24;
+    let is = |w: &str, words: &[&str]| words.contains(&w.trim_end_matches('.').to_lowercase().as_str());
+    let who = who.trim();
+    if who.is_empty() || who.contains('@') {
+        return None;
+    }
+    // A directory writes "Ruiz, Ana"; a company or a degree has a comma of its own.
+    let (name, turned) = match who.split_once(',') {
+        Some((name, end)) if is(end.trim(), &["inc", "llc", "ltd", "co", "corp", "gmbh", "phd", "md", "jr", "sr", "esq", "ii", "iii"]) => (name, false),
+        Some((_, given)) if !given.trim().is_empty() => (given, true),
+        Some((name, _)) => (name, false),
+        None => (who, false),
+    };
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let titles = words.iter().take_while(|w| is(w, &["dr", "mr", "mrs", "ms", "mx", "prof", "sir"])).count();
+    let first = words.get(titles).copied().unwrap_or("");
+    let little = first.chars().count() < 2 || first.ends_with('.') || first.ends_with("'s") || first.ends_with("’s") || first.eq_ignore_ascii_case("the");
+    let family = titles > 0 && !turned && words.len() == titles + 1;
+    let name = if little || family { who } else { first };
+    Some(if name.chars().count() > ROOM { format!("{}…", name.chars().take(ROOM - 1).collect::<String>().trim_end()) } else { name.to_owned() })
+}
+
+impl Impostor {
+    /// Sure enough to warn about in a list, before the mail is opened: a look-alike domain, or a
+    /// known name on a new address that wants money or a password. `Unverified` isn't: a small
+    /// shop's or a club's honest server often signs nothing, so it stays a line in the reader.
+    pub fn warns(&self) -> bool {
+        matches!(self, Impostor::Lookalike { .. } | Impostor::Name { asks: Some(_), .. })
+    }
+
+    /// The warning a row carries (`Summary.warning`), of a sender the row names `who`: what's
+    /// wrong, then what it wants. None where it isn't sure enough to warn (`warns`).
+    pub fn warning(&self, who: &str) -> Option<String> {
+        match self {
+            Impostor::Name { asks: Some(money), .. } => {
+                let whose = called(who).map_or_else(|| "their".to_owned(), |name| format!("{name}'s"));
+                Some(format!("Not {whose} usual address, asks for {}", if *money { "money" } else { "a password" }))
+            }
+            Impostor::Lookalike { like, .. } => Some(format!("Pretends to be {like}")),
+            Impostor::Name { asks: None, .. } | Impostor::Unverified { .. } => None,
+        }
+    }
 }
 /// One schema.org fact: a type kept (ViewAction, TrackAction, ConfirmAction, SaveAction, Order,
 /// ParcelDelivery, FlightReservation, EventReservation, Invoice), the sender's name for it, its
@@ -193,7 +254,8 @@ pub struct DraftChange {
     pub account: String,
     pub server: DraftServer,
     /// On a conflict (round 11): the other version's message (an entry of the account), to
-    /// open it without searching.
+    /// open it without searching. Sent from elsewhere: the draft that has what was written here
+    /// past what was sent.
     pub other: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -201,4 +263,42 @@ pub struct CheckProgress {
     pub request: u64,
     pub action_id: Option<i64>,
     pub state: String,
+}
+
+#[cfg(test)]
+mod impostor_tests {
+    use super::Impostor;
+
+    #[test]
+    fn a_rows_warning_says_whats_wrong_then_what_it_wants() {
+        let name = |asks| Impostor::Name { usual: "ana@postbox.example".into(), asks };
+        assert_eq!(name(Some(true)).warning("Ana Ruiz").as_deref(), Some("Not Ana's usual address, asks for money"));
+        assert_eq!(name(Some(false)).warning("ana@quickpost.example").as_deref(), Some("Not their usual address, asks for a password"));
+        for (who, whose) in [
+            ("Ruiz, Ana", "Ana's"),
+            ("Weber, Dr. Ana", "Ana's"),
+            ("Dr. Weber", "Dr. Weber's"),
+            ("Dr. Ana Weber", "Ana's"),
+            ("J. Weber", "J. Weber's"),
+            ("J Weber", "J Weber's"),
+            ("Ruiz, A.", "Ruiz, A.'s"),
+            ("The Alder Clinic", "The Alder Clinic's"),
+            ("St. Mary's School", "St. Mary's School's"),
+            ("Ana's Bakery", "Ana's Bakery's"),
+            ("Ana Ruiz, PhD", "Ana's"),
+            ("Alder, Inc.", "Alder's"),
+            ("The Northern Alder Clinic of Rainier City", "The Northern Alder Clin…'s"),
+            ("Ana", "Ana's"),
+            ("  ", "their"),
+        ] {
+            assert_eq!(name(Some(true)).warning(who), Some(format!("Not {whose} usual address, asks for money")));
+        }
+        let like = Impostor::Lookalike { domain: "p0stbox.example".into(), like: "postbox.example".into() };
+        assert_eq!(like.warning("Postbox").as_deref(), Some("Pretends to be postbox.example"));
+        // A friend on a new address who asks for nothing, and a small shop's unsigned mail.
+        let unsigned = Impostor::Unverified { domain: "shop.example".into(), money: true };
+        for quiet in [name(None), unsigned] {
+            assert!(!quiet.warns() && quiet.warning("Ana Ruiz").is_none());
+        }
+    }
 }

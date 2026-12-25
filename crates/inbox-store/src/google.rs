@@ -328,6 +328,25 @@ impl Store {
             .query_map([a, c], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// A conversation's messages in order, without one's own drafts: what was sent and received
+    /// (every message where it's only drafts).
+    pub fn letter_ids(&self, a: &str, c: &str) -> Result<Vec<String>> {
+        let is_draft = crate::projection::draft("e");
+        let ids: Vec<String> = self
+            .db
+            .prepare(&format!("SELECT e.id FROM entries e WHERE e.a=?1 AND e.conversation=?2 AND NOT {is_draft} ORDER BY e.date_ms,e.id"))?
+            .query_map([a, c], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if ids.is_empty() { self.member_ids(a, c) } else { Ok(ids) }
+    }
+    /// The person's own unsent drafts among a conversation's messages.
+    pub fn unsent_ids(&self, a: &str, c: &str) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .prepare(&format!("SELECT e.id FROM entries e WHERE e.a=?1 AND e.conversation=?2 AND {}", crate::projection::draft("e")))?
+            .query_map([a, c], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn google_manifest(
         &mut self,
         a: &str,

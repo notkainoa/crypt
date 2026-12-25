@@ -5,7 +5,7 @@
 //! mailbox launches immediately rich, balanced, and searchable with zero API keys.
 use crate::triage::{TriageCommit, TriageRecord};
 use crate::{Result, Store};
-use inbox_api::Key;
+use inbox_api::{Key, LocalClock};
 use inbox_api::triage::{
     ActionEmphasis, ActionKind, ActionSlot, AiChatMessage, AiChatMessageStatus, AiChatRole,
     AiChatScope, AiCitation, AplosJob, ConfirmationPolicy, DecidedBy, HeroBookingKind, HeroFact,
@@ -43,8 +43,9 @@ impl Store {
 
         let mut updated = Vec::with_capacity(candidates.len());
         let mut any_written = false;
+        let day = demo_clock(self, now_ms);
         for conv in &candidates {
-            let mut rec = build_record(conv, now_ms);
+            let mut rec = build_record(conv, &day);
             rec.decided_from_entry = self.triage_input_entry(&conv.account, &conv.id)?;
             match self.put_thread_triage(&rec, None, now_ms)? {
                 TriageCommit::Written { .. } => {
@@ -158,8 +159,9 @@ pub fn seed_demo_triage(store: &mut Store, now_ms: i64) -> Result<usize> {
 
     let candidates = load_untriaged_synthetic(store)?;
     let mut written = 0usize;
+    let day = demo_clock(store, now_ms);
     for conv in &candidates {
-        let mut rec = build_record(conv, now_ms);
+        let mut rec = build_record(conv, &day);
         rec.decided_from_entry = store.triage_input_entry(&conv.account, &conv.id)?;
         let commit = store.put_thread_triage(&rec, Some(0), now_ms)?;
         if matches!(commit, TriageCommit::Written { .. }) {
@@ -871,15 +873,25 @@ fn fact(label: &str, value: impl Into<String>, copyable: bool) -> SummaryFact {
     SummaryFact { label: label.to_owned(), value: value.into(), copyable }
 }
 
-/// Civil UTC midnight (ms since epoch) `days` after `now_ms`'s UTC date.
-fn civil_midnight_offset(now_ms: i64, days: i64) -> i64 {
-    (now_ms.div_euclid(DAY_MS) + days) * DAY_MS
+/// The clock the demo's mail was written by: its deadlines count from the day its own words do
+/// ("Due date: December 26"), whenever it is sorted. Counted from the moment of sorting, a demo
+/// made before midnight and sorted after it, or sorted again another day, had labels a day off
+/// its mail.
+fn demo_clock(store: &Store, now_ms: i64) -> LocalClock {
+    store.demo().map_or_else(|_| LocalClock::system(now_ms), |d| LocalClock::new(d.epoch_ms, d.offset_s))
 }
 
-/// Civil UTC midnight of the next upcoming `target_dow` (`0 = Sun, 1 = Mon, ..., 4 = Thu, 6 = Sat`)
-/// strictly after `now_ms`'s UTC date (1..=7 days ahead).
-fn next_weekday_midnight(now_ms: i64, target_dow: i64) -> i64 {
-    let today = now_ms.div_euclid(DAY_MS);
+/// The civil date `days` after the clock's own today, as a date-only deadline is kept (that
+/// date's UTC midnight). "Today" is the day on that clock: read as the UTC day, an evening in the
+/// Americas was already tomorrow and every demo deadline came out a day late.
+fn civil_midnight_on(clock: &LocalClock, days: i64) -> i64 {
+    (clock.today() + days) * DAY_MS
+}
+
+/// The next upcoming `target_dow` (`0 = Sun, 1 = Mon, ..., 4 = Thu, 6 = Sat`) strictly after the
+/// clock's own today (1..=7 days ahead), kept as [`civil_midnight_on`] keeps a date.
+fn next_weekday_on(clock: &LocalClock, target_dow: i64) -> i64 {
+    let today = clock.today();
     // 1970-01-01 was Thursday (4).
     let today_dow = (today + 4).rem_euclid(7);
     let mut delta = (target_dow - today_dow).rem_euclid(7);
@@ -925,6 +937,7 @@ fn base_record(
         due_date_only: false,
         awaiting_reply: matches!(section, Some(HomeSection::WaitingOn)),
         waiting_overdue: false,
+        quote: None,
         why: None,
         prompt_injection_suspected: false,
         model: Some(DEMO_MODEL.to_owned()),
@@ -952,7 +965,7 @@ fn clamp_short(s: &str) -> String {
 }
 
 /// Builds a handcrafted `TriageRecord` for one synthetic conversation.
-fn build_record(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
+fn build_record(conv: &ConvInfo, day: &LocalClock) -> TriageRecord {
     // 1. Impostor / Phishing guard first (never emit links, pay pills, or AI summary!)
     let (_, latest_email) = conv.latest_sender();
     let lower_email = latest_email.to_ascii_lowercase();
@@ -961,13 +974,13 @@ fn build_record(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
     }
 
     // 2. Curated RAG showcase threads (`aplos-*`)
-    let mut rec = if let Some(rec) = build_showcase(conv, now_ms) {
+    let mut rec = if let Some(rec) = build_showcase(conv, day) {
         rec
     // 3. Smart cards (`cards.rs` deterministic signatures)
-    } else if let Some(rec) = build_card(conv, now_ms) {
+    } else if let Some(rec) = build_card(conv, day) {
         rec
     // 4. Curated human scripts (`conversations.rs` subjects)
-    } else if let Some(rec) = build_human_script(conv, now_ms) {
+    } else if let Some(rec) = build_human_script(conv, day) {
         rec
     // 5. Machine-sent & fallback conversations by category
     } else {
@@ -978,7 +991,7 @@ fn build_record(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
             "Notifications" => build_notification(conv),
             "Promotions" => build_promotion(conv),
             "Social" => build_social(conv),
-            _ => build_generic_people(conv, now_ms),
+            _ => build_generic_people(conv, day),
         }
     };
 
@@ -1005,16 +1018,12 @@ fn build_record(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
     rec
 }
 
+/// Mail that looks like someone it isn't: in Updates under its warning, never in Needs you (it
+/// asks for nothing the person should do) and never out of the inbox (a wrong flag would hide
+/// real mail).
 fn build_impostor(conv: &ConvInfo) -> TriageRecord {
-    let mut rec = base_record(
-        conv,
-        AplosJob::Other,
-        SidebarBucket::EverythingElse,
-        None,
-        Treatment::Hidden,
-    );
+    let mut rec = base_record(conv, AplosJob::Update, SidebarBucket::Home, Some(HomeSection::Updates), Treatment::Full);
     rec.confidence = 0.99;
-    rec.prompt_injection_suspected = true;
     rec.short_summary = None;
     rec.summary = None;
     rec.why = None;
@@ -1024,7 +1033,7 @@ fn build_impostor(conv: &ConvInfo) -> TriageRecord {
     rec
 }
 
-fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
+fn build_showcase(conv: &ConvInfo, day: &LocalClock) -> Option<TriageRecord> {
     let prov = conv.newest_id();
     let rec = match conv.id.as_str() {
         "aplos-tokyo-flight" => {
@@ -1147,10 +1156,10 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         "aplos-q3-budget" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
             r.confidence = 0.97;
-            r.due_date_ms = Some(civil_midnight_offset(now_ms, 0));
+            r.due_date_ms = Some(civil_midnight_on(day, 0));
             r.due_date_only = true;
             r.short_summary = Some("Priya needs sign-off on Option B ($4,800/mo cloud cap, $18/mo Pro) by 5:00 PM today.".into());
-            r.why = Some("Direct approval request from Priya with a 5:00 PM today deadline".into());
+            r.why = Some("Asks for your approval".into());
             r.row_actions = vec![
                 row_secondary(ActionKind::Snooze, "Snooze", "aplos-q3-budget:snooze"),
                 with_draft(row_primary(ActionKind::QuickReply, "Quick reply", "aplos-q3-budget:reply"), "Hi Priya — Option B ($4,800/mo cap, $18/mo Pro) is approved on my end."),
@@ -1180,11 +1189,11 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         "aplos-stratus-invoice" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
             r.confidence = 0.97;
-            let due_ms = civil_midnight_offset(now_ms, 3);
+            let due_ms = civil_midnight_on(day, 3);
             r.due_date_ms = Some(due_ms);
             r.due_date_only = true;
             r.short_summary = Some("Unpaid Stratus Cloud invoice #INV-2026-0941 for $3,420.00 is due in 3 days.".into());
-            r.why = Some("Unpaid vendor invoice due in 3 days".into());
+            r.why = Some("Unpaid bill or invoice with amount due".into());
             r.row_actions = vec![
                 with_detail(row_secondary(ActionKind::ViewAttachment, "View PDF", "aplos-stratus-invoice-m0-a0"), "INV-2026-0941.pdf"),
                 with_confirm(
@@ -1336,7 +1345,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                     carrier: Some("Parcelpath".into()),
                     item: Some("Fellow Stagg EKG Pro".into()),
                     number: Some("PP84920173".into()),
-                    arrives: Some(HeroWall { ms: civil_midnight_offset(now_ms, 0), date_only: true }),
+                    arrives: Some(HeroWall { ms: civil_midnight_on(day, 0), date_only: true }),
                     link: Some("https://parcelpath.example/track/PP84920173".into()),
                 }),
                 facts: vec![
@@ -1391,7 +1400,7 @@ fn build_showcase(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
     Some(rec)
 }
 
-fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
+fn build_card(conv: &ConvInfo, day: &LocalClock) -> Option<TriageRecord> {
     let (_, email) = conv.latest_sender();
     let lower = email.to_ascii_lowercase();
     let prov = conv.newest_id();
@@ -1515,8 +1524,8 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                 airline: Some("Northwind Air".into()),
                 from: "SFO".into(),
                 to: "JFK".into(),
-                departs: Some(HeroWall { ms: civil_midnight_offset(now_ms, 3) + 9 * HOUR_MS + 30 * 60_000, date_only: false }),
-                arrives: Some(HeroWall { ms: civil_midnight_offset(now_ms, 3) + 18 * HOUR_MS + 5 * 60_000, date_only: false }),
+                departs: Some(HeroWall { ms: civil_midnight_on(day, 3) + 9 * HOUR_MS + 30 * 60_000, date_only: false }),
+                arrives: Some(HeroWall { ms: civil_midnight_on(day, 3) + 18 * HOUR_MS + 5 * 60_000, date_only: false }),
                 confirmation: Some("K7Q2MX".into()),
                 link: None,
             }),
@@ -1549,7 +1558,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
             hero: Some(HeroFact::Booking {
                 kind: HeroBookingKind::Event,
                 name: "The Lantern Quartet".into(),
-                starts: Some(HeroWall { ms: civil_midnight_offset(now_ms, 5) + 19 * HOUR_MS + 30 * 60_000, date_only: false }),
+                starts: Some(HeroWall { ms: civil_midnight_on(day, 5) + 19 * HOUR_MS + 30 * 60_000, date_only: false }),
                 ends: None,
                 place: Some("Fieldhouse Hall, 40 Mill Lane".into()),
                 confirmation: Some("FH-20931".into()),
@@ -1571,17 +1580,17 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
     if lower == "billing@studionorth.example" {
         let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
         r.confidence = 0.96;
-        let due_ms = civil_midnight_offset(now_ms, 16);
+        let due_ms = civil_midnight_on(day, 16);
         r.due_date_ms = Some(due_ms);
         r.due_date_only = true;
         r.short_summary = Some("Unpaid Studio North invoice INV-2041 for €1.204,00 (retainer + illustration).".into());
-        r.why = Some("Unpaid contractor invoice requiring payment".into());
+        r.why = Some("Unpaid bill or invoice with amount due".into());
         r.row_actions = vec![with_confirm(
-            row_primary(ActionKind::PayInvoice, "Pay €1.204", "inv-2041"),
+            with_url(row_primary(ActionKind::PayInvoice, "Pay €1.204,00", "https://studionorth.example/pay/INV-2041"), "https://studionorth.example/pay/INV-2041"),
             ConfirmationPolicy::ConfirmPopover,
         )];
         r.reader_actions = vec![
-            with_confirm(reader_act(ActionKind::PayInvoice, "Pay €1.204,00", "inv-2041:pay"), ConfirmationPolicy::ConfirmPopover),
+            with_confirm(with_url(reader_act(ActionKind::PayInvoice, "Pay €1.204,00", "https://studionorth.example/pay/INV-2041:pay"), "https://studionorth.example/pay/INV-2041"), ConfirmationPolicy::ConfirmPopover),
             with_code(reader_act(ActionKind::CopyCode, "Copy INV-2041", "INV-2041"), "INV-2041"),
             reader_act(ActionKind::Snooze, "Remind me next week", "inv-2041:snooze"),
         ];
@@ -1633,7 +1642,7 @@ fn build_card(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
     None
 }
 
-fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
+fn build_human_script(conv: &ConvInfo, day: &LocalClock) -> Option<TriageRecord> {
     let prov = conv.newest_id();
     let t = conv.title.as_str();
 
@@ -1799,7 +1808,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
     match t {
         "Q1 planning doc, your section" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(next_weekday_midnight(now_ms, 4));
+            r.due_date_ms = Some(next_weekday_on(day, 4));
             r.due_date_only = true;
             r.short_summary = Some("Priya asks for sync reliability goals, rough sizing, and offline-edits sequencing by Thursday.".into());
             r.why = Some("Direct request from Priya with a Thursday deadline".into());
@@ -1832,7 +1841,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Wren & Fox menu boards" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(civil_midnight_offset(now_ms, 3));
+            r.due_date_ms = Some(civil_midnight_on(day, 3));
             r.due_date_only = true;
             r.short_summary = Some("Juliet wants slightly larger prices and sourdough instead of cinnamon bun by the 5th.".into());
             r.why = Some("Client revision request ahead of printing on the 8th".into());
@@ -1865,13 +1874,13 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Class trip consent form" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(civil_midnight_offset(now_ms, 2));
+            r.due_date_ms = Some(civil_midnight_on(day, 2));
             r.due_date_only = true;
             r.short_summary = Some("Return Pip's Riverside Museum consent form and pay £8 by Friday 5 December.".into());
             r.why = Some("School permission form and £8 fee with deadline".into());
             r.row_actions = vec![
                 with_detail(row_secondary(ActionKind::ViewAttachment, "Consent PDF", "t0015-pdf"), "trip-consent-form.pdf"),
-                with_confirm(row_primary(ActionKind::PayInvoice, "Pay £8", "t0015-pay"), ConfirmationPolicy::ConfirmPopover),
+                with_confirm(with_url(row_primary(ActionKind::PayInvoice, "Pay £8", "https://hillside-primary.example/payments"), "https://hillside-primary.example/payments"), ConfirmationPolicy::ConfirmPopover),
             ];
             r.reader_actions = vec![
                 with_detail(reader_act(ActionKind::ViewAttachment, "Open trip-consent-form.pdf", "t0015-pdf"), "trip-consent-form.pdf"),
@@ -1892,7 +1901,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Pip's party on Saturday" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(next_weekday_midnight(now_ms, 6));
+            r.due_date_ms = Some(next_weekday_on(day, 6));
             r.due_date_only = true;
             r.short_summary = Some("Sasha asks you to pick up the paid cake on Mill Road (from 9 AM) and grab 7 candles.".into());
             r.why = Some("Family task for Saturday's 4 PM party".into());
@@ -1925,7 +1934,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Larkspur rollout: field teams in March" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(civil_midnight_offset(now_ms, 2));
+            r.due_date_ms = Some(civil_midnight_on(day, 2));
             r.due_date_only = true;
             r.short_summary = Some("Kemi attached the 140-device March rollout plan and asks 2 offline-sync questions.".into());
             r.why = Some("Customer technical questions ahead of March rollout".into());
@@ -1958,7 +1967,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
         }
         "Proof for Wren & Fox" => {
             let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(HomeSection::NeedsYou), Treatment::Brief);
-            r.due_date_ms = Some(civil_midnight_offset(now_ms, 1));
+            r.due_date_ms = Some(civil_midnight_on(day, 1));
             r.due_date_only = true;
             r.short_summary = Some("Oskar attached the menu-board proof — check darker green on page 2 to approve printing.".into());
             r.why = Some("Print proof waiting on your color sign-off".into());
@@ -2036,7 +2045,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                     ("Nothing else from me", "All my 4.13 changes are in and reviewed."),
                 ),
             };
-            r.due_date_ms = Some(civil_midnight_offset(now_ms, due_days));
+            r.due_date_ms = Some(civil_midnight_on(day, due_days));
             r.due_date_only = true;
             r.short_summary = Some(short.into());
             r.why = Some("Actionable request with an upcoming deadline".into());
@@ -2112,7 +2121,7 @@ fn build_human_script(conv: &ConvInfo, now_ms: i64) -> Option<TriageRecord> {
                 ),
             };
             r.short_summary = Some(short.into());
-            r.why = Some("Personal message from someone you know".into());
+            r.why = Some("Direct message asking for your input".into());
             if conv.is_unread() {
                 r.row_actions = vec![with_draft(
                     row_primary(ActionKind::QuickReply, "Quick reply", &format!("{}:qr", conv.id)),
@@ -2591,7 +2600,7 @@ fn build_social(conv: &ConvInfo) -> TriageRecord {
     r
 }
 
-fn build_generic_people(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
+fn build_generic_people(conv: &ConvInfo, day: &LocalClock) -> TriageRecord {
     let (who, _) = conv.external_sender();
     let lead = clean_preview_lead_or(conv.newest_preview(), &conv.title);
     let short = if who.trim().is_empty() {
@@ -2600,7 +2609,7 @@ fn build_generic_people(conv: &ConvInfo, now_ms: i64) -> TriageRecord {
         clamp_short(&format!("{who}: {lead}"))
     };
     let waiting = conv.last_from_me() && conv.newest_preview().contains('?');
-    let overdue = waiting && conv.newest().is_some_and(|e| now_ms.saturating_sub(e.date_ms) >= 3 * DAY_MS);
+    let overdue = waiting && conv.newest().is_some_and(|e| day.now_ms.saturating_sub(e.date_ms) >= 3 * DAY_MS);
     let section = if waiting { HomeSection::WaitingOn } else { HomeSection::NeedsYou };
     let mut r = base_record(conv, AplosJob::Ask, SidebarBucket::Home, Some(section), Treatment::Full);
     r.awaiting_reply = waiting;
@@ -2719,11 +2728,14 @@ mod tests {
     struct Profile(PathBuf);
     impl Profile {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             Self(std::env::temp_dir().join(format!(
-                "inbox-demo-triage-{name}-{}-{stamp}",
+                "inbox-demo-triage-{name}-{}-{stamp}-{n}",
                 std::process::id()
             )))
         }
@@ -2895,6 +2907,19 @@ mod tests {
     }
 
     #[test]
+    fn deadlines_count_from_the_persons_own_day() {
+        // 8 PM on Wednesday Dec 23, 2026 in California: already the 24th in Greenwich.
+        let evening = LocalClock::new(1_798_084_800_000, -8 * 3600);
+        let day = |d: i64| (20_810 + d) * DAY_MS;
+        assert_eq!(civil_midnight_on(&evening, 0), day(0), "due today is the 23rd");
+        assert_eq!(civil_midnight_on(&evening, 1), day(1));
+        assert_eq!(next_weekday_on(&evening, 4), day(1), "the next Thursday is tomorrow");
+        assert_eq!(next_weekday_on(&evening, 3), day(7), "never today itself");
+        // The same instant in Tokyo is Thursday the 24th.
+        assert_eq!(civil_midnight_on(&LocalClock::new(evening.now_ms, 9 * 3600), 0), day(1));
+    }
+
+    #[test]
     fn seed_demo_triage_populates_all_tabs_buckets_restraint_and_fts() {
         let (_dir, mut st, now) = seed_full_demo_store("full");
 
@@ -2955,7 +2980,8 @@ mod tests {
                     btn.label
                 );
             }
-            if !tri.prompt_injection_suspected {
+            // (A likely scam says nothing of itself: only its warning.)
+            if !tri.prompt_injection_suspected && !matches!(c.as_str(), "t0255" | "t0256") {
                 let s = tri
                     .row
                     .short_summary
@@ -2989,10 +3015,10 @@ mod tests {
         assert!(zero_btns >= 13, "expected calm majority of 0-button rows (0={zero_btns}, 1={one_btn}, 2={two_btns})");
         assert!(one_btn >= 4 && two_btns >= 3);
 
-        // Verify impostor/phishing threads have prompt_injection_suspected=true and 0 actions/summaries
+        // Mail that looks like someone it isn't: in Updates, never in Needs you, with nothing to press
         for id in ["t0255", "t0256"] {
             let tri = st.thread_triage("personal", id).expect("impostor").expect("some");
-            assert!(tri.prompt_injection_suspected);
+            assert_eq!(tri.row.section, Some(HomeSection::Updates));
             assert!(tri.row.row_actions.is_empty());
             assert!(tri.reader_actions.is_empty());
             assert!(tri.row.short_summary.is_none());

@@ -330,6 +330,11 @@ pub fn repair(dir: &Path) -> Result<Repair> {
         db.execute_batch("DETACH DATABASE d")?;
         for t in &partial_derived {
             db.execute(&format!("DELETE FROM {}", quote(t)), [])?;
+            // Which texts are only a beginning isn't known any more: the ones long enough to be are
+            // fetched again, and marked again as they come.
+            if t == "part_cut" && plain.iter().any(|(n, _)| n == "parts") {
+                db.execute("UPDATE parts SET original=NULL,readable=NULL WHERE mime LIKE 'text/%' AND size>8*1024*1024", [])?;
+            }
         }
         // Indexes and triggers after the rows (triggers would otherwise fire on the copy).
         for (kind, _, sql) in &schema {

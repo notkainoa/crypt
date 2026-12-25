@@ -932,6 +932,28 @@ fn triage_overrides_survive_conversation_deletion_and_repoint_on_merge() {
 // -----------------------------------------------------------------------------
 
 #[test]
+fn a_senders_rule_is_for_whoever_wrote_last() {
+    let (_dir, mut st) = open_test_store("rule-sender");
+    let t = now_ms();
+    // David starts a conversation, Priya answers in it, and the person files Priya's mail.
+    ingest_mail_at(&mut st, "budget", "e1", "david", "People", true, true, t - 2_000);
+    ingest_mail_at(&mut st, "budget", "e2", "priya", "People", true, true, t - 1_000);
+    st.set_triage_override(
+        &TriageFeedback {
+            thread_key: Key::new("acct1", "budget"),
+            bucket: Some(SidebarBucket::Home),
+            section: Some(HomeSection::Updates),
+            treatment: None,
+            remember_sender: true,
+        },
+        t,
+    )
+    .unwrap();
+    let senders: Vec<String> = st.list_triage_sender_rules().unwrap().into_iter().map(|r| r.sender).collect();
+    assert_eq!(senders, ["priya@example.com"], "the sorting looks rules up by who wrote last");
+}
+
+#[test]
 fn record_triage_signal_offers_once_on_third_distinct_see_full_and_sender_rules_match() {
     assert_eq!(LEARNING_OFFER_AT, 3);
     let (_dir, mut st) = open_test_store("learning-and-rules");
@@ -986,7 +1008,8 @@ fn record_triage_signal_offers_once_on_third_distinct_see_full_and_sender_rules_
     st.ingest("acct1", "main", self_page).unwrap();
     assert_eq!(st.record_triage_signal("acct1", "self-only", "see_full", t + 7).unwrap(), (0, false));
 
-    // Sender rules: exact `shape` rule beats wildcard `""`, falls back to `""`, delete tombstones.
+    // Sender rules: what the person said of all of a sender's mail beats what was learned of one shape,
+    // which beats a wider rule that was learned too; delete tombstones.
     st.put_sender_rule(&SenderRule {
         account: "acct1".into(),
         sender: "Digest-Bot@Example.com".into(), // normalized to lowercase
@@ -1014,7 +1037,9 @@ fn record_triage_signal_offers_once_on_third_distinct_see_full_and_sender_rules_
     })
     .unwrap();
 
-    let exact = st.sender_rule("acct1", "digest-bot@example.com", "invoice #N").unwrap().expect("exact shape");
+    let said = st.sender_rule("acct1", "digest-bot@example.com", "invoice #N").unwrap().expect("what they said");
+    assert_eq!((said.bucket, said.shape.as_str()), (Some(SidebarBucket::Newsletters), ""));
+    let exact = st.sender_rule_of("acct1", "digest-bot@example.com", "invoice #N").unwrap().expect("exact shape");
     assert_eq!(exact.bucket, Some(SidebarBucket::ReceiptsRecords));
     assert_eq!(exact.shape, "invoice #N");
 
@@ -1186,6 +1211,25 @@ fn ai_config_queue_and_action_state_persistence() {
     assert!(eff.row.row_actions.is_empty());
     assert!(eff.reader_actions.is_empty());
     assert!(eff.quick_replies.is_empty());
+}
+
+/// Opening the page isn't paying: Pay stays, and what's known is when it was opened.
+#[test]
+fn pay_stays_after_its_page_was_opened() {
+    let (_dir, mut st) = open_test_store("pay");
+    let t = now_ms();
+    ingest_mail(&mut st, "c-pay", "e-pay", "billing", "People", true);
+    let mut rec = make_record("c-pay", AplosJob::Ask);
+    let pay = SuggestedAction::new(action_id(ActionKind::PayInvoice, "https://pay.test/1"), ActionKind::PayInvoice, ActionSlot::RowPrimary, "Pay");
+    rec.row_actions = vec![pay.clone()];
+    st.put_thread_triage(&rec, None, t).unwrap();
+    assert!(st.mark_triage_action("acct1", "c-pay", &pay.id, true, t + 1).unwrap());
+    let opened = |st: &Store| st.thread_triage("acct1", "c-pay").unwrap().unwrap().row.row_actions.iter().map(|a| a.opened_ms).collect::<Vec<_>>();
+    assert_eq!(opened(&st), [Some(t + 1)]);
+    // Decided again, as when the mail's text arrives.
+    rec.why = Some("Asks you to pay something".into());
+    st.put_thread_triage(&rec, None, t + 2).unwrap();
+    assert_eq!(opened(&st), [Some(t + 1)]);
 }
 
 #[test]
@@ -1391,6 +1435,32 @@ fn triage_fts_search_prefix_facts_injection_exclusion_and_rebuild() {
     // Even after rebuild_triage_fts(), prompt-injection rows remain excluded from triage_search().
     st.rebuild_triage_fts().unwrap();
     assert!(st.triage_search("canary", 10).unwrap().is_empty());
+}
+
+#[test]
+fn the_sentence_that_asks_is_kept_and_an_earlier_builds_mail_reads_without_one() {
+    let (dir, mut st) = open_test_store("quote");
+    let t = now_ms();
+    let quote = "Could you sign 4.2 before Friday?";
+    let row = |st: &Store, c: &str| st.thread_triage("acct1", c).unwrap().expect("kept").row;
+    for c in ["c-ask", "c-old", "c-trick", "c-update"] {
+        ingest_mail(&mut st, c, &format!("e-{c}"), "elena", "People", true);
+        let mut rec = make_record(c, if c == "c-update" { AplosJob::Update } else { AplosJob::Ask });
+        rec.quote = Some(quote.into());
+        rec.prompt_injection_suspected = c == "c-trick";
+        st.put_thread_triage(&rec, Some(0), t).unwrap();
+    }
+    assert_eq!(row(&st, "c-ask").quote.as_deref(), Some(quote));
+    assert_eq!(st.triage_rows(&[("acct1".into(), "c-ask".into())]).unwrap()[&("acct1".to_owned(), "c-ask".to_owned())].quote.as_deref(), Some(quote));
+    // Mail that tries to instruct the model shows none of its words, and what isn't an ask has none.
+    assert_eq!(row(&st, "c-trick").quote, None);
+    assert_eq!(row(&st, "c-update").quote, None);
+
+    drop(st);
+    Connection::open(dir.db_path()).unwrap().execute("UPDATE thread_triage SET detail_json='{\"v\":1}' WHERE conversation='c-old'", []).unwrap();
+    let st = Store::open(dir.path(), true).unwrap();
+    let old = row(&st, "c-old");
+    assert_eq!((old.section, old.quote), (Some(HomeSection::NeedsYou), None));
 }
 
 #[test]

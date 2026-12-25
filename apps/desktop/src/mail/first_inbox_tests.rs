@@ -45,6 +45,7 @@ fn directory(backfill: BackfillState, sync: SyncState) -> Answer {
         unified: Vec::new(),
         inbox: inbox_api::Count { total: 0, unread: 0 },
         provider_inbox: None,
+        needs_you: Vec::new(),
         provider_starred: None,
         starred: inbox_api::Count { total: 0, unread: 0 },
     })

@@ -753,6 +753,7 @@ mod tests {
             mailboxes: vec!["inbox".into()],
             fresh: false,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,

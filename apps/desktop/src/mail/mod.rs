@@ -1221,7 +1221,7 @@ pub enum Req {
     /// Round 19: the invitations message carries (the engine reads its original bytes).
     Invitation { key: Key, message: String },
     /// Round 19: answer one (an iMIP REPLY through the normal send: held, with Undo).
-    RespondInvitation { key: Key, message: String, uid: String, answer: invite::Partstat },
+    RespondInvitation { key: Key, message: String, uid: String, instance: String, answer: invite::Partstat },
     AllowImages { sender: String, account: Option<String> },
     ForbidImages { sender: String },
     SetAutoImages(bool),
@@ -1346,7 +1346,8 @@ pub fn row_item(r: &Row) -> Option<Item> {
         Row::Thread(s) | Row::Member { row: s, .. } => Some(Item::Thread(s.key.clone())),
         Row::Stack(s) => Some(Item::Stack(s.id)),
         Row::More { section, .. } => Some(Item::More(section)),
-        Row::Heading { .. } => None,
+        // (Only where the list is asked to fold by sender; this window doesn't ask yet.)
+        Row::Heading { .. } | Row::Sender(_) => None,
     }
 }
 
@@ -8489,7 +8490,7 @@ impl Mail {
                 self.revs.reader += 1;
                 let account = act.and_then(|a| match a.target {
                     Target::Thread(k) => Some(k.account),
-                    Target::Stack(_) => None,
+                    Target::Stack(_) | Target::Threads(_) => None,
                 });
                 let undo = account.map_or(UndoRef::None, UndoRef::Allow);
                 self.show_notice(NoticeKind::Failed, crate::words::READ_ONLY.to_owned(), None, undo, now, fx);
@@ -11182,11 +11183,11 @@ impl Mail {
             Event::AnswerInvitation(id, answer) => {
                 // The engine's facts: the REPLY goes through the normal send (held, with Undo).
                 // A debug build's sample facts (no engine invitation behind them) only record it.
-                let uid = self.invite_facts.get(&id).and_then(|v| v.first()).map(|f| f.uid.clone());
-                match (uid, self.reader.key.clone()) {
-                    (Some(uid), Some(key)) => {
+                let which = self.invite_facts.get(&id).and_then(|v| v.first()).map(|f| (f.uid.clone(), f.instance()));
+                match (which, self.reader.key.clone()) {
+                    (Some((uid, instance)), Some(key)) => {
                         self.invite_pending.push(id.clone());
-                        self.unsub_asks.push(Req::RespondInvitation { key, message: id.clone(), uid, answer: answer.clone() });
+                        self.unsub_asks.push(Req::RespondInvitation { key, message: id.clone(), uid, instance, answer: answer.clone() });
                     }
                     _ => {
                         #[cfg(debug_assertions)]
@@ -13057,7 +13058,7 @@ impl Mail {
         let id = self.act_seq;
         let subject = match &target {
             Target::Thread(k) => self.summary(k).map(|s| s.facts.subject.clone()),
-            Target::Stack(_) => None,
+            Target::Stack(_) | Target::Threads(_) => None,
         };
         let stays = matches!(edit, Edit::Archive) && matches!(&target, Target::Thread(k) if self.archive_keeps_row(k));
         if let (Some(f), Target::Thread(k)) = (&mut self.finder, &target) {
@@ -14212,7 +14213,7 @@ impl Mail {
         // Taken back a moment ago, its row may still be on its way: the cursor waits for nothing.
         let item = match &a.target {
             Target::Thread(key) => Some(Item::Thread(key.clone())),
-            Target::Stack(_) => None,
+            Target::Stack(_) | Target::Threads(_) => None,
         };
         let before = self.selection.clone();
         let next = item.as_ref().filter(|i| self.cursor().as_ref() == Some(*i)).and_then(|i| self.next_after(i));

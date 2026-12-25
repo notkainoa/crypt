@@ -905,6 +905,11 @@ pub fn guess_server(address: &str) -> Option<String> {
     Some(if known.is_empty() { format!("imap.{domain}") } else { known.to_owned() })
 }
 
+/// The server turned the password down, with a reason of its own or without.
+pub fn password_refused(f: Fault) -> bool {
+    f == Fault::AuthRequired || matches!(f, Fault::Provider(p) if p.needs_person())
+}
+
 /// What the outgoing server did with the account's sign-in, from the engine's "smtp…" faults: the
 /// same fault of the mail server's, and AuthRequired where it turned the sign-in down.
 pub fn outgoing(f: Fault) -> Option<Fault> {

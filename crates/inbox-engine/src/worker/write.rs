@@ -37,6 +37,10 @@ impl Worker {
             return Ok(());
         }
         let a = ask.account.clone();
+        if self.ai_off_for(&a) {
+            self.reply(id, Ok(Answer::Written(no_words(WriteProblem::AccountOff))));
+            return Ok(());
+        }
         if !self.ensure_client() {
             self.reply(id, Ok(Answer::Written(no_words(WriteProblem::Away))));
             return Ok(());

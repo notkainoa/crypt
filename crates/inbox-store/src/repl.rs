@@ -1668,21 +1668,25 @@ fn settle_sent(
             params![a, mid],
         )?,
         SentState::Rejected => {
-            let Some(data) = tx
+            let Some((data, id)) = tx
                 .query_row(
-                    "SELECT draft FROM submission WHERE a=?1 AND mid=?2 AND state IN('relayed','submitting','unconfirmed')",
+                    "SELECT draft,id FROM submission WHERE a=?1 AND mid=?2 AND state IN('relayed','submitting','unconfirmed')",
                     params![a, mid],
-                    |r| r.get::<_, String>(0),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()?
             else {
                 return Ok(false);
             };
             let d: inbox_mail::Draft = parse(&data)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO compose_draft VALUES(?1,?2,?3,?4)",
-                params![d.id, d.account, d.revision, data],
-            )?;
+            // An invitation's answer is given again from the invitation (`reject_submission`).
+            if !d.is_invitation_answer() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO compose_draft VALUES(?1,?2,?3,?4)",
+                    params![d.id, d.account, d.revision, data],
+                )?;
+            }
+            crate::identity::forget_answer(tx, id)?;
             let failure = failure.cloned().unwrap_or(inbox_source::SendFailure::ServerSaidNo {
                 code: None,
                 text: String::new(),
@@ -1733,25 +1737,27 @@ fn settle_outcome(
     outcome: Outcome,
     reason: Option<&str>,
 ) -> Result<()> {
-    let target: Option<(String, Option<String>)> = tx
+    let target: Option<(String, Option<String>, bool, bool)> = tx
         .query_row(
-            "SELECT w.thread,p.state FROM write_job w JOIN write_group g ON g.id=w.op
+            "SELECT w.thread,p.state,w.inverse IS NOT NULL,EXISTS(SELECT 1 FROM write_job o WHERE o.j=p.inverse AND o.state IN ('canceled','rejected')) FROM write_job w JOIN write_group g ON g.id=w.op
          LEFT JOIN handed_term h ON h.j=w.j LEFT JOIN write_job p ON p.j=w.wait_for
          WHERE g.a=?1 AND w.j=?2 AND NOT EXISTS(SELECT 1 FROM write_origin o WHERE o.local_j=w.j)
          AND ((w.state='handed' AND h.term=?3) OR
               (w.state IN ('queued','waiting') AND ?3=?4 AND (h.term IS NULL OR h.term<=?3)))",
             params![a, j, term, following],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((thread, parent)) = target else {
+    let Some((thread, parent, undo, still_there)) = target else {
         return Ok(());
     };
     let state = if outcome == Outcome::Returned {
         match parent.as_deref() {
             None | Some("applied") => "queued",
-            Some("satisfied" | "canceled") => "canceled",
-            Some("conflict" | "rejected" | "gone") => "conflict",
+            Some("satisfied") if !undo => "queued",
+            Some("canceled" | "conflict") if !undo && still_there => "queued",
+            Some("satisfied" | "canceled") if undo => "canceled",
+            Some("canceled" | "conflict" | "rejected" | "gone") => "conflict",
             Some(_) => "waiting",
         }
     } else {
@@ -1763,17 +1769,7 @@ fn settle_outcome(
     )?;
     tx.execute("INSERT INTO handed_term(j,term,returned) VALUES(?1,?2,?3) ON CONFLICT(j) DO UPDATE SET term=excluded.term,returned=excluded.returned",params![j,term,outcome==Outcome::Returned])?;
     if !matches!(state, "queued" | "waiting") {
-        let next = match state {
-            "applied" => "queued",
-            "satisfied" | "canceled" => "canceled",
-            _ => "conflict",
-        };
-        tx.execute("UPDATE write_job SET state=?2,reason=CASE WHEN ?2='conflict' THEN 'undo' END WHERE wait_for=?1 AND state='waiting'",params![j,next])?;
-        if next != "queued" {
-            tx.execute("WITH RECURSIVE children(j) AS (SELECT j FROM write_job WHERE wait_for=?1 AND state IN('canceled','conflict')
-                UNION ALL SELECT w.j FROM children c JOIN write_job w ON w.wait_for=c.j AND w.state='waiting')
-                UPDATE write_job SET state='canceled' WHERE state='waiting' AND j IN children",[j])?;
-        }
+        crate::outbox::settle_waiting(tx, &[j], state)?;
     }
     tx.execute(
         "INSERT OR IGNORE INTO projection_dirty VALUES(?1,?2)",
@@ -1859,6 +1855,19 @@ impl Store {
         tx.commit()?;
         Ok(n)
     }
+    /// The first folder or label these jobs name that isn't known here: one just made on the server
+    /// that hands them.
+    pub fn unknown_box(&self, a: &str, jobs: &[HandedJob]) -> Result<Option<String>> {
+        let mut known = self.db.prepare_cached("SELECT 1 FROM collections WHERE a=?1 AND id=?2")?;
+        for j in jobs {
+            for b in j.patches.iter().filter_map(|(f, _, _)| f.strip_prefix("box:")).chain((!j.dest.is_empty()).then_some(j.dest.as_str())) {
+                if !known.exists([a, b])? {
+                    return Ok(Some(b.to_owned()));
+                }
+            }
+        }
+        Ok(None)
+    }
     pub fn accept_jobs(
         &mut self,
         a: &str,
@@ -1926,6 +1935,7 @@ impl Store {
             let wait = j.wait_for.map(dependency).transpose()?;
             let inverse = j.inverse.map(dependency).transpose()?;
             let prior:Option<i64>=tx.query_row("SELECT w.op FROM write_origin o JOIN write_job w ON w.j=o.local_j WHERE o.a=?1 AND origin=?2 AND origin_group=?3 LIMIT 1",params![a,origin,j.group],|r|r.get(0)).optional()?;
+            let still_there = tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job p JOIN write_job o ON o.j=p.inverse WHERE p.j=?1 AND o.state IN ('canceled','rejected'))", [wait], |r| r.get::<_, bool>(0))?;
             let op = if let Some(op) = prior {
                 op
             } else {
@@ -1935,7 +1945,7 @@ impl Store {
                 )?;
                 tx.last_insert_rowid()
             };
-            tx.execute("INSERT INTO write_job(op,entry,thread,verb,dest,inverse,wait_for,state) VALUES(?1,?2,?3,?4,?5,?6,?7,CASE (SELECT state FROM write_job WHERE j=?7) WHEN 'applied' THEN 'queued' WHEN 'satisfied' THEN 'canceled' WHEN 'canceled' THEN 'canceled' WHEN 'gone' THEN 'conflict' WHEN 'rejected' THEN 'conflict' WHEN 'conflict' THEN 'conflict' ELSE iif(?7 IS NULL,'queued','waiting') END)",params![op,j.entry,j.thread,j.verb,j.dest,inverse,wait])?;
+            tx.execute("INSERT INTO write_job(op,entry,thread,verb,dest,inverse,wait_for,state) VALUES(?1,?2,?3,?4,?5,?6,?7,CASE (SELECT state FROM write_job WHERE j=?7) WHEN 'applied' THEN 'queued' WHEN 'satisfied' THEN iif(?6 IS NULL,'queued','canceled') WHEN 'canceled' THEN iif(?6 IS NOT NULL,'canceled',iif(?8,'queued','conflict')) WHEN 'gone' THEN 'conflict' WHEN 'rejected' THEN 'conflict' WHEN 'conflict' THEN iif(?6 IS NULL AND ?8,'queued','conflict') ELSE iif(?7 IS NULL,'queued','waiting') END)",params![op,j.entry,j.thread,j.verb,j.dest,inverse,wait,still_there])?;
             let local = tx.last_insert_rowid();
             for (field, before, desired) in &j.patches {
                 tx.prepare("INSERT INTO write_patch VALUES(?1,?2,?3,?4)")?
@@ -1960,6 +1970,8 @@ impl Store {
             return Err(Error::Invalid("invalid frozen message"));
         }
         let mut draft = send.draft.clone();
+        // (Whether it is to go though it may have gone already was asked where it was written.)
+        draft.went = None;
         // The frozen MIME is complete. Attachment file identifiers on another server do
         // not refer to files here and must not be used by cleanup or an undo.
         for file in &mut draft.attachments {

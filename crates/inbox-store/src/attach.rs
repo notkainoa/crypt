@@ -187,7 +187,8 @@ fn natural(id: &str) -> (Vec<u64>, String) {
 }
 impl Store {
     /// Text parts shown only in part (their first 256 KB).
-    pub fn mark_cut(&self, a: &str, entry: &str, parts: &[String]) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn mark_cut(&self, a: &str, entry: &str, parts: &[String]) -> Result<()> {
         for p in parts {
             self.db.execute("INSERT OR IGNORE INTO part_cut VALUES(?1,?2,?3)", params![a, entry, p])?;
         }
@@ -325,6 +326,10 @@ pub fn safe_name(sender: Option<&str>, mime: &str, index: usize) -> String {
 /// contradict its declared type. None when the content does not say.
 pub fn sniff(bytes: &[u8], declared: &str) -> Option<&'static str> {
     let b = bytes;
+    // A program is one whatever it was sent as: "Statement.pdf", application/pdf, opened like a letter.
+    if inbox_api::program::runs(b) {
+        return Some("application/x-executable");
+    }
     let t = if b.starts_with(b"%PDF-") {
         "application/pdf"
     } else if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -337,8 +342,6 @@ pub fn sniff(bytes: &[u8], declared: &str) -> Option<&'static str> {
         "image/webp"
     } else if b.len() > 12 && &b[4..8] == b"ftyp" && (&b[8..12] == b"heic" || &b[8..12] == b"heix" || &b[8..12] == b"mif1") {
         "image/heic"
-    } else if b.starts_with(b"MZ") || b.starts_with(&[0x7F, b'E', b'L', b'F']) || b.starts_with(&[0xCF, 0xFA, 0xED, 0xFE]) || b.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) {
-        "application/x-executable"
     } else if b.starts_with(&[0x78, 0x9F, 0x3E, 0x22]) {
         "application/ms-tnef"
     } else if b.starts_with(b"PK\x03\x04") {
@@ -373,4 +376,17 @@ pub fn sniff(bytes: &[u8], declared: &str) -> Option<&'static str> {
         return None;
     }
     (generic || !declared.starts_with(t.split('/').next().unwrap_or(""))).then_some(t).filter(|t| *t != declared)
+}
+
+#[cfg(test)]
+mod sniff_tests {
+    use super::sniff;
+
+    #[test]
+    fn a_program_is_known_whatever_it_was_sent_as() {
+        for sent in ["application/pdf", "application/octet-stream", "image/png", "text/plain", ""] {
+            assert_eq!(sniff(b"MZ\x90\0\x03\0\0\0", sent), Some("application/x-executable"), "{sent}");
+        }
+        assert_eq!(sniff(b"%PDF-1.7", "application/pdf"), None);
+    }
 }

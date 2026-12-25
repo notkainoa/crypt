@@ -755,6 +755,11 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Certificate => "The server's certificate isn't trusted.",
         Fault::ServerRefused => "The server refused. Try again in a moment.",
         Fault::Provider(p) if p.reason == "noSecretService" => p.sentence(),
+        // The mailbox's own reasons (inbox-store's `Fault::from`), each after what didn't happen.
+        Fault::Provider(p) if p.reason == "changedSince" => "It was changed again since.",
+        Fault::Provider(p) if p.reason == "undoTooLate" => "It's too late for that, or already undone.",
+        Fault::Provider(p) if p.reason == "noSpamFolder" => "This account has no Spam folder.",
+        Fault::Provider(p) if p.reason == "noInboxFolder" => "This account has no Inbox folder.",
         Fault::Provider(p) => provider_sentence(p.kind),
         Fault::Credentials => concat!("Aplos Mail couldn't open ", mac!(keychain), ". Unlock it, then try again."),
         Fault::ReadOnly => crate::words::READ_ONLY,

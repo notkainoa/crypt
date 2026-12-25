@@ -149,7 +149,7 @@ pub fn command(req: &Req) -> Command {
         Req::CancelAttachment(request) => Command::CancelAttachment { request },
         Req::Unsubscribe { key, message, how } => Command::Unsubscribe { key, message, how },
         Req::Invitation { key, message } => Command::Invitation { key, message },
-        Req::RespondInvitation { key, message, uid, answer } => {
+        Req::RespondInvitation { key, message, uid, instance, answer } => {
             use crate::mail::invite::Partstat as P;
             use inbox_api::InvitationAnswer as A;
             let answer = match answer {
@@ -157,7 +157,7 @@ pub fn command(req: &Req) -> Command {
                 P::Tentative => A::Tentative,
                 _ => A::Declined,
             };
-            Command::RespondInvitation { key, message, uid, answer }
+            Command::RespondInvitation { key, message, uid, instance: Some(instance), answer }
         }
         Req::AllowImages { sender, account } => Command::AllowImages { sender, account, added_ms: None },
         Req::ForbidImages { sender } => Command::ForbidImages(sender),

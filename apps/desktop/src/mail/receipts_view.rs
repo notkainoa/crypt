@@ -4013,6 +4013,7 @@ mod tests {
             mailboxes: vec![BUCKET_RECORDS.to_owned()],
             fresh: false,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,
@@ -4031,6 +4032,7 @@ mod tests {
                 waiting_overdue: false,
                 row_actions: Vec::new(),
                 why: None,
+                quote: None,
                 triage_rev: 1,
             }),
         }
@@ -4356,6 +4358,7 @@ mod tests {
                 target_section: None,
                 confirm: ConfirmationPolicy::Direct,
                 executed: false,
+                opened_ms: None,
                 dismissed: false,
             }],
             quick_replies: Vec::new(),

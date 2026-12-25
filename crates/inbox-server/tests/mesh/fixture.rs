@@ -284,7 +284,7 @@ impl Gmail {
         format!("Bearer {token}")
     }
 
-    async fn api(&self, method: Method, path: &str, body: Option<Value>) -> Value {
+    pub async fn api(&self, method: Method, path: &str, body: Option<Value>) -> Value {
         let bearer = self.bearer().await;
         let mut r = self
             .http
@@ -767,6 +767,7 @@ impl Server {
             mode: ComposeMode::New,
             parent: None,
             id: None,
+            went: false,
         };
         let Ok(Answer::Draft(d)) = self.command(begin).await else {
             panic!("draft")
@@ -804,6 +805,8 @@ impl Server {
     /// Where a message sent stands ("held", "accepted", "unconfirmed", "relayed"...).
     pub async fn outgoing(&self, op: i64) -> String {
         match self.command(Command::Outgoing(op)).await {
+            // Held back: a message like it is in Sent already, and the person decides.
+            Ok(Answer::Submission(o)) if o.state == "rejected" && matches!(o.failure, Some(inbox_api::SendFailure::MaybeSentElsewhere { .. })) => "maybe sent".into(),
             Ok(Answer::Submission(o)) => o.state,
             r => format!("{r:?}"),
         }

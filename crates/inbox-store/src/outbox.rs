@@ -198,7 +198,7 @@ impl Store {
             params![a, now],
         )?;
         let op = tx.last_insert_rowid();
-        let Queued { jobs, refused } = queue_into(&tx, op, a, thread, ids, act, &rights, google)?;
+        let Queued { jobs, refused } = queue_into(&tx, op, a, thread, ids, act, None, &rights, google)?;
         if jobs == 0 {
             return refused.map_or(Ok(None), |why| Err(Error::Invalid(why)));
         }
@@ -227,7 +227,7 @@ impl Store {
         let mut outcomes = Vec::with_capacity(items.len());
         let mut groups = std::collections::BTreeMap::new();
         for (a, thread, act) in items {
-            let ids = match Self::scoped_targets_in(&tx, scope, a, thread) {
+            let ids = match Self::action_targets_in(&tx, scope, act, a, thread) {
                 Ok(ids) => ids,
                 Err(e) => {
                     outcomes.push(Err(e));
@@ -243,7 +243,7 @@ impl Store {
                     sp.last_insert_rowid()
                 }
             };
-            match queue_into(&sp, op, a, thread, &ids, act, rights, *google) {
+            match queue_into(&sp, op, a, thread, &ids, act, None, rights, *google) {
                 Ok(Queued { jobs, .. }) if jobs > 0 => {
                     dirty(&sp, a, thread)?;
                     sp.commit()?;
@@ -281,11 +281,12 @@ impl Store {
     /// One action on many conversations of one account, as one write group (one undo). Members
     /// already as asked are left out; None when nothing changes.
     pub fn queue_mail_many(&mut self, a: &str, targets: &[(String, Vec<String>)], act: &MailAction, now: i64) -> Result<Option<i64>> {
-        Ok(self.queue_mail_set(a, targets, act, now)?.map(|(op, _)| op))
+        Ok(self.queue_mail_set(a, targets, act, None, now)?.map(|(op, _)| op))
     }
     /// queue_mail_many, with how many conversations were left out because the action isn't one
-    /// for where they are (Archive of mail in Trash); refused when they all are.
-    pub fn queue_mail_set(&mut self, a: &str, targets: &[(String, Vec<String>)], act: &MailAction, now: i64) -> Result<Option<(i64, usize)>> {
+    /// for where they are (Archive of mail in Trash); refused when they all are. `from`: the place
+    /// all of it was picked in, which a move on an account with labels takes it out of.
+    pub fn queue_mail_set(&mut self, a: &str, targets: &[(String, Vec<String>)], act: &MailAction, from: Option<&str>, now: i64) -> Result<Option<(i64, usize)>> {
         let rights = self.write_rights(a)?;
         let google = self.google_for_queue(a)?;
         let tx = self.db.transaction()?;
@@ -293,7 +294,7 @@ impl Store {
         let op = tx.last_insert_rowid();
         let (mut jobs, mut left, mut why) = (0, 0, None);
         for (thread, ids) in targets {
-            let q = queue_into(&tx, op, a, thread, ids, act, &rights, google)?;
+            let q = queue_into(&tx, op, a, thread, ids, act, from, &rights, google)?;
             if q.jobs > 0 {
                 dirty(&tx, a, thread)?;
             } else if q.refused.is_some() {
@@ -314,7 +315,7 @@ impl Store {
     pub fn cancel_queued_group(&mut self, op: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         let threads: Vec<(String, String)> = tx.prepare("SELECT g.a,j.thread FROM write_job j JOIN write_group g ON g.id=j.op WHERE j.op=?1")?.query_map([op], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        tx.execute("UPDATE write_job SET state='canceled' WHERE op=?1 AND state='queued'", [op])?;
+        tx.execute("UPDATE write_job SET state='canceled' WHERE op=?1 AND (state='queued' OR state='waiting' AND inverse IS NULL)", [op])?;
         tx.execute("UPDATE write_group SET undone=1 WHERE id=?1", [op])?;
         for (a, t) in &threads {
             dirty(&tx, a, t)?;
@@ -346,7 +347,7 @@ impl Store {
         Ok(if v.is_empty() { vec![op] } else { v })
     }
     pub fn job(&self, id: i64) -> Result<Job> {
-        let mut j=self.db.query_row("SELECT j.j,g.id,g.a,j.entry,j.thread,j.verb,j.dest,j.state,j.inverse,(SELECT proof FROM move_witness WHERE move_witness.j=j.j),EXISTS(SELECT 1 FROM write_job k WHERE k.wait_for=j.j AND k.state='waiting'),j.reason FROM write_job j JOIN write_group g ON g.id=j.op WHERE j.j=?1",[id],|r|Ok(Job{detail:r.get::<_,Option<String>>(11)?.and_then(|v|v.strip_prefix("rejected:").map(str::to_owned)),reason:match r.get::<_,Option<String>>(11)?.as_deref(){Some(v) if v.starts_with("rejected")=>Some(ActionFailure::ServerRejected),Some("undo")=>Some(ActionFailure::UndoConflict),Some("state")=>Some(ActionFailure::StateConflict),_=>None},id:r.get(0)?,op:r.get(1)?,a:r.get(2)?,entry:r.get(3)?,thread:r.get(4)?,verb:r.get(5)?,dest:r.get(6)?,state:r.get(7)?,inverse:r.get(8)?,witness:r.get(9)?,undo_requested:r.get(10)?,patches:vec![]}))?;
+        let mut j=self.db.query_row("SELECT j.j,g.id,g.a,j.entry,j.thread,j.verb,j.dest,j.state,j.inverse,(SELECT proof FROM move_witness WHERE move_witness.j=j.j),EXISTS(SELECT 1 FROM write_job k WHERE k.wait_for=j.j AND k.inverse=j.j AND k.state='waiting'),j.reason FROM write_job j JOIN write_group g ON g.id=j.op WHERE j.j=?1",[id],|r|Ok(Job{detail:r.get::<_,Option<String>>(11)?.and_then(|v|v.strip_prefix("rejected:").map(str::to_owned)),reason:match r.get::<_,Option<String>>(11)?.as_deref(){Some(v) if v.starts_with("rejected")=>Some(ActionFailure::ServerRejected),Some("undo")=>Some(ActionFailure::UndoConflict),Some("state")=>Some(ActionFailure::StateConflict),_=>None},id:r.get(0)?,op:r.get(1)?,a:r.get(2)?,entry:r.get(3)?,thread:r.get(4)?,verb:r.get(5)?,dest:r.get(6)?,state:r.get(7)?,inverse:r.get(8)?,witness:r.get(9)?,undo_requested:r.get(10)?,patches:vec![]}))?;
         j.patches = self
             .db
             .prepare(
@@ -554,14 +555,7 @@ impl Store {
         }
         // What waited on them, once for the whole batch (was once per job: a scan of the
         // outbox each time, quadratic at tens of thousands).
-        let ids = serde_json::to_string(&jobs.iter().map(|j| j.id).collect::<Vec<_>>()).map_err(|_| Error::Invalid("batch"))?;
-        tx.execute(
-            "UPDATE write_job SET state=?2,reason=CASE WHEN ?2='conflict' THEN 'undo' END WHERE state='waiting' AND wait_for IN (SELECT value FROM json_each(?1))",
-            params![ids, match state { "applied" => "queued", "satisfied" | "canceled" => "canceled", _ => "conflict" }],
-        )?;
-        loop {
-            if tx.execute("UPDATE write_job SET state='canceled' WHERE state='waiting' AND wait_for IN (SELECT j FROM write_job WHERE state IN ('canceled','gone','conflict','rejected','satisfied'))",[])?==0 {break}
-        }
+        settle_waiting(&tx, &jobs.iter().map(|j| j.id).collect::<Vec<_>>(), state)?;
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
@@ -644,8 +638,11 @@ impl Store {
         if !tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job WHERE j=?1 AND state IN ('sending','uncertain','queued'))",[j.id],|r|r.get::<_,bool>(0))?{return Ok(false)}
         let e = if let Some(new) = replacement {
             // Already here under the key it has there (Gmail's All Mail, put back in the inbox
-            // somewhere else and done again): the one that moved is the message.
-            let here: Option<String> = tx.query_row("SELECT conversation FROM entries WHERE a=?1 AND id=?2 AND id!=?3", [&j.a, new, &j.entry], |r| r.get(0)).optional()?;
+            // somewhere else and done again): the one that moved is the message. Unless that is gone from
+            // here: the answer to the move was lost, and both folders were read before it was looked for.
+            // Then the one that is here is all there is. (It was taken away too; and with another mail
+            // deleted there just then the folder's count was right, and nothing ever brought it back.)
+            let here: Option<String> = tx.query_row("SELECT conversation FROM entries WHERE a=?1 AND id=?2 AND id!=?3 AND EXISTS(SELECT 1 FROM entries WHERE a=?1 AND id=?3)", [&j.a, new, &j.entry], |r| r.get(0)).optional()?;
             if let Some(thread) = here {
                 tx.execute("DELETE FROM entries WHERE a=?1 AND id=?2", [&j.a, new])?;
                 super::imap::refresh_group(tx, &j.a, &thread)?;
@@ -681,24 +678,7 @@ impl Store {
             super::imap::refresh_group(tx, &j.a, &j.thread)?;
         }
         if cascade && state != "uncertain" {
-            tx.execute(
-                "UPDATE write_job SET state=?2,reason=CASE WHEN ?2='conflict' THEN 'undo' END WHERE wait_for=?1 AND state='waiting'",
-                params![
-                    j.id,
-                    match state {
-                        "applied" => "queued",
-                        "satisfied" | "canceled" => "canceled",
-                        _ => "conflict",
-                    }
-                ],
-            )?;
-        }
-        // A skipped/failed dependency can have another waiting stage (untrash then restore Inbox).
-        // (if + loop, not while: cascade never changes inside; clippy's while_immutable_condition.)
-        if cascade {
-            loop {
-            if tx.execute("UPDATE write_job SET state='canceled' WHERE state='waiting' AND wait_for IN (SELECT j FROM write_job WHERE state IN ('canceled','gone','conflict','rejected','satisfied'))",[])?==0 {break}
-            }
+            settle_waiting(tx, &[j.id], state)?;
         }
         dirty(tx, &j.a, &j.thread)?;
         Ok(true)
@@ -764,7 +744,8 @@ impl Store {
                 continue;
             }
             match j.state.as_str() {
-                "queued" => {
+                // (Waiting for the change before it: not begun either.)
+                "queued" | "waiting" => {
                     tx.execute("UPDATE write_job SET state='canceled' WHERE j=?1", [j.id])?;
                 }
                 "applied" | "accepted" | "handed" | "sending" | "uncertain" => {
@@ -885,6 +866,29 @@ pub(crate) const ARCHIVE_IN_SPAM: &str = "archive in spam";
 pub(crate) const ALREADY_IN_TRASH: &str = "already in trash";
 /// Round 13: ServerRejected's detail for a COPY the server didn't confirm (no MOVE, no COPYUID).
 pub const COPY_UNCONFIRMED: &str = "Copied, but this server couldn't confirm it, so the original was left where it was";
+/// What a change waits behind is an undo of something that never happened: it was taken back in time, or
+/// the server refused it. The mail is where the undo would have brought it, so the change can go.
+const STILL_THERE: &str = "EXISTS(SELECT 1 FROM write_job p JOIN write_job o ON o.j=p.inverse WHERE p.j=write_job.wait_for AND o.state IN ('canceled','rejected'))";
+/// These changes have ended so: what waited behind them goes on, or ends too. An undo of one that did
+/// nothing has nothing to do, and ends without a word. Any other change is one the person asked for
+/// since: it goes from where the mail is, or they are told that it didn't.
+pub(crate) fn settle_waiting(tx: &rusqlite::Transaction<'_>, ended: &[i64], state: &str) -> Result<()> {
+    let ended = serde_json::to_string(ended).map_err(|_| Error::Invalid("ended changes"))?;
+    tx.execute(
+        &format!("UPDATE write_job SET state=CASE WHEN ?2='applied' THEN 'queued' WHEN inverse IS NULL THEN CASE WHEN ?2='satisfied' OR {STILL_THERE} THEN 'queued' ELSE 'conflict' END WHEN ?2 IN ('satisfied','canceled') THEN 'canceled' ELSE 'conflict' END,
+         reason=CASE WHEN ?2='applied' OR ?2='satisfied' OR ?2='canceled' AND inverse IS NOT NULL OR inverse IS NULL AND {STILL_THERE} THEN NULL WHEN inverse IS NULL THEN 'state' ELSE 'undo' END
+         WHERE state='waiting' AND wait_for IN (SELECT value FROM json_each(?1))"),
+        params![ended, state],
+    )?;
+    // And what waits behind those (untrash, then restore Inbox; a third change).
+    while tx.execute(
+        &format!("UPDATE write_job SET reason=CASE WHEN inverse IS NULL AND NOT {STILL_THERE} THEN 'state' END,state=CASE WHEN inverse IS NOT NULL THEN 'canceled' WHEN {STILL_THERE} THEN 'queued' ELSE 'conflict' END
+         WHERE state='waiting' AND wait_for IN (SELECT j FROM write_job WHERE state IN ('canceled','gone','conflict','rejected','satisfied'))"),
+        [],
+    )? > 0
+    {}
+    Ok(())
+}
 #[allow(clippy::too_many_arguments, reason = "a write job's columns, in one transaction")]
 fn insert(
     tx: &rusqlite::Connection,
@@ -921,6 +925,7 @@ fn queue_into(
     thread: &str,
     ids: &[String],
     act: &MailAction,
+    from: Option<&str>,
     rights: &WriteRights,
     google: bool,
 ) -> Result<Queued> {
@@ -944,6 +949,23 @@ fn queue_into(
         (folder_role("junk")?, folder_role("inbox")?)
     } else {
         (None, None)
+    };
+    // What a move takes off where mail has labels: the label it was picked in, as a move of picked
+    // mail does, and then the inbox keeps it; nothing where that place is no label of its own (All
+    // mail, Starred, Sent); else the inbox.
+    let off = match from {
+        Some(from) if labels && matches!(act, MailAction::Move { .. }) => {
+            if rights.labels.iter().any(|l| l == from) {
+                Some(from.to_owned())
+            } else if matches!(from, "@live" | "@starred" | "@sent" | "@drafts" | "@archive")
+                || tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM collections WHERE a=?1 AND id=?2 AND role IN ('all','flagged','sent','drafts','archive','important'))")?.query_row([a, from], |r| r.get(0))?
+            {
+                None
+            } else {
+                Some(inbox.clone())
+            }
+        }
+        _ => Some(inbox.clone()),
     };
     // Gmail over IMAP: the conversation's inbox copies, wherever Done was asked. A label's copy (and
     // Sent's) stays where it is; in Trash or Spam it is refused, as on Gmail's own accounts.
@@ -993,7 +1015,7 @@ fn queue_into(
         // Gmail's Trash and Spam are labels over every other: mail in one is nowhere else, so an
         // action that would leave it there does nothing to see. Archive is refused there, Trash
         // in Trash; what files it somewhere else takes it out too.
-        let (in_trash, in_spam) = if labels { (value(tx, a, e, &format!("box:{trash}"), true)?, value(tx, a, e, &format!("box:{spam_label}"), true)?) } else { (rights.trash.as_deref() == Some(original), false) };
+        let (in_trash, in_spam) = if labels { (value(tx, a, e, &format!("box:{trash}"), true)?, value(tx, a, e, &format!("box:{spam_label}"), true)?) } else { (rights.trash.as_deref() == Some(original) && value(tx, a, e, &format!("box:{original}"), true)?, false) };
         match act {
             MailAction::Archive if labels && (in_trash || in_spam) => {
                 refused = Some(if in_trash { ARCHIVE_IN_TRASH } else { ARCHIVE_IN_SPAM });
@@ -1096,7 +1118,9 @@ fn queue_into(
             // in one job, so one messages.batchModify: one half can never be refused alone.
             MailAction::Move { collection } if labels && rights.labels.contains(collection) && rights.archive.is_some() => {
                 fs.push((format!("box:{collection}"), true));
-                fs.push((format!("box:{inbox}"), false));
+                if let Some(off) = off.as_ref().filter(|off| *off != collection) {
+                    fs.push((format!("box:{off}"), false));
+                }
                 out_of(&mut fs);
                 "labels"
             }
@@ -1124,6 +1148,23 @@ fn queue_into(
                 })?;
                 if !rights.folders.iter().any(|b| b == original) {
                     return Err(Error::Invalid("source not writable"));
+                }
+                // Its key names the folder it is in until the server has answered a move. One on its way
+                // goes on from where that takes it, behind it, as undo's does: called done, the mail
+                // went, and what was asked was lost; refused, it was refused with all picked beside it.
+                let out: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT j.j,j.dest FROM write_job j JOIN write_group g ON g.id=j.op WHERE g.a=?1 AND j.entry=?2 AND j.verb='move' AND j.state IN ('queued','handed','sending','uncertain','waiting') ORDER BY j.j DESC LIMIT 1",
+                        [a, e],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((out, away)) = out {
+                    if away != dest {
+                        insert(tx, op, e, thread, "move", &dest, None, Some(out), &[(format!("box:{away}"), true, false), (format!("box:{dest}"), false, true)])?;
+                        jobs += 1;
+                    }
+                    continue;
                 }
                 if original == dest {
                     continue;
@@ -1257,6 +1298,8 @@ pub(crate) fn rebind(tx: &Transaction, a: &str, old: &str, new: &str) -> Result<
     for table in ["mail_verdict","server_attachment","peer_label_due","peer_label_seen","label_due","label_seen"] {
         tx.execute(&format!("UPDATE {table} SET entry=?3 WHERE a=?1 AND entry=?2"), [a,old,new])?;
     }
+    // Put away once as a sign-in, never by itself again: also under the name it has after a move.
+    tx.execute("UPDATE OR REPLACE signin_auto_archived SET entry=?3 WHERE a=?1 AND entry=?2",[a,old,new])?;
     tx.execute("UPDATE write_job SET entry=?3 WHERE op IN (SELECT id FROM write_group WHERE a=?1) AND entry=?2",[a,old,new])?;
     Ok(())
 }

@@ -2185,6 +2185,7 @@ pub(crate) mod tests {
             depth: 0,
             hidden: false,
             backfill: inbox_api::BoxBackfill::Complete,
+            refused: false,
             assigned: false,
             suggested_role: None,
             color: None,
@@ -2202,6 +2203,7 @@ pub(crate) mod tests {
             depth: 0,
             hidden: false,
             backfill: inbox_api::BoxBackfill::Complete,
+            refused: false,
             assigned: false,
             suggested_role: None,
             color: None,
@@ -2280,6 +2282,7 @@ pub(crate) mod tests {
             ],
             inbox: inbox_api::Count { total: 5, unread: 2 },
             provider_inbox: None,
+            needs_you: Vec::new(),
             provider_starred: None,
             starred: inbox_api::Count { total: 0, unread: 0 },
         };
