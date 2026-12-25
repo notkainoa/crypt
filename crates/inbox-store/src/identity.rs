@@ -168,6 +168,13 @@ impl Store {
     pub fn provider_counts(&self, a: &str) -> Result<Vec<(String, usize, usize, bool)>> {
         Ok(self.db.prepare("SELECT box,total,unread,conversations FROM provider_count WHERE a=?1")?.query_map([a], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?)
     }
+    /// The provider's counts for places, read beside a pass: one for a place that has gone
+    /// meanwhile is left out.
+    pub fn ingest_counts(&mut self, a: &str, mut counts: Vec<s::Change>) -> Result<()> {
+        let here: std::collections::HashSet<String> = self.db.prepare("SELECT id FROM collections WHERE a=?1")?.query_map([a], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        counts.retain(|c| matches!(c, s::Change::ProviderCount { collection, .. } if here.contains(collection)));
+        self.ingest_target(a, counts)
+    }
     /// Round 12: the local count of a place as the provider counts it: conversations (as the
     /// projection counts them) or messages. (total, unread).
     pub fn local_count(&self, a: &str, box_id: &str, conversations: bool) -> Result<(usize, usize)> {

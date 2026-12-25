@@ -119,6 +119,13 @@ pub(super) enum Push {
         ends_page: bool,
         ack: oneshot::Sender<Result<()>>,
     },
+    /// Gmail's own counts of labels, read beside the pages of a pass.
+    Counts {
+        a: String,
+        epoch: u64,
+        counts: Vec<s::Change>,
+        ack: oneshot::Sender<Result<()>>,
+    },
     /// Off-actor async LLM triage batch completed: settle tokens + CAS-fenced records on actor.
     TriageSettle {
         epoch: u64,
@@ -1260,6 +1267,16 @@ impl Worker {
                 delta: s.delta.clone(),
             });
         }
+    }
+    /// Labels' counts read beside a pass. Once it has ended the local ones are true, and nothing
+    /// would forget these.
+    fn keep_counts(&mut self, a: &str, epoch: u64, counts: Vec<s::Change>) -> Result<()> {
+        let p = self.store.progress(a, source_gmail::STREAM)?;
+        if !self.accounts.get(a).is_some_and(|w| w.run == epoch) || p.checkpoint.is_some() && p.continuation.is_none() {
+            return Err(Fault::Stale);
+        }
+        self.store.ingest_counts(a, counts)?;
+        self.changed(vec![a.to_owned()], vec![], true, false, false, false)
     }
     /// Round 12: a place whose pass has ended: the provider's count it was shown with is
     /// compared once with the local one (a difference logged with both: sync lost or kept
@@ -3564,6 +3581,8 @@ impl Worker {
               }
               if recovering { pace.throttled(); }
               progress.stage("connect", None);
+              // Gmail's counts of the labels, beside the pages (they end with the round).
+              let mut counting = JoinSet::<()>::new();
               let round = async {
                 let foreground = Lane::new(if id.is_some() {
                     Priority::Interactive
@@ -3689,6 +3708,15 @@ impl Worker {
                     let mut recent = first;
                     let mut round_first = true;
                     loop {
+                        // From the first page kept on, so that no mail waits for a count.
+                        if let google::Remote::Google(_, api) = &remote
+                            && source_gmail::counts_due(api, &progress)
+                        {
+                            while counting.try_join_next().is_some() {}
+                            if counting.is_empty() {
+                                counting.spawn(count_labels(api.clone(), send.clone(), a1.clone(), epoch));
+                            }
+                        }
                         if page_limit.is_some_and(|n| pages >= n) {
                             return folder_problem.map_or(Ok(false), |p| Err(Fault::Provider(p)));
                         }
@@ -3812,6 +3840,14 @@ impl Worker {
                             break;
                         }
                         if done {
+                            // The pass has ended: the counts here are true now.
+                            counting.abort_all();
+                            if let google::Remote::Google(_, api) = &remote
+                                && stream == source_gmail::STREAM
+                            {
+                                while counting.join_next().await.is_some() {}
+                                source_gmail::counts_over(api).await;
+                            }
                             break;
                         }
                     }
@@ -3823,6 +3859,11 @@ impl Worker {
                 }
               };
               let result = source_imap::HISTORY.scope(progress.clone(), source_gmail::HISTORY.scope(progress.clone(), source_imap::INVENTORY_READ.scope(None, round))).await;
+              // A round that ends before its pass (a page limit, a paused download) gives them a moment:
+              // cut off at once each time, they would never be there on a metered path. The next goes on.
+              if result.is_ok() {
+                  let _in_time = tokio::time::timeout(Duration::from_secs(10), async { while counting.join_next().await.is_some() {} }).await;
+              }
               let Err(f) = result else {
                   *cooldown.lock().unwrap_or_else(|p| p.into_inner()) = pacing::Cooldown::default();
                   break result;
@@ -4106,6 +4147,9 @@ impl Worker {
                 }
                 .await;
                 let _sent = ack.send(result);
+            }
+            Push::Counts { a, epoch, counts, ack } => {
+                let _sent = ack.send(self.keep_counts(&a, epoch, counts));
             }
             Push::TriageSettle {
                 epoch,
@@ -5146,6 +5190,17 @@ impl Worker {
             }
         }
     }
+}
+/// Every label's own count, handed to the mailbox as they come (source_gmail::count_labels).
+async fn count_labels(api: Arc<source_gmail::Api>, send: mpsc::Sender<Push>, a: String, epoch: u64) {
+    source_gmail::count_labels(&api, &a, |counts| {
+        let (send, a) = (send.clone(), a.clone());
+        async move {
+            let (tx, rx) = oneshot::channel();
+            send.send(Push::Counts { a, epoch, counts, ack: tx }).await.is_ok() && matches!(rx.await, Ok(Ok(())))
+        }
+    })
+    .await;
 }
 /// A page to the owner, committed before this returns.
 async fn send_page(send: &mpsc::Sender<Push>, a: &str, epoch: u64, stream: &str, page: s::ChangePage) -> Result<()> {
