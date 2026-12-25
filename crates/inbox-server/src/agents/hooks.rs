@@ -50,8 +50,6 @@ const EACH_LOOP: usize = 10;
 const AT_ONCE: usize = 4;
 /// How often the feeds and the file are looked at.
 const EVERY: Duration = Duration::from_secs(3);
-/// How many of the newest arrivals a new hook's first look goes through for those since the last.
-const NEWEST: i64 = 500;
 /// The longest one hook's command or POST may take.
 const LIMIT: Duration = Duration::from_secs(15);
 /// How long after a try that provably didn't arrive the next one waits, by try: 30 s, 2 min,
@@ -935,9 +933,6 @@ struct Session {
     allow_urls: Vec<String>,
     /// Why no hook can run, as hooks.json was last read.
     problem: Option<String>,
-    /// When the last look that asked the arrivals feed nothing began: a hook written since is set
-    /// off by mail from then on. None before the first.
-    looked: Option<i64>,
     /// The runs under way.
     running: Vec<JoinHandle<()>>,
 }
@@ -956,7 +951,7 @@ impl Session {
         let logs = agents.hooks.logs.clone();
         logs.interrupted(&loaded.hooks, now());
         served.hub.want_signals(wants_signals(&loaded.hooks));
-        Session { served, agents, profile, logs, seen, hooks: loaded.hooks, allow_urls: loaded.allow_urls, problem: loaded.problem, looked: None, running: Vec::new() }
+        Session { served, agents, profile, logs, seen, hooks: loaded.hooks, allow_urls: loaded.allow_urls, problem: loaded.problem, running: Vec::new() }
     }
 
     /// The hooks that can run and wait for this event.
@@ -966,11 +961,10 @@ impl Session {
 
     /// One look: the file if it changed, what arrived and was sent, and what is due to try again.
     async fn tick(&mut self) {
-        let began = now();
         self.running.retain(|handle| !handle.is_finished());
         self.reread();
         match self.logs.look(&self.hooks, self.problem.is_some()) {
-            Look::Nothing => self.looked = Some(began),
+            Look::Nothing => {}
             Look::Begin => self.begin().await,
             Look::Arrivals => self.arrivals().await,
         }
@@ -992,22 +986,15 @@ impl Session {
         self.served.hub.want_signals(wants_signals(&self.hooks));
     }
 
-    /// The first look with a hook that waits for new mail: the hook was written since the look
-    /// before, so what came since then fires, and nothing older. After a start, only what comes next.
+    /// The first look with a hook that waits for new mail: what came before it doesn't fire, only
+    /// what comes after. That goes by the feed's order alone, never by a time.
     async fn begin(&mut self) {
-        let mut place = match ask(&self.served, Command::NewMail { after: 0, limit: 1, for_notification: false }).await {
+        let last = match ask(&self.served, Command::NewMail { after: 0, limit: 1, for_notification: false }).await {
             Ok(Answer::Arrivals(page)) => page.last,
             Ok(_) | Err(_) => return,
         };
-        if let Some(looked) = self.looked {
-            let newest = Command::NewMail { after: place.saturating_sub(NEWEST).max(0), limit: 500, for_notification: false };
-            match ask(&self.served, newest).await {
-                Ok(Answer::Arrivals(page)) => place = page.items.iter().find(|arrival| arrival.arrived_ms >= looked).map_or(page.last, |arrival| arrival.seq - 1),
-                Ok(_) | Err(_) => return,
-            }
-        }
         let mut log = self.logs.lock();
-        log.after = Some(place);
+        log.after = Some(last);
         self.logs.save(&log);
     }
 
@@ -2011,8 +1998,12 @@ mod tests {
             /// The letter comes now. Times count in milliseconds: what is next is later than it.
             async fn comes(&self, n: usize) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
-                self.db.execute("INSERT INTO arrival(a,entry,conversation,at_ms) VALUES(?1,'m'||?2,'c'||?2,?3)", rusqlite::params![ACCOUNT, n, now()]).expect("an arrival");
+                self.comes_at(n, now());
                 tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            fn comes_at(&self, n: usize, ms: i64) {
+                self.db.execute("INSERT INTO arrival(a,entry,conversation,at_ms) VALUES(?1,'m'||?2,'c'||?2,?3)", rusqlite::params![ACCOUNT, n, ms]).expect("an arrival");
             }
 
             /// hooks.json as an editor saves it.
@@ -2101,8 +2092,10 @@ mod tests {
             world.end().await;
         }
 
+        /// Up to the look that sees it, a hook that is written, switched on or changed hears nothing;
+        /// after that, each new mail once.
         #[tokio::test(flavor = "multi_thread")]
-        async fn mail_right_after_a_hook_is_written_or_switched_on_fires_it() {
+        async fn a_hook_hears_what_comes_after_the_look_that_sees_it() {
             let mut world = World::new("since").await;
             let mut expected = Vec::new();
             for (at, before) in [r#"{"hooks": []}"#.to_owned(), file("mail.arrived", true), file("mail.sent", false), "{".to_owned()].into_iter().enumerate() {
@@ -2111,16 +2104,35 @@ mod tests {
                 world.looks(1).await;
                 world.write(&before).await;
                 world.looks(1).await;
-                world.comes(2 * at).await;
-                world.looks(1).await;
-                assert_eq!(world.fired(), expected, "{before}: nothing waited for it");
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                world.comes(3 * at).await;
                 world.write(&file("mail.arrived", false)).await;
-                world.comes(2 * at + 1).await;
-                world.looks(3).await;
-                expected.push(format!("m{}", 2 * at + 1));
+                world.comes(3 * at + 1).await;
+                world.looks(2).await;
+                assert_eq!(world.fired(), expected, "after {before}: it wasn't seen yet");
+                world.comes(3 * at + 2).await;
+                world.looks(2).await;
+                expected.push(format!("m{}", 3 * at + 2));
                 assert_eq!(world.fired(), expected, "after {before}");
             }
+            world.end().await;
+        }
+
+        /// Mail came while the clock was an hour ahead, and the clock was put right.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_clock_set_back_sets_no_new_hook_off_for_old_mail() {
+            let mut world = World::new("clock-back").await;
+            world.write(r#"{"hooks": []}"#).await;
+            world.looks(1).await;
+            for n in 0..3 {
+                world.comes_at(n, now() + 3_600_000);
+            }
+            world.looks(2).await;
+            world.write(&file("mail.arrived", false)).await;
+            world.looks(2).await;
+            assert!(world.fired().is_empty(), "{:?}", world.fired());
+            world.comes(3).await;
+            world.looks(2).await;
+            assert_eq!(world.fired(), ["m3"]);
             world.end().await;
         }
     }
