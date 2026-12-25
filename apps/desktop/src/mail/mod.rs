@@ -7011,6 +7011,9 @@ impl Mail {
         self.move_anchor = (top > 0).then(|| (top..self.visible.end.max(top + 1)).find_map(|i| self.list.row(i).and_then(dated))).flatten().map(|date| date - 86_400_000 + 1);
         self.buffer_from_top = self.move_anchor.is_none();
         self.start_load(LoadKind::Buffer);
+        // What gave no page there may give one here.
+        self.ahead.unkept.clear();
+        self.ahead.asking_changed = true;
         self.moved_list = true;
         self.list_busy = None;
         if let Some(key) = self.reader.key.clone() {

@@ -273,3 +273,15 @@ fn the_reader_reaching_a_long_conversation_reads_it_itself() {
     assert!(!m.ahead.order.contains(&long));
     assert!(m.ahead.passed_over(&long, m.last_now));
 }
+
+/// What one computer's server gave no page for, another's may.
+#[test]
+fn another_computers_server_is_asked_again() {
+    let bad = key(1);
+    let mut m = resting(&rows(3));
+    assert_eq!(read(&mut m, |k| if *k == bad { Err(Fault::Full) } else { whole(k) }), rows(3));
+    assert_eq!(asks(&mut m), None);
+    let _ = m.moved(Some("one"), "Mac", "two", 0.0);
+    assert!(read(&mut m, whole).contains(&bad));
+    assert!(m.ahead.page(&bad).is_some());
+}
