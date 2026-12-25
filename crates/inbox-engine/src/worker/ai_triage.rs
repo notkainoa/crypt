@@ -13,7 +13,7 @@ use crate::ai::{
     secrets,
     triage_prompt::{self, BATCH_SIZE, TriageBatchItem, TriageBatchResult},
 };
-use inbox_store::triage::{SenderRule, TriageCommit, TriageRecord};
+use inbox_store::triage::{SenderRule, StoredAiConfig, TriageCommit, TriageRecord};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Minimum interval between non-terminal `Event::TriageProgress` pushes (<= 2/sec).
@@ -60,6 +60,15 @@ fn keeps_its_place(old: &TriageRecord, new: &TriageRecord) -> bool {
         || (old.bucket == inbox_api::SidebarBucket::Home && new.bucket != inbox_api::SidebarBucket::Home)
 }
 
+/// Whether sorting asks another provider, model or address with the settings as they were saved, or
+/// asks in another way. (Another thinking level is another setting, which the provider may take.)
+fn asks_another(before: &StoredAiConfig, saved: &StoredAiConfig) -> bool {
+    saved.provider != before.provider
+        || saved.triage_model != before.triage_model
+        || saved.triage_reasoning != before.triage_reasoning
+        || saved.custom_base_url != before.custom_base_url
+}
+
 /// Per-worker runtime state for the off-actor triage pipeline.
 #[derive(Default)]
 pub(super) struct TriageRunner {
@@ -86,7 +95,14 @@ pub(super) struct TriageRunner {
     pub(super) next_tick: Option<Instant>,
     pub(super) next_hold_release: Option<Instant>,
     pub(super) last_progress: Option<Instant>,
+    /// Failed tries for each conversation, and until when it's given up on. They say something about
+    /// the provider, model, address and key that were asked: another of these starts from none.
     pub(super) failures: BTreeMap<(String, String), (u32, i64)>,
+    /// Mail that got no answer because the provider doesn't have the model, refuses a setting or took
+    /// too long: due again once another model or address is chosen.
+    unanswered: BTreeSet<(String, String)>,
+    /// The last batch that was sent before the provider, model, address or key changed.
+    asked_before: u64,
 }
 
 impl TriageRunner {
@@ -104,8 +120,16 @@ impl TriageRunner {
     /// Count a batch that ended without an answer as a failed try for each conversation in it.
     /// A cancelled one says nothing about the provider. Answers those that have had their last try.
     fn count_aborted(&mut self, pairs: &[(String, String)], reason: &str, now: i64) -> BTreeSet<(String, String)> {
-        let tries = pairs.iter().filter(|_| reason != "cancelled");
-        tries.filter(|pair| self.count_failure(pair, now) >= MAX_THREAD_FAILURES).cloned().collect()
+        let mut given_up = BTreeSet::new();
+        if reason != "cancelled" {
+            for pair in pairs {
+                self.unanswered.insert(pair.clone());
+                if self.count_failure(pair, now) >= MAX_THREAD_FAILURES {
+                    given_up.insert(pair.clone());
+                }
+            }
+        }
+        given_up
     }
 }
 
@@ -194,17 +218,22 @@ impl Worker {
         let base_url_changed = patch.clear_custom_base_url
             || patch.custom_base_url.is_some()
             || preview.custom_base_url != current.custom_base_url;
+
+        // From here on by what was saved, which can differ from the preview: saving may put another
+        // model in place of one that is gone.
+        let saved = self.store.patch_ai_config(&patch, submission::now())?;
         // Turned on, or on with another provider: mail sorted on this device until now is due.
         let auto_triage_starts =
-            preview.auto_triage && (!current.auto_triage || preview.provider != current.provider);
-
-        self.store.patch_ai_config(&patch, submission::now())?;
+            saved.auto_triage && (!current.auto_triage || saved.provider != current.provider);
         if base_url_changed {
             self.triage.model_cache.remove(&current.provider);
-            self.triage.model_cache.remove(&preview.provider);
+            self.triage.model_cache.remove(&saved.provider);
         }
         self.triage.auth_paused = None;
         self.triage_from_anew();
+        if asks_another(&current, &saved) {
+            self.aplos_asks_another(saved.auto_triage && !auto_triage_starts);
+        }
         if auto_triage_starts {
             self.aplos_revisit_local();
             self.aplos_auto_catchup();
@@ -212,6 +241,28 @@ impl Worker {
         self.triage_kick();
         self.emit_triage_progress(true, None);
         Ok(Answer::AiConfig(self.aplos_config_view()?))
+    }
+
+    /// Sorting asks another provider, model or address from now on, or with another key. Failed tries
+    /// don't count for it, nor does what the one before still answers. With Auto-triage on, the mail
+    /// that one gave no answer for is due again, and the ordinary catch-up takes it from there. Only
+    /// what a catch-up covers is marked: not mail that is in Trash or Spam by now, or out of its range.
+    /// `catch_up`: false with Auto-triage off, and where everything the rules sorted is due anyway.
+    fn aplos_asks_another(&mut self, catch_up: bool) {
+        self.triage.failures.clear();
+        self.triage.asked_before = self.triage.batch_epoch;
+        let unanswered = std::mem::take(&mut self.triage.unanswered);
+        if !catch_up || unanswered.is_empty() {
+            return;
+        }
+        let now = submission::now();
+        let covered = self.store.ai_config().and_then(|cfg| self.store.inbox_triage_targets_scoped(TriageRunMode::RetriageAll, cfg.catchup_scope, &cfg.disabled_accounts, now, None));
+        let by_the_rules = |r: &TriageRecord| r.state == TriageState::Seeded && r.model.is_none() && !r.prompt_injection_suspected;
+        let mut due = crate::log::ok_or_note("find unanswered triage", covered).unwrap_or_default();
+        due.retain(|pair| unanswered.contains(pair) && self.store.triage_record(&pair.0, &pair.1).ok().flatten().is_some_and(|(r, _)| by_the_rules(&r)));
+        if !due.is_empty() && crate::log::ok_or_note("mark unanswered triage stale", self.store.mark_triage_stale(&due, now)).is_some() {
+            self.aplos_auto_catchup();
+        }
     }
 
     /// Store `key` in OS Keychain under `AI_SERVICE` with a deterministic 36-char lowercase UUIDv4
@@ -239,6 +290,10 @@ impl Worker {
             self.triage.auth_paused = None;
         }
         self.triage_from_anew();
+        if cfg.provider == provider {
+            // (What follows makes all of it due.)
+            self.aplos_asks_another(false);
+        }
         if cfg.auto_triage && cfg.provider == provider {
             self.aplos_revisit_local();
             self.aplos_auto_catchup();
@@ -260,6 +315,11 @@ impl Worker {
         self.triage.model_cache.remove(&provider);
         if self.triage.auth_paused == Some(provider) {
             self.triage.auth_paused = None;
+        }
+        // (A key from the environment may take its place.)
+        if cfg.provider == provider {
+            self.triage_from_anew();
+            self.aplos_asks_another(cfg.auto_triage);
         }
         Ok(Answer::AiConfig(self.aplos_config_view()?))
     }
@@ -1799,7 +1859,7 @@ impl Worker {
     /// Settle a finished off-actor LLM triage batch back on the single writer actor.
     pub(super) fn aplos_triage_settle(
         &mut self,
-        _epoch: u64,
+        epoch: u64,
         provider: AiProviderId,
         lane: &'static str,
         reserved_tokens: u64,
@@ -1837,16 +1897,19 @@ impl Worker {
             ),
         );
 
-        if result.items.iter().any(|i| !i.defer_transient) {
+        // Another provider, model, address or key was chosen meanwhile. A model's answer still counts
+        // (it's paid for), but a failure or a refusal says nothing about the one asked now.
+        let old = epoch <= self.triage.asked_before;
+        if !old && result.items.iter().any(|i| !i.defer_transient) {
             self.triage.timeouts = 0;
         }
         let mut pause_reason: Option<&'static str> = None;
-        if let Some(err) = &result.auth_error {
+        if let Some(err) = result.auth_error.as_ref().filter(|_| !old) {
             crate::log::note("AI triage auth paused", err);
             self.triage.auth_paused = Some(provider);
             pause_reason = Some("auth");
         }
-        if let Some(wait_ms) = result.rate_limited_ms {
+        if let Some(wait_ms) = result.rate_limited_ms.filter(|_| !old) {
             let clamped = wait_ms.clamp(2_000, 300_000) as u64;
             self.triage.backoff_until = Some(Instant::now() + Duration::from_millis(clamped));
         }
@@ -1859,11 +1922,19 @@ impl Worker {
             let pair = (item.account.clone(), item.conversation.clone());
             self.triage.processing.remove(&pair);
 
+            if old && item.record.model.is_none() && !item.record.prompt_injection_suspected {
+                // It's in the queue still, and due.
+                continue;
+            }
+            if item.refused {
+                self.triage.unanswered.insert(pair.clone());
+            } else if !item.defer_transient {
+                self.triage.unanswered.remove(&pair);
+            }
+
             if item.defer_transient {
-                let entry = self.triage.failures.entry(pair.clone()).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(1);
-                if entry.0 >= MAX_THREAD_FAILURES {
-                    entry.1 = now + POISON_COOLDOWN_MS;
+                let failed = self.triage.count_failure(&pair, now);
+                if failed >= MAX_THREAD_FAILURES {
                     // Poisoned: commit heuristic fallback so row never spins.
                     if let Ok(TriageCommit::Written { .. }) =
                         self.store.put_thread_triage(&item.record, Some(item.expect_rev), now)
@@ -1872,7 +1943,7 @@ impl Worker {
                     }
                     to_dequeue.push(pair);
                 } else {
-                    let defer_ms = result.rate_limited_ms.unwrap_or(15_000 * i64::from(entry.0));
+                    let defer_ms = result.rate_limited_ms.unwrap_or(15_000 * i64::from(failed));
                     crate::log::ok_or_note(
                         "defer_triage",
                         self.store
@@ -1953,7 +2024,7 @@ impl Worker {
     /// Recover cleanly when an off-actor triage batch panicked, timed out, or was cancelled.
     pub(super) fn aplos_triage_aborted(
         &mut self,
-        _epoch: u64,
+        epoch: u64,
         provider: AiProviderId,
         lane: &'static str,
         reserved_tokens: u64,
@@ -1985,9 +2056,12 @@ impl Worker {
             );
         }
         crate::log::note("AI triage batch aborted", reason);
-        let given_up = self.triage.count_aborted(&pairs, reason, now);
+        // Asked before another provider, model, address or key was chosen: that says nothing about the
+        // one asked now, which gets the mail at once.
+        let old = epoch <= self.triage.asked_before;
+        let given_up = if old { BTreeSet::new() } else { self.triage.count_aborted(&pairs, reason, now) };
 
-        if reason == "timeout" || reason == "aborted" {
+        if !old && (reason == "timeout" || reason == "aborted") {
             // Every try is paid for, answered or not: each waits longer than the one before, and after
             // a few the AI is left alone for a while and the mail is sorted without it (`triage_tick`).
             // A conversation that fails while others are answered is given up by itself.
@@ -2210,6 +2284,59 @@ impl Worker {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_that_times_out_or_panics_counts_toward_the_limit_and_a_cancelled_one_does_not() {
+        let pairs = [
+            ("acct1".to_owned(), "conv1".to_owned()),
+            ("acct1".to_owned(), "conv2".to_owned()),
+        ];
+        let now = 1_797_552_000_000;
+        let given_up = |t: &TriageRunner| {
+            pairs.iter().all(|p| {
+                t.failures
+                    .get(p)
+                    .is_some_and(|(n, until)| *n >= MAX_THREAD_FAILURES && now < *until)
+            })
+        };
+        for reason in ["timeout", "aborted"] {
+            let mut t = TriageRunner::default();
+            t.count_aborted(&pairs, reason, now);
+            t.count_aborted(&pairs, reason, now);
+            assert!(!given_up(&t), "{reason}: two tries are not the limit");
+            t.count_aborted(&pairs, "cancelled", now);
+            assert!(!given_up(&t), "{reason}: a cancel is not a try");
+            t.count_aborted(&pairs, reason, now);
+            assert!(given_up(&t), "{reason}: the third try is the last");
+            assert!(pairs.iter().all(|p| t.unanswered.contains(p)), "{reason}: another model may answer");
+        }
+
+        let mut t = TriageRunner::default();
+        for _ in 0..10 {
+            t.count_aborted(&pairs, "cancelled", now);
+        }
+        assert!(t.failures.is_empty() && t.unanswered.is_empty());
+    }
+
+    /// The person picks another Ask model alone. Saving may replace a sorting model that is gone.
+    #[test]
+    fn another_sorting_model_is_one_that_was_saved() {
+        let before = StoredAiConfig { triage_model: "gone".into(), chat_model: "ask-one".into(), ..StoredAiConfig::default() };
+        let mut saved = before.clone();
+        saved.apply(&AiConfigPatch { chat_model: Some("ask-two".into()), ..AiConfigPatch::default() });
+        assert_ne!(saved.chat_model, before.chat_model);
+        assert!(!asks_another(&before, &saved), "sorting asks the same one");
+        saved.triage_model = "new".into();
+        assert!(asks_another(&before, &saved), "saving put another in its place");
+
+        // The other way round: the gone one is picked again, and saving puts the new one back.
+        let before = saved;
+        let mut saved = before.clone();
+        saved.apply(&AiConfigPatch { triage_model: Some("gone".into()), ..AiConfigPatch::default() });
+        assert!(asks_another(&before, &saved));
+        saved.triage_model = before.triage_model.clone();
+        assert!(!asks_another(&before, &saved));
+    }
 
     #[tokio::test]
     async fn triage_batch_guard_recovers_active_flag_and_sends_aborted_on_panic() {
