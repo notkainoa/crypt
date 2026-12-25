@@ -1648,6 +1648,7 @@ mod tests {
     ) -> (usize, TriageBatchResult) {
         let (base_url, hits) = spawn_counting_mock(status, body.into()).await;
         let target = ProviderTarget {
+            own_process: None,
             provider,
             model: model.into(),
             base_url,
@@ -1795,6 +1796,7 @@ mod tests {
         .await;
 
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5-mini".into(),
             base_url,
@@ -1843,6 +1845,7 @@ mod tests {
         .await;
 
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5-mini".into(),
             base_url,

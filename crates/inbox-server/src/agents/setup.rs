@@ -305,6 +305,9 @@ fn opencode_row(opencode: &OpenCode) -> Value {
 fn problem_word(problem: OpenCodeProblem) -> &'static str {
     match problem {
         OpenCodeProblem::Password => "the password wasn't accepted",
+        OpenCodeProblem::NoModels => "it offers no models",
+        OpenCodeProblem::Old => "OpenCode here is older than 2.2",
+        OpenCodeProblem::Start => "OpenCode didn't start",
         OpenCodeProblem::Address => "that address isn't an OpenCode server",
     }
 }

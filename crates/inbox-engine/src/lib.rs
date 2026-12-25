@@ -10,6 +10,10 @@ pub mod mesh;
 pub use log::{LogLine, mirror_to_stderr, mirrored, recent_log};
 mod read;
 mod worker;
+/// This computer's own OpenCode, when it runs and is itself: where it listens, and its password.
+pub async fn opencode_here() -> Option<(String, zeroize::Zeroizing<String>)> {
+    worker::opencode::live().await
+}
 mod impostor;
 mod shown;
 pub use api::*;

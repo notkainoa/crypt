@@ -241,11 +241,14 @@ pub fn mark_downloaded(path: &Path) {
 // Process lifecycle (background service management on Windows & Linux)
 // ---------------------------------------------------------------------------
 
-/// Whether a process with `pid` is alive and belongs to this user/session.
+/// Whether a process with `pid` is alive and belongs to this user/session. Another user's is
+/// "no" (the system refuses to say more of it), and so is 0, which would mean this whole group.
 pub fn process_alive(pid: u32) -> bool {
     #[cfg(target_os = "windows")]
     return win_proc::process_alive(pid);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
+    return i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw).is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok());
+    #[cfg(not(any(target_os = "windows", unix)))]
     {
         let _ = pid;
         false
@@ -605,4 +608,23 @@ pub fn linux_notify_on_click(f: impl Fn(NotifyClick) + Send + Sync + 'static) {
     linux_notify::on_click(f);
     #[cfg(not(target_os = "linux"))]
     let _ = f;
+}
+
+#[cfg(test)]
+mod process_tests {
+    /// On every system: nothing that asks this may take "no" for "not built here".
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_process_is_alive_until_it_ends() {
+        assert!(super::process_alive(std::process::id()));
+        assert!(!super::process_alive(0));
+        assert!(!super::process_alive(u32::MAX));
+        assert!(!super::process_alive(i32::MAX as u32 + 1));
+        // This program once more, with nothing to run.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "no such test"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        drop(child);
+        assert!(!super::process_alive(pid));
+    }
 }

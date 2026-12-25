@@ -90,7 +90,8 @@ pub(crate) fn ask(st: &Store, question: &str, now_ms: i64) -> Result<Asked, Faul
         Some((i, s)) => (Some(s), vec![i]),
         None => (None, vec![]),
     };
-    let can_write = !sources.is_empty() && st.opencode().is_ok_and(|l| l.on);
+    // Only where a model was picked for it: without one nothing is written, and nothing to wait for.
+    let can_write = !sources.is_empty() && st.opencode().is_ok_and(|l| l.on) && st.ai_config().is_ok_and(|c| crate::worker::opencode::writer(&c).is_some());
     Ok(Asked { question: q.to_owned(), sources, answer, cites, written: false, can_write })
 }
 

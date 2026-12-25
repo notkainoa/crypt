@@ -2464,7 +2464,7 @@ pub(crate) mod tests {
         assert_eq!((found[0].label.as_str(), &found[0].event), (crate::words::SET_UP_DRAFTS, &Event::OpenSettingsAt("ai-heading")));
         assert!(found[0].keys.is_empty(), "its key does something else");
         // OpenCode connected, with no key for any other AI: it drafts, so it's there by its name.
-        mail.set_opencode(inbox_api::OpenCode { on: true, model: None, models: Vec::new(), address: None, absent: false, problem: None, resumes_at_ms: None });
+        mail.set_opencode(inbox_api::OpenCode { on: true, model: None, models: Vec::new(), address: None, absent: false, here: Default::default(), problem: None, resumes_at_ms: None, sorting_off: false, writes: false });
         for typed in [false, true] {
             assert_eq!(offered(&mail, typed), list());
         }

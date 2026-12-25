@@ -235,6 +235,7 @@ async fn serve(provider: AiProviderId) -> (String, Log) {
 
 fn target(provider: AiProviderId, model: &str, base_url: &str, reasoning: EffectiveReasoning) -> ProviderTarget {
     ProviderTarget {
+        own_process: None,
         provider,
         model: model.into(),
         base_url: base_url.into(),

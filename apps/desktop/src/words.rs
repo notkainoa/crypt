@@ -941,6 +941,7 @@ pub const ACCOUNT_OFF: &str = "AI is off for this account. You can turn it on in
 pub fn draft_problem(reason: &str, offline: bool) -> &'static str {
     match reason {
         "notConfigured" => "To draft with AI, set it up in Settings › AI.",
+        "openCodeAway" => "OpenCode isn't running. Start it in Settings › AI.",
         "auth" => "The AI key was refused. Check it in Settings › AI.",
         "offline" if offline => "You're offline. Try again when you're connected.",
         "offline" => "Couldn't reach the AI. Try again, or check its address in Settings › AI.",
@@ -1895,20 +1896,47 @@ pub fn no_place(key: char) -> Option<&'static str> {
     })
 }
 
-// Settings › OpenCode: what leaves this Mac, and how it stands (the model and the free tier's
-// end are values, not words).
+// Settings › AI, OpenCode's row: how it stands, the next step, and what leaves this Mac.
 pub const OPENCODE: &str = "OpenCode";
-pub const OPENCODE_NOT_RUNNING: &str = concat!("OpenCode isn't running on ", mac!(), ".");
+pub const OPENCODE_LOOKING: &str = "Checking…";
+pub const OPENCODE_STARTING: &str = "Starting…";
+pub const OPENCODE_CONNECTING: &str = "Connecting…";
+pub const OPENCODE_STOPPED: &str = "OpenCode isn't running";
+pub const OPENCODE_MISSING: &str = concat!("Not installed on ", mac!());
+pub const OPENCODE_START: &str = "Start OpenCode";
+pub const OPENCODE_GET: &str = "Get OpenCode";
+pub const OPENCODE_LOOK: &str = "Check again";
+/// Where the button goes.
+pub const OPENCODE_SITE: &str = "https://opencode.ai/download";
+pub const OPENCODE_INSTALL: &str = "Install version 2.2 or later, then check again.";
+pub const OPENCODE_OLD: &str = "This OpenCode is too old";
+/// (A newer one leaves the old server running, and restarting it ends what it is doing.)
+pub const OPENCODE_UPDATE: &str = "Aplos Mail needs 2.2 or later. Update OpenCode, run \"opencode service restart\" in a terminal, then check again.";
+pub const OPENCODE_SENDS_NOTHING: &str = "Starting or connecting it sends none of your mail.";
+pub const OPENCODE_SENDS_ASKED: &str = "Nothing is sent until you ask, or turn on Sort new mail with AI below.";
+pub const OPENCODE_SENDS_NEW: &str = "New mail goes to the model for sorting. Opening a mail that asks you something sends it to the model for questions and drafts, to suggest replies.";
+/// Sorting by itself went off as OpenCode was chosen or connected, said there and then.
+pub const SORTING_WENT_OFF: &str = "Sort new mail with AI is off now, because you chose OpenCode. To have new mail sorted by your AI provider, turn it on below.";
+pub const OPENCODE_SENDS_BESIDE: &str = "Only used when you ask for it, such as to draft with OpenCode.";
+/// Under the model for questions and drafts, while OpenCode has only its free ones.
+pub const OPENCODE_FREE_ONLY: &str = "OpenCode's free models only answer inside OpenCode. To ask, sum up and draft here, connect a provider in OpenCode, then refresh.";
+/// Under the model for questions and drafts, while none is chosen: Aplos Mail takes none by itself
+/// that may cost.
+pub const OPENCODE_PICK_WRITER: &str = "Choose one to ask, sum up and draft here. It may cost, depending on its provider.";
+/// Under the model for sorting, for one that answers set questions and writes nothing.
+pub const OPENCODE_SORTS_ONLY: &str = "Sorts new mail into Important and Other. This model doesn't write, so there are no one-line summaries.";
 pub const OPENCODE_OTHER: &str = "Use another server…";
-pub fn opencode_sorting(model: &str) -> String {
-    fill("Sorting new mail with {model}", &[("model", model)])
-}
 pub fn opencode_limit(time: &str) -> String {
-    fill("Free limit reached, resumes at {time}", &[("time", time)])
+    fill("Free limit reached. Sorting goes on at {time}.", &[("time", time)])
 }
-/// Why connecting to an OpenCode server didn't work, in one sentence.
-pub fn opencode_problem(problem: inbox_api::OpenCodeProblem) -> &'static str {
+/// Why connecting to an OpenCode server didn't work, and what to do. `typed`: another server's
+/// address, not this Mac's own.
+pub fn opencode_problem(problem: inbox_api::OpenCodeProblem, typed: bool) -> &'static str {
     match problem {
+        inbox_api::OpenCodeProblem::Address if !typed => "OpenCode didn't answer as expected. Update it, then connect again.",
+        inbox_api::OpenCodeProblem::NoModels => "OpenCode offers no models yet. Try again in a moment.",
+        inbox_api::OpenCodeProblem::Old => "This OpenCode is too old: Aplos Mail needs 2.2 or later. Update it, then start it here.",
+        inbox_api::OpenCodeProblem::Start => "OpenCode didn't start. Run \"opencode service start\" in a terminal to see why.",
         inbox_api::OpenCodeProblem::Password => "That password wasn't accepted.",
         inbox_api::OpenCodeProblem::Address => "That address isn't an OpenCode server.",
     }
@@ -1986,6 +2014,7 @@ pub const WRITE_ASK: &str = "Ask the AI for a change";
 pub const WRITE_SAY: &str = "Tell the AI what to say";
 pub const WRITING: &str = "Writing…";
 pub const WRITE_CONNECT: &str = "Connect…";
+pub const WRITE_CHOOSE: &str = "Choose…";
 pub const TRY_AGAIN: &str = "Try again";
 pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> String {
     match (problem, until) {
@@ -1994,6 +2023,8 @@ pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> S
         (inbox_api::WriteProblem::Limit, Some(time)) => fill("OpenCode's model is at its limit until {time}.", &[("time", time)]),
         (inbox_api::WriteProblem::Limit, None) => "OpenCode's model is at its limit for now.".to_owned(),
         (inbox_api::WriteProblem::AccountOff, _) => ACCOUNT_OFF.to_owned(),
+        (inbox_api::WriteProblem::NoModel, _) => "No OpenCode model is chosen for drafts. Choose OpenCode in Settings › AI, then a model.".to_owned(),
+        (inbox_api::WriteProblem::FreeModel, _) => "OpenCode's free models only answer inside OpenCode. Choose another model in Settings › AI.".to_owned(),
         (inbox_api::WriteProblem::Empty, _) => "OpenCode didn't write anything.".to_owned(),
     }
 }
@@ -2027,12 +2058,8 @@ pub const SETTINGS_ADVANCED: &str = "Settings: Advanced";
 pub const SETTINGS_SNIPPETS: &str = "Settings: Snippets";
 /// Settings › General: this Mac's notifications, badge, login and email links.
 pub const GENERAL: &str = "General";
-/// Settings › OpenCode, the one sentence: what goes out while it's connected.
-pub const OPENCODE_GOES: &str = "While it's connected, parts of your mail go through OpenCode to its models.";
 /// Settings › AI with Google chosen: what a free key allows, by Google's Gemini API terms.
 pub const GOOGLE_FREE_KEY: &str = "With a free key, Google may use what's sent to improve its products, and people may read it. With billing turned on, it doesn't use it that way.";
-/// The menu of OpenCode's models: the one new mail is sorted with.
-pub const OPENCODE_SORTS_WITH: &str = "Sorting new mail with";
 pub const AGENTS_NOTE: &str = concat!("Agents on ", mac!(), " can search, read, organize and draft your mail.");
 pub const CLAUDE_CODE: &str = "Claude Code";
 pub const COPY_SETUP: &str = "Copy setup";

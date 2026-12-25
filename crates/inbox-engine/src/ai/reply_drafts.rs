@@ -5560,6 +5560,7 @@ mod tests {
         });
 
         let target = crate::ai::provider::ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5".into(),
             base_url: format!("http://{addr}"),

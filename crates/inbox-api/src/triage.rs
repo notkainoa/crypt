@@ -1355,6 +1355,7 @@ impl AiProviderId {
             created_at: None,
             recommended_triage: triage,
             recommended_chat: chat,
+            sorts_only: false,
         };
         match self {
             AiProviderId::Gemini => vec![
@@ -1475,6 +1476,10 @@ pub struct AiModelInfo {
     pub recommended_triage: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recommended_chat: bool,
+    /// It answers set questions about a mail and writes nothing (OpenCode's decision models): it
+    /// can sort, and can't write summaries, drafts or answers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sorts_only: bool,
 }
 
 /// A provider's available models (`Answer::AiModels`).
@@ -3088,6 +3093,7 @@ mod tests {
             created_at: Some(created),
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         };
         let all = vec![
             mk("claude-opus-4-7", 1770000000),
@@ -3149,6 +3155,7 @@ mod tests {
             created_at: created,
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         };
 
         // Gemini: 1 pro, 1 flash, 1 flash-lite

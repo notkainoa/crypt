@@ -2145,6 +2145,7 @@ mod tests {
         });
 
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5".into(),
             base_url: format!("http://{addr}"),
@@ -2403,6 +2404,7 @@ mod tests {
         });
 
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5".into(),
             base_url: format!("http://{addr}"),

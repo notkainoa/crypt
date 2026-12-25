@@ -146,6 +146,9 @@ pub struct AiState {
     pub models: BTreeMap<AiProviderId, AiModelsList>,
     /// Providers currently fetching models from the engine.
     pub models_loading: BTreeSet<AiProviderId>,
+    /// Sorting by itself went off with choosing or connecting OpenCode, not by its switch: said
+    /// until it is on again.
+    pub sorting_went_off: bool,
     /// In-flight button guards.
     pub testing: Option<AiProviderId>,
     pub saving_key: bool,
@@ -608,6 +611,11 @@ impl AiState {
             }
         };
 
+        if let Answer::AiConfig(c) = &answer {
+            let by_switch = matches!(&req, AiReq::ConfigSet(p) if p.auto_triage.is_some());
+            let by_choice = matches!(&req, AiReq::ConfigSet(p) if p.provider == Some(AiProviderId::OpenCode)) && self.config.as_ref().is_some_and(|c| c.auto_triage);
+            self.sorting_went_off = !c.auto_triage && !by_switch && (by_choice || self.sorting_went_off);
+        }
         match (req, answer) {
             (AiReq::KeySet { provider, .. }, Answer::AiConfig(c)) => {
                 self.config = Some(c);
@@ -645,7 +653,12 @@ impl AiState {
             }
             (_, Answer::AiModels(list)) => {
                 self.models_loading.remove(&list.provider);
+                // OpenCode's first models are chosen from its list, once there is one.
+                let first = list.provider == AiProviderId::OpenCode && !list.models.is_empty() && self.config.as_ref().is_some_and(|c| c.provider == list.provider && (c.triage_model.is_empty() || c.chat_model.is_empty()));
                 self.models.insert(list.provider, list);
+                if first {
+                    self.ask(AiReq::ConfigGet);
+                }
             }
             (_, Answer::TriageStatus(s)) => self.status = Some(s),
             (AiReq::File(id, _), Answer::TriageFiled(filed)) => self.filed.push_back((id, Ok(filed))),
@@ -717,6 +730,36 @@ mod tests {
         s.answered(AiReq::ConfigGet, Ok(Answer::AiConfig(AiConfigView::default())));
         assert!(s.config.is_some() && s.rev == rev_before + 1);
         assert!(matches!(AiReq::Status.command(), Command::TriageStatus));
+    }
+
+    /// Choosing or connecting OpenCode turns sorting by itself off in the engine: said until it is
+    /// on again, also back with the provider before. Not said when the switch was used.
+    #[test]
+    fn sorting_that_went_off_by_choosing_opencode_is_said() {
+        let mut s = AiState::default();
+        let now = |provider, auto_triage| Ok(Answer::AiConfig(AiConfigView { provider, auto_triage, ..AiConfigView::default() }));
+        let set = |patch| AiReq::ConfigSet(patch);
+        let choose = |p| set(AiConfigPatch { provider: Some(p), ..AiConfigPatch::default() });
+        let switch = |on| set(AiConfigPatch { auto_triage: Some(on), ..AiConfigPatch::default() });
+        let (gemini, open) = (AiProviderId::Gemini, AiProviderId::OpenCode);
+        s.answered(AiReq::ConfigGet, now(gemini, true));
+        assert!(!s.sorting_went_off);
+        s.answered(choose(open), now(open, false));
+        assert!(s.sorting_went_off);
+        s.answered(choose(gemini), now(gemini, false));
+        assert!(s.sorting_went_off, "back with the provider before, it is still off");
+        s.answered(switch(true), now(gemini, true));
+        assert!(!s.sorting_went_off);
+        s.answered(switch(false), now(gemini, false));
+        assert!(!s.sorting_went_off, "the person's own doing needs no word");
+        // Off by anything else, such as another window: not OpenCode's doing.
+        s.answered(switch(true), now(open, true));
+        s.answered(AiReq::ConfigGet, now(open, false));
+        assert!(!s.sorting_went_off);
+        // By connecting, as its answer says (`Mail::set_opencode`): kept as the settings are read.
+        s.sorting_went_off = true;
+        s.answered(AiReq::ConfigGet, now(open, false));
+        assert!(s.sorting_went_off);
     }
 
     #[test]

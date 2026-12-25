@@ -1,16 +1,14 @@
-//! Settings › AI › OpenCode: the OpenCode server option (embedded inside `Section::Ai` when
-//! `AiProviderId::OpenCode` is chosen), in the Accounts pattern (a name, one action), with the
-//! sentence that says what goes to it and, connected, the model new mail is sorted with as one
-//! menu. Off until Connect; another server's address and password are typed here when this Mac's
-//! OpenCode isn't running.
+//! Settings › AI › Provider, the row OpenCode adds to the card the other providers use: how this
+//! Mac's OpenCode stands and the one next step (get it, start it, connect), in place of their API
+//! key. Its models are picked where theirs are. Another server's address and password are typed
+//! here when it isn't this Mac's.
 
-use rune::{Anim, El, Tx, col, el, icon, row, text};
+use rune::{Anim, El, Tx, col, el, row, text};
 use rune_kit::Kit;
 
-use super::settings::setting;
 use crate::host::Host;
-use crate::icons;
-use crate::mail::{Event, Mail};
+use crate::mail::{Event, Mail, OpenCodeState};
+use inbox_api::OpenCodeHere;
 use crate::theme::Craft as _;
 use crate::theme::{self, ty};
 use crate::words as w;
@@ -57,49 +55,6 @@ fn button<S: Host>(
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
 }
 
-/// The model new mail is sorted with, on a menu of the ones the server offers (named, the one in
-/// use checked); its name alone where there's no other to choose.
-fn models<S: Host>(k: &Kit, status: &inbox_api::OpenCode, model: &str) -> El {
-    let i = theme::ink(k.dark);
-    if status.models.len() < 2 {
-        return text(model.to_owned()).key("opencode-model").font(ty::UI).color(i.text).truncate();
-    }
-    let current = status.model.as_ref().map(|m| (m.provider.clone(), m.id.clone()));
-    let items: Vec<(String, String, String, bool)> = status.models.iter().map(|m| (m.provider.clone(), m.id.clone(), m.name.clone(), current.as_ref() == Some(&(m.provider.clone(), m.id.clone())))).collect();
-    let b = row()
-        .key("opencode-model")
-        .role("button")
-        .label(w::opencode_sorting(model))
-        .w(220.0)
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .radius(8.0)
-        .border(1.0, i.rule)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(text(model.to_owned()).font(ty::CONTROL).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
-        .child(rune::icon(&crate::icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
-        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
-            use rune::{PopupItem, PopupMenu};
-            let mut menu = PopupMenu::new();
-            for (n, (_, _, name, on)) in items.iter().enumerate() {
-                menu = menu.item(PopupItem::new(n.to_string(), name.as_str()).checked(*on));
-            }
-            let items = items.clone();
-            tx.popup_menu(menu, "opencode-model", move |s: &mut S, picked, tx| {
-                if let Some((provider, id, _, _)) = picked.and_then(|p| p.parse::<usize>().ok()).and_then(|n| items.get(n)) {
-                    s.send(Event::OpenCodeModel { provider: provider.clone(), id: id.clone() }, tx);
-                }
-            });
-        });
-    k.interactive(b)
-}
-
 /// A field in the box Settings' own fields have (a signature's, the add account form's), so it
 /// reads as something to type in even when it is empty.
 fn boxed(k: &Kit, input: El) -> El {
@@ -116,245 +71,145 @@ fn boxed(k: &Kit, input: El) -> El {
         .child(input)
 }
 
-/// One quiet line under the row: what is sent, or how it stands; a problem in the danger red.
+/// One line under the state: what is sent, or what to do; a problem in the danger red.
 fn note(k: &Kit, key: &str, words: String, problem: bool) -> El {
     let i = theme::ink(k.dark);
-    let mut line = text(words)
-        .font(ty::META)
-        .color(if problem { k.c.danger.fg } else { i.muted })
-        .wrap()
-        .shrink();
+    let mut line = text(words).key(key.to_owned()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).wrap().w_full();
     if problem {
         // Read as it appears: what to fix, not a passing status.
         line = line.role("alert");
     }
-    row()
-        .key(key.to_owned())
-        .w_full()
-        .min_h(22.0)
-        .px(24.0)
-        .pb(6.0)
-        .child(line)
+    line
 }
 
-/// Three compact visual tiles summarizing what OpenCode powers without a wall of text.
-fn capabilities(k: &Kit, connected: bool) -> El {
-    let i = theme::ink(k.dark);
-    let icon_color = if connected { i.accent } else { i.muted };
-    let items: [(&rune::Icon, &str, &str); 3] = [
-        (&icons::TRAY, "Sorting", "What needs you"),
-        (&icons::COMPOSE, "Drafts", "Replies to edit"),
-        (&icons::SLIDERS, "Rules", "In your own words"),
-    ];
-    let mut strip = row()
-        .key("opencode-capabilities")
-        .w_full()
-        .px(24.0)
-        .pt(2.0)
-        .pb(10.0)
-        .gap(8.0)
-        .flex_wrap();
-    for (glyph, title, detail) in items {
-        let tile = col()
-            .grow(1.0)
-            .shrink()
-            .min_w(140.0)
-            .px(12.0)
-            .py(10.0)
-            .gap(4.0)
-            .radius(10.0)
-            .fill(i.page)
-            .border(1.0, i.rule)
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(icon(glyph, 13.5).color(icon_color).a11y_hidden())
-                    .child(text(title).font(ty::UI_MEDIUM).color(i.text).truncate().shrink().min_w(0.0)),
-            )
-            .child(text(detail).font(ty::META).color(i.muted).truncate().w_full());
-        strip = strip.child(tile);
+/// How it stands, in a few words, and whether that is "ready to use".
+fn standing(state: &OpenCodeState) -> (String, bool) {
+    if state.busy {
+        return (if state.starting { w::OPENCODE_STARTING } else { w::OPENCODE_CONNECTING }.to_owned(), false);
     }
-    strip
+    let Some(status) = &state.status else { return (w::OPENCODE_LOOKING.to_owned(), false) };
+    let words = match (status.on, status.address.as_deref(), status.here) {
+        (true, Some(a), _) => return (w::fill("Connected to {server}", &[("server", a)]), true),
+        // Another server: how this computer's own stands says nothing about it.
+        (false, Some(_), _) => "Not connected",
+        _ if state.remote => "Not connected",
+        (_, _, OpenCodeHere::Missing) => w::OPENCODE_MISSING,
+        (_, _, OpenCodeHere::Old) => w::OPENCODE_OLD,
+        (_, _, OpenCodeHere::Stopped) => w::OPENCODE_STOPPED,
+        (true, None, _) => return ("Connected".to_owned(), true),
+        (false, _, OpenCodeHere::Running) => "Running, not connected",
+        (false, _, OpenCodeHere::Unknown) => "Not connected",
+    };
+    (words.to_owned(), false)
 }
 
-pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
+/// The row. `chosen`: OpenCode is the provider now (it also shows while it is connected beside
+/// another one, and when a draft asked for it).
+pub fn connection<S: Host>(k: &Kit, mail: &Mail, chosen: bool) -> El {
     let i = theme::ink(k.dark);
     let state = mail.opencode();
-    let status = state.status.clone().unwrap_or(inbox_api::OpenCode {
-        on: false,
-        model: None,
-        models: Vec::new(),
-        address: None,
-        absent: false,
-        problem: None,
-        resumes_at_ms: None,
-    });
-    let model = status
-        .model
-        .as_ref()
-        .map_or_else(String::new, |m| m.name.clone());
-    let action = if status.on {
-        Some(button::<S>(
-            k,
-            "opencode-disconnect",
-            "Disconnect",
-            false,
-            !state.busy,
-            Event::OpenCodeDisconnect,
-        ))
-    } else if state.remote {
-        // The form below has the only one: Connect, to that server.
-        None
-    } else {
-        Some(button::<S>(
-            k,
-            "opencode-connect",
-            "Connect",
-            true,
-            !state.busy,
-            Event::OpenCodeConnect,
-        ))
-    };
-    // Header: OpenCode mark, status, and Connect/Disconnect action.
-    let status_dot = el()
-        .size(6.0, 6.0)
-        .radius(3.0)
-        .fill(if status.on { i.accent } else { i.faint })
-        .a11y_hidden();
-    let status_line = match (status.on, status.address.as_deref()) {
-        (true, Some(a)) => w::fill("Connected to {server}", &[("server", a)]),
-        (true, None) => "Optional · Connected".to_owned(),
-        (false, _) => "Optional · Not connected".to_owned(),
-    };
-    let mut c = col().key("opencode-section").w_full().gap(2.0).child(
+    let status = state.status.clone();
+    let on = status.as_ref().is_some_and(|s| s.on);
+    let here = status.as_ref().map_or(OpenCodeHere::Unknown, |s| s.here);
+    let typed = state.remote || status.as_ref().is_some_and(|s| s.address.is_some());
+    let (words, ready) = standing(state);
+
+    // The one next step, and the way back out.
+    let mut acts = row().gap(6.0).center_y().flex_wrap();
+    if !typed && matches!(here, OpenCodeHere::Missing | OpenCodeHere::Old) {
+        acts = acts
+            .child(button::<S>(k, "opencode-look", w::OPENCODE_LOOK, false, !state.busy, Event::OpenCodeLook))
+            .child(button::<S>(k, "opencode-get", w::OPENCODE_GET, true, true, Event::OpenCodeGet));
+    } else if !typed && here == OpenCodeHere::Stopped {
+        acts = acts.child(button::<S>(k, "opencode-start", w::OPENCODE_START, true, !state.busy, Event::OpenCodeStart));
+    } else if !on && !state.remote {
+        acts = acts.child(button::<S>(k, "opencode-connect", "Connect", true, !state.busy && status.is_some(), Event::OpenCodeConnect));
+    }
+    if on {
+        acts = acts.child(button::<S>(k, "opencode-disconnect", "Disconnect", false, !state.busy, Event::OpenCodeDisconnect));
+    }
+
+    let marked = super::settings::is_marked("opencode-row");
+    let mut c = col().key("opencode-row").w_full().px(16.0).py(12.0).gap(8.0).child(
         row()
-            .key("opencode-row")
             .w_full()
-            .min_h(56.0)
-            .px(24.0)
-            .py(10.0)
             .gap(12.0)
             .center_y()
             .justify_between()
-            .child(super::mark::agent_mark(k, crate::agents::OPENCODE_ID, w::OPENCODE, 30.0).a11y_hidden())
+            .flex_wrap()
             .child(
                 col()
                     .grow(1.0)
-                    .min_w(0.0)
+                    .shrink()
+                    .min_w(140.0)
                     .gap(2.0)
+                    .child(text(if chosen { "Connection" } else { w::OPENCODE }).font(ty::CONTROL).color(if marked { i.accent } else { i.text }))
                     .child(
                         row()
-                            .gap(7.0)
+                            .gap(6.0)
                             .center_y()
-                            .child(text(w::OPENCODE).font(ty::CONTROL).color(i.text))
-                            .child(status_dot),
-                    )
-                    .child(
-                        text(status_line)
-                            .key("opencode-state-line")
-                            .font(ty::META)
-                            .color(i.muted)
-                            .truncate(),
+                            .child(el().size(6.0, 6.0).radius(3.0).fill(if ready { i.accent } else { i.faint }).a11y_hidden())
+                            .child(text(words).key("opencode-state-line").role("status").font(ty::META).color(i.muted).truncate().shrink().min_w(0.0)),
                     ),
             )
-            .children(action),
+            .child(acts),
     );
-    // Compact visual overview of what OpenCode enables.
-    c = c.child(capabilities(k, status.on));
-    // What leaves this Mac while it's connected, in one sentence, on or off.
-    c = c.child(note(k, "opencode-sends", w::OPENCODE_GOES.to_owned(), false));
-    if status.on {
-        // The free tier's end, while it waits for it.
-        let now = mail.clock().now_ms;
-        if let Some(until) = status.resumes_at_ms.filter(|t| *t > now) {
-            c = c.child(note(k, "opencode-state", w::opencode_limit(&mail.clock().time(until)), false));
-        }
-        // Its registration or its answers are gone: said while it is on too, since nothing is
-        // being sorted then.
-        if status.absent {
-            c = c.child(note(k, "opencode-absent", w::OPENCODE_NOT_RUNNING.to_owned(), false));
-        }
-        // The model new mail is sorted with, as one menu of the server's models.
-        if !model.is_empty() {
-            c = c.child(setting(k, "opencode-model-row", w::OPENCODE_SORTS_WITH, models::<S>(k, &status, &model)));
-        }
+
+    if let Some(problem) = status.as_ref().and_then(|s| s.problem).filter(|_| !state.busy) {
+        c = c.child(note(k, "opencode-problem", w::opencode_problem(problem, typed).to_owned(), true));
+    }
+    // The free sorting model's end, while it waits for it.
+    let until = status.as_ref().and_then(|s| s.resumes_at_ms).filter(|t| on && *t > mail.clock().now_ms);
+    if let Some(until) = until {
+        c = c.child(note(k, "opencode-limit", w::opencode_limit(&mail.clock().time(until)), false));
+    }
+    // What is sent, and when: never by connecting alone.
+    let by_itself = mail.ai.config.as_ref().is_some_and(|c| c.auto_triage);
+    let sends = match (ready, chosen) {
+        (true, true) if by_itself => w::OPENCODE_SENDS_NEW,
+        (true, true) => w::OPENCODE_SENDS_ASKED,
+        (true, false) => w::OPENCODE_SENDS_BESIDE,
+        (false, _) if !typed && here == OpenCodeHere::Missing => w::OPENCODE_INSTALL,
+        (false, _) if !typed && here == OpenCodeHere::Old => w::OPENCODE_UPDATE,
+        (false, _) => w::OPENCODE_SENDS_NOTHING,
+    };
+    c = c.child(note(k, "opencode-sends", sends.to_owned(), false));
+    if on {
         return c;
     }
-    // Off: why this Mac's own server isn't the way, or what it said when it was asked.
-    if status.absent {
-        c = c.child(note(
-            k,
-            "opencode-absent",
-            w::OPENCODE_NOT_RUNNING.to_owned(),
-            false,
-        ));
-    }
-    if let Some(problem) = status.problem {
-        c = c.child(note(
-            k,
-            "opencode-problem",
-            w::opencode_problem(problem).to_owned(),
-            true,
-        ));
-    }
     if !state.remote {
-        return c.child(
-            row().key("opencode-other").w_full().px(24.0).pb(8.0).child(
-                button::<S>(
-                    k,
-                    "opencode-other-button",
-                    w::OPENCODE_OTHER,
-                    false,
-                    !state.busy,
-                    Event::OpenCodeRemote,
-                )
-                // Its words line up with the sentence above it, not its button's box.
-                .ml(-12.0),
-            ),
-        );
+        // Its words line up with the sentence above it, not its button's box.
+        return c.child(row().w_full().child(button::<S>(k, "opencode-other-button", w::OPENCODE_OTHER, false, !state.busy, Event::OpenCodeRemote).ml(-12.0)));
     }
     // Another server: its address and password, then Connect.
-    let address = rune::text_input(&state.address, ty::ROW)
+    let address = rune::text_input(&state.address, ty::UI)
         .key("opencode-address")
         .single_line()
         .w_full()
         .color(i.text)
+        .placeholder("https://…", i.faint)
         .caret(i.text, k.selection())
         .label("Address")
         .on_edit(|s: &mut S| &mut s.opencode_edit().address);
-    let password = rune::text_input(&state.password, ty::ROW)
+    let password = rune::text_input(&state.password, ty::UI)
         .key("opencode-password")
         .single_line()
         .secure()
         .w_full()
         .color(i.text)
+        .placeholder("Password", i.faint)
         .caret(i.text, k.selection())
         .label("Password")
         .on_edit(|s: &mut S| &mut s.opencode_edit().password);
-    c.child(setting(
-        k,
-        "opencode-address-row",
-        "Address",
-        boxed(k, address),
-    ))
-    .child(setting(
-        k,
-        "opencode-password-row",
-        "Password",
-        boxed(k, password),
-    ))
-    .child(setting(
-        k,
-        "opencode-connect-row",
-        "",
-        button::<S>(
-            k,
-            "opencode-connect-to",
-            "Connect",
-            true,
-            !state.busy,
-            Event::OpenCodeConnect,
-        ),
-    ))
+    c.child(
+        row()
+            .key("opencode-other")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(boxed(k, address))
+            .child(boxed(k, password))
+            .child(button::<S>(k, "opencode-connect-to", "Connect", true, !state.busy, Event::OpenCodeConnect)),
+    )
 }

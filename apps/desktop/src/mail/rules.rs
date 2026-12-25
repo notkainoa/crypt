@@ -928,9 +928,10 @@ impl Mail {
         }
     }
 
-    /// OpenCode is connected here and sorting new mail with a model.
+    /// OpenCode is connected here and sorting new mail with a model: a sentence is read by it as it
+    /// is typed only once the person let mail go to it by itself.
     fn model_on(&self, now: i64) -> bool {
-        self.opencode.status.as_ref().is_some_and(|o| {
+        self.ai.config.as_ref().is_some_and(|c| c.provider == inbox_api::AiProviderId::OpenCode && c.auto_triage) && self.opencode.status.as_ref().is_some_and(|o| {
             o.on && !o.absent && o.model.is_some() && o.resumes_at_ms.is_none_or(|t| t <= now)
         })
     }
