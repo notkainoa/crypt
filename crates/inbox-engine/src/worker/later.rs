@@ -294,7 +294,7 @@ pub(super) fn classify_ephemeral_signin_in(
         return Ok(None);
     }
     let has_code = inbox_core::signin::device_code(&cand.subject, body).is_some()
-        || crate::ai::glance::code(&cand.subject, body).is_some();
+        || crate::ai::glance::written_code(&cand.subject, body).is_some();
     let original = || {
         let html = store.html_original(&cand.account, &cand.conversation, &cand.entry).ok().flatten();
         html.map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]).into_owned())
@@ -1383,6 +1383,38 @@ mod wishlist_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The list shows an email's first words; the engine has read the rest.
+    #[test]
+    fn a_device_code_further_down_is_no_sign_in_either() {
+        let tmp = TempProfile::new("device-below");
+        let now = LocalClock::now().now_ms;
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            let preview = "Your verification code is 482913. Sign in to Harbor with it.";
+            let mut sent = vec![];
+            for id in ["below", "plain"] {
+                sent.extend(make_html_entry("demo", &format!("c_{id}"), &format!("e_{id}"), "Harbor", "login@harbor.example", "me@demo.test", "Sign in to Harbor", preview, 7, now - 60_000, "Notifications", true, false));
+            }
+            arrive(&mut store, sent);
+            let filler = "We take care of your account. ".repeat(40);
+            for (id, end) in [("e_below", "On your device, enter W3K9-QT2F."), ("e_plain", "You're signing in on a new device. \u{a9} 2019-2026 Harbor")] {
+                let text = format!("{preview} Use this link to sign in: https://harbor.example/go {filler}\n\n{end}");
+                store.cache_message_parts("demo", id, None, vec![("1".into(), b"<p></p>".to_vec(), Some(text))], None, false).expect("its text");
+            }
+        }
+        let mut engine = start_engine(&tmp.0);
+        let query = ViewQuery { route: Route { all: true, ..Route::default() }, ..ViewQuery::new(PresetId::Splits) };
+        let Ok(Answer::View(page)) = ask(&mut engine, Command::View(query)) else { panic!("no list") };
+        let facts = |id: &str| page.rows.iter().find_map(|r| match r {
+            Row::Thread(t) if t.key.id == id => t.signin.clone(),
+            _ => None,
+        });
+        assert_eq!(facts("c_below"), Some(inbox_api::SignInFacts { device_code: true, ..Default::default() }));
+        assert!(facts("c_plain").is_some_and(|f| !f.device_code && f.link.is_some()));
+        engine.stop_within(std::time::Duration::from_secs(2));
     }
 
     #[test]

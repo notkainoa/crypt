@@ -889,7 +889,7 @@ mod tests {
 
     #[test]
     fn a_sign_in_code_is_never_cut() {
-        let code = Pill { id: "signin".into(), label: "Copy W3K9-QT2F".into(), detail: None, primary: true, visibility: Visibility::AlwaysVisible, glyph: None, shortcut: None, action: PillAction::SignInCopy { code: "W3K9-QT2F".into() } };
+        let code = Pill { id: "signin".into(), label: "Copy 4829 1375".into(), detail: None, primary: true, visibility: Visibility::AlwaysVisible, glyph: None, shortcut: None, action: PillAction::SignInCopy { code: "4829 1375".into() } };
         for tier in [Tier::Wide, Tier::Medium, Tier::Narrow] {
             assert!(code.wide(tier) >= measure(&code.label) + 2.0 * PAD, "cut in {tier:?}");
         }
@@ -1042,6 +1042,7 @@ mod tests {
         fact_row.signin = Some(inbox_api::SignInFacts {
             link: Some("https://harbor.example/s/xyz".into()),
             expires: Some(now + 12 * 60_000),
+            device_code: false,
         });
         let fact_plan = plan(&mail, &fact_row, look, false);
         assert_eq!(fact_plan.for_state(RowState::Rest).pills.len(), 1);
@@ -1171,6 +1172,7 @@ mod tests {
         expired_fact.signin = Some(inbox_api::SignInFacts {
             link: None,
             expires: Some(now - 60_000),
+            device_code: false,
         });
         assert!(plan(&mail, &expired_fact, look, false).for_state(RowState::Rest).is_empty());
 

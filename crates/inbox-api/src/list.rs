@@ -206,6 +206,10 @@ pub struct SignInFacts {
     pub link: Option<String>,
     /// ms since the Unix epoch: the message's date plus the time it says it lasts.
     pub expires: Option<i64>,
+    /// It asks for a device code (`signin::asks_for_device_code`), perhaps past the row's own words: no
+    /// code or link of it is offered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_code: bool,
 }
 /// Where a search matched, as UTF-8 byte ranges into the row's own strings, for highlighting.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

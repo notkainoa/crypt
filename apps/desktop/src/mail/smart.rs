@@ -125,6 +125,9 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
             .flatten()
         })
     })
+    // Nor a code where the engine, which has read all of it, found that it's for a device: what's here
+    // may be only the start of its text.
+    .filter(|g| !(matches!(g, Glance::Code(_)) && mail.reader().page.as_ref().and_then(|p| mail.summary(&p.key)).and_then(|t| t.signin.as_ref()).is_some_and(|s| s.device_code)))
 }
 
 /// A row's card, read from its subject and the start of its newest message alone.
@@ -144,7 +147,9 @@ pub fn of_row(t: &Summary) -> Option<Glance> {
             }).flatten()
         })
     })
-    // An amount only where the engine, which has read all of it, says that one.
+    // Nor a code where the engine, which has read all of it, found that it's for a device.
+    .filter(|g| !(matches!(g, Glance::Code(_)) && t.signin.as_ref().is_some_and(|s| s.device_code)))
+    // An amount only where the engine says that one.
     .filter(|g| match (g, t.triage.as_ref().and_then(|r| r.short_summary.as_deref())) {
         (Glance::Total(total), Some(said)) => said.contains(total.amount.as_str()),
         _ => true,

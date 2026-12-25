@@ -922,8 +922,8 @@ pub(crate) fn newest_impostor(store: &Store, a: &str, c: &str, owners: &[String]
 }
 /// The sign-in a conversation's newest message holds (inbox_core::signin): its link, from its
 /// original HTML or its text, and when it says it stops working (date: the message's). None when
-/// it holds neither.
-pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, date: i64) -> inbox_store::Result<Option<SignInFacts>> {
+/// it holds neither. Of one that asks for a device code only that.
+pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, subject: &str, date: i64) -> inbox_store::Result<Option<SignInFacts>> {
     /// The most of a message's HTML read for its link.
     const HTML_MAX: usize = 512 * 1024;
     let Some(m) = store.newest_message(a, c)? else { return Ok(None) };
@@ -932,15 +932,19 @@ pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, date: i64) -> inbox
     // stands, and the text may still have one.
     let html = store.html_original(a, c, &m.id).ok().flatten();
     let html = html.as_deref().map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]));
+    let in_html = html.as_deref().map(inbox_core::html_to_text);
+    if [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| inbox_core::signin::asks_for_device_code(subject, t)) {
+        return Ok(Some(SignInFacts { device_code: true, ..SignInFacts::default() }));
+    }
     let link = inbox_core::signin::link(html.as_deref(), text, m.from.address.as_deref());
     // Its HTML may say what its text leaves out.
     let life = inbox_core::signin::life(text);
-    let told = match (life.stops, html.as_deref()) {
-        (inbox_core::signin::Stops::Unsaid, Some(html)) => inbox_core::signin::lasts(&inbox_core::html_to_text(html)),
+    let told = match (life.stops, in_html.as_deref()) {
+        (inbox_core::signin::Stops::Unsaid, Some(html)) => inbox_core::signin::lasts(html),
         _ => life.told,
     };
     let expires = told.map(|ms| date + ms);
-    Ok((link.is_some() || expires.is_some()).then_some(SignInFacts { link, expires }))
+    Ok((link.is_some() || expires.is_some()).then_some(SignInFacts { link, expires, device_code: false }))
 }
 #[allow(clippy::too_many_arguments)]
 fn reader_page(

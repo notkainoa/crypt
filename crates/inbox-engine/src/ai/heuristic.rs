@@ -412,6 +412,8 @@ pub fn snapshot_thread(
         pre.hush = glance::Hush { amount: has_impostor, date: has_impostor };
         (None, false)
     };
+    // The HTML may call it one where the words read here don't.
+    let hero = hero.filter(|h| !(pre.device_code && matches!(h, HeroFact::Code { .. })));
 
     let filing_bundle = store
         .cards_for("@live", &[(account.to_owned(), conversation.to_owned())])
@@ -513,7 +515,7 @@ pub fn snapshot_thread(
             amount: !pre.amounts.is_empty(),
             due_ms: due_of(hero.as_ref(), &pre),
             sent_ms: newest.date,
-            code: matches!(hero, Some(HeroFact::Code { .. })),
+            code: is_code(hero.as_ref(), &pre, known),
             invite: has_invite && !answers_invite(&title),
             impostor_warns: impostor_warns || stranger_wants_money,
         })
@@ -580,6 +582,12 @@ fn answer_kept(partstat: &str) -> Option<&'static str> {
         _ => return None,
     }
     .answered()
+}
+
+/// Mail that is about a code: one to copy, or a device code, which is offered nowhere and asks nothing.
+/// (Somebody the reader writes with, who talks about one, may well ask for something.)
+fn is_code(hero: Option<&HeroFact>, pre: &PreExtracted, known: bool) -> bool {
+    pre.device_code && !known || matches!(hero, Some(HeroFact::Code { .. }))
 }
 
 /// Effective OTP code for heuristic facts, summaries, and actions.
@@ -2264,6 +2272,7 @@ fn build_actions(
         prompt_injection: false,
         trust_tier: pre.trust_tier,
         nothing_to_pay: nothing_to_pay(pre),
+        device_code: pre.device_code,
     };
     let reader_actions = sanitize_reader_actions(reader_actions, &reader_ctx);
     // No answers of the app's own making: without a model, nobody has read the question.
@@ -2545,7 +2554,7 @@ mod tests {
             amount: !pre.amounts.is_empty(),
             due_ms: due_of(hero.as_ref(), &pre),
             sent_ms: now - 60_000,
-            code: matches!(hero, Some(HeroFact::Code { .. })),
+            code: is_code(hero.as_ref(), &pre, known),
             ..asks::Message::default()
         });
         ThreadSnapshot {
@@ -2590,6 +2599,18 @@ mod tests {
             assert!(answers_invite(subject), "{subject}");
         }
         assert!(!answers_invite("Invitation: Budget talk") && !answers_invite("Your order was canceled"));
+    }
+
+    #[test]
+    fn a_device_code_needs_nobody() {
+        let now = 1_797_552_000_000i64;
+        let text = "Your device code is 482913. You need to enter it within 1 hour to complete your sign-in.";
+        let snap = mk_snap("Your Harbor device code", "Harbor", "login@harbor.example", text, "Notifications", false);
+        assert_eq!(classify(&snap, now).record.section, Some(HomeSection::Updates));
+        // Somebody the reader writes with, who asks for one, does need them.
+        let text = "Hi Jordan,\n\nCould you send me the device code for the meeting room TV by Friday?\n\nKim";
+        let snap = mk_snap("The meeting room TV", "Kim Ode", "kim@example.com", text, "People", false);
+        assert_eq!(classify(&snap, now).record.section, Some(HomeSection::NeedsYou));
     }
 
     #[test]

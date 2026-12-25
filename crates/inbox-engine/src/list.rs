@@ -197,7 +197,7 @@ fn signin_of(st: &Store, c: &Card, now_ms: i64, flagged: bool) -> Result<Option<
     if flagged || !SIGNIN_FRESH.contains(&(now_ms - c.date)) || !inbox_core::signin::intent(&c.subject, &c.preview) {
         return Ok(None);
     }
-    Ok(crate::read::newest_signin(st, &c.account, &c.id, c.date)?)
+    Ok(crate::read::newest_signin(st, &c.account, &c.id, &c.subject, c.date)?)
 }
 fn summary(st: &Store, c: Card, now_ms: i64, fresh: bool, a: p::Addresses, owners: &Owners) -> Result<Summary, Fault> {
     summary_in(st, c, now_ms, fresh, a, owners, false)

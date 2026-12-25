@@ -54,7 +54,6 @@ fn title(s: &SignIn) -> String {
 fn detail_parts(mail: &Mail, f: &Found) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     match f.sign.kind {
-        Kind::Device => parts.push("Device code".to_owned()),
         Kind::Link => parts.extend(f.sign.link.as_deref().and_then(words::host).map(str::to_owned)),
         Kind::Code => {}
     }
@@ -65,11 +64,7 @@ fn detail_parts(mail: &Mail, f: &Found) -> Vec<String> {
 /// What it's called to a screen reader: "Kestrel Bank, sign-in code 7 0 5 2 1 8, expires in 6
 /// min".
 pub fn spoken_label(mail: &Mail, f: &Found) -> String {
-    let what = match (&f.sign.code, f.sign.kind) {
-        (Some(c), Kind::Device) => format!("device code {}", spoken(c)),
-        (Some(c), _) => format!("sign-in code {}", spoken(c)),
-        (None, _) => "sign-in link".to_owned(),
-    };
+    let what = f.sign.code.as_ref().map_or_else(|| "sign-in link".to_owned(), |c| format!("sign-in code {}", spoken(c)));
     format!("{}, {what}, {}", title(&f.sign), detail_parts(mail, f).join(", "))
 }
 
@@ -518,6 +513,31 @@ pub(crate) mod tests {
 
     const NOW_MS: i64 = 1_700_000_000_000;
 
+    /// Made-up mail that asks for a device code.
+    pub(crate) const DEVICE_MAIL: &[(&str, &str)] = &[
+        ("Verify your device", "Enter device code W3K9-QT2F to sign in."),
+        ("Your Harbor device code", "Someone (hopefully you) is signing in on another device. Enter this code at https://harbor.example/device to finish:"),
+        ("Sign in to Harbor", "Your code is W3K9-QT2F. Type it on your device."),
+        ("Sign in to Harbor", "Your code is WDJB-MJHT. Type it on your device."),
+        ("Sign in to Harbor", "Your code is 4829-KTXW. Type it on your device."),
+        ("Sign in to Harbor", "Your code is 2048-1175. Type it on your device."),
+        ("Sign in to Harbor", "Your device code is 482913."),
+        ("Your Harbor code is 2048-1175", "Enter it on your device to sign in."),
+        ("Sign in to Harbor", "Your code is *2048-1175*. Type it on your device."),
+        ("Sign in to Harbor", "Your code is 4829\u{2013}1175. Type it on your device."),
+    ];
+
+    /// And mail whose code is the person's own, with the code.
+    pub(crate) const CODE_MAIL: &[(&str, &str, &str)] = &[
+        ("Your Harbor verification code", "Your verification code is 482913. It expires in 10 minutes.", "482913"),
+        ("Please verify your device", "A sign in from a new device. Verification code: 482913", "482913"),
+        ("Your Harbor verification code", "Your verification code is 482-913.", "482913"),
+        ("Your Harbor verification code", "Your verification code is G-482913, for your new device.", "482913"),
+        ("Your Harbor verification code", "Your verification code is K7Q2MX.", "K7Q2MX"),
+        ("Please verify your device", "Verification code: 482913. You're signing in on a new device. \u{a9} 2019-2026 Harbor", "482913"),
+        ("Please verify your device", "Verification code: 482913. A sign in from a new device. Request 4F2A-9B1C", "482913"),
+    ];
+
     fn code_summary(id: &str, service: &str, code: &str, age_ms: i64, unread: bool) -> Summary {
         Summary {
             key: inbox_api::Key::new("acct", id),
@@ -548,7 +568,7 @@ pub(crate) mod tests {
             fresh: true,
             impostor: None,
             warning: None,
-            signin: Some(SignInFacts { link: None, expires: Some(NOW_MS - age_ms + 10 * 60_000) }),
+            signin: Some(SignInFacts { link: None, expires: Some(NOW_MS - age_ms + 10 * 60_000), device_code: false }),
             pinned: false,
             watched: false,
             reply_all: false,
@@ -586,7 +606,7 @@ pub(crate) mod tests {
             fresh: true,
             impostor: None,
             warning: None,
-            signin: Some(SignInFacts { link: Some(url.into()), expires: Some(NOW_MS - age_ms + 15 * 60_000) }),
+            signin: Some(SignInFacts { link: Some(url.into()), expires: Some(NOW_MS - age_ms + 15 * 60_000), device_code: false }),
             pinned: false,
             watched: false,
             reply_all: false,
@@ -737,6 +757,34 @@ pub(crate) mod tests {
             active_tab: None,
         };
         let _ = mail.answer(crate::mail::Req::SignIns, Ok(Answer::View(page)), 0.0);
+    }
+
+    /// Whoever types a device code signs somebody else's device in: such mail is mail like any other.
+    #[test]
+    fn a_device_code_has_no_copy_and_no_place_of_its_own() {
+        let row = |subject: &str, preview: &str| {
+            let mut s = code_summary("s-1", "Harbor", "482913", 60_000, true);
+            (s.facts.subject, s.facts.preview) = (subject.into(), preview.into());
+            s.signin = Some(SignInFacts { link: Some("https://harbor.example/device".into()), expires: None, device_code: false });
+            s
+        };
+        for (subject, preview) in DEVICE_MAIL {
+            let s = row(subject, preview);
+            let mut mail = test_mail();
+            feed_signins(&mut mail, vec![s.clone()]);
+            assert!(mail.signins().is_empty() && mail.signin_of_row(&s.key).is_none(), "{subject} / {preview}");
+            assert!(crate::mail::smart::of_row(&s).is_none(), "{subject} / {preview}");
+        }
+        // Said only past the preview: the engine has read all of it.
+        for (subject, preview, _) in CODE_MAIL {
+            let mut s = row(subject, preview);
+            s.signin = Some(SignInFacts { device_code: true, ..SignInFacts::default() });
+            assert!(crate::mail::signin::of_row(&s).is_none() && !matches!(crate::mail::smart::of_row(&s), Some(crate::mail::glance::Glance::Code(_))), "{subject} / {preview}");
+        }
+        for (subject, preview, code) in CODE_MAIL {
+            let s = row(subject, preview);
+            assert_eq!(crate::mail::signin::of_row(&s).and_then(|s| s.code).as_deref(), Some(*code), "{subject} / {preview}");
+        }
     }
 
     #[test]

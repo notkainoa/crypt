@@ -1435,22 +1435,13 @@ fn build_card(conv: &ConvInfo, day: &LocalClock) -> Option<TriageRecord> {
     if lower == "noreply@forgeline.example" && conv.title.contains("device code") {
         let mut r = base_record(conv, AplosJob::Update, SidebarBucket::Home, Some(HomeSection::Updates), Treatment::Line);
         r.confidence = 0.99;
-        r.short_summary = Some("Forgeline CLI device code W3K9-QT2F (expires in 15 minutes).".into());
-        r.why = Some("Active CLI device sign-in code".into());
-        r.row_actions = vec![with_code(row_primary(ActionKind::CopyCode, "Copy W3K9-QT2F", "W3K9-QT2F"), "W3K9-QT2F")];
-        r.reader_actions = vec![
-            with_code(reader_act(ActionKind::CopyCode, "Copy W3K9-QT2F", "W3K9-QT2F"), "W3K9-QT2F"),
-            with_url(reader_act(ActionKind::OpenLink, "Open device login", "https://forgeline.example/login/device"), "https://forgeline.example/login/device"),
-        ];
+        r.short_summary = Some("Someone is signing in to the Forgeline CLI on another device.".into());
+        r.why = Some("Asks for a device code".into());
         r.summary = Some(ThreadSummary {
-            lead: "Enter device code W3K9-QT2F at forgeline.example/login/device within 15 minutes.".into(),
+            lead: "Someone is signing in to the Forgeline CLI on another device, and is asked for a code. If that isn't you, there's nothing to do.".into(),
             bullets: vec![],
-            hero: Some(HeroFact::Code {
-                code: "W3K9-QT2F".into(),
-                for_what: Some("Forgeline CLI".into()),
-                link: Some("https://forgeline.example/login/device".into()),
-            }),
-            facts: vec![fact("Device code", "W3K9-QT2F", true), fact("Expires", "15 minutes", false)],
+            hero: None,
+            facts: vec![fact("Expires", "15 minutes", false)],
             open_questions: vec![],
             settled: vec![],
             eligibility: SummaryEligibility::Recommended,

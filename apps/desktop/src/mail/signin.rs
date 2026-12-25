@@ -40,8 +40,6 @@ pub enum Kind {
     Link,
     /// A one-time code to type.
     Code,
-    /// A device code to type on another screen, usually with the page to type it on.
-    Device,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +47,7 @@ pub struct SignIn {
     pub kind: Kind,
     /// Who it signs in to: "Harbor" of "Sign in to Harbor", else the sender's name.
     pub service: String,
-    /// The code as it's typed (a device code keeps its hyphen).
+    /// The code as it's typed.
     pub code: Option<String>,
     /// https, on the sender's own domain (the engine's reading). None: Open opens the mail.
     pub link: Option<String>,
@@ -160,20 +158,20 @@ impl SignIns {
 }
 
 /// A row's sign-in, read from its subject, its start and the engine's facts; None on mail the
-/// impostor guard flags and on everything that isn't one.
+/// impostor guard flags, on mail that asks for a device code and on everything that isn't one.
 pub fn of_row(t: &Summary) -> Option<SignIn> {
     let f = &t.facts;
-    if t.impostor.is_some() || !words::intent(&f.subject, &f.preview) {
+    if t.impostor.is_some() || !words::intent(&f.subject, &f.preview) || words::asks_for_device_code(&f.subject, &f.preview) {
         return None;
     }
     let facts = t.signin.clone().unwrap_or_default();
+    if facts.device_code {
+        return None;
+    }
     let expires = facts.expires.or_else(|| words::lasts(&f.preview).map(|ms| f.date + ms));
     let ends = words::ends(f.date, expires);
     let service = words::service(&f.subject, &f.sender);
     let make = |kind, code, link| Some(SignIn { kind, service: service.clone(), code, link, ends, stated: expires == Some(ends) });
-    if let Some(code) = words::device_code(&f.subject, &f.preview) {
-        return make(Kind::Device, Some(code), facts.link);
-    }
     if let Some(code) = super::glance::code(&f.subject, &f.preview) {
         return make(Kind::Code, Some(code), None);
     }

@@ -524,19 +524,124 @@ fn text_link(text: &str, from: Option<&str>) -> Option<String> {
 /// A device code ("W3K9-QT2F": four and four upper-case letters or digits, some of them digits)
 /// in mail whose subject or start talks about a device.
 pub fn device_code(subject: &str, text: &str) -> Option<String> {
-    let text = cut(text, TEXT_MAX);
-    if !(has(&lower(cut(subject, 512)), "device") || has(&lower(cut(text, 2048)), "device")) {
+    if !says(subject, text, "device") {
         return None;
     }
-    for raw in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '(' | ')' | '"')) {
-        let mut parts = raw.split('-');
-        let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let ok = |p: &str| p.len() == 4 && p.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-        if ok(a) && ok(b) && raw.bytes().any(|c| c.is_ascii_digit()) {
-            return Some(raw.to_owned());
+    four_and_four(text).find(|raw| raw.bytes().any(|c| c.is_ascii_digit())).map(str::to_owned)
+}
+
+/// Whether mail asks for a device code: by name, or because the code it gives is four and four. It
+/// gets no Copy and no place of its own: whoever types one signs in the device of whoever asked for
+/// it, so a stranger who mails theirs needs nothing more. A real one stands on the device's own screen.
+pub fn asks_for_device_code(subject: &str, text: &str) -> bool {
+    let both = [cut(subject, 512), cut(text, TEXT_MAX)];
+    let says = |words: &str| both.iter().any(|t| has(&lower(t), words));
+    if says("device code") {
+        return true;
+    }
+    let given: Vec<Given> = both.iter().flat_map(|t| pairs_given(t)).collect();
+    // With letters in it, right where a sign-in's code stands, it's one whatever the mail calls it.
+    (!given.is_empty() && says("device")) || (given.contains(&Given::Lettered) && intent(subject, text))
+}
+
+/// A "W3K9-QT2F" that is itself the code a text gives.
+#[derive(PartialEq)]
+enum Given {
+    /// Right after the words for a code, or on the line under them, with a letter in it.
+    Lettered,
+    /// Of digits alone, or on a line of its own.
+    Other,
+}
+
+/// The dashes a code is written with.
+pub fn is_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}')
+}
+
+/// Every four and four of a text that is the code it gives: right after the words for a code, or alone
+/// on its line. A reference on the way ("Request 4F2A-9B1C"), a pair of years or READ-ONLY isn't.
+fn pairs_given(text: &str) -> Vec<Given> {
+    let four = |p: Option<&str>| p.filter(|p| p.len() == 4 && p.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).map(str::to_owned);
+    let year = |p: &str| p.parse::<u16>().is_ok_and(|y| (1900..=2099).contains(&y));
+    let blank = |s: &str| !s.contains(char::is_alphanumeric);
+    let mut out = Vec::new();
+    for (at, dash) in text.char_indices().filter(|(_, c)| is_dash(*c)) {
+        let (Some(start), second) = (at.checked_sub(4), at + dash.len_utf8()) else { continue };
+        let (Some(a), Some(b)) = (four(text.get(start..at)), four(text.get(second..second + 4))) else { continue };
+        let (before, after) = (&text[..start], &text[second + 4..]);
+        let runs_on = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || is_dash(c));
+        if runs_on(before.chars().next_back()) || runs_on(after.chars().next()) || (year(&a) && year(&b)) {
+            continue;
+        }
+        let digits = [&a, &b].iter().any(|p| p.contains(|c: char| c.is_ascii_digit()));
+        let letters = [&a, &b].iter().any(|p| p.contains(|c: char| c.is_ascii_alphabetic()));
+        let (over, line) = before.rsplit_once('\n').unwrap_or(("", before));
+        // (Of a line as long as the mail only what's near: every pair in it is looked at.)
+        let left = cut(after.lines().next().unwrap_or_default(), 300);
+        if follows_code_words(tail(line, 300)) || lower(left).trim_start().strip_prefix("is ").is_some_and(|r| names_code(sentence(r))) {
+            out.push(if letters { Given::Lettered } else { Given::Other });
+        } else if blank(line) && blank(left) {
+            let led = over.lines().rev().find(|l| !blank(l)).is_some_and(leads_down);
+            if led || digits {
+                out.push(if led && letters { Given::Lettered } else { Given::Other });
+            }
         }
     }
-    None
+    out
+}
+
+/// The end of a text, at most `max` bytes.
+fn tail(s: &str, max: usize) -> &str {
+    let mut from = s.len().saturating_sub(max);
+    while !s.is_char_boundary(from) {
+        from += 1;
+    }
+    &s[from..]
+}
+
+/// The first sentence of what's left of a line.
+fn sentence(s: &str) -> &str {
+    s.split(['.', '!', '?', ';']).next().unwrap_or(s)
+}
+
+fn names_code(low: &str) -> bool {
+    ["code", "código", "codigo", "codice", "コード", "码", "코드"].iter().any(|w| low.contains(w)) || ["pin", "otp", "password"].iter().any(|w| has(low, w))
+}
+
+fn asks_to_type(low: &str) -> bool {
+    ["enter", "type", "use"].iter().any(|w| has(low, w))
+}
+
+/// Whether a line leads to the one under it: "Type this on your device:".
+fn leads_down(line: &str) -> bool {
+    let low = lower(line);
+    follows_code_words(line) || (low.trim_end().ends_with([':', '\u{ff1a}']) && (names_code(&low) || asks_to_type(&low)))
+}
+
+/// Whether a line stops right where its code comes: "Your code is", "Code for this device:", "enter".
+fn follows_code_words(line: &str) -> bool {
+    let low = lower(line);
+    // Of the last sentence only.
+    let said = low.rsplit(". ").next().unwrap_or(&low);
+    let bare = said.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let last = bare.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or(bare);
+    if asks_to_type(last) || names_code(last) {
+        return true;
+    }
+    let leads = matches!(last, "is" | "ist" | "lautet" | "es" | "est" | "è") || said[bare.len()..].contains([':', '\u{ff1a}']);
+    leads && names_code(bare) && !["request", "reference", "ref", "order", "case", "ticket", "id", "number"].contains(&last)
+}
+
+fn says(subject: &str, text: &str, words: &str) -> bool {
+    has(&lower(cut(subject, 512)), words) || has(&lower(cut(text, 2048)), words)
+}
+
+/// The words of a text that are four and four upper-case letters or digits.
+fn four_and_four(text: &str) -> impl Iterator<Item = &str> {
+    cut(text, TEXT_MAX).split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '(' | ')' | '"')).filter(|raw| {
+        let ok = |p: &str| p.len() == 4 && p.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+        raw.split_once('-').is_some_and(|(a, b)| ok(a) && ok(b))
+    })
 }
 
 /// Who it signs in to: "Harbor" of "Sign in to Harbor", else the sender's name (at most 40
@@ -612,6 +717,42 @@ fn has_numeric_code(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_code_is_known_by_name_and_by_shape() {
+        for text in ["Enter device code 482913.", "On your device, enter W3K9-QT2F.", "On your device, enter WDJB-MJHT."] {
+            assert!(asks_for_device_code("Sign in to Harbor", text), "{text}");
+        }
+        for text in ["You signed in on a new device. Your code is 482913.", "For your new device: 482-913", "Your code is 482913. Reference AB12-CD34"] {
+            assert!(!asks_for_device_code("Sign in to Harbor", text), "{text}");
+        }
+        // In the subject, dressed up, with another dash, or without the word "device".
+        for (subject, text) in [
+            ("Your Harbor code is 2048-1175", "Enter it on your device to sign in."),
+            ("Your code for this device: 2048-1175", "Enter this code on your device."),
+            ("Sign in to Harbor", "Your code is *2048-1175*. Type it on your device."),
+            ("Sign in to Harbor", "Your code is 4829\u{2013}1175. Type it on your device."),
+            ("Sign in to Harbor", "Type this on your device:\n\nWDJB-MJHT"),
+            ("Sign in to Harbor", "W3K9-QT2F is your code for the new device."),
+            ("Sign in to Harbor", "Your code is W3K9-QT2F."),
+            ("Sign in to Harbor", "Enter this code to sign in:\n\nW3K9-QT2F\n\nSign in"),
+            ("Harborへのログイン sign in", "ログインコードはW3K9-QT2Fです。"),
+        ] {
+            assert!(asks_for_device_code(subject, text), "{subject} / {text}");
+        }
+        // Four and four that isn't the code.
+        for rest in ["\u{a9} 2019-2026 Harbor", "\n\n2019-2026", "This mailbox is READ-ONLY.", "\n\nREAD-ONLY\n", "Request 4F2A-9B1C.", "Request: 4F2A-9B1C", "Card CKGF-88TL-QM20-4VXE."] {
+            let text = format!("Verification code: 482913. You're signing in on a new device. {rest}");
+            assert!(!asks_for_device_code("Please verify your device", &text), "{text}");
+        }
+        assert!(!asks_for_device_code("Sign in to Harbor", "Your code for request 4F2A-9B1C is 482913, for your new device."));
+        assert!(!asks_for_device_code("Sign in to Harbor", "Your code is 482913.\n\nOffice hours\n\nAB12-CD34"));
+        // One line as long as the mail, full of them, is read in no time.
+        let (long, began) = ("W3K9-QT2F, ".repeat(2_000), std::time::Instant::now());
+        assert!(!asks_for_device_code("Sign in to Harbor", &long) && began.elapsed().as_millis() < 500, "{:?}", began.elapsed());
+        // A word pair is no code to be archived by.
+        assert_eq!(device_code("Your device", "FREE-SHIP today"), None);
+    }
 
     #[test]
     fn what_goes_on_working_never_runs_out() {

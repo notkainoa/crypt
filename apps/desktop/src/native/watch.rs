@@ -82,9 +82,9 @@ impl PageRow {
 /// Verified ephemeral sign-in payload carried by an incoming notification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SignInNotice {
-    /// A fresh verified verification / login / device code.
+    /// A fresh verification or login code.
     Code {
-        /// Exact raw code copied to the clipboard (e.g. `"482910"` or `"W3K9-QT2F"`).
+        /// Exact raw code copied to the clipboard (e.g. `"482910"`).
         code: String,
         /// Readable display form shown in the banner subtitle (e.g. `"482 910"`).
         shown: String,
@@ -203,6 +203,7 @@ pub(crate) fn should_notify_arrival(notify: Notify, category: &str, watched: boo
 /// Safety guarantees:
 /// - Returns `None` for any message flagged by the impostor guard (`row.impostor`).
 /// - Returns `None` for security alerts, password-change notices, or new-device login alerts.
+/// - Returns `None` for mail that asks for a device code (`signin::asks_for_device_code`).
 /// - Returns `None` if the message lacks sign-in intent or is expired / not fresh at `now_ms`.
 /// - Only emits `SignInNotice::Link` when a verified `https://` URL on the sender's own
 ///   registrable domain passes [`mac_notify::is_safe_signin_url`].
@@ -226,16 +227,19 @@ pub(crate) fn extract_signin_notice(arrival: &Arrival, row: Option<&PageRow>, no
     if row.is_some_and(|r| inbox_core::signin::is_security_alert(&r.subject, &r.preview)) {
         return None;
     }
-    if !inbox_core::signin::intent(subject, preview) {
+    if !inbox_core::signin::intent(subject, preview) || inbox_core::signin::asks_for_device_code(subject, preview) {
         return None;
     }
     let date_ms = row.map_or(arrival.date_ms, |r| r.date_ms);
     let facts = row.and_then(|r| r.signin.as_ref());
+    if facts.is_some_and(|f| f.device_code) {
+        return None;
+    }
     let expires = facts.and_then(|f| f.expires).or_else(|| inbox_core::signin::lasts(preview).map(|ms| date_ms + ms));
     if !inbox_core::signin::fresh(date_ms, expires, now_ms) {
         return None;
     }
-    if let Some(code) = inbox_core::signin::device_code(subject, preview).or_else(|| crate::mail::glance::code(subject, preview)) {
+    if let Some(code) = crate::mail::glance::code(subject, preview) {
         let shown = inbox_core::signin::shown(&code);
         return Some(SignInNotice::Code { code, shown });
     }
@@ -1025,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_fresh_signin_code_and_device_code_and_builds_signin_code_category() {
+    fn extracts_fresh_signin_code_and_builds_signin_code_category() {
         let now = 1_700_000_000_000_i64;
         let a = sample_arrival(
             "Your Harbor verification code",
@@ -1056,21 +1060,27 @@ mod tests {
         assert_eq!(n.category.as_deref(), Some(mac_notify::CATEGORY_SIGNIN_CODE));
         assert_eq!(n.subtitle.as_deref(), Some("Sign-in code: 482 910"));
         assert!(n.info.iter().any(|(k, v)| k == mac_notify::INFO_SIGNIN_CODE && v == "482910"));
+    }
 
-        // Device code also produces signin_code with raw hyphenated code
-        let dev = sample_arrival(
-            "Verify your device",
-            "Enter device code W3K9-QT2F to sign in.",
-            Some("auth@harbor.example"),
-            now - 10_000,
-        );
-        assert_eq!(
-            extract_signin_notice(&dev, Some(&row), now),
-            Some(SignInNotice::Code {
-                code: "W3K9-QT2F".to_owned(),
-                shown: "W3K9-QT2F".to_owned(),
-            })
-        );
+    /// Whoever types a device code signs somebody else's device in.
+    #[test]
+    fn a_device_code_comes_as_any_mail_does() {
+        let now = 1_700_000_000_000_i64;
+        let link = SignInFacts { link: Some("https://harbor.example/device".to_owned()), expires: None, device_code: false };
+        let notice = |subject: &str, preview: &str| {
+            let a = sample_arrival(subject, preview, Some("auth@harbor.example"), now - 10_000);
+            extract_signin_notice(&a, Some(&sample_row("Updates", now - 10_000, false, Some(link.clone()))), now)
+        };
+        for (subject, preview) in crate::parts::signin::tests::DEVICE_MAIL {
+            assert_eq!(notice(subject, preview), None, "{subject} / {preview}");
+        }
+        // Said only past the preview.
+        let row = sample_row("Updates", now - 10_000, false, Some(SignInFacts { device_code: true, ..SignInFacts::default() }));
+        let a = sample_arrival("Your Harbor verification code", "Your verification code is 482913.", Some("auth@harbor.example"), now - 10_000);
+        assert_eq!(extract_signin_notice(&a, Some(&row), now), None);
+        for (subject, preview, code) in crate::parts::signin::tests::CODE_MAIL {
+            assert!(matches!(notice(subject, preview), Some(SignInNotice::Code { code: c, .. }) if c == *code), "{subject} / {preview}");
+        }
     }
 
     #[test]
@@ -1089,6 +1099,7 @@ mod tests {
             Some(SignInFacts {
                 link: Some("https://harbor.example/auth?token=tok123".to_owned()),
                 expires: Some(now + 14 * 60_000),
+                device_code: false,
             }),
         );
         let found = extract_signin_notice(&a, Some(&good_row), now);
@@ -1136,7 +1147,7 @@ mod tests {
                 "Updates",
                 now - 20_000,
                 false,
-                Some(SignInFacts { link: Some(unsafe_url.to_owned()), expires: None }),
+                Some(SignInFacts { link: Some(unsafe_url.to_owned()), expires: None, device_code: false }),
             );
             assert_eq!(
                 extract_signin_notice(&a, Some(&bad_row), now),
