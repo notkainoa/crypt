@@ -1187,6 +1187,21 @@ impl AiProviderId {
             AiProviderId::OpenCode => "",
         }
     }
+    /// The model to use instead of `model`, when that is one Aplos itself used to start this task
+    /// with and its maker has shut it down or passes it on to another. The settings keep such a name
+    /// for people who never picked one. An old starting model that still works is left alone.
+    pub fn retired_default_replacement(self, model: &str, for_chat: bool) -> Option<&'static str> {
+        let retired = match (self, for_chat) {
+            (AiProviderId::Gemini, false) => "gemini-2.5-flash",
+            (AiProviderId::Gemini, true) => "gemini-2.5-pro",
+            (AiProviderId::Anthropic, true) => "claude-sonnet-4-5",
+            (AiProviderId::OpenAi, false) => "gpt-5-mini",
+            (AiProviderId::OpenAi, true) => "gpt-5",
+            (AiProviderId::OpenRouter, false) => "google/gemini-2.5-flash",
+            _ => return None,
+        };
+        (model.trim() == retired).then(|| if for_chat { self.default_chat_model() } else { self.default_triage_model() })
+    }
     /// Curated fallback models offered when live discovery is unavailable.
     pub fn default_models(self) -> Vec<AiModelInfo> {
         let model = |id: &str, name: &str, triage: bool, chat: bool| AiModelInfo {
@@ -1431,79 +1446,72 @@ fn bare_model_id(model_id: &str) -> String {
     last.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
-/// Returns `true` for models that cannot disable thinking completely: OpenAI's o-series, Astra and
-/// Sol from 6.1, Gemini Pro, Gemini 3.7 Flash and later, Claude Opus and Sonnet from 5.5, Fable,
-/// Mythos, DeepSeek R1.
-pub fn model_requires_min_thinking(model_id: &str) -> bool {
-    let bare = bare_model_id(model_id);
-    if bare.starts_with("claude-") {
-        let (family, rank) = classify_anthropic_model(&bare, None);
-        return match family.as_str() {
-            "opus" | "sonnet" => (rank.major, rank.minor) >= (5, 5),
-            family => family.starts_with("fable") || family.starts_with("mythos"),
-        };
-    }
-    if bare.starts_with("gemini-") {
-        let (family, rank) = classify_gemini_model(&bare, None);
-        let version = (rank.major, rank.minor);
-        return match family.as_str() {
-            "gemini-pro" => version >= (2, 5),
-            "gemini-flash-lite" => version >= (4, 0),
-            _ => version >= (3, 7),
-        };
-    }
-    if bare.starts_with("gpt-") {
-        let (family, rank) = classify_openai_model(&bare, None);
-        return family.starts_with("gpt-astra")
-            || (family.starts_with("gpt-sol") && (rank.major, rank.minor) >= (6, 1));
-    }
-    // OpenAI o1 / o3 / o4 reasoning-only series, and DeepSeek R1.
-    ["o1", "o3", "o4", "deepseek-r1"]
-        .iter()
-        .any(|m| bare.strip_prefix(m).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
-}
+/// Efforts from least to most thinking.
+const EFFORTS: [&str; 5] = ["none", "minimal", "low", "medium", "high"];
 
-/// Whether an OpenAI model takes a thinking effort: the o-series, and GPT-5 and later. ChatGPT's own
-/// variants (`gpt-5.2-chat`) take none.
-pub fn openai_takes_effort(model_id: &str) -> bool {
-    let bare = bare_model_id(model_id);
-    if bare.contains("-chat") {
-        return false;
-    }
-    if bare.starts_with("gpt-") {
-        return classify_openai_model(&bare, None).1.major >= 5;
-    }
-    ["o1", "o3", "o4"].iter().any(|m| bare.strip_prefix(m).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
-}
+/// The lowest effort a model takes: name start, a part of the name, from which version, effort. The
+/// first row that fits counts. From the makers' pages and OpenRouter's list, Dec 24, 2026. A model
+/// without a row (an unknown one, `gemini-flash-latest`, `gpt-oss`) isn't sent any for "Off".
+const LOWEST_EFFORT: &[(&str, &str, (u32, u32), &str)] = &[
+    ("claude-", "-fable", (0, 0), "low"),
+    ("claude-", "-mythos", (0, 0), "low"),
+    ("claude-", "-opus", (5, 5), "low"),
+    ("claude-", "-sonnet", (5, 5), "low"),
+    ("claude-", "", (5, 0), "none"),
+    ("gemini-", "-pro", (2, 5), "low"),
+    ("gemini-", "-lite", (3, 0), "minimal"),
+    ("gemini-", "-helium", (0, 0), "minimal"),
+    ("gemini-", "", (3, 7), "low"),
+    ("gemini-", "", (3, 0), "minimal"),
+    ("gpt-", "-codex", (5, 0), "low"),
+    ("gpt-", "-astra", (6, 0), "low"),
+    ("gpt-", "-sol", (6, 1), "low"),
+    ("gpt-", "-terra-pro", (6, 1), "low"),
+    ("gpt-", "-sol", (5, 1), "none"),
+    ("gpt-", "-terra", (5, 1), "none"),
+    ("gpt-", "-luna", (5, 1), "none"),
+    ("gpt-", "-pro", (5, 1), "medium"),
+    ("gpt-", "-pro", (5, 0), "high"),
+    ("gpt-", "", (5, 1), "none"),
+    ("gpt-", "", (5, 0), "minimal"),
+    ("o1", "", (0, 0), "low"),
+    ("o3", "", (0, 0), "low"),
+    ("o4", "", (0, 0), "low"),
+    ("deepseek-r1", "", (0, 0), "low"),
+];
 
-/// The effort that stands for "Off" on a hosted model that thinks unless it is told otherwise:
-/// `none`, or the lowest level the model accepts. `None` for a model that doesn't think on its
-/// own, or isn't known: such a request leaves the setting out.
-pub fn reasoning_off_effort(model_id: &str) -> Option<&'static str> {
+/// The lowest effort `model_id` is known to take, or `None` where that isn't known.
+pub fn lowest_effort(model_id: &str) -> Option<&'static str> {
     let bare = bare_model_id(model_id);
-    if bare.starts_with("deepseek-") {
+    // ChatGPT's own variants (`gpt-5.2-chat`) take none at all.
+    if bare.starts_with("gpt-") && bare.contains("-chat") {
         return None;
     }
-    if model_requires_min_thinking(&bare) {
-        return Some("low");
-    }
-    if bare.starts_with("claude-") {
-        let (_, rank) = classify_anthropic_model(&bare, None);
-        return (rank.major >= 5).then_some("none");
-    }
-    if bare.starts_with("gemini-") {
-        let (family, rank) = classify_gemini_model(&bare, None);
-        return (rank.major >= 3 || family == "gemini-helium").then_some("minimal");
-    }
-    if openai_takes_effort(&bare) && !bare.ends_with("-pro") {
-        let (family, rank) = classify_openai_model(&bare, None);
-        return match (rank.major, rank.minor) {
-            (5, _) if family == "gpt-codex" => Some("low"),
-            (5, 0) => Some("minimal"),
-            _ => Some("none"),
-        };
-    }
-    None
+    let rank = if bare.starts_with("claude-") {
+        classify_anthropic_model(&bare, None).1
+    } else if bare.starts_with("gemini-") {
+        classify_gemini_model(&bare, None).1
+    } else {
+        classify_openai_model(&bare, None).1
+    };
+    LOWEST_EFFORT
+        .iter()
+        .find(|(start, part, from, _)| bare.starts_with(start) && bare.contains(part) && (rank.major, rank.minor) >= *from)
+        .map(|(.., effort)| *effort)
+}
+
+/// The effort to send for a level: the level itself, or the model's lowest where that is higher.
+/// `None` where it isn't known what the model takes.
+pub fn effort_to_send(model_id: &str, level: EffectiveReasoning) -> Option<&'static str> {
+    let place = |effort: &str| EFFORTS.iter().position(|e| *e == effort).unwrap_or(0);
+    let wanted = if level == EffectiveReasoning::Off { "none" } else { level.slug() };
+    lowest_effort(model_id).map(|lowest| EFFORTS[place(lowest).max(place(wanted))])
+}
+
+/// Returns `true` for models that cannot disable thinking completely (e.g., OpenAI o-series, Gemini
+/// Pro, Claude Sonnet 5.6).
+pub fn model_requires_min_thinking(model_id: &str) -> bool {
+    matches!(lowest_effort(model_id), Some("low" | "medium" | "high"))
 }
 
 /// Deterministic resolution shared by both UI and engine so `Auto` always reports and runs the
@@ -2796,57 +2804,38 @@ mod tests {
     }
 
     #[test]
-    fn off_is_sent_as_what_each_model_accepts() {
-        for (model, off) in [
-            // Can stop thinking, but thinks unless told so.
-            ("claude-haiku-5-5", Some("none")),
-            ("anthropic/claude-haiku-5.5", Some("none")),
-            ("claude-opus-5", Some("none")),
-            ("claude-sonnet-5", Some("none")),
-            ("gpt-6-luna", Some("none")),
-            ("openai/gpt-6-luna", Some("none")),
-            ("gpt-6.1-terra", Some("none")),
-            ("gpt-6-sol", Some("none")),
-            ("gpt-5.5", Some("none")),
-            // Has a level close to off.
-            ("gemini-3.5-flash-lite", Some("minimal")),
-            ("google/gemini-3.5-flash-lite", Some("minimal")),
-            ("gemini-3.6-flash", Some("minimal")),
-            ("gemini-3-flash-preview", Some("minimal")),
-            ("gemini-helium", Some("minimal")),
-            ("openai/gpt-5-mini", Some("minimal")),
-            // Always thinks.
-            ("claude-sonnet-5-6", Some("low")),
-            ("anthropic/claude-sonnet-5.6", Some("low")),
-            ("claude-sonnet-5-5", Some("low")),
-            ("claude-opus-5-6", Some("low")),
-            ("claude-fable-5-2", Some("low")),
-            ("claude-mythos-5-2", Some("low")),
-            ("gemini-3.8-flash", Some("low")),
-            ("gemini-3.7-flash", Some("low")),
-            ("gemini-4-hydrogen", Some("low")),
-            ("google/gemini-4-hydrogen", Some("low")),
-            ("gemini-4-neon", Some("low")),
-            ("gemini-3.1-pro-preview", Some("low")),
-            ("gpt-6.2-sol", Some("low")),
-            ("gpt-6.3-astra", Some("low")),
-            ("o4-mini", Some("low")),
-            ("gpt-5-codex", Some("low")),
-            ("openai/gpt-5-codex", Some("low")),
-            ("gpt-5.1-codex", Some("low")),
-            // Doesn't think on its own, or isn't known.
-            ("claude-haiku-4-5-20251001", None),
-            ("claude-opus-4-8", None),
-            ("gemini-2.5-flash", None),
-            ("gpt-4.1", None),
-            ("gpt-5.2-chat", None),
-            ("openai/gpt-oss-120b", None),
-            ("deepseek/deepseek-r1", None),
-            ("mistralai/mistral-large", None),
-            ("openrouter/auto", None),
-            ("", None),
-        ] {
-            assert_eq!(reasoning_off_effort(model), off, "{model}");
+    fn each_model_is_sent_only_an_effort_it_takes() {
+        // What goes out for Off, Low, Medium and High.
+        const FROM_NONE: Option<[&str; 4]> = Some(["none", "low", "medium", "high"]);
+        const FROM_MINIMAL: Option<[&str; 4]> = Some(["minimal", "low", "medium", "high"]);
+        const FROM_LOW: Option<[&str; 4]> = Some(["low", "low", "medium", "high"]);
+        const FROM_MEDIUM: Option<[&str; 4]> = Some(["medium", "medium", "medium", "high"]);
+        const ONLY_HIGH: Option<[&str; 4]> = Some(["high"; 4]);
+        let table: &[(&[&str], Option<[&str; 4]>)] = &[
+            (&["claude-haiku-5-5", "anthropic/claude-haiku-5.5", "claude-opus-5", "claude-sonnet-5"], FROM_NONE),
+            (&["claude-sonnet-5-5", "claude-sonnet-5-6", "anthropic/claude-sonnet-5.6", "claude-opus-5-6", "claude-fable-5-2", "claude-mythos-5-2", "claude-mythos-preview"], FROM_LOW),
+            (&["claude-haiku-4-5-20251001", "claude-opus-4-8", "~anthropic/claude-sonnet-latest"], None),
+            (&["gemini-3.5-flash-lite", "google/gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-helium"], FROM_MINIMAL),
+            (&["gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "google/gemini-4-neon", "gemini-3.1-pro-preview", "gemini-2.5-pro"], FROM_LOW),
+            (&["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"], None),
+            (&["gpt-6-luna", "openai/gpt-6-luna:batch", "openai/gpt-6-luna-pro", "gpt-6.1-terra", "gpt-6-sol", "gpt-5.5", "gpt-5.4-mini"], FROM_NONE),
+            (&["gpt-6.2-sol", "openai/gpt-6.2-sol-pro", "openai/gpt-6.1-terra-pro", "gpt-6.3-astra", "o3", "o4-mini"], FROM_LOW),
+            (&["gpt-5-codex", "openai/gpt-5.1-codex-mini", "openai/gpt-5.1-codex-max", "gpt-5.2-codex"], FROM_LOW),
+            (&["gpt-5", "openai/gpt-5-mini", "gpt-5-nano-2025-08-07"], FROM_MINIMAL),
+            (&["openai/gpt-5.5-pro", "gpt-5.2-pro-2025-12-11"], FROM_MEDIUM),
+            (&["gpt-5-pro", "gpt-5-pro-2025-10-06"], ONLY_HIGH),
+            (&["gpt-5-chat-latest", "openai/gpt-5.2-chat", "gpt-chat-latest", "gpt-4.1", "gpt-4o", "openai/gpt-oss-120b", "~openai/gpt-sol-latest"], None),
+            (&["deepseek/deepseek-r1"], FROM_LOW),
+            (&["mistralai/mistral-large", "openrouter/auto", "maker/new-model", ""], None),
+        ];
+        for &(models, sent) in table {
+            for model in models {
+                use EffectiveReasoning::{High, Low, Medium, Off};
+                let got = [Off, Low, Medium, High].map(|level| effort_to_send(model, level));
+                assert_eq!(got, sent.map_or([None; 4], |s| s.map(Some)), "{model}");
+                // Settings says "Off" only where thinking can be off, or nearly.
+                assert_eq!(model_requires_min_thinking(model), sent.is_some_and(|s| !matches!(s[0], "none" | "minimal")), "{model}");
+            }
         }
         for provider in [AiProviderId::Gemini, AiProviderId::Anthropic, AiProviderId::OpenAi, AiProviderId::OpenRouter] {
             assert!(!model_requires_min_thinking(provider.default_triage_model()), "{provider:?} sorts without thinking");
@@ -2854,12 +2843,31 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_variants_take_no_effort() {
-        for model in ["o3", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5-codex", "gpt-5.5", "gpt-6-luna", "openai/gpt-6.2-sol"] {
-            assert!(openai_takes_effort(model), "{model}");
+    fn only_a_starting_model_that_is_gone_is_replaced() {
+        use AiProviderId::{Anthropic, Gemini, Ollama, OpenAi, OpenRouter};
+        for (provider, chat, old, new) in [
+            (Gemini, false, "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+            (Gemini, true, "gemini-2.5-pro", "gemini-4-hydrogen"),
+            (Anthropic, true, "claude-sonnet-4-5", "claude-sonnet-5-6"),
+            (OpenAi, false, "gpt-5-mini", "gpt-6-luna"),
+            (OpenAi, true, "gpt-5", "gpt-6.2-sol"),
+            (OpenRouter, false, "google/gemini-2.5-flash", "anthropic/claude-haiku-5.5"),
+        ] {
+            assert_eq!(provider.retired_default_replacement(old, chat), Some(new), "{old}");
+            assert_eq!(provider.retired_default_replacement(old, !chat), None, "{old} was never the start of the other task");
         }
-        for model in ["gpt-5-chat-latest", "gpt-5.2-chat", "openai/gpt-5.2-chat", "gpt-6-chat-latest", "gpt-chat-latest", "gpt-4.1", "gpt-4o", "gpt-oss-120b", "claude-opus-5"] {
-            assert!(!openai_takes_effort(model), "{model}");
+        for (provider, chat, kept) in [
+            // Old starting models that still work.
+            (Anthropic, false, "claude-haiku-4-5"),
+            (OpenRouter, true, "anthropic/claude-sonnet-4.5"),
+            (Ollama, false, "llama3.2"),
+            // Gone or not, never Aplos's own choice.
+            (Anthropic, true, "claude-opus-4-1"),
+            (Anthropic, true, "claude-sonnet-4-5-20250929"),
+            (OpenAi, true, "gpt-4.1"),
+            (Gemini, false, "gemini-2.5-flash-lite"),
+        ] {
+            assert_eq!(provider.retired_default_replacement(kept, chat), None, "{kept}");
         }
     }
 

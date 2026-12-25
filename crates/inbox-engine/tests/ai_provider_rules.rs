@@ -59,8 +59,22 @@ fn anthropic(body: &Value) -> Verdict {
     }
 }
 
-/// aistudio.google.com: deprecations, thinking levels.
+/// aistudio.google.com: deprecations, thinking levels. That 3.5 Flash-Lite refuses a budget of zero
+/// is from people who tried it; Google's pages only say to replace budgets with levels.
 fn google(model: &str, body: &Value) -> Verdict {
+    // Since Dec 1, 2026 these names are passed on.
+    let model = match model {
+        "gemini-2.5-flash" => "gemini-3.5-flash-lite",
+        "gemini-2.5-pro" | "gemini-flash-latest" => "gemini-3.8-flash",
+        model => model,
+    };
+    match body.pointer("/generationConfig/thinkingConfig/thinkingBudget").and_then(Value::as_u64) {
+        Some(0) if model == "gemini-3.5-flash-lite" => return refuse(400, "Request contains an invalid argument."),
+        Some(0..=1_024) => return Ok("low"),
+        Some(1_025..=4_096) => return Ok("medium"),
+        Some(_) => return Ok("high"),
+        None => {}
+    }
     let (default, minimal) = match model {
         "gemini-3.5-flash-lite" => ("minimal", true),
         "gemini-3.8-flash" => ("medium", false),
@@ -101,6 +115,8 @@ fn openrouter(body: &Value) -> Verdict {
     let (lowest, default) = match model {
         "anthropic/claude-haiku-5.5" | "openai/gpt-6-luna" => ("none", "medium"),
         "anthropic/claude-sonnet-5.6" | "openai/gpt-6.2-sol" => ("low", "medium"),
+        "openai/gpt-6.1-terra-pro" | "openai/gpt-oss-120b" | "openai/gpt-5.1-codex-mini" | "deepseek/deepseek-r1" => ("low", "medium"),
+        "~anthropic/claude-sonnet-latest" | "~openai/gpt-sol-latest" | "~google/gemini-pro-latest" => ("low", "medium"),
         "google/gemini-3.5-flash-lite" => ("minimal", "minimal"),
         _ => return refuse(400, format!("{model} is not a valid model ID")),
     };
@@ -268,6 +284,8 @@ async fn anthropic_takes_every_request() {
 #[tokio::test]
 async fn google_takes_every_request() {
     all_requests_are_taken(AiProviderId::Gemini, &["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-neon"]).await;
+    // Names somebody may still have picked by hand.
+    all_requests_are_taken(AiProviderId::Gemini, &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-flash-latest"]).await;
 }
 
 #[tokio::test]
@@ -280,6 +298,12 @@ async fn openrouter_takes_every_request() {
     all_requests_are_taken(
         AiProviderId::OpenRouter,
         &["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.6", "google/gemini-3.5-flash-lite", "openai/gpt-6-luna", "openai/gpt-6.2-sol"],
+    )
+    .await;
+    // These always think.
+    all_requests_are_taken(
+        AiProviderId::OpenRouter,
+        &["openai/gpt-6.1-terra-pro", "openai/gpt-oss-120b", "openai/gpt-5.1-codex-mini", "deepseek/deepseek-r1", "~anthropic/claude-sonnet-latest", "~openai/gpt-sol-latest", "~google/gemini-pro-latest"],
     )
     .await;
 }
@@ -301,4 +325,30 @@ async fn no_model_aplos_offers_is_gone() {
         }
     }
     assert!(gone.is_empty(), "\n{}", gone.join("\n"));
+}
+
+/// Somebody who saved a key and never picked a model, with the settings the app kept before.
+#[tokio::test]
+async fn an_old_profile_asks_models_that_exist() {
+    let dir = std::env::temp_dir().join(format!("aplos-old-ai-settings-{}", std::process::id()));
+    let mut store = inbox_store::Store::create(&dir, None, true).expect("store");
+    store.enable_projection(0).expect("tables");
+    for (provider, sorting, chat) in [
+        (AiProviderId::Gemini, "gemini-2.5-flash", "gemini-2.5-pro"),
+        (AiProviderId::Anthropic, "claude-haiku-5-5", "claude-sonnet-4-5"),
+        (AiProviderId::OpenAi, "gpt-5-mini", "gpt-5"),
+        (AiProviderId::OpenRouter, "google/gemini-2.5-flash", "anthropic/claude-sonnet-5.6"),
+    ] {
+        let old = inbox_store::triage::StoredAiConfig { provider, triage_model: sorting.into(), chat_model: chat.into(), ..Default::default() };
+        store.put_ai_config(&old, 0).expect("keep");
+        let read = store.ai_config().expect("read");
+        let (base, log) = serve(provider).await;
+        for (model, reasoning, sorting) in [(&read.triage_model, EffectiveReasoning::Off, true), (&read.chat_model, EffectiveReasoning::Medium, false)] {
+            let answer = complete(&target(provider, model, &base, reasoning), &request(model, reasoning, sorting), WAIT).await;
+            assert_eq!(answer.expect("taken").text, "The answer.", "{model}");
+        }
+        assert!(log.lock().unwrap().iter().all(|(status, sent)| *status == 200 && !sent.contains("gpt-5")));
+    }
+    drop(store);
+    let _removed = std::fs::remove_dir_all(&dir);
 }

@@ -14,8 +14,8 @@ pub use inbox_api::{
     AiTaskTier, EffectiveReasoning, ReasoningLevel, curated_latest_models, effective_reasoning,
 };
 use inbox_api::{
-    AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel, model_requires_min_thinking,
-    openai_takes_effort, reasoning_off_effort,
+    AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel, effort_to_send, lowest_effort,
+    model_requires_min_thinking,
 };
 use inbox_store::triage::StoredAiConfig;
 use serde::{Deserialize, Serialize};
@@ -894,8 +894,7 @@ struct GeminiThinkingConfig<'a> {
 enum GeminiThinkingMode {
     None,
     Budget { allows_zero: bool },
-    /// `off` is the lowest level the model accepts.
-    Level { off: &'static str },
+    Level,
 }
 
 fn gemini_thinking_mode(model: &str) -> GeminiThinkingMode {
@@ -904,8 +903,8 @@ fn gemini_thinking_mode(model: &str) -> GeminiThinkingMode {
         GeminiThinkingMode::Budget {
             allows_zero: !lower.contains("pro"),
         }
-    } else if let Some(off) = reasoning_off_effort(&lower) {
-        GeminiThinkingMode::Level { off }
+    } else if lowest_effort(&lower).is_some() {
+        GeminiThinkingMode::Level
     } else {
         GeminiThinkingMode::None
     }
@@ -966,6 +965,12 @@ fn gemini_body<'a>(req: &'a CompletionRequest) -> GeminiRequest<'a> {
     let mut max_output_tokens = req.max_tokens;
     let mut thinking_active = false;
     let thinking_config = match (req.reasoning, gemini_thinking_mode(&req.model)) {
+        // Google passes this name on to 3.5 Flash-Lite, which is reported to refuse a budget of zero.
+        // Without the setting it hardly thinks, but thinking counts toward the limit.
+        (Some(EffectiveReasoning::Off), _) if req.model.trim() == "gemini-2.5-flash" => {
+            max_output_tokens = req.max_tokens.saturating_add(1_024);
+            None
+        }
         (Some(eff), GeminiThinkingMode::Budget { allows_zero }) => {
             let budget = match eff {
                 EffectiveReasoning::Off => {
@@ -981,29 +986,31 @@ fn gemini_body<'a>(req: &'a CompletionRequest) -> GeminiRequest<'a> {
             };
             if budget > 0 {
                 thinking_active = true;
-                max_output_tokens = req.max_tokens.saturating_add(budget).min(65_536);
+                // 2.5 Pro is passed on to 3.8 Flash, which may think past the smallest budget.
+                max_output_tokens = req.max_tokens.saturating_add(budget.max(1_024)).min(65_536);
             }
             Some(GeminiThinkingConfig {
                 thinking_budget: Some(budget),
                 thinking_level: None,
             })
         }
-        (Some(eff), GeminiThinkingMode::Level { off }) => {
-            let (level, headroom) = match eff {
-                EffectiveReasoning::Off => (off, 1_024u32),
-                EffectiveReasoning::Low => ("low", 1_024),
-                EffectiveReasoning::Medium => ("medium", 4_096),
-                EffectiveReasoning::High => ("high", 16_384),
-            };
+        (Some(eff), GeminiThinkingMode::Level) => {
+            let level = effort_to_send(&req.model, eff).unwrap_or("low");
             // Even `minimal` may think a little, and thinking counts toward the limit.
             thinking_active = level != "minimal";
+            let headroom = if level == "high" { 16_384 } else { thinking_room(level) };
             max_output_tokens = req.max_tokens.saturating_add(headroom).min(65_536);
             Some(GeminiThinkingConfig {
                 thinking_budget: None,
                 thinking_level: Some(level),
             })
         }
-        _ => None,
+        // Not known what it takes (`gemini-flash-latest`): it may think at its own default.
+        (Some(_), GeminiThinkingMode::None) => {
+            max_output_tokens = req.max_tokens.saturating_add(thinking_room("medium"));
+            None
+        }
+        (None, _) => None,
     };
     GeminiRequest {
         system_instruction,
@@ -1235,7 +1242,7 @@ fn anthropic_first_mode(req: &CompletionRequest) -> AnthropicThinkingMode {
         Some(EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High) => {
             anthropic_thinking_mode(&req.model)
         }
-        Some(EffectiveReasoning::Off) | None => match reasoning_off_effort(&req.model) {
+        Some(EffectiveReasoning::Off) | None => match lowest_effort(&req.model) {
             Some("none") => AnthropicThinkingMode::Disabled,
             Some(_) => AnthropicThinkingMode::Adaptive,
             None => AnthropicThinkingMode::None,
@@ -1374,7 +1381,7 @@ fn anthropic_body_with_mode<'a>(
             0u32,
         ),
         // Left out, these models think at their own default, so they still need the room.
-        _ if reasoning_off_effort(&req.model).is_some() => (None, None, 4_096u32),
+        _ if lowest_effort(&req.model).is_some() => (None, None, 4_096u32),
         _ => (None, None, 0u32),
     };
     let max_tokens = req.max_tokens.saturating_add(headroom);
@@ -1584,14 +1591,13 @@ struct OpenAiRequest<'a> {
     think: Option<bool>,
 }
 
-/// ChatGPT's own variants after GPT-5 (`gpt-5.2-chat`): like the thinking models, they take
-/// `max_completion_tokens` and no temperature, but no effort either.
-fn openai_is_newer_chat(model: &str) -> bool {
+/// Whether OpenAI's newer rules hold for a model: `max_completion_tokens` instead of `max_tokens`,
+/// and no temperature. True from GPT-5 on, but for its first ChatGPT variant, and for the o-series.
+fn openai_has_newer_limits(model: &str) -> bool {
     let bare = model.rsplit('/').next().unwrap_or("");
-    bare.strip_prefix("gpt-")
-        .and_then(|rest| rest.split_once("-chat"))
-        .and_then(|(version, _)| version.parse::<f32>().ok())
-        .is_some_and(|version| version > 5.0)
+    let major = bare.strip_prefix("gpt-").and_then(|v| v.split(['-', '.']).next()).and_then(|v| v.parse::<u32>().ok());
+    (major.is_some_and(|major| major >= 5) && !bare.starts_with("gpt-5-chat"))
+        || ["o1", "o3", "o4"].iter().any(|o| bare.strip_prefix(o).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', ':'])))
 }
 
 /// Extra tokens allowed for thinking, which counts toward the answer's limit.
@@ -1671,15 +1677,10 @@ fn openai_body<'a>(
             content: &m.content,
         });
     }
-    let effort = match req.reasoning {
-        Some(EffectiveReasoning::Low) => Some("low"),
-        Some(EffectiveReasoning::Medium) => Some("medium"),
-        Some(EffectiveReasoning::High) => Some("high"),
-        Some(EffectiveReasoning::Off) | None => reasoning_off_effort(&req.model),
-    };
+    let level = req.reasoning.unwrap_or_default();
+    let effort = effort_to_send(&req.model, level);
     let lower_model = req.model.trim().to_ascii_lowercase();
-    let takes_effort = openai_takes_effort(&lower_model);
-    let newer_chat = openai_is_newer_chat(&lower_model);
+    let newer_limits = openai_has_newer_limits(&lower_model);
     let mut reasoning_effort = None;
     let mut reasoning = None;
     let mut think = None;
@@ -1689,26 +1690,28 @@ fn openai_body<'a>(
 
     match provider {
         AiProviderId::OpenAi => {
-            if takes_effort {
+            if newer_limits {
                 omit_temperature = true;
                 reasoning_effort = effort;
                 // Without an effort the model thinks at its own default, usually medium.
                 let room = thinking_room(effort.unwrap_or("medium"));
                 max_completion_tokens = Some(req.max_tokens.saturating_add(room));
                 max_tokens = None;
-            } else if newer_chat {
-                omit_temperature = true;
-                max_completion_tokens = max_tokens.take();
             }
         }
         AiProviderId::OpenRouter => {
-            if let Some(effort) = effort.filter(|_| !newer_chat) {
+            // OpenRouter fits a chosen level to models Aplos doesn't know. ChatGPT's variants take none.
+            let chat_variant = lower_model.starts_with("openai/gpt-") && lower_model.contains("-chat");
+            let chosen = (level != EffectiveReasoning::Off && !chat_variant).then(|| level.slug());
+            let effort = effort.or(chosen);
+            if let Some(effort) = effort {
                 reasoning = Some(OpenRouterReasoning { effort });
-                max_tokens = Some(req.max_tokens.saturating_add(thinking_room(effort)));
                 omit_temperature = !matches!(effort, "none" | "minimal");
             }
+            // Without an effort the model may think at its own default.
+            max_tokens = Some(req.max_tokens.saturating_add(thinking_room(effort.unwrap_or("medium"))));
             // Also omit temperature when routing to Anthropic or OpenAI reasoning models via OpenRouter.
-            if lower_model.starts_with("anthropic/") || takes_effort || newer_chat {
+            if lower_model.starts_with("anthropic/") || newer_limits {
                 omit_temperature = true;
             }
         }
@@ -2960,6 +2963,14 @@ pub async fn test_provider(
         reasoning: Some(EffectiveReasoning::Off),
     };
     match complete(target, &req, TEST_TIMEOUT).await {
+        // A local model may spend this short answer on thinking and still work.
+        Ok(resp) if resp.text.trim().is_empty() && provider != AiProviderId::Ollama => AiProviderTestResult {
+            provider,
+            ok: false,
+            model: Some(resp.model),
+            latency_ms: Some(start.elapsed().as_millis() as u64),
+            message: "The model sent an empty answer. Try again, or choose another model.".into(),
+        },
         Ok(resp) => AiProviderTestResult {
             provider,
             ok: true,
@@ -3539,6 +3550,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_answer_is_not_a_working_connection() {
+        let empty = r#"{"choices":[{"message":{"content":""}}]}"#;
+        let (base_url, _reqs) = spawn_mock_http(vec![("200 OK", "application/json", empty), ("200 OK", "application/json", empty)]).await;
+        let target = |provider| ProviderTarget {
+            provider,
+            model: "maker/model".into(),
+            base_url: base_url.clone(),
+            api_key: Some(Zeroizing::new("sk-test-key".into())),
+            reasoning: EffectiveReasoning::Off,
+        };
+        assert!(!test_provider(AiProviderId::OpenRouter, Some(&target(AiProviderId::OpenRouter))).await.ok);
+        assert!(test_provider(AiProviderId::Ollama, Some(&target(AiProviderId::Ollama))).await.ok, "as before");
+    }
+
+    #[tokio::test]
     async fn test_provider_live_loopback_reports_ok_and_latency() {
         let json_body = r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#;
         let (base_url, _reqs) =
@@ -3958,7 +3984,16 @@ mod tests {
 
         // 2. Gemini: thinkingBudget on 2.5 (0 on Flash Off, 128 on Pro Off, 1024/4096/16384),
         //    thinkingLevel on 3.x, omitted on non-thinking 2.0/1.5; temperature omitted when thinking active.
-        let g_flash_off = serde_json::to_value(gemini_body(&mk_req("gemini-2.5-flash", Some(EffectiveReasoning::Off)))).unwrap();
+        let g_passed_on = serde_json::to_value(gemini_body(&mk_req("gemini-2.5-flash", Some(EffectiveReasoning::Off)))).unwrap();
+        assert!(g_passed_on.pointer("/generationConfig/thinkingConfig").is_none(), "3.5 Flash-Lite answers for it: {g_passed_on}");
+        assert_eq!(g_passed_on.pointer("/generationConfig/maxOutputTokens").and_then(|x| x.as_u64()), Some(512 + 1_024));
+
+        // Not known what it takes: no setting, but room.
+        let latest = serde_json::to_value(gemini_body(&mk_req("gemini-flash-latest", Some(EffectiveReasoning::Medium)))).unwrap();
+        assert!(latest.pointer("/generationConfig/thinkingConfig").is_none());
+        assert_eq!(latest.pointer("/generationConfig/maxOutputTokens").and_then(|x| x.as_u64()), Some(512 + 4_096));
+
+        let g_flash_off = serde_json::to_value(gemini_body(&mk_req("gemini-2.5-flash-lite", Some(EffectiveReasoning::Off)))).unwrap();
         assert_eq!(g_flash_off.pointer("/generationConfig/thinkingConfig/thinkingBudget").and_then(|x| x.as_u64()), Some(0));
         assert!(g_flash_off.pointer("/generationConfig/temperature").is_some());
 
@@ -4007,19 +4042,19 @@ mod tests {
         let codex_off = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5-codex", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
         assert_eq!(codex_off.get("reasoning_effort").and_then(|x| x.as_str()), Some("low"));
 
-        // ChatGPT's own variants: no thinking settings at any level, and the limit as asked for.
+        // ChatGPT's own variants get no thinking setting at any level.
         for level in [EffectiveReasoning::Off, EffectiveReasoning::Low, EffectiveReasoning::Medium, EffectiveReasoning::High] {
-            let chat = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5.2-chat-latest", Some(level)), false, false, false)).unwrap();
-            assert!(chat.get("reasoning_effort").is_none() && chat.get("temperature").is_none() && chat.get("max_tokens").is_none(), "{chat}");
-            assert_eq!(chat.get("max_completion_tokens").and_then(|x| x.as_u64()), Some(512));
-            let routed = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("openai/gpt-5.2-chat", Some(level)), false, false, false)).unwrap();
-            assert!(routed.get("reasoning").is_none() && routed.get("temperature").is_none(), "{routed}");
-            assert_eq!(routed.get("max_tokens").and_then(|x| x.as_u64()), Some(512));
-            // The first one is an ordinary model, as before.
-            let first = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5-chat-latest", Some(level)), false, false, false)).unwrap();
-            assert!(first.get("reasoning_effort").is_none() && first.get("temperature").is_some(), "{first}");
-            assert_eq!(first.get("max_tokens").and_then(|x| x.as_u64()), Some(512));
+            for (model, newer) in [("gpt-5.2-chat-latest", true), ("gpt-5-chat-latest", false), ("gpt-chat-latest", false)] {
+                let chat = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req(model, Some(level)), false, false, false)).unwrap();
+                assert!(chat.get("reasoning_effort").is_none(), "{chat}");
+                assert_eq!((chat.get("temperature").is_none(), chat.get("max_tokens").is_none(), chat.get("max_completion_tokens").is_some()), (newer, newer, newer), "{chat}");
+                let routed = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req(&format!("openai/{model}"), Some(level)), false, false, false)).unwrap();
+                assert!(routed.get("reasoning").is_none(), "{routed}");
+            }
         }
+        // A Pro model gets no less than it takes.
+        let pro_low = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5-pro-2025-10-06", Some(EffectiveReasoning::Low)), false, false, false)).unwrap();
+        assert_eq!(pro_low.get("reasoning_effort").and_then(|x| x.as_str()), Some("high"));
 
         // 4. OpenRouter: reasoning: { effort } on Low/Medium/High, omitted on Off; omits temperature when thinking or Anthropic/OpenAI reasoning.
         let or_med = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("google/gemini-2.5-flash", Some(EffectiveReasoning::Medium)), true, false, false)).unwrap();
@@ -4029,6 +4064,16 @@ mod tests {
         let or_anth_off = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("anthropic/claude-opus-4.7", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
         assert!(or_anth_off.get("reasoning").is_none());
         assert!(or_anth_off.get("temperature").is_none(), "OpenRouter Anthropic route must omit temperature");
+
+        let or_codex = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("openai/gpt-5.1-codex-mini", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
+        assert_eq!(or_codex.pointer("/reasoning/effort").and_then(|x| x.as_str()), Some("low"));
+        // A model Aplos knows nothing about: no setting, but room in case it thinks.
+        let or_unknown = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("maker/new-model", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
+        assert!(or_unknown.get("reasoning").is_none());
+        assert_eq!(or_unknown.get("max_tokens").and_then(|x| x.as_u64()), Some(512 + 4_096));
+        // A level somebody chose still goes out for it, as before.
+        let or_chosen = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("maker/new-model", Some(EffectiveReasoning::High)), false, false, false)).unwrap();
+        assert_eq!(or_chosen.pointer("/reasoning/effort").and_then(|x| x.as_str()), Some("high"));
 
         // 5. Ollama: think: false for Off, think: true for Low/Medium/High (and omits temperature when think: true).
         let oll_off = serde_json::to_value(openai_body(AiProviderId::Ollama, &mk_req("qwen3:8b", Some(EffectiveReasoning::Off)), false, false, true)).unwrap();
