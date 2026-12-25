@@ -271,7 +271,11 @@ impl Files {
     pub fn picture_landed(&self) -> bool {
         self.pictures.borrow_mut().landed()
     }
-    /// The screen's pixels to a point, which pictures are kept for.
+    /// Another conversation is shown from the next frame on (`Pictures::leave_page`).
+    pub fn leave_page(&self) {
+        self.pictures.borrow_mut().leave_page();
+    }
+    /// A frame begins: the screen's pixels to a point, which pictures are kept for.
     pub fn set_scale(&self, scale: f32) {
         self.pictures.borrow_mut().set_scale(scale);
     }

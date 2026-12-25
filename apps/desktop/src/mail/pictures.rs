@@ -8,7 +8,8 @@
 //!
 //! Few are decoded at once (each needs its full size for a moment), what was asked for last goes
 //! first, and what nobody asks for anymore is dropped before it's begun. Past `KEPT`, the ones
-//! that left the screen longest ago go; one on screen never does.
+//! that left the screen longest ago go; one on screen never does. What's on screen is known by who
+//! is asked for as a frame is drawn, so nothing goes while none is (a hidden window).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,7 +24,7 @@ const KEPT: usize = 64 << 20;
 #[cfg(target_arch = "wasm32")]
 const KEPT: usize = 48;
 /// A picture landing draws the pictures on screen again, and each is asked for again. One not
-/// asked for while this many landed isn't on screen (one frame can see more than one land).
+/// asked for in this many such frames isn't on screen (one frame can see more than one land).
 const AWAY: usize = 4;
 /// A drawn size is rounded in points and again in pixels: room for both.
 const ROUNDING: f32 = 3.0;
@@ -61,7 +62,7 @@ struct Entry {
     shown: Option<Shown>,
     /// Being decoded, by the job's ID (a larger copy, when `shown` has a smaller one).
     asked: Option<u64>,
-    /// `Pictures::rev` when it was last asked for.
+    /// `Pictures::turn` when it was last asked for.
     seen: usize,
 }
 
@@ -83,8 +84,15 @@ pub struct Pictures {
     entries: HashMap<Name, Entry>,
     /// Screen pixels to a point.
     scale: f32,
-    /// Moves when a picture lands or the scale changes.
+    /// Moves when a picture lands, the scale changes or a page is left.
     rev: usize,
+    /// Counts the frames that saw a picture land: how long ago one was asked for goes by these.
+    turn: usize,
+    /// A frame was drawn since `turn` last moved.
+    drew: bool,
+    /// A page was left with more kept than `KEPT`, and what it had goes: true once the frame without
+    /// it was drawn.
+    left: Option<bool>,
     told: usize,
     serial: u64,
 }
@@ -95,12 +103,32 @@ impl Pictures {
         self.desk = Some(Desk::new(images, wake));
     }
 
+    /// A frame begins, at this many screen pixels to a point.
     pub fn set_scale(&mut self, scale: f32) {
+        self.drew = true;
+        if self.left == Some(false) {
+            self.left = Some(true);
+            // `landed` comes after this frame, and lets go of what it didn't ask for.
+            if let Some(desk) = self.desk.as_ref() {
+                desk.wake();
+            }
+        }
         if self.scale != scale {
             self.scale = scale;
             // The frame that found this out draws it: `landed` needn't ask for another.
             self.rev += 1;
             self.told += 1;
+        }
+    }
+
+    /// Another page is shown from the next frame on. Pictures of the last one would stay until enough
+    /// others land, however long that takes: past `KEPT` they go once that frame is drawn.
+    pub fn leave_page(&mut self) {
+        if self.cost() > KEPT {
+            self.left = Some(false);
+            self.turn += AWAY;
+            // Everything still shown is asked for again.
+            self.rev += 1;
         }
     }
 
@@ -110,9 +138,13 @@ impl Pictures {
         self.rev
     }
 
-    /// Whether one landed since this was last asked.
+    /// Whether one landed since this was last asked. (Asked between frames, never in one.)
     pub fn landed(&mut self) -> bool {
         let rev = self.revision();
+        if self.left == Some(true) {
+            self.left = None;
+            self.clear_away();
+        }
         std::mem::replace(&mut self.told, rev) != rev
     }
 
@@ -120,18 +152,19 @@ impl Pictures {
     /// the other), and its own size in pixels. None until it's decoded, or when it can't be. One
     /// that's kept too small for `room` is shown until the larger copy is here.
     pub fn ask(&mut self, name: Name, bytes: Option<&[u8]>, room: [f32; 2]) -> Option<(rune::Pixels, [f32; 2])> {
-        let (scale, rev) = (self.scale.max(1.0), self.rev);
+        let (scale, turn) = (self.scale.max(1.0), self.turn);
+        self.drew = true;
         let room = room.map(|points| (points * scale).ceil().max(0.0) as u32);
         let desk = self.desk.as_mut()?;
         let entry = self.entries.entry(name.clone()).or_default();
-        entry.seen = rev;
+        entry.seen = turn;
         if !entry.shown.as_ref().is_some_and(|s| s.covers(room)) {
             match entry.asked {
-                Some(id) => desk.touch(id, room, rev),
+                Some(id) => desk.touch(id, room, turn),
                 None => {
                     self.serial += 1;
                     entry.asked = Some(self.serial);
-                    desk.push(Job { name, bytes: bytes.map(<[u8]>::to_vec), room, seen: rev, id: self.serial });
+                    desk.push(Job { name, bytes: bytes.map(<[u8]>::to_vec), room, seen: turn, id: self.serial });
                 }
             }
         }
@@ -148,6 +181,7 @@ impl Pictures {
             return;
         }
         self.rev += 1;
+        self.turn += usize::from(std::mem::take(&mut self.drew));
         for (name, id, new) in done {
             let Some(entry) = self.entries.get_mut(&name).filter(|e| e.asked == Some(id)) else { continue };
             entry.asked = None;
@@ -161,7 +195,16 @@ impl Pictures {
                 entry.shown = Some(new);
             }
         }
-        for (name, id) in desk.drop_away(self.rev) {
+        // (Just after a page was left, what's on the next one is yet to be asked for.)
+        if self.left.is_none() {
+            self.clear_away();
+        }
+    }
+
+    /// Drops what waits and what's kept past the limit, of what is off screen.
+    fn clear_away(&mut self) {
+        let Some(desk) = self.desk.as_mut() else { return };
+        for (name, id) in desk.drop_away(self.turn) {
             if let Some(entry) = self.entries.get_mut(&name).filter(|e| e.asked == Some(id)) {
                 entry.asked = None;
             }
@@ -179,11 +222,11 @@ impl Pictures {
         if over == 0 {
             return;
         }
-        let rev = self.rev;
+        let turn = self.turn;
         let mut gone: Vec<(usize, Name, usize)> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.asked.is_none() && away(e.seen, rev))
+            .filter(|(_, e)| e.asked.is_none() && away(e.seen, turn))
             .map(|(name, e)| (e.seen, name.clone(), e.shown.as_ref().map_or(0, |s| s.cost)))
             .collect();
         gone.sort_by_key(|(seen, ..)| *seen);
@@ -197,8 +240,8 @@ impl Pictures {
     }
 }
 
-fn away(seen: usize, rev: usize) -> bool {
-    seen + AWAY <= rev
+fn away(seen: usize, turn: usize) -> bool {
+    seen + AWAY <= turn
 }
 
 /// The pixels a picture of `natural` size takes to cover `room`: never more than it has.
@@ -230,7 +273,8 @@ mod desk {
             self.loading.push((job.name, job.id, image));
         }
         pub fn touch(&mut self, _id: u64, _room: [u32; 2], _seen: usize) {}
-        pub fn drop_away(&mut self, _rev: usize) -> Vec<(Name, u64)> {
+        pub fn wake(&self) {}
+        pub fn drop_away(&mut self, _turn: usize) -> Vec<(Name, u64)> {
             Vec::new()
         }
         pub fn done(&mut self) -> Vec<(Name, u64, Shown)> {
@@ -325,6 +369,10 @@ mod desk {
                 self.0.state().working -= 1;
             }
         }
+        /// Asks for the window's attention, as a picture that lands does.
+        pub fn wake(&self) {
+            (self.0.wake)();
+        }
         /// The one waiting as `id` was asked for again, maybe larger. (One being decoded is asked
         /// for again once it lands too small.)
         pub fn touch(&mut self, id: u64, room: [u32; 2], seen: usize) {
@@ -334,10 +382,10 @@ mod desk {
             }
         }
         /// Drops those that left the screen before their turn came.
-        pub fn drop_away(&mut self, rev: usize) -> Vec<(Name, u64)> {
+        pub fn drop_away(&mut self, turn: usize) -> Vec<(Name, u64)> {
             let mut gone = Vec::new();
             self.0.state().waiting.retain(|j| {
-                let off = away(j.seen, rev);
+                let off = away(j.seen, turn);
                 if off {
                     gone.push((j.name.clone(), j.id));
                 }
@@ -876,5 +924,112 @@ mod tests {
         }
         assert!(p.landed());
         assert!((0..5).all(|n| inline(&mut p, n, &bytes, [40.0, 30.0]) == Some(([80, 60], [320.0, 240.0]))));
+    }
+
+    /// The scale the shell hands over (`set_scale`): the window's times the text size, once.
+    #[test]
+    fn the_frames_scale_has_the_text_size_in_it() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        fn view(s: &Rc<Cell<f32>>, cx: &mut rune::Cx<Rc<Cell<f32>>>) -> rune::El {
+            cx.zoom(0.9);
+            s.set(cx.env().scale);
+            rune::el().size(10.0, 10.0)
+        }
+        let seen = Rc::new(Cell::new(0.0));
+        let mut rt = rune::Runtime::new(seen.clone(), view, (400.0, 300.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!((seen.get() - 1.8).abs() < 1e-4, "{}", seen.get());
+    }
+
+    /// At every text size a photo is kept as large as what was drawn of the whole one.
+    #[test]
+    fn a_photo_is_as_sharp_as_before_at_every_text_size() {
+        for zoom in [0.9f32, 1.0, 1.1, 1.25] {
+            for window in [1.0f32, 1.25, 2.0] {
+                let scale = window * zoom;
+                for natural in [[4000u32, 3000], [4284, 5712], [3024, 4032]] {
+                    for points in [[640.0f32, 0.0], [112.0, 84.0]] {
+                        let room = points.map(|n| (n * scale).ceil() as u32);
+                        let kept = (0..halvings(natural, room)).fold(natural, |s, _| s.map(|n| (n / 2).max(1)));
+                        let [w, h] = natural.map(|n| n as f32);
+                        let by = (points[0] / w).max(points[1] / h);
+                        let drawn = [(w * by).round() * scale, (h * by).round() * scale];
+                        let before = runes_pick(natural, drawn);
+                        let what = format!("{natural:?} in {points:?} at {window} x {zoom}: {kept:?}, {before:?} before");
+                        assert_eq!(runes_pick(kept, drawn), before, "{what}");
+                        // A larger one only where the right one would fit to the pixel.
+                        assert!(kept == before || before[0] as f32 <= drawn[0] + ROUNDING + 1.0, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Thirty pictures on screen, each of a fifth of the limit.
+    fn thirty(p: &mut Pictures, bytes: &[u8]) {
+        for _ in 0..40 {
+            for n in 0..30 {
+                inline(p, n, bytes, [10.0, 10.0]);
+            }
+            work(p);
+            p.landed();
+        }
+        for e in p.entries.values_mut() {
+            if let Some(s) = e.shown.as_mut() {
+                s.cost = KEPT / 5;
+            }
+        }
+        assert_eq!(p.entries.len(), 30);
+    }
+
+    #[test]
+    fn a_page_that_is_left_lets_go_of_its_pictures_without_another_landing() {
+        let mut p = by_hand();
+        let bytes = encoded(photo(40, 30), ImageFormat::Png);
+        thirty(&mut p, &bytes);
+        let was = p.revision();
+        p.leave_page();
+        assert_ne!(p.revision(), was, "what is still shown is asked for again");
+        // Nothing goes before the next page was drawn.
+        for _ in 0..5 {
+            p.landed();
+        }
+        assert_eq!(p.entries.len(), 30);
+        // It has the last three of them too.
+        p.set_scale(1.0);
+        for n in 27..30 {
+            assert!(inline(&mut p, n, &bytes, [10.0, 10.0]).is_some());
+        }
+        assert_eq!(p.entries.len(), 30, "nor while it is");
+        p.landed();
+        assert!(p.cost() <= KEPT, "{} MB", p.cost() >> 20);
+        assert!((27..30).all(|n| p.entries.contains_key(&Name::Inline(n.to_string()))));
+        // Nothing to do where little is kept.
+        let was = p.revision();
+        p.leave_page();
+        assert_eq!(p.revision(), was);
+    }
+
+    #[test]
+    fn while_no_frame_is_drawn_nothing_counts_as_gone() {
+        let mut p = by_hand();
+        let bytes = encoded(photo(40, 30), ImageFormat::Png);
+        for n in 0..30 {
+            inline(&mut p, n, &bytes, [10.0, 10.0]);
+        }
+        // The window is hidden: pictures land, and none is drawn.
+        let mut decoded = 0;
+        while work(&p) {
+            decoded += 1;
+            p.landed();
+            for e in p.entries.values_mut() {
+                if let Some(s) = e.shown.as_mut() {
+                    s.cost = KEPT / 5;
+                }
+            }
+        }
+        assert_eq!(decoded, 30, "none is dropped before its turn");
+        assert!((0..30).all(|n| inline(&mut p, n, &bytes, [10.0, 10.0]).is_some()), "all are there when it is shown again");
     }
 }

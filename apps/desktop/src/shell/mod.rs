@@ -167,7 +167,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     inbox_html_rune::set_touch(cx.touch_controls());
     // Sender HTML is painted at the pixels the frame will show it at.
     s.html.set_scale(cx.env().scale * zoom);
-    mail.files().set_scale(cx.env().scale * zoom);
+    // (The frame's own scale has the text size in it: Rune measures again with it.)
+    mail.files().set_scale(cx.env().scale);
     let (width, height) = cx.layout_with(ROOT, |r| (r[2].round(), r[3].round())).unwrap_or((1280.0, 820.0));
     let safe = cx.safe_area().map(|n| n / zoom);
     // With the keyboard up there's no home indicator under the page.

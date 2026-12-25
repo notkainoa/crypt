@@ -9511,6 +9511,7 @@ impl Mail {
             {
                 self.set_notice(Notice::None);
             }
+            self.files.leave_page();
             // The page left keeps a while (going back shows it at once), with its bodies.
             let left = std::mem::take(&mut self.reader);
             // Stepped is true only when moving directly between two open conversations, never
