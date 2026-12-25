@@ -329,7 +329,7 @@ mod desk {
     use std::cmp::Reverse;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use super::shrink::{self, Shrunk};
+    use super::shrink::{self, Shrunk, levels};
     use super::{Job, Name, PAGE, Shown, away};
 
     /// How many decode at once: each holds its photo whole meanwhile.
@@ -485,11 +485,12 @@ mod desk {
                 }
                 // An animation, or a kind left to Rune: decoded by it, and kept whole as ever.
                 Shrunk::Whole => {
+                    let bytes: Arc<[u8]> = bytes.into();
+                    let image = self.images.load(bytes.clone());
+                    // (Counted while Rune decodes. It keeps every frame at the size of the whole picture.)
                     let frames = shrink::frames(&bytes);
-                    let image = self.images.load(bytes);
                     let Ok(size) = image.wait() else { return Shown::nothing() };
-                    // Rune keeps every frame at the size of the whole picture, up to this much.
-                    let cost = levels(size).saturating_mul(frames).min(256 << 20);
+                    let cost = levels(size).saturating_mul(frames);
                     Shown { image: Some(image), natural: size, kept: size, cost, soft: false }
                 }
                 Shrunk::Broken => Shown::nothing(),
@@ -505,10 +506,6 @@ mod desk {
         (bytes.len() as u64 <= most).then_some(bytes)
     }
 
-    /// The bytes Rune holds for a picture: its pixels and its halvings.
-    fn levels([w, h]: [u32; 2]) -> usize {
-        w as usize * h as usize * 16 / 3
-    }
 }
 
 /// Decoding and halving, as Rune does both (`rune::image`): the same limits, the same turning
@@ -518,7 +515,7 @@ mod shrink {
     use std::io::Cursor;
     use std::sync::LazyLock;
 
-    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+    use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
     use super::{SOFT, drawn};
 
@@ -532,13 +529,16 @@ mod shrink {
 
     /// `soft`: no larger than `SOFT` a side, and an animation as its first picture.
     pub fn shrink(bytes: &[u8], room: [u32; 2], soft: bool) -> Shrunk {
-        let still = soft || match image::guess_format(bytes) {
+        let format = image::guess_format(bytes);
+        // An icon with a PNG in it, whose colour profile is unpacked without a limit, by Rune and here.
+        let known = matches!(format, Ok(ImageFormat::Jpeg | ImageFormat::Bmp | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif));
+        if !known && bytes.windows(4).any(|w| w == b"iCCP") {
+            return Shrunk::Broken;
+        }
+        let still = soft || match format {
             Ok(ImageFormat::Jpeg | ImageFormat::Bmp) => true,
             Ok(ImageFormat::Png) => !png_moves(bytes, limits()),
             Ok(ImageFormat::WebP) => !image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.has_animation()),
-            Ok(ImageFormat::Gif) => false,
-            // An icon with a PNG in it, whose colour profile Rune would unpack without a limit.
-            _ if bytes.windows(4).any(|w| w == b"iCCP") => return Shrunk::Broken,
             _ => false,
         };
         if !still {
@@ -579,16 +579,37 @@ mod shrink {
         limits
     }
 
-    /// How many frames a picture has, or a few more: by the mark each one begins with, which can also be
-    /// there by chance. (In a GIF it follows the 0 that ends whatever was before, but for the first.)
+    /// The bytes Rune holds for a picture: its pixels and its halvings.
+    pub fn levels([w, h]: [u32; 2]) -> usize {
+        w as usize * h as usize * 16 / 3
+    }
+
+    /// How many frames Rune keeps of a picture: all of them, or only the first when they are past its limit
+    /// for an animation together. Read with the decoder that it uses, one at a time and no further than that.
     pub fn frames(bytes: &[u8]) -> usize {
-        let marks = |mark: &[u8]| bytes.windows(mark.len()).filter(|w| *w == mark).count();
-        match image::guess_format(bytes) {
-            Ok(ImageFormat::Gif) => 1 + marks(b"\0,"),
-            Ok(ImageFormat::WebP) => marks(b"ANMF").max(1),
-            Ok(ImageFormat::Png) => marks(b"fcTL").max(1),
-            _ => 1,
-        }
+        const MOST: usize = 256 << 20;
+        let read = || -> image::ImageResult<_> {
+            let bytes = Cursor::new(bytes);
+            Ok(match image::guess_format(bytes.get_ref())? {
+                ImageFormat::Gif => {
+                    let mut gif = image::codecs::gif::GifDecoder::new(bytes)?;
+                    gif.set_limits(limits())?;
+                    (gif.dimensions(), gif.into_frames())
+                }
+                ImageFormat::WebP => {
+                    let webp = image::codecs::webp::WebPDecoder::new(bytes)?;
+                    (webp.dimensions(), webp.into_frames())
+                }
+                _ => {
+                    let png = image::codecs::png::PngDecoder::with_limits(bytes, limits())?;
+                    (png.dimensions(), png.apng()?.into_frames())
+                }
+            })
+        };
+        let Ok(((w, h), frames)) = read() else { return 1 };
+        let most = MOST / levels([w, h]).max(1);
+        let found = frames.take(most + 1).take_while(Result::is_ok).count();
+        if found > most { 1 } else { found.max(1) }
     }
 
     /// Whether a PNG is an animation, for Rune to play. Its colour profile is unpacked as it is opened, and
@@ -1219,10 +1240,54 @@ mod tests {
         let mut p = by_hand();
         inline(&mut p, 0, &gif(&sizes), [100.0, 100.0]);
         assert!(work(&p) && p.landed());
-        assert!(p.cost() >= held(41) && p.cost() < held(44), "{} MB", p.cost() >> 20);
+        assert!((held(41)..held(41) + 9999).contains(&p.cost()), "{} MB", p.cost() >> 20);
         // A still says so.
         assert_eq!(frames(&encoded(photo(300, 200), ImageFormat::Png)), 1);
         assert_eq!(frames(&encoded(photo(300, 200), ImageFormat::WebP)), 1);
+    }
+
+    /// Rune keeps only the first picture of an animation past 256 MB. Two of them hold about 10 MB.
+    #[test]
+    fn recordings_rune_keeps_as_a_still_dont_use_up_the_page() {
+        let mut sizes = vec![(1, 1); 60];
+        sizes[0] = (1280, 720);
+        let recording = gif(&sizes);
+        let mut p = by_hand();
+        for n in 0..2 {
+            inline(&mut p, n, &recording, [640.0, 360.0]);
+            assert!(work(&p) && p.landed());
+        }
+        let large = encoded(photo(2000, 1500), ImageFormat::Jpeg);
+        inline(&mut p, 2, &large, [1900.0, 1400.0]);
+        assert!(work(&p) && p.landed());
+        assert_eq!(inline(&mut p, 2, &large, [1900.0, 1400.0]).unwrap().0, [2000, 1500], "{} MB counted", p.cost() >> 20);
+    }
+
+    #[test]
+    fn a_still_gif_is_one_picture() {
+        let mut n = 1u32;
+        let noise = RgbaImage::from_fn(800, 600, |_, _| {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [_, r, g, b] = n.to_le_bytes();
+            Rgba([r, g, b, 255])
+        });
+        let mut still = Vec::new();
+        image::codecs::gif::GifEncoder::new(&mut still).encode_frame(image::Frame::new(noise)).unwrap();
+        assert_eq!(frames(&still), 1, "in {} KB", still.len() >> 10);
+    }
+
+    #[test]
+    fn past_the_limit_an_icon_with_a_colour_profile_isnt_unpacked_either() {
+        let (made, bare) = (png_with(&[(b"iCCP", profile(9))]), png_with(&[]));
+        let chunk = &made[33..33 + made.len() - bare.len()];
+        let plain = encoded(DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]))), ImageFormat::Png);
+        let png = [&plain[..33], chunk, &plain[33..]].concat();
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&png);
+        assert!(matches!(shrink(&ico, [10, 10], false), Shrunk::Broken), "refused while there is room");
+        assert!(matches!(shrink(&ico, [10, 10], true), Shrunk::Broken), "and must be past the limit");
     }
 
     #[test]
