@@ -200,7 +200,7 @@ impl Store {
      WHERE v.seq>(SELECT seq FROM autopilot_seen)
        AND EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
        AND NOT EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))
-       AND (e.endpoint IS NULL OR lower(e.endpoint) NOT IN(SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a))
+       AND (e.endpoint IS NULL OR lower(e.endpoint) NOT IN(SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a UNION SELECT lower(address) FROM account_address WHERE a=e.a AND confirmed))
      ORDER BY v.seq LIMIT ?1"
         ))?;
         let mut rows = st.query_map([limit as i64], rule_mail)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -219,7 +219,7 @@ impl Store {
         let mut st = self.db.prepare_cached(&format!(
             "SELECT 0,x.a,e.id,x.id,e.date_ms,{FACTS},x.kind,CASE WHEN ?3 THEN {TEXT} ELSE '' END
      FROM scope_slot x JOIN conversations c ON (c.a,c.id)=(x.a,x.id) JOIN entries e ON e.row_id=(SELECT n.row_id FROM entries n WHERE (n.a,n.conversation)=(x.a,x.id)
-       ORDER BY (n.endpoint IS NOT NULL AND lower(n.endpoint) IN(SELECT lower(endpoint) FROM accounts WHERE id=x.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=x.a)),n.date_ms DESC,n.id DESC LIMIT 1)
+       ORDER BY (n.endpoint IS NOT NULL AND lower(n.endpoint) IN(SELECT lower(endpoint) FROM accounts WHERE id=x.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=x.a UNION SELECT lower(address) FROM account_address WHERE a=x.a AND confirmed)),n.date_ms DESC,n.id DESC LIMIT 1)
      WHERE x.scope='@inboxes' AND (?1 IS NULL OR x.a=?1) AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
      ORDER BY x.date DESC,x.a,x.id LIMIT ?2"
         ))?;

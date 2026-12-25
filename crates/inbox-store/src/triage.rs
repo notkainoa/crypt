@@ -615,24 +615,31 @@ impl Store {
     /// (0 for none); another one by now refuses it. Marks the conversation for the projection.
     pub fn put_thread_triage(&mut self, rec: &TriageRecord, expect_rev: Option<u64>, now_ms: i64) -> Result<TriageCommit> {
         let tx = self.db.transaction()?;
-        // Deciding again doesn't forget that a payment page was opened.
-        let mut rec = std::borrow::Cow::Borrowed(rec);
-        if rec.row_actions.iter().chain(&rec.reader_actions).any(|x| x.kind == ActionKind::PayInvoice)
-            && let Some(was) = read_record(&tx, &rec.account, &rec.conversation)?
-        {
-            let opened = |id: &str| was.row_actions.iter().chain(&was.reader_actions).find(|x| x.id == id).and_then(|x| x.opened_ms);
-            let rec = rec.to_mut();
-            for act in rec.row_actions.iter_mut().chain(&mut rec.reader_actions) {
-                act.opened_ms = act.opened_ms.or_else(|| opened(&act.id));
-            }
-        }
-        let commit = put_record(&tx, &rec, expect_rev, now_ms)?;
+        let commit = decide(&tx, rec, expect_rev, now_ms)?;
         if matches!(commit, TriageCommit::Written { .. }) && self.indexed {
             tx.execute("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)", params![rec.account, rec.conversation])?;
             Self::publish(&tx, false)?;
         }
         tx.commit()?;
         Ok(commit)
+    }
+    /// Several decisions in one write, published once with whatever else waits to be: the list moves on
+    /// once for all of them. Each with the revision it was decided on.
+    pub fn put_thread_triages(&mut self, recs: &[(TriageRecord, u64)], now_ms: i64) -> Result<Vec<TriageCommit>> {
+        let tx = self.db.transaction()?;
+        let mut out = Vec::with_capacity(recs.len());
+        for (rec, rev) in recs {
+            let commit = decide(&tx, rec, Some(*rev), now_ms)?;
+            if matches!(commit, TriageCommit::Written { .. }) && self.indexed {
+                tx.execute("INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)", params![rec.account, rec.conversation])?;
+            }
+            out.push(commit);
+        }
+        if self.indexed {
+            Self::publish(&tx, false)?;
+        }
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Mark decisions stale (new mail came): they keep placing the conversation until decided
@@ -2047,6 +2054,20 @@ fn put_rule(tx: &Transaction<'_>, rule: &SenderRule) -> Result<()> {
 }
 
 /// Keep a decision in the caller's transaction (fences, history, index); see `put_thread_triage`.
+/// `put_record`, for a decision just made: deciding again doesn't forget that a payment page was opened.
+fn decide(tx: &Transaction<'_>, rec: &TriageRecord, expect_rev: Option<u64>, now_ms: i64) -> Result<TriageCommit> {
+    let mut rec = std::borrow::Cow::Borrowed(rec);
+    if rec.row_actions.iter().chain(&rec.reader_actions).any(|x| x.kind == ActionKind::PayInvoice)
+        && let Some(was) = read_record(tx, &rec.account, &rec.conversation)?
+    {
+        let opened = |id: &str| was.row_actions.iter().chain(&was.reader_actions).find(|x| x.id == id).and_then(|x| x.opened_ms);
+        let rec = rec.to_mut();
+        for act in rec.row_actions.iter_mut().chain(&mut rec.reader_actions) {
+            act.opened_ms = act.opened_ms.or_else(|| opened(&act.id));
+        }
+    }
+    put_record(tx, &rec, expect_rev, now_ms)
+}
 fn put_record(tx: &Transaction<'_>, rec: &TriageRecord, expect_rev: Option<u64>, now_ms: i64) -> Result<TriageCommit> {
     let (a, c) = (&rec.account, &rec.conversation);
     let current: Option<(i64, String, String)> = tx

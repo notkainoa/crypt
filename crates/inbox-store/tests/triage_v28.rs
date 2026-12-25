@@ -187,26 +187,29 @@ fn make_record(conv: &str, job: AplosJob) -> TriageRecord {
 
 #[test]
 fn schema_v28_integrity_shapes_table_kinds_and_ddl_locks() {
-    assert_eq!(SCHEMA, 29);
+    assert_eq!(SCHEMA, 30);
     assert_eq!(MIN_READER, 24);
     assert!(MIN_READERS.contains(&(28, 24)));
     assert!(MIN_READERS.contains(&(29, 24)));
-    assert_eq!(shape_fingerprint(), 0xe1b6_51a5_b498_493e);
+    assert!(MIN_READERS.contains(&(30, 24)));
+    assert_eq!(shape_fingerprint(), 0xda0f_6043_392b_bca8);
     assert!(SHAPES.contains(&(28, 0xe1b6_51a5_b498_493e)));
     assert!(SHAPES.contains(&(29, 0xe1b6_51a5_b498_493e)));
+    assert!(SHAPES.contains(&(30, 0xda0f_6043_392b_bca8)));
+    assert!(readable(30, Some(24)));
     assert!(readable(29, Some(24)));
     assert!(readable(28, Some(24)));
     assert!(readable(27, Some(24)));
     assert!(readable(24, Some(24)));
-    assert!(!readable(30, Some(30)));
+    assert!(!readable(31, Some(31)));
 
-    let (dir, st) = open_test_store("schema-v29");
-    st.check_shape().expect("v29 shape check must pass");
+    let (dir, st) = open_test_store("schema-v30");
+    st.check_shape().expect("v30 shape check must pass");
 
     // Verify schema_info and schema_report classify every live table.
-    assert_eq!(schema_info(dir.path()).unwrap(), Some((29, Some(24))));
+    assert_eq!(schema_info(dir.path()).unwrap(), Some((30, Some(24))));
     let (v, min, tables) = schema_report(dir.path()).unwrap().expect("report");
-    assert_eq!(v, 29);
+    assert_eq!(v, 30);
     assert_eq!(min, Some(24));
     let unclassified: Vec<&str> = tables
         .iter()

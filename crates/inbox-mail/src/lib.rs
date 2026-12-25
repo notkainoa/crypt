@@ -153,13 +153,13 @@ pub fn bare_id(value: &str) -> Option<&str> {
 /// primary when Gmail delivered to it and it is in To or Cc, else the first of the account's
 /// addresses in To, then Cc, else any of them among the delivery headers. None: none of them.
 pub fn arrived_at(own: &[String], primary: Option<&str>, delivery: &[String], to: &[String], cc: &[String]) -> Option<String> {
-    let mine = |v: &str| email_of(v).filter(|e| own.iter().any(|o| o.eq_ignore_ascii_case(e)));
+    let mine = |v: &str| owned_as(own, &email_of(v)?);
     let primary = primary.and_then(email_of);
     let is_primary = |e: &str| primary.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(e));
     if let Some(e) = delivery.iter().filter_map(|v| mine(v)).find(|e| !is_primary(e)) {
         return Some(e);
     }
-    let named = |e: &str| to.iter().chain(cc).filter_map(|v| email_of(v)).any(|x| x.eq_ignore_ascii_case(e));
+    let named = |e: &str| to.iter().chain(cc).filter_map(|v| mine(v)).any(|x| x.eq_ignore_ascii_case(e));
     if let Some(e) = delivery.iter().filter_map(|v| mine(v)).find(|e| is_primary(e) && named(e)) {
         return Some(e);
     }
@@ -338,8 +338,32 @@ pub fn thread_subject(subject: &str) -> String {
 /// Whether an address is one of the person's own, also with a tag ("ana+shop@x.example" for
 /// ana@x.example).
 fn owns(own: &[String], e: &str) -> bool {
-    let is = |e: &str| own.iter().filter_map(|v| email_of(v)).any(|o| o == e);
-    is(e) || e.split_once('@').and_then(|(local, domain)| local.split_once('+').map(|(name, _)| format!("{name}@{domain}"))).is_some_and(|e| is(&e))
+    owned_as(own, e).is_some()
+}
+/// Which of the person's own addresses `e` is: the very one, else the one it is with a tag.
+pub fn owned_as(own: &[String], e: &str) -> Option<String> {
+    let e = e.to_ascii_lowercase();
+    let mine = |e: &str| own.iter().filter_map(|v| email_of(v)).find(|o| o == e);
+    mine(&e).or_else(|| mine(&untagged(&e)?))
+}
+/// "ana@x.example" for "ana+shop@x.example"; None without a tag.
+fn untagged(e: &str) -> Option<String> {
+    let (local, domain) = e.split_once('@')?;
+    local.split_once('+').filter(|(name, _)| !name.is_empty()).map(|(name, _)| format!("{name}@{domain}"))
+}
+/// A bare, whole address and nothing else ("ana@x.example"): what a person types as one of theirs.
+pub fn plain_address(v: &str) -> bool {
+    let whole = v.split_once('@').is_some_and(|(l, r)| !l.is_empty() && r.contains('.') && !r.contains('@') && !r.starts_with('.') && !r.ends_with('.'));
+    whole && v.len() <= 1024 && !v.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | ':' | '"' | '(' | ')' | '[' | ']' | '\\')) && email_of(v).is_some_and(|e| e == v.to_ascii_lowercase())
+}
+/// The person's addresses a reply may go from, the likeliest first. Mail they sent themselves goes on
+/// from the address it went from; any other is answered from the one it arrived at.
+pub fn answer_from(own: &[String], primary: Option<&str>, o: &Origin) -> Vec<String> {
+    let sent = email_of(&o.from).filter(|f| owns(own, f) && o.to.iter().chain(&o.cc).filter_map(|v| email_of(v)).any(|v| !owns(own, &v)));
+    sent.into_iter()
+        .chain(arrived_at(own, primary, &o.delivery_addresses, &o.to, &o.cc))
+        .chain(o.to.iter().chain(&o.cc).chain(&o.delivery_addresses).cloned())
+        .collect()
 }
 pub fn make_draft(a: &str, own: &[String], mode: Mode, o: Option<Origin>) -> Option<Draft> {
     make_draft_at(a, own, mode, o, 0)
@@ -1738,5 +1762,48 @@ mod tests {
         // Without words of its own, as a header has it.
         let plain = make_draft("a", &["me@here.example".into()], Mode::Reply, Some(from())).unwrap();
         assert!(plain.quote.starts_with("On Tue, 1 Dec 2026 15:00:00 +0000, Ben Ode"), "{}", plain.quote);
+    }
+}
+
+#[cfg(test)]
+mod own_address_tests {
+    use super::*;
+
+    fn own() -> Vec<String> {
+        ["jordan@icloud.example", "hello@fieldnote.example"].map(str::to_owned).to_vec()
+    }
+    fn mail(from: &str, to: &[&str], delivered: &[&str]) -> Origin {
+        let list = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        Origin { date_ms: None, delivery_addresses: list(delivered), thread: "t".into(), mid: "m@x.example".into(), refs: vec![], reply_to: vec![], from: from.into(), to: list(to), cc: vec![], subject: String::new(), text: String::new() }
+    }
+    fn first(o: &Origin) -> Option<String> {
+        answer_from(&own(), Some("jordan@icloud.example"), o).into_iter().next()
+    }
+
+    #[test]
+    fn a_reply_goes_from_the_address_it_belongs_to() {
+        // Came to a tagged address: from the one it is a tag of, not from the default.
+        assert_eq!(first(&mail("ana@work.example", &["jordan+shop@icloud.example"], &[])).as_deref(), Some("jordan@icloud.example"));
+        assert_eq!(first(&mail("ana@work.example", &["list@x.example"], &["Hello+news@fieldnote.example"])).as_deref(), Some("hello@fieldnote.example"));
+        // Sent by the person themselves: goes on from where it went from.
+        assert_eq!(first(&mail("Jordan <hello@fieldnote.example>", &["ana@work.example"], &[])).as_deref(), Some("hello@fieldnote.example"));
+        // From one of theirs to another: as the one it arrived at.
+        assert_eq!(first(&mail("hello@fieldnote.example", &["jordan@icloud.example"], &[])).as_deref(), Some("jordan@icloud.example"));
+    }
+    #[test]
+    fn a_tag_is_the_address_it_is_on_and_an_address_of_its_own_first() {
+        let own: Vec<String> = ["ana@x.example", "ana+shop@x.example"].map(str::to_owned).to_vec();
+        assert_eq!(owned_as(&own, "Ana+Shop@x.example").as_deref(), Some("ana+shop@x.example"));
+        assert_eq!(owned_as(&own, "ana+bank@x.example").as_deref(), Some("ana@x.example"));
+        assert_eq!(owned_as(&own, "+bank@x.example"), None);
+    }
+    #[test]
+    fn a_typed_address_is_bare_and_whole() {
+        for ok in ["a@b.example", "Ana+x@sub.b.example", "a@xn--b.example"] {
+            assert!(plain_address(ok), "{ok}");
+        }
+        for bad in ["", "a", "a@b", "@b.example", "a@.example", "a@b.example.", "<a@b.example>", "Ana <a@b.example>", "a@b.example,c@d.example", "a b@c.example", "a@b@c.example", "a@b.example\r\nBcc: c@d.example", "\"a\"@b.example"] {
+            assert!(!plain_address(bad), "{bad}");
+        }
     }
 }

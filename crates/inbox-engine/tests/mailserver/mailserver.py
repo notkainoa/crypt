@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import email
+import email.utils
 import ipaddress
 import json
 import os
@@ -720,6 +722,9 @@ class FaultConfig:
     smtp_reject: str | None = None
     # A recipient's address to the answer its mail gets: the others' goes through.
     smtp_reject_to: dict[str, str] = field(default_factory=dict)
+    # The addresses it lets a message be from; any other is refused as iCloud does, once the message
+    # itself is there. None: any.
+    smtp_own: list[str] | None = None
     # The connection is lost once in the middle of the next send: "before" the message is taken,
     # or "after" it is, with the answer never arriving.
     smtp_drop: str | None = None
@@ -2579,6 +2584,10 @@ class SmtpSession(ServerConnection):
             if drop == "before":
                 raise DropConnection()
             fault_reject = fault.smtp_reject or next((fault.smtp_reject_to[a.lower()] for a in self.rcpt_to if a.lower() in fault.smtp_reject_to), None)
+            if not fault_reject and fault.smtp_own is not None:
+                froms = {self.mail_from.lower(), *(a.lower() for _, a in email.utils.getaddresses([str(email.message_from_bytes(bytes(buf)).get("From", ""))]))}
+                if not froms <= {a.lower() for a in fault.smtp_own}:
+                    fault_reject = "550 5.7.0 From address is not one of your addresses"
             if fault_reject:
                 msg_line = fault_reject.rstrip("\r\n") + "\r\n"
                 self.mail_from = None

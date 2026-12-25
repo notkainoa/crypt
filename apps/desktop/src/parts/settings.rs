@@ -4666,10 +4666,7 @@ pub fn delete_dialog<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &mut Vec
 /// Signatures for each address the person writes from (shown on an account's detail page).
 pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer, only: Option<&str>) -> Option<El> {
     let i = theme::ink(k.dark);
-    let mut ids = crate::compose::identities(mail.directory());
-    if let Some(a) = only {
-        ids.retain(|(account, _, _)| account == a);
-    }
+    let mut ids = crate::compose::identities(mail.directory(), only);
     if ids.is_empty() {
         return None;
     }
@@ -4678,6 +4675,8 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
         .directory()
         .accounts
         .iter()
+        // On an account's page, its own default alone: another account's may be the same address.
+        .filter(|a| only.is_none_or(|x| x == a.info.id))
         .flat_map(|a| a.identities.iter().filter(|x| x.default).map(|x| x.address.to_lowercase()))
         .collect();
     let has_text = |addr: &str| settings.signatures.get(&addr.to_lowercase()).is_some_and(|s| !s.text.trim().is_empty());
@@ -4772,7 +4771,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                     false
                 }
             });
-        let mut item = col().key(format!("signature-item-{key}")).w_full().px(8.0).child(k.interactive(line));
+        let mut item = col().key(format!("signature-item-{key}")).w_full().px(12.0).child(k.interactive(line));
         if open {
             let (k1, k2, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone());
             let field = rune::text_input(edit, ty::ROW)
@@ -4829,6 +4828,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.set_default_from(&acc, &addr, tx)),
                 )
             });
+            let remove = mail.directory().account(&account).filter(|a| super::own_addresses::can_remove(a, &address)).map(|_| super::own_addresses::remove::<S>(k, &account, &address));
             item = item.child(
                 col()
                     .w_full()
@@ -4837,7 +4837,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                     .pb(10.0)
                     .gap(8.0)
                     .child(boxed)
-                    .child(row().w_full().gap(6.0).children(make).child(el().grow(1.0)).child(k.interactive(done))),
+                    .child(row().w_full().gap(6.0).children(make).children(remove).child(el().grow(1.0)).child(k.interactive(done))),
             );
         }
         out = out.child(item);
@@ -4863,7 +4863,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
         for (address, reason) in unverified.into_iter().chain(gone).filter(|(x, _)| !listed.contains(&x.to_lowercase())) {
             let why = crate::words::identity_unusable(reason);
             out = out.child(
-                col().key(format!("identity-unusable-{}", address.to_lowercase())).w_full().px(8.0).child(
+                col().key(format!("identity-unusable-{}", address.to_lowercase())).w_full().px(12.0).child(
                     col()
                         .w_full()
                         .min_h(48.0)

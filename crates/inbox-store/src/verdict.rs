@@ -257,7 +257,7 @@ impl Store {
             "SELECT e.a,e.id,e.conversation,coalesce(e.author,''),coalesce(e.endpoint,''),
        coalesce((SELECT h.subject FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id)),c.title),
        EXISTS(SELECT 1 FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.role='to' AND r.endpoint IS NOT NULL AND lower(r.endpoint) IN
-         (SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a)),
+         (SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a UNION SELECT lower(address) FROM account_address WHERE a=e.a AND confirmed)),
        coalesce((SELECT s.bits FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id)),0),
        coalesce((SELECT substr(p.readable,1,2000) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1),'')
      FROM arrival v JOIN entries e ON (e.a,e.id)=(v.a,v.entry) JOIN conversations c ON c.a=e.a AND c.id=e.conversation JOIN accounts ac ON ac.id=e.a
@@ -266,7 +266,7 @@ impl Store {
        AND EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
        AND NOT EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))
        AND NOT EXISTS(SELECT 1 FROM entries o WHERE o.a=e.a AND o.conversation=e.conversation AND o.endpoint IS NOT NULL AND lower(o.endpoint) IN
-         (SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a))
+         (SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a UNION SELECT lower(address) FROM account_address WHERE a=e.a AND confirmed))
        AND NOT EXISTS(SELECT 1 FROM correspondent x WHERE x.a=e.a AND x.address=lower(e.endpoint) AND x.written)
        AND EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL AND trim(p.readable)<>'')
      ORDER BY e.date_ms DESC,v.seq DESC LIMIT ?2",

@@ -544,7 +544,7 @@ fn credential_policy(c: &[&str]) -> inbox_engine::CredentialPolicy {
         | ["markup-count", ..]
         | ["images", ..]
         | ["account", "list" | "rename" | "identity", ..]
-        | ["mail", "draft-list" | "draft-rows" | "draft-show" | "outgoing-list" | "receipt" | "rights" | "summary" | "sent-counts" | "identities" | "snoozed" | "unreadable", ..]
+        | ["mail", "draft-list" | "draft-rows" | "draft-show" | "outgoing-list" | "receipt" | "rights" | "summary" | "sent-counts" | "identities" | "addresses" | "address-add" | "address-remove" | "default-from" | "snoozed" | "unreadable", ..]
         | ["op", "show", ..]
         | ["label", "impact", ..]
         | ["repair-dismiss", ..] => None,

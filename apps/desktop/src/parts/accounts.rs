@@ -98,6 +98,26 @@ pub fn quiet<S: Host>(k: &Kit, key: &str, label: &str, press: impl Fn(&mut S, &m
     k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| press(s, tx))
 }
 
+/// As [`quiet`], for what a page is asking for.
+pub fn strong<S: Host>(k: &Kit, key: &str, label: &str, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label.to_owned()).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+        .craft_key(k.dark);
+    k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| press(s, tx))
+}
+
 /// The one button beside what is wrong with an account, where that is said outside Settings.
 pub fn put_right<S: Host>(k: &Kit, act: crate::mail::UndoRef) -> Option<El> {
     let (label, action) = match act {
@@ -413,7 +433,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
 }
 
 /// An account's own page in Settings: its mark, name (pressed, renamed in place) and address, how
-/// it stands, what it signs in with, its folders, the addresses it sends from, then Check for new
+/// it stands, what it signs in with, the addresses it sends from, its folders, then Check for new
 /// mail and Remove (which grows into its confirm in place). None once the account has gone.
 pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &crate::compose::Composer, id: &str) -> Option<El> {
     let i = theme::ink(k.dark);
@@ -534,11 +554,12 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
     if choose_client(a, accounts) {
         body = body.child(button::<S>(k, "choose-client", "Choose another client", false, false, !accounts.form.busy(), Action::ChooseClientFor(a.info.name.clone())));
     }
+    body = body.children(super::settings::signatures::<S>(k, mail, composer, Some(&id)));
+    body = body.children(super::own_addresses::more::<S>(k, accounts, a));
     // Its folders, where the server leaves them to be named.
     if let Some(rows) = folder_rows::<S>(k, mail, &id) {
         body = body.child(super::settings::heading(k, "folders-heading", "Folders")).child(rows);
     }
-    body = body.children(super::settings::signatures::<S>(k, mail, composer, Some(&id)));
     // Check for new mail and Remove; Remove grows into what it removes, Cancel and Remove.
     let actions = if held {
         None

@@ -737,17 +737,39 @@ impl Store {
             }
             return Ok(list);
         }
-        Ok(primary
-            .into_iter()
-            .map(|address| s::SendAs {
-                address,
-                name: name.clone(),
-                default: true,
-                verified: true,
-                signature_html: String::new(),
-                signature: String::new(),
-            })
-            .collect())
+        let mut list: Vec<s::SendAs> = vec![];
+        let mut add = |address: String, name: String, default: bool, verified: bool| {
+            if !list.iter().any(|i| i.address.eq_ignore_ascii_case(&address)) {
+                list.push(s::SendAs { address, name, default, verified, signature_html: String::new(), signature: String::new() });
+            }
+        };
+        if let Some(address) = primary {
+            add(address, name.clone(), false, true);
+        }
+        // An IMAP account's others are the person's word (addresses.rs), here or on the computer
+        // that fetches the account.
+        let others: Vec<(String, String, bool, bool)> = match Self::unsigned_catalog(&self.db, a)? {
+            Some(c) => c.send_as.into_iter().map(|v| (v.address, v.name, v.preferred, v.verified)).collect(),
+            None => {
+                let held = self.confirmed_addresses(a)?;
+                let goes = held.is_empty() || !self.rewrites_from(a)?;
+                held.into_iter().map(|(v, n)| (v, n, false, goes)).collect()
+            }
+        };
+        for (address, own, preferred, verified) in others {
+            add(address, if own.trim().is_empty() { name.clone() } else { own }, preferred, verified);
+        }
+        // The default chosen here, else the fetching computer's, else the account's first address.
+        let mine = self.default_from(a)?;
+        let at = mine
+            .and_then(|m| list.iter().position(|i| i.verified && i.address.eq_ignore_ascii_case(&m)))
+            .or_else(|| list.iter().position(|i| i.default && i.verified))
+            .unwrap_or(0);
+        for (n, i) in list.iter_mut().enumerate() {
+            i.default = n == at;
+        }
+        list.sort_by_key(|i| !i.default);
+        Ok(list)
     }
     /// Round 12: the address new mail from this account starts from, chosen in Inbox (None:
     /// Gmail's own default, or the account's address).
@@ -787,16 +809,16 @@ impl Store {
                 .iter()
                 .find_map(|v| {
                     // By address: a recipient reads "Name <address>" as often as it's bare.
-                    let v = inbox_mail::email_of(v)?;
-                    list.iter()
-                        .find(|i| i.verified && i.address.eq_ignore_ascii_case(&v))
+                    let own: Vec<String> = list.iter().filter(|i| i.verified).map(|i| i.address.clone()).collect();
+                    let v = inbox_mail::owned_as(&own, &inbox_mail::email_of(v)?)?;
+                    list.iter().find(|i| i.address.eq_ignore_ascii_case(&v))
                 })
                 .or_else(|| list.iter().find(|i| i.default))
         };
         let mut id = chosen
             .filter(|i| i.verified)
             .cloned()
-            .ok_or(if want.is_some_and(|w| self.identity_gone(a, w).unwrap_or(false)) { Error::Invalid("from gone") } else { Error::Invalid("from not verified") })?;
+            .ok_or(if want.is_some() && self.imap_host(a)?.is_some() { Error::Invalid("from not confirmed") } else if want.is_some_and(|w| self.identity_gone(a, w).unwrap_or(false)) { Error::Invalid("from gone") } else { Error::Invalid("from not verified") })?;
         if id.name.is_empty() {
             let (name, primary) = self.identity(a)?;
             id.name = if primary.eq_ignore_ascii_case(&id.address) {

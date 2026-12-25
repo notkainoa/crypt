@@ -39,6 +39,8 @@ Commands (every answer has "ok"):
                                     and of the messages made here, those "lost" (no other device
                                     deleted them) and "doubled"
   {"do":"smtp", "reject":line|null} what SMTP answers to every message ("451 4.3.0 Try later")
+  {"do":"smtp", "own":[address]}    any other From is refused in iCloud's words
+  {"do":"smtp", "sends_as":address}  every message is taken, and its copy in Sent is from that address
   {"do":"smtp", "file_as":address}  the next message is taken, filed in Sent from that address,
                                     and the connection goes before the answer
   {"do":"smtp", "new_id":true, "late":bool}  the next message is taken, its copy in Sent gets a
@@ -115,6 +117,8 @@ class Chaos:
         self.list_extra: list[str] = []
         # The next message SMTP takes: filed in Sent under this sender, its answer lost.
         self.file_as: str | None = None
+        # Every one: from this address, as Gmail does with a From it doesn't know.
+        self.sends_as: str | None = None
         # The next one: filed under a Message-ID of the server's own, at once or when told ("late").
         self.new_id = ""
         self.late: list[tuple[str, bytes]] = []
@@ -181,6 +185,10 @@ class Chaos:
             if self.file_as and data.startswith(b"250 2.0.0 OK queued"):
                 self._file(conn.server.store)
                 return False
+            if self.sends_as and data.startswith(b"250 2.0.0 OK queued"):
+                self.file_as = self.sends_as
+                self._file(conn.server.store)
+                return None
             if self.new_id and data.startswith(b"250 2.0.0 OK queued"):
                 self._renamed(conn.server.store)
                 return False
@@ -207,7 +215,7 @@ class Chaos:
         to = sent["delivered_to"][0]
         raw = store.ensure_user(to).folders["INBOX"].messages[-1].raw_bytes(to)
         raw = re.sub(rb"(?im)^From:.*(\r?\n[ \t].*)*", f"From: {self.file_as}".encode(), raw, count=1)
-        store.add_message(sent["from"].strip("<>"), "Sent", raw, flags=["\\Seen"])
+        store.add_message(self.sends_as or sent["from"].strip("<>"), "Sent", raw, flags=["\\Seen"])
         self.file_as = None
         self.made["filed as another"] += 1
 
@@ -397,7 +405,9 @@ class Driver:
             }
         elif what == "smtp":
             self.server.fault.smtp_reject = c.get("reject")
+            self.server.fault.smtp_own = c.get("own")
             self.chaos.file_as = c.get("file_as")
+            self.chaos.sends_as = c.get("sends_as")
             self.chaos.new_id = "twice" if c.get("twice") else "" if not c.get("new_id") else "late" if c.get("late") else "now"
         elif what == "deny":
             self.chaos.deny = c.get("asked")

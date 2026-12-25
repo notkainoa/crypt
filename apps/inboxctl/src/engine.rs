@@ -370,7 +370,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             | "attach" | "attach-part" | "detach" | "cancel-send" | "send-watch" | "send-follow"
             | "draft-flush" | "draft-resolve" | "draft-follow" | "draft-type" | "draft-rows"
             | "send-later" | "reschedule" | "later-now" | "snooze" | "unsnooze" | "snoozed"
-            | "unreadable" | "unreadable-retry" | "look-up" | "send-anyway" | "invitation" | "invitation-answer" | "default-from" | "step-check" | "sign-in-clients" | "search-server" | "discard-send",
+            | "unreadable" | "unreadable-retry" | "look-up" | "send-anyway" | "invitation" | "invitation-answer" | "default-from" | "addresses" | "address-add" | "address-remove" | "step-check" | "sign-in-clients" | "search-server" | "discard-send",
             ..,
         ] => sending::dispatch(cl, &c[1..])?,
         ["mail", "star-check", account, message] => google::star_check(cl, account, message)?,

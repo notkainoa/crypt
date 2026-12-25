@@ -231,6 +231,14 @@ fn classify(e: lettre::transport::smtp::Error) -> Error {
     }
 }
 
+/// Whether a refusal is about the address the mail is from, not about who it goes to.
+fn sender_refused(code: u16, enhanced: &str, lower: &str) -> bool {
+    enhanced.starts_with("5.1.7")
+        || enhanced.starts_with("5.1.8")
+        || lower.contains("sender") && matches!(code, 550 | 553)
+        // iCloud, of an address that isn't set up there: "5.7.0 From address is not one of your addresses".
+        || lower.contains("from address") && matches!(code, 550 | 553 | 554)
+}
 fn submission_error(e: lettre::transport::smtp::Error) -> Error {
     use inbox_source::SendFailure as F;
     use std::error::Error as _;
@@ -256,10 +264,7 @@ fn submission_error(e: lettre::transport::smtp::Error) -> Error {
         F::SignInNeeded
     } else if code == 552 || matches!(enhanced, "5.2.3" | "5.3.4") {
         F::MessageTooLarge
-    } else if enhanced.starts_with("5.1.7")
-        || enhanced.starts_with("5.1.8")
-        || lower.contains("sender") && matches!(code, 550 | 553)
-    {
+    } else if sender_refused(code, enhanced, &lower) {
         F::SenderNotAllowed
     } else if enhanced.starts_with("5.1.")
         || matches!(code, 551 | 553)
@@ -279,4 +284,19 @@ fn submission_error(e: lettre::transport::smtp::Error) -> Error {
         F::server(Some(code), &text)
     };
     Error::SendRejected(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sender_refused;
+
+    #[test]
+    fn a_refused_from_is_told_from_a_refused_recipient() {
+        let said = |code: u16, text: &str| sender_refused(code, text.split_whitespace().next().unwrap_or(""), &text.to_ascii_lowercase());
+        // iCloud's words, once the message itself is there.
+        assert!(said(550, "5.7.0 From address is not one of your addresses"));
+        assert!(said(553, "5.7.1 Sender address rejected: not owned by user"));
+        assert!(!said(550, "5.1.1 No such user here"));
+        assert!(!said(450, "4.7.1 From address is being looked at"));
+    }
 }

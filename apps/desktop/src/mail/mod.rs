@@ -5127,6 +5127,11 @@ impl Mail {
         self.dir.show_one();
         self.revs.dir += 1;
     }
+    /// A headless scene's (`Dir::show_addresses`).
+    pub fn show_addresses(&mut self, all: Vec<String>) {
+        self.dir.show_addresses(all);
+        self.revs.dir += 1;
+    }
     /// A headless scene's (`Dir::show_offline`).
     pub fn show_offline(&mut self, synced_ms: i64) {
         self.dir.show_offline(synced_ms);

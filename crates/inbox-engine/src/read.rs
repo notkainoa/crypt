@@ -325,6 +325,10 @@ pub(super) fn run(
                         query,
                         limit,
                     } => Answer::People(st.people(account.as_deref(), &query, limit)?),
+                    Command::SuggestedAddresses { account } => {
+                        let a = st.find_account(&account)?.ok_or(Fault::Invalid)?;
+                        Answer::SuggestedAddresses(st.suggested_addresses(&a)?)
+                    }
                     Command::Directory => {
                         let page = directory(st, rev, &meta)?;
                         *meta.last_directory.lock().unwrap_or_else(|p| p.into_inner()) = Some(page.clone());

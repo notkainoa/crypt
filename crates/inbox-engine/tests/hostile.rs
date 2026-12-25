@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use inbox_api::{AccountInput, Answer, BackfillState, Command, ComposeMode, DraftFields, Event, Fault, ImapInput, Key, MailAction, NetworkPath, SmtpServer, SyncState, Tls, Trouble};
+use inbox_api::{AccountInput, Answer, BackfillState, Command, ComposeMode, DraftFields, Event, Fault, ImapInput, Key, LocalClock, MailAction, NetworkPath, SmtpServer, SyncState, Tls, Trouble};
 use inbox_engine::{Engine, Options};
 use inbox_source as s;
 use inbox_store::Store;
@@ -2316,4 +2316,211 @@ fn a_reply_nobody_has_seen_is_never_taken_along() {
     taken(&mut app, &|revision| Command::SubmitMail { key: keys[0].clone(), scope: "@inboxes".into(), revision, action: MailAction::Archive, seen: vec![seen[0].clone()] });
     app.in_step(&mut server, Duration::from_secs(30), "done");
     assert_eq!(server.has("INBOX", &ids(&["reply@shop.example"])), 0);
+}
+
+/// An account with other addresses of the person's in its mailbox (iCloud: aliases, their own
+/// domain). They're suggested from its mail, nothing goes from one before it's confirmed, a reply
+/// goes from the address the mail came to, and one the server refuses is said and stays a draft.
+#[test]
+fn mail_to_another_address_of_theirs_is_answered_from_it() {
+    let folder = Folder::new("addresses");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let (mine, not_set_up) = ("bea@fieldnote.example", "hello@fieldnote.example");
+    server.ask(json!({"do": "smtp", "own": [USER, mine]}));
+    let mut put = |into: &str, id: &str, from: &str, to: &str, cc: &str| {
+        let raw = format!("From: {from}\r\nTo: {to}\r\n{cc}Subject: About {id}\r\nDate: {{now}}\r\nMessage-ID: <{id}@mail.test>\r\n\r\nCould you send me the plan?\r\n");
+        server.ask(json!({"do": "put", "user": USER, "in": into, "raw": raw}));
+    };
+    put("Sent", "before", &format!("Bea Moss <{mine}>"), "ana@work.example", "");
+    put("INBOX", "ask", "Cid <cid@mail.test>", mine, &format!("Cc: Dov <dov@mail.test>, {USER}\r\n"));
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    let account = app.account.clone();
+    let suggested = |app: &mut App| match app.ask(Command::SuggestedAddresses { account: app.account.clone() }) {
+        Ok(Answer::SuggestedAddresses(v)) => v.into_iter().map(|s| (s.address, s.name)).collect::<Vec<_>>(),
+        other => panic!("suggestions: {other:?}"),
+    };
+    assert_eq!(suggested(&mut app), [(mine.to_owned(), "Bea Moss".to_owned())]);
+
+    let entry = app.store().find_by_subject(&account, "About ask").expect("read").first().expect("the mail").0.clone();
+    let mut reply = |app: &mut App, from: Option<&str>| {
+        app.ask(Command::BeginDraft { from: from.map(str::to_owned), account: account.clone(), mode: ComposeMode::ReplyAll, parent: Some(entry.clone()), id: None, went: false })
+    };
+    // Before: from the first address alone, and never from one only suggested.
+    assert!(reply(&mut app, Some(mine)).is_err(), "sent from an address nobody confirmed");
+    let Ok(Answer::Draft(d)) = reply(&mut app, None) else { panic!("no reply") };
+    assert_eq!(d.from.as_deref(), Some(USER));
+    assert!(d.fields.to.iter().any(|t| t.contains(mine)), "the fault this is for: they'd write to themselves");
+
+    let own = |address: &str, name: Option<&str>| inbox_api::mail::OwnAddress { address: address.into(), name: name.map(str::to_owned) };
+    // All or none, and only whole, bare ones.
+    let marked = vec![own(mine, None), own("<hello@fieldnote.example>", None)];
+    assert!(app.ask(Command::ChangeAddresses { account: account.clone(), confirm: marked, drop: vec![] }).is_err());
+    assert_eq!(suggested(&mut app).len(), 1);
+    app.ask(Command::ChangeAddresses { account: account.clone(), confirm: vec![own(mine, Some("Bea Moss")), own(not_set_up, None)], drop: vec![] }).expect("confirmed");
+    assert!(suggested(&mut app).is_empty());
+    let Ok(Answer::Directory(dir)) = app.ask(Command::Directory) else { panic!("no directory") };
+    let listed: Vec<&str> = dir.accounts[0].identities.iter().map(|i| i.address.as_str()).collect();
+    assert_eq!(listed, [USER, mine, not_set_up], "what From lists, here and on the phone");
+
+    let Ok(Answer::Draft(d)) = reply(&mut app, None) else { panic!("no reply") };
+    assert_eq!(d.from.as_deref(), Some(mine), "from the address it came to");
+    let everyone: Vec<&String> = d.fields.to.iter().chain(&d.fields.cc).collect();
+    assert!(everyone.iter().all(|t| !t.contains(mine) && !t.contains(USER)) && everyone.len() == 2, "Cid and Dov: {everyone:?}");
+    let refused = match reply(&mut app, Some(not_set_up)) {
+        Ok(Answer::Draft(d)) => d,
+        other => panic!("no reply: {other:?}"),
+    };
+    let ops: Vec<i64> = [&d, &refused]
+        .into_iter()
+        .map(|d| match app.ask(Command::SendDraft { id: d.id.clone(), revision: d.revision }) {
+            Ok(Answer::Submission(o)) => o.id,
+            other => panic!("not sent: {other:?}"),
+        })
+        .collect();
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.sending(ops[0]).0 != "accepted" || app.sending(ops[1]).0 != "rejected" {
+        assert!(Instant::now() < until, "{:?} {:?}", app.sending(ops[0]), app.sending(ops[1]));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sent = server.ask(json!({"do": "sent"}))["sent"].clone();
+    assert_eq!(sent.as_array().expect("sent").iter().map(|s| s["from"].as_str().expect("from")).collect::<Vec<_>>(), [mine], "one message, from it, and nothing from another in the refused one's place");
+    let Ok(Answer::Submission(o)) = app.ask(Command::Outgoing(ops[1])) else { panic!("no outcome") };
+    assert!(matches!(o.failure, Some(inbox_source::SendFailure::SenderNotAllowed)), "{:?}", o.failure);
+    let Ok(Answer::Draft(kept)) = app.ask(Command::GetDraft(refused.id)) else { panic!("the draft is gone") };
+    assert_eq!(kept.from.as_deref(), Some(not_set_up), "kept as it was written");
+
+    // It lasts, and one taken off again is neither in From nor suggested.
+    app.restart();
+    app.ask(Command::ChangeAddresses { account: account.clone(), confirm: vec![], drop: vec![mine.into()] }).expect("dropped");
+    assert!(suggested(&mut app).is_empty());
+    assert!(reply(&mut app, Some(mine)).is_err());
+}
+
+const ALIAS: &str = "bea@fieldnote.example";
+fn put(server: &mut Server, into: &str, id: &str, from: &str, to: &str) {
+    let raw = format!("From: {from}\r\nTo: {to}\r\nSubject: About {id}\r\nDate: {{now}}\r\nMessage-ID: <{id}@mail.test>\r\n\r\nCould you send me the plan?\r\n");
+    server.ask(json!({"do": "put", "user": USER, "in": into, "raw": raw}));
+}
+impl App {
+    fn addresses(&mut self, confirm: &[&str], drop: &[&str]) {
+        let confirm = confirm.iter().map(|a| inbox_api::mail::OwnAddress { address: (*a).into(), name: None }).collect();
+        self.ask(Command::ChangeAddresses { account: self.account.clone(), confirm, drop: drop.iter().map(|a| (*a).into()).collect() }).expect("changed");
+    }
+    fn entry(&self, subject: &str) -> String {
+        self.store().find_by_subject(&self.account, subject).expect("read").first().expect("the mail").0.clone()
+    }
+    /// A new message from this address, saved.
+    fn written(&mut self, from: &str, subject: &str) -> inbox_api::Draft {
+        let begin = Command::BeginDraft { from: Some(from.into()), account: self.account.clone(), mode: ComposeMode::New, parent: None, id: None, went: false };
+        let Ok(Answer::Draft(d)) = self.ask(begin) else { panic!("no draft") };
+        let fields = DraftFields { to: vec!["cid@mail.test".into()], cc: vec![], bcc: vec![], subject: subject.into(), body: "Hello".into() };
+        match self.ask(Command::SaveDraft { from: None, id: d.id, revision: d.revision, fields }) {
+            Ok(Answer::Draft(d)) => d,
+            other => panic!("not saved: {other:?}"),
+        }
+    }
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !done(self) {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A message on its way (in its undo time, or scheduled) from an address that is taken off the account
+/// meanwhile isn't sent, from that one or another: it's a draft again, as it was written.
+#[test]
+fn what_waits_from_an_address_taken_off_is_not_sent() {
+    let folder = Folder::new("takenoff");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.addresses(&[ALIAS], &[]);
+    let (held, later) = (app.written(ALIAS, "Held"), app.written(ALIAS, "Later"));
+    let Ok(Answer::Submission(a)) = app.ask(Command::SendDraft { id: held.id.clone(), revision: held.revision }) else { panic!("not sent") };
+    let at_ms = LocalClock::now().now_ms + 11_000;
+    let Ok(Answer::Submission(b)) = app.ask(Command::SendLater { id: later.id.clone(), revision: later.revision, at_ms }) else { panic!("not scheduled") };
+    app.addresses(&[], &[ALIAS]);
+    app.until("both turned down", |app| [a.id, b.id].iter().all(|op| app.sending(*op).0 == "rejected"));
+    assert_eq!(server.ask(json!({"do": "sent"}))["sent"], json!([]));
+    for (op, d) in [(a.id, held), (b.id, later)] {
+        let Ok(Answer::Submission(o)) = app.ask(Command::Outgoing(op)) else { panic!("no outcome") };
+        assert!(matches!(o.failure, Some(inbox_source::SendFailure::SenderNotAllowed)), "{:?}", o.failure);
+        let Ok(Answer::Draft(kept)) = app.ask(Command::GetDraft(d.id)) else { panic!("the draft is gone") };
+        assert_eq!((kept.from.as_deref(), kept.fields.subject), (Some(ALIAS), d.fields.subject));
+    }
+}
+
+/// A server that takes a From it doesn't know and sends from another says nothing: its copy in Sent
+/// does, and then so does the app.
+#[test]
+fn a_from_the_server_puts_another_in_place_of_is_said() {
+    let folder = Folder::new("rewritten");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.addresses(&[ALIAS], &[]);
+    let fact = |app: &mut App| {
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        d.accounts[0].identity_facts.iter().filter(|f| f.passed.is_some()).map(|f| (f.address.clone(), f.passed, f.why.clone())).collect::<Vec<_>>()
+    };
+    let send = |app: &mut App, from: &str, subject: &str| {
+        let d = app.written(from, subject);
+        let Ok(Answer::Submission(o)) = app.ask(Command::SendDraft { id: d.id, revision: d.revision }) else { panic!("not sent") };
+        app.until("it goes", |app| app.sending(o.id).0 == "accepted");
+    };
+    server.ask(json!({"do": "smtp", "sends_as": USER}));
+    send(&mut app, ALIAS, "As another");
+    app.until("said of the address", |app| fact(app) == [(ALIAS.to_owned(), Some(false), Some("rewritten".to_owned()))]);
+    // It isn't sent twice over it.
+    assert_eq!(server.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").len(), 1);
+    // The address is set up there: the next message goes out as it says, and the warning goes.
+    server.ask(json!({"do": "smtp"}));
+    send(&mut app, ALIAS, "As itself");
+    app.until("taken back", |app| fact(app) == [(ALIAS.to_owned(), Some(true), None)]);
+}
+
+/// What they sent from another address is answered from it, and a draft another program wrote from an
+/// address that isn't confirmed here keeps it: it doesn't go, and doesn't go from another.
+#[test]
+fn a_draft_and_an_own_mail_keep_the_address_they_are_from() {
+    let folder = Folder::new("keptfrom");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    put(&mut server, "Sent", "went", &format!("Bea <{ALIAS}>"), "Cid <cid@mail.test>");
+    put(&mut server, "Drafts", "begun", "Bea <old@elsewhere.example>", "Cid <cid@mail.test>");
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    app.addresses(&[ALIAS], &[]);
+    let account = app.account.clone();
+    let (went, begun) = (app.entry("About went"), app.entry("About begun"));
+    let key = Key::new(&account, &app.store().conversation_for(&account, &went).expect("read").expect("conversation"));
+    app.ask(Command::Hydrate { key, message: went.clone() }).expect("read whole");
+    let Ok(Answer::Draft(d)) = app.ask(Command::BeginDraft { from: None, account: account.clone(), mode: ComposeMode::Reply, parent: Some(went), id: None, went: false }) else { panic!("no reply") };
+    assert_eq!((d.from.as_deref(), d.fields.to.len()), (Some(ALIAS), 1));
+
+    let mut d = None;
+    app.until("the draft opens", |app| {
+        let key = Key::new(&account, &app.store().conversation_for(&account, &begun).expect("read").expect("conversation"));
+        let _read = app.ask(Command::Hydrate { key, message: begun.clone() });
+        d = match app.ask(Command::ContinueDraft { account: account.clone(), entry: begun.clone() }) {
+            Ok(Answer::Draft(d)) => Some(d),
+            _ => None,
+        };
+        d.is_some()
+    });
+    let d = d.expect("the draft");
+    let old = "old@elsewhere.example";
+    assert_eq!(d.from.as_deref(), Some(old));
+    // Written on, with its From given as the app gives it, it stays; sent, it is refused with why.
+    let mut fields = d.fields.clone();
+    fields.body = "And more".into();
+    let Ok(Answer::Draft(d)) = app.ask(Command::SaveDraft { from: Some(old.into()), id: d.id, revision: d.revision, fields }) else { panic!("not saved") };
+    assert_eq!(d.from.as_deref(), Some(old));
+    let refused = app.ask(Command::SendDraft { id: d.id, revision: d.revision });
+    assert!(matches!(refused, Err(Fault::Provider(p)) if p.reason == "fromNotConfirmed"), "{refused:?}");
+    assert_eq!(server.ask(json!({"do": "sent"}))["sent"], json!([]));
 }
