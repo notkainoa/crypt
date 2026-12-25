@@ -70,6 +70,8 @@ pub fn head(mail: &Mail, m: &ReaderMessage) -> String {
 pub fn plain_body(m: &ReaderMessage) -> String {
     let h = &m.header;
     match (&m.text, &h.text) {
+        // A long one's start is all the reader holds: the page says where it stopped.
+        (_, Some(t)) if crate::compose::cut_here(m) => format!("<div class=\"text\">{}</div><p class=\"note\">The rest of this message is too long to print here.</p>", esc(t.trim_end())),
         (_, Some(t)) => format!("<div class=\"text\">{}</div>", esc(t.trim_end())),
         (TextState::NoText, None) if h.preview.trim().is_empty() => "<p class=\"note\">This message has no text.</p>".to_owned(),
         _ => format!("<div class=\"text\">{}</div><p class=\"note\">Only the start of this message could be downloaded.</p>", esc(h.preview.trim_end())),

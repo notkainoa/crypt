@@ -72,6 +72,9 @@ pub enum Answer {
     /// Round 13: SignInClients's answer: Google's clients, then Microsoft's registrations.
     SignInClients(Vec<SignInClient>),
     Summaries(Vec<Summary>),
+    /// FoundAmong's answer; None when a message of one of them isn't in the search index yet, so that
+    /// it can't be told.
+    FoundAmong(Option<Vec<Key>>),
     ConversationTriage(Vec<ConversationTriage>),
     /// (year, month 1-12, conversations), newest first.
     MonthCounts(Vec<(i32, u8, usize)>),
@@ -205,6 +208,8 @@ pub enum Answer {
     FilePage(crate::FilePage),
     /// Cleanup's groups, the most conversations first.
     SenderGroups(Vec<SenderGroup>),
+    /// What the person reads of each newsletter.
+    NewsletterReading(Vec<crate::NewsletterReading>),
     /// The screener: on or off, and the senders it holds, newest first.
     Screened {
         on: bool,
@@ -226,6 +231,11 @@ pub enum Answer {
     TriageRun(crate::triage::TriageRunOutcome),
     /// Aplos: learned and user-saved sender routing rules (TriageListRules).
     TriageRules(Vec<crate::triage::TriageSenderRuleView>),
+    /// Aplos: mail was filed by hand (TriageFile).
+    TriageFiled(crate::triage::TriageFiled),
+    /// Aplos: a filing was taken back (TriageTakeBack), but for these conversations, moved again
+    /// since.
+    TriageTakenBack { left: Vec<Key> },
     /// Aplos: a chat turn began; its events follow.
     AiChatStarted(crate::triage::AiChatStarted),
     /// Aplos: kept chats, newest first.
@@ -347,6 +357,8 @@ pub enum WriteProblem {
     Limit,
     /// It answered with nothing to use.
     Empty,
+    /// The person switched the AI off for this account (Settings › AI): nothing was sent.
+    AccountOff,
 }
 /// Short replies OpenCode offers for a conversation's newest message (SuggestReplies): none when
 /// it doesn't plainly ask the person something, or OpenCode is off or unsure.

@@ -107,6 +107,14 @@ pub struct PreExtracted {
     pub dates: Vec<String>,
     /// Parsed deadline epoch ms if explicit due wording appears with a date.
     pub due_date_ms: Option<i64>,
+    /// The words of this mail alone, without the older ones quoted under them (all of a forward).
+    pub own_text: String,
+    /// The card says nothing over this mail on purpose (`glance::hush`), so no amount is said of it
+    /// anywhere, or no date either.
+    pub hush: crate::ai::glance::Hush,
+    /// A deadline it only says by the clock or the day ("by 5 PM", "by Friday"), as that date's UTC
+    /// midnight, where it has no `due_date_ms`. For showing: it doesn't count towards the pick.
+    pub near_due_ms: Option<i64>,
     /// True when `due_date_ms` is a civil date-only deadline (stored at UTC midnight).
     pub due_date_only: bool,
     /// Verbatim OTP / verification code when sign-in intent is present.
@@ -186,7 +194,11 @@ pub fn preextract(input: &PreExtractInput<'_>) -> PreExtracted {
     let combined = format!("{}\n{}", input.subject, visible_text);
     let amounts = extract_amounts(&combined);
     let dates = extract_dates(&combined);
-    let due_date_ms = extract_due_date_ms(&combined, input.message_date_ms);
+    // Not in the older mail quoted under a reply: that was asked then, and counted from another day.
+    let forwarded = ["fwd:", "fw:"].iter().any(|p| input.subject.trim_start().to_ascii_lowercase().starts_with(p));
+    let own_text = if forwarded || own_text.trim().is_empty() { visible_text.clone() } else { own_text };
+    let due_date_ms = extract_due_date_ms(&format!("{}\n{own_text}", input.subject), input.message_date_ms);
+    let near_due_ms = if due_date_ms.is_none() { near_deadline_ms(&format!("{}\n{own_text}", input.subject), input.message_date_ms) } else { None };
     let otp_code = extract_otp(input.subject, &visible_text);
     let tracking = extract_tracking(&combined);
     let flight_refs = extract_flights(&combined);
@@ -235,6 +247,9 @@ pub fn preextract(input: &PreExtractInput<'_>) -> PreExtracted {
         dates,
         due_date_only: due_date_ms.is_some(),
         due_date_ms,
+        near_due_ms,
+        own_text,
+        hush: crate::ai::glance::Hush::default(),
         otp_code,
         tracking,
         flight_refs,
@@ -329,20 +344,13 @@ fn normalize_whitespace(s: &str) -> String {
 
 fn strip_quoted_and_sig(text: &str) -> String {
     let mut out = String::new();
-    for line in text.lines() {
+    for line in crate::ai::glance::before_quote(text).lines() {
         let trimmed = line.trim();
         if trimmed == "--" || trimmed == "—" {
             break;
         }
         if trimmed.starts_with('>') {
             continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if (lower.starts_with("on ") && lower.ends_with("wrote:"))
-            || lower.starts_with("---------- forwarded message")
-            || lower.starts_with("-----original message-----")
-        {
-            break;
         }
         if !out.is_empty() {
             out.push('\n');
@@ -551,7 +559,7 @@ fn tag_is_hidden(attr_str: &str) -> bool {
     false
 }
 
-fn style_is_hidden(style: &str) -> bool {
+pub(crate) fn style_is_hidden(style: &str) -> bool {
     let mut color: Option<String> = None;
     let mut bg: Option<String> = None;
     let mut overflow_hidden = false;
@@ -653,7 +661,7 @@ fn normalize_css_color(v: &str) -> Option<String> {
     }
 }
 
-fn has_attr_name(attr_str: &str, target: &str) -> bool {
+pub(crate) fn has_attr_name(attr_str: &str, target: &str) -> bool {
     let mut rest = attr_str;
     while !rest.is_empty() {
         rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
@@ -675,7 +683,7 @@ fn has_attr_name(attr_str: &str, target: &str) -> bool {
     false
 }
 
-fn extract_attr(attr_str: &str, target: &str) -> Option<String> {
+pub(crate) fn extract_attr(attr_str: &str, target: &str) -> Option<String> {
     let mut rest = attr_str;
     while !rest.is_empty() {
         rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
@@ -718,7 +726,7 @@ fn skip_attr_value(s: &str) -> &str {
     read_attr_value(s).1
 }
 
-fn decode_entities(raw: &str) -> String {
+pub(crate) fn decode_entities(raw: &str) -> String {
     if !raw.contains('&') {
         return raw.to_owned();
     }
@@ -727,7 +735,8 @@ fn decode_entities(raw: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let end = rest.find(';').filter(|&e| e <= 10);
+        // (Only as far as a name goes: a mail of nothing but "&" took minutes.)
+        let end = rest.bytes().take(16).position(|b| b == b';');
         let decoded = end.and_then(|e| decode_entity_name(&rest[1..e]));
         match (end, decoded) {
             (Some(e), Some(c)) => {
@@ -747,6 +756,12 @@ fn decode_entities(raw: &str) -> String {
 fn decode_entity_name(name: &str) -> Option<char> {
     Some(match name {
         "nbsp" => ' ',
+        // Nothing to see: a word goes on past them ("gi&shy;ft card").
+        "shy" => '\u{ad}',
+        "zwnj" => '\u{200c}',
+        "zwj" => '\u{200d}',
+        "ZeroWidthSpace" => '\u{200b}',
+        "NoBreak" => '\u{2060}',
         "amp" => '&',
         "lt" => '<',
         "gt" => '>',
@@ -962,8 +977,68 @@ fn classify_link_hint(url: &str, registrable: &str, label: &str) -> LinkHint {
 // Zero-Regex O(n) Entity Scanners
 // =================================================================================================
 
-/// Extract verbatim currency amounts (`$1,234.56`, `€49.00`, `£12.50`, `USD 420.00`).
+/// Extract verbatim currency amounts, the sign first (`$1,234.56`, `€49.00`) or, when there are
+/// none, the currency last as much of the world writes it (`120,00 EUR`, `49,90 €`, `4,850円`).
 pub fn extract_amounts(text: &str) -> Vec<String> {
+    let first = amounts_sign_first(text);
+    if first.is_empty() { amounts_currency_last(text) } else { first }
+}
+
+fn amounts_currency_last(text: &str) -> Vec<String> {
+    const AFTER: &[&str] = &["EUR", "USD", "GBP", "CHF", "€", "£", "円", "元", "원", "zł", "kr"];
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(|c: char| c.is_ascii_digit()) {
+        let start = from + at;
+        let len = text[start..].find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | ','))).unwrap_or(text.len() - start);
+        let number = text[start..start + len].trim_end_matches(['.', ',']);
+        let end = start + number.len();
+        let rest = &text[end..];
+        let gap = if rest.starts_with([' ', '\u{a0}', '\u{202f}']) { rest.chars().next().map_or(0, char::len_utf8) } else { 0 };
+        // "3 kreditkort" is not three crowns, nor "A120 EUR" an amount. Before a number in Chinese or
+        // Japanese there is no space.
+        let own_word = !text[..start].ends_with(|c: char| c.is_alphanumeric() && (c as u32) < 0x2E80);
+        // "1 250,00 €": spaces group thousands in much of Europe.
+        let start = thousands_from(text, start, number);
+        if own_word
+            && let Some(cur) = AFTER.iter().find(|c| {
+                let after = rest[gap..].get(..c.len()).filter(|x| x.eq_ignore_ascii_case(c)).map(|_| &rest[gap + c.len()..]);
+                after.is_some_and(|r| match **c {
+                    "元" => !r.starts_with('旦'),
+                    "원" => number.len() >= 3,
+                    "円" | "€" | "£" => true,
+                    _ => !r.starts_with(|n: char| n.is_alphanumeric()),
+                })
+            })
+        {
+            let token = text[start..end + gap + cur.len()].to_owned();
+            if !out.contains(&token) {
+                out.push(token);
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        from += at + len;
+    }
+    out
+}
+
+/// Where an amount starts once the thousands before it are counted in: at the "1" of "1 250,00".
+fn thousands_from(text: &str, start: usize, number: &str) -> usize {
+    let whole = number.split([',', '.']).next().unwrap_or("");
+    if whole.len() != 3 {
+        return start;
+    }
+    let before = &text[..start];
+    let Some(space) = before.chars().next_back().filter(|c| matches!(c, ' ' | '\u{a0}' | '\u{202f}')) else { return start };
+    let head = &before[..before.len() - space.len_utf8()];
+    let digits = head.len() - head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let lone = !head[..head.len() - digits].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | ',' | '-' | '/'));
+    if (1..=3).contains(&digits) && lone { head.len() - digits } else { start }
+}
+
+fn amounts_sign_first(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut i = 0;
@@ -976,16 +1051,14 @@ pub fn extract_amounts(text: &str) -> Vec<String> {
             }
             let num_start = j;
             let mut digits = 0;
-            let mut saw_dot = false;
             while j < chars.len() {
                 let ch = chars[j].1;
                 if ch.is_ascii_digit() {
                     digits += 1;
                     j += 1;
-                } else if ch == ',' && digits > 0 && !saw_dot {
-                    j += 1;
-                } else if ch == '.' && !saw_dot && digits > 0 {
-                    saw_dot = true;
+                // A dot or a comma belongs to the number while a digit follows, whichever of them
+                // a country puts before the cents: $1,204.00 and €1.204,00 alike.
+                } else if matches!(ch, ',' | '.') && digits > 0 && chars.get(j + 1).is_some_and(|c| c.1.is_ascii_digit()) {
                     j += 1;
                 } else {
                     break;
@@ -1011,7 +1084,7 @@ pub fn extract_amounts(text: &str) -> Vec<String> {
     out
 }
 
-const MONTHS: [(&str, u8); 24] = [
+pub(crate) const MONTHS: [(&str, u8); 24] = [
     ("january", 1),
     ("jan", 1),
     ("february", 2),
@@ -1096,12 +1169,57 @@ pub fn extract_dates(text: &str) -> Vec<String> {
     out
 }
 
+/// Said of what will come or happen, not of what the reader is to do by then.
+const PROMISES: &[&str] = &["arriv", "deliver", "we'll", "we will", "i'll", "i will", "ships", "will be ready", "wasn't you", "not you", "didn't request", "did not request", "sale ", "offer ", "refund", "leaves", "departs", "opens", "starts"];
+
+/// Said of what will come or happen: a day after one of these isn't when the reader is to have done it.
+const OF_ANOTHER: &[&str] = &["if", "when", "once", "unless", "until", "after", "that", "which", "because", "while", "we", "i", "they", "it's", "is", "are", "was", "were", "has", "hasn't", "haven't", "will", "won't", "we'll", "i'll", "you'll", "it'll", "arrive", "arrives", "arrived", "arriving", "ships", "leaves", "departs", "opens", "starts"];
+/// What somebody is told to do, and how they're asked.
+const DO: &[&str] = &[
+    "reply", "respond", "rsvp", "confirm", "sign", "return", "pay", "submit", "complete", "register", "approve", "accept", "decline", "renew", "choose", "pick", "collect", "send", "upload", "tell", "call", "answer", "fill", "verify", "let us know", "let me know",
+];
+const ASKED: &[&str] = &["please", "you need", "you must", "you have to", "can you", "could you"];
+
+/// Whether a sentence (in lower case) tells the reader to do something by the day whose "by" stands at
+/// `at`: the part that tells holds the day itself ("Reply by January 4 and we'll hold your place"), or
+/// the day comes first ("By January 4, reply"). In "if it hasn't arrived by December 28, call us" the
+/// day is of something else. What a shop would like ("order by December 17 for standard delivery") isn't
+/// told. `polite`: "please" and "you need to" tell as well.
+fn tells_by(sentence: &str, at: usize, polite: bool) -> bool {
+    // Asked only of somebody it wasn't.
+    if ["wasn't you", "not you", "didn't request", "did not request"].iter().any(|w| sentence.contains(w)) {
+        return false;
+    }
+    let of_word = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '-');
+    // The day is told of only with nothing between that ends the part or starts another matter.
+    let holds = |from: usize| at.checked_sub(from).and_then(|_| sentence.get(from..at)).is_some_and(|between| !between.contains([',', ':', ';', '(', '\u{2013}', '\u{2014}']) && !between.split(|c: char| !of_word(c)).any(|w| w == "-" || OF_ANOTHER.contains(&w)));
+    let first = sentence[..at].trim().is_empty();
+    let mut starts = true;
+    for (n, _) in sentence.char_indices().filter(|&(i, c)| of_word(c) && !sentence[..i].ends_with(of_word)) {
+        let rest = &sentence[n..];
+        let said = |w: &&&str| rest.strip_prefix(**w).is_some_and(|r| !r.starts_with(of_word));
+        let told = DO.iter().filter(|_| starts).find(said).filter(|w| **w != "return" || rest["return".len()..].trim_start().split(|c: char| !of_word(c)).next().is_some_and(|next| matches!(next, "the" | "your" | "it" | "this")));
+        if let Some(w) = told.or_else(|| ASKED.iter().filter(|_| polite).find(said))
+            && (first || holds(n + w.len()))
+        {
+            return true;
+        }
+        let word = rest.find(|c: char| !of_word(c)).map_or(rest, |n| &rest[..n]);
+        starts = matches!(word, "-" | "and" | "or" | "then" | "so" | "kindly" | "just") || rest[word.len()..].trim_start().starts_with([',', ':', '-', '\u{2013}', '\u{2014}', '(']);
+    }
+    false
+}
+
 /// Extract due date epoch ms when explicit deadline language ("due", "pay by", "deadline") precedes a date.
 pub fn extract_due_date_ms(text: &str, ref_ms: i64) -> Option<i64> {
-    let lower = text.to_ascii_lowercase();
-    let cues = ["due by ", "due on ", "due ", "pay by ", "deadline:", "deadline ", "expires ", "by "];
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    let cues = [
+        "due date: ", "due date ", "date due: ", "due by ", "due on ", "due ", "pay by ", "deadline:", "deadline ", "expires ", "no later than ", "before ", "by ", "antes del ", "bis zum ", "bis ", "avant le ", "até ", "entro il ", "uiterlijk ",
+    ];
     let ref_ts = jiff::Timestamp::from_millisecond(ref_ms).ok()?;
-    let ref_zoned = ref_ts.to_zoned(jiff::tz::TimeZone::UTC);
+    // The year and month on the person's clock: on New Year's Eve in the Americas it is already
+    // January in Greenwich.
+    let ref_zoned = ref_ts.to_zoned(inbox_core::time::zone());
     let ref_year = ref_zoned.year();
     let ref_month = ref_zoned.month();
 
@@ -1109,7 +1227,24 @@ pub fn extract_due_date_ms(text: &str, ref_ms: i64) -> Option<i64> {
         let mut from = 0;
         while let Some(pos) = lower[from..].find(cue) {
             let start = from + pos + cue.len();
-            let window: String = text[start..].chars().take(32).collect();
+            // "Nearby 5 January" sets no limit.
+            if lower[..from + pos].ends_with(char::is_alphanumeric) {
+                from = start;
+                continue;
+            }
+            // "Arriving before 28 December" is when something comes, not what's asked by then.
+            if matches!(cue, "by " | "before ") {
+                let said = lower[..from + pos].rfind(['.', '!', '?', '\n', ';']).map_or(0, |i| i + 1);
+                let to = lower[start..].find(['.', '!', '?', '\n', ';']).map_or(lower.len(), |i| start + i);
+                let sentence = &lower[said..to];
+                // ("Please choose a new delivery day by Saturday" does ask.)
+                let asks = tells_by(sentence, from + pos - said, true);
+                if !asks && PROMISES.iter().any(|w| sentence.match_indices(w).any(|(at, _)| !sentence[..at].ends_with(char::is_alphanumeric))) {
+                    from = start;
+                    continue;
+                }
+            }
+            let window: String = lower[start..].chars().take(40).collect();
             if let Some(ms) = parse_date_window(&window, ref_year, ref_month) {
                 return Some(ms);
             }
@@ -1119,8 +1254,116 @@ pub fn extract_due_date_ms(text: &str, ref_ms: i64) -> Option<i64> {
     None
 }
 
+/// `said_deadline` in a text sent at `ref_ms`.
+fn near_deadline_ms(text: &str, ref_ms: i64) -> Option<i64> {
+    said_deadline(&text.to_lowercase(), &jiff::Timestamp::from_millisecond(ref_ms).ok()?.to_zoned(inbox_core::time::zone()))
+}
+
+/// A deadline said by the clock or the day ("by 5 PM", "needed tomorrow", "by Friday"), as the date
+/// it falls on, counted from when the mail was sent: only in a sentence that asks for something, and
+/// not one that promises it or says when a parcel comes. Whose five o'clock it is nobody says, so
+/// only the day is kept. `lower`: the text, in lower case.
+fn said_deadline(lower: &str, sent: &jiff::Zoned) -> Option<i64> {
+    const ASKS: &[&str] = &[
+        "please", "need", "can you", "could you", "would you", "will you", "required", "due", "deadline", "submit", "sign", "reply", "respond", "rsvp", "confirm", "approv", "pay ", "return", "let me know",
+        "let us know", "must", "have to", "complete", "register",
+    ];
+    const CUES: &[&str] = &["by ", "due ", "needed ", "no later than ", "before ", "deadline: ", "deadline is "];
+    let text = lower.replace('\u{2019}', "'").replace("p.m.", "pm").replace("a.m.", "am");
+    for sentence in text.split(['\n', '!', '?']).flat_map(|l| l.split(". ")) {
+        let has = |words: &[&str]| words.iter().any(|w| sentence.match_indices(w).any(|(at, _)| !sentence[..at].ends_with(char::is_alphanumeric)));
+        if !has(ASKS) {
+            continue;
+        }
+        let promises = has(PROMISES);
+        for cue in CUES {
+            for (at, _) in sentence.match_indices(cue) {
+                if !sentence[..at].ends_with(char::is_alphanumeric)
+                    && (!promises || tells_by(sentence, at, false))
+                    && let Some(ahead) = days_ahead(&sentence[at + cue.len()..], sent)
+                {
+                    let day = sent.date().checked_add(jiff::Span::new().days(ahead)).ok()?;
+                    return civil_to_ms(day.year(), day.month(), day.day());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// How many days after `sent` a phrase that starts with a time or a day means: "5 pm" (that day,
+/// if it's still to come), "tomorrow", "noon on friday", "end of day".
+pub(crate) fn days_ahead(phrase: &str, sent: &jiff::Zoned) -> Option<i64> {
+    let mut words = phrase.split_whitespace().take(6).map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !matches!(*w, "" | "the" | "on" | "at" | "is")).peekable();
+    let mut minute = None;
+    let first = *words.peek()?;
+    if first == "noon" {
+        (minute, _) = (Some(12 * 60), words.next());
+    } else if first == "midnight" || matches!(first, "eod" | "cob" | "tonight") {
+        return Some(0);
+    } else if first == "end" {
+        let mut rest = words.clone().skip(1);
+        if (rest.next(), rest.next()) != (Some("of"), Some("day")) {
+            return None;
+        }
+        (minute, _) = (Some(24 * 60), words.nth(2));
+    } else if first.starts_with(|c: char| c.is_ascii_digit()) {
+        let half = |w: &str| if w.ends_with("pm") { Some(12) } else { w.ends_with("am").then_some(0) };
+        let (hour, min) = first.trim_end_matches(char::is_alphabetic).split_once([':', '.']).unwrap_or((first.trim_end_matches(char::is_alphabetic), "0"));
+        let (hour, min): (i64, i64) = (hour.parse().ok()?, min.parse().ok()?);
+        words.next();
+        // ("5 pm": its half of the day may stand apart.)
+        let apart = words.peek().copied().filter(|w| matches!(*w, "am" | "pm"));
+        if apart.is_some() {
+            words.next();
+        }
+        let half = half(first).or_else(|| apart.and_then(half));
+        // "By 5 people" is no time.
+        if hour > 23 || min > 59 || (half.is_none() && !first.contains(':')) {
+            return None;
+        }
+        minute = Some(half.map_or(hour, |h| hour % 12 + h) * 60 + min);
+    }
+    // A time zone's letters say nothing here.
+    while words.peek().is_some_and(|w| matches!(*w, "pt" | "pst" | "pdt" | "et" | "est" | "edt" | "ct" | "cst" | "mt" | "mst" | "utc" | "gmt" | "cet")) {
+        words.next();
+    }
+    let today = i64::from(sent.weekday().to_monday_zero_offset());
+    let named = |w: &str| ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].iter().position(|d| *d == w || (w.len() >= 3 && w.len() <= 5 && d.starts_with(w)));
+    match words.next() {
+        Some("today" | "tonight") => Some(0),
+        Some("tomorrow") => Some(1),
+        // Named on that same day, it's the next one: today would be called today. With a time
+        // ("by 5 PM Thursday") it could be either, and a guess helps nobody.
+        Some(w) if named(w).is_some() => match (named(w)? as i64 - today).rem_euclid(7) {
+            0 => minute.is_none().then_some(7),
+            ahead => Some(ahead),
+        },
+        // A time alone is that same day's, while it's still to come.
+        _ => minute.filter(|m| *m > i64::from(sent.hour()) * 60 + i64::from(sent.minute())).map(|_| 0),
+    }
+}
+
+/// The day a phrase starts with ("3 January, 09:45", "Dec 23"), in a mail sent at `sent`, as that
+/// date's UTC midnight.
+pub(crate) fn day_named(phrase: &str, sent: &jiff::Zoned) -> Option<i64> {
+    // A word no date starts with is no date, whatever follows it.
+    let first = phrase.split_whitespace().next()?;
+    (first.trim_matches(|c: char| !c.is_alphanumeric()).starts_with(|c: char| c.is_ascii_digit()) || month_named(first).is_some()).then(|| parse_date_window(phrase, sent.year(), sent.month())).flatten()
+}
+
 fn parse_date_window(window: &str, ref_year: i16, ref_month: i8) -> Option<i64> {
-    let tokens: Vec<&str> = window.split_whitespace().take(4).collect();
+    // What stands before the date itself: a time of day, a day of the week, "end of".
+    let ahead = |t: &&str| {
+        let w = t.trim_matches(|c: char| !c.is_alphanumeric());
+        let time = w.starts_with(|c: char| c.is_ascii_digit()) && (w.contains(':') || w.ends_with("am") || w.ends_with("pm"));
+        time || WEEKDAYS.contains(&w) || matches!(w, "am" | "pm" | "uhr" | "on" | "noon" | "midnight" | "the" | "pst" | "pt" | "est" | "et" | "utc" | "gmt" | "cet")
+    };
+    let mut tokens: Vec<&str> = window.split_whitespace().skip_while(ahead).take(6).collect();
+    // "5 pm Dec 18": the 5 belongs to the clock.
+    if tokens.get(1).is_some_and(|t| matches!(t.trim_matches(|c: char| !c.is_alphanumeric()), "am" | "pm")) {
+        tokens = tokens.into_iter().skip(2).skip_while(ahead).collect();
+    }
     if tokens.is_empty() {
         return None;
     }
@@ -1136,28 +1379,18 @@ fn parse_date_window(window: &str, ref_year: i16, ref_month: i8) -> Option<i64> 
         let d: i8 = first[8..10].parse().ok()?;
         return civil_to_ms(y, m, d);
     }
-    // Optional weekday prefix ("Friday, Dec 18")
-    let offset = if matches!(
-        first.to_ascii_lowercase().as_str(),
-        "mon" | "monday" | "tue" | "tuesday" | "wed" | "wednesday" | "thu" | "thursday" | "fri" | "friday" | "sat" | "saturday" | "sun" | "sunday"
-    ) {
-        1
+    // Day first ("23 December", "21. Dezember", "23 de diciembre") or month first ("Dec 23").
+    let at = |i: usize| tokens.get(i).copied().unwrap_or("");
+    let digits = |t: &str| t.trim_matches(|c: char| !c.is_ascii_digit()).parse::<i8>().ok();
+    let of = |i: usize| usize::from(matches!(at(i), "de" | "of"));
+    let (month, day, year_at) = if let Some(day) = digits(at(0)).filter(|_| at(0).starts_with(|c: char| c.is_ascii_digit())) {
+        let m = 1 + of(1);
+        (month_named(at(m))?, day, m + 1 + of(m + 1))
     } else {
-        0
+        (month_named(at(0))?, digits(at(1))?, 2)
     };
-    let month_tok = tokens
-        .get(offset)?
-        .trim_matches(|c: char| !c.is_alphabetic())
-        .to_ascii_lowercase();
-    let month = MONTHS
-        .iter()
-        .find_map(|(name, num)| (*name == month_tok).then_some(*num as i8))?;
-    let day_tok = tokens
-        .get(offset + 1)?
-        .trim_matches(|c: char| !c.is_ascii_digit());
-    let day: i8 = day_tok.parse().ok()?;
     let year = tokens
-        .get(offset + 2)
+        .get(year_at)
         .and_then(|t| t.trim_matches(|c: char| !c.is_ascii_digit()).parse::<i16>().ok())
         .filter(|y| (2000..=2100).contains(y))
         .unwrap_or_else(|| {
@@ -1168,6 +1401,36 @@ fn parse_date_window(window: &str, ref_year: i16, ref_month: i8) -> Option<i64> 
             }
         });
     civil_to_ms(year, month, day)
+}
+
+const WEEKDAYS: &[&str] = &[
+    "mon", "monday", "tue", "tuesday", "wed", "wednesday", "thu", "thursday", "fri", "friday", "sat", "saturday", "sun", "sunday", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo", "montag", "dienstag", "mittwoch",
+    "donnerstag", "freitag", "samstag", "sonntag", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche", "segunda-feira", "sexta-feira", "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "maandag", "dinsdag",
+    "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag",
+];
+
+/// The month a word names, in English or as Spanish, German, French, Portuguese, Italian and
+/// Dutch write it.
+fn month_named(token: &str) -> Option<i8> {
+    const OTHERS: [&[&str]; 12] = [
+        &["enero", "januar", "janvier", "janeiro", "gennaio", "januari"],
+        &["febrero", "februar", "février", "fevereiro", "febbraio", "februari"],
+        &["marzo", "märz", "mars", "março", "maart"],
+        &["abril", "avril", "aprile"],
+        &["mayo", "mai", "maio", "maggio", "mei"],
+        &["junio", "juni", "juin", "junho", "giugno"],
+        &["julio", "juli", "juillet", "julho", "luglio"],
+        &["agosto", "août", "augustus"],
+        &["septiembre", "septembre", "setembro", "settembre"],
+        &["octubre", "oktober", "octobre", "outubro", "ottobre"],
+        &["noviembre", "novembre", "novembro"],
+        &["diciembre", "dezember", "décembre", "dezembro", "dicembre"],
+    ];
+    let word = token.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase();
+    MONTHS
+        .iter()
+        .find_map(|(name, num)| (*name == word).then_some(*num as i8))
+        .or_else(|| OTHERS.iter().position(|names| names.contains(&word.as_str())).map(|i| i as i8 + 1))
 }
 
 fn civil_to_ms(year: i16, month: i8, day: i8) -> Option<i64> {
@@ -1330,6 +1593,180 @@ pub fn extract_flights(text: &str) -> Vec<String> {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A day somebody asks for something by is one, whatever they promise in the same breath.
+    #[test]
+    fn a_deadline_stays_one_beside_a_promise() {
+        let sent = 1_797_552_000_000i64;
+        let due = |text: &str| extract_due_date_ms(text, sent).map(inbox_api::format_date_only_utc);
+        for (text, day) in [
+            ("Reply by January 4 and we'll hold your place.", "Jan 4"),
+            ("Confirm your delivery by December 28.", "Dec 28"),
+            ("To keep the offer open, sign by December 30.", "Dec 30"),
+            ("Return the form by January 8, and your refund starts the week after.", "Jan 8"),
+        ] {
+            assert_eq!(due(text).as_deref(), Some(day), "{text}");
+        }
+        assert_eq!(near_deadline_ms("Reply by Wednesday and we'll hold your place.", sent).map(|ms| (ms - sent) / 86_400_000 < 7), Some(true));
+        for (text, day) in [
+            ("By January 4, please confirm your delivery.", "Jan 4"),
+            ("Before January 4, reply and we'll hold your place.", "Jan 4"),
+            ("Please choose a new delivery day or a pickup point by December 28.", "Dec 28"),
+            ("Sign the form and return it by January 8 to get your refund.", "Jan 8"),
+        ] {
+            assert_eq!(due(text).as_deref(), Some(day), "{text}");
+        }
+        // Told what to do, and the day is of something else.
+        for text in [
+            "If your parcel hasn't arrived by December 28, call us.",
+            "If your parcel hasn't arrived by December 28, please call us.",
+            "Call us if your parcel hasn't arrived by December 28.",
+            "Return received: your refund will arrive by January 4.",
+            "Return the form and your refund arrives by January 4.",
+            "Let us know, and we'll deliver by December 28.",
+            "Pay stubs will be delivered by December 28.",
+            "Please note that we'll deliver by December 28.",
+            // A hyphen in a word starts no other part.
+            "Your auto-renew starts before December 28.",
+            "Sent from no-reply: arrives by December 28.",
+            // The apostrophe most mail is written with.
+            "If this wasn\u{2019}t you, call us before December 28 for a refund.",
+            "If this wasn\u{2019}t you, please call us before December 28.",
+            "Your order is on its way and we\u{2019}ll bring it by December 28.",
+        ] {
+            assert_eq!(due(text), None, "{text}");
+            let by_name = text.replace("December 28", "Wednesday").replace("January 4", "Wednesday");
+            assert_eq!(near_deadline_ms(&by_name, sent), None, "{by_name}");
+        }
+        for text in ["Your parcel is arriving before 28 December.", "Order by December 28 for standard delivery.", "Your order is confirmed and will be delivered by December 28.", "We'll return your deposit by January 4."] {
+            assert_eq!(due(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn amounts_with_the_currency_last_are_read_as_written() {
+        assert_eq!(extract_amounts("por importe de 120,00 EUR (exento)"), ["120,00 EUR"]);
+        assert_eq!(extract_amounts("Betrag: 1.234,56 €."), ["1.234,56 €"]);
+        assert_eq!(extract_amounts("合計：4,850円（税込）"), ["4,850円"]);
+        assert_eq!(extract_amounts("Total $84.00 (about 80 EUR)"), ["$84.00"]);
+        assert!(extract_amounts("Order A120 EUROPE, 3 kreditkort, page 12").is_empty());
+        assert_eq!(extract_amounts("Reste à payer : 1 250,00 €"), ["1 250,00 €"]);
+        assert_eq!(extract_amounts("合計4,850円"), ["4,850円"]);
+        assert_eq!(extract_amounts("total 120,00 eur"), ["120,00 eur"]);
+        assert!(extract_amounts("2026元旦快乐").is_empty());
+        assert_eq!(extract_amounts("Room 12, 250 EUR"), ["250 EUR"]);
+    }
+
+    #[test]
+    fn a_deadline_said_by_the_clock_or_the_day_is_a_date() {
+        // A Wednesday, ten in the morning on the person's own clock.
+        let sent = jiff::civil::date(2026, 12, 23).at(10, 0, 0, 0).to_zoned(inbox_core::time::zone()).expect("a time");
+        let ms = sent.timestamp().as_millisecond();
+        let day = |ahead: i64| {
+            let d = sent.date().checked_add(jiff::Span::new().days(ahead)).expect("a day");
+            civil_to_ms(d.year(), d.month(), d.day())
+        };
+        for (text, ahead) in [
+            ("Q3 Cloud & AI Budget \u{2014} Option B sign-off needed by 5 PM", 0),
+            ("Jordan, can you give final sign-off on Option B by 5:00 PM today before we lock tomorrow's board deck?", 0),
+            ("Please reply by noon tomorrow.", 1),
+            ("Could you fill in the goals by Friday?", 2),
+            ("Please send it by 5 p.m. PT on Monday", 5),
+            ("Need this by end of day", 0),
+            ("RSVP by Wed", 7),
+            ("Timesheets are due tomorrow", 1),
+        ] {
+            assert_eq!(near_deadline_ms(text, ms), day(ahead), "{text}");
+        }
+        for text in [
+            "Your parcel arrives by 8 PM today, please be home",
+            "We'll reply by Friday",
+            "The shop is busy by 5 PM",
+            "Please bring this to be used by 5 people",
+            "Please reply by 9 AM",
+            "Please reply by next Friday",
+            "Please reply by 5 PM Wednesday",
+            "Please read what was written by Monday.com",
+            "Need a hand? Drop by any day",
+            "Sale ends tonight",
+            "Please order by midnight for delivery tomorrow",
+            "Signature needed, arriving by 8 PM",
+            "If this wasn't you, reply by Friday",
+        ] {
+            assert_eq!(near_deadline_ms(text, ms), None, "{text}");
+        }
+        let read = |text: &str| {
+            preextract(&PreExtractInput {
+                subject: "Budget",
+                from_name: "Priya",
+                from_addr: "priya@work.example",
+                plain_text: text,
+                html: None,
+                attachments: &[],
+                markup_facts: &[],
+                authenticated_domain: None,
+                has_impostor: false,
+                has_written_to: true,
+                message_date_ms: ms,
+            })
+        };
+        // A date written out wins, and what stands apart says it isn't one of those.
+        let both = read("Please reply by Friday. Payment is due by December 30.");
+        assert_eq!((both.due_date_ms, both.near_due_ms), (day(7), None));
+        let said = read("Please reply by Friday.");
+        assert_eq!((said.due_date_ms, said.near_due_ms), (None, day(2)));
+        // The older mail under a reply was sent another day.
+        assert_eq!(read("Thanks, got it.\n\n> Please reply by Friday.").near_due_ms, None);
+    }
+
+    #[test]
+    fn a_day_of_the_week_is_the_next_one_with_that_name() {
+        const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+        // Sent on each day of a week, early and late; Dec 21, 2026 is a Monday.
+        for (sent_on, hour) in (0..7i64).flat_map(|d| [(d, 8), (d, 22)]) {
+            let sent = jiff::civil::date(2026, 12, 21 + sent_on as i8).at(hour, 0, 0, 0).to_zoned(inbox_core::time::zone()).expect("a time");
+            for (named, name) in (0i64..).zip(DAYS) {
+                let ahead = if named > sent_on { named - sent_on } else { named - sent_on + 7 };
+                let d = sent.date().checked_add(jiff::Span::new().days(ahead)).expect("a day");
+                let text = format!("Could you send me the numbers by {name}?");
+                assert_eq!(near_deadline_ms(&text, sent.timestamp().as_millisecond()), civil_to_ms(d.year(), d.month(), d.day()), "sent on {} at {hour}: {text}", DAYS[sent_on as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn due_dates_are_read_day_first_and_in_other_languages() {
+        let sent = 1_797_537_600_000; // 17 December 2026
+        let day = |y, m, d| civil_to_ms(y, m, d);
+        assert_eq!(extract_due_date_ms("Please return it before 28 December.", sent), day(2026, 12, 28));
+        assert_eq!(extract_due_date_ms("el pago antes del 23 de diciembre mediante", sent), day(2026, 12, 23));
+        assert_eq!(extract_due_date_ms("zahlbar bis zum 5. Januar 2027", sent), day(2027, 1, 5));
+        assert_eq!(extract_due_date_ms("à régler avant le 4 janvier", sent), day(2027, 1, 4));
+        assert_eq!(extract_due_date_ms("due by Friday, Dec 18", sent), day(2026, 12, 18));
+        assert_eq!(extract_due_date_ms("Amount due: $3,420.00\nDue date: Sunday, December 27, 2026", sent), day(2026, 12, 27));
+        assert_eq!(extract_due_date_ms("ready by 5 people before lunch", sent), None);
+        assert_eq!(extract_due_date_ms("Please reply by 5pm Dec 18", sent), day(2026, 12, 18));
+        assert_eq!(extract_due_date_ms("Please reply by 5 pm on Dec 18", sent), day(2026, 12, 18));
+        assert_eq!(extract_due_date_ms("antes del viernes, 23 de diciembre de 2027 mediante", sent), day(2027, 12, 23));
+        assert_eq!(extract_due_date_ms("due by 28th of December", sent), day(2026, 12, 28));
+        assert_eq!(extract_due_date_ms("due by Friday, 2026-12-31", sent), day(2026, 12, 31));
+        assert_eq!(extract_due_date_ms("PAGAMENTO ATÉ 23 DE DEZEMBRO", sent), day(2026, 12, 23));
+        assert_eq!(extract_due_date_ms("a cafe nearby 5 January 2027", sent), None);
+    }
+
+    #[test]
+    fn amounts_keep_their_cents_however_theyre_written() {
+        for (text, want) in [
+            ("Amount due: €1.204,00", vec!["€1.204,00"]),
+            ("Total €1.234.567,89.", vec!["€1.234.567,89"]),
+            ("Amount due: $3,420.00, by Friday", vec!["$3,420.00"]),
+            ("Pay £8, then £12.50.", vec!["£8", "£12.50"]),
+            ("€ 49,90 per month", vec!["€ 49,90"]),
+            ("It costs $5. 20 people came.", vec!["$5"]),
+        ] {
+            assert_eq!(extract_amounts(text), want, "{text}");
+        }
+    }
 
     #[test]
     fn strips_hidden_html_and_excludes_from_verification_source() {

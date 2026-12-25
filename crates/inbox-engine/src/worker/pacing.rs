@@ -1,6 +1,6 @@
 use super::*;
 use s::download::{self, Download};
-use std::{future::Future, pin::Pin, sync::Mutex};
+use std::{future::Future, pin::Pin, sync::{Mutex, atomic::{AtomicUsize, Ordering}}};
 
 /// One non-bursting clock for all background readers of this engine. No lock held over IO.
 #[derive(Default)]
@@ -38,11 +38,21 @@ pub(super) struct Backfill {
     pub progress: Arc<download::Progress>,
     state: Mutex<State>,
     rate: usize,
+    /// Bytes still to be read at full speed (GMAIL_IMAP_HEAD_START), the account's for the run.
+    head_start: Arc<AtomicUsize>,
 }
 impl Backfill {
     pub fn new(shared: Arc<Link>, gmail_imap: bool) -> Self {
         Self { shared, progress: Arc::default(), state: Mutex::new(State { floor: None, slow_until: Instant::now() }),
-            rate: if gmail_imap { download::GMAIL_IMAP_RATE } else { download::BYTES_PER_SECOND } }
+            rate: if gmail_imap { download::GMAIL_IMAP_RATE } else { download::BYTES_PER_SECOND }, head_start: Arc::default() }
+    }
+    pub fn head_start(mut self, left: Arc<AtomicUsize>) -> Self {
+        self.head_start = left;
+        self
+    }
+    /// These bytes are of the head start: not waited for.
+    fn ahead(&self, bytes: usize) -> bool {
+        !self.slow() && self.head_start.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes)).is_ok()
     }
     /// Bytes already read, counted on the shared clock without waiting: the next background read
     /// waits for them instead (a read whose answer is wanted now, as list previews are).
@@ -62,7 +72,7 @@ impl Backfill {
 impl Download for Backfill {
     fn wait(&self, bytes: usize) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            if bytes > 0 {
+            if bytes > 0 && !self.ahead(bytes) {
                 let rate = if self.slow() { self.rate / 2 } else { self.rate };
                 let charge = Duration::from_secs_f64(bytes as f64 / rate as f64);
                 let until = {
@@ -91,5 +101,22 @@ impl Download for Backfill {
     fn throttled(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.slow_until = Instant::now() + Duration::from_secs(60);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new Gmail account's first mail isn't held to the all-day rate; what follows is.
+    #[tokio::test]
+    async fn the_first_megabytes_from_gmail_are_not_waited_for() {
+        let pace = Backfill::new(Arc::default(), true).head_start(Arc::new(AtomicUsize::new(1024 * 1024)));
+        let began = Instant::now();
+        pace.wait(1024 * 1024).await;
+        assert!(began.elapsed() < Duration::from_secs(1), "waited {:?}", began.elapsed());
+        let began = Instant::now();
+        pace.wait(20 * 1024).await;
+        assert!(began.elapsed() >= Duration::from_millis(900), "only {:?}", began.elapsed());
     }
 }

@@ -180,7 +180,7 @@ pub enum Act {
     Open(&'static str),
     /// "Make an app password": on to the make step.
     MakeOne,
-    /// "Bring your own client and secret": on to its steps.
+    /// "Advanced: use your own Google client": on to its steps.
     OwnClient,
     /// Choose the client's downloaded file (the open dialog).
     ChooseClientFile,
@@ -362,24 +362,26 @@ pub fn route(form: &Form, ms_ready: bool) -> Stage {
 }
 
 /// The app password's check from the form: Accepted once `connected`; Checking while the form is
-/// Testing or Adding; Refused when it Failed with Fault::AuthRequired or an outgoing
+/// Testing or Adding; Refused when it Failed with a password refused or an outgoing
 /// sign-in (`accounts::outgoing(f) == Some(Fault::AuthRequired)`); otherwise from the password's
 /// letters, spaces left out (`Onboard`'s old `check_from_field`: 0 Empty, 16 Ready, else
-/// Partial(n), n at most 16). W1.
+/// Partial(n): over 16, it isn't an app password). W1.
 pub fn check_of(form: &Form, connected: bool) -> Check {
     if connected {
         return Check::Accepted;
     }
     match form.status {
         Status::Testing | Status::Adding => return Check::Checking,
-        Status::Failed(f) if f == Fault::AuthRequired || crate::accounts::outgoing(f) == Some(Fault::AuthRequired) => return Check::Refused,
+        // Something to put right at the provider, not the code: the same one is tried again.
+        Status::Failed(Fault::Provider(p)) if matches!(p.reason, "imapOff" | "webSignInRequired") => {}
+        Status::Failed(f) if crate::accounts::password_refused(f) || crate::accounts::outgoing(f) == Some(Fault::AuthRequired) => return Check::Refused,
         Status::Editing | Status::Looking | Status::Failed(_) | Status::Opening | Status::Browser | Status::Paste | Status::Finishing | Status::Incomplete(_, _) => {}
     }
     // Google shows the sixteen in four groups of four: the spaces aren't letters.
     match form.password.text.chars().filter(|c| !c.is_whitespace()).count() {
         0 => Check::Empty,
         16 => Check::Ready,
-        n => Check::Partial(n.min(16)),
+        n => Check::Partial(n),
     }
 }
 
@@ -680,7 +682,8 @@ impl App {
         // 5. The intro's beats, by the clock from when the page first showed.
         if self.onboard.intro != Intro::Done {
             let at = *self.onboard.intro_at.get_or_insert(now);
-            let beat = if now - at >= LINES_AT { Intro::Done } else if now - at >= NAME_AT { Intro::Name } else { Intro::Bare };
+            // With Reduce Motion there are no beats: the whole page, its field ready for the keys.
+            let beat = if now - at >= LINES_AT || crate::shell::turn::reduced() { Intro::Done } else if now - at >= NAME_AT { Intro::Name } else { Intro::Bare };
             if beat != self.onboard.intro {
                 self.onboard.intro = beat;
                 self.accounts.revision += 1;
@@ -938,7 +941,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> Option<El> {
 }
 
 /// The first download's numbers for the inbox's band: every account still on its first download
-/// (the engine's backfill NotStarted or Partial, nothing wrong, something here already), summed;
+/// (the engine's backfill NotStarted or Partial, nothing wrong, not stopped, something here already), summed;
 /// "of about" only where every one of them knows its size; the longest time left. A scene's
 /// numbers where it set them. None once nothing is downloading (the line fades away).
 pub fn backfill(s: &App) -> Option<Sync> {
@@ -950,7 +953,7 @@ pub fn backfill(s: &App) -> Option<Sync> {
     let mut out: Option<Sync> = None;
     for a in &dir.accounts {
         let inv = &a.inventory;
-        if !matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial) || a.trouble.is_some() || inv.messages == 0 {
+        if !matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial) || a.trouble.is_some() || s.mail.has_stopped(&a.info.id) || inv.messages == 0 {
             continue;
         }
         let eta = crate::mail::dir::eta_secs(a, &dir.progress(&a.info.id), now);

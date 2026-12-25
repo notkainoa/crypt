@@ -73,6 +73,10 @@ pub struct TableCell {
     style: taffy::Style<Atom>,
 }
 
+/// The most columns a table has, as many as browsers let one cell span. More are only claimed: 65,535 of
+/// them overflowed the count.
+const MAX_COLUMNS: u16 = 1000;
+
 /// Tracks the current column position while walking the table's cells, so that
 /// cells are assigned the same columns Taffy's dense auto-placement will give them
 /// (skipping columns still occupied by rowspan cells from earlier rows).
@@ -99,11 +103,13 @@ impl ColumnCursor {
         while self.rowspans.get(self.col as usize).is_some_and(|r| *r > 0) {
             self.col += 1;
         }
+        // A row that is full already goes on in its last column.
+        self.col = self.col.min(MAX_COLUMNS - 1);
         self.col
     }
 
     fn place(&mut self, colspan: u16, rowspan: u16) {
-        let end = self.col + colspan;
+        let end = self.col.saturating_add(colspan).min(MAX_COLUMNS);
         if self.rowspans.len() < end as usize {
             self.rowspans.resize(end as usize, 0);
         }
@@ -629,7 +635,7 @@ fn collect_table_cells(
             let stylo_style = &node.primary_styles().unwrap();
             let colspan: u16 = node
                 .attr(local_name!("colspan"))
-                .and_then(|val| val.parse().ok())
+                .and_then(|val| val.parse::<u16>().ok())
                 .unwrap_or(1);
             let rowspan: u16 = node
                 .attr(local_name!("rowspan"))
@@ -638,6 +644,7 @@ fn collect_table_cells(
                 .unwrap_or(1);
             let mut style = table_taffy_style(stylo_style, wm);
             let col = cursor.next_free();
+            let colspan = colspan.clamp(1, MAX_COLUMNS - col);
 
             // In the collapsed borders model the borders are laid out as gutters between
             // the cells (see the table's `gap`) rather than as part of the cells

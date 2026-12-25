@@ -7,12 +7,13 @@
 //! Offline parity guarantee (Wave 4A O2): deterministic heuristics never hide more human mail
 //! than Crypt's baseline `filing.rs`.
 
+use crate::ai::asks::{self, Addressed, Family};
 use crate::ai::glance;
 use crate::ai::preextract::{AttachmentInput, LinkHint, PreExtractInput, PreExtracted, preextract};
 use crate::ai::verify::{
     ReaderActionContext, SHORT_HUMAN_CHARS, apply_injection_fallback, build_verified_action,
-    is_closing_courtesy, is_no_reply_or_automated_sender, numbers_copied, resolve_placement,
-    sanitize_quick_replies, sanitize_reader_actions, sanitize_row_actions, template_label,
+    is_closing_courtesy, is_no_reply_or_automated_sender, link_allowed_for_action, names_hushed, nothing_to_pay, numbers_copied, resolve_placement, says_hushed,
+    sanitize_reader_actions, sanitize_row_actions, template_label,
     truncate_clean, validate_short_summary, verify_thread_summary,
 };
 use inbox_api::{
@@ -24,27 +25,50 @@ use inbox_api::{
 use inbox_store::Store;
 use inbox_store::triage::{SenderRule, TriageRecord};
 
-/// Prompt/heuristic schema version stamped onto committed `TriageRecord`s.
-pub const TRIAGE_VERSION: u32 = 1;
+/// Prompt/heuristic schema version stamped onto committed `TriageRecord`s. Raise it when the rules
+/// decide differently: mail this device sorted under an older one is sorted again
+/// (`Store::outdated_triage_targets`).
+/// 2: `asks` decides what needs the person.
+/// 3: an answered invitation asks nothing, and there are no canned answers.
+/// 4: a request is told by how a sentence asks, and what a person asks for is called so.
+pub const TRIAGE_VERSION: u32 = 4;
 
 /// Threshold (3 days) after which a `Waiting on` thread without reply is considered overdue.
 pub const WAITING_OVERDUE_MS: i64 = 3 * 86_400_000;
 
 /// Compute whether a `Waiting on` thread has passed its follow-up threshold:
-/// either its promised/due date passed (`due_date_ms <= now_ms`) or 3+ days have elapsed since the
-/// newest message with no reply from the other party.
+/// either its promised/due date passed or 3+ days have elapsed since the newest message with no
+/// reply from the other party. A date-only deadline (kept at its UTC midnight) passes when that
+/// day ends on the person's clock, not when it begins in Greenwich.
 pub(crate) fn compute_waiting_overdue(
     bucket: SidebarBucket,
     section: Option<HomeSection>,
-    due_date_ms: Option<i64>,
+    (due_date_ms, due_date_only): (Option<i64>, bool),
     message_date_ms: i64,
     now_ms: i64,
 ) -> bool {
     if bucket != SidebarBucket::Home || section != Some(HomeSection::WaitingOn) {
         return false;
     }
-    due_date_ms.is_some_and(|d| d <= now_ms)
+    due_date_ms.is_some_and(|d| due_passed(d, due_date_only, &inbox_core::LocalClock::system(now_ms)))
         || now_ms.saturating_sub(message_date_ms) >= WAITING_OVERDUE_MS
+}
+
+/// Whether a deadline is behind the person's clock.
+fn due_passed(due_ms: i64, date_only: bool, clock: &inbox_core::LocalClock) -> bool {
+    if date_only { due_ms.div_euclid(inbox_core::time::DAY_MS) < clock.today() } else { due_ms <= clock.now_ms }
+}
+
+/// Whether pushing for an answer may be offered at all: the person's own message came last and asked
+/// for something, and nothing in the conversation is about something hard (`inbox_core::tender`). A
+/// condolence, a thank-you or a goodbye waits for nothing. The one rule for every place that offers it.
+pub(crate) fn may_nudge(snap: &ThreadSnapshot) -> bool {
+    snap.user_wrote_last
+        && snap.is_human
+        && !snap.is_automated
+        && !is_no_reply_or_automated_sender(&snap.from_addr)
+        && super::asks::wants_answer(&snap.last_user_text)
+        && !inbox_core::tender::tender([snap.subject.as_str(), &snap.pre.visible_text, &snap.thread_excerpt, &snap.last_user_text])
 }
 
 /// Build the high-priority 1-click `"Follow up"` pill (`ActionKind::AiDraftReply`) for overdue
@@ -82,6 +106,8 @@ pub struct ThreadSnapshot {
     pub from_name: String,
     pub from_addr: String,
     pub user_wrote_last: bool,
+    /// They wrote last, to somebody who had written before them.
+    pub replied: bool,
     pub last_user_text: String,
     pub user_participated: bool,
     pub has_written_to: bool,
@@ -89,7 +115,10 @@ pub struct ThreadSnapshot {
     pub is_automated: bool,
     pub automated_reason: Option<String>,
     pub filing_bundle: String,
+    /// The newest message brings an invitation the person has still to answer.
     pub has_invite: bool,
+    /// What the person answered to the invitation that came last ("Accepted").
+    pub invite_said: Option<&'static str>,
     pub invite_title: Option<String>,
     pub sender_rule: Option<SenderRule>,
     pub subject_shape: String,
@@ -104,6 +133,10 @@ pub struct ThreadSnapshot {
     /// True when `glance::read_for_triage` ran on this snapshot (external, non-draft, non-impostor).
     pub glance_ran: bool,
     pub thread_excerpt: String,
+    /// Its sender is at the account's own domain, and that isn't a mailbox provider's.
+    pub colleague: bool,
+    /// Whether the newest message needs the person, and why (`asks`).
+    pub ask: asks::Reading,
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +192,28 @@ pub fn subject_shape(subject: &str) -> String {
     out.trim().to_owned()
 }
 
+/// Whether the person's own mail `h` went to somebody who wrote in the conversation before it: to their
+/// address, to where they asked for answers, to another address of their company's, or to the list their
+/// mail came by. One that names nobody but the person is taken to have.
+fn went_back(store: &Store, account: &str, h: &inbox_api::mail::Header, earlier: &[inbox_api::mail::Header], own: &[String]) -> inbox_store::Result<bool> {
+    let addresses = |h: &inbox_api::mail::Header| -> Vec<String> { h.to.iter().chain(&h.cc).filter_map(|p| p.address.as_deref()).map(|a| a.trim().to_ascii_lowercase()).filter(|a| !a.is_empty()).collect() };
+    let to: Vec<String> = addresses(h).into_iter().filter(|a| !own.contains(a)).collect();
+    if to.is_empty() {
+        return Ok(true);
+    }
+    for theirs in earlier {
+        let Some(from) = theirs.from.address.as_deref().map(|a| a.trim().to_ascii_lowercase()).filter(|a| !own.contains(a) || inbox_store::text::relayed(&theirs.from.name)) else { continue };
+        let ask_at = store.answers_go_to(account, &theirs.id)?;
+        // Not named among those it's to, the person has it by a list.
+        let came_to = addresses(theirs);
+        let by_list = !came_to.iter().any(|a| own.contains(a));
+        if to.iter().any(|a| *a == from || ask_at.contains(a) || by_list && came_to.contains(a) || crate::impostor::same_organisation(a, std::slice::from_ref(&from)) && !crate::impostor::same_organisation(a, own)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Snapshot a conversation from `Store` for heuristic and/or LLM triage.
 pub fn snapshot_thread(
     store: &Store,
@@ -197,11 +252,34 @@ pub fn snapshot_thread(
         return Ok(None);
     };
 
+    // Their newest mail is open until something the person wrote later was written under it. An answer
+    // to an earlier one that went out late (scheduled, or held back without a connection) comes after it
+    // and isn't the last word. Where that can't be told, one mail of theirs is what was answered; of
+    // several since the person last wrote, the newest stays open. And it went to whoever asked, or it
+    // was passed on to somebody else and they're still waiting.
+    let is_input = newest.id == newest_entry_id;
+    let own_mail = |h: &inbox_api::mail::Header| is_own(h.from.address.as_deref(), &h.from.name);
+    let newest = match headers.iter().rposition(|h| !own_mail(h)) {
+        Some(theirs) if own_mail(&newest) => {
+            let asked = store.message_id(account, &headers[theirs].id)?;
+            let before = headers[..theirs].iter().rev().take_while(|h| !own_mail(h)).count();
+            let mut answered = false;
+            for h in &headers[theirs + 1..] {
+                answered |= went_back(store, account, h, &headers[..=theirs], &own)? && match (&asked, store.written_under(account, &h.id)?) {
+                    (Some(id), Some(under)) => under.contains(id),
+                    _ => before == 0,
+                };
+            }
+            if answered { newest } else { headers[theirs].clone() }
+        }
+        _ => newest,
+    };
+
     let user_wrote_last = is_own(newest.from.address.as_deref(), &newest.from.name);
     let user_participated = headers
         .iter()
         .any(|h| is_own(h.from.address.as_deref(), &h.from.name));
-    let last_user_text = if user_wrote_last {
+    let mut last_user_text = if user_wrote_last {
         newest
             .text
             .as_deref()
@@ -218,6 +296,11 @@ pub fn snapshot_thread(
         .find(|h| !is_own(h.from.address.as_deref(), &h.from.name))
         .unwrap_or(&newest);
 
+    // An answer goes to somebody who wrote here. Passed on to a colleague, it's none: whoever asked is
+    // still waiting. (Nor is it called one where a reply goes to an address nobody wrote from.)
+    let wrote: Vec<String> = headers.iter().filter_map(|h| h.from.address.as_deref()).map(|a| a.trim().to_ascii_lowercase()).filter(|a| !own.contains(a)).collect();
+    let answers = newest.to.iter().chain(&newest.cc).filter_map(|p| p.address.as_deref()).any(|a| wrote.contains(&a.trim().to_ascii_lowercase()));
+    let replied = user_wrote_last && answers && !is_own(ext.from.address.as_deref(), &ext.from.name);
     let from_name = ext.from.name.clone();
     let from_addr = ext.from.address.clone().unwrap_or_default();
     let from_lower = from_addr.trim().to_ascii_lowercase();
@@ -256,8 +339,9 @@ pub fn snapshot_thread(
         .authenticated_domain(account, &newest.id)
         .ok()
         .flatten();
-    let has_impostor =
-        crate::impostor::check(store, account, ext, &ext.from.name, &own).is_some();
+    let impostor = crate::impostor::check(store, account, ext, &ext.from.name, &own);
+    let has_impostor = impostor.is_some();
+    let impostor_warns = impostor.as_ref().is_some_and(inbox_api::Impostor::warns);
 
     let attachments: Vec<AttachmentInput> = newest
         .attachments
@@ -274,7 +358,7 @@ pub fn snapshot_thread(
         })
         .collect();
 
-    let pre = preextract(&PreExtractInput {
+    let mut pre = preextract(&PreExtractInput {
         subject: &title,
         from_name: &from_name,
         from_addr: &from_addr,
@@ -291,7 +375,7 @@ pub fn snapshot_thread(
     // Extract deterministic HeroFact via glance ONLY when the newest message is external
     // (not from_me), not a draft, and not impostor-flagged. JSON-LD blocks are gated inside
     // `glance::read_for_triage` on `authenticated_domain` matching the sender's registrable domain.
-    let is_draft = newest.id != newest_entry_id
+    let is_draft = !is_input
         || newest
             .mailboxes
             .iter()
@@ -303,18 +387,29 @@ pub fn snapshot_thread(
     };
     let glance_ran = !user_wrote_last && !is_draft && !has_impostor;
     let (hero, hero_from_json_ld) = if glance_ran {
-        match glance::read_for_triage(&glance::Source {
+        let source = glance::Source {
             subject: &title,
             from: newest.from.address.as_deref(),
             text: glance_text,
             html: html_str.as_deref(),
             authenticated: auth_domain.as_deref(),
             date_ms: newest.date,
-        }) {
+        };
+        // An amount is only for mail from somebody the person has dealt with, or who is shown to be
+        // who they say (`glance::may_say`).
+        let known = has_written_to || store.heard_before(account, &from_addr, newest.date)?;
+        if glance::undone_by_phone(&glance_text.to_ascii_lowercase()) {
+            // An invented bill's amount is said nowhere, nor offered to be paid.
+            pre.amounts.clear();
+        }
+        pre.hush = glance::hush(&source, impostor_warns);
+        match glance::card(&source, known) {
             Some((g, from_ld)) => (Some(g.into()), from_ld),
             None => (None, false),
         }
     } else {
+        // Mail as from somebody it isn't: the warning over it is what's said.
+        pre.hush = glance::Hush { amount: has_impostor, date: has_impostor };
         (None, false)
     };
 
@@ -332,7 +427,28 @@ pub fn snapshot_thread(
         None
     };
 
-    let has_invite = newest.invite.is_some() || pre.attachments.iter().any(|a| a.is_ics);
+    let calendar = newest.invite.is_some() || pre.attachments.iter().any(|a| a.is_ics);
+    // Theirs is the answer when it came last: their own mail that says so brings a calendar file too.
+    // The one kept for the invitation goes first: it's known before that mail's file is, and it's
+    // the newer one while a changed answer hasn't gone out yet.
+    let mut kept_here = None;
+    if user_wrote_last && answer_sent(&last_user_text).is_some() {
+        for h in &headers {
+            kept_here = store.message_answer(account, &h.id)?.as_deref().and_then(answer_kept).or(kept_here);
+        }
+    }
+    let invite_said = if user_wrote_last {
+        kept_here.or_else(|| answer_sent(&last_user_text).filter(|_| calendar))
+    } else if !calendar {
+        None
+    } else {
+        store.message_answer(account, &newest.id)?.as_deref().and_then(answer_kept)
+    };
+    if invite_said.is_some() {
+        // Nobody owes an answer to an answer.
+        last_user_text.clear();
+    }
+    let has_invite = calendar && !user_wrote_last && invite_said.is_none();
     let invite_title = newest.invite.as_ref().map(|inv| inv.title.clone());
 
     // Build chronological thread excerpt (last 4 messages, newest last) for LLM/summary context.
@@ -358,6 +474,51 @@ pub fn snapshot_thread(
         thread_excerpt.push_str(&format!("{speaker}: {snippet}"));
     }
 
+    let to_me = newest.to.iter().any(|p| is_own(p.address.as_deref(), &p.name));
+    let copied = newest.cc.iter().any(|p| is_own(p.address.as_deref(), &p.name));
+    let sent_to = |p: &&inbox_api::mail::Person| !is_own(p.address.as_deref(), &p.name);
+    let others = newest.to.iter().filter(sent_to).count();
+    // The reader alone in To is the one meant, whoever has a copy.
+    let also: Vec<(&str, &str)> = if to_me && others == 0 { vec![] } else { newest.to.iter().chain(&newest.cc).filter(sent_to).map(|p| (p.name.as_str(), p.address.as_deref().unwrap_or(""))).collect() };
+    let addressed = if to_me {
+        if others <= 3 { Addressed::Directly } else { Addressed::Among }
+    } else if copied {
+        Addressed::Copied
+    } else {
+        Addressed::NotNamed
+    };
+    let sent = store.sent_signals(account, &newest.id)?.unwrap_or_default();
+    let colleague = crate::impostor::same_organisation(&from_addr, &own);
+    let known = has_written_to || user_participated || colleague;
+    // Somebody new who asks for gift cards, a transfer or a password isn't who needs the reader, whatever
+    // name they go by. It stays on Home, with the new people.
+    let stranger_wants_money = !known && is_human && asks::is_person(&from_name, &from_addr) && crate::impostor::wants_money_or_password(store, account, &newest.id, plain_text);
+    // Nobody asks in a message of the person's own.
+    let ask = if user_wrote_last {
+        asks::Reading::default()
+    } else {
+        asks::read(&asks::Message {
+            subject: &title,
+            text: &pre.visible_text,
+            // Mail written only in HTML has a stub for its plain part.
+            whole: if plain_text.len() * 2 < pre.visible_text.len() { &pre.visible_text } else { plain_text },
+            first_name: &store.own_first_name(account)?,
+            addressed,
+            others: &also,
+            human: is_human && (known || asks::is_person(&from_name, &from_addr)),
+            known,
+            // A group relays what one person wrote: its list headers are the group's.
+            bulk: !inbox_store::text::relayed(&from_name) && (sent.unsubscribe || sent.bulk || sent.list || has_unsubscribe),
+            threaded: sent.reply_token,
+            amount: !pre.amounts.is_empty(),
+            due_ms: due_of(hero.as_ref(), &pre),
+            sent_ms: newest.date,
+            code: matches!(hero, Some(HeroFact::Code { .. })),
+            invite: has_invite && !answers_invite(&title),
+            impostor_warns: impostor_warns || stranger_wants_money,
+        })
+    };
+
     Ok(Some(ThreadSnapshot {
         account: account.to_owned(),
         conversation: conversation.to_owned(),
@@ -369,6 +530,7 @@ pub fn snapshot_thread(
         from_name,
         from_addr,
         user_wrote_last,
+        replied,
         last_user_text,
         user_participated,
         has_written_to,
@@ -377,6 +539,7 @@ pub fn snapshot_thread(
         automated_reason,
         filing_bundle,
         has_invite,
+        invite_said,
         invite_title,
         sender_rule,
         subject_shape: shape,
@@ -387,7 +550,36 @@ pub fn snapshot_thread(
         hero_from_json_ld,
         glance_ran,
         thread_excerpt,
+        colleague,
+        ask,
     }))
+}
+
+/// What the person's own answer to an invitation says, as this app and most calendars write it.
+fn answer_sent(text: &str) -> Option<&'static str> {
+    let low = text.to_lowercase();
+    let first = low.lines().find(|l| !l.trim().is_empty())?;
+    let kind = if first.contains("has accepted") {
+        ActionKind::RsvpAccept
+    } else if first.contains("has declined") {
+        ActionKind::RsvpDecline
+    } else if first.contains("might attend") || first.contains("tentatively accepted") {
+        ActionKind::RsvpMaybe
+    } else {
+        return None;
+    };
+    kind.answered()
+}
+
+/// The answer this app keeps, in the row's words.
+fn answer_kept(partstat: &str) -> Option<&'static str> {
+    match partstat {
+        "ACCEPTED" => ActionKind::RsvpAccept,
+        "TENTATIVE" => ActionKind::RsvpMaybe,
+        "DECLINED" => ActionKind::RsvpDecline,
+        _ => return None,
+    }
+    .answered()
 }
 
 /// Effective OTP code for heuristic facts, summaries, and actions.
@@ -423,17 +615,69 @@ pub(crate) fn effective_amount<'a>(snap: &'a ThreadSnapshot) -> Option<&'a str> 
     snap.pre.amounts.first().map(String::as_str)
 }
 
+/// The amount that may be said of a mail, in a row or a sentence: the card's, else the one the mail
+/// itself clearly asks for (`owed::asked`). None where the card is silent on purpose, and never one of
+/// several that compete.
+fn said_amount(snap: &ThreadSnapshot) -> Option<String> {
+    match &snap.hero {
+        Some(HeroFact::Total { amount, .. }) => Some(amount.clone()),
+        _ if snap.pre.hush.amount => None,
+        _ => super::owed::asked(&snap.subject, &snap.pre.own_text),
+    }
+}
+
+/// The deadline that may be said of it (`effective_due`, which also decides where it goes).
+fn said_due(snap: &ThreadSnapshot) -> (Option<i64>, bool) {
+    if snap.pre.hush.date { (None, false) } else { effective_due(snap) }
+}
+
+/// The deadline as the mail writes it, for a sentence.
+fn said_due_words(snap: &ThreadSnapshot, source: &str) -> Option<String> {
+    said_due(snap).0.map(|ms| due_fact_value(&inbox_api::HeroWall { ms, date_only: true }, source))
+}
+
+/// The day a mail is about, where it names one alone. Of several, which is which isn't known.
+fn only_date(snap: &ThreadSnapshot) -> Option<String> {
+    if snap.pre.hush.date {
+        return None;
+    }
+    let mut dates = crate::ai::preextract::extract_dates(&format!("{}\n{}", snap.subject, snap.pre.own_text));
+    if dates.len() == 1 { dates.pop() } else { None }
+}
+
+/// The amount a payment is for, where the mail leaves no doubt: its total, else the only amount
+/// it names. The first of several can be one line of an invoice, and a button that says what
+/// it pays has to be right.
+pub(crate) fn payable_amount<'a>(snap: &'a ThreadSnapshot) -> Option<&'a str> {
+    match (&snap.hero, snap.pre.amounts.as_slice()) {
+        (Some(HeroFact::Total { amount, .. }), _) => Some(amount.as_str()),
+        // The only one there still has to be what's asked for: it can be a refund, or a price.
+        (_, [only]) => super::owed::to_pay(&snap.subject, &snap.pre.visible_text).is_some_and(|owed| owed == *only).then_some(only.as_str()),
+        _ => None,
+    }
+}
+
+/// The deadline a mail gives: an invoice's own due date, else one in its words.
+fn due_of(hero: Option<&HeroFact>, pre: &PreExtracted) -> Option<i64> {
+    match hero {
+        Some(HeroFact::Total { due: Some(w), .. }) => Some(w.ms),
+        _ => pre.due_date_ms,
+    }
+}
+
 /// Effective due date `(due_date_ms, due_date_only)`: prefers `HeroFact::Total.due` (stored as
 /// civil UTC midnight with `date_only = true`), falling back to `pre.due_date_ms` (also civil
 /// UTC midnight with `due_date_only = true`).
 pub(crate) fn effective_due(snap: &ThreadSnapshot) -> (Option<i64>, bool) {
     if let Some(HeroFact::Total { due: Some(w), .. }) = &snap.hero {
-        return (Some(w.ms), w.date_only);
+        // The sender's own date, whatever time they put on it: a wall time isn't an instant.
+        return (Some(w.ms.div_euclid(inbox_core::time::DAY_MS) * inbox_core::time::DAY_MS), true);
     }
     if let Some(ms) = snap.pre.due_date_ms {
         return (Some(ms), snap.pre.due_date_only);
     }
-    (None, false)
+    // Said by the clock or the day: that date alone.
+    (snap.pre.near_due_ms, snap.pre.near_due_ms.is_some())
 }
 
 fn package_stage_label(stage: HeroPackageStage) -> &'static str {
@@ -474,7 +718,10 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
         let is_trusted_rule = rule.source == "user"
             || rule.source == "accepted_offer"
             || (rule.source == "kind_memory" && rule.hits >= 2);
-        let security_break_glass = looks_security_alert(&subj_low, &vis_low);
+        // A remembered rule never buries a warning: what the reader calls a security problem, or the
+        // words that already lift remembered mail elsewhere.
+        let security_break_glass = (snap.ask.needs_you() && snap.ask.family == Some(Family::Security))
+            || matches!(crate::ai::kind_memory::detect_break_glass(&snap.subject, &pre.visible_text), Some(crate::ai::kind_memory::BreakGlassCue::SecurityAlert));
         if is_trusted_rule && !security_break_glass {
             let job = rule.job.unwrap_or_else(|| match rule.bucket {
                 Some(SidebarBucket::Newsletters) => AplosJob::Read,
@@ -511,9 +758,8 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
             } else {
                 DecidedBy::KindMemory
             };
-            let (due_date_ms, _) = effective_due(snap);
             let waiting_overdue =
-                compute_waiting_overdue(bucket, section, due_date_ms, snap.message_date_ms, now_ms);
+                compute_waiting_overdue(bucket, section, effective_due(snap), snap.message_date_ms, now_ms);
             let short = build_short_summary(snap, job, treatment);
             let summary = build_thread_summary(snap, job, short.as_deref());
             let (row_actions, reader_actions, quick_replies) =
@@ -531,7 +777,7 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 awaiting_reply,
                 waiting_overdue,
                 short,
-                Some(format!("Matched remembered rule for {}", snap.from_addr)),
+                Some(snap.invite_said.map_or_else(|| format!("Matched remembered rule for {}", snap.from_addr), str::to_owned)),
                 summary,
                 row_actions,
                 reader_actions,
@@ -548,12 +794,20 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
 
     // Stage 1: Protocol & Structured Fast-Path (`DecidedBy::Facts`).
     let stage1: Option<(AplosJob, Treatment, f32, &'static str, bool)> =
-        if snap.has_invite && !subj_low.starts_with("accepted:") && !subj_low.starts_with("declined:") {
+        if let Some(said) = snap.invite_said {
+            Some((AplosJob::Update, Treatment::Line, 0.97, said, false))
+        } else if snap.ask.needs_you() {
+            let why = snap.ask.why().unwrap_or("Needs your answer");
+            let full = matches!(snap.ask.family, Some(Family::Security | Family::Personal));
+            // What a bill, a parcel or an invitation wants is plain: no model is needed for those.
+            let plain = matches!(snap.ask.family, Some(Family::Payment | Family::Delivery | Family::Renewal | Family::Scheduling));
+            Some((AplosJob::Ask, if full { Treatment::Full } else { Treatment::Brief }, 0.92, why, !plain))
+        } else if snap.has_invite && !answers_invite(&snap.subject) {
             Some((
-                AplosJob::Ask,
+                AplosJob::Update,
                 Treatment::Brief,
-                0.96,
-                "Calendar invitation awaiting your RSVP",
+                0.90,
+                "Calendar invitation",
                 false,
             ))
         } else if effective_otp(snap).is_some() && pre.trust_tier >= 2 {
@@ -564,27 +818,21 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 "Sign-in verification code",
                 false,
             ))
-        } else if looks_security_alert(&subj_low, &vis_low) {
-            Some((
-                AplosJob::Ask,
-                Treatment::Full,
-                0.92,
-                "Security alert on your account",
-                true,
-            ))
         } else if matches!(
             snap.hero,
             Some(HeroFact::Package {
                 stage: HeroPackageStage::Problem,
                 ..
             })
-        ) || looks_delivery_problem(&subj_low, &vis_low)
+        ) || (looks_delivery_problem(&subj_low, &vis_low)
+            // A parcel on its way today may also say what happens when nobody is in.
+            && !matches!(snap.hero, Some(HeroFact::Package { stage: HeroPackageStage::OutForDelivery | HeroPackageStage::Delivered, .. })))
         {
             Some((
-                AplosJob::Ask,
+                AplosJob::Update,
                 Treatment::Brief,
                 0.90,
-                "Delivery issue needs action",
+                "Delivery problem",
                 false,
             ))
         } else if matches!(snap.hero, Some(HeroFact::Package { .. }))
@@ -613,13 +861,13 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
             &subj_low,
             &vis_low,
             effective_amount(snap).is_some(),
-            effective_due(snap).0.is_some(),
+            due_of(snap.hero.as_ref(), pre).is_some(),
         ) {
             Some((
-                AplosJob::Ask,
+                AplosJob::Update,
                 Treatment::Brief,
-                0.90,
-                "Unpaid bill or invoice with amount due",
+                0.86,
+                "Bill or payment notice",
                 false,
             ))
         } else if (matches!(
@@ -671,9 +919,8 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
         treatment = Treatment::Brief;
     }
 
-    let (due_date_ms, _) = effective_due(snap);
     let waiting_overdue =
-        compute_waiting_overdue(bucket, section, due_date_ms, snap.message_date_ms, now_ms);
+        compute_waiting_overdue(bucket, section, effective_due(snap), snap.message_date_ms, now_ms);
     let short = build_short_summary(snap, job, treatment);
     let summary = build_thread_summary(snap, job, short.as_deref());
     let (row_actions, reader_actions, quick_replies) =
@@ -729,7 +976,8 @@ fn finalize_record(
     reader_actions: Vec<SuggestedAction>,
     quick_replies: Vec<SuggestedAction>,
 ) -> TriageRecord {
-    let (due_date_ms, due_date_only) = effective_due(snap);
+    let (due_date_ms, due_date_only) = said_due(snap);
+    let why = snap.why_replied().or(why);
     let rec = TriageRecord {
         account: snap.account.clone(),
         conversation: snap.conversation.clone(),
@@ -746,6 +994,8 @@ fn finalize_record(
         due_date_only,
         awaiting_reply,
         waiting_overdue,
+        // (Without what the card keeps quiet: the row would read "Please pay $2,400.00 by December 28".)
+        quote: snap.ask.quote.clone().filter(|q| job == AplosJob::Ask && snap.ask.needs_you() && !says_hushed(q, snap.pre.hush, &snap.pre.verification_source)),
         why,
         prompt_injection_suspected: false,
         model: None,
@@ -764,24 +1014,38 @@ fn finalize_record(
     }
 }
 
+/// Whether a letter ends as people end one: "Yours sincerely" on a line of its own and a name under it.
+/// A shop's receipt and a program's notice don't, and a firm's letter does, though its address is an
+/// office's.
+fn signed_by_a_person(text: &str) -> bool {
+    const CLOSINGS: &[&str] = &[
+        "yours sincerely", "yours faithfully", "yours truly", "sincerely", "regards", "kind regards", "best regards", "warm regards", "with kind regards", "with best regards", "best wishes", "respectfully", "mit freundlichen grüßen", "freundliche grüße", "cordialement", "bien cordialement",
+        "atentamente", "saludos", "un saludo", "cordiali saluti", "distinti saluti", "met vriendelijke groet", "atenciosamente",
+    ];
+    // Who signs for nobody in particular.
+    const NOBODY: &[&str] = &["team", "support", "service", "services", "office", "desk", "department", "customer", "care", "billing", "accounts", "club", "committee", "crew", "staff", "studio", "shop", "store", "clinic", "library", "bank"];
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.iter().enumerate().any(|(i, line)| {
+        let closing = line.to_lowercase();
+        CLOSINGS.contains(&closing.trim_end_matches(|c: char| !c.is_alphanumeric()))
+            && lines[i + 1..].iter().take(2).any(|name| {
+                let words: Vec<&str> = name.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty()).collect();
+                (2..=4).contains(&words.len()) && words.iter().all(|w| w.starts_with(char::is_uppercase)) && !words.iter().any(|w| NOBODY.contains(&w.to_lowercase().as_str()))
+            })
+    })
+}
+
 fn classify_stage2(
     snap: &ThreadSnapshot,
     subj_low: &str,
     vis_low: &str,
 ) -> (AplosJob, Treatment, f32, &'static str, DecidedBy, bool) {
-    let pre = &snap.pre;
-    // Review / PR / approval app notifications -> Home Needs you.
-    if looks_review_request(subj_low, vis_low) {
-        return (
-            AplosJob::Ask,
-            Treatment::Brief,
-            0.88,
-            "Review or approval requested",
-            DecidedBy::Heuristic,
-            true,
-        );
+    // The headers of a comment that names the reader are a social network's, and a club's letter has a
+    // newsletter's. What somebody wrote to them, or may want from them by a day, stays on Home.
+    if matches!(snap.filing_bundle.as_str(), "Newsletters" | "Promotions" | "Social" | "Notifications") && (snap.ask.named || snap.ask.may_need_you()) {
+        let why = if snap.ask.named { "Somebody wrote to you there" } else { "Asks for something by a day" };
+        return (AplosJob::Update, Treatment::Brief, 0.86, why, DecidedBy::Heuristic, true);
     }
-
     match snap.filing_bundle.as_str() {
         "Deliveries" => (
             AplosJob::Update,
@@ -796,6 +1060,14 @@ fn classify_stage2(
             Treatment::Hidden,
             0.90,
             "Receipt or billing record",
+            DecidedBy::Heuristic,
+            false,
+        ),
+        "Newsletters" if looks_promotional(&snap.subject, &snap.pre.visible_text) => (
+            AplosJob::Other,
+            Treatment::Hidden,
+            0.86,
+            "An offer sent to a list",
             DecidedBy::Heuristic,
             false,
         ),
@@ -849,7 +1121,9 @@ fn classify_stage2(
                     true,
                 );
             }
-            if !snap.has_written_to && !snap.user_participated && snap.is_human {
+            // A shop's own mailbox isn't a new person, and neither is a colleague. A letter somebody signed
+            // is from a person, whatever office it was sent from.
+            if !snap.has_written_to && !snap.user_participated && snap.is_human && !snap.colleague && (asks::is_person(&snap.from_name, &snap.from_addr) || signed_by_a_person(&snap.pre.visible_text)) {
                 return (
                     AplosJob::NewPerson,
                     Treatment::Full,
@@ -859,32 +1133,14 @@ fn classify_stage2(
                     true,
                 );
             }
-            let asks_something = pre.visible_text.contains('?')
-                || looks_human_ask(vis_low)
-                || effective_due(snap).0.is_some();
-            if asks_something {
-                (
-                    AplosJob::Ask,
-                    if pre.human_chars <= SHORT_HUMAN_CHARS {
-                        Treatment::Full
-                    } else {
-                        Treatment::Brief
-                    },
-                    0.85,
-                    "Direct message asking for your input",
-                    DecidedBy::Heuristic,
-                    true,
-                )
-            } else {
-                (
-                    AplosJob::Update,
-                    Treatment::Full,
-                    0.75,
-                    "Message from someone you know",
-                    DecidedBy::Heuristic,
-                    true,
-                )
-            }
+            (
+                AplosJob::Update,
+                Treatment::Full,
+                0.75,
+                if snap.has_written_to || snap.user_participated || snap.colleague { "Message from someone you know" } else { "Message sent to you" },
+                DecidedBy::Heuristic,
+                true,
+            )
         }
     }
 }
@@ -928,6 +1184,9 @@ pub(crate) fn ultra_short_clean_snippet(snap: &ThreadSnapshot) -> Option<String>
         return None;
     }
     let collapsed = raw_lines.join(" ");
+    if names_hushed(&collapsed, pre.hush, &pre.verification_source) {
+        return None;
+    }
     let low = collapsed.to_ascii_lowercase();
     if low.contains("http://")
         || low.contains("https://")
@@ -995,14 +1254,18 @@ pub(crate) fn build_short_summary(
             (None, None) => st.to_owned(),
         }
     } else if let Some(HeroFact::Total { kind, amount, due, .. }) = &snap.hero {
+        // Nobody has to pay what is collected from them.
+        let collected = *kind == HeroTotalKind::Invoice && asks::collects_itself(&pre.visible_text);
         match (kind, due) {
+            (HeroTotalKind::Invoice, Some(w)) if collected => format!("{amount} collected automatically {}", due_fact_value(w, verify_src.as_ref())),
+            (HeroTotalKind::Invoice, None) if collected => format!("{amount} collected automatically"),
             (HeroTotalKind::Invoice, Some(w)) => {
                 format!("{amount} invoice due {}", due_fact_value(w, verify_src.as_ref()))
             }
             (HeroTotalKind::Invoice, None) => format!("{amount} invoice due"),
             (HeroTotalKind::Refund, _) => format!("{amount} refund"),
             (HeroTotalKind::Receipt, _) => {
-                if let Some(date) = pre.dates.first() {
+                if let Some(date) = only_date(snap) {
                     format!("{amount} paid on {date}")
                 } else {
                     format!("{amount} paid")
@@ -1010,35 +1273,29 @@ pub(crate) fn build_short_summary(
             }
         }
     } else if let Some(track) = pre.tracking.first() {
-        if let Some(date) = pre.dates.first() {
+        if let Some(date) = only_date(snap) {
             format!("{} {}, arriving {date}", track.carrier, track.code)
         } else {
             format!("{} tracking {}", track.carrier, track.code)
         }
     } else if let Some(flight) = pre.flight_refs.first() {
-        if let Some(date) = pre.dates.first() {
+        if let Some(date) = only_date(snap) {
             format!("Flight {flight} on {date}")
         } else {
             format!("Flight {flight}")
         }
     } else if job == AplosJob::Ask
-        && let Some(amt) = effective_amount(snap)
+        // A budget waiting for a sign-off names amounts too, and nobody owes them.
+        && snap.ask.family == Some(Family::Payment)
+        && let Some(amt) = said_amount(snap)
     {
-        if let Some(date) = pre.dates.first() {
+        if let Some(date) = said_due_words(snap, verify_src.as_ref()) {
             format!("{amt} due {date}")
         } else {
             format!("{amt} payment due")
         }
-    } else if job == AplosJob::Record
-        && let Some(amt) = effective_amount(snap)
-    {
-        if let Some(date) = pre.dates.first() {
-            format!("{amt} paid on {date}")
-        } else {
-            format!("{amt} paid")
-        }
     } else if let Some(inv_title) = &snap.invite_title {
-        if let Some(date) = pre.dates.first() {
+        if let Some(date) = only_date(snap) {
             format!("{inv_title} — {date}")
         } else {
             inv_title.clone()
@@ -1050,11 +1307,17 @@ pub(crate) fn build_short_summary(
     // Priority 0 guarantee: every non-injection email across ALL treatments and buckets gets a
     // clean, fluff-free, verified 1-line summary. Try primary -> distilled body -> distilled
     // subject -> scrubbed sender note so `short_summary` is never `None`/empty.
-    for raw in [
-        primary,
-        first_substantive_line(&pre.visible_text, &snap.subject),
-        distill_subject_fallback(&snap.subject),
-    ] {
+    // The mail's own sentence isn't lifted out where its amount isn't to be said either: not at all, or
+    // as one of several that compete.
+    let compete = super::owed::compete(&snap.subject, &pre.own_text);
+    let quiet = |line: &str| names_hushed(line, pre.hush, &pre.verification_source);
+    let hushed = |line: &str| {
+        let named = crate::ai::preextract::extract_amounts(line);
+        quiet(line) || !named.is_empty() && compete && said_amount(snap).is_none_or(|said| named != [said])
+    };
+    let lines = [primary, first_substantive_line(&pre.visible_text, &snap.subject)].into_iter().filter(|l| !hushed(l));
+    // Nor is the subject said again with what's kept quiet (the row shows it as it was written).
+    for raw in lines.chain(Some(distill_subject_fallback(&snap.subject)).filter(|l| !quiet(l))) {
         let cleaned = sanitize_summary_candidate(&raw, pre.trust_tier);
         if cleaned.is_empty() {
             continue;
@@ -1249,8 +1512,17 @@ fn first_substantive_line(visible_text: &str, subject: &str) -> String {
         {
             continue;
         }
-        // Take first sentence (preserving '?' on questions, removing trailing '.'/'!').
-        let sentence = extract_first_sentence(t);
+        // Take first sentence (preserving '?' on questions, removing trailing '.'/'!'). "Perfect."
+        // says too little alone and "Approved." all that matters: a short one keeps the next with it.
+        let mut sentence = extract_first_sentence(t);
+        while sentence.chars().count() < 10 && t.starts_with(sentence.as_str()) {
+            let after = t[sentence.len()..].trim_start_matches(|c: char| !c.is_alphanumeric());
+            let next = extract_first_sentence(after);
+            if next.is_empty() || !after.starts_with(next.as_str()) {
+                break;
+            }
+            sentence = t[..t.len() - after.len() + next.len()].to_owned();
+        }
         if sentence.chars().count() >= 10 {
             return truncate_clean(&sentence, 88);
         }
@@ -1305,6 +1577,25 @@ fn distill_subject_fallback(subject: &str) -> String {
     truncate_clean(s, 88)
 }
 
+/// `text` without its emoji, each whole: what joins several into one (a family, a flag, a skin
+/// tone) goes with them and never stays behind as a gap. The same joiner between letters is part
+/// of the writing (Persian, Hindi) and stays.
+fn without_emoji(text: &str) -> String {
+    let (mut out, mut gone, mut joined) = (String::with_capacity(text.len()), false, false);
+    for c in text.chars() {
+        let joins = c == '\u{200d}';
+        let marks = matches!(c, '\u{fe0e}' | '\u{fe0f}' | '\u{20e3}' | '\u{e0020}'..='\u{e007f}');
+        let emoji = matches!(c as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF) || c == '\u{fe0f}';
+        // What an emoji is joined to is part of it, whatever it is alone (the black cat's square).
+        gone = emoji || joined || (gone && (joins || marks));
+        joined = gone && joins;
+        if !gone {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn sanitize_summary_candidate(raw: &str, trust_tier: u8) -> String {
     // Strip URLs, email addresses, markdown, emojis, and '!' token-by-token.
     let mut words = Vec::new();
@@ -1320,15 +1611,12 @@ fn sanitize_summary_candidate(raw: &str, trust_tier: u8) -> String {
         {
             continue;
         }
-        let cleaned_tok: String = tok
+        let cleaned_tok = without_emoji(&tok
             .replace("**", "")
             .replace("__", "")
             .replace(['!', '`'], "")
             .replace("??", "?")
-            .replace("...", "…")
-            .chars()
-            .filter(|c| !matches!(*c as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF | 0xFE0F))
-            .collect();
+            .replace("...", "…"));
         if !cleaned_tok.is_empty() {
             words.push(cleaned_tok);
         }
@@ -1679,23 +1967,13 @@ fn build_thread_summary(
                     copyable: true,
                 });
             }
-            if let Some(amt) = pre.amounts.first() {
-                facts.push(SummaryFact {
-                    label: "Amount".into(),
-                    value: amt.clone(),
-                    copyable: true,
-                });
+            if let Some(value) = said_amount(snap) {
+                facts.push(SummaryFact { label: "Amount".into(), value, copyable: true });
             }
-            if let Some(date) = pre.dates.first() {
-                facts.push(SummaryFact {
-                    label: if pre.due_date_ms.is_some() {
-                        "Due".into()
-                    } else {
-                        "Date".into()
-                    },
-                    value: date.clone(),
-                    copyable: false,
-                });
+            if let Some(value) = said_due_words(snap, verify_src.as_ref()) {
+                facts.push(SummaryFact { label: "Due".into(), value, copyable: false });
+            } else if let Some(value) = only_date(snap) {
+                facts.push(SummaryFact { label: "Date".into(), value, copyable: false });
             }
             if let Some(tr) = pre.tracking.first() {
                 facts.push(SummaryFact {
@@ -1783,10 +2061,9 @@ fn build_actions(
 
     let mut row_candidates = Vec::new();
     let mut reader_actions = Vec::new();
-    let mut quick_replies = Vec::new();
 
     // 1. Real ICS invite pair: Accept + Decline.
-    if snap.has_invite && bucket == SidebarBucket::Home {
+    if snap.has_invite && !answers_invite(&snap.subject) && bucket == SidebarBucket::Home {
         let accept = build_verified_action(
             ActionKind::RsvpAccept,
             ActionSlot::RowPrimary,
@@ -1841,7 +2118,8 @@ fn build_actions(
             .links
             .iter()
             .find(|l| l.hint == LinkHint::Track)
-            .or_else(|| pre.links.first())
+            // Any other link only where it's the sender's own or a carrier's.
+            .or_else(|| pre.links.first().filter(|l| link_allowed_for_action(ActionKind::TrackPackage, l, pre.sender_domain.as_deref(), pre.trust_tier)))
     {
         let carrier = match &snap.hero {
             Some(HeroFact::Package { carrier: Some(c), .. }) => c.as_str(),
@@ -1865,18 +2143,20 @@ fn build_actions(
 
     // 4. Unpaid bill / invoice -> Pay {amount} (strictly requires ConfirmPopover + domain/processor check).
     if job == AplosJob::Ask
-        && let Some(amt) = effective_amount(snap)
-        && let Some(link) = pre.links.iter().find(|l| l.hint == LinkHint::Pay)
+        && effective_amount(snap).is_some()
+        // The opened mail goes by the row's rule: never for a sender nobody has confirmed, and only
+        // to their own site or a payment company's.
+        && let Some(link) = pre.links.iter().find(|l| l.hint == LinkHint::Pay && link_allowed_for_action(ActionKind::PayInvoice, l, pre.sender_domain.as_deref(), pre.trust_tier))
     {
         let pay = build_verified_action(
             ActionKind::PayInvoice,
             ActionSlot::RowPrimary,
             Some(link),
             None,
-            Some(amt),
+            payable_amount(snap),
             None,
             None,
-            Some(format!("Pay {amt} at {}", link.host)),
+            Some(payable_amount(snap).map_or_else(|| format!("Pay at {}", link.host), |amt| format!("Pay {amt} at {}", link.host))),
         );
         row_candidates.push(pay.clone());
         let mut r_pay = pay;
@@ -1884,36 +2164,20 @@ fn build_actions(
         reader_actions.push(r_pay);
     }
 
-    // 5. App review/sign request -> Review PR / Sign doc.
+    // 5. A service's own button that asks for something -> Approve, Submit, Confirm, Sign…
     if job == AplosJob::Ask
-        && let Some(link) = pre.links.iter().find(|l| l.hint == LinkHint::Review)
+        && let Some(act) = super::ask_action::of_links(&snap.subject, &pre.visible_text, &pre.links, pre.sender_domain.as_deref(), pre.trust_tier)
     {
-        let variant = if link.url.contains("/pull/") || link.label.to_ascii_lowercase().contains("pr") {
-            "PR"
-        } else if link.label.to_ascii_lowercase().contains("sign") || link.registrable.contains("docusign") {
-            "sign"
-        } else {
-            "doc"
-        };
-        let rev = build_verified_action(
-            ActionKind::ReviewDoc,
-            ActionSlot::RowPrimary,
-            Some(link),
-            None,
-            None,
-            None,
-            Some(variant),
-            Some(format!("Open on {}", link.host)),
-        );
-        row_candidates.push(rev.clone());
-        let mut r_rev = rev;
-        r_rev.slot = ActionSlot::ReaderAction;
-        reader_actions.push(r_rev);
+        let mut reader = act.clone();
+        reader.slot = ActionSlot::ReaderAction;
+        reader.emphasis = ActionEmphasis::Secondary;
+        row_candidates.push(act);
+        reader_actions.push(reader);
     }
 
     // 6. Overdue Waiting-on (>= 3 days or promised reply date passed) -> 1-click "Follow up" AI draft pill
-    //    (NEVER on no-reply/automated senders).
-    if waiting_overdue && snap.is_human && !snap.is_automated && !is_no_reply_or_automated_sender(&snap.from_addr) {
+    //    (only where the person asked for something: `may_nudge`).
+    if waiting_overdue && may_nudge(snap) {
         let row_fu = build_waiting_overdue_action(snap, ActionSlot::RowPrimary);
         let reader_fu = build_waiting_overdue_action(snap, ActionSlot::ReaderAction);
         row_candidates.insert(0, row_fu);
@@ -1921,12 +2185,14 @@ fn build_actions(
     }
 
     // Reader-only contextual actions (attachments, unsubscribe, AI draft reply / reply all).
-    if let Some(att) = pre.attachments.first() {
+    // Never a program's, an installer's or a script's: nothing offers to open one.
+    if let Some(att) = pre.attachments.iter().find(|a| inbox_core::program::program(&a.name, &a.mime, None).is_none()) {
         let mut act = SuggestedAction::new(
             action_id(ActionKind::ViewAttachment, &att.id),
             ActionKind::ViewAttachment,
             ActionSlot::ReaderAction,
-            template_label(ActionKind::ViewAttachment, None),
+            // Several: the button goes to the list of them, so it says so.
+            if pre.attachments.iter().filter(|a| !a.is_ics && !a.name.to_ascii_lowercase().ends_with(".p7s")).count() > 1 { "View files".to_owned() } else { template_label(ActionKind::ViewAttachment, None) },
         );
         act.detail = Some(att.name.clone());
         reader_actions.push(act);
@@ -1971,26 +2237,12 @@ fn build_actions(
         );
         draft_act.detail = Some("Draft a concise reply in the composer".into());
         reader_actions.push(draft_act);
-
-        // Quick-reply chips for direct human questions (reader only).
-        if pre.visible_text.contains('?') {
-            for (label, body) in [
-                ("Sounds good", "Sounds good, works for me!"),
-                ("Let me check", "Thanks — let me check on my end and get back to you shortly."),
-                ("Thanks!", "Thanks for letting me know!"),
-            ] {
-                let mut chip = SuggestedAction::new(
-                    action_id(ActionKind::QuickReply, label),
-                    ActionKind::QuickReply,
-                    ActionSlot::QuickReply,
-                    label,
-                );
-                chip.draft_body = Some(body.into());
-                quick_replies.push(chip);
-            }
-        }
     }
 
+    // Answered, a row that keeps its place for a while has no button where Accept was pressed.
+    if snap.invite_said.is_some() {
+        row_candidates.clear();
+    }
     let row_actions = sanitize_row_actions(
         row_candidates,
         bucket,
@@ -2011,10 +2263,11 @@ fn build_actions(
         other_recipient_count: snap.other_recipient_count,
         prompt_injection: false,
         trust_tier: pre.trust_tier,
+        nothing_to_pay: nothing_to_pay(pre),
     };
     let reader_actions = sanitize_reader_actions(reader_actions, &reader_ctx);
-    let quick_replies = sanitize_quick_replies(quick_replies, &reader_ctx);
-    (row_actions, reader_actions, quick_replies)
+    // No answers of the app's own making: without a model, nobody has read the question.
+    (row_actions, reader_actions, Vec::new())
 }
 
 // =================================================================================================
@@ -2055,23 +2308,6 @@ fn looks_automated_address(addr: &str) -> bool {
         )
 }
 
-fn looks_security_alert(subj: &str, body: &str) -> bool {
-    let cues = [
-        "suspicious sign-in",
-        "suspicious login",
-        "unauthorized",
-        "account locked",
-        "account suspended",
-        "password was changed",
-        "password changed",
-        "unusual activity",
-        "security alert",
-        "fraud alert",
-        "new sign-in from",
-    ];
-    cues.iter().any(|c| subj.contains(c) || body.contains(c))
-}
-
 fn looks_delivery_problem(subj: &str, body: &str) -> bool {
     let cues = [
         "delivery exception",
@@ -2080,7 +2316,6 @@ fn looks_delivery_problem(subj: &str, body: &str) -> bool {
         "missed delivery",
         "customs fee",
         "address problem",
-        "signature required",
     ];
     cues.iter().any(|c| subj.contains(c) || body.contains(c))
 }
@@ -2181,18 +2416,41 @@ fn looks_paid_receipt(subj: &str, body: &str) -> bool {
         || (subj.contains("invoice") && (body.contains("paid") || body.contains("payment received")))
 }
 
-fn looks_review_request(subj: &str, body: &str) -> bool {
-    let cues = [
-        "requested your review",
-        "review requested",
-        "please sign",
-        "signature requested",
-        "needs your approval",
-        "approval requested",
-        "assigned you to",
-        "mentioned you in",
+impl ThreadSnapshot {
+    /// The one reason for a conversation the person has had the last word in, whoever sorted it. (An
+    /// invitation's answer says which.)
+    pub(crate) fn why_replied(&self) -> Option<String> {
+        (self.replied && self.invite_said.is_none()).then(|| inbox_api::REPLIED.to_owned())
+    }
+}
+
+/// "Accepted: Standup" is somebody's answer to an invitation, and "Canceled: Standup" its end:
+/// neither is one to answer.
+fn answers_invite(subject: &str) -> bool {
+    let low = subject.trim_start().to_lowercase();
+    [
+        "accepted:", "declined:", "tentative:", "tentatively accepted:", "canceled:", "cancelled:", "canceled event", "cancelled event", "canceled meeting", "cancelled meeting", "abgesagt:", "abgesagter termin", "annulé", "événement annulé", "cancelado:", "evento cancelado", "annullato:", "evento annullato", "geannuleerd:",
+        "geannuleerde afspraak", "inställt:", "avlyst:", "aflyst:",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p))
+}
+
+/// Whether list mail sells something: it makes an offer, and in a long mail more than one, or one
+/// among several prices. Prices alone never do, since plenty of newsletters are about money, nor does
+/// a newsletter asking for paid subscribers.
+fn looks_promotional(subject: &str, text: &str) -> bool {
+    const OFFERS: &[&str] = &[
+        "% off", "save $", "save up to", "free shipping", "shop now", "shop the", "order now", "add to cart", "promo code", "discount code", "limited time", "limited-time", "today only", "ends tonight", "ends sunday",
+        "ends monday", "ends friday", "ends soon", "last chance", "gift card", "book now", "book a demo", "start your free", "upgrade now", "upgrade today", "early bird", "early-bird", "register now", "register free",
+        "save your seat", "save your spot", "we miss you", "% de descuento", "% rabatt", "% de réduction", "% de desconto", "% di sconto", "% korting",
     ];
-    cues.iter().any(|c| subj.contains(c) || body.contains(c))
+    let all = format!("{subject}\n{text}").to_lowercase();
+    let sale = all.split(|c: char| !c.is_alphanumeric()).any(|w| w == "sale");
+    let offers = OFFERS.iter().filter(|o| all.contains(**o)).count() + usize::from(sale);
+    let chars: Vec<char> = all.chars().collect();
+    let prices = chars.windows(2).filter(|w| matches!(w[0], '$' | '€' | '£' | '¥') && w[1].is_ascii_digit()).count();
+    if all.split_whitespace().count() < 200 { offers >= 1 } else { offers >= 2 || (offers == 1 && prices >= 3) }
 }
 
 fn looks_marketing_or_digest(subj: &str, body: &str) -> bool {
@@ -2274,6 +2532,22 @@ mod tests {
             Some((g, from_ld)) => (Some(g.into()), from_ld),
             None => (None, false),
         };
+        let known = bundle == "People";
+        let ask = asks::read(&asks::Message {
+            subject,
+            text: &pre.visible_text,
+            whole: &pre.visible_text,
+            first_name: "Jordan",
+            addressed: Addressed::Directly,
+            human: !automated && (known || asks::is_person(from_name, from_addr)),
+            known,
+            bulk: automated,
+            amount: !pre.amounts.is_empty(),
+            due_ms: due_of(hero.as_ref(), &pre),
+            sent_ms: now - 60_000,
+            code: matches!(hero, Some(HeroFact::Code { .. })),
+            ..asks::Message::default()
+        });
         ThreadSnapshot {
             account: "acct1".into(),
             conversation: "conv1".into(),
@@ -2285,6 +2559,7 @@ mod tests {
             from_name: from_name.into(),
             from_addr: from_addr.into(),
             user_wrote_last: false,
+            replied: false,
             last_user_text: String::new(),
             user_participated: false,
             has_written_to: bundle == "People",
@@ -2293,6 +2568,7 @@ mod tests {
             automated_reason: automated.then(|| "bulk".into()),
             filing_bundle: bundle.into(),
             has_invite: false,
+            invite_said: None,
             invite_title: None,
             sender_rule: None,
             subject_shape: subject_shape(subject),
@@ -2303,7 +2579,90 @@ mod tests {
             hero_from_json_ld,
             glance_ran: true,
             thread_excerpt: body.into(),
+            colleague: false,
+            ask,
         }
+    }
+
+    #[test]
+    fn a_called_off_event_is_nothing_to_answer() {
+        for subject in ["Canceled: Budget talk", "Cancelled event: Standup @ Tue", "Abgesagt: Planung", "Accepted: Standup"] {
+            assert!(answers_invite(subject), "{subject}");
+        }
+        assert!(!answers_invite("Invitation: Budget talk") && !answers_invite("Your order was canceled"));
+    }
+
+    #[test]
+    fn an_answered_invitation_asks_nothing_more() {
+        let now = 1_797_552_000_000i64;
+        let mut snap = mk_snap("Invitation: Choir on Sunday", "Kim Ode", "kim@example.com", "Can you make it on Sunday at 3 PM? Please let me know.", "People", false);
+        snap.has_invite = true;
+        let asked = classify(&snap, now).record;
+        assert_eq!(asked.section, Some(HomeSection::NeedsYou));
+        assert_eq!(asked.row_actions.iter().filter(|a| a.kind.answered().is_some()).count(), 2);
+
+        // Answered here, before the reply has gone out.
+        (snap.has_invite, snap.invite_said) = (false, Some("Accepted"));
+        let done = classify(&snap, now);
+        assert_eq!((done.record.section, done.record.awaiting_reply, done.needs_llm), (Some(HomeSection::Updates), false, false));
+        assert_eq!(done.record.why.as_deref(), Some("Accepted"));
+        assert!(done.record.row_actions.is_empty(), "{:?}", done.record.row_actions);
+
+        // Then the person's own mail that says so comes last: nobody owes it an answer.
+        snap.user_wrote_last = true;
+        let sent = classify(&snap, now).record;
+        assert_eq!((sent.section, sent.awaiting_reply), (Some(HomeSection::Updates), false));
+
+        assert_eq!(answer_sent("\nAlpha Test has accepted.\n"), Some("Accepted"));
+        assert_eq!(answer_sent("Alpha Test might attend."), Some("Answered maybe"));
+        assert_eq!(answer_sent("Alpha Test has declined."), Some("Declined"));
+        assert_eq!(answer_sent("Here is the invitation again.\nKim has accepted."), None);
+        assert_eq!(["ACCEPTED", "TENTATIVE", "DECLINED", "DELEGATED"].map(answer_kept), [Some("Accepted"), Some("Answered maybe"), Some("Declined"), None]);
+    }
+
+    #[test]
+    fn a_question_answered_says_so() {
+        let now = 1_797_552_000_000i64;
+        let mut snap = mk_snap("The workshop room", "Kim Ode", "kim@example.com", "Could you confirm which room you prefer by Friday?", "People", false);
+        assert_ne!(classify(&snap, now).record.why.as_deref(), Some(inbox_api::REPLIED));
+        // As it's read once their own mail is the newest: what was asked before it isn't asked any more.
+        (snap.user_wrote_last, snap.replied, snap.ask) = (true, true, asks::Reading::default());
+        for (text, section) in [("Thanks, sounds great!", HomeSection::Updates), ("Room 4B is fine, thank you.", HomeSection::WaitingOn), ("Room 4B, please. Could you send me the address?", HomeSection::WaitingOn)] {
+            snap.last_user_text = text.into();
+            let sent = classify(&snap, now).record;
+            assert_eq!((sent.section, sent.why.as_deref()), (Some(section), Some(inbox_api::REPLIED)), "{text}");
+        }
+        // Their own mail that nobody has answered isn't a reply.
+        snap.replied = false;
+        assert_ne!(classify(&snap, now).record.why.as_deref(), Some(inbox_api::REPLIED));
+    }
+
+    #[test]
+    fn a_question_gets_no_canned_answers() {
+        for (subject, body) in [("Lunch?", "How about the new ramen counter at 12:30?"), ("Dad", "Dad fell again last night and they're keeping him in. Can you come tomorrow?"), ("Contract", "Could you confirm you'll sign the contract on Friday? Does that work for you?")] {
+            let r = classify(&mk_snap(subject, "Kim Ode", "kim@example.com", body, "People", false), 1_797_552_000_000).record;
+            assert!(r.quick_replies.is_empty(), "{subject}: {:?}", r.quick_replies);
+        }
+    }
+
+    #[test]
+    fn an_emoji_leaves_a_summary_whole() {
+        for (raw, want) in [
+            // A family, joined from four; a flag; a skin tone; a black cat; a heart with its mark.
+            ("\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466} Family photos from Sunday", "Family photos from Sunday"),
+            ("\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f} Trip to Skye", "Trip to Skye"),
+            ("Dinner \u{1f44d}\u{1f3fd} at seven", "Dinner at seven"),
+            ("\u{1f408}\u{200d}\u{2b1b} Vet on Friday", "Vet on Friday"),
+            ("With \u{2764}\u{fe0f}\u{200d}\u{1f525} from Ana", "With from Ana"),
+            // The same joiners inside a word are how it's written.
+            ("\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}", "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}"),
+            ("\u{0915}\u{094d}\u{200d}\u{0937}", "\u{0915}\u{094d}\u{200d}\u{0937}"),
+        ] {
+            let said = raw.split_whitespace().map(without_emoji).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+            assert_eq!(said, want, "{raw}");
+            assert!(!sanitize_summary_candidate(raw, 3).starts_with(|c: char| c == '\u{200d}' || c.is_whitespace()));
+        }
+        assert_eq!(sanitize_summary_candidate("\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466} Family photos from Sunday", 3), "Family photos from Sunday");
     }
 
     #[test]
@@ -2371,6 +2730,96 @@ mod tests {
             r.record.short_summary.as_deref(),
             Some("Are you free for lunch Thursday at noon?")
         );
+    }
+
+    #[test]
+    fn a_parcel_arriving_today_is_no_problem_and_a_stuck_one_needs_you() {
+        let now = 1_797_552_000_000;
+        let fine = mk_snap("Out for delivery: your parcel arrives today", "SwiftCourier", "tracking@swiftcourier.com", "Your parcel is out for delivery and arrives today by 8pm. Signature required on delivery.", "Deliveries", true);
+        let r = classify(&fine, now).record;
+        assert_eq!(r.section, Some(HomeSection::Updates));
+        assert!(!r.why.unwrap_or_default().contains("problem"));
+        let stuck = mk_snap("We missed you", "SwiftCourier", "tracking@swiftcourier.com", "We tried to deliver your parcel today but nobody was home. Please choose a new delivery day by Friday or it will be returned to the sender.", "Deliveries", true);
+        let r = classify(&stuck, now).record;
+        assert_eq!((r.section, r.why.as_deref()), (Some(HomeSection::NeedsYou), Some("Needs a look")));
+    }
+
+    #[test]
+    fn a_mention_and_a_club_letter_stay_on_home() {
+        let now = 1_787_000_000_000;
+        let ask = mk_snap("Ines Duarte mentioned you in a comment", "Pages and Co", "no-reply@docs.pagesco.example", "Ines Duarte mentioned you in \"Client deck\"\n\n\"@Jordan can you check whether the 18% on slide 7 is before or after tax? It goes out tonight.\"\n\nOpen the document", "Social", true);
+        assert_eq!(classify(&ask, now).record.section, Some(HomeSection::NeedsYou));
+        let thanks = mk_snap("Ines Duarte mentioned you in a comment", "Pages and Co", "no-reply@docs.pagesco.example", "Ines Duarte mentioned you in \"Client deck\"\n\n\"Thanks to @Jordan for the numbers.\"\n\nOpen the document", "Social", true);
+        assert_eq!(classify(&thanks, now).record.section, Some(HomeSection::Updates));
+        let noise = mk_snap("kat_runs liked your photo", "Bubblegram", "no-reply@bubblegram.example", "kat_runs and 13 others liked your photo.", "Social", true);
+        assert_eq!(classify(&noise, now).record.section, None);
+    }
+
+    #[test]
+    fn a_strangers_signed_letter_is_from_a_new_person() {
+        let now = 1_787_000_000_000;
+        let place = |name: &str, addr: &str, text: &str| {
+            let r = classify(&mk_snap("Our reference 4471", name, addr, text, "Unfiled", false), now).record;
+            (r.section, r.why.unwrap_or_default())
+        };
+        let letter = "Dear Jordan Ellis,\n\nWe act for the owner of the adjoining house. The enclosed papers set out what is planned and what it means for you.\n\nYours sincerely,\nMargaret Hale\nHale Bryant";
+        assert_eq!(place("Hale Bryant Solicitors", "office@halebryant.example", letter), (Some(HomeSection::NewPeople), "First-time message from an individual".to_owned()));
+        // A shop's receipt, a notice, and a team that signs as one.
+        for text in [
+            "Your order is confirmed. We'll write again when it is on its way.",
+            "Thank you for your visit.\n\nKind regards,\nThe Harbour Team",
+            "Two tickets for Saturday are attached. Doors open at seven.\n\nSee you there!\nRivertown Cinema",
+        ] {
+            assert_eq!(place("Rivertown Cinema", "boxoffice@rivertowncinema.example", text).0, Some(HomeSection::Updates), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_line_says_something() {
+        assert_eq!(first_substantive_line("Perfect. The party starts at 4 so that's plenty of time.", "Pip's party"), "Perfect. The party starts at 4 so that's plenty of time");
+        assert_eq!(first_substantive_line("Approved. Nice cleanup.", "Conflict markers"), "Approved. Nice cleanup");
+        assert_eq!(first_substantive_line("OK. Sure. Fine.", "Re: lunch"), "OK. Sure. Fine");
+    }
+
+    #[test]
+    fn a_colleague_and_a_shop_are_not_new_people() {
+        let at = |name: &str, address: &str| mk_snap("Hello", name, address, "Here are the notes from this morning.", "People", false);
+        let mut stranger = at("Maya Lin", "maya@acme.com");
+        stranger.has_written_to = false;
+        assert_eq!(classify(&stranger, 1_797_552_000_000).record.job, AplosJob::NewPerson);
+        stranger.colleague = true;
+        assert_eq!(classify(&stranger, 1_797_552_000_000).record.job, AplosJob::Update);
+        let mut shop = at("Bento Kitchen", "hello@bento.com");
+        shop.has_written_to = false;
+        assert_eq!(classify(&shop, 1_797_552_000_000).record.job, AplosJob::Update);
+    }
+
+    #[test]
+    fn a_budget_to_sign_off_is_not_a_payment_due() {
+        let snap = mk_snap(
+            "Q3 budget, Option B sign-off needed by 5 PM",
+            "Priya Raman",
+            "priya@acme.com",
+            "Agreed. The breakdown totals $4,800/mo with Stratus at $2,820 net.\n\nJordan, can you give final sign-off on Option B by 5:00 PM today before we lock the board deck?",
+            "People",
+            false,
+        );
+        assert_eq!(snap.ask.family, Some(Family::Approval));
+        let r = classify(&snap, 1_797_552_000_000);
+        assert_eq!(r.record.section, Some(HomeSection::NeedsYou));
+        assert!(!r.record.short_summary.unwrap_or_default().contains("payment due"));
+    }
+
+    #[test]
+    fn an_offer_sent_to_a_list_is_not_a_newsletter() {
+        assert!(looks_promotional("Winter event", "40% off boots, today only. Shop now: $59"));
+        assert!(looks_promotional("Last chance", "Our sale ends tonight."));
+        let essay = format!("{} The book costs $20.", "On keeping a paper notebook for ten years. ".repeat(40));
+        assert!(!looks_promotional("On paper", &essay));
+        assert!(!looks_promotional("Issue 318", "Three articles on databases and one on wholesale bread."));
+        assert!(!looks_promotional("Bond markets", "Short essay on yields. Read the full post on the site. Upgrade to paid ($5/month or $50/year)."));
+        let money = format!("{} Series A $12M, Series B $45M, valued at $300M on $8M of revenue.", "What the round says about the year. ".repeat(40));
+        assert!(!looks_promotional("Funding notes", &money));
     }
 
     #[test]
@@ -2462,6 +2911,75 @@ mod tests {
         assert!(due_passed.record.waiting_overdue);
         assert_eq!(due_passed.record.row_actions[0].kind, ActionKind::AiDraftReply);
         assert_eq!(due_passed.record.row_actions[0].label, "Follow up");
+    }
+
+    #[test]
+    fn a_push_for_an_answer_is_offered_only_where_the_person_asked_for_one() {
+        let now = 1_797_552_000_000i64;
+        let offered = |subject: &str, theirs: &str, own: &str| {
+            let mut snap = mk_snap(subject, "Dana Li", "dana@clientco.example", theirs, "People", false);
+            (snap.user_wrote_last, snap.user_participated, snap.has_written_to) = (true, true, true);
+            snap.last_user_text = own.into();
+            snap.message_date_ms = now - 4 * 86_400_000;
+            let r = classify(&snap, now).record;
+            let row = r.row_actions.iter().any(|a| a.label == "Follow up");
+            assert_eq!(row, r.reader_actions.iter().any(|a| a.label == "Follow up"), "{own}");
+            assert_eq!(may_nudge(&snap), row, "{own}");
+            row
+        };
+        for own in ["Could you review the updated redlines and confirm?", "Thanks. When are you free next week?", "Please send me the signed copy by Friday.", "Could you send it over by Friday.", "Could you confirm by Friday? This email and any attachments are confidential. We accept no liability for any loss.", "Let me know which room you'd like."] {
+            assert!(offered("Agreement redlines", "Here is the draft agreement.", own), "{own}");
+        }
+        for own in ["Room 4B is fine for me.", "I'll look at it tonight and write back.", "Let me know if you have any questions."] {
+            assert!(!offered("Agreement redlines", "Here is the draft agreement.", own), "{own}");
+        }
+        // Whatever was asked, not in a conversation about something hard.
+        assert!(!offered("Uncle Emeka", "He passed away this morning, just after four.", "I'm so sorry. Is there anything I can bring over?"));
+        assert!(!offered("Hello", "I start chemotherapy on Monday.", "Would you like me to drive you there?"));
+        // Theirs came last: nobody is waiting for them.
+        let mut snap = mk_snap("Agreement redlines", "Dana Li", "dana@clientco.example", "Could you confirm?", "People", false);
+        snap.last_user_text = "Could you confirm?".into();
+        assert!(!may_nudge(&snap));
+    }
+
+    #[test]
+    fn a_date_only_deadline_passes_when_its_day_ends_on_the_persons_clock() {
+        use inbox_core::LocalClock;
+        // Friday Jan 8, 2027, kept at its UTC midnight.
+        let due = 1_799_366_400_000i64;
+        let hour = 3_600_000i64;
+        let pacific = |utc: i64| LocalClock::new(utc, -8 * 3600);
+        // 6 PM Thursday in California is already Friday in Greenwich: not late.
+        assert!(!due_passed(due, true, &pacific(due + 2 * hour)));
+        // 11 PM Friday: still its day. 1 AM Saturday: late.
+        assert!(!due_passed(due, true, &pacific(due + 31 * hour)));
+        assert!(due_passed(due, true, &pacific(due + 33 * hour)));
+        // East of Greenwich too: 8 AM Saturday in Tokyo is late, 11 PM Friday isn't.
+        let tokyo = |utc: i64| LocalClock::new(utc, 9 * 3600);
+        assert!(!due_passed(due, true, &tokyo(due + 14 * hour)));
+        assert!(due_passed(due, true, &tokyo(due + 23 * hour)));
+        // A deadline with a time is an instant.
+        assert!(due_passed(due, false, &pacific(due)));
+        assert!(!due_passed(due, false, &pacific(due - 1)));
+    }
+
+    #[test]
+    fn a_pay_button_names_an_amount_only_when_there_is_no_doubt() {
+        let mut snap = mk_snap("Invoice 7", "Studio North", "billing@studionorth.example", "Retainer \u{20ac}1.000,00 and illustration \u{20ac}204,00", "Receipts", false);
+        snap.hero = None;
+        snap.pre.amounts = vec!["\u{20ac}1.000,00".into(), "\u{20ac}204,00".into()];
+        assert_eq!(payable_amount(&snap), None, "either could be one line of it");
+        // The only one, and called what's to be paid; the only one alone can be a refund.
+        snap.pre.amounts.truncate(1);
+        snap.pre.visible_text = "Amount due: \u{20ac}1.000,00".into();
+        assert_eq!(payable_amount(&snap), Some("\u{20ac}1.000,00"));
+        snap.pre.visible_text = "A refund of \u{20ac}1.000,00 is on its way.".into();
+        assert_eq!(payable_amount(&snap), None);
+        snap.hero = Some(HeroFact::Total { kind: HeroTotalKind::Invoice, amount: "\u{20ac}1.204,00".into(), due: None, reference: None, link: None });
+        assert_eq!(payable_amount(&snap), Some("\u{20ac}1.204,00"));
+        // It fits on a row with its cents.
+        assert_eq!(template_label(ActionKind::PayInvoice, payable_amount(&snap)), "Pay \u{20ac}1.204,00");
+        assert_eq!(template_label(ActionKind::PayInvoice, None), "Pay invoice");
     }
 
     #[test]
@@ -2651,6 +3169,7 @@ mod tests {
             from_name: "Northwind Air".into(),
             from_addr: "reservations@northwind.example".into(),
             user_wrote_last: false,
+            replied: false,
             last_user_text: String::new(),
             user_participated: false,
             has_written_to: false,
@@ -2659,6 +3178,7 @@ mod tests {
             automated_reason: Some("bulk".into()),
             filing_bundle: "Notifications".into(),
             has_invite: false,
+            invite_said: None,
             invite_title: None,
             sender_rule: None,
             subject_shape: subject_shape("Flight confirmation"),
@@ -2669,12 +3189,143 @@ mod tests {
             hero_from_json_ld,
             glance_ran: true,
             thread_excerpt: "Your booking is confirmed.".into(),
+            colleague: false,
+            ask: asks::Reading::default(),
         };
         let r = classify(&snap, now);
         assert_eq!(r.record.job, AplosJob::Update);
         let sum = r.record.summary.as_ref().expect("flight summary");
         assert!(sum.facts.iter().any(|f| f.label == "Flight" && f.value == "NW 418 (SFO → JFK)"));
         assert!(sum.facts.iter().any(|f| f.label == "Confirmation" && f.value == "K7Q2MX"));
+    }
+
+    #[test]
+    fn an_opened_bill_offers_pay_only_from_a_confirmed_sender_to_their_own_site() {
+        let pays = |body: &str, tier: u8| {
+            let mut snap = mk_snap("Your December bill", "Alder Energy", "billing@alder-energy.com", body, "Finance", true);
+            snap.pre.trust_tier = tier;
+            let (row, reader, _) = build_actions(&snap, AplosJob::Ask, SidebarBucket::Home, false, false, 1_797_552_000_000);
+            [row, reader].map(|a| a.iter().any(|a| a.kind == ActionKind::PayInvoice))
+        };
+        let own = "Your bill is ready. Amount due: $48.10 by January 4, 2027.\nPay now: https://www.alder-energy.com/pay/8812";
+        assert_eq!(pays(own, 2), [true, true]);
+        // Nobody confirmed the sender: neither the row nor the opened mail.
+        assert_eq!(pays(own, 1), [false, false]);
+        // Somebody else's site.
+        assert_eq!(pays(&own.replace("alder-energy.com/pay", "alder-pay-now.net/pay"), 2), [false, false]);
+    }
+
+    /// What's said of a mail in its row, its sentence and its summary, as the card would have it.
+    fn told(subject: &str, body: &str, posing: bool) -> String {
+        let mut snap = mk_snap(subject, "Alder Energy", "billing@alder-energy.com", body, "Notifications", true);
+        let source = glance::Source { subject, from: Some("billing@alder-energy.com"), text: body, html: None, authenticated: Some("alder-energy.com"), date_ms: 1_797_552_000_000 };
+        snap.pre.hush = glance::hush(&source, posing);
+        snap.hero = if posing { None } else { glance::card(&source, false).map(|(g, _)| g.into()) };
+        let r = classify(&snap, 1_797_552_000_000).record;
+        let facts: Vec<String> = r.summary.iter().flat_map(|s| &s.facts).map(|f| format!("{}: {}", f.label, f.value)).collect();
+        format!("{} | due {:?} | {}", r.short_summary.unwrap_or_default(), r.due_date_ms.map(format_date_only_utc), facts.join(", "))
+    }
+
+    #[test]
+    fn where_the_card_is_silent_nothing_else_names_an_amount_or_a_date() {
+        // A plain bill says both, everywhere.
+        let bill = told("Your December bill", "Your bill is ready.\nAmount due: $48.10\nDue date: January 4, 2027", false);
+        assert!(bill.contains("$48.10") && bill.contains("Jan 4") && !bill.contains("due None"), "{bill}");
+        let quiet = |said: &str| !said.contains('$') && said.contains("due None") && !said.contains("Due:") && !said.contains("Date:") && !said.contains("Amount:");
+        // About something hard; posing as somebody; and a charge to be undone by telephone.
+        for (subject, body, posing) in [
+            ("Statement for services", "Intensive care, 3 days: $18,900.00\nAmount due: $2,400.00\nDue date: December 28, 2026", false),
+            ("Your December bill", "Amount due: $48.10\nDue date: January 4, 2027", true),
+            ("Order confirmation", "Amount: $399.99\nInvoice date: December 20, 2026\nIf you did not authorize this transaction, call +1 (555) 555-0186.", false),
+        ] {
+            let said = told(subject, body, posing);
+            assert!(quiet(&said), "{subject}: {said}");
+        }
+    }
+
+    /// Nor is it offered to be paid: about something hard, or as from somebody it isn't.
+    #[test]
+    fn where_the_card_is_silent_there_is_no_pay_button() {
+        let pays = |body: &str, posing: bool| {
+            let mut snap = mk_snap("Your December bill", "Alder Energy", "billing@alder-energy.com", body, "Finance", true);
+            let source = glance::Source { subject: "Your December bill", from: Some("billing@alder-energy.com"), text: body, html: None, authenticated: Some("alder-energy.com"), date_ms: 1_797_552_000_000 };
+            snap.pre.trust_tier = 2;
+            snap.pre.hush = glance::hush(&source, posing);
+            snap.hero = if posing { None } else { glance::card(&source, false).map(|(g, _)| g.into()) };
+            let r = classify(&snap, 1_797_552_000_000).record;
+            [r.row_actions, r.reader_actions].map(|a| a.iter().any(|a| a.kind == ActionKind::PayInvoice))
+        };
+        let bill = "Amount due: $48.10 by January 4, 2027.\nPay now: https://www.alder-energy.com/pay/8812";
+        assert_eq!(pays(bill, false), [true, true], "an honest bill");
+        assert_eq!(pays(&format!("Intensive care, 3 days.\n{bill}"), false), [false, false], "a hospital's");
+        assert_eq!(pays(bill, true), [false, false], "one with a warning over it");
+    }
+
+    /// Needs you keeps the mail and leaves the sentence that asks out where it says what's kept quiet.
+    #[test]
+    fn a_quote_that_says_what_is_kept_quiet_is_left_out() {
+        let asked = |quote: &str, hard: bool| {
+            let body = if hard { "Intensive care, 3 days.\nPlease pay $2,400.00 by December 28, 2026." } else { "Please pay $2,400.00 by December 28, 2026." };
+            let mut snap = mk_snap("Your account", "Alder Energy", "billing@alder-energy.com", body, "Finance", true);
+            let source = glance::Source { subject: "Your account", from: Some("billing@alder-energy.com"), text: body, html: None, authenticated: Some("alder-energy.com"), date_ms: 1_797_552_000_000 };
+            snap.pre.hush = glance::hush(&source, false);
+            snap.hero = glance::card(&source, false).map(|(g, _)| g.into());
+            snap.ask = asks::Reading { family: Some(Family::Payment), points: 9, quote: Some(quote.to_owned()), ..Default::default() };
+            let r = classify(&snap, 1_797_552_000_000).record;
+            (r.section, r.quote)
+        };
+        let needs = Some(HomeSection::NeedsYou);
+        for quote in ["Please pay $2,400.00 by December 28, 2026.", "Can you pay it by December 28?", "Could you send the 2,400.00?", "Can you pay it by Friday?"] {
+            assert_eq!(asked(quote, true), (needs, None), "{quote}");
+            assert_eq!(asked(quote, false), (needs, Some(quote.to_owned())), "{quote}, on an honest one");
+        }
+        let harmless = "Could you call us about your account?";
+        assert_eq!(asked(harmless, true), (needs, Some(harmless.to_owned())));
+    }
+
+    #[test]
+    fn a_day_kept_quiet_isnt_lifted_out_in_the_mails_own_sentence() {
+        for day in ["December 28, 2026", "28 December", "12/28/2026"] {
+            let said = told("About your stay", &format!("Your intensive care account closes on {day}.\nCall us with questions."), false);
+            assert!(!said.contains(day) && said.starts_with("About your stay"), "{said}");
+        }
+        // Words that name no day stay.
+        let said = told("About your stay", "Your intensive care account is still open with us.\nCall us with questions.", false);
+        assert!(said.starts_with("Your intensive care account is still open"), "{said}");
+    }
+
+    /// The row shows the subject as it was written; the sentence under it doesn't say it again.
+    #[test]
+    fn what_is_kept_quiet_doesnt_come_in_by_the_subject() {
+        for subject in ["Invoice for $2,400.00", "Invoice due December 28", "Invoice for 2,400.00 by 28 December"] {
+            let said = told(subject, "Amount due: $2,400.00 for intensive care, 3 days, by December 28, 2026.", false);
+            assert!(!said.contains("2,400") && !said.contains("28"), "{subject}: {said}");
+        }
+        let said = told("Invoice for $48.10", "Amount due: $48.10 by January 4, 2027.", false);
+        assert!(said.contains("$48.10"), "an honest one: {said}");
+    }
+
+    #[test]
+    fn of_several_amounts_or_dates_none_is_picked() {
+        // Two amounts that could each be the one.
+        let two = told("Your December bill", "Amount due: $48.10\nAmount due: $96.20\nQuestions? Write to us.", false);
+        assert!(!two.contains('$'), "{two}");
+        // Nor by the mail's own first sentence.
+        let own = told("Your accounts", "Your balance is $48.10 on one account.\nBalance due: $96.20 on the other.", false);
+        assert!(!own.contains('$'), "{own}");
+        // The statement's own date isn't the day it's due.
+        let dated = told("Your statement", "Statement date: December 3, 2026\nAmount due: $48.10\nDue date: January 4, 2027", false);
+        assert!(dated.contains("Jan 4") && !dated.contains("Dec 3"), "{dated}");
+        let undated = told("Your statement", "Statement date: December 3, 2026\nAmount due: $48.10", false);
+        assert!(!undated.contains("due December 3") && undated.contains("due None"), "{undated}");
+        // Nor is what an older mail under a reply asked by then, or when something comes.
+        let quoted = told("Re: Your account", "Thank you, all is settled.\n\nOn Tue, Dec 1, 2026 at 9:47 AM, Ana wrote:\n> Please pay $84.00 by December 9, 2026.", false);
+        assert!(!quoted.contains("$84") && quoted.contains("due None") && !quoted.contains("December 9"), "{quoted}");
+        // A bill somebody forwards is still a bill.
+        let passed_on = told("Fwd: Your invoice", "Could you take this one?\n\n---------- Forwarded message ---------\nFrom: Alder Energy\n\nAmount due: $84.00\nDue date: January 4, 2027", false);
+        assert!(passed_on.contains("$84.00") && passed_on.contains("Jan 4"), "{passed_on}");
+        let comes = told("On its way", "Your parcel is arriving before 28 December.", false);
+        assert!(comes.contains("due None"), "{comes}");
     }
 
     #[test]

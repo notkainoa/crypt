@@ -470,7 +470,7 @@ fn run(args: &[&str]) -> Result<()> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--version"] {
-        println!("Aplos Mail {}", inbox_platform::build_version(env!("CARGO_PKG_VERSION")));
+        println!("Aplos Mail {}", inbox_platform::build_version(env!("CARGO_PKG_VERSION"), env!("INBOX_STAMP_BUILD"), env!("INBOX_STAMP_COMMIT")));
         return ExitCode::SUCCESS;
     }
     if matches!(args.as_slice(),[arg] if arg=="--help"||arg=="-h") {

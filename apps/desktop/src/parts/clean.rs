@@ -27,6 +27,8 @@ pub fn title(k: &Kit, mail: &Mail) -> Option<El> {
         SCREENER
     } else if mail.suggesting() {
         crate::parts::suggest::TITLE
+    } else if mail.reading_places() {
+        crate::parts::reading::TITLE
     } else {
         return None;
     };
@@ -56,6 +58,14 @@ fn act(k: &Kit, key: String, words: &'static str, event: Event) -> El {
     )
 }
 
+/// What a row's button does, to the sender it stands beside.
+fn on_clean(g: &SenderGroup, act: Act) -> Event {
+    Event::Clean(Act::On(g.account.clone(), g.sender.clone(), Box::new(act)))
+}
+fn on_screen(g: &SenderGroup, act: Screen) -> Event {
+    Event::Screen(Screen::On(g.account.clone(), g.sender.clone(), Box::new(act)))
+}
+
 /// A pointer's move over a row, as the place's event.
 type Point = fn(usize, [f32; 2]) -> Event;
 
@@ -74,8 +84,11 @@ fn sender_row(k: &Kit, mail: &Mail, n: usize, g: &SenderGroup, screener: bool, a
     let label = format!("{}, {count}{unread}, newest {}, {when}", g.name, crate::words::subject(&g.subject));
     use crate::parts::rows::column::{ROW_TEXT, SENDER_READ, SENDER_UNREAD};
     let who = text(g.name.clone()).font(weight(ROW_TEXT, if g.unread > 0 { SENDER_UNREAD } else { SENDER_READ })).color(if g.unread > 0 { i.text } else { i.muted }).truncate().shrink().min_w(0.0);
+    // Two of one name (a shop's receipts and its offers): which address, where the count is.
+    let twice = !screener && mail.clean_groups().is_some_and(|all| all.iter().filter(|o| o.name == g.name).count() > 1);
+    let count = if twice { format!("{count} · {}", g.sender) } else { count };
     let subject = text(count).font(ROW_TEXT).color(if g.unread > 0 { i.text } else { i.faint }).truncate().shrink().min_w(0.0);
-    let preview = text(crate::words::subject(&g.subject)).font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0);
+    let preview = text(crate::words::subject(&g.subject)).font(ROW_TEXT).color(i.faint).truncate().grow(1.0).shrink().min_w(0.0);
     let date = text(when).font(ty::META).color(i.faint).group_opacity(1.0, 0.0);
     let mut r = row()
         .key(format!("sender-{}-{}", g.account, g.sender))
@@ -115,6 +128,9 @@ pub fn layer(s: &App, k: &Kit) -> El {
     if s.mail.suggesting() {
         return crate::parts::suggest::layer(s, k);
     }
+    if s.mail.reading_places() {
+        return crate::parts::reading::layer(s, k);
+    }
     let mail = &s.mail;
     let i = theme::ink(k.dark);
     let base = col().key("senders-layer").transition(rune::Transition::none()).instant_changes().absolute(0.0, 0.0).w_full().h_full().fill(i.page);
@@ -124,7 +140,7 @@ pub fn layer(s: &App, k: &Kit) -> El {
             .iter()
             .enumerate()
             .map(|(n, g)| {
-                let acts = vec![act(k, format!("screen-yes-{n}"), "Yes", Event::Screen(Screen::Yes)), act(k, format!("screen-no-{n}"), "No", Event::Screen(Screen::No))];
+                let acts = vec![act(k, format!("screen-yes-{n}"), "Yes", on_screen(g, Screen::Yes)), act(k, format!("screen-no-{n}"), "No", on_screen(g, Screen::No))];
                 sender_row(k, mail, n, g, true, acts)
             })
             .collect();
@@ -135,19 +151,19 @@ pub fn layer(s: &App, k: &Kit) -> El {
             .iter()
             .enumerate()
             .map(|(n, g)| {
-                let mut acts = vec![act(k, format!("clean-done-{n}"), "Done", Event::Clean(Act::Done))];
+                let mut acts = vec![act(k, format!("clean-done-{n}"), "Done", on_clean(g, Act::Done))];
                 if let Some((message, _, _)) = g.unsubscribe.as_ref().filter(|_| mail.clean_way(g).is_some()) {
                     // The question opens here, as the reader's opens at its own Unsubscribe.
-                    acts.push(act(k, format!("unsubscribe-{message}"), "Unsubscribe", Event::Clean(Act::Unsubscribe)));
+                    acts.push(act(k, format!("unsubscribe-{message}"), "Unsubscribe", on_clean(g, Act::Unsubscribe)));
                 }
-                acts.push(act(k, format!("clean-keep-{n}"), "Keep", Event::Clean(Act::Keep)));
+                acts.push(act(k, format!("clean-keep-{n}"), "Keep", on_clean(g, Act::Keep)));
                 sender_row(k, mail, n, g, false, acts)
             })
             .collect();
         (TITLE, rows)
     };
     if rows.is_empty() {
-        let words = if name == TITLE { "Nothing to clean up." } else { "Nobody new is waiting." };
+        let words = if name == TITLE { "Nothing to clean up. Mail that needs you, has a day still to come or a bill to pay isn't listed here." } else { "Nobody new is waiting." };
         let line = text(words).font(ty::UI).color(i.faint).role("status").label(words);
         return base.center().pb(80.0).child(line);
     }

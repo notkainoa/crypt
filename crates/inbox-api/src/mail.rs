@@ -14,7 +14,7 @@ pub struct Count {
     pub total: usize,
     pub unread: usize,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AccountInfo {
     pub id: String,
     pub name: String,
@@ -24,7 +24,7 @@ pub struct AccountInfo {
     pub hue: f32,
     pub filing: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoxInfo {
     /// The owning account; empty for a unified scope ("@sent") across every visible account.
     pub account: String,
@@ -47,6 +47,11 @@ pub struct BoxInfo {
     /// Whether older mail can still arrive here: an empty mailbox is empty for good only
     /// when this is Complete.
     pub backfill: BoxBackfill,
+    /// The server won't let it be opened: what is here isn't updated, and `backfill` is Unknown.
+    /// A field of its own: an earlier reader passes over it, where another word in `backfill` would
+    /// make the whole directory unreadable to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     /// The role was assigned by the person (SetMailboxRole), not named by the server.
     pub assigned: bool,
     /// An IMAP folder whose name suggests a role the account has no folder for yet ("sent",
@@ -72,11 +77,13 @@ pub enum BoxBackfill {
     Complete,
     /// Older mail is still to be fetched.
     Pending,
-    /// Not known yet (never synced).
+    /// Not known yet (never synced). (Builds of 24 December 2026 say "Refused" for a folder that
+    /// can't be opened: `BoxInfo::refused` now.)
     #[default]
+    #[serde(alias = "Refused")]
     Unknown,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub account: String,
     pub id: String,
@@ -311,7 +318,7 @@ pub enum MailAction {
     /// itself it is Label { Inbox, true }.
     Move { collection: String },
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct WriteRights {
     pub read: bool,
     pub star: bool,
@@ -355,7 +362,7 @@ pub struct Job {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiting {
     /// "held" (the undo window; `next_try_ms` is when it ends), "checking" (it may have gone:
-    /// the engine is looking in Sent), "offline", "signIn", "serverRefusing", "rateLimited",
+    /// the engine is looking in Sent), "offline", "signIn", "certificate", "serverRefusing", "rateLimited",
     /// "unavailable", "storage" or "other" (the account's trouble kind).
     #[serde(with = "inbox_domain::statics")]
     pub reason: inbox_domain::statics::Text,
@@ -425,6 +432,9 @@ pub struct DraftRow {
     /// When it was last saved (local) or dated (provider), UTC milliseconds. A local draft
     /// saved before save times were kept is dated when this version first opened the profile.
     pub date: i64,
+    /// It may have been sent from elsewhere already (`Draft::went`).
+    #[serde(default)]
+    pub went: bool,
 }
 /// What a check found and what was done.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

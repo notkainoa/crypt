@@ -878,6 +878,17 @@ fn is_span(words: &[String]) -> bool {
     !count.is_empty() && count.chars().all(|c| c.is_ascii_digit()) && matches!(unit.as_str(), "day" | "days" | "hour" | "hours" | "week" | "weeks")
 }
 
+/// Whether `said` names this address and no other: "info@shop.co" is not "info@shop.com", nor
+/// "news@x.com" "goodnews@x.com". One said in part ("billing@example") is any that go on from there.
+fn is_address(address: &str, said: &str) -> bool {
+    let (address, said) = (address.to_lowercase(), said.trim().to_lowercase());
+    let whole = said.rsplit_once('@').is_some_and(|(_, domain)| domain.contains('.'));
+    address.match_indices(&said).any(|(at, _)| {
+        let goes_on = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+');
+        !address[..at].ends_with(goes_on) && !(whole && address[at + said.len()..].starts_with(goes_on))
+    })
+}
+
 /// Whether a message is one the conditions describe: every one holds, and there is at least one.
 pub fn matches(when: &[Condition], f: &Facts) -> bool {
     fn has(hay: &str, needle: &str) -> bool {
@@ -886,6 +897,7 @@ pub fn matches(when: &[Condition], f: &Facts) -> bool {
     }
     !when.is_empty()
         && when.iter().all(|c| match c {
+            Condition::From(x) if x.trim().find('@').is_some_and(|at| at > 0) => is_address(&f.from_address, x) || has(&f.from_name, x),
             Condition::From(x) => has(&f.from_address, x) || has(&f.from_name, x),
             Condition::To(x) => f.to.iter().any(|t| has(t, x)),
             Condition::Subject(x) => has(&f.subject, x),
@@ -1291,5 +1303,25 @@ mod tests {
         let tpl = cold_sales_template(true);
         assert_eq!(tpl.when, vec![Condition::Outreach]);
         assert_eq!(tpl.then, vec![Action::Quiet]);
+    }
+
+    /// Muting a newsletter takes that address's list mail, and nobody else's.
+    #[test]
+    fn an_address_is_that_address() {
+        let from = |a: &str, list: bool| Facts { from_address: a.into(), list, ..Facts::default() };
+        let when = [Condition::From("info@shop.co".into()), Condition::List];
+        assert!(matches(&when, &from("Info@Shop.co", true)));
+        assert!(!matches(&when, &from("info@shop.co", false)), "a receipt from it still comes through");
+        for other in ["info@shop.com", "info@shop.co.uk", "moreinfo@shop.co", "more.info@shop.co"] {
+            assert!(!matches(&when, &from(other, true)), "{other}");
+        }
+        // Said in part, as before.
+        assert!(matches(&[Condition::From("billing@example".into())], &from("billing@example.com", false)));
+        assert!(matches(&[Condition::From("@example.com".into())], &from("billing@example.com", false)));
+        assert!(matches(&[Condition::From("example".into())], &from("billing@example.com", false)));
+        // The rule a mute makes is one its own words say.
+        for said in ["When mail sent to a list from the-daily.letter@news.x-ample.co.uk arrives, mark it read and done", "When mail from letter+a@x.example arrives, mark it read and done"] {
+            assert_eq!(read(said).unread, Vec::<String>::new(), "{said}");
+        }
     }
 }

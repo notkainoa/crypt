@@ -20,9 +20,29 @@ pub(super) struct DraftSync {
 pub(super) enum Saved {
     Copy(s::DraftCopy),
     Conflict(i64, Option<String>),
-    Gone,
-    Sent,
+    /// Not a draft there any more; with a sent message that looks like it.
+    Gone(Option<String>),
+    /// The sent message, when it is known, and whether it says just what was to be saved.
+    Sent(Option<String>, bool),
+    /// It was sent; what the sent message says can't be read now, and may be with the next try.
+    Unread(String, Fault),
 }
+/// Whether the sent message says just what this draft of ours says, read whole from the account: one just sent from
+/// elsewhere has no text here yet. None where nobody can know (it can't be read, or doesn't name a Bcc), and
+/// `Err` where it may be read with the next try.
+pub(super) async fn went_whole(src: &dyn Source, draft: &[u8], sent: &str) -> std::result::Result<Option<bool>, s::SourceError> {
+    use s::SourceError as E;
+    // (Room for what the other program adds, and for its way to wrap a file up. Larger is another mail.)
+    match src.raw_message(sent, draft.len() * 2 + 1024 * 1024).await {
+        Ok(copy) => Ok(source_imap::sent_draft::says_the_same(draft, &copy)),
+        Err(E::Limit) => Ok(Some(false)),
+        Err(E::Gone | E::Unsupported | E::Refused | E::Protocol) => Ok(None),
+        Err(e) if e.not_found() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+/// How often a save is tried again because the sent message can't be read, before the person is told.
+const READ_TRIES: i64 = 3;
 enum Place {
     /// A demo account: local only.
     Local,
@@ -74,10 +94,22 @@ impl Worker {
         self.store.draft_remote(id).ok().flatten().filter(|r| r.state == "conflict").and_then(|r| r.other)
     }
     pub(super) fn draft_notify(&self, id: &str, a: &str, server: DraftServer) {
-        let other = if matches!(server, DraftServer::Conflict { .. }) { self.draft_other(id) } else { None };
+        let other = match server {
+            DraftServer::Conflict { .. } => self.draft_other(id),
+            DraftServer::SentElsewhere => None,
+            _ => self.store.draft(id).ok().and_then(|d| d.went),
+        };
+        self.draft_tell(id, a, server, other);
+    }
+    fn draft_tell(&self, id: &str, a: &str, server: DraftServer, other: Option<String>) {
         if self.draft_tx.send(DraftChange { id: id.into(), account: a.into(), server, other }).is_ok() {
             (self.wake)();
         }
+    }
+    /// A draft that was gone is made again under its id: it's saved to the account as any new one.
+    pub(super) fn draft_anew(&mut self, id: &str) -> Result<()> {
+        self.drafts.seen.remove(id);
+        Ok(self.store.forget_remote(id)?)
     }
     /// A draft changed here: saved after QUIET with no further change. Only with automatic sync
     /// (the app), as sending and the cleanup of server copies; FlushDraft saves regardless.
@@ -154,6 +186,8 @@ impl Worker {
             return Ok(());
         }
         let sender = self.store.select_from(&a, d.from.as_deref(), &[])?;
+        // A file that couldn't be had is tried for again; until it is here nothing is saved.
+        self.fetch_failed(Some(id));
         let files = self.out_files(&d)?;
         let clock = inbox_core::LocalClock::now();
         // Round 13: one Message-ID for the draft's life (the first save's), a revision marker
@@ -170,13 +204,19 @@ impl Worker {
             (Some(server), Some(entry)) if !(force && row.state == "deleted") => Some(s::DraftCopy { server, entry }),
             _ => None,
         };
-        // The last write never answered (a kill, a crash, a lost connection): it may have landed.
-        let interrupted = row.state == "saving" && !prev_mid.is_empty();
+        // The last write never answered (a kill, a crash, a lost connection), or failed and waits
+        // to go again: it may have landed.
+        let interrupted = matches!(row.state.as_str(), "saving" | "waiting") && !prev_mid.is_empty();
         let creating = prev.is_none() && interrupted;
         let continued = if prev.is_none() { self.store.continued_entry(id)? } else { None };
         // Round 11: what a continued provider draft is checked against when it is gone.
-        let cont_look: Vec<s::SentLook> = self.store.continued_look(id)?.into_iter().collect();
-        let cont_mids: Vec<String> = self.store.continued_mid(id)?.into_iter().collect();
+        let mut looks: Vec<s::SentLook> = self.store.continued_look(id)?.into_iter().collect();
+        if let Some(after_ms) = row.saved_ms {
+            looks.push(s::SentLook { subject: d.fields.subject.clone(), to: d.fields.to.iter().filter_map(|t| inbox_mail::email_of(t)).collect(), after_ms });
+        }
+        looks.retain(|l| !l.subject.trim().is_empty() && !l.to.is_empty());
+        let mut mids: Vec<String> = self.store.continued_mid(id)?.into_iter().collect();
+        mids.extend(Some(prev_mid.clone()).filter(|m| !m.is_empty()));
         let sent_box = self.store.sent_box(&a).unwrap_or_default();
         self.store.draft_save_begin(id, &a, &f.mid, Some(&marker))?;
         self.draft_notify(id, &a, DraftServer::Saving);
@@ -186,10 +226,29 @@ impl Worker {
         // Round 11: a draft begun elsewhere as a new message names no thread (its own draft's
         // thread is refused by Google once that draft is replaced: the 400 invalidArgument).
         let thread = self.store.usable_thread(&a, d.thread.as_deref())?;
-        let (rev, raw, id1, a1) = (d.revision, f.raw, id.to_owned(), a.clone());
+        let (rev, raw, id1, a1, tries) = (d.revision, f.raw, id.to_owned(), a.clone(), row.attempt);
         self.jobs.spawn(async move {
             let result = async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
+                // Not a draft there any more: sent from another device, or deleted there (round 11:
+                // was made anew without a word, so a send here then went a second time). Round 12:
+                // only resembling a sent message: gone, for the person to keep or let go (never
+                // taken as sent).
+                let gone = async |entry: &str| {
+                    let Some((sent, alike)) = src.sent_elsewhere(&[entry.to_owned()], &mids, &looks, &sent_box).await? else { return Ok(Saved::Gone(None)) };
+                    // (The same two lines can go to the same people twice on purpose: one that is only alike
+                    // stays a question.)
+                    if alike {
+                        return Ok(Saved::Gone(Some(sent)));
+                    }
+                    // It went from elsewhere; whether with these words can't be read now, or ever: tried again a
+                    // few times, then the draft says that it's gone there, and Send asks.
+                    Ok::<_, Fault>(match went_whole(&*src, &raw, &sent).await {
+                        Ok(Some(whole)) => Saved::Sent(Some(sent), whole),
+                        Err(e) if tries < READ_TRIES => Saved::Unread(sent, e.into()),
+                        Ok(None) | Err(_) => Saved::Gone(Some(sent)),
+                    })
+                };
                 // An interrupted write that landed is the copy now; the one before it goes (IMAP:
                 // another message in Drafts; Gmail: the same draft, updated in place, so nothing
                 // to remove). Without this, an APPEND whose answer was lost left two copies.
@@ -212,30 +271,34 @@ impl Worker {
                     Some(c) => match src.check_draft(&c, &prev_mid, prev_marker.as_deref()).await? {
                         s::DraftCheck::Same { entry } => Some(s::DraftCopy { server: c.server, entry }),
                         s::DraftCheck::Changed { at_ms, entry } => return Ok(Saved::Conflict(at_ms, entry)),
-                        s::DraftCheck::Sent => return Ok(Saved::Sent),
-                        s::DraftCheck::Gone => return Ok(Saved::Gone),
+                        // Said without saying which, so it's looked up. (Never what stands in Drafts still, marked
+                        // deleted: that is ours, not what went.)
+                        s::DraftCheck::Sent => {
+                            return Ok(match gone(&c.entry).await? {
+                                Saved::Gone(None) => Saved::Sent(None, false),
+                                found => found,
+                            })
+                        }
+                        s::DraftCheck::Gone => return gone(&c.entry).await,
                     },
                     None => match continued {
-                        // A provider draft this one continues, found gone: sent from another
-                        // device, or deleted there (round 11: was made anew without a word, so a
-                        // send here then went a second time).
                         Some(e) => match src.draft_of(&e).await? {
                             Some(c) => Some(c),
-                            None if !force => {
-                                return Ok(match src.sent_elsewhere(std::slice::from_ref(&e), &cont_mids, &cont_look, &sent_box).await? {
-                                    Some((_, false)) => Saved::Sent,
-                                    // Round 12: only resembling a sent message: gone, for the
-                                    // person to keep or let go (never taken as sent).
-                                    Some((_, true)) | None => Saved::Gone,
-                                });
-                            }
+                            None if !force => return gone(&e).await,
                             None => None,
                         },
                         None if creating => src.find_draft(&prev_mid, prev_marker.as_deref()).await?,
                         None => None,
                     },
                 };
-                Ok::<_, Fault>(Saved::Copy(src.save_draft(&raw, thread.as_deref(), target.as_ref()).await?))
+                let saved = match (src.save_draft(&raw, thread.as_deref(), target.as_ref()).await, &target) {
+                    // It went in the moment since it was looked for.
+                    (Err(s::SourceError::Gone), Some(c)) if !force => return gone(&c.entry).await,
+                    // "Keep it": made anew.
+                    (Err(s::SourceError::Gone), Some(_)) => src.save_draft(&raw, thread.as_deref(), None).await?,
+                    (saved, _) => saved?,
+                };
+                Ok::<_, Fault>(Saved::Copy(saved))
             }
             .await;
             Done::DraftSaved { id: id1, a: a1, rev, result }
@@ -253,6 +316,8 @@ impl Worker {
             Fault::ReadOnly => Some("readOnly"),
             Fault::Provider(p) if p.kind == s::FailureKind::Permission => Some("readOnly"),
             Fault::Provider(p) if p.kind == s::FailureKind::Limit => Some("tooLarge"),
+            // (The next change to the draft tries again.)
+            Fault::Provider(p) if p.reason == "mailboxFull" => Some("mailboxFull"),
             Fault::Invalid => Some("server"),
             _ => None,
         };
@@ -270,11 +335,16 @@ impl Worker {
     pub(super) fn finish_draft_save(&mut self, id: String, a: String, rev: i64, result: Result<Saved>) {
         self.drafts.running.remove(&id);
         let now = submission::now();
+        let mut kept = None;
         let r = match result {
             Ok(Saved::Copy(c)) => self.store.draft_saved(&id, &a, &c.server, &c.entry, rev, now).map_err(Fault::from),
             Ok(Saved::Conflict(at, other)) => self.store.draft_conflict(&id, at, other.as_deref()).map_err(Fault::from),
-            Ok(Saved::Gone) => self.store.draft_state(&id, "deleted", None, None, None).map_err(Fault::from),
-            Ok(Saved::Sent) => self.store.draft_sent_elsewhere(&id).map_err(Fault::from),
+            Ok(Saved::Gone(sent)) => self.store.draft_gone(&id, sent.as_deref()).map_err(Fault::from),
+            Ok(Saved::Sent(sent, whole)) => self.store.draft_sent_elsewhere(&id, sent.as_deref(), whole.then_some(rev)).map(|k| kept = k).map_err(Fault::from),
+            Ok(Saved::Unread(sent, f)) => {
+                crate::log::ok_or_note("store: draft_went failed", self.store.draft_went(&id, &sent));
+                Err(f)
+            }
             Err(f) => Err(f),
         };
         if let Err(f) = r {
@@ -289,7 +359,13 @@ impl Worker {
                 }
                 self.draft_notify(&id, &a, self.draft_server(&d));
             }
-            Err(_) => self.draft_notify(&id, &a, if self.store.draft_remote(&id).ok().flatten().is_some_and(|r| r.state == "sent") { DraftServer::SentElsewhere } else { DraftServer::Local }),
+            Err(_) if self.store.draft_remote(&id).ok().flatten().is_some_and(|r| r.state == "sent") => {
+                if let Some(d) = kept.as_deref().and_then(|k| self.store.draft(k).ok()) {
+                    self.draft_touched(&d);
+                }
+                self.draft_tell(&id, &a, DraftServer::SentElsewhere, kept);
+            }
+            Err(_) => self.draft_notify(&id, &a, DraftServer::Local),
         }
         crate::log::ok_or_note("change not announced", self.changed(vec![a], vec![], false, true, false, false));
     }

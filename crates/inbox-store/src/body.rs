@@ -16,6 +16,25 @@ impl Store {
     pub fn inline_candidates(&self, a: &str, m: &str) -> Result<Vec<(String, String, u64)>> {
         Ok(self.db.prepare("SELECT p.id,d.cid,p.size FROM mime_descriptor d JOIN parts p ON(p.a,p.entry,p.id)=(d.a,d.entry,d.part) WHERE d.a=?1 AND d.entry=?2 AND d.cid IS NOT NULL ORDER BY p.id LIMIT 512")?.query_map(params![a,m],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
     }
+    /// Everything a message says that is here: its subject, the text of each of its parts that isn't a file, and an HTML
+    /// part's own source too (`true`).
+    pub fn all_it_says(&self, a: &str, m: &str) -> Result<Vec<(bool, String)>> {
+        let mut st = self.db.prepare_cached("SELECT p.mime='text/html',p.readable,CASE WHEN p.mime='text/html' AND length(p.original)<=8388608 THEN p.original END,p.id,d.charset FROM parts p LEFT JOIN mime_descriptor d ON(d.a,d.entry,d.part)=(p.a,p.entry,p.id) WHERE p.a=?1 AND p.entry=?2 AND p.filename IS NULL AND p.mime LIKE 'text/%' ORDER BY p.id LIMIT 512")?;
+        let mut rows = st.query(params![a, m])?;
+        let subject: Option<String> = self.db.prepare_cached("SELECT subject FROM compose_headers WHERE a=?1 AND entry=?2")?.query_row(params![a, m], |r| r.get(0)).optional()?;
+        let mut out: Vec<(bool, String)> = subject.into_iter().map(|s| (false, s)).collect();
+        while let Some(r) = rows.next()? {
+            if let Some(text) = r.get::<_, Option<String>>(1)? {
+                out.push((false, text));
+            }
+            if let Some(raw) = r.get::<_, Option<Vec<u8>>>(2)? {
+                let (key, charset): (String, Option<String>) = (r.get(3)?, r.get(4)?);
+                let label = charset.as_deref().or_else(|| key.split(':').nth(3));
+                out.push((true, if key.starts_with("gpart:") { inbox_mail::html_body::gmail_decode(&raw, label) } else { inbox_mail::html_body::decode(&raw, label) }));
+            }
+        }
+        Ok(out)
+    }
     pub fn html_bundle(
         &self,
         a: &str,
@@ -104,7 +123,23 @@ impl Store {
         keep: Option<(&str, &str)>,
         speculative: bool,
     ) -> Result<Option<Vec<(String, String)>>> {
-        self.cache_message_parts_with(a, m, metadata, parts, keep, speculative, CacheLimits::DEFAULT)
+        self.cache_message_parts_cut(a, m, metadata, parts, keep, speculative, &[])
+    }
+    /// The same, with the parts of which only the beginning is here (`cut`). Text and mark are kept
+    /// together or not at all: a beginning without its mark counts as the whole, and a draft
+    /// continued from it would take the place of the whole one on the server.
+    #[allow(clippy::too_many_arguments, reason = "what a fetch brings, kept in one step")]
+    pub fn cache_message_parts_cut(
+        &mut self,
+        a: &str,
+        m: &str,
+        metadata: Option<Vec<Part>>,
+        parts: Vec<CachedPart>,
+        keep: Option<(&str, &str)>,
+        speculative: bool,
+        cut: &[String],
+    ) -> Result<Option<Vec<(String, String)>>> {
+        self.cache_message_parts_with(a, m, metadata, parts, keep, speculative, cut, CacheLimits::DEFAULT)
     }
     #[allow(clippy::too_many_arguments, reason = "internal test seam for small cache budgets")]
     fn cache_message_parts_with(
@@ -115,6 +150,7 @@ impl Store {
         parts: Vec<CachedPart>,
         keep: Option<(&str, &str)>,
         speculative: bool,
+        cut: &[String],
         limits: CacheLimits,
     ) -> Result<Option<Vec<(String, String)>>> {
         let tx = self.db.transaction()?;
@@ -161,6 +197,9 @@ impl Store {
                     params![a, m, preview.chars().take(220).collect::<String>()],
                 )?;
             }
+        }
+        for p in cut {
+            tx.execute("INSERT OR IGNORE INTO part_cut VALUES(?1,?2,?3)", params![a, m, p])?;
         }
         // schema.org facts, once a message (its HTML is fixed once here).
         if !tx.query_row("SELECT EXISTS(SELECT 1 FROM markup_scan WHERE a=?1 AND entry=?2)", params![a, m], |r| r.get::<_, bool>(0))? {
@@ -680,6 +719,57 @@ mod tests {
         Ok(())
     }
 
+    /// The server's copy of a long draft is all there is of the words not kept here.
+    #[test]
+    fn a_server_draft_kept_as_its_start_is_never_continued() -> Result<()> {
+        let p = TempProfile::new("cut-draft");
+        let mut store = p.open()?;
+        store.db.execute("INSERT INTO accounts VALUES('im','im','imap','im','im@example.com',180,'folders',1)", [])?;
+        store.db.execute("INSERT INTO imap_accounts(a,host,port,tls,username,credential,fixture_file,server_caps) VALUES('im','imap.example.com',993,'implicit','im','cred-im',0,'')", [])?;
+        store.db.execute("INSERT INTO collections VALUES('im','im:drafts','Drafts','drafts')", [])?;
+        let part = "1:text/plain::UTF-8";
+        store.ingest(
+            "im",
+            "seed",
+            s::ChangePage {
+                changes: vec![
+                    s::Change::Conversation(s::Conversation { key: "dc".into(), title: "Minutes".into(), last_ms: 1_000, category: "People".into(), team: false }),
+                    s::Change::Entry(s::Entry {
+                        key: "de".into(),
+                        conversation: "dc".into(),
+                        author: s::Actor { name: "Me".into(), endpoint: Some("im@example.com".into()) },
+                        to: vec![],
+                        cc: vec![],
+                        date_ms: 1_000,
+                        preview: "p".into(),
+                        unread: false,
+                        starred: false,
+                        size_estimate: Some(60),
+                        collections: vec!["im:drafts".into()],
+                        parts: vec![Part { key: part.into(), media_type: "text/plain".into(), filename: None, bytes: 900_000, size_estimated: false, downloadable: true, charset: Some("UTF-8".into()), cid: None }],
+                        quoted: None,
+                        invite: None,
+                    }),
+                ],
+                end: s::PageEnd::Complete("done".into()),
+            },
+        )?;
+        store.cache_message_parts("im", "de", None, vec![(part.into(), b"Its start".to_vec(), Some("Its start".into()))], None, false)?;
+        store.mark_cut("im", "de", &[part.into()])?;
+        assert!(matches!(store.provider_draft("im", "de"), Err(Error::Invalid("draft kept in part"))));
+        // The text is never kept without its mark: where that can't be written, neither is.
+        store.db.execute_batch("UPDATE parts SET original=NULL,readable=NULL; DELETE FROM part_cut; CREATE TRIGGER full BEFORE INSERT ON part_cut BEGIN SELECT RAISE(ABORT,'disk full'); END;")?;
+        assert!(store.cache_message_parts_cut("im", "de", None, vec![(part.into(), b"Its start".to_vec(), Some("Its start".into()))], None, false, &[part.into()]).is_err());
+        assert!(matches!(store.provider_draft("im", "de"), Err(Error::Invalid("hydrate original first"))), "a beginning passes for the whole");
+        store.db.execute_batch("DROP TRIGGER full")?;
+        store.cache_message_parts_cut("im", "de", None, vec![(part.into(), b"Its start".to_vec(), Some("Its start".into()))], None, false, &[part.into()])?;
+        assert!(matches!(store.provider_draft("im", "de"), Err(Error::Invalid("draft kept in part"))));
+        // Kept whole, it's continued as ever.
+        store.db.execute("DELETE FROM part_cut", [])?;
+        assert_eq!(store.provider_draft("im", "de")?.fields.body, "Its start");
+        Ok(())
+    }
+
     #[test]
     fn imap_cache_message_parts_evicts_and_rehydrates() -> Result<()> {
         let p = TempProfile::new("imap-evict");
@@ -737,6 +827,7 @@ mod tests {
             ],
             None,
             false,
+            &[],
             limits,
         )?.is_some());
         store.mark_cut("im", "ie1", &["1:text/html::UTF-8".into()])?;
@@ -750,6 +841,7 @@ mod tests {
             vec![("1:text/html::UTF-8".into(), body1.as_bytes().to_vec(), Some(body1.clone()))],
             Some(("im", "ic2")),
             false,
+            &[],
             limits,
         )?.ok_or(Error::Invalid("expected eviction of ie1"))?;
         assert_eq!(evicted, vec![("im".into(), "ic1".into())]);
@@ -771,6 +863,7 @@ mod tests {
             ],
             Some(("im", "ic1")),
             false,
+            &[],
             limits,
         )?.ok_or(Error::Invalid("expected eviction of ie2"))?;
         assert_eq!(evicted2, vec![("im".into(), "ic2".into())]);

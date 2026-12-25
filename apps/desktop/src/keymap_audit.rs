@@ -444,7 +444,7 @@ pub const APLOS_BINDINGS: &[Binding] = &[
     ),
     b(
         "archive",
-        "Archive / Done",
+        "Mark done",
         Context::ThreadList,
         Shortcut::plain(KeyCode::Char('e')),
     ),
@@ -456,7 +456,7 @@ pub const APLOS_BINDINGS: &[Binding] = &[
     ),
     b(
         "remind",
-        "Remind me (Snooze)",
+        "Remind me",
         Context::ThreadList,
         Shortcut::plain(KeyCode::Char('h')),
     ),
@@ -468,7 +468,7 @@ pub const APLOS_BINDINGS: &[Binding] = &[
     ),
     b(
         "triage_why",
-        "Inspect AI triage rationale",
+        "Why it's here",
         Context::ThreadList,
         Shortcut::shift(KeyCode::Char('t')),
     ),
@@ -525,6 +525,18 @@ pub const APLOS_BINDINGS: &[Binding] = &[
         "Mute conversation",
         Context::ThreadList,
         Shortcut::shift(KeyCode::Char('m')),
+    ),
+    b(
+        "row_action",
+        "Press the button of the row you moved to",
+        Context::ThreadList,
+        Shortcut::shift(KeyCode::Enter),
+    ),
+    b(
+        "not_needed",
+        "Doesn't need me",
+        Context::ThreadList,
+        Shortcut::plain(KeyCode::Char('-')),
     ),
     b(
         "label",
@@ -643,7 +655,7 @@ pub const APLOS_BINDINGS: &[Binding] = &[
     ),
     b(
         "reader_primary_action",
-        "Run primary thread action",
+        "Press the row's button",
         Context::ThreadReader,
         Shortcut::cmd(KeyCode::Enter),
     ),
@@ -721,7 +733,7 @@ pub const APLOS_BINDINGS: &[Binding] = &[
     ),
     b(
         "archive",
-        "Archive / Done",
+        "Mark done",
         Context::ThreadReader,
         Shortcut::plain(KeyCode::Char('e')),
     ),
@@ -733,7 +745,7 @@ pub const APLOS_BINDINGS: &[Binding] = &[
     ),
     b(
         "remind",
-        "Remind me (Snooze)",
+        "Remind me",
         Context::ThreadReader,
         Shortcut::plain(KeyCode::Char('h')),
     ),
@@ -745,7 +757,7 @@ pub const APLOS_BINDINGS: &[Binding] = &[
     ),
     b(
         "triage_why",
-        "Inspect AI triage rationale",
+        "Why it's here",
         Context::ThreadReader,
         Shortcut::shift(KeyCode::Char('t')),
     ),
@@ -796,6 +808,12 @@ pub const APLOS_BINDINGS: &[Binding] = &[
         "Mute conversation",
         Context::ThreadReader,
         Shortcut::shift(KeyCode::Char('m')),
+    ),
+    b(
+        "not_needed",
+        "Doesn't need me",
+        Context::ThreadReader,
+        Shortcut::plain(KeyCode::Char('-')),
     ),
     b(
         "label",
@@ -859,13 +877,13 @@ pub const APLOS_BINDINGS: &[Binding] = &[
     ),
     b(
         "next_message",
-        "Next message in thread",
+        "Next message",
         Context::ThreadReader,
         Shortcut::plain(KeyCode::Char('n')),
     ),
     b(
         "prev_message",
-        "Previous message in thread",
+        "Previous message",
         Context::ThreadReader,
         Shortcut::shift(KeyCode::Char('p')),
     ),

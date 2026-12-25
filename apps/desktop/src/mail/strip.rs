@@ -10,7 +10,9 @@ pub struct Tabbed {
     pub key: String,
     pub name: String,
     pub active: bool,
-    pub unread: usize,
+    /// The number beside its name: what is unread in it, or with `all` (Needs you) everything there.
+    pub count: usize,
+    pub all: bool,
     pub event: Event,
 }
 
@@ -43,7 +45,8 @@ impl Mail {
                     key: format!("split-{}", inbox_core::views::HOME_NEEDS_YOU),
                     name: "Inbox".to_owned(),
                     active: true,
-                    unread: self.dir.shown_unread(&self.route.scope),
+                    count: self.dir.shown_unread(&self.route.scope),
+                    all: false,
                     event: Event::SetTab(inbox_core::views::HOME_NEEDS_YOU),
                 }]
             } else {
@@ -55,12 +58,15 @@ impl Mail {
                     .sections
                     .iter()
                     .map(|sec| {
-                        let unread = self.home_section_count(sec.id).unread;
+                        // Read or not, it still needs the person until it's answered or done.
+                        let all = sec.id == inbox_core::views::HOME_NEEDS_YOU;
+                        let count = self.home_section_count(sec.id);
                         Tabbed {
                             key: format!("split-{}", sec.id),
                             name: sec.name.to_owned(),
                             active: Some(sec.id) == marked,
-                            unread,
+                            count: if all { count.total } else { count.unread },
+                            all,
                             event: Event::SetTab(sec.id),
                         }
                     })
@@ -72,7 +78,8 @@ impl Mail {
                     key: format!("split-{}", inbox_core::views::HOME_NEEDS_YOU),
                     name: "Inbox".to_owned(),
                     active: false,
-                    unread: 0,
+                    count: 0,
+                    all: false,
                     event: Event::SetTab(inbox_core::views::HOME_NEEDS_YOU),
                 }]
             } else {
@@ -84,7 +91,8 @@ impl Mail {
                         key: format!("split-{}", sec.id),
                         name: sec.name.to_owned(),
                         active: false,
-                        unread: 0,
+                        count: 0,
+                        all: false,
                         event: Event::SetTab(sec.id),
                     })
                     .collect()
@@ -94,14 +102,15 @@ impl Mail {
         };
         // Ephemeral `Sign-ins` Home tab: only appears when ≥ 1 active fresh sign-in code or magic
         // login link is in Inbox, disappearing automatically once copied/archived or expired.
-        let active_signins = self.signins();
-        if !active_signins.is_empty() {
+        let active_signins = self.signins_here();
+        if active_signins > 0 {
             let active = self.splits_here() && self.marked_tab() == Some(super::signin::HOME_SIGNINS);
             out.push(Tabbed {
                 key: format!("split-{}", super::signin::HOME_SIGNINS),
                 name: "Sign-ins".to_owned(),
                 active,
-                unread: active_signins.len(),
+                count: active_signins,
+                all: false,
                 event: Event::SetTab(super::signin::HOME_SIGNINS),
             });
         }
@@ -109,7 +118,7 @@ impl Mail {
         for b in pins {
             let scope = MailScope::Mailbox(m::MailboxId::new(b.id.clone()));
             let name = if b.leaf.trim().is_empty() { b.name.clone() } else { b.leaf.clone() };
-            out.push(Tabbed { key: format!("pin-{}", b.id), name, active: Some(b.id.as_str()) == here, unread: self.dir.shown_unread(&scope), event: Event::SetScope(scope) });
+            out.push(Tabbed { key: format!("pin-{}", b.id), name, active: Some(b.id.as_str()) == here, count: self.dir.shown_unread(&scope), all: false, event: Event::SetScope(scope) });
         }
         out
     }
@@ -135,16 +144,66 @@ impl Mail {
         self.home_section_count(id).total
     }
 
-    /// Unread badge count for the sidebar's **Inbox** row: uses the `Needs you` section's unread
-    /// count once Home sections have loaded (and AI Home sorting is on), falling back to the
-    /// directory's inbox unread count before the first Home page arrives or when AI sorting is off.
-    pub fn needs_you_unread(&self) -> usize {
-        if self.settings().ai_home_sorting
-            && let Some(s) = self.list.sections.iter().find(|s| s.id == inbox_core::views::HOME_NEEDS_YOU)
-        {
-            return if Some(s.id) == self.list.active_tab { self.list.less(&s.count).unread } else { s.count.unread };
+    /// The rows on screen changed for a look at them (scenes.rs), each by its place among them,
+    /// and again whenever the list is read again: never the mail itself.
+    pub fn sample_rows(&mut self, change: fn(usize, &mut inbox_api::Summary)) {
+        self.sample = Some(change);
+        sample(&mut self.list, change);
+        self.revs.list += 1;
+    }
+
+    /// Whether a conversation is in Needs you, as its row (or the reader's page) has it.
+    pub fn in_needs_you(&self, key: &Key) -> bool {
+        let needs = |r: &inbox_api::ThreadTriageRow| r.section == Some(inbox_api::HomeSection::NeedsYou) && r.state.places();
+        match self.summary(key).and_then(|s| s.triage.as_ref()) {
+            Some(r) => needs(r),
+            None => self.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| p.triage.as_ref()).is_some_and(|t| needs(&t.row)),
         }
-        self.dir.shown_unread(&MailScope::Inboxes)
+    }
+
+    /// Unread mail with a scam warning in the inbox's other tabs: how many, and the tab the first
+    /// is in. From the pages kept ready for those tabs, so of each tab's newest.
+    pub fn unusual_senders(&self) -> Option<(usize, &'static str, Key)> {
+        let found: Vec<_> = inbox_core::views::HOME_SECTIONS.into_iter().flat_map(|tab| self.unusual_in(tab).into_iter().map(move |key| (tab, key))).collect();
+        let count = found.len();
+        found.into_iter().next().map(|(tab, key)| (count, tab, key))
+    }
+
+    /// Those of one tab (none of Needs you's: they are never there).
+    pub fn unusual_in(&self, tab: &str) -> Vec<Key> {
+        if tab == inbox_core::views::HOME_NEEDS_YOU {
+            return Vec::new();
+        }
+        let page = self.split_cache.iter().find(|((scope, id), _)| *scope == self.route.scope && *id == tab).map(|(_, page)| page);
+        let rows = page.into_iter().flat_map(|p| &p.rows);
+        rows.filter_map(|r| match r {
+            inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } if t.warning.is_some() && t.facts.unread => Some(t.key.clone()),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// Unread items in a Home section.
+    pub fn home_section_unread(&self, id: &str) -> usize {
+        self.home_section_count(id).unread
+    }
+
+    /// The number on a sidebar **Inbox** row (`inbox`: its scope): Needs you's, all of it, the same
+    /// wherever the person is, and true with it. From its own list while that is on screen (which
+    /// has the changes just made), else from the directory; the unread mail, and false, only when
+    /// Home isn't sorted.
+    pub fn inbox_number(&self, inbox: &MailScope) -> (usize, bool) {
+        if self.settings().ai_home_sorting {
+            if self.band_scope() == inbox
+                && let Some(s) = self.list.sections.iter().find(|s| s.id == inbox_core::views::HOME_NEEDS_YOU)
+            {
+                return (if Some(s.id) == self.list.active_tab { self.list.less(&s.count).total } else { s.count.total }, true);
+            }
+            if let Some(n) = self.dir.needs_you(inbox) {
+                return (n, true);
+            }
+        }
+        (self.dir.shown_unread(inbox), false)
     }
 
     /// Number of conversations currently snoozed / waiting in Later.
@@ -155,7 +214,7 @@ impl Mail {
     /// Scope of the Reminders / Later mailbox for the active account (or the first account that has
     /// one in All accounts).
     pub fn reminders_scope(&self) -> Option<MailScope> {
-        let current = self.dir.account_of(&self.route.scope).filter(|_| self.dir.accounts.len() > 1).map(|a| a.info.id.as_str());
+        let current = self.sidebar_account().filter(|_| self.dir.accounts.len() > 1);
         self.dir
             .boxes
             .iter()
@@ -265,7 +324,7 @@ impl Mail {
         }
         let summaries = receipts_view::summaries_from_mail(self);
         let view = receipts_view::ReceiptsView::build(&summaries, &self.receipts, self.clock());
-        self.receipts.reconcile_filter(view.category_counts);
+        self.receipts_show(|r| r.reconcile_filter(view.category_counts));
     }
 
     /// Tab and Shift-Tab: the tab before or after, round the ends.
@@ -273,13 +332,13 @@ impl Mail {
         if receipts_view::is_records_scope(self.band_scope()) && self.finder().is_none() {
             let filters = self.visible_receipts_filters();
             if filters.len() < 2 {
-                self.receipts.set_filter(receipts_view::ReceiptFilter::All);
+                self.receipts_show(|r| r.set_filter(receipts_view::ReceiptFilter::All));
                 return;
             }
             let current = self.effective_receipts_filter();
             let at = filters.iter().position(|&f| f == current).unwrap_or(0) as i32;
             let next = filters[(at + delta).rem_euclid(filters.len() as i32) as usize];
-            self.receipts.set_filter(next);
+            self.receipts_show(|r| r.set_filter(next));
             return;
         }
         let tabs = self.live_tabs();
@@ -307,4 +366,13 @@ impl Mail {
         }
         fx.extend(self.step_inner(event, now));
     }
+}
+
+/// `sample_rows`, over one list.
+pub(super) fn sample(list: &mut List, change: fn(usize, &mut Summary)) {
+    let threads = list.held.iter_mut().filter_map(|r| if let Row::Thread(t) | Row::Member { row: t, .. } = r { Some(t) } else { None });
+    for (n, t) in threads.enumerate() {
+        change(n, t);
+    }
+    list.version += 1;
 }

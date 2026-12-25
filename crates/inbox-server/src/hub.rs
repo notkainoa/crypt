@@ -1382,6 +1382,14 @@ fn send_frame(out: &Outbox, message: ServerMessage) {
 
 fn send_reply(out: &Outbox, id: u64, result: Result<Answer, Fault>) {
     match json(&ServerMessage::Reply { id, result }) {
+        // Longer than any client reads: the link would drop, open and ask for the same again,
+        // without end. This one question is refused instead.
+        Some(text) if text.len() > inbox_api::wire::FRAME_LIMIT => {
+            let fault = Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::Limit, "responseLimit"));
+            if let Some(text) = json(&ServerMessage::Reply { id, result: Err(fault) }) {
+                out.reply(text);
+            }
+        }
         Some(text) => out.reply(text),
         // A local path that is not UTF-8 cannot travel as JSON: say the request failed.
         None => {

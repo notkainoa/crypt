@@ -21,6 +21,7 @@ mod menu;
 mod prefs;
 mod print;
 mod quicklook;
+mod quiet;
 mod session;
 mod status;
 mod watch;
@@ -132,6 +133,8 @@ pub struct Native {
     draft_seen: u64,
     /// A draft's last words a crash kept, waiting for that draft to open.
     unsaved: Option<crate::compose::Draft>,
+    /// The words the last run wrote down are taken up, and since when that's tried.
+    took_up: bool,
     /// When a debug build's test failure is due (`INBOX_TEST_PANIC`).
     panic_at: Option<Instant>,
     /// The engine refused the last save of the open draft (a full disk): quitting asks first,
@@ -327,13 +330,12 @@ pub fn run() {
                 return;
             }
             // Mark first frame presented and kick off deferred post-launch work (built-in theme
-            // folder watcher, NSStatusItem setup, and main-thread fallback font table prewarm).
+            // folder watcher, NSStatusItem setup, and the fallback fonts, loaded by the next view).
             let on_ready_app = ready.clone();
             on_ready_app.update(move |s, _| {
                 s.native.ready = true;
                 s.on_window_ready();
             });
-            app::prewarm_fallback_fonts();
             #[cfg(not(target_os = "windows"))]
             let _ = win;
             #[cfg(target_os = "windows")]
@@ -675,8 +677,10 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
         tx.wake_after(due);
     }
     launch::tend(s, tx);
-    watch::tend(s);
-    status::tend(s);
+    watch::tend(s, tx);
+    if let Some(left) = status::tend(s) {
+        tx.wake_after(left);
+    }
     print::tend(s, tx);
     menu::sync(s);
     forward_attachment::tend(s);
@@ -711,7 +715,7 @@ pub(crate) fn log_panics() {
 }
 
 pub(crate) fn version() -> String {
-    inbox_platform::build_version(env!("CARGO_PKG_VERSION"))
+    inbox_platform::build_version(env!("CARGO_PKG_VERSION"), env!("INBOX_STAMP_BUILD"), env!("INBOX_STAMP_COMMIT"))
 }
 
 /// Where updating stands: the app menu's item, the window's line and Settings say it.
@@ -838,7 +842,7 @@ pub(crate) fn feedback(s: &mut App, tx: &mut Tx) {
     let message = feedback_message(s);
     if s.mail.ready() && crate::parts::sidebar::can_compose(&s.mail) {
         // Over Settings or the shortcuts sheet: the message comes up in the window, not behind it.
-        if matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport | crate::mail::Overlay::NewslettersCleanup) {
+        if matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport) {
             crate::host::Host::send(s, crate::mail::Event::CloseOverlay, tx);
         }
         let end = message.body.len();
@@ -902,6 +906,7 @@ pub(crate) fn report_issue(s: &mut App, tx: &mut Tx) {
 /// The window came forward (true) or went to the back (false): the engine is told, and what's
 /// being written is kept as it goes (another app, the Attach panel).
 pub(crate) fn window_focus(s: &mut App, focused: bool) {
+    s.mail.set_away(!focused);
     foreground(s, focused);
     if !focused {
         crate::parts::sidebar::on_window_blur();
@@ -937,18 +942,16 @@ pub(crate) fn print(s: &mut App) -> bool {
     print::start(s)
 }
 
-/// An engine answer for the Mac side.
-pub(crate) fn answer(s: &mut App, id: u64, result: Result<inbox_api::Answer, inbox_api::Fault>) {
-    if original::answer(s, id, &result) {
-        return;
+/// An engine answer for the Mac side: whether the window may show something of it. The menu
+/// bar's count, the look for news to notify of and the word that the window is in front don't.
+pub(crate) fn answer(s: &mut App, id: u64, result: Result<inbox_api::Answer, inbox_api::Fault>) -> bool {
+    if original::answer(s, id, &result) || forward_attachment::answer(s, id, &result) {
+        return true;
     }
-    if status::answer(s, id, &result) {
-        return;
+    if !status::answer(s, id, &result) {
+        watch::answer(s, id, result);
     }
-    if forward_attachment::answer(s, id, &result) {
-        return;
-    }
-    watch::answer(s, id, result);
+    false
 }
 
 /// The Mac woke from sleep. Rune's timers don't count the time asleep, so the clock, "Today" and
@@ -1193,6 +1196,8 @@ fn on_quit(s: &mut App, _: &mut Tx) {
     if !saved {
         session::keep_now(s);
         let _written = session::write_unsaved();
+    } else {
+        session::forget_unsaved(s);
     }
     if std::env::var_os("INBOX_METRICS").is_some() {
         eprintln!("inbox: writing saved in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);

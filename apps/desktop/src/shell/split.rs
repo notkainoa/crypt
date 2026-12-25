@@ -162,7 +162,7 @@ pub(crate) fn ask_search_slot_metrics(open_t: f32, has_compose: bool) -> (f32, f
 fn band_search_width(s: &App) -> f32 {
     let side = crate::parts::sidebar::shown_width(&s.mail).round();
     let avail_mail_w = (f::window_width() - side).max(0.0);
-    super::dock::band_search_wide(avail_mail_w)
+    super::dock::band_search_fit(avail_mail_w)
 }
 
 /// What ends the list's band: Compose and the Ask button (reader controls—icon-only Back and
@@ -173,7 +173,8 @@ fn band_search_width(s: &App) -> f32 {
 /// appear side-by-side while the sidebar closes.
 pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
     let mut out = Vec::new();
-    if !f::touch() && !s.mail.directory().none() {
+    // A narrow window on a computer keeps both, whatever its text size: only a finger has none.
+    if !f::finger() && !s.mail.directory().none() {
         let compose = crate::parts::sidebar::can_compose(&s.mail).then(|| compose_button(k));
         let has_compose = compose.is_some();
         let gap = if has_compose { 6.0 } else { 0.0 };
@@ -205,7 +206,7 @@ pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
 /// What `band_tail` takes at the band's end, near enough: Compose and the Ask button
 /// (zen.rs `line_room` leaves the rest to the screener's line).
 pub fn tail_wide(s: &App) -> f32 {
-    if f::touch() || s.mail.directory().none() {
+    if f::finger() || s.mail.directory().none() {
         return 0.0;
     }
     let has_compose = crate::parts::sidebar::can_compose(&s.mail);
@@ -250,7 +251,7 @@ fn reader(s: &App, k: &Kit, x: f32, width: f32, frame: Option<ReaderFrameStyle>)
     } else {
         nothing(k)
     };
-    let top = zen::reader_top(s, k, true).filter(|_| mail.split_key().is_some() || mail.composing_new());
+    let top = zen::reader_top(s, k, true, None).filter(|_| mail.split_key().is_some() || mail.composing_new());
     let reader_body = col().key("reader-body").w_full().grow(1.0).min_h(0.0).child_exit(rune::Transition::none()).child(body);
     let Some(style) = frame else {
         return col()

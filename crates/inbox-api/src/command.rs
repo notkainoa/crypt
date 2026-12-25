@@ -51,6 +51,9 @@ pub enum Command {
         /// The client's own uuid for the draft: asked again with it, the same draft.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// Its words come from a draft that was sent from elsewhere (`Draft::went`). Only with an `id`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        went: bool,
     },
     /// A draft the client carries: made under its id when there is none, replaced when
     /// `revision` is not older than the one here. Answers `Draft` with the stored revision.
@@ -64,6 +67,9 @@ pub enum Command {
         revision: i64,
         fields: DraftFields,
         quote: String,
+        /// As in `BeginDraft`: said again, for this may be another server than the one that knew it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        went: bool,
     },
     /// The servers this mail is on. Answers `Mesh`; over a socket the connection also hears each
     /// change from then on (ServerMessage::Mesh).
@@ -143,6 +149,14 @@ pub enum Command {
         message: String,
         part: String,
     },
+    /// A file another draft holds (`DraftAttachment.id`), put on this draft too: how a message begun
+    /// again (From changed to another account, or edited after it may have been sent) keeps its
+    /// files. That draft may have been discarded in the last ten seconds, or be a message not sent
+    /// yet or that may have been. A new revision; answers `Attached`. Stale when no draft holds it.
+    AttachCopy {
+        draft: String,
+        file: String,
+    },
     /// Take a file off a draft (a new revision). Answers `Draft`.
     RemoveAttachment {
         draft: String,
@@ -155,7 +169,7 @@ pub enum Command {
     },
     /// Save messages as .eml files in `dir` (an existing folder), for drag-out and Share: the
     /// provider's own bytes (Gmail raw, IMAP BODY.PEEK[]), nothing marked read. `message`: one
-    /// message; None: every message of the conversation. Names are the subject and date, made
+    /// message; None: every message of the conversation but one's own drafts. Names are the subject and date, made
     /// safe and unique. Answers `Files` with the paths, in the conversation's order.
     ExportMessages {
         key: Key,
@@ -265,7 +279,17 @@ pub enum Command {
     /// Round 12: answer an invitation (Accepted, Tentative or Declined): an iMIP REPLY to its
     /// organiser from the address it names, through the normal send (hold and undo).
     /// Refused "notInvited" when it names none of the account's addresses. Answers Submission.
-    RespondInvitation { key: Key, message: String, uid: String, answer: InvitationAnswer },
+    /// A series and a moved date of it share a uid in one message: `instance`, as
+    /// `InvitationFacts.instance` gave it, says which is answered (None: the first with that uid).
+    /// An empty uid, from someone who answers before the file is read: the message's first request.
+    RespondInvitation {
+        key: Key,
+        message: String,
+        uid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+        answer: InvitationAnswer,
+    },
     /// Round 13: check the account against the provider's own counts now (its Inbox).
     /// Answers StepChecked; refused (Stale) while changes are still to reach the provider.
     CheckStep { account: String },
@@ -564,6 +588,13 @@ pub enum Command {
         key: Key,
         text: String,
     },
+    /// Which of these conversations (up to 500) a search finds, wherever they are filed: every one,
+    /// however many it finds in all (SearchMail's own pages end at 1,000). A local read. Answers
+    /// `FoundAmong`.
+    FoundAmong {
+        text: String,
+        keys: Vec<Key>,
+    },
     /// Computed mail triage for one agent page (up to 200 conversation keys).
     ConversationTriage { keys: Vec<Key> },
     /// Some conversations' rows as a mailbox shows them (up to 500; ones not in it are left
@@ -589,7 +620,8 @@ pub enum Command {
     },
     /// Reader and RichBody in one read (a cold open was two round trips): the page, and the
     /// formatted bodies of `bodies`, or with None of the messages the reader unfolds at first
-    /// (the unread and the newest). Answers `ReaderWithBodies`.
+    /// (the unread and the newest). Answers `ReaderWithBodies`. Bodies that together would be too
+    /// large for one answer are left out of it: ask for each with `RichBody`.
     ReaderWithBodies {
         key: Key,
         after: Option<String>,
@@ -660,7 +692,9 @@ pub enum Command {
         scope: String,
     },
     /// An account's conversations on screen and the next screenful, in order (at most 200): their
-    /// list previews are read first, and on an expensive or constrained network only theirs.
+    /// list previews are read first, and on an expensive or constrained network only theirs. One
+    /// sorted elsewhere meanwhile keeps its place until it is no longer among them, so a row never
+    /// moves from under the pointer: say an empty list when the list is left.
     RowsInView {
         account: String,
         conversations: Vec<String>,
@@ -809,6 +843,9 @@ pub enum Command {
     /// two or more, up to 200; senders the person chose to keep are left out). Answers
     /// SenderGroups. Read from this server's store, never the network.
     SenderGroups,
+    /// Every newsletter with how many issues came and how many the person opened, over the last 90
+    /// days. Answers NewsletterReading.
+    NewsletterReading,
     /// A choice about a sender, kept on this server: Keep (Cleanup leaves them out), Yes (the
     /// screener lets their mail into the inbox), No (it keeps it out); None takes the choice back.
     /// Answers Configured.
@@ -896,6 +933,12 @@ pub enum Command {
     /// The person moved a conversation (or confirmed where it is): kept above any triage.
     /// Answers `Configured`.
     TriageFeedback(crate::triage::TriageFeedback),
+    /// The person files mail by hand, and may keep its sender there: all of it or none. Answers
+    /// `TriageFiled`, with what undoes it.
+    TriageFile(crate::triage::TriageFile),
+    /// Undo of a filing: all of it at once, but what has been moved again since stays where it is
+    /// now. Answers `TriageTakenBack`.
+    TriageTakeBack(crate::triage::TriageTakeBack),
     /// A learning signal from the app ("see_full": Summary switched to Full; three for a
     /// sender offer "Always show in full"). Answers `Configured`.
     TriageRecordSignal { thread_key: Key, signal: String },
@@ -922,6 +965,9 @@ pub enum Command {
     AiComposeFromNotes {
         #[serde(default)]
         thread_key: Option<Key>,
+        /// The account it is written from: a new message has no conversation to tell it by.
+        #[serde(default)]
+        account: Option<String>,
         notes: String,
         #[serde(default)]
         tone: crate::triage::DraftTone,
@@ -976,6 +1022,7 @@ impl Command {
             | Self::Unsubscribe { .. }
             | Self::AttachBytes { .. }
             | Self::AttachPart { .. }
+            | Self::AttachCopy { .. }
             | Self::RemoveAttachment { .. }
             | Self::ReorderAttachments { .. }
             | Self::CreateLabel { .. }
@@ -1061,6 +1108,7 @@ impl Command {
             | Self::ListChanges { .. }
             | Self::FindInConversation { .. }
             | Self::Summaries { .. }
+            | Self::FoundAmong { .. }
             | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
             | Self::ReaderTail { .. }
@@ -1102,6 +1150,7 @@ impl Command {
             | Self::UndoRuleRun(_)
             | Self::ReadRule(_)
             | Self::SenderGroups
+            | Self::NewsletterReading
             | Self::SenderChoice { .. }
             | Self::Screener { .. }
             | Self::ScreenedSenders
@@ -1127,6 +1176,8 @@ impl Command {
             | Self::TriageDeleteRule { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
+            | Self::TriageFile(_)
+            | Self::TriageTakeBack(_)
             | Self::TriageRecordSignal { .. }
             | Self::TriageDismissAction { .. }
             | Self::TriageMarkActionExecuted { .. }
@@ -1160,6 +1211,7 @@ impl Command {
             | Self::Files { .. }
             | Self::Directory
             | Self::Summaries { .. }
+            | Self::FoundAmong { .. }
             | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
             | Self::Search(_)
@@ -1210,6 +1262,7 @@ impl Command {
             | Self::VisibleScope { .. }
             | Self::RowsInView { .. }
             | Self::SenderGroups
+            | Self::NewsletterReading
             | Self::ScreenedSenders => true,
             Self::RunSendCheck { .. }
             | Self::RenameAccount { .. }
@@ -1223,6 +1276,7 @@ impl Command {
             | Self::Unsubscribe { .. }
             | Self::AttachFile { .. }
             | Self::AttachPart { .. }
+            | Self::AttachCopy { .. }
             | Self::RemoveAttachment { .. }
             | Self::ReorderAttachments { .. }
             | Self::ExportMessages { .. }
@@ -1343,6 +1397,8 @@ impl Command {
             | Self::TriageDeleteRule { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
+            | Self::TriageFile(_)
+            | Self::TriageTakeBack(_)
             | Self::TriageRecordSignal { .. }
             | Self::AiChatSend(_)
             | Self::AiChatCancel { .. }
@@ -1410,6 +1466,7 @@ impl Command {
             | Self::AttachFile { .. }
             | Self::AttachBytes { .. }
             | Self::AttachPart { .. }
+            | Self::AttachCopy { .. }
             | Self::RemoveAttachment { .. }
             | Self::ReorderAttachments { .. }
             | Self::ExportMessages { .. }
@@ -1475,6 +1532,7 @@ impl Command {
             | Self::Locate(_)
             | Self::FindInConversation { .. }
             | Self::Summaries { .. }
+            | Self::FoundAmong { .. }
             | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
             | Self::ReaderTail { .. }
@@ -1508,6 +1566,7 @@ impl Command {
             | Self::RunRule(_)
             | Self::ReadRule(_)
             | Self::SenderGroups
+            | Self::NewsletterReading
             | Self::SenderChoice { .. }
             | Self::Screener { .. }
             | Self::ScreenedSenders
@@ -1538,6 +1597,8 @@ impl Command {
             | Self::TriageDeleteRule { .. }
             | Self::TriageRetriage { .. }
             | Self::TriageFeedback(_)
+            | Self::TriageFile(_)
+            | Self::TriageTakeBack(_)
             | Self::TriageRecordSignal { .. }
             | Self::TriageDismissAction { .. }
             | Self::TriageMarkActionExecuted { .. }
@@ -1584,6 +1645,7 @@ impl Command {
             | Self::ReaderEarlier { .. }
             | Self::ListChanges { .. }
             | Self::Summaries { .. }
+            | Self::FoundAmong { .. }
             | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
             | Self::Search(_)
@@ -1594,6 +1656,7 @@ impl Command {
             | Self::DraftRows { .. }
             | Self::Files { .. }
             | Self::SenderGroups
+            | Self::NewsletterReading
             | Self::Recommendations { .. }
             | Self::SenderInsights { .. }
             | Self::Quiet

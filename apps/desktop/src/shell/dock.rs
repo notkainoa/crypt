@@ -65,8 +65,9 @@ pub fn reach(mail: &Mail) -> f32 {
 /// layer; None while it isn't out.
 pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
     let mail = &s.mail;
-    // It waits for the first run's hand-off to land (onboard::Onboard::dock_may).
-    let visible = *mail.overlay() == Overlay::None && !mail.directory().none() && !mail.browsing() && s.onboard.dock_may();
+    // It waits for the first run's hand-off to land (onboard::Onboard::dock_may), but never for the
+    // picks' actions: something picked is something to act on.
+    let visible = *mail.overlay() == Overlay::None && !mail.directory().none() && !mail.browsing() && (mail.picking() || s.onboard.dock_may());
     if !visible {
         return None;
     }
@@ -115,16 +116,50 @@ pub fn search_wide(compact: bool) -> f32 {
     if compact { 150.0 } else { 220.0 }
 }
 
+/// What the five tabs take with their counts (537 pt), with Compose and the gaps round it all.
+const TABS_ROOM: f32 = 610.0;
+
 /// Responsive width for the top-bar `Ask ⌘K` well given the available mail pane width (with Ask
-/// closed): stays at its full `220pt` on roomy panes (`>= 680pt`), and smoothly scales down to a
-/// crisp `124pt` compact pill on narrow/compact panes (`<= 584pt`, e.g., `520pt` compact windows
-/// and `700pt` windows with the `260pt` docked left sidebar) so top-bar tabs (`Needs you · Updates`)
-/// stay legible without clipping.
+/// closed): its full `220pt` on roomy panes (`>= 830pt`), and smoothly down to a crisp `124pt`
+/// compact pill on narrower ones (`<= 734pt`). It only holds a word and a key, so it gives way
+/// before the inbox's five tabs lose any of their names (`TABS_ROOM`).
 pub fn band_search_wide(avail_mail_w: f32) -> f32 {
     if avail_mail_w <= 0.0 {
         return search_wide(false);
     }
-    (avail_mail_w - 460.0).clamp(124.0, search_wide(false)).round()
+    (avail_mail_w - TABS_ROOM).clamp(124.0, search_wide(false)).round()
+}
+
+/// Under this much of the band the pill's word would cut the last of the inbox's tabs, which have none but
+/// their words to go by; Ask has its sign, its name under the pointer and its key.
+const GLYPH_UNDER: f32 = 624.0;
+
+/// Ask as its glyph alone.
+pub const ASK_GLYPH_W: f32 = 32.0;
+
+thread_local! {
+    /// The window's caption buttons' room at the band's end (Windows), this frame.
+    static CAPTION: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// The room a Mac's traffic lights take of the pane's band, this frame.
+    static LIGHTS: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// The caption buttons' room this frame (`shell::view` sets it as it reads the window's chrome).
+pub fn set_caption(w: f32, lights: f32) {
+    CAPTION.set(w.max(0.0));
+    LIGHTS.set(lights.max(0.0));
+}
+
+/// The caption buttons' room at the window's end, this frame: 0 where the window has none there.
+pub fn caption() -> f32 {
+    CAPTION.get()
+}
+
+/// [`band_search_wide`] in what the caption buttons leave of the pane, so the tabs keep the same
+/// room on Windows as beside a Mac's traffic lights; its glyph alone where they'd have none.
+pub fn band_search_fit(avail_mail_w: f32) -> f32 {
+    let room = avail_mail_w - CAPTION.get();
+    if avail_mail_w > 0.0 && room - LIGHTS.get() < GLYPH_UNDER { ASK_GLYPH_W.max(f::target()) } else { band_search_wide(room) }
 }
 
 /// Ask at the band's end, after Compose: a well ("Ask" and a quiet ⌘K in it), a press opening the
@@ -142,18 +177,20 @@ pub fn search_bar_width(k: &Kit, width: f32) -> El {
     // Its keys as quiet words, as a row's end has them: the field's word stays what's read
     // first (raised keycaps were the loudest thing in the band).
     let caps = keycap::words_for(k, &hotkey);
+    let glyph_only = width <= ASK_GLYPH_W.max(f::target());
     let b = row()
         .key("band-search")
         .transition(rune::Transition::none())
         .instant_changes()
         .role("button")
         .label(words)
-        // It shows its name and its keys: no tooltip.
+        // It shows its name and its keys: no tooltip, but for its glyph alone.
+        .help(if glyph_only && !f::finger() { "Ask".to_owned() } else { String::new() })
         .shortcut_hint(crate::keys::label(&hotkey))
         .h(f::target())
         .w(width)
-        .pl(9.0)
-        .pr(10.0)
+        .pl(if glyph_only { (width - 18.0) / 2.0 } else { 9.0 })
+        .pr(if glyph_only { (width - 18.0) / 2.0 } else { 10.0 })
         .gap(8.0)
         .center_y()
         // With no keys in it the field has the band's corners (8 pt), not a well round keys'.
@@ -163,8 +200,8 @@ pub fn search_bar_width(k: &Kit, width: f32) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&glyphs::SEARCH, 16.0).color(i.muted).a11y_hidden())
-        .child(text("Ask").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-        .child(caps)
+        .children((!glyph_only).then(|| text("Ask").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden()))
+        .children((!glyph_only).then_some(caps))
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::OpenUnifiedSearch, tx));
     k.interactive(theme::craft::well(b, k.dark))
 }

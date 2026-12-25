@@ -5,6 +5,19 @@ const WARM_MESSAGE: usize = 512 * 1024;
 const WARM_COUNT: usize = 640;
 /// List previews read on one IMAP connection, those in view first.
 const SNIPPET_BATCH: usize = 20;
+/// How old the last look at an account's mail is, at the least, before one goes between two changes.
+const LOOK_BETWEEN: Duration = Duration::from_secs(5);
+/// The longest such a look holds the changes up.
+const LOOK_LIMIT: Duration = Duration::from_secs(10);
+/// A look's answer, or that it took too long.
+async fn within<T>(limit: Option<Duration>, look: impl Future<Output = Result<T>>) -> Result<T> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, look).await.unwrap_or(Err(Fault::Offline)),
+        None => look.await,
+    }
+}
+/// The most new messages one look at an inbox reads.
+const LOOK_MAX: usize = 32;
 
 /// Nothing says an unknown network is expensive (Linux and Windows when the system can't tell,
 /// a test profile): what's fetched ahead on an unmetered one is fetched on it too.
@@ -219,12 +232,7 @@ impl Worker {
                 }
             }
         }
-        if let Some(h) = self.heads.remove(a) {
-            h.abort.abort();
-            for id in h.wait {
-                self.reply(id, Err(Fault::Stale));
-            }
-        }
+        self.drop_head(a);
         if self.opened.as_ref().is_some_and(|k| k.account == a) {
             self.opened = None;
             self.open_request = None;
@@ -244,7 +252,8 @@ impl Worker {
         if self.peers.is_some() {
             self.mesh_network();
         }
-        self.meta.told_path.store(super::read::path_code(path), std::sync::atomic::Ordering::Relaxed);
+        let told = super::read::path_code(path);
+        let news = self.meta.told_path.swap(told, std::sync::atomic::Ordering::Relaxed) != told;
         let path = if self.anyway && matches!(path, NetworkPath::Metered | NetworkPath::Constrained) { NetworkPath::Unmetered } else { path };
         // Another path, another pace: the estimate is measured afresh on it.
         let became_metered = self.path != path && matches!(path, NetworkPath::Metered | NetworkPath::Constrained);
@@ -311,6 +320,10 @@ impl Worker {
             } else {
                 if back {
                     self.stop_idlers(Some(&a));
+                    if let Some(w) = self.accounts.get_mut(&a) {
+                        w.sends.clear();
+                        w.changes.clear();
+                    }
                 }
                 if self.auto
                     && let Some(w) = self.accounts.get_mut(&a)
@@ -343,6 +356,15 @@ impl Worker {
             self.freshen("network");
             self.triage_kick();
             self.emit_triage_progress(true, None);
+        }
+        // Whoever shows the accounts hears of it, also where nothing else changed: a network that
+        // was back for seconds, and no account had synced meanwhile.
+        if news {
+            let accounts: Vec<String> = self.accounts.keys().cloned().collect();
+            for a in &accounts {
+                self.publish_account(a);
+            }
+            self.changed(accounts, vec![], true, false, false, false)?;
         }
         Ok(())
     }
@@ -640,6 +662,15 @@ impl Worker {
     pub(super) fn drop_head(&mut self, a: &str) {
         if let Some(h) = self.heads.remove(a) {
             h.abort.abort();
+            // Between two changes it had the account's job: free again, and tried soon.
+            if let Some(w) = self.accounts.get_mut(a)
+                && w.between.take().is_some_and(|run| run == w.run && w.writing)
+            {
+                w.writing = false;
+                w.job = None;
+                w.run = 0;
+                w.due = Instant::now();
+            }
             for id in h.wait {
                 self.reply(id, Err(Fault::Stale));
             }
@@ -680,30 +711,70 @@ impl Worker {
             if !self.accounts.get(a).is_some_and(|w| w.job.is_some()) {
                 return self.start_sync(a, id, None);
             }
-            return self.look_inbox(a, id);
+            return self.look_inbox(a, id, None);
         }
-        self.look_history(a, id)
+        self.look_history(a, id, None)
+    }
+    /// One look for new mail between two changes, where the last is too old: changes go first, and
+    /// while one kept coming after another no new mail did. True: it began, and the next change
+    /// follows it. Never beside a change: an answer asked for before a change, coming after it,
+    /// could take it back (tests/hostile.rs, an_answer_from_before_a_star_does_not_take_it_away).
+    pub(super) fn look_between(&mut self, a: &str) -> Result<bool> {
+        let gmail = self.google_clients.contains_key(a);
+        let old = live::interval(self.poll, self.foreground || self.watched(a), self.idlers.contains_key(a), gmail).max(LOOK_BETWEEN);
+        let Some(w) = self.accounts.get(a).filter(|w| w.after_change) else { return Ok(false) };
+        let due = w.news || match w.checked {
+            Some(t) => t.elapsed() >= old,
+            // Not on this run: where there is mail here from an earlier one.
+            None => self.store.last_sync_ms(a)?.is_some(),
+        };
+        if !due
+            || self.path == NetworkPath::Offline
+            || self.heads.contains_key(a)
+            || !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero()
+            || self.store.next_write(a, 0)?.is_none()
+        {
+            return Ok(false);
+        }
+        if self.google_config(a)?.is_none() {
+            self.look_inbox(a, None, Some(LOOK_LIMIT))?;
+        } else {
+            self.look_history(a, None, Some(LOOK_LIMIT))?;
+        }
+        let Some(job) = self.heads.get(a).map(|h| h.abort.clone()) else { return Ok(false) };
+        self.epoch += 1;
+        let run = self.epoch;
+        let w = self.accounts.get_mut(a).ok_or(Fault::Invalid)?;
+        w.run = run;
+        w.job = Some(job);
+        w.writing = true;
+        w.between = Some(run);
+        w.after_change = false;
+        w.news = false;
+        // Also where it fails: the changes go on, and the next look is as long after it.
+        w.checked = Some(Instant::now());
+        Ok(true)
     }
     /// IMAP: the inbox's new mail only, on a connection of its own: the UIDs above the
     /// snapshot's high one, 32 at most (a round reads the rest). A fresh connection checks the
     /// snapshot's high UID. It never advances the historical cursor; a concurrent page can safely
     /// observe the same entry. The caller has checked the account is not cooling down, writing
     /// or already looking.
-    pub(super) fn look_inbox(&mut self, a: &str, id: Option<u64>) -> Result<()> {
+    pub(super) fn look_inbox(&mut self, a: &str, id: Option<u64>, limit: Option<Duration>) -> Result<()> {
         let remote = self.remote(a)?;
         let dir = self.dir.clone();
         let account = a.to_owned();
         let epoch = self.accounts[a].epoch;
         let abort = self.jobs.spawn(async move {
-            let result = source_imap::INVENTORY_READ.scope(None, async {
+            let result = within(limit, source_imap::INVENTORY_READ.scope(None, async {
                 let (src, _, discovery, _) = remote.open(&dir, true).await?;
                 let stream = discovery.collections.iter().find(|c| c.role == s::Role::Inbox).ok_or(Fault::Invalid)?.key.clone();
                 let progress = Store::open(&dir, false)?.progress(&account, &stream)?;
-                let page = src.pull(s::PullRequest { new_only: true, stream, progress, page_size: 32 }).await?;
+                let page = src.pull(s::PullRequest { new_only: true, stream, progress, page_size: LOOK_MAX }).await?;
                 let _closed = src.close().await;
                 if let s::PageEnd::Deferred(f) = page.end { return Err(Fault::Provider(f)) }
                 Ok(page)
-            }).await;
+            })).await;
             Done::Head { a: account, epoch, result }
         });
         self.heads.insert(a.into(), HeadWatch { behind: true, wait: id.into_iter().collect(), lane: Lane::new(Priority::Fresh), abort });
@@ -711,7 +782,7 @@ impl Worker {
     }
     /// Gmail: the history since the last look (one history.list, 2 units), or the newest inbox
     /// mail while a backlog downloads.
-    fn look_history(&mut self, a: &str, id: Option<u64>) -> Result<()> {
+    fn look_history(&mut self, a: &str, id: Option<u64>, limit: Option<Duration>) -> Result<()> {
         self.store
             .mark_check(a, jiff::Timestamp::now().as_millisecond())?;
         let google::Remote::Google(c, api) = self.remote(a)? else {
@@ -746,7 +817,7 @@ impl Worker {
         let dir = self.dir.clone();
         let a1 = a.to_string();
         let handle = self.jobs.spawn(async move {
-            let result = run
+            let result = within(limit, run
                 .run(async {
                     let load = |ids: Vec<String>| -> s::Call<'static, Vec<s::ReplicaEntry>> {
                         let a = a1.clone();
@@ -763,7 +834,7 @@ impl Worker {
                     Ok(Gmail::new(api, c.id, Some(c.email), vec![])
                         .check_visible(p, &load, behind, pass)
                         .await?)
-                })
+                }))
                 .await;
             Done::Head {
                 a: a1,
@@ -837,6 +908,12 @@ impl Worker {
             // answer before the list (its text is what the app's own read-ahead caches).
             let hold_after = self.open.since().unwrap_or(i64::MAX);
             let mut fresh = false;
+            // IMAP: a look brings new mail in and nothing else. What a round has read meanwhile it
+            // may know better: the look's read mark can be the older one, and the round has gone on
+            // from there, so nothing would put it right again.
+            if !self.google_clients.contains_key(&a) {
+                page.changes = only_new(page.changes, |e| Ok(self.store.conversation_for(&a, e)?.is_some()))?;
+            }
             // A scan may have just committed one of the IDs while the history GET was in flight.
             for ch in &mut page.changes {
                 match ch {
@@ -862,7 +939,7 @@ impl Worker {
             }
             if !self.google_clients.contains_key(&a) {
                 // More new mail than one look reads: a round for the rest, now.
-                if matches!(page.end, s::PageEnd::More(_))
+                if (matches!(page.end, s::PageEnd::More(_)) || delta.added >= LOOK_MAX)
                     && let Some(w) = self.accounts.get_mut(&a)
                     && w.job.is_none()
                 {
@@ -1012,6 +1089,7 @@ impl Worker {
             && let Some(w) = self.accounts.get_mut(&a)
         {
             w.fresh_ms = submission::now();
+            w.checked = Some(Instant::now());
         }
         if let Err(f) = result {
             if f.unavailable() || f == Fault::AuthRequired {
@@ -1022,5 +1100,67 @@ impl Worker {
         for id in head.wait {
             self.reply(id, result.clone().map(Answer::Synced));
         }
+    }
+}
+
+/// What a look brought of mail that isn't here yet. Gmail by IMAP says how a mail stands apart from the
+/// mail itself: of one that is here, that is left out too.
+fn only_new(changes: Vec<s::Change>, known: impl Fn(&str) -> Result<bool>) -> Result<Vec<s::Change>> {
+    let mut new = Vec::with_capacity(changes.len());
+    for ch in changes {
+        let of = match &ch {
+            s::Change::Entry(e) => Some(&e.key),
+            s::Change::Placements { entry, .. } | s::Change::Flags { entry, .. } | s::Change::ImapLocation { entry, .. } => Some(entry),
+            _ => None,
+        };
+        if !of.map_or(Ok(false), |e| known(e))? {
+            new.push(ch);
+        }
+    }
+    Ok(new)
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    /// Gmail over IMAP says a mail twice: the mail, and how it stands (its labels, read, starred). A
+    /// late look at one a round has read meanwhile says neither: it would put the older mark back.
+    #[test]
+    fn a_late_look_says_nothing_of_mail_that_is_here() -> Result<()> {
+        let mail = |key: &str| {
+            [
+                s::Change::Entry(s::Entry {
+                    size_estimate: None,
+                    key: key.into(),
+                    conversation: "t".into(),
+                    author: s::Actor { name: "Robin".into(), endpoint: None },
+                    to: vec![],
+                    cc: vec![],
+                    date_ms: 1,
+                    preview: String::new(),
+                    unread: true,
+                    starred: false,
+                    collections: vec!["inbox".into()],
+                    parts: vec![],
+                    quoted: None,
+                    invite: None,
+                }),
+                s::Change::Placements { entry: key.into(), collections: vec!["inbox".into()], unread: true, starred: false },
+                s::Change::ImapLocation { entry: key.into(), folder: "inbox".into(), location: "inbox:1:1".into() },
+            ]
+        };
+        let page: Vec<s::Change> = mail("here").into_iter().chain(mail("new")).collect();
+        let kept: Vec<String> = only_new(page, |e| Ok(e == "here"))?
+            .iter()
+            .map(|c| match c {
+                s::Change::Entry(e) => format!("mail {}", e.key),
+                s::Change::Placements { entry, .. } => format!("marks {entry}"),
+                s::Change::ImapLocation { entry, .. } => format!("place {entry}"),
+                _ => "?".into(),
+            })
+            .collect();
+        assert_eq!(kept, ["mail new", "marks new", "place new"]);
+        Ok(())
     }
 }

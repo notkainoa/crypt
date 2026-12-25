@@ -87,10 +87,16 @@ impl Preferences {
         // A desktop from before themes kept no theme here: its accent moved with its new
         // default theme, so a seed naming a theme brings its accent too.
         let theme_arrives = only_unset && fields.contains_key("theme") && !current.values.contains_key("theme");
+        // A desktop whose choices never arrived (0.1.0 (670) sent two this service didn't know, and
+        // all of them were turned down) has newer ones than those kept here from before. Only
+        // "Keep" for sign-in mail stays whoever chose it: mail kept too long costs nothing.
+        let desktop_newer = only_unset && fields.contains_key("fold_senders") && !current.values.contains_key("fold_senders");
         for (name, value) in fields {
+            let kept = name == "auto_archive_signin_codes" && current.values.get(name) == Some(&json!(false));
             if only_unset
                 && let Some(stored) = next.values.get(name)
                 && !(theme_arrives && name == "accent")
+                && (!desktop_newer || kept)
             {
                 // A legacy disabled badge stays off. For an enabled badge the desktop
                 // kept the Important/All bit locally. A newer explicit choice always wins.
@@ -102,10 +108,14 @@ impl Preferences {
                 }
                 continue;
             }
-            let rule = catalog::commands()
-                .iter()
-                .find(|s| matches!(s.action, Action::Preference {key,write:true,..} if key == name))
-                .ok_or("Unknown desktop preference.")?;
+            let rule = catalog::commands().iter().find(|s| matches!(s.action, Action::Preference {key,write:true,..} if key == name));
+            let Some(rule) = rule else {
+                // One choice this service is too old to know doesn't keep the others out.
+                if only_unset {
+                    continue;
+                }
+                return Err("Unknown desktop preference.");
+            };
             let valid = catalog::matches_schema(value, &rule.schema["properties"]["value"])
                 && match name.as_str() {
                     "splits" => value.as_array().is_some_and(|items| {
@@ -223,5 +233,48 @@ pub(super) async fn put(
     match agents.preferences.update(values, seed).await {
         Ok(v) => http::json(StatusCode::OK, &v),
         Err(why) => http::error(if matches!(why, UNREADABLE | UNSAVED) { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::BAD_REQUEST }, why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// Every choice the app sends is one the service keeps: it turned all of them down for one it
+    /// didn't know.
+    #[test]
+    fn every_choice_of_the_app_is_known_here() {
+        let app = include_str!("../../../../apps/desktop/src/app/control.rs");
+        let keys = app.split_once("const KEYS").and_then(|(_, s)| s.split_once("= [")).and_then(|(_, s)| s.split_once("];")).unwrap().0;
+        let keys: Vec<&str> = keys.split('"').skip(1).step_by(2).collect();
+        assert!(keys.len() >= 30, "{keys:?}");
+        let unknown: Vec<&&str> = keys.iter().filter(|k| !catalog::commands().iter().any(|s| matches!(s.action, Action::Preference { key, write: true, .. } if key == **k))).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    /// Choices made while none of them arrived aren't undone by the older ones kept here.
+    #[tokio::test]
+    async fn choices_that_never_arrived_win_over_older_ones() {
+        let dir = std::env::temp_dir().join(format!("aplos-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = Preferences::open(&dir);
+        prefs.update(&json!({"density": "compact", "auto_archive_signin_codes": true, "morning_brief": false}), true).await.unwrap();
+        let now = prefs.update(&json!({"density": "roomy", "auto_archive_signin_codes": false, "fold_senders": false, "not_known_here": 1}), true).await.unwrap();
+        assert_eq!(now["values"]["density"], "roomy");
+        assert_eq!(now["values"]["auto_archive_signin_codes"], false);
+        assert_eq!(now["values"]["fold_senders"], false);
+        // From then on what is kept here wins, as before.
+        let now = prefs.update(&json!({"density": "compact", "auto_archive_signin_codes": true, "fold_senders": true}), true).await.unwrap();
+        assert_eq!((&now["values"]["density"], &now["values"]["auto_archive_signin_codes"], &now["values"]["fold_senders"]), (&json!("roomy"), &json!(false), &json!(false)));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // "Keep" chosen for the service itself stays too.
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = Preferences::open(&dir);
+        prefs.update(&json!({"auto_archive_signin_codes": false}), false).await.unwrap();
+        let now = prefs.update(&json!({"auto_archive_signin_codes": true, "fold_senders": true}), true).await.unwrap();
+        assert_eq!(now["values"]["auto_archive_signin_codes"], false);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
