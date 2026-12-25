@@ -285,3 +285,15 @@ fn another_computers_server_is_asked_again() {
     assert!(read(&mut m, whole).contains(&bad));
     assert!(m.ahead.page(&bad).is_some());
 }
+
+/// Some answers come with no time at all (quitting, and running without a window).
+#[test]
+fn a_failure_without_a_time_is_waited_out_too() {
+    let mut m = resting(&rows(1));
+    m.last_now = 100.0;
+    let bad = asks(&mut m).expect("asked for");
+    let _ = m.answer(Req::Ahead { key: bad }, Err(Fault::Full), 0.0);
+    assert_eq!(asks(&mut m), None);
+    m.last_now += AHEAD_RETRY + 1.0;
+    assert_eq!(asks(&mut m), Some(key(0)));
+}

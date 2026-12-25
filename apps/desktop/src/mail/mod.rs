@@ -7730,7 +7730,7 @@ impl Mail {
                     other => other,
                 };
                 let whole = matches!(&result, Ok(Answer::Reader(p)) if p.next.is_none() && p.start.is_none());
-                self.ahead.answered(&key, whole, result.is_err().then_some(now + AHEAD_RETRY));
+                self.ahead.answered(&key, whole, result.is_err().then_some(now.max(self.last_now) + AHEAD_RETRY));
                 if let Ok(Answer::Reader(page)) = result
                     && page.next.is_none()
                     && page.start.is_none()
