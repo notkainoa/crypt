@@ -74,10 +74,39 @@ use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_CMD_TIMEOUT: Duration;
+}
+
+fn cmd_timeout() -> Duration {
+    #[cfg(test)]
+    if let Ok(d) = TEST_CMD_TIMEOUT.try_with(|d| *d) {
+        return d;
+    }
+    Duration::from_secs(30)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EsearchAll {
+    /// Read cleanly to tagged OK; coalesced live UID ranges.
+    Ranges(Vec<(u32, u32)>),
+    /// Read cleanly to tagged OK (wire in sync), but unsolicited EXISTS/EXPUNGE/VANISHED
+    /// arrived mid-command: caller may re-EXAMINE once.
+    Moved,
+    /// Reached tagged end cleanly (wire in sync), but refused (any NO/BAD) or answer
+    /// wasn't usable: caller may fall back on the same connection.
+    Unusable,
+    /// Did not reach tagged end cleanly (BYE, closed connection, timeout/silence, or
+    /// unframed/excessive stream): caller must reconnect before falling back.
+    Reconnect,
+}
+
 pub(crate) struct Reply {
     pub data: Vec<Data<'static>>,
     pub gmail: Vec<GmailMessage>,
     pub esearch_ranges: Vec<(u32, u32)>,
+    pub esearch_moved: bool,
     pub esearch_unusable: bool,
     pub codes: Vec<Code<'static>>,
     /// Untagged responses no parser could read, even after repair; skipped, not fatal.
@@ -1445,11 +1474,11 @@ impl Wire {
         Ok(())
     }
     /// Ask once for every live UID as coalesced inclusive ranges via ESEARCH.
-    /// Returns `Ok(Some(ranges))` when usable, `Ok(None)` when the command completed cleanly
-    /// at its tagged end (wire still synchronized) but the answer wasn't usable (refused,
-    /// over-limit, malformed, or concurrent folder mutation), and `Err(e)` when the answer
-    /// did not finish cleanly (caller must not reuse the connection without reconnecting).
-    pub async fn esearch_all_ranges(&mut self) -> Result<Option<Vec<(u32, u32)>>> {
+    /// Every tagged NO/BAD (including `[LIMIT]`/`[UNAVAILABLE]`) drains to its tagged end
+    /// and yields `EsearchAll::Unusable` (same connection, old way). A BYE, closed connection,
+    /// silence/timeout, or mid-stream framing error yields `EsearchAll::Reconnect` so the caller
+    /// opens a fresh connection and goes straight to the old way without asking again.
+    pub(crate) async fn esearch_all_ranges(&mut self) -> EsearchAll {
         match self
             .run_command(
                 None,
@@ -1458,10 +1487,10 @@ impl Wire {
             )
             .await
         {
-            Ok(reply) if reply.esearch_unusable => Ok(None),
-            Ok(reply) => Ok(Some(reply.esearch_ranges)),
-            Err(Error::Refused) => Ok(None),
-            Err(e) => Err(e),
+            Ok(reply) if reply.esearch_unusable => EsearchAll::Unusable,
+            Ok(reply) if reply.esearch_moved => EsearchAll::Moved,
+            Ok(reply) => EsearchAll::Ranges(reply.esearch_ranges),
+            Err(_) => EsearchAll::Reconnect,
         }
     }
     async fn run_command(&mut self, body: Option<CommandBody<'static>>, mode: QueryMode, extension: Option<Vec<u8>>) -> Result<Reply> {
@@ -1497,19 +1526,21 @@ impl Wire {
             let mut esearch_ranges: Vec<(u32, u32)> = vec![];
             let mut esearch_count: Option<u64> = None;
             let mut esearch_extrema = false;
+            let mut esearch_moved = false;
             let mut esearch_unusable = false;
             let mut reply = Reply {
                 data: vec![],
                 codes: vec![],
                 gmail: vec![],
                 esearch_ranges: vec![],
+                esearch_moved: false,
                 esearch_unusable: false,
                 skipped: 0,
                 first_issue: None,
             };
             loop {
                 let next = if let Some(d) = download {
-                    match timeout(Duration::from_secs(30), self.stream.next(&mut meter)).await.map_err(|_| Error::Offline)? {
+                    match timeout(cmd_timeout(), self.stream.next(&mut meter)).await.map_err(|_| Error::Offline)? {
                         Ok(Ok(ev)) => Ok(ev),
                         Ok(Err(bytes)) => {
                             if let Some(start) = first.take() { d.response(start.elapsed()); }
@@ -1624,6 +1655,39 @@ impl Wire {
                             Error::Offline
                         });
                     }
+                    // For ESEARCH all-UID reconciliation, every tagged NO/BAD (including [LIMIT],
+                    // [UNAVAILABLE], [SERVERBUG], etc.) completes cleanly at our tagged end and
+                    // falls back to the old way on the same connection.
+                    Event::StatusReceived { status: Status::Tagged(t) }
+                        if esearch_ranges_mode
+                            && t.tag.inner() == "G"
+                            && matches!(t.body.kind, StatusKind::No | StatusKind::Bad) =>
+                    {
+                        reply.esearch_unusable = true;
+                        reply.esearch_ranges.clear();
+                        return Ok(reply);
+                    }
+                    // Untagged statuses during ESEARCH must drain to our tagged end rather than
+                    // aborting mid-response (leaving the tagged line on the wire).
+                    Event::StatusReceived {
+                        status: Status::Untagged(b),
+                    } if esearch_ranges_mode => {
+                        search_lines += 1;
+                        if search_lines > drain_limit {
+                            return Err(Error::Limit);
+                        }
+                        if matches!(b.kind, StatusKind::No | StatusKind::Bad) {
+                            esearch_unusable = true;
+                            esearch_ranges.clear();
+                        } else if let Some(c) = b.code {
+                            if reply.codes.len() >= 1024 {
+                                esearch_unusable = true;
+                                esearch_ranges.clear();
+                            } else if !esearch_unusable {
+                                reply.codes.push(c);
+                            }
+                        }
+                    }
                     Event::StatusReceived { status: Status::Tagged(t) } if matches!(t.body.kind, StatusKind::No | StatusKind::Bad)
                         && throttle(t.body.code.as_ref(), t.body.text.inner()) => return Err(slow_down()),
                     Event::StatusReceived { status: Status::Tagged(t) } if matches!(t.body.kind, StatusKind::No | StatusKind::Bad)
@@ -1650,29 +1714,14 @@ impl Wire {
                         if search_lines > drain_limit {
                             return Err(Error::Limit);
                         }
-                        if matches!(data, Data::Exists(_) | Data::Expunge(_) | Data::Vanished { .. })
-                            || reply.data.len() >= self.reply_items
-                        {
+                        if matches!(data, Data::Exists(_) | Data::Expunge(_) | Data::Vanished { .. }) {
+                            esearch_moved = true;
+                            esearch_ranges.clear();
+                        } else if reply.data.len() >= self.reply_items {
                             esearch_unusable = true;
                             esearch_ranges.clear();
-                        } else if !esearch_unusable {
+                        } else if !esearch_unusable && !esearch_moved {
                             reply.data.push(data);
-                        }
-                    }
-                    Event::StatusReceived {
-                        status: Status::Untagged(b),
-                    } if esearch_ranges_mode => {
-                        search_lines += 1;
-                        if search_lines > drain_limit {
-                            return Err(Error::Limit);
-                        }
-                        if let Some(c) = b.code {
-                            if reply.codes.len() >= 1024 {
-                                esearch_unusable = true;
-                                esearch_ranges.clear();
-                            } else if !esearch_unusable {
-                                reply.codes.push(c);
-                            }
                         }
                     }
                     Event::DataReceived { data: Data::Search(ids, _) } if uid_search => {
@@ -1708,6 +1757,11 @@ impl Wire {
                         if esearch_ranges_mode {
                             if esearch_unusable || reply.skipped > 0 || reply.first_issue.is_some() {
                                 reply.esearch_unusable = true;
+                                reply.esearch_ranges.clear();
+                                return Ok(reply);
+                            }
+                            if esearch_moved {
+                                reply.esearch_moved = true;
                                 reply.esearch_ranges.clear();
                                 return Ok(reply);
                             }
@@ -1773,7 +1827,7 @@ impl Wire {
                 }
             }
         };
-        let done = if download.is_some() { work.await } else { timeout(Duration::from_secs(30), work).await.map_err(|_| Error::Offline)? };
+        let done = if download.is_some() { work.await } else { timeout(cmd_timeout(), work).await.map_err(|_| Error::Offline)? };
         self.refusal = refusal;
         done
     }
@@ -2435,20 +2489,39 @@ mod gmail_tests {
                     .write_all(b"G NO RETURN (ALL) unsupported\r\n")
                     .await?;
 
-                // 6. Missing UID marker -> drained to tagged end -> Ok(None)
+                // 6. Missing UID marker -> drained to tagged end -> Unusable
                 line.clear();
                 r.read_line(&mut line).await?;
                 r.get_mut()
                     .write_all(b"* ESEARCH (TAG \"G\") ALL 1:5\r\nG OK SEARCH completed\r\n")
                     .await?;
 
-                // 7. Follow-up NOOP confirms wire stayed synchronized after every Ok(None)
+                // 7. Tagged NO [LIMIT] and NO [UNAVAILABLE] -> Unusable (wire stays in sync)
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"G NO [LIMIT] too many results\r\n")
+                    .await?;
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"G NO [UNAVAILABLE] try again later\r\n")
+                    .await?;
+
+                // 8. Plain `* SEARCH` answer to UID SEARCH RETURN (ALL) ALL -> Ranges
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"* SEARCH 1 2 3 4 6 7 8\r\nG OK SEARCH completed\r\n")
+                    .await?;
+
+                // 9. Follow-up NOOP confirms wire stayed synchronized after every non-Reconnect outcome
                 line.clear();
                 r.read_line(&mut line).await?;
                 assert_eq!(line, "G NOOP\r\n");
                 r.get_mut().write_all(b"G OK NOOP completed\r\n").await?;
 
-                // 8. Unframed garbage (no `* `) mid-stream -> Err(Error::Protocol), not Ok(None)
+                // 10. Unframed garbage (no `* `) mid-stream -> Reconnect
                 line.clear();
                 r.read_line(&mut line).await?;
                 r.get_mut()
@@ -2468,14 +2541,17 @@ mod gmail_tests {
                 gmail: false,
             };
 
-            assert_eq!(w.esearch_all_ranges().await?, Some(vec![(1, 4999), (5001, 10000)]));
-            assert_eq!(w.esearch_all_ranges().await?, Some(Vec::<(u32, u32)>::new()));
-            assert_eq!(w.esearch_all_ranges().await?, None);
-            assert_eq!(w.esearch_all_ranges().await?, None);
-            assert_eq!(w.esearch_all_ranges().await?, None);
-            assert_eq!(w.esearch_all_ranges().await?, None);
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Ranges(vec![(1, 4999), (5001, 10000)]));
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Ranges(vec![]));
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Unusable);
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Moved);
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Unusable);
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Unusable);
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Unusable);
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Unusable);
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Ranges(vec![(1, 4), (6, 8)]));
             w.command(CommandBody::Noop).await?;
-            assert!(matches!(w.esearch_all_ranges().await, Err(Error::Protocol)));
+            assert_eq!(w.esearch_all_ranges().await, EsearchAll::Reconnect);
 
             server.await??;
             Ok(())

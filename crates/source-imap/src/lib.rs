@@ -163,6 +163,16 @@ struct Plan {
     missing: VecDeque<u32>,
     corrections: VecDeque<s::Change>,
 }
+enum QuickStep {
+    Plan(Plan),
+    Fallback,
+    /// ESEARCH completed cleanly to its tagged end, but the mailbox moved since EXAMINE:
+    /// re-EXAMINE once on the same connection and retry `quick_plan_once`.
+    RetryExamine,
+    /// ESEARCH did not reach its tagged end cleanly (BYE, cut, timeout, framing error):
+    /// open a fresh connection and go straight to the old way without asking ESEARCH again.
+    ReconnectFallback,
+}
 // Legacy generation:high:next remains valid. The optional suffix records the
 // flags snapshot watermark and last verified UID (MAX = finished).
 #[derive(Clone, Copy)]
@@ -841,49 +851,97 @@ impl Imap {
     /// UIDs above `high` and the flags changed since (FETCH CHANGEDSINCE). Without QRESYNC, an
     /// expunge is reconciled via a single ESEARCH `RETURN (ALL) ALL` when the server advertises
     /// ESEARCH; any doubt falls back to reading the folder whole (`Ok(None)`).
-    async fn quick_plan(&self, state: &mut State, stream: &str, generation: u32, exists: u32, modseq: u64, checkpoint: &str) -> Result<Option<Plan>> {
+    async fn quick_plan(
+        &self,
+        state: &mut State,
+        stream: &str,
+        generation: u32,
+        exists: &mut u32,
+        modseq: &mut Option<u64>,
+        checkpoint: &str,
+    ) -> Result<Option<Plan>> {
         let folder = &self.folders[stream].name;
-        match self.quick_plan_once(&mut state.wire, stream, generation, exists, modseq, checkpoint).await {
-            Ok(plan) => Ok(plan),
+        let Some(m) = *modseq else { return Ok(None) };
+        let retry_once = match self
+            .quick_plan_once(&mut state.wire, stream, generation, *exists, m, checkpoint)
+            .await
+        {
+            Ok(QuickStep::Plan(plan)) => return Ok(Some(plan)),
+            Ok(QuickStep::Fallback) => return Ok(None),
+            Ok(QuickStep::ReconnectFallback) => {
+                let (e, m) = self.reconnect_state(state, folder, generation).await?;
+                *exists = e;
+                *modseq = m;
+                return Ok(None);
+            }
+            Ok(QuickStep::RetryExamine) => {
+                // Mail arrived/moved between EXAMINE and ESEARCH: EXAMINE again on the same
+                // connection and try `quick_plan_once` once more with the fresh numbers.
+                let (g, e, m) = state
+                    .wire
+                    .examine_state(folder)
+                    .await
+                    .map_err(|err| at_stage(err, "IMAP EXAMINE", "mailbox state"))?;
+                if g != generation {
+                    return Err(Error::InvalidCheckpoint);
+                }
+                *exists = e;
+                *modseq = m;
+                m
+            }
             Err(e) if s::unreadable(&e).is_some() => {
                 // Retry incremental CONDSTORE/QRESYNC once on a fresh connection so a transient
                 // wire glitch doesn't force a full rescan; if it still fails, fall back cleanly.
-                let (exists, Some(modseq)) = self.reconnect_state(state, folder, generation).await? else {
-                    return Ok(None);
-                };
-                match self.quick_plan_once(&mut state.wire, stream, generation, exists, modseq, checkpoint).await {
-                    Ok(plan) => Ok(plan),
-                    Err(e) if s::unreadable(&e).is_some() => {
-                        self.reconnect(state, folder, generation).await?;
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
-                }
+                let (e, m) = self.reconnect_state(state, folder, generation).await?;
+                *exists = e;
+                *modseq = m;
+                m
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(m) = retry_once else { return Ok(None) };
+        match self
+            .quick_plan_once(&mut state.wire, stream, generation, *exists, m, checkpoint)
+            .await
+        {
+            Ok(QuickStep::Plan(plan)) => Ok(Some(plan)),
+            Ok(QuickStep::Fallback | QuickStep::RetryExamine) => Ok(None),
+            Ok(QuickStep::ReconnectFallback) => {
+                let (e, m) = self.reconnect_state(state, folder, generation).await?;
+                *exists = e;
+                *modseq = m;
+                Ok(None)
+            }
+            Err(e) if s::unreadable(&e).is_some() => {
+                let (e, m) = self.reconnect_state(state, folder, generation).await?;
+                *exists = e;
+                *modseq = m;
+                Ok(None)
             }
             Err(e) => Err(e),
         }
     }
-    async fn quick_plan_once(&self, wire: &mut wire::Wire, stream: &str, generation: u32, exists: u32, modseq: u64, checkpoint: &str) -> Result<Option<Plan>> {
+    async fn quick_plan_once(&self, wire: &mut wire::Wire, stream: &str, generation: u32, exists: u32, modseq: u64, checkpoint: &str) -> Result<QuickStep> {
         let f: Vec<&str> = checkpoint.split(':').collect();
-        let [g, high, then] = f.as_slice() else { return Ok(None) };
-        let (Ok(g), Ok(high), Ok(then)) = (g.parse::<u32>(), high.parse::<u32>(), then.parse::<u64>()) else { return Ok(None) };
+        let [g, high, then] = f.as_slice() else { return Ok(QuickStep::Fallback) };
+        let (Ok(g), Ok(high), Ok(then)) = (g.parse::<u32>(), high.parse::<u32>(), then.parse::<u64>()) else { return Ok(QuickStep::Fallback) };
         if g != generation || (self.gmail() && self.known.get(stream).is_some_and(|rows| rows.keys().any(|k| !self.gmail_locations.contains_key(k)))) {
-            return Ok(None);
+            return Ok(QuickStep::Fallback);
         }
         let here: BTreeMap<u32, (String, (bool, bool))> = self.known.get(stream).map(|m| m.iter().filter_map(|(k, v)| self.locate(k).ok().filter(|(_, gg, _)| *gg == generation).map(|(_, _, u)| (u, (k.clone(), *v)))).collect()).unwrap_or_default();
         let empty = |high| Plan { incomplete: None, stream: stream.into(), generation, high, modseq: Some(modseq), missing: VecDeque::new(), corrections: VecDeque::new() };
         if modseq == then && exists as usize == here.len() {
-            return Ok(Some(empty(high)));
+            return Ok(QuickStep::Plan(empty(high)));
         }
         // The server began its count again (a restore, a migration): nothing since `then` can be
         // asked for by it.
         if modseq < then {
-            return Ok(None);
+            return Ok(QuickStep::Fallback);
         }
         // If a massive burst of >50k new arrivals happened since the last checkpoint, fall back
         // to windowed reconciliation so UID SEARCH UID high+1:* stays well under reply_items.
         if (exists as usize).saturating_sub(here.len()) > 50_000 {
-            return Ok(None);
+            return Ok(QuickStep::Fallback);
         }
         // New UIDs: above high (UIDs only grow in a generation). An expunge may hide new mail in
         // the count (one gone, one come), so they are always asked for when anything changed.
@@ -891,7 +949,7 @@ impl Imap {
             match wire.search_uids(&format!("UID SEARCH UID {}:*", high.saturating_add(1))).await {
                 // (Some are here already: a look at the inbox alone brings mail in ahead of this.)
                 Ok(uids) => uids.into_iter().filter(|u| *u > high && !here.contains_key(u)).collect(),
-                Err(Error::Limit) => return Ok(None),
+                Err(Error::Limit) => return Ok(QuickStep::Fallback),
                 Err(e) => return Err(e),
             }
         } else {
@@ -900,15 +958,18 @@ impl Imap {
         let mut esearch_gone = std::collections::BTreeSet::new();
         if !self.qresync && exists as usize != here.len() + new.len() {
             if exists as usize > here.len() + new.len() || !self.has_esearch() {
-                return Ok(None);
+                return Ok(QuickStep::Fallback);
             }
-            let Some(live) = wire.esearch_all_ranges().await? else {
-                return Ok(None);
+            let live = match wire.esearch_all_ranges().await {
+                wire::EsearchAll::Ranges(live) => live,
+                wire::EsearchAll::Moved => return Ok(QuickStep::RetryExamine),
+                wire::EsearchAll::Unusable => return Ok(QuickStep::Fallback),
+                wire::EsearchAll::Reconnect => return Ok(QuickStep::ReconnectFallback),
             };
             if range_count(&live) != Some(u64::from(exists))
                 || !new.iter().all(|u| in_ranges(&live, *u))
             {
-                return Ok(None);
+                return Ok(QuickStep::RetryExamine);
             }
             for &uid in here.keys() {
                 if !in_ranges(&live, uid) {
@@ -916,7 +977,7 @@ impl Imap {
                 }
             }
             if exists as usize != here.len() - esearch_gone.len() + new.len() {
-                return Ok(None);
+                return Ok(QuickStep::RetryExamine);
             }
         }
         let mut corrections = VecDeque::new();
@@ -936,11 +997,11 @@ impl Imap {
                 };
                 let reply = match wire.query(&q).await {
                     Ok(reply) => reply,
-                    Err(Error::Limit | Error::Refused) => return Ok(None),
+                    Err(Error::Limit | Error::Refused) => return Ok(QuickStep::Fallback),
                     Err(e) => return Err(e),
                 };
                 if reply.skipped > 0 {
-                    return Ok(None);
+                    return Ok(QuickStep::Fallback);
                 }
                 for d in reply.data {
                     match d {
@@ -978,7 +1039,7 @@ impl Imap {
         };
         if exists as usize != here.len() - gone.len() + new.len() {
             // Doesn't add up (a server that didn't say, or mail moving meanwhile): read it whole.
-            return Ok(None);
+            return Ok(QuickStep::Fallback);
         }
         corrections.extend(gone.into_iter().map(|k| s::Change::RemoveEntry(k.clone())));
         let mut p = empty(new.iter().copied().max().unwrap_or(top).max(top));
@@ -987,7 +1048,7 @@ impl Imap {
         new.dedup();
         p.missing = new.into_iter().rev().collect();
         p.corrections = corrections;
-        Ok(Some(p))
+        Ok(QuickStep::Plan(p))
     }
     fn append_limit(&self) -> Option<u64> {
         // RFC 7889: APPENDLIMIT=N for every folder (a bare APPENDLIMIT means per folder: not read).
@@ -1383,7 +1444,7 @@ impl Imap {
             return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete("gmail-labels".into()) });
         }
         stage("IMAP EXAMINE", None);
-        let (generation, exists, modseq) = match state.wire.examine_state(&folder.name).await {
+        let (generation, mut exists, mut modseq) = match state.wire.examine_state(&folder.name).await {
             // This folder may not be opened (another person's, one that is only a name): its own
             // trouble, and the connection is as good as before.
             Err(Error::Refused) => {
@@ -1471,10 +1532,17 @@ impl Imap {
             Some(_) => return Err(Error::InvalidCheckpoint),
             None => {
                 let quick = match (modseq, r.progress.checkpoint.as_deref()) {
-                    (Some(m), Some(ck)) if r.progress.continuation.is_none() => self.quick_plan(state, &r.stream, generation, exists, m, ck).await?,
-                    _ if r.progress.checkpoint.is_none() && r.progress.continuation.is_none() => self.recent_plan(state, &r.stream, generation, exists).await?,
+                    (Some(_), Some(ck)) if r.progress.continuation.is_none() => {
+                        self.quick_plan(state, &r.stream, generation, &mut exists, &mut modseq, ck).await?
+                    }
+                    _ if r.progress.checkpoint.is_none() && r.progress.continuation.is_none() => {
+                        self.recent_plan(state, &r.stream, generation, exists).await?
+                    }
                     _ => None,
                 };
+                if cursor.after == 0 {
+                    cursor.watermark = modseq.unwrap_or(0);
+                }
                 let mut fresh = match quick {
                     Some(p) => p,
                     None => {
@@ -2323,8 +2391,20 @@ mod vanished_reconcile_tests {
         SameCountWrongUid(u32),
         /// Refuse `UID SEARCH RETURN (ALL) ALL` with `NO`.
         RefuseNo,
+        /// Refuse `UID SEARCH RETURN (ALL) ALL` with a custom tagged NO/BAD suffix (e.g. `[LIMIT] ...`).
+        RefuseLine(&'static str),
+        /// Answer `UID SEARCH RETURN (ALL) ALL` with `* BYE` and close the connection.
+        Bye,
+        /// Drop the connection immediately on `UID SEARCH RETURN (ALL) ALL`.
+        Cut,
+        /// Read `UID SEARCH RETURN (ALL) ALL` and stay completely silent until the client times out.
+        Silence,
+        /// Answer `UID SEARCH RETURN (ALL) ALL` with a plain `* SEARCH ...` line instead of `* ESEARCH`.
+        PlainSearch,
         /// Mutate the folder by adding a new message between `EXAMINE` and `UID SEARCH RETURN (ALL) ALL`.
         ArriveBeforeEsearch { msg: MockMsg, send_untagged_exists: bool },
+        /// Mutate the folder on each consecutive `UID SEARCH RETURN (ALL) ALL` (popping front each time).
+        ArriveSequence { arrivals: VecDeque<MockMsg>, send_untagged_exists: bool },
         /// Emit > 200,000 ranges followed by `G OK` to exceed `MAX_ESEARCH_RANGES`.
         TooManyRanges,
         /// Emit an unknown line in the middle of a multi-line ESEARCH reply before `G OK`.
@@ -2441,15 +2521,15 @@ mod vanished_reconcile_tests {
                         let trimmed = line.trim_end_matches(['\r', '\n']);
                         let Some((tag, cmd)) = trimmed.split_once(' ') else { continue };
                         let upper = cmd.to_ascii_uppercase();
-                        let (reply, close) = {
+                        let (reply, close, hang) = {
                             let mut st = state.lock().unwrap();
                             st.commands.push(cmd.to_owned());
                             if upper.starts_with("LOGIN ") {
-                                (format!("{tag} OK [CAPABILITY {}] logged in\r\n", st.caps), false)
+                                (format!("{tag} OK [CAPABILITY {}] logged in\r\n", st.caps), false, false)
                             } else if upper == "CAPABILITY" {
-                                (format!("* CAPABILITY {}\r\n{tag} OK done\r\n", st.caps), false)
+                                (format!("* CAPABILITY {}\r\n{tag} OK done\r\n", st.caps), false, false)
                             } else if upper.starts_with("ENABLE ") {
-                                (format!("* ENABLED CONDSTORE\r\n{tag} OK enabled\r\n"), false)
+                                (format!("* ENABLED CONDSTORE\r\n{tag} OK enabled\r\n"), false, false)
                             } else if upper.starts_with("LIST ") {
                                 let mut out = String::new();
                                 for f in st.folders.values() {
@@ -2459,7 +2539,7 @@ mod vanished_reconcile_tests {
                                     ));
                                 }
                                 out.push_str(&format!("{tag} OK LIST done\r\n"));
-                                (out, false)
+                                (out, false, false)
                             } else if upper.starts_with("EXAMINE ") {
                                 let name = cmd[8..].trim().trim_matches('"').to_owned();
                                 selected = Some(name.clone());
@@ -2499,7 +2579,7 @@ mod vanished_reconcile_tests {
                                         am.msgs.insert(am_new.uid, am_new);
                                     }
                                 }
-                                (out, false)
+                                (out, false, false)
                             } else if upper.starts_with("STATUS ") {
                                 let name = cmd[7..].split(" (").next().unwrap_or("").trim().trim_matches('"');
                                 let unseen = st
@@ -2507,15 +2587,28 @@ mod vanished_reconcile_tests {
                                     .get(name)
                                     .map(|f| f.msgs.values().filter(|m| !m.seen).count())
                                     .unwrap_or(0);
-                                (format!("* STATUS \"{name}\" (UNSEEN {unseen})\r\n{tag} OK STATUS done\r\n"), false)
+                                (format!("* STATUS \"{name}\" (UNSEEN {unseen})\r\n{tag} OK STATUS done\r\n"), false, false)
                             } else if upper == "UID SEARCH RETURN (ALL) ALL" {
-                                let quirk = if st.esearch_quirk_once {
+                                let folder_name = selected.clone().unwrap_or_default();
+                                let mut untagged_prefix = String::new();
+                                let quirk = if let EsearchQuirk::ArriveSequence {
+                                    ref mut arrivals,
+                                    send_untagged_exists,
+                                } = st.esearch_quirk
+                                {
+                                    if let Some(msg) = arrivals.pop_front() {
+                                        EsearchQuirk::ArriveBeforeEsearch {
+                                            msg,
+                                            send_untagged_exists,
+                                        }
+                                    } else {
+                                        EsearchQuirk::Normal
+                                    }
+                                } else if st.esearch_quirk_once {
                                     std::mem::take(&mut st.esearch_quirk)
                                 } else {
                                     st.esearch_quirk.clone()
                                 };
-                                let folder_name = selected.clone().unwrap_or_default();
-                                let mut untagged_prefix = String::new();
                                 if let EsearchQuirk::ArriveBeforeEsearch { ref msg, send_untagged_exists } = quirk
                                     && let Some(f) = st.folders.get_mut(&folder_name)
                                 {
@@ -2530,27 +2623,52 @@ mod vanished_reconcile_tests {
                                     .get(&folder_name)
                                     .map(|f| f.msgs.keys().copied().collect())
                                     .unwrap_or_default();
-                                let r_str = match quirk {
-                                    EsearchQuirk::RefuseNo => format!("{tag} NO ESEARCH refused\r\n"),
+                                match quirk {
+                                    EsearchQuirk::RefuseNo => {
+                                        (format!("{tag} NO ESEARCH refused\r\n"), false, false)
+                                    }
+                                    EsearchQuirk::RefuseLine(suffix) => {
+                                        (format!("{tag} {suffix}\r\n"), false, false)
+                                    }
+                                    EsearchQuirk::Bye => {
+                                        ("* BYE server busy\r\n".into(), true, false)
+                                    }
+                                    EsearchQuirk::Cut => (String::new(), true, false),
+                                    EsearchQuirk::Silence => (String::new(), false, true),
+                                    EsearchQuirk::PlainSearch => {
+                                        let r_str = if uids.is_empty() {
+                                            format!("* SEARCH\r\n{tag} OK done\r\n")
+                                        } else {
+                                            let list = uids
+                                                .iter()
+                                                .map(u32::to_string)
+                                                .collect::<Vec<_>>()
+                                                .join(" ");
+                                            format!("* SEARCH {list}\r\n{tag} OK done\r\n")
+                                        };
+                                        (r_str, false, false)
+                                    }
                                     EsearchQuirk::WrongCountOmitLast => {
                                         let trimmed_uids = &uids[..uids.len().saturating_sub(1)];
-                                        if trimmed_uids.is_empty() {
+                                        let r_str = if trimmed_uids.is_empty() {
                                             format!("* ESEARCH (TAG \"{tag}\") UID\r\n{tag} OK done\r\n")
                                         } else {
                                             format!(
                                                 "* ESEARCH (TAG \"{tag}\") UID ALL {}\r\n{tag} OK done\r\n",
                                                 format_ranges(trimmed_uids)
                                             )
-                                        }
+                                        };
+                                        (r_str, false, false)
                                     }
                                     EsearchQuirk::SameCountWrongUid(bogus) => {
                                         let mut altered = uids[..uids.len().saturating_sub(1)].to_vec();
                                         altered.push(bogus);
                                         altered.sort_unstable();
-                                        format!(
+                                        let r_str = format!(
                                             "* ESEARCH (TAG \"{tag}\") UID ALL {}\r\n{tag} OK done\r\n",
                                             format_ranges(&altered)
-                                        )
+                                        );
+                                        (r_str, false, false)
                                     }
                                     EsearchQuirk::InPieces => {
                                         let mid = uids.len() / 2;
@@ -2567,7 +2685,7 @@ mod vanished_reconcile_tests {
                                             out.push_str(&format!("* ESEARCH (TAG \"{tag}\") UID\r\n"));
                                         }
                                         out.push_str(&format!("{tag} OK done\r\n"));
-                                        out
+                                        (out, false, false)
                                     }
                                     EsearchQuirk::TooManyRanges => {
                                         let mut all = String::with_capacity(1_600_000);
@@ -2578,7 +2696,7 @@ mod vanished_reconcile_tests {
                                             use std::fmt::Write as _;
                                             let _ = write!(all, "{}", i * 2 + 1);
                                         }
-                                        format!("* ESEARCH (TAG \"{tag}\") UID ALL {all}\r\n{tag} OK done\r\n")
+                                        (format!("* ESEARCH (TAG \"{tag}\") UID ALL {all}\r\n{tag} OK done\r\n"), false, false)
                                     }
                                     EsearchQuirk::UnknownLineInMiddle { untagged } => {
                                         let mid = uids.len() / 2;
@@ -2589,25 +2707,27 @@ mod vanished_reconcile_tests {
                                         } else {
                                             "UNKNOWN_LINE_WITHOUT_STAR foo bar\r\n"
                                         };
-                                        format!(
+                                        (format!(
                                             "* ESEARCH (TAG \"{tag}\") UID ALL {p1}\r\n\
                                              {weird}\
                                              * ESEARCH (TAG \"{tag}\") UID ALL {p2}\r\n\
                                              {tag} OK done\r\n"
-                                        )
+                                        ), false, false)
                                     }
-                                    EsearchQuirk::Normal | EsearchQuirk::ArriveBeforeEsearch { .. } => {
-                                        if uids.is_empty() {
+                                    EsearchQuirk::Normal
+                                    | EsearchQuirk::ArriveBeforeEsearch { .. }
+                                    | EsearchQuirk::ArriveSequence { .. } => {
+                                        let r_str = if uids.is_empty() {
                                             format!("{untagged_prefix}* ESEARCH (TAG \"{tag}\") UID\r\n{tag} OK done\r\n")
                                         } else {
                                             format!(
                                                 "{untagged_prefix}* ESEARCH (TAG \"{tag}\") UID ALL {}\r\n{tag} OK done\r\n",
                                                 format_ranges(&uids)
                                             )
-                                        }
+                                        };
+                                        (r_str, false, false)
                                     }
-                                };
-                                (r_str, false)
+                                }
                             } else if upper.starts_with("UID SEARCH ") {
                                 let folder_name = selected.clone().unwrap_or_default();
                                 let rest = cmd[11..].trim();
@@ -2630,6 +2750,18 @@ mod vanished_reconcile_tests {
                                             .filter(|m| m.msgid == want)
                                             .map(|m| m.uid)
                                             .collect()
+                                    } else if let Some(seq_set) = rest_up.strip_suffix(" ALL") {
+                                        let ranges = parse_uid_set_tokens(seq_set.trim(), f.msgs.len() as u32);
+                                        f.msgs
+                                            .keys()
+                                            .copied()
+                                            .enumerate()
+                                            .filter(|(idx, _)| {
+                                                let seq = (idx + 1) as u32;
+                                                ranges.iter().any(|&(a, b)| (a..=b).contains(&seq))
+                                            })
+                                            .map(|(_, u)| u)
+                                            .collect()
                                     } else {
                                         f.msgs.keys().copied().collect()
                                     }
@@ -2637,11 +2769,32 @@ mod vanished_reconcile_tests {
                                     vec![]
                                 };
                                 if matched.is_empty() {
-                                    (format!("* SEARCH\r\n{tag} OK SEARCH done\r\n"), false)
+                                    (format!("* SEARCH\r\n{tag} OK SEARCH done\r\n"), false, false)
                                 } else {
                                     let list = matched.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
-                                    (format!("* SEARCH {list}\r\n{tag} OK SEARCH done\r\n"), false)
+                                    (format!("* SEARCH {list}\r\n{tag} OK SEARCH done\r\n"), false, false)
                                 }
+                            } else if upper.starts_with("FETCH ") {
+                                let folder_name = selected.clone().unwrap_or_default();
+                                let rest = cmd[6..].trim();
+                                let (set_str, _) = rest.split_once(' ').unwrap_or((rest, ""));
+                                let mut out = String::new();
+                                if let Some(f) = st.folders.get(&folder_name) {
+                                    let ranges = parse_uid_set_tokens(set_str, f.msgs.len() as u32);
+                                    for (idx, m) in f.msgs.values().enumerate() {
+                                        let seq = (idx + 1) as u32;
+                                        if !ranges.iter().any(|&(a, b)| (a..=b).contains(&seq)) {
+                                            continue;
+                                        }
+                                        let fl = flags_str(m);
+                                        out.push_str(&format!(
+                                            "* {seq} FETCH (UID {} FLAGS ({fl}))\r\n",
+                                            m.uid
+                                        ));
+                                    }
+                                }
+                                out.push_str(&format!("{tag} OK FETCH done\r\n"));
+                                (out, false, false)
                             } else if upper.starts_with("UID FETCH ") {
                                 let folder_name = selected.clone().unwrap_or_default();
                                 let rest = cmd[10..].trim();
@@ -2708,14 +2861,19 @@ mod vanished_reconcile_tests {
                                     }
                                 }
                                 out.push_str(&format!("{tag} OK FETCH done\r\n"));
-                                (out, false)
+                                (out, false, false)
                             } else if upper == "LOGOUT" {
-                                (format!("* BYE\r\n{tag} OK LOGOUT\r\n"), true)
+                                (format!("* BYE\r\n{tag} OK LOGOUT\r\n"), true, false)
                             } else {
-                                (format!("{tag} OK done\r\n"), false)
+                                (format!("{tag} OK done\r\n"), false, false)
                             }
                         };
-                        if r.get_mut().write_all(reply.as_bytes()).await.is_err() || close {
+                        if hang {
+                            let mut discard = String::new();
+                            let _ = r.read_line(&mut discard).await;
+                            break;
+                        }
+                        if (!reply.is_empty() && r.get_mut().write_all(reply.as_bytes()).await.is_err()) || close {
                             break;
                         }
                     }
@@ -3199,7 +3357,10 @@ mod vanished_reconcile_tests {
                 task.abort();
             }
 
-            // (d) Mail arrives between EXAMINE and UID SEARCH RETURN (ALL) ALL (both with untagged EXISTS and silent).
+            // (d1) Mail arrives ONCE between EXAMINE and UID SEARCH RETURN (ALL) ALL
+            //      (both with untagged EXISTS and silent): re-EXAMINEs once on the SAME connection,
+            //      reconciles WITHOUT `UID SEARCH ALL`, fetches UID 9, removes UID 5, and records
+            //      the NEW modseq (502) in the checkpoint!
             for send_untagged_exists in [true, false] {
                 let state = Arc::new(StdMutex::new(MockState {
                     caps: "IMAP4rev1 CONDSTORE ENABLE ESEARCH".into(),
@@ -3225,19 +3386,114 @@ mod vanished_reconcile_tests {
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let imap = Imap::connect(&cfg, "pw", base_known()).await?;
-                let (changes, _) = pull_all(&imap, &inbox, "1:8:500").await?;
-                let cmds = state.lock().unwrap().commands.clone();
-                assert!(cmds.iter().any(|c| c == "UID SEARCH RETURN (ALL) ALL"));
-                assert!(cmds.iter().any(|c| c == "UID SEARCH ALL"));
-                // Late arrival UID 9 MUST be fetched (not lost), and no live UID removed!
+                let (changes, ck) = pull_all(&imap, &inbox, "1:8:500").await?;
+                assert_eq!(ck, "1:9:502", "untagged={send_untagged_exists}: checkpoint must carry re-EXAMINE modseq 502");
+                let (cmds, conns) = {
+                    let st = state.lock().unwrap();
+                    (st.commands.clone(), st.connections)
+                };
+                assert_eq!(conns, 1, "untagged={send_untagged_exists}: re-EXAMINE must reuse same connection");
+                assert_eq!(
+                    cmds.iter().filter(|c| c.starts_with("EXAMINE ")).count(),
+                    2,
+                    "untagged={send_untagged_exists}: expected initial EXAMINE + 1 retry EXAMINE"
+                );
+                assert_eq!(
+                    cmds.iter().filter(|c| *c == "UID SEARCH RETURN (ALL) ALL").count(),
+                    2,
+                    "untagged={send_untagged_exists}: expected 2 ESEARCH calls"
+                );
+                assert!(
+                    !cmds.iter().any(|c| c == "UID SEARCH ALL"),
+                    "untagged={send_untagged_exists}: single arrival should succeed on retry without full scan"
+                );
                 assert!(changes.iter().any(|c| matches!(
                     c,
                     s::Change::Entry(e) if e.key == format!("{inbox}:1:9")
                 )));
-                assert!(!changes.iter().any(|c| matches!(
+                let removed: Vec<&str> = changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        s::Change::RemoveEntry(k) => Some(k.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(removed, vec![format!("{inbox}:1:5")]);
+                imap.logout().await;
+                task.abort();
+            }
+
+            // (d2) Mail arrives TWICE IN A ROW between EXAMINE and UID SEARCH RETURN (ALL) ALL
+            //      (both with untagged EXISTS and silent): re-EXAMINEs once, then falls back cleanly
+            //      to the old way on the same connection without looping forever or losing mail.
+            for send_untagged_exists in [true, false] {
+                let state = Arc::new(StdMutex::new(MockState {
+                    caps: "IMAP4rev1 CONDSTORE ENABLE ESEARCH".into(),
+                    folders: BTreeMap::from([(
+                        "INBOX".into(),
+                        MockFolder {
+                            name: "INBOX".into(),
+                            attrs: r"\HasNoChildren".into(),
+                            uidvalidity: 1,
+                            highestmodseq: 501,
+                            msgs: base_msgs(),
+                        },
+                    )]),
+                    phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
+                    esearch_quirk: EsearchQuirk::ArriveSequence {
+                        arrivals: VecDeque::from([
+                            plain_msg(9, 502, false, false),
+                            plain_msg(10, 503, false, false),
+                        ]),
+                        send_untagged_exists,
+                    },
+                    esearch_quirk_once: false,
+                    commands: vec![],
+                    connections: 0,
+                }));
+                let (cfg, task) = start_mock(state.clone()).await?;
+                let imap = Imap::connect(&cfg, "pw", base_known()).await?;
+                let (changes, ck) = pull_all(&imap, &inbox, "1:8:500").await?;
+                // Second EXAMINE set cursor.watermark = 502 (before UID 10 at 503); after flag_page
+                // yields a continuation, the follow-up pull_window EXAMINEs again and fetches both
+                // UID 9 and UID 10, finishing with watermark modseq 502.
+                assert_eq!(ck, "1:10:502", "twice untagged={send_untagged_exists}");
+                let (cmds, conns) = {
+                    let st = state.lock().unwrap();
+                    (st.commands.clone(), st.connections)
+                };
+                assert_eq!(conns, 1, "twice untagged={send_untagged_exists}: stays on same connection");
+                assert_eq!(
+                    cmds.iter().filter(|c| c.starts_with("EXAMINE ")).count(),
+                    3,
+                    "twice untagged={send_untagged_exists}: initial + 1 retry EXAMINE + continuation EXAMINE"
+                );
+                assert_eq!(
+                    cmds.iter().filter(|c| *c == "UID SEARCH RETURN (ALL) ALL").count(),
+                    2,
+                    "twice untagged={send_untagged_exists}: at most 2 ESEARCH attempts"
+                );
+                assert!(
+                    cmds.iter().any(|c| c == "UID SEARCH ALL"),
+                    "twice untagged={send_untagged_exists}: must fall back to old way after 1 retry"
+                );
+                assert!(changes.iter().any(|c| matches!(
                     c,
-                    s::Change::RemoveEntry(k) if k != &format!("{inbox}:1:5")
+                    s::Change::Entry(e) if e.key == format!("{inbox}:1:9")
                 )));
+                assert!(changes.iter().any(|c| matches!(
+                    c,
+                    s::Change::Entry(e) if e.key == format!("{inbox}:1:10")
+                )));
+                let removed: Vec<&str> = changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        s::Change::RemoveEntry(k) => Some(k.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(removed, vec![format!("{inbox}:1:5")]);
                 imap.logout().await;
                 task.abort();
             }
@@ -3690,6 +3946,266 @@ mod vanished_reconcile_tests {
                 imap.logout().await;
                 task.abort();
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn esearch_refusals_bye_cut_silence_plain_search_and_over_64_gone()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let inbox = inbox_stream();
+            let base_msgs = || -> BTreeMap<u32, MockMsg> {
+                // 1..=8 with UID 5 expunged and UID 2 starred
+                (1..=8u32)
+                    .filter(|&u| u != 5)
+                    .map(|u| (u, plain_msg(u, if u == 2 { 501 } else { 500 }, false, u == 2)))
+                    .collect()
+            };
+            let base_known = || -> Known {
+                (1..=8u32)
+                    .map(|u| (inbox.clone(), format!("{inbox}:1:{u}"), true, false, None))
+                    .collect()
+            };
+
+            // (1) NO [LIMIT], NO [UNAVAILABLE], BYE, Cut, Silence at UID SEARCH RETURN (ALL) ALL:
+            //     every case must complete the round and yield the server's exact mailbox!
+            //     - NO [LIMIT] / NO [UNAVAILABLE]: same connection, old way (1 ESEARCH, 1 conn).
+            //     - BYE / Cut / Silence: fresh connection, straight to old way (1 ESEARCH, 2 conns).
+            for (label, quirk, expect_conns) in [
+                ("no_limit", EsearchQuirk::RefuseLine("NO [LIMIT] too many results"), 1usize),
+                ("no_unavailable", EsearchQuirk::RefuseLine("NO [UNAVAILABLE] try again later"), 1),
+                ("bye", EsearchQuirk::Bye, 2),
+                ("cut", EsearchQuirk::Cut, 2),
+                ("silence", EsearchQuirk::Silence, 2),
+            ] {
+                let state = Arc::new(StdMutex::new(MockState {
+                    caps: "IMAP4rev1 CONDSTORE ENABLE ESEARCH".into(),
+                    folders: BTreeMap::from([(
+                        "INBOX".into(),
+                        MockFolder {
+                            name: "INBOX".into(),
+                            attrs: r"\HasNoChildren".into(),
+                            uidvalidity: 1,
+                            highestmodseq: 501,
+                            msgs: base_msgs(),
+                        },
+                    )]),
+                    phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
+                    esearch_quirk: quirk,
+                    esearch_quirk_once: false,
+                    commands: vec![],
+                    connections: 0,
+                }));
+                let (cfg, task) = start_mock(state.clone()).await?;
+                let imap = Imap::connect(&cfg, "pw", base_known()).await?;
+                let (changes, ck) = wire::TEST_CMD_TIMEOUT
+                    .scope(std::time::Duration::from_millis(120), pull_all(&imap, &inbox, "1:8:500"))
+                    .await?;
+                assert_eq!(ck, "1:8:501", "{label}: round must finish with checkpoint 1:8:501");
+
+                let (cmds, conns) = {
+                    let st = state.lock().unwrap();
+                    (st.commands.clone(), st.connections)
+                };
+                assert_eq!(conns, expect_conns, "{label}: connection count mismatch");
+                assert_eq!(
+                    cmds.iter().filter(|c| *c == "UID SEARCH RETURN (ALL) ALL").count(),
+                    1,
+                    "{label}: must not ask ESEARCH a second time after failure"
+                );
+                assert!(cmds.iter().any(|c| c == "UID SEARCH ALL"), "{label}: must take old way");
+
+                let removed: Vec<&str> = changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        s::Change::RemoveEntry(k) => Some(k.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(removed, vec![format!("{inbox}:1:5")], "{label}: exact removal");
+                assert!(
+                    changes.iter().any(|c| matches!(
+                        c,
+                        s::Change::Flags { entry, unread: true, starred: true }
+                            if entry == &format!("{inbox}:1:2")
+                    )),
+                    "{label}: UID 2 flag edit must be preserved"
+                );
+                imap.logout().await;
+                task.abort();
+            }
+
+            // (2) Plain `* SEARCH` answer to `UID SEARCH RETURN (ALL) ALL`: reconciles in
+            //     `quick_plan_once` WITHOUT falling back to `UID SEARCH ALL`.
+            {
+                let state = Arc::new(StdMutex::new(MockState {
+                    caps: "IMAP4rev1 CONDSTORE ENABLE ESEARCH".into(),
+                    folders: BTreeMap::from([(
+                        "INBOX".into(),
+                        MockFolder {
+                            name: "INBOX".into(),
+                            attrs: r"\HasNoChildren".into(),
+                            uidvalidity: 1,
+                            highestmodseq: 501,
+                            msgs: base_msgs(),
+                        },
+                    )]),
+                    phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
+                    esearch_quirk: EsearchQuirk::PlainSearch,
+                    esearch_quirk_once: false,
+                    commands: vec![],
+                    connections: 0,
+                }));
+                let (cfg, task) = start_mock(state.clone()).await?;
+                let imap = Imap::connect(&cfg, "pw", base_known()).await?;
+                let (changes, ck) = pull_all(&imap, &inbox, "1:8:500").await?;
+                assert_eq!(ck, "1:8:501");
+                let cmds = state.lock().unwrap().commands.clone();
+                assert!(cmds.iter().any(|c| c == "UID SEARCH RETURN (ALL) ALL"));
+                assert!(!cmds.iter().any(|c| c == "UID SEARCH ALL"));
+                let removed: Vec<&str> = changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        s::Change::RemoveEntry(k) => Some(k.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(removed, vec![format!("{inbox}:1:5")]);
+                assert!(changes.iter().any(|c| matches!(
+                    c,
+                    s::Change::Flags { entry, unread: true, starred: true }
+                        if entry == &format!("{inbox}:1:2")
+                )));
+                imap.logout().await;
+                task.abort();
+            }
+
+            // (3) More than 64 gone at once (100 of 150 expunged -> spans 2 pages: 64 + 36),
+            //     tested both in one continuous session and across a mid-page restart.
+            {
+                let live_uids: BTreeSet<u32> = (1..=150u32).filter(|u| u % 3 == 0).collect(); // 50 live, 100 gone
+                let msgs: BTreeMap<u32, MockMsg> = live_uids
+                    .iter()
+                    .map(|&u| (u, plain_msg(u, 500, false, false)))
+                    .collect();
+                let known: Known = (1..=150u32)
+                    .map(|u| (inbox.clone(), format!("{inbox}:1:{u}"), true, false, None))
+                    .collect();
+                let want_removed: BTreeSet<String> = (1..=150u32)
+                    .filter(|u| !live_uids.contains(u))
+                    .map(|u| format!("{inbox}:1:{u}"))
+                    .collect();
+                assert_eq!(want_removed.len(), 100);
+
+                // (3a) Continuous multi-page drain on one session: no UID SEARCH ALL.
+                let state = Arc::new(StdMutex::new(MockState {
+                    caps: "IMAP4rev1 CONDSTORE ENABLE ESEARCH".into(),
+                    folders: BTreeMap::from([(
+                        "INBOX".into(),
+                        MockFolder {
+                            name: "INBOX".into(),
+                            attrs: r"\HasNoChildren".into(),
+                            uidvalidity: 1,
+                            highestmodseq: 510,
+                            msgs: msgs.clone(),
+                        },
+                    )]),
+                    phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
+                    esearch_quirk: EsearchQuirk::Normal,
+                    esearch_quirk_once: false,
+                    commands: vec![],
+                    connections: 0,
+                }));
+                let (cfg, task) = start_mock(state.clone()).await?;
+                let imap = Imap::connect(&cfg, "pw", known.clone()).await?;
+                let p1 = s::Source::pull(
+                    &imap,
+                    s::PullRequest {
+                        stream: inbox.clone(),
+                        progress: s::Progress { checkpoint: Some("1:150:500".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await?;
+                let s::PageEnd::Window(tok) = p1.end else { panic!("expected PageEnd::Window for >64 gone") };
+                assert_eq!(p1.changes.len(), 64);
+                let p2 = s::Source::pull(
+                    &imap,
+                    s::PullRequest {
+                        stream: inbox.clone(),
+                        progress: s::Progress { checkpoint: Some("1:150:500".into()), continuation: Some(tok.clone()) },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await?;
+                let s::PageEnd::Complete(ck) = p2.end else { panic!("expected PageEnd::Complete on page 2") };
+                assert_eq!(ck, "1:150:510");
+                let mut got_removed: BTreeSet<String> = p1
+                    .changes
+                    .iter()
+                    .chain(p2.changes.iter())
+                    .filter_map(|c| match c {
+                        s::Change::RemoveEntry(k) => Some(k.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(got_removed, want_removed);
+                let cmds = state.lock().unwrap().commands.clone();
+                assert_eq!(cmds.iter().filter(|c| *c == "UID SEARCH RETURN (ALL) ALL").count(), 1);
+                assert!(!cmds.iter().any(|c| c == "UID SEARCH ALL"));
+                imap.logout().await;
+
+                // (3b) Restart between page 1 and page 2: commit page 1 removals into `known`,
+                //      connect fresh `Imap`, resume from `tok`, finish remaining 36 removals cleanly.
+                let committed_p1: BTreeSet<String> = p1
+                    .changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        s::Change::RemoveEntry(k) => Some(k.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let known_after_p1: Known = known
+                    .into_iter()
+                    .filter(|(_, k, _, _, _)| !committed_p1.contains(k))
+                    .collect();
+                let imap2 = Imap::connect(&cfg, "pw", known_after_p1).await?;
+                let mut prog = s::Progress { checkpoint: Some("1:150:500".into()), continuation: Some(tok) };
+                got_removed = committed_p1;
+                let mut final_ck = String::new();
+                for _ in 0..16 {
+                    let page = s::Source::pull(
+                        &imap2,
+                        s::PullRequest { stream: inbox.clone(), progress: prog.clone(), page_size: 64, new_only: false },
+                    )
+                    .await?;
+                    for c in page.changes {
+                        if let s::Change::RemoveEntry(k) = c {
+                            got_removed.insert(k);
+                        }
+                    }
+                    match page.end {
+                        s::PageEnd::Complete(c) => {
+                            final_ck = c;
+                            break;
+                        }
+                        s::PageEnd::Window(t) | s::PageEnd::More(t) => prog.continuation = Some(t),
+                        s::PageEnd::Deferred(_) => panic!("unexpected Deferred"),
+                    }
+                }
+                assert_eq!(final_ck, "1:150:510");
+                assert_eq!(got_removed, want_removed);
+                imap2.logout().await;
+                task.abort();
+            }
+
             Ok(())
         })
     }
