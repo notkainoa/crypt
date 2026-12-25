@@ -132,7 +132,8 @@ pub fn reason(error: &str, description: &str) -> Error {
         (_, "70008" | "700082" | "50173" | "50076" | "50079" | "54005" | "700084" | "50148") | ("invalid_grant" | "interaction_required", _) => Error::Authorization,
         ("unauthorized_client", _) => local(FailureKind::Permission, "msWrongAccountType"),
         ("invalid_client", _) => local(FailureKind::InvalidRequest, "msNotPublicClient"),
-        ("temporarily_unavailable", _) => Error::Offline,
+        // It answered: too busy, later (RFC 6749). Not "nobody is there", which is tried again soon.
+        ("temporarily_unavailable", _) => local(FailureKind::Unavailable, "temporarily_unavailable"),
         _ => local(FailureKind::InvalidResponse, "msRefused"),
     }
 }

@@ -394,6 +394,8 @@ pub struct Api {
     /// Round 12: when the provider's counts were last read (every label once, then the Inbox at
     /// most once a minute, while a pass runs).
     pub(crate) counted: std::sync::Mutex<Option<Instant>>,
+    /// When Google last answered anything here, whatever it said.
+    answered: std::sync::Mutex<Option<Instant>>,
     /// The first count of every label, as far as it got (held while it goes on).
     pub(crate) counting: Mutex<crate::counts::Counting>,
     /// Round 12: why the last refresh was refused ("grantEnded", "clientInvalid"…), if it was.
@@ -457,6 +459,7 @@ impl Api {
             identity: Mutex::new(None),
             catalog: std::sync::Mutex::new(None),
             counted: std::sync::Mutex::new(None),
+            answered: std::sync::Mutex::new(None),
             counting: Default::default(),
             refusal: std::sync::Mutex::new(None),
         })
@@ -596,6 +599,11 @@ impl Api {
     /// "clientDeleted", "clientDisabled", "clientNotFound"); None after a refresh that worked.
     pub fn refusal(&self) -> Option<&'static str> {
         *self.refusal.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// When Google last answered: what a round has from memory (the profile and the labels, for ten
+    /// minutes) doesn't say that anybody is there.
+    pub fn answered(&self) -> Option<Instant> {
+        *self.answered.lock().unwrap_or_else(|p| p.into_inner())
     }
     fn wake(&self) {
         self.signal.send_modify(|n| *n = n.wrapping_add(1));
@@ -1158,6 +1166,7 @@ impl Api {
                 other => other?,
             };
             if let Some(d) = &download { d.response(started.elapsed()); }
+            *self.answered.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
             let status = r.status();
             if status.is_success() {
                 trace(

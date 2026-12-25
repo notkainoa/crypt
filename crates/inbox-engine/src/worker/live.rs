@@ -51,8 +51,9 @@ impl Worker {
     /// last FRESH_FOR has a quick look for new mail, at most one under way per account, and an
     /// IMAP inbox's IDLE is set up again if it went (a sleep, a network change). Gmail: the
     /// history since the last look (one history.list); IMAP: the inbox's UIDs above the last
-    /// known one on a connection of its own. No backoff is cleared (CheckNow does that), and an
-    /// account cooling down, failing or signed out waits for its own next try.
+    /// known one on a connection of its own. No backoff is cleared (CheckNow does that). An account
+    /// whose server didn't answer is tried now (reconnect.rs: not again within a few seconds); one
+    /// cooling down, refused or signed out waits for its own next try.
     pub(super) fn freshen(&mut self, why: &str) {
         if !self.auto || self.path == NetworkPath::Offline {
             return;
@@ -61,6 +62,19 @@ impl Worker {
         let mut looked = Vec::new();
         for a in self.accounts.keys().cloned().collect::<Vec<_>>() {
             let Some(w) = self.accounts.get(&a) else { continue };
+            let asked_to_wait = !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero();
+            if let SyncState::Retry { cause, .. } = &w.state
+                && w.job.is_none()
+                && !asked_to_wait
+                && w.tries.nobody()
+                && self.nobody_answered(&a, cause)
+            {
+                if let Some(w) = self.accounts.get_mut(&a) {
+                    w.due = w.tries.forward(w.due, Instant::now());
+                }
+                looked.push(format!("{a} tries again"));
+                continue;
+            }
             let skip = if !matches!(w.state, SyncState::Idle | SyncState::Syncing { .. }) {
                 Some("not syncing")
             // (A clock set back leaves the last look in the future: not fresh.)
@@ -70,7 +84,7 @@ impl Worker {
                 Some("looking")
             } else if w.writing {
                 Some("writing")
-            } else if !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero() {
+            } else if asked_to_wait {
                 Some("cooling down")
             } else {
                 None
@@ -144,6 +158,9 @@ impl Worker {
             Done::Idle { a: account, result }
         });
         self.idlers.insert(a.into(), job);
+        if let Some(w) = self.accounts.get_mut(a) {
+            w.tries.listens(Instant::now());
+        }
         Ok(())
     }
     /// Abort one account's IDLE task, or all of them (offline, sleep/wake).
@@ -187,14 +204,17 @@ impl Worker {
             }
             // The next successful round tries IDLE again; polling covers the gap.
             // While foreground, shorten the next poll to the non-idling interval at once.
-            Err(_) => {
+            // Where the connection only went, that round comes now (reconnect.rs).
+            Err(f) => {
+                let nobody = self.nobody_answered(&a, &f);
                 let watched = self.watched(&a);
                 let gmail = self.google_clients.contains_key(&a);
                 if let Some(w) = self.accounts.get_mut(&a)
                     && w.job.is_none()
                     && w.state == SyncState::Idle
                 {
-                    let next = Instant::now() + interval(self.poll, self.foreground || watched, false, gmail);
+                    let usual = interval(self.poll, self.foreground || watched, false, gmail);
+                    let next = Instant::now() + if nobody { w.tries.lost(usual, reconnect::chance(&a), Instant::now()) } else { usual };
                     if next < w.due {
                         w.due = next;
                     }

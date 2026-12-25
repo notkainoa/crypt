@@ -37,8 +37,10 @@ impl Drop for Folder {
     }
 }
 
-/// The stand-in: `refuse` is the text it answers LOGIN with while it is set; while it is `gone`
-/// it answers nothing at all.
+/// The stand-in: `refuse` is the text it answers LOGIN with while it is set ("CUT": it goes without a
+/// word there; "BYE LIST": it takes the sign-in, and says that it is busy when it is asked for that;
+/// "DROP LIST": it goes without a word then); while it is `gone` it answers nothing at all. `refused`
+/// counts all of these. While it breaks off its inbox has a mail, so that a round has something to ask for.
 struct Server {
     port: u16,
     ca: PathBuf,
@@ -77,19 +79,37 @@ impl Server {
                     let mut stream = BufReader::new(tls);
                     let _hello = stream.get_mut().write_all(b"* OK ready\r\n").await;
                     let mut line = String::new();
+                    let mut signed = false;
                     while matches!(stream.read_line(&mut line).await, Ok(n) if n > 0) {
                         let tag = line.split_whitespace().next().unwrap_or("*").to_owned();
                         let verb = line.split_whitespace().skip(1).find(|w| !w.eq_ignore_ascii_case("UID")).unwrap_or("").to_ascii_uppercase();
                         if away.load(Ordering::SeqCst) {
                             return;
                         }
+                        let busy_at = says.lock().expect("says").as_deref().and_then(|t| t.split_once(' ').filter(|(how, _)| matches!(*how, "BYE" | "DROP"))).map(|(how, at)| (how == "BYE", at.to_owned()));
+                        if signed && let Some((word, _)) = busy_at.as_ref().filter(|(_, at)| *at == verb) {
+                            if *word {
+                                let _said = stream.get_mut().write_all(b"* BYE [UNAVAILABLE] Server busy, try again later\r\n").await;
+                                let _said = stream.get_mut().flush().await;
+                            }
+                            return;
+                        }
                         // A password no longer taken ends what was signed in with it.
-                        if !matches!(verb.as_str(), "CAPABILITY" | "LOGIN") && says.lock().expect("says").is_some() {
+                        if busy_at.is_none() && !matches!(verb.as_str(), "CAPABILITY" | "LOGIN") && says.lock().expect("says").is_some() {
                             return;
                         }
                         let reply = match verb.as_str() {
                             "CAPABILITY" => format!("* CAPABILITY IMAP4rev1\r\n{tag} OK done\r\n"),
+                            "LOGIN" if busy_at.is_some() => {
+                                counts.fetch_add(1, Ordering::SeqCst);
+                                signed = true;
+                                format!("{tag} OK signed in\r\n")
+                            }
                             "LOGIN" => match says.lock().expect("says").clone() {
+                                Some(text) if text == "CUT" => {
+                                    counts.fetch_add(1, Ordering::SeqCst);
+                                    return;
+                                }
                                 Some(text) => {
                                     counts.fetch_add(1, Ordering::SeqCst);
                                     format!("{tag} NO {text}\r\n")
@@ -97,8 +117,11 @@ impl Server {
                                 None => format!("{tag} OK signed in\r\n"),
                             },
                             "LIST" => format!("* LIST () \"/\" INBOX\r\n{tag} OK done\r\n"),
-                            "EXAMINE" | "SELECT" => format!("* FLAGS (\\Seen)\r\n* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 1] ok\r\n{tag} OK [READ-ONLY] done\r\n"),
-                            "SEARCH" => format!("* SEARCH\r\n{tag} OK done\r\n"),
+                            "EXAMINE" | "SELECT" => {
+                                let n = u8::from(busy_at.is_some());
+                                format!("* FLAGS (\\Seen)\r\n* {n} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT {}] ok\r\n{tag} OK [READ-ONLY] done\r\n", n + 1)
+                            }
+                            "SEARCH" => format!("* SEARCH{}\r\n{tag} OK done\r\n", if busy_at.is_some() { " 1" } else { "" }),
                             "STATUS" => format!("* STATUS INBOX (UNSEEN 0)\r\n{tag} OK done\r\n"),
                             _ => format!("{tag} OK done\r\n"),
                         };
@@ -320,4 +343,60 @@ fn trying_again_shortens_no_wait_a_server_asked_for() {
         eprintln!("{name}: asked {left_alone} times left alone, {pressed} times with three presses");
         assert!(pressed <= left_alone + 3, "{name}: asked {pressed} times with three presses, {left_alone} without");
     }
+}
+
+/// A server that goes without a word as the password comes (some answer a wrong one like that) has
+/// answered, and one that lets us in and breaks off each time has had enough, wherever in the round and
+/// whatever it says as it goes. The first is left alone as after a refusal, the second after one quick try:
+/// the window that comes forward again and again hurries nothing, and a Try again costs its own try at most.
+#[test]
+fn a_server_that_answered_is_not_taken_for_one_that_is_away() {
+    /// When it is signed in to in the 18 s after the first round that failed.
+    fn asked(name: &str, text: &str, presses: usize) -> Vec<f32> {
+        let folder = Folder::new(name);
+        let server = Server::start(&folder);
+        // The waits after a refusal are 20 and 40 s then; those where nobody answers 3, 6 and 12.
+        let mut app = App::added(&folder, &server, Duration::from_secs(10));
+        server.refuse(text);
+        app.until(Duration::from_secs(45), "a round that fails", |s, _| matches!(s, SyncState::Retry { .. }));
+        let (first, mut seen, mut when) = (Instant::now(), server.refused(), vec![]);
+        for n in 0..12u64 {
+            ask(&mut app.engine, Command::SetForeground(n % 2 == 0));
+            if n % 5 == 4 && (n / 5) < presses as u64 {
+                let _asked = app.engine.submit(Command::Sync(app.account.clone()));
+            }
+            while first.elapsed() < Duration::from_millis(1500 * (n + 1)) {
+                std::thread::sleep(Duration::from_millis(20));
+                let now = server.refused();
+                when.extend((seen..now).map(|_| (first.elapsed().as_secs_f32() * 10.0).round() / 10.0));
+                seen = now;
+            }
+        }
+        when
+    }
+    let runs: Vec<_> = [
+        ("cut", "CUT", 0),
+        ("cut-pressed", "CUT", 2),
+        ("busy-first", "BYE CAPABILITY", 0),
+        ("busy-folders", "BYE LIST", 0),
+        ("busy-pressed", "BYE LIST", 2),
+        ("busy-search", "BYE SEARCH", 0),
+        ("busy-fetch", "BYE FETCH", 0),
+        ("busy-fetch-pressed", "BYE FETCH", 2),
+        ("drop-search", "DROP SEARCH", 0),
+        ("drop-fetch", "DROP FETCH", 0),
+    ]
+    .into_iter()
+    .map(|(name, text, presses)| (name, presses, std::thread::spawn(move || asked(name, text, presses))))
+    .collect();
+    let mut wrong = vec![];
+    for (name, presses, run) in runs {
+        let when = run.join().expect("a run");
+        eprintln!("{name}: signed in to after {when:?} s, {presses} presses");
+        // The quick one, and one that was on its way.
+        if when.len() > 2 + presses {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "hurried: {wrong:?}");
 }

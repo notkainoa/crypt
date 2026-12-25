@@ -428,6 +428,9 @@ impl Worker {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let progress = self.progress_fn(op, a.clone(), cancel.clone());
         let sendoff = Sendoff::default();
+        if let Some(w) = self.accounts.get_mut(&a) {
+            w.tries.begins(Instant::now());
+        }
         if p.status.state == "held" {
             self.sendoffs.insert(op, (a.clone(), sendoff.clone()));
         }

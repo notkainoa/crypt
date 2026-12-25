@@ -21,6 +21,7 @@ mod roles;
 mod drafts;
 mod live;
 mod pacing;
+mod reconnect;
 mod scheduling;
 mod submission;
 mod outfiles;
@@ -172,6 +173,8 @@ struct Watch {
     epoch: u64,
     due: Instant,
     attempt: u8,
+    /// Its failed tries, by whether anybody answered: how long to wait for the next.
+    tries: reconnect::Tries,
     /// When the current run of failures began (UTC ms).
     fail_since: Option<i64>,
     /// Sign-in needed because the person's own Google client refused ("clientInvalid"…).
@@ -491,6 +494,8 @@ enum Done {
         a: String,
         epoch: u64,
         result: Result<bool>,
+        /// An IMAP server took the sign-in (Gmail's own interface: Api::answered).
+        let_in: bool,
     },
     Google {
         id: u64,
@@ -949,7 +954,7 @@ attach::clean_partial(&o.profile);
       // either side of a change until then).
       let now_clock=LocalClock::now();
       if now_clock.offset_s!=w.clock.offset_s{w.clock=now_clock;w.store.enable_projection(now_clock.offset_s)?;w.changed(vec![],vec![],false,true,false,true)?;}
-      let due=if w.auto && w.path!=NetworkPath::Offline && w.accounts.values().filter(|a|a.job.is_some()).count()<4{w.accounts.values().filter(|a|a.job.is_none()&&a.state!=SyncState::SignInNeeded).map(|a|a.due).min()}else{None};
+      let due=if w.auto && w.path!=NetworkPath::Offline{w.next_round().map(|(_,due)|due)}else{None};
       let busy = w.server_searches > 0 || !w.sendoffs.is_empty() || !w.heads.is_empty()
           || !w.thread_bodies.is_empty() || !w.fetching.is_empty() || w.hydrating.values().any(|j| !j.spec)
           || w.accounts.values().any(|a| a.writing);
@@ -1029,9 +1034,12 @@ attach::clean_partial(&o.profile);
           if let Err(f)=w.command(id,command,Asker::ThisComputer).await{w.reply(id,Err(f))}
         },other=>w.push_page(other).await}},
         done=w.jobs.join_next(), if !w.jobs.is_empty()=>match done{Some(Ok(d))=>w.finish(d).await,Some(Err(e)) if e.is_cancelled()=>(),_=>break},
-        _=tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some()=>{let due=w.accounts.iter().filter(|(_,s)|s.job.is_none()&&s.state!=SyncState::SignInNeeded&&s.due<=Instant::now()).map(|(a,_)|a.clone()).collect::<Vec<_>>();
-          for a in due{if w.accounts.values().filter(|s|s.job.is_some()).count()>=4{break;}
-          if let Err(f)=w.start_sync(&a,None,None){w.sync_end(&a,Err(f));}}}
+        _=tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some()=>{
+          // Each at most once here: one that can't start is due again later.
+          for _ in 0..w.accounts.len(){
+            let Some((a,_))=w.next_round().filter(|(_,due)|*due<=Instant::now())else{break};
+            if let Err(f)=w.start_sync(&a,None,None){w.sync_end(&a,Err(f));}
+          }}
       }
       w.send_setup_tick();
       for change in w.store.take_outgoing_changes()?{if outgoing.send(change).is_ok(){(w.wake)()}}
@@ -1120,7 +1128,7 @@ impl Worker {
                 Answer::Attached { attachment, draft }
             }
             a => a,
-        });
+        }).map_err(reconnect::plainly);
         if id >= 1 << 63 {
             if let Some(tx) = self
                 .check_steps
@@ -1153,6 +1161,7 @@ impl Worker {
                 deep: false,
                 due: Instant::now(),
                 attempt: 0,
+                tries: Default::default(),
                 fail_since: None,
                 state: SyncState::Idle,
                 job: None,
@@ -3673,8 +3682,11 @@ impl Worker {
             }
             return Err(Fault::Full);
         }
-        if self.accounts.values().filter(|w| w.job.is_some()).count() >= 4 {
+        if self.accounts.values().filter(|w| w.job.is_some()).count() >= reconnect::PLACES {
             return Err(Fault::Full);
+        }
+        if let Some(w) = self.accounts.get_mut(a) {
+            w.tries.begins(Instant::now());
         }
         let (sends, changes) = self.accounts.get(a).map_or((true, true), |w| (w.sends.ready(), w.changes.ready()));
         if sends && let Some(op) = self.store.next_submission(a, submission::now())? {
@@ -4070,6 +4082,7 @@ impl Worker {
                 a: a1,
                 epoch,
                 result,
+                let_in: progress.snapshot().let_in,
             }
         });
         let imap_backfilling = !gmail
@@ -4164,6 +4177,10 @@ impl Worker {
                     if !self.accounts.get(&a).is_some_and(|w| w.run == epoch) {
                         return Err(Fault::Stale);
                     }
+                    // (Gmail's can be from memory: it is heard by Google's own answers, next_round.)
+                    if !self.google_clients.contains_key(&a) {
+                        self.heard(&a);
+                    }
                     let before = self
                         .store
                         .catalog()?
@@ -4233,6 +4250,8 @@ impl Worker {
                     // fetch) goes first, so the classifier reads what the app is reading.
                     let hold_after = self.open.since().unwrap_or(i64::MAX);
                     let mut fresh = false;
+                    // (`added` counts what is read once more too.)
+                    let mut unknown = false;
                     for change in &page.changes {
                         match change {
                             s::Change::Placements { entry, .. } => {
@@ -4243,6 +4262,7 @@ impl Worker {
                             }
                             s::Change::Entry(e) => {
                                 d.added += 1;
+                                unknown = unknown || self.store.conversation_for(&a, &e.key)?.is_none();
                                 fresh |= e.date_ms >= hold_after;
                                 if stream == source_gmail::STREAM {
                                     keys.insert(Key::new(&a, &e.conversation));
@@ -4337,6 +4357,9 @@ impl Worker {
                     w.delta.last_commit = Some((commit, duration));
                     w.delta.max_commit_us = w.delta.max_commit_us.max(duration.as_micros() as u64);
                     w.delta.pages += usize::from(ends_page);
+                    if unknown {
+                        w.tries.saved();
+                    }
                     w.delta.added += d.added;
                     w.delta.removed += d.removed;
                     w.delta.flags += d.flags;
@@ -4417,6 +4440,10 @@ impl Worker {
     }
     fn sync_end(&mut self, a: &str, r: Result<bool>) {
         self.snoozes_settle();
+        // Asked before the difference goes: from here on both are a server that can't be reached.
+        let nobody = r.as_ref().is_err_and(|f| self.nobody_answered(a, f));
+        let let_in = self.was_let_in(a);
+        let r = r.map_err(reconnect::plainly);
         if r.is_ok() && self.peers.is_some() {
             self.provider_answered(a);
         }
@@ -4464,6 +4491,7 @@ impl Worker {
                 w.checked = Some(Instant::now());
                 w.news = false;
                 w.attempt = 0;
+                w.tries.heard();
                 w.fail_since = None;
                 w.sign_in_reason = None;
                 w.due = Instant::now() + live::interval(self.poll, self.foreground || watched, self.idlers.contains_key(a), self.google_clients.contains_key(a));
@@ -4498,23 +4526,25 @@ impl Worker {
                 read::forget_pace(&self.meta, a);
                 // A connection lost after this round saved new mail (a long first download over
                 // a link that drops): the next try comes within 5 s and the backoff starts over.
-                // A round that saved nothing backs off as before.
-                let progressed = w.delta.added > 0;
+                let progressed = w.tries.has_saved();
                 if progressed {
                     w.attempt = 0;
                 }
-                // A Try again that finds the server still gone costs nothing: the next try comes no
-                // later than it would have. (Only where nobody answered. A server that refuses the
-                // password or asks for less is left alone as long as ever.)
-                let nobody = f == Fault::Offline || matches!(&f, Fault::Provider(p) if p.reason == "noAnswer");
-                let pressed = (w.request.is_some() && nobody && w.attempt > 0 && !progressed).then_some(w.due);
-                if pressed.is_none() {
+                let failed = reconnect::Failed {
+                    first: w.attempt == 0,
+                    nobody,
+                    let_in,
+                    saved: progressed,
+                    pressed: w.request.is_some().then_some(w.due),
+                    front: self.foreground || watched,
+                    poll: self.poll,
+                    chance: reconnect::chance(a),
+                };
+                let delay = w.tries.failed(&failed, Instant::now());
+                if !failed.in_vain() {
                     w.attempt = w.attempt.saturating_add(1);
                 }
                 w.fail_since.get_or_insert(submission::now());
-                let delay = (self.poll * 2u32.pow(u32::from(w.attempt.min(8))))
-                    .min(Duration::from_secs(300));
-                let delay = if progressed { delay.min(Duration::from_secs(5)) } else { delay };
                 // A send waiting: at most 30 s between tries for as long as it waits (a long outage
                 // too: it goes within 30 s of the server's return, not on the sync backoff).
                 let sending = self.store.next_hold(a).ok().flatten().is_some();
@@ -4544,8 +4574,6 @@ impl Worker {
                 } else {
                     delay
                 };
-                // (Its time came and went while this one waited for an answer: a wait as before.)
-                let delay = pressed.map(|at| at.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero()).map_or(delay, |d| d.min(delay));
                 w.due = Instant::now() + delay;
                 w.state = SyncState::Retry { cause: f, delay };
             }
@@ -5210,8 +5238,11 @@ impl Worker {
             );
             }
             Done::Attachment { id, job, result } => self.finish_attachment(id, job, result),
-            Done::Sync { a, epoch, result } => {
+            Done::Sync { a, epoch, result, let_in } => {
                 if self.accounts.get(&a).is_some_and(|w| w.run == epoch) {
+                    if let Some(w) = self.accounts.get_mut(&a).filter(|_| let_in) {
+                        w.tries.let_in();
+                    }
                     let paused = matches!(result, Ok(false)) && (self.mesh_rests() || self.meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(&a));
                     let caught_up = matches!(result, Ok(true));
                     self.sync_end(&a, result);
@@ -5399,7 +5430,7 @@ impl Worker {
                                 *v == ContentState::Loading || self.opened.as_ref() == Some(key)
                             });
                         }
-                        states.insert(k, ContentState::Failed(f));
+                        states.insert(k, ContentState::Failed(reconnect::plainly(f)));
                     }
                 }
                 if valid && let Err(f) = r {
@@ -5513,9 +5544,10 @@ async fn connect(
         .map_err(|_| Fault::Credentials)??,
     };
     // A kept password the server turns down is asked for at once, whatever the server says of it: any
-    // other failure is tried again by itself.
+    // other failure is tried again by itself. (One that went once the password was sent says so, for
+    // whoever decides when: reconnect.rs.)
     let refused = |e: s::SourceError| if matches!(&e, s::SourceError::Provider(p) if p.needs_person()) { Fault::AuthRequired } else { e.into() };
-    if preview { Imap::preview_session(&config, &pw).await } else { Imap::connect(&config, &pw, known).await }.map_err(refused)
+    if preview { Imap::preview_session(&config, &pw).await } else { Imap::connect_telling(&config, &pw, known).await }.map_err(refused)
 }
 
 /// What Discover knows without the network (a known provider, or nothing).

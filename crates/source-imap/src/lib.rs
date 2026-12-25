@@ -10,7 +10,7 @@ pub use mime::calendar_parts;
 pub mod secrets;
 pub mod smtp;
 mod wire;
-pub use wire::tls_problem;
+pub use wire::{SIGN_IN_CUT, SIGN_IN_SILENT, tls_problem};
 tokio::task_local! { pub static INVENTORY_READ: Option<std::sync::Arc<dyn s::download::Download>>; }
 tokio::task_local! { pub static HISTORY: std::sync::Arc<s::download::Progress>; }
 fn stage(name: &'static str, position: Option<(usize, usize)>) {
@@ -246,10 +246,15 @@ impl Stand {
 }
 impl Imap {
     pub async fn connect(c: &Config, pw: &str, known: Known) -> Result<Self> {
+        Self::session(c, pw, known, false).await.map_err(wire::plainly)
+    }
+    /// The same, telling a connection that went once the sign-in was sent (SIGN_IN_CUT,
+    /// SIGN_IN_SILENT) from a server that can't be reached: for whoever decides when to try again.
+    pub async fn connect_telling(c: &Config, pw: &str, known: Known) -> Result<Self> {
         Self::session(c, pw, known, false).await
     }
     pub async fn preview_session(c: &Config, pw: &str) -> Result<Self> {
-        Self::session(c, pw, vec![], true).await
+        Self::session(c, pw, vec![], true).await.map_err(wire::plainly)
     }
     /// Preserve all visible labels, including special-use names in localized namespaces.
     async fn list_folders(wire: &mut wire::Wire, account: &str, caps: &[String]) -> Result<BTreeMap<String, Folder>> {
@@ -399,7 +404,8 @@ impl Imap {
         }
     }
     async fn replace_wire(&self, state: &mut State) -> Result<()> {
-        let (wire, caps) = wire::Wire::connect(&self.cfg, &self.pw, self.preview).await?;
+        // (This password was taken a moment ago: a connection that goes now is only gone.)
+        let (wire, caps) = wire::Wire::connect(&self.cfg, &self.pw, self.preview).await.map_err(wire::plainly)?;
         state.wire = wire;
         if self.qresync || (caps.iter().any(|v| v == "CONDSTORE" || v == "QRESYNC") && caps.iter().any(|v| v == "ENABLE")) {
             state.wire.enable_condstore(caps.iter().any(|v| v == "QRESYNC")).await?;

@@ -164,7 +164,7 @@ impl Worker {
                     .body
                     .write()
                     .unwrap_or_else(|p| p.into_inner())
-                    .insert((key.clone(), msg), ContentState::Failed(f));
+                    .insert((key.clone(), msg), ContentState::Failed(reconnect::plainly(f)));
                 self.changed(
                     vec![key.account.clone()],
                     vec![key.clone()],

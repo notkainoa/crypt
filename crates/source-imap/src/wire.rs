@@ -231,6 +231,38 @@ enum QueryMode {
     MessageId,
 }
 
+/// Why a connection failed that had sent its sign-in and heard nothing back: it went ("cut"), or
+/// stayed silent. Each connection says so of itself, in its own error, whatever others for the same
+/// user are doing. A server can treat a wrong password like that, so it isn't the same as one that
+/// can't be reached. (`plainly`: without that difference.)
+pub const SIGN_IN_CUT: &str = "signInCut";
+pub const SIGN_IN_SILENT: &str = "signInSilent";
+fn unavailable_as(reason: &'static str) -> Error {
+    Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Unavailable, reason))
+}
+/// An error of the sign-in's own command: the connection going then is told apart.
+fn at_sign_in(e: Error) -> Error {
+    if matches!(e, Error::Offline) { unavailable_as(SIGN_IN_CUT) } else { e }
+}
+/// The time to connect ran out: not reached, reached and silent, or silent once the sign-in was sent.
+fn out_of_time(connected: bool, signing_in: bool) -> Error {
+    match (connected, signing_in) {
+        (_, true) => unavailable_as(SIGN_IN_SILENT),
+        // The server took the connection, then said nothing (no greeting, TLS or reply):
+        // not "offline", and worth saying apart.
+        (true, false) => unavailable_as("noAnswer"),
+        (false, false) => Error::Offline,
+    }
+}
+/// The error as it is for whoever doesn't mind when the connection went.
+pub(crate) fn plainly(e: Error) -> Error {
+    match e {
+        Error::Provider(p) if p.reason == SIGN_IN_CUT => Error::Offline,
+        Error::Provider(p) if p.reason == SIGN_IN_SILENT => unavailable_as("noAnswer"),
+        e => e,
+    }
+}
+
 pub(crate) struct Wire {
     stream: Stream,
     client: Client,
@@ -644,6 +676,22 @@ fn note_tls(host: &str, port: u16, e: &std::io::Error) {
 fn slow_down() -> Error {
     Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::RateLimited, "rateLimited"))
 }
+/// The round under way is told that the server took its sign-in: whatever goes wrong from here on, the
+/// server is there.
+fn let_in() {
+    let _told = crate::HISTORY.try_with(|p| p.let_in());
+}
+/// What a BYE while listening for new mail means: too much, busy or shutting down (both say when to come
+/// back: not at once), or only gone.
+fn left(code: Option<&Code<'_>>, text: &str) -> Error {
+    if throttle(code, text) {
+        slow_down()
+    } else if unavailable(code, text) || text.to_ascii_lowercase().contains("shutting down") {
+        server_unavailable()
+    } else {
+        Error::Offline
+    }
+}
 fn server_unavailable() -> Error {
     Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Unavailable, "serverUnavailable"))
 }
@@ -798,21 +846,17 @@ impl Wire {
                 .map_err(|_| Error::Offline)?,
         );
         let connected = std::sync::atomic::AtomicBool::new(false);
-        match timeout(Duration::from_secs(15), Self::open(c, password, preview, &connected)).await {
+        let signing_in = std::sync::atomic::AtomicBool::new(false);
+        match timeout(Duration::from_secs(15), Self::open(c, password, preview, &connected, &signing_in)).await {
             Ok(result) => result.map(|(mut w, caps)| {
                 w._slot = slot;
                 w.gmail = gmail;
                 (w, caps)
             }),
-            // The server took the connection, then said nothing (no greeting, TLS or reply):
-            // not "offline", and worth saying apart.
-            Err(_) if connected.load(std::sync::atomic::Ordering::Relaxed) => {
-                Err(Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Unavailable, "noAnswer")))
-            }
-            Err(_) => Err(Error::Offline),
+            Err(_) => Err(out_of_time(connected.load(std::sync::atomic::Ordering::Relaxed), signing_in.load(std::sync::atomic::Ordering::Relaxed))),
         }
     }
-    async fn open(c: &Config, password: &str, preview: bool, connected: &std::sync::atomic::AtomicBool) -> Result<(Self, Vec<String>)> {
+    async fn open(c: &Config, password: &str, preview: bool, connected: &std::sync::atomic::AtomicBool, signing_in: &std::sync::atomic::AtomicBool) -> Result<(Self, Vec<String>)> {
         TLS_PROBLEMS.lock().unwrap_or_else(|p| p.into_inner()).remove(&(c.host.to_ascii_lowercase(), c.port));
         let address = if c.host.eq_ignore_ascii_case("localhost") {
             "127.0.0.1"
@@ -907,7 +951,10 @@ impl Wire {
         };
         // Round 12: an OAuth account (Microsoft) signs in with its access token, SASL XOAUTH2.
         if c.xoauth2 {
-            w.xoauth2(&c.user, password).await?;
+            signing_in.store(true, std::sync::atomic::Ordering::Relaxed);
+            w.xoauth2(&c.user, password).await.map_err(at_sign_in)?;
+            signing_in.store(false, std::sync::atomic::Ordering::Relaxed);
+            let_in();
             let caps = w.capabilities().await?;
             return Ok((w, caps));
         }
@@ -921,14 +968,17 @@ impl Wire {
         }
         let login = CommandBody::login(c.user.clone(), password.to_owned())
             .map_err(|_| Error::Authorization)?;
+        signing_in.store(true, std::sync::atomic::Ordering::Relaxed);
         let login_reply = match w.command(login).await {
             Ok(reply) => reply,
             Err(Error::Refused) => {
                 let (code, text) = w.refusal.take().unwrap_or_default();
                 return Err(sign_in_refusal(&c.host, &code, &text));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(at_sign_in(e)),
         };
+        signing_in.store(false, std::sync::atomic::Ordering::Relaxed);
+        let_in();
         let caps = match Self::caps_from_reply(&login_reply) {
             Some(caps) => caps,
             None => w.capabilities().await?,
@@ -1174,11 +1224,7 @@ impl Wire {
                     Event::IdleAccepted { .. } => return Ok(()),
                     Event::IdleRejected { .. } => return Err(Error::Unsupported),
                     Event::StatusReceived { status: Status::Bye(b) } => {
-                        return Err(if throttle(b.code.as_ref(), b.text.inner()) {
-                            slow_down()
-                        } else {
-                            Error::Offline
-                        });
+                        return Err(left(b.code.as_ref(), b.text.inner()));
                     }
                     Event::DataReceived { .. } => changed = true,
                     _ => {}
@@ -1199,11 +1245,7 @@ impl Wire {
                 Ok(ev) => match ev? {
                     Event::DataReceived { .. } => changed = true,
                     Event::StatusReceived { status: Status::Bye(b) } => {
-                        return Err(if throttle(b.code.as_ref(), b.text.inner()) {
-                            slow_down()
-                        } else {
-                            Error::Offline
-                        });
+                        return Err(left(b.code.as_ref(), b.text.inner()));
                     }
                     Event::StatusReceived { status: Status::Untagged(_) } | Event::CommandSent { .. } => {}
                     _ => {}
@@ -1218,10 +1260,8 @@ impl Wire {
                     Event::StatusReceived { status: Status::Bye(b) } => {
                         return if changed {
                             Ok(())
-                        } else if throttle(b.code.as_ref(), b.text.inner()) {
-                            Err(slow_down())
                         } else {
-                            Err(Error::Offline)
+                            Err(left(b.code.as_ref(), b.text.inner()))
                         };
                     }
                     Event::DataReceived { .. } => changed = true,
@@ -1516,6 +1556,13 @@ mod gmail_tests {
         assert!(unavailable(c.as_ref(), &t));
         let (c, t) = decode_code(b"G NO Server temporarily unavailable, please try again later\r\n");
         assert!(unavailable(c.as_ref(), &t));
+
+        // While it listens for new mail: only a server that says nothing of the kind is just gone.
+        assert!(!matches!(left(c.as_ref(), &t), Error::Offline));
+        let (c, t) = decode_code(b"G NO Too many simultaneous connections\r\n");
+        assert!(!matches!(left(c.as_ref(), &t), Error::Offline));
+        assert!(!matches!(left(None, "Server shutting down."), Error::Offline));
+        assert!(matches!(left(None, "Autologout; idle for too long"), Error::Offline));
     }
 
     #[test]
@@ -1886,5 +1933,153 @@ mod gmail_tests {
             server.await.map_err(|e| format!("join: {e}"))?.map_err(|e| format!("server: {e}"))?;
             Ok(())
         })
+    }
+
+    /// A server for sign-in tests. What a connection meets goes by its password: "cut" is dropped at
+    /// the sign-in, "held" waits there until `release`, "no" is refused, anything else is taken. A
+    /// token (XOAUTH2) is dropped. Once in, NOOP drops the connection. `quiet`: so many connections
+    /// first go before a word, then as many before the sign-in.
+    struct Signing {
+        config: Config,
+        held: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        _server: tokio::task::JoinHandle<()>,
+    }
+    async fn signing(user: &str, quiet: usize) -> std::result::Result<Signing, Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])?.self_signed(&key)?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der())?)?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (held, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let (h, r) = (held.clone(), release.clone());
+        let server = tokio::spawn(async move {
+            let mut nth = 0;
+            while let Ok((socket, _)) = listener.accept().await {
+                nth += 1;
+                if nth <= quiet {
+                    continue;
+                }
+                let early = nth <= quiet * 2;
+                let (acceptor, h, r) = (acceptor.clone(), h.clone(), r.clone());
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(socket).await else { return };
+                    let mut stream = BufReader::new(tls);
+                    let _hello = stream.get_mut().write_all(b"* OK ready\r\n").await;
+                    let mut line = String::new();
+                    while matches!(stream.read_line(&mut line).await, Ok(n) if n > 0) {
+                        let asked = std::mem::take(&mut line);
+                        let tag = asked.split_whitespace().next().unwrap_or("*").to_owned();
+                        let end = match asked.split_whitespace().nth(1).unwrap_or_default() {
+                            _ if early => return,
+                            "NOOP" | "AUTHENTICATE" => return,
+                            "LOGIN" if asked.contains("cut") => return,
+                            "LOGIN" if asked.contains("held") => {
+                                h.notify_one();
+                                r.notified().await;
+                                "OK done"
+                            }
+                            "LOGIN" if asked.contains("no") => "NO wrong",
+                            _ => "OK done",
+                        };
+                        let _sent = stream.get_mut().write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} {end}\r\n").as_bytes()).await;
+                        let _sent = stream.get_mut().flush().await;
+                    }
+                });
+            }
+        });
+        let config = Config {
+            name: "signing".into(),
+            host: "127.0.0.1".into(),
+            port,
+            tls: crate::Tls::Implicit,
+            user: user.into(),
+            test_ca: None,
+            fixture: false,
+            xoauth2: false,
+            writes: false,
+            at: vec![],
+        };
+        Ok(Signing { config, held, release, _server: server })
+    }
+    fn said<T>(r: &Result<T>) -> &'static str {
+        match r {
+            Ok(_) => "in",
+            Err(Error::Offline) => "away",
+            Err(Error::Authorization) => "refused",
+            Err(Error::Provider(p)) => p.reason,
+            Err(_) => "something else",
+        }
+    }
+    fn block_on(work: impl Future<Output = std::result::Result<(), Box<dyn std::error::Error>>>) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(work)
+    }
+
+    /// A connection that goes as the password is sent isn't taken for a server that can't be
+    /// reached: some servers answer a wrong password like that.
+    #[test]
+    fn a_sign_in_that_nobody_answers_is_told_from_a_server_that_is_away() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        block_on(async {
+            let s = signing("told@mail.test", 1).await?;
+            // Before a word, before the sign-in, at it, answered with no, taken, and at it again.
+            for (password, end) in [("fine", "away"), ("fine", "away"), ("cut", SIGN_IN_CUT), ("no", "refused"), ("fine", "in"), ("cut", SIGN_IN_CUT)] {
+                assert_eq!(said(&Wire::connect(&s.config, password, false).await), end, "{password}");
+            }
+            // A token that goes unanswered is the same as a password.
+            let token = Config { xoauth2: true, ..s.config.clone() };
+            assert_eq!(said(&Wire::connect(&token, "made-up", false).await), SIGN_IN_CUT);
+            // Whoever doesn't decide about trying again hears what it always did.
+            assert_eq!(said(&crate::Imap::connect(&s.config, "cut", vec![]).await), "away");
+            assert_eq!(said(&crate::Imap::connect_telling(&s.config, "cut", vec![]).await), SIGN_IN_CUT);
+            Ok(())
+        })
+    }
+    /// Several connections for one user at once: what each says is about itself.
+    #[test]
+    fn a_sign_in_cut_beside_other_connections_is_still_told() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        block_on(async {
+            let s = signing("beside@mail.test", 0).await?;
+            for _ in 0..8 {
+                let mut at_once = vec![];
+                for password in ["cut", "fine", "cut"] {
+                    let config = s.config.clone();
+                    at_once.push(tokio::spawn(async move { said(&Wire::connect(&config, password, false).await) }));
+                }
+                let mut ends = vec![];
+                for connection in at_once {
+                    ends.push(connection.await?);
+                }
+                assert_eq!(ends, [SIGN_IN_CUT, "in", SIGN_IN_CUT]);
+            }
+            Ok(())
+        })
+    }
+    /// The other way round: one that was in and goes is only gone, though another is at its sign-in.
+    #[test]
+    fn a_drop_beside_a_sign_in_under_way_is_only_a_drop() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        block_on(async {
+            let s = signing("under-way@mail.test", 0).await?;
+            let (mut inside, _) = Wire::connect(&s.config, "fine", false).await?;
+            let config = s.config.clone();
+            let other = tokio::spawn(async move { said(&Wire::connect(&config, "held", false).await) });
+            s.held.notified().await;
+            let gone = said(&inside.command(CommandBody::Noop).await);
+            s.release.notify_one();
+            assert_eq!([other.await?, gone], ["in", "away"]);
+            Ok(())
+        })
+    }
+    #[test]
+    fn the_time_to_connect_runs_out_in_three_ways() {
+        let words = |connected, signing_in| said::<()>(&Err(out_of_time(connected, signing_in)));
+        assert_eq!([words(false, false), words(true, false), words(true, true)], ["away", "noAnswer", SIGN_IN_SILENT]);
+        assert_eq!(said::<()>(&Err(plainly(out_of_time(true, true)))), "noAnswer");
+        assert_eq!(said::<()>(&Err(plainly(at_sign_in(Error::Offline)))), "away");
+        assert_eq!(said::<()>(&Err(at_sign_in(Error::Refused))), "something else");
     }
 }

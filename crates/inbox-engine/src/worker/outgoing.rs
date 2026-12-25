@@ -27,7 +27,8 @@ impl Held {
         let wait = why.retry_after().map_or(wait, |secs| wait.max(Duration::from_secs(secs)));
         self.tries = self.tries.saturating_add(1);
         self.until = Some(Instant::now() + wait);
-        self.why = Some(why);
+        // (It is shown: a server that went at the sign-in is one that can't be reached.)
+        self.why = Some(reconnect::plainly(why));
     }
     /// Not a failure (every place is taken just now): only a moment, nothing counted or said.
     pub(super) fn pause(&mut self, wait: Duration) {

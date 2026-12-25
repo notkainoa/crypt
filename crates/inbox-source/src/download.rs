@@ -20,6 +20,8 @@ pub struct Observation {
     pub slow_until: Option<std::time::Instant>,
     sample: Option<StageSample>,
     waits: [usize; 2],
+    /// The server took the sign-in.
+    pub let_in: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -53,7 +55,7 @@ impl Observation {
 pub struct Progress(std::sync::Mutex<Observation>);
 impl Default for Progress {
     fn default() -> Self {
-        Self(std::sync::Mutex::new(Observation { stage: "connect", position: None, estimate: None, slow_until: None, sample: None, waits: [0; 2] }))
+        Self(std::sync::Mutex::new(Observation { stage: "connect", position: None, estimate: None, slow_until: None, sample: None, waits: [0; 2], let_in: false }))
     }
 }
 impl Progress {
@@ -72,6 +74,7 @@ impl Progress {
         state.stage = stage;
         state.position = position;
     }
+    pub fn let_in(&self) { self.lock().let_in = true; }
     pub fn estimate(&self, total: usize) { self.lock().estimate = Some(total); }
     pub fn slowdown(&self, until: std::time::Instant) {
         let mut state = self.lock();

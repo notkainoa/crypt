@@ -754,4 +754,27 @@ mod tests {
         Gmail::new(api.clone(), "a".into(), None, vec![]).pull(asking(None)).await.unwrap();
         assert!(counts_due(&api, &pass));
     }
+
+    /// The profile and the labels come from memory for ten minutes. That is no word from Google: only what
+    /// it answers is, a refusal too, and not a request that is still waiting.
+    #[tokio::test]
+    async fn what_is_in_memory_is_no_answer_from_google() {
+        let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let now = silent.clone();
+        let server = Server::new(Arc::new(move |path: &str| if now.load(Ordering::SeqCst) { (NEVER, "", String::new()) } else if path == "messages" { (404, "", "{}".into()) } else { mailbox_of_three(path) })).await;
+        let api = server.api();
+        let gmail = Gmail::new(api.clone(), "a".into(), None, vec![]);
+        assert!(api.answered().is_none());
+        gmail.discover().await.unwrap();
+        let first = api.answered().expect("it answered");
+        silent.store(true, Ordering::SeqCst);
+        let asked = server.asked().len();
+        gmail.discover().await.unwrap();
+        assert_eq!(server.asked().len(), asked, "from memory");
+        assert!(tokio::time::timeout(Duration::from_millis(300), gmail.pull(asking(None))).await.is_err(), "nobody answers");
+        assert_eq!(api.answered(), Some(first));
+        silent.store(false, Ordering::SeqCst);
+        assert!(gmail.pull(asking(None)).await.is_err(), "a refusal");
+        assert!(api.answered().is_some_and(|t| t > first));
+    }
 }
