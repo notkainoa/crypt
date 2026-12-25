@@ -654,6 +654,42 @@ impl Store {
             .map_err(Error::from)
             .and_then(|v| self.card_arrivals(v))
     }
+    /// Of conversations as the person saw them, those that unread mail has come to since. Older mail that a
+    /// download adds to one isn't news.
+    pub fn came_since(&self, seen: &[inbox_api::Shown]) -> Result<Vec<inbox_api::Key>> {
+        let mut came = vec![];
+        for s in seen.iter().filter(|s| !s.stays) {
+            if !self.unseen_mail(s)?.is_empty() {
+                came.push(s.key.clone());
+            }
+        }
+        Ok(came)
+    }
+    /// The unread mail that has come to a conversation since the person saw it so. (Servers date mail to the
+    /// second. Of the same second as the newest they saw, it's the one that was stored after another; and only
+    /// where they saw how many there were, or two that came together would never have been seen.)
+    pub fn unseen_mail(&self, s: &inbox_api::Shown) -> Result<Vec<String>> {
+        let unread = if self.has_active_writes()? { format!("coalesce({},e.unread)", write_latest_expr("e.a", "e.id", "'unread'")) } else { "e.unread".to_owned() };
+        let sql = format!(
+            "SELECT e.id FROM entries e WHERE (e.a,e.conversation)=(?1,?2) AND {unread} AND NOT {draft}
+             AND (e.date_ms>?4 OR ?3 IS NOT NULL AND e.date_ms=?4 AND EXISTS(SELECT 1 FROM entries o WHERE (o.a,o.conversation)=(?1,?2) AND o.date_ms=?4 AND o.row_id<e.row_id AND NOT {other}))
+             AND (?3 IS NULL OR (SELECT count(*) FROM entries e WHERE (e.a,e.conversation)=(?1,?2) AND {real})>?3)",
+            real = real("e"), draft = draft("e"), other = draft("o")
+        );
+        Ok(self.db.prepare_cached(&sql)?.query_map(params![s.key.account, s.key.id, s.messages.map(|n| n as i64), s.date_ms], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+    /// `action_targets`, for what the person saw: a read mark isn't for mail that came since. None: that is all
+    /// there is to mark.
+    pub fn targets_seen(&self, scope: &str, act: &MailAction, a: &str, c: &str, seen: &[inbox_api::Shown]) -> Result<Option<Vec<String>>> {
+        let ids = self.action_targets(scope, act, a, c)?;
+        let Some(s) = seen.iter().find(|s| matches!(act, MailAction::Read(true)) && s.key.account == a && s.key.id == c) else { return Ok(Some(ids)) };
+        let came = self.unseen_mail(s)?;
+        if came.is_empty() {
+            return Ok(Some(ids));
+        }
+        let ids: Vec<String> = ids.into_iter().filter(|id| !came.contains(id)).collect();
+        Ok((!ids.is_empty()).then_some(ids))
+    }
     /// The messages of a conversation an action takes when it is asked for in a scope. All of the
     /// scope's, but where a scope lists every live message and is no mailbox (Receipts, All mail and
     /// a search of it, Done on an account with labels). There the person's own mail stays where it

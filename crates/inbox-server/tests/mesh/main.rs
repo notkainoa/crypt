@@ -220,7 +220,7 @@ async fn s03b_a_reminder_set_on_the_follower_stands_and_comes_back() {
     let (c, e) = conversation(b.dir(), "remind 3").unwrap();
     let key = Key { account: ACCOUNT.into(), id: c.clone() };
     let until_ms = i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap() + 12_000;
-    b.command(Command::Snooze { key, until_ms }).await.expect("a reminder");
+    b.command(Command::Snooze { key, until_ms, seen: vec![] }).await.expect("a reminder");
     let (mut looks, mut gone, asked) = (0, false, Instant::now());
     while !gone && asked.elapsed() < s(9) {
         b.command(Command::LaterNow).await.expect("looked");

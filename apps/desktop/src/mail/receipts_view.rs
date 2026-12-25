@@ -4224,20 +4224,20 @@ mod tests {
         mail.answer(act, Ok(Answer::NoChange), 2.1);
         assert_eq!(said(&mail), Some(("Already done · they stay here".to_owned(), UndoRef::None)));
         for (answer, words) in [
-            (Answer::Bulk { op: 42, conversations: 1 }, "Marked done: 1 · they stay here"),
+            (Answer::Bulk { op: 42, conversations: 1, left: Vec::new() }, "Marked done: 1 · they stay here"),
             (Answer::NoChange, "Already done · they stay here"),
         ] {
             let id = 900;
             mail.show_notice(crate::mail::NoticeKind::Archived, "Marked done: 2 · they stay here".to_owned(), None, UndoRef::Pending(id), 3.0, &mut fx);
             mail.all_acts.push_back((id, "@bucket:records".to_owned(), MailAction::Archive, Vec::new(), Some(both.clone())));
-            let req = Req::ActAll { id, scope: "@bucket:records".to_owned(), revision: 1, action: MailAction::Archive, except: Vec::new(), keys: Some(both.clone()) };
+            let req = Req::ActAll { id, scope: "@bucket:records".to_owned(), revision: 1, action: MailAction::Archive, except: Vec::new(), keys: Some(both.clone()), seen: Vec::new() };
             mail.answer(req, Ok(answer), 3.1);
             assert_eq!(said(&mail).map(|s| s.0).as_deref(), Some(words));
         }
         // Several deleted that had gone already: the notice doesn't go on saying they were.
         mail.show_notice(crate::mail::NoticeKind::Deleted, "Deleted 2".to_owned(), None, UndoRef::Pending(901), 4.0, &mut fx);
         mail.all_acts.push_back((901, "@inboxes".to_owned(), MailAction::Trash, Vec::new(), Some(both.clone())));
-        let req = Req::ActAll { id: 901, scope: "@inboxes".to_owned(), revision: 1, action: MailAction::Trash, except: Vec::new(), keys: Some(both) };
+        let req = Req::ActAll { id: 901, scope: "@inboxes".to_owned(), revision: 1, action: MailAction::Trash, except: Vec::new(), keys: Some(both), seen: Vec::new() };
         mail.answer(req, Ok(Answer::NoChange), 4.1);
         assert_eq!(said(&mail), Some((crate::words::NOTHING_CHANGED.to_owned(), UndoRef::None)));
     }

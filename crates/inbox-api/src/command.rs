@@ -316,7 +316,13 @@ pub enum Command {
     /// Round 11: snooze a conversation until `until_ms` (it leaves the inbox for the app's own
     /// label or folder, "Snoozed by Inbox"; back at that time, unread, at the top). Answers
     /// Action (the move) or NoChange. IMAP: the server needs that folder ("snoozeFolderMissing").
-    Snooze { key: Key, until_ms: i64 },
+    Snooze {
+        key: Key,
+        until_ms: i64,
+        /// What the person saw of them (`Shown`): one that unread mail came to since is left alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
+    },
     /// Round 11: back to the inbox now (as read as it was). Answers Configured.
     Unsnooze(Key),
     /// Round 11: snoozed conversations (one account, or all). Answers Snoozes.
@@ -476,12 +482,16 @@ pub enum Command {
     /// when every one of them is already as asked. An action that isn't one for where they all
     /// are (MailAction) is refused, Provider InvalidRequest: "archiveInTrash", "archiveInSpam",
     /// "alreadyInTrash". SubmitMailAll and SubmitMailKeys leave those out of `conversations`, and
-    /// refuse when nothing else is left.
+    /// refuse when nothing else is left. With mail in it that `seen` doesn't have: "cameMeanwhile". Stale at any
+    /// `revision` but the engine's newest, unless `seen` says what was seen of it.
     SubmitMail {
         key: Key,
         scope: String,
         revision: u64,
         action: MailAction,
+        /// What the person saw of them (`Shown`): one that unread mail came to since is left alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
     },
     UndoMail(i64),
     /// One action on every conversation in a mailbox ("Select all 3,214 in Inbox", then Archive),
@@ -497,12 +507,16 @@ pub enum Command {
     /// One action on hand-picked conversations or search results, the same way as SubmitMailAll
     /// (one write group per account, bundled, durable before the answer; one UndoMail undoes
     /// them all). `scope` is where they were picked (the list's or search's scope: it says which
-    /// messages of each conversation the action takes). Answers `Bulk` or NoChange.
+    /// messages of each conversation the action takes). Answers `Bulk` or NoChange. Those `seen` says have
+    /// got mail since are in the answer's `left`; when that is all of them, "cameMeanwhile".
     SubmitMailKeys {
         scope: String,
         revision: u64,
         action: MailAction,
         keys: Vec<Key>,
+        /// What the person saw of them (`Shown`): one that unread mail came to since is left alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
     },
     /// One action on up to 500 conversations in one durable transaction. All changed
     /// conversations share one undo operation (bundled across accounts). `action: None`
@@ -756,6 +770,9 @@ pub enum Command {
         view: ViewQuery,
         revision: u64,
         edit: Edit,
+        /// What the person saw of them (`Shown`): one that unread mail came to since is left alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
     },
     Undo(i64),
     /// "Remind me if no reply": back to the inbox at `until_ms` (at least a minute ahead), unread

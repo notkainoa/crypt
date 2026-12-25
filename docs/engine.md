@@ -367,6 +367,7 @@ Completion folds accents ("unal" finds "Ünal"), ranks written-to, then how ofte
 
 ### Lists and search
 - `SubmitMailAll { scope, revision, action, except }` → `Bulk { op, conversations }`: every conversation in a mailbox, one write group per account, bundled; one `UndoMail(op)` undoes all; all or nothing.
+- A change of named conversations (`SubmitMail`, `SubmitMailKeys`, `Snooze`, `Act`) can say what the person saw: `seen: [Shown { key, messages, date_ms, stays }]`. With `stays` (a star, a read mark, a label added) it is done whatever came, and a read mark only on what they saw. For the others: A conversation that got unread, newer mail since is left alone: Provider "cameMeanwhile" when that is all of them, else named in `Bulk.left`. Told this of every conversation it names, a change is taken at any `revision`; without `seen` only at the newest, and nothing is checked. A service that does this says so in `DirectoryPage.leaves_replies`.
 - `ListChanges { scope, since, limit }` → `Changes(Option<ChangeFeed { revision, changes: [RowChange { key, kind: Appeared|Left|Moved|Changed, date_ms, old_date_ms }] }>)`: patch rows in place; None means reload.
 - `ReaderWithBodies { key, after, bodies }` → `ReaderWithBodies { page, bodies }`: the page and its unfolded formatted bodies in one read.
 - Search: "a OR b" joins words, phrases, from:, to: and subject:; an OR beside another filter is rejected as "orNeedsText". before: is exclusive (local midnight).
@@ -920,7 +921,7 @@ An interactive demand read may now go up to `BORROW` = 120 units (one threads.ge
 
 **Ended elsewhere.** If the person moves it back to the inbox on the phone before the time (or a reply arrives there and their phone's rules put it back), the next sync sees a message of it in the inbox and the snooze ends without a write. Unsnooze (the person, here) puts it back now, keeping its read state.
 
-**Facts and commands.** `Command::Snooze { key, until_ms }` → Action (the move); `Command::Unsnooze(key)`; `Command::Snoozes(Option<account>)` → `Answer::Snoozes(Vec<Snooze { a, conversation, until_ms, at_ms, label, state, returned_ms }>)`; `Command::LaterNow` (tooling: do what is due now). `SNOOZE_LABEL` is the label's name. inboxctl: `mail snooze A T UNTIL_MS`, `mail unsnooze A T`, `mail snoozed [A]`, `mail later-now`.
+**Facts and commands.** `Command::Snooze { key, until_ms, seen }` → Action (the move); `Command::Unsnooze(key)`; `Command::Snoozes(Option<account>)` → `Answer::Snoozes(Vec<Snooze { a, conversation, until_ms, at_ms, label, state, returned_ms }>)`; `Command::LaterNow` (tooling: do what is due now). `SNOOZE_LABEL` is the label's name. inboxctl: `mail snooze A T UNTIL_MS`, `mail unsnooze A T`, `mail snoozed [A]`, `mail later-now`.
 
 **Schema 10** adds `snoozes` (precious). An older build ignores it: a snoozed conversation stays under "Snoozed by Inbox" until this build runs again.
 

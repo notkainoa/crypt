@@ -11,7 +11,7 @@ impl Worker {
         Ok(self.store.catalog()?.boxes.into_iter().find(|b| b.account == a && b.name == SNOOZE_LABEL).map(|b| b.id))
     }
     /// Snooze: out of the inbox (moved to the app's label, made first if missing) until `until_ms`.
-    pub(super) fn snooze(&mut self, id: u64, key: Key, until_ms: i64) -> Result<()> {
+    pub(super) fn snooze(&mut self, id: u64, key: Key, until_ms: i64, seen: Vec<inbox_api::Shown>) -> Result<()> {
         self.space_ok()?;
         self.require_mail_writes(&key.account)?;
         if until_ms <= submission::now() {
@@ -23,7 +23,7 @@ impl Worker {
         if let Some(label) = &label
             && (!imap_writes || self.store.write_rights(a)?.folders.contains(label))
         {
-            let r = self.snooze_now(&key, until_ms, label);
+            let r = self.snooze_now(&key, until_ms, label, &seen);
             self.reply(id, r);
             return Ok(());
         }
@@ -36,7 +36,7 @@ impl Worker {
                 return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "snoozeFolderMissing")));
             }
         }
-        self.snooze_waiting.entry(a.clone()).or_default().push((id, key, until_ms));
+        self.snooze_waiting.entry(a.clone()).or_default().push((id, key, until_ms, seen));
         Ok(())
     }
     fn prepare_imap_snooze(&mut self, a: &str, create: bool) -> Result<()> {
@@ -60,7 +60,10 @@ impl Worker {
         });
         Ok(())
     }
-    fn snooze_now(&mut self, key: &Key, until_ms: i64, label: &str) -> Result<Answer> {
+    fn snooze_now(&mut self, key: &Key, until_ms: i64, label: &str, seen: &[inbox_api::Shown]) -> Result<Answer> {
+        if !self.store.came_since(seen)?.is_empty() {
+            return Err(super::came_meanwhile());
+        }
         let ids = self.store.scoped_targets("@inboxes", &key.account, &key.id)?;
         if ids.is_empty() {
             return Err(Fault::Stale);
@@ -137,9 +140,9 @@ impl Worker {
     /// The snooze label was made (or making it failed): the snoozes waiting on it.
     pub(super) fn snooze_label_made(&mut self, a: &str, result: &Result<Answer>) {
         let waiting = self.snooze_waiting.remove(a).unwrap_or_default();
-        for (id, key, until) in waiting {
+        for (id, key, until, seen) in waiting {
             let r = match (result, self.snooze_label(a)) {
-                (Ok(_), Ok(Some(label))) => self.snooze_now(&key, until, &label),
+                (Ok(_), Ok(Some(label))) => self.snooze_now(&key, until, &label, &seen),
                 (Err(f), _) => Err(*f),
                 _ => Err(Fault::Stale),
             };
@@ -864,11 +867,11 @@ mod wishlist_tests {
         let shop = before.rows.iter().find_map(|r| if let Row::Sender(s) = r { (s.name == "Loud Shop").then(|| s.keys()) } else { None }).expect("the shop's row");
         assert_eq!(shop.len(), 88);
         // Asked of a list that has changed since, nothing is done: it is asked again, of the same ones.
-        let old = Command::Act { target: inbox_api::Target::Threads(shop.clone()), view: query(None), revision: before.revision - 1, edit: inbox_api::Edit::Archive };
+        let old = Command::Act { target: inbox_api::Target::Threads(shop.clone()), view: query(None), revision: before.revision - 1, edit: inbox_api::Edit::Archive, seen: vec![] };
         assert!(matches!(ask(&mut engine, old), Err(inbox_api::Fault::Stale)));
         // Its newest came as the key was pressed: only what the row stood for then is done.
         let (late, seen) = shop.split_first().map(|(l, s)| (l.clone(), s.to_vec())).expect("88 of them");
-        let act = Command::Act { target: inbox_api::Target::Threads(seen), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive };
+        let act = Command::Act { target: inbox_api::Target::Threads(seen), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive, seen: vec![] };
         let op = match ask(&mut engine, act) {
             Ok(Answer::Action(op)) => op,
             other => panic!("expected Action, got {other:?}"),
@@ -885,7 +888,7 @@ mod wishlist_tests {
             other => panic!("expected View, got {other:?}"),
         };
         assert!(before.rows.iter().any(|r| matches!(r, Row::Sender(s) if s.keys() == shop)), "exactly those are back");
-        let act = Command::Act { target: inbox_api::Target::Threads(shop), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive };
+        let act = Command::Act { target: inbox_api::Target::Threads(shop), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive, seen: vec![] };
         let op = match ask(&mut engine, act) {
             Ok(Answer::Action(op)) => op,
             other => panic!("expected Action, got {other:?}"),
@@ -917,6 +920,20 @@ mod wishlist_tests {
             Ok(Answer::View(v)) => v,
             other => panic!("expected View, got {other:?}"),
         };
+        // A reply came to one of two since the person looked: that one stays, and so it does alone.
+        let unread: Vec<&inbox_api::Summary> = flat.iter().filter_map(|r| if let Row::Thread(t) = r { t.facts.unread.then_some(t) } else { None }).take(2).collect();
+        let saw = |t: &inbox_api::Summary, less: usize| inbox_api::Shown { key: t.key.clone(), messages: Some(t.facts.messages - less), date_ms: t.facts.date - less as i64, stays: false };
+        let mut done = |of: Vec<(&inbox_api::Summary, usize)>| {
+            let revision = match ask(&mut engine, Command::View(query(None))) {
+                Ok(Answer::View(v)) => v.revision,
+                other => panic!("expected View, got {other:?}"),
+            };
+            let target = inbox_api::Target::Threads(of.iter().map(|(t, _)| t.key.clone()).collect());
+            ask(&mut engine, Command::Act { target, view: query(None), revision, edit: inbox_api::Edit::Archive, seen: of.iter().map(|(t, less)| saw(t, *less)).collect() })
+        };
+        assert!(matches!(done(vec![(unread[0], 1), (unread[1], 0)]), Ok(Answer::Bulk { conversations: 1, left, .. }) if left == [unread[0].key.clone()]));
+        assert!(matches!(done(vec![(unread[0], 1)]), Err(inbox_api::Fault::Provider(p)) if p.reason == "cameMeanwhile"));
+        assert!(matches!(done(vec![(unread[0], 0)]), Ok(Answer::Action(_))), "seen as it is, it goes");
         assert!(!needs.rows.iter().any(|r| matches!(r, Row::Sender(_))));
         assert_eq!(needs.rows.iter().filter(|r| matches!(r, Row::Thread(t) if t.key.id.starts_with("moved"))).count(), 3, "each its own row, moved there by hand");
     }

@@ -398,7 +398,7 @@ fn new_rules_only_bring_mail_closer() {
         query.route.all = true;
         let Answer::View(page) = ask(&mut e, Command::View(query)) else { panic!("expected View") };
         let key = page.rows.iter().find_map(|r| if let inbox_api::Row::Thread(t) = r { Some(t.key.clone()) } else { None }).expect("a row");
-        let id = e.submit(Command::SubmitMail { key, scope: "@inboxes".into(), revision: page.revision, action: MailAction::Read(true) }).expect("submit");
+        let id = e.submit(Command::SubmitMail { key, scope: "@inboxes".into(), revision: page.revision, action: MailAction::Read(true), seen: vec![] }).expect("submit");
         let until = Instant::now() + Duration::from_secs(20);
         let answer = loop {
             assert!(Instant::now() < until, "no answer");

@@ -731,7 +731,7 @@ struct Worker {
     /// AdoptClientNow requests waiting for their account's adoption to end (round 11).
     adopt_waiting: BTreeMap<String, u64>,
     /// Snoozes waiting for the app's snooze label to be made (round 11).
-    snooze_waiting: BTreeMap<String, Vec<(u64, Key, i64)>>,
+    snooze_waiting: BTreeMap<String, Vec<(u64, Key, i64, Vec<Shown>)>>,
     /// Accounts whose unreadable messages are being read again, the requests waiting for it,
     /// and how many were read meanwhile (round 12).
     rereading: BTreeSet<String>,
@@ -1072,6 +1072,15 @@ attach::clean_partial(&o.profile);
     #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]{w.monitor=None;}
     w.store.checkpoint()?;Ok(())
  })
+}
+/// Whether it was said of each of `keys` what the person saw. Then a change is taken at any revision: what could
+/// have come to them since is looked at itself, and mail the engine reads meanwhile holds nothing up.
+fn all_seen(seen: &[Shown], keys: &[Key]) -> bool {
+    !keys.is_empty() && keys.iter().all(|k| seen.iter().any(|s| s.key == *k))
+}
+/// Not done: mail came to the conversation that the person hadn't seen (`Shown`).
+pub(super) fn came_meanwhile() -> Fault {
+    Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, "cameMeanwhile"))
 }
 impl Worker {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -1530,11 +1539,19 @@ impl Worker {
         q: ViewQuery,
         revision: u64,
         edit: Edit,
+        left: &[Key],
+        seen: &[Shown],
     ) -> Result<Option<i64>> {
-        if self.store.version()? != revision {
+        let told = match &target {
+            Target::Thread(k) => all_seen(seen, std::slice::from_ref(k)),
+            Target::Threads(keys) => all_seen(seen, keys),
+            Target::Stack(_) => false,
+        };
+        if !told && self.store.version()? != revision {
             return Err(Fault::Stale);
         }
-        let keys = list::targets(&self.store, &target, &q, LocalClock::now())?;
+        let mut keys = list::targets(&self.store, &target, &q, LocalClock::now())?;
+        keys.retain(|k| !left.contains(k));
         if keys.iter().any(|k| self.accounts.contains_key(&k.account)) {
             return Err(Fault::ReadOnly);
         }
@@ -1547,7 +1564,7 @@ impl Worker {
         };
         let mut entries = vec![];
         for k in &keys {
-            let ids = self.store.action_targets(scope, &act, &k.account, &k.id)?;
+            let Some(ids) = self.store.targets_seen(scope, &act, &k.account, &k.id, seen)? else { continue };
             if ids.is_empty() {
                 // A receipt filed already is done: nothing to change, and still in Receipts.
                 if matches!(edit, Edit::Archive) && !self.store.scoped_targets(scope, &k.account, &k.id)?.is_empty() {
@@ -2365,6 +2382,8 @@ impl Worker {
                         view,
                         revision,
                         Edit::Read(true),
+                        &[],
+                        &[],
                     )?
                 };
                 let focus = if self.google_config(&key.account)?.is_some() {
@@ -2390,8 +2409,17 @@ impl Worker {
                 view,
                 revision,
                 edit,
+                seen,
             } => {
                 self.space_ok()?;
+                let left = self.store.came_since(&seen)?;
+                let many = match &target {
+                    Target::Threads(keys) => keys.len(),
+                    _ => 1,
+                };
+                if !left.is_empty() && left.len() >= many {
+                    return Err(came_meanwhile());
+                }
                 let thread_key = match &target {
                     Target::Thread(k) => Some(k.clone()),
                     _ => None,
@@ -2403,7 +2431,7 @@ impl Worker {
                 } else {
                     None
                 };
-                match self.edit(target, view, revision, edit)? {
+                match self.edit(target, view, revision, edit, &left, &seen)? {
                     Some(op) => {
                         let now = submission::now();
                         match edit {
@@ -2433,8 +2461,9 @@ impl Worker {
                             }
                             _ => {}
                         }
-                        Answer::Action(op)
+                        if left.is_empty() { Answer::Action(op) } else { Answer::Bulk { op, conversations: many - left.len(), left } }
                     }
+                    None if !left.is_empty() => return Err(came_meanwhile()),
                     None => Answer::NoChange,
                 }
             }
@@ -2642,8 +2671,8 @@ impl Worker {
                 self.retry_unreadable(id, account)?;
                 return Ok(());
             }
-            Command::Snooze { key, until_ms } => {
-                self.snooze(id, key, until_ms)?;
+            Command::Snooze { key, until_ms, seen } => {
+                self.snooze(id, key, until_ms, seen)?;
                 return Ok(());
             }
             Command::Unsnooze(key) => self.unsnooze(&key)?,
@@ -2906,13 +2935,20 @@ impl Worker {
                 scope,
                 revision,
                 action,
+                seen,
             } => {
                 self.space_ok()?;
                 self.require_mail_writes(&key.account)?;
-                if revision != self.store.version()? {
+                if !self.store.came_since(&seen)?.is_empty() {
+                    return Err(came_meanwhile());
+                }
+                if !all_seen(&seen, std::slice::from_ref(&key)) && revision != self.store.version()? {
                     return Err(Fault::Stale);
                 }
-                let ids = self.store.action_targets(&scope, &action, &key.account, &key.id)?;
+                let Some(ids) = self.store.targets_seen(&scope, &action, &key.account, &key.id, &seen)? else {
+                    self.reply(id, Ok(Answer::NoChange));
+                    return Ok(());
+                };
                 let unopened = if matches!(action, MailAction::Archive | MailAction::Trash) {
                     self.store.unopened_unread_target(&key.account, &key.id).ok().flatten()
                 } else {
@@ -3098,14 +3134,21 @@ impl Worker {
                 Answer::ActionSummary(ActionSummary { done, changed_elsewhere, refused, gone, pending, conversations: ConversationCounts { done: c.0, changed_elsewhere: c.1, refused: c.2, gone: c.3, pending: c.4 } })
             }
             bulk @ (Command::SubmitMailAll { .. } | Command::SubmitMailKeys { .. }) => {
-                let (scope, revision, action, except, chosen) = match bulk {
-                    Command::SubmitMailAll { scope, revision, action, except } => (scope, revision, action, except, None),
-                    Command::SubmitMailKeys { scope, revision, action, keys } => (scope, revision, action, vec![], Some(keys)),
+                let (scope, revision, action, except, mut chosen, seen) = match bulk {
+                    Command::SubmitMailAll { scope, revision, action, except } => (scope, revision, action, except, None, vec![]),
+                    Command::SubmitMailKeys { scope, revision, action, keys, seen } => (scope, revision, action, vec![], Some(keys), seen),
                     _ => return Err(Fault::Invalid),
                 };
                 self.space_ok()?;
-                if revision != self.store.version()? {
+                if !chosen.as_ref().is_some_and(|keys| all_seen(&seen, keys)) && revision != self.store.version()? {
                     return Err(Fault::Stale);
+                }
+                let left = self.store.came_since(&seen)?;
+                if let Some(keys) = chosen.as_mut().filter(|_| !left.is_empty()) {
+                    keys.retain(|k| !left.contains(k));
+                    if keys.is_empty() {
+                        return Err(came_meanwhile());
+                    }
                 }
                 let t_bulk = Instant::now();
                 let now = jiff::Timestamp::now().as_millisecond();
@@ -3142,7 +3185,7 @@ impl Worker {
                 for a in accounts {
                     let got = match &chosen {
                         None => self.store.action_targets_all(&scope, &action, &a),
-                        Some(ks) => ks.iter().filter(|k| k.account == a).map(|k| self.store.action_targets(&scope, &action, &a, &k.id).map(|ids| (k.id.clone(), ids))).filter(|r| r.as_ref().map_or(true, |(_, ids)| !ids.is_empty())).collect::<inbox_store::Result<Vec<_>>>(),
+                        Some(ks) => ks.iter().filter(|k| k.account == a).map(|k| self.store.targets_seen(&scope, &action, &a, &k.id, &seen).map(|ids| (k.id.clone(), ids.unwrap_or_default()))).filter(|r| r.as_ref().map_or(true, |(_, ids)| !ids.is_empty())).collect::<inbox_store::Result<Vec<_>>>(),
                     };
                     let timing = self.fixture && inbox_source::lab_var_os!("INBOX_TEST_TIMING").is_some();
                     if timing {
@@ -3200,13 +3243,18 @@ impl Worker {
                     self.schedule_mail(&a)?;
                 }
                 let Some(lead) = lead else {
+                    // (The others were so already: what there is to say is that these stay. Not of the first half of
+                    // a move on labels: the second one takes the others out, and says it.)
+                    if !left.is_empty() && !matches!(action, MailAction::Label { apply: true, .. }) {
+                        return Err(came_meanwhile());
+                    }
                     self.reply(id, Ok(Answer::NoChange));
                     return Ok(());
                 };
                 {
                     let accounts: Vec<String> = keys.iter().map(|k| k.account.clone()).collect::<BTreeSet<_>>().into_iter().collect();
                     self.changed(accounts, keys, true, true, true, false)?;
-                    Answer::Bulk { op: lead, conversations }
+                    Answer::Bulk { op: lead, conversations, left }
                 }
             }
             Command::UndoMail(op) if op >= inbox_store::pins::PIN_OP_BASE => {

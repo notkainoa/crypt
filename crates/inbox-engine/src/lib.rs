@@ -647,6 +647,7 @@ mod adaptive_tests {
                     scope: "@inboxes".into(),
                     revision: rev,
                     action: MailAction::Archive,
+                    seen: vec![],
                 },
             );
             assert!(matches!(ans, Answer::Action(_)));

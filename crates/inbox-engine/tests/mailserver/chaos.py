@@ -23,9 +23,12 @@ Commands (every answer has "ok"):
   {"do":"others", "user":u, "n":n}  n random changes, as another device makes them
   {"do":"deliver", "user":u, "n":n} n new messages in INBOX
   {"do":"put", "user":u, "in":folder, "raw":text}  this very message, by another device
-                                    ("{now}" in it: the date of this moment)
+                                    ("{now}" in it: the date of this moment; "ago": it came
+                                    so many seconds earlier)
   {"do":"take", "user":u, "in":folder, "mid":id}  the message with this Message-ID goes from there,
                                     by another device (none there: nothing)
+  {"do":"read", "user":u, "in":folder, "mid":id}  the message with this Message-ID is read there,
+                                    by another device
   {"do":"mark", "user":u, "in":folder, "seen":bool}  the newest message there, by another device
   {"do":"silent", "user":u, "in":folder}  the read mark of the newest message there turns, and
                                     nothing says that it changed
@@ -336,7 +339,7 @@ class Driver:
                 self._new("INBOX", user, bool(c.get("seen")))
         elif what == "put":
             raw = c["raw"].replace("{now}", formatdate())
-            store.add_message(user, c["in"], raw.encode(), flags=[], ts=int(time.time()))
+            store.add_message(user, c["in"], raw.encode(), flags=[], ts=int(time.time()) - c.get("ago", 0))
         elif what == "take":
             for m in list(store.ensure_user(user).get_folder(c["in"]).messages):
                 if m.message_id(user).strip("<>") == c["mid"]:
@@ -354,6 +357,10 @@ class Driver:
                 assert was.encode() in raw, was
                 raw = raw.replace(was.encode(), now.encode())
             store.add_message(user, "Sent", raw, ts=int(time.time()))
+        elif what == "read":
+            for m in list(store.ensure_user(user).get_folder(c["in"]).messages):
+                if m.message_id(user).strip("<>") == c["mid"]:
+                    store.flag_message(user, c["in"], m.uid, add=["\\Seen"])
         elif what == "mark":
             uid = store.ensure_user(user).get_folder(c["in"]).messages[-1].uid
             store.flag_message(user, c["in"], uid, **({"add": ["\\Seen"]} if c.get("seen") else {"remove": ["\\Seen"]}))

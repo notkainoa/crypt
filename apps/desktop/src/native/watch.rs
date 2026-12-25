@@ -138,6 +138,8 @@ pub struct Watch {
     seen: HashMap<Key, PageRow>,
     /// Notifications posted and still shown, by conversation.
     posted: HashMap<Key, String>,
+    /// The date of the mail each of those shows: what the person saw, when they press a button on it.
+    shows: HashMap<Key, i64>,
     /// Newest message ID already notified per conversation (prevents double notifications).
     notified_messages: HashMap<Key, String>,
 }
@@ -618,6 +620,7 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
         let w = &mut s.native.watch;
         let gone: Vec<Key> = w.posted.keys().filter(|k| !page.get(*k).is_some_and(|row| row.unread)).cloned().collect();
         let ids: Vec<String> = gone.iter().filter_map(|k| w.posted.remove(k)).collect();
+        w.shows.retain(|k, _| !gone.contains(k));
         #[cfg(target_os = "macos")]
         mac_notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
         #[cfg(target_os = "linux")]
@@ -820,13 +823,13 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
             n
         };
 
-        posts.push((key, a.message, a.arrived_ms, id, n));
+        posts.push((key, a.message, a.arrived_ms, id, n, a.date_ms));
     }
     // Newest first; past a few, one summary says how many more.
-    posts.sort_by_key(|(_, _, at, _, _)| std::cmp::Reverse(*at));
+    posts.sort_by_key(|(_, _, at, ..)| std::cmp::Reverse(*at));
     let more = posts.len().saturating_sub(AT_ONCE);
     posts.truncate(AT_ONCE);
-    let mut out: Vec<(Option<(Key, String)>, String, Notice)> = posts.into_iter().map(|(k, msg, _, id, n)| (Some((k, msg)), id, n)).collect();
+    let mut out: Vec<(Option<(Key, String, i64)>, String, Notice)> = posts.into_iter().map(|(k, msg, _, id, n, date)| (Some((k, msg, date)), id, n)).collect();
     if more > 0 {
         let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
         out.push((None, SUMMARY.to_owned(), summary_notice(SUMMARY, "Aplos Mail", words)));
@@ -838,8 +841,9 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
             eprintln!("inbox: notification {id} {}", if posted { "posted" } else { "not posted (no notifications here)" });
         }
         // The summary stays until the person dismisses it; a conversation's goes once it's read.
-        if posted && let Some((key, msg)) = target {
+        if posted && let Some((key, msg, date)) = target {
             w.posted.insert(key.clone(), id);
+            w.shows.insert(key.clone(), date);
             if !msg.is_empty() {
                 if w.notified_messages.len() >= NOTIFIED_CAP {
                     w.notified_messages.clear();
@@ -872,6 +876,14 @@ pub(super) fn banner_body(subject: &str, preview: &str) -> String {
 }
 
 fn apply_click_outcome(s: &mut App, outcome: ClickOutcome, bring_to_front: fn(), tx: &mut Tx) {
+    if let ClickOutcome::Archive(key) | ClickOutcome::MarkRead(key) | ClickOutcome::CopyCode { key, .. } = &outcome {
+        s.mail.saw_notification(s.native.watch.shows.get(key).map(|date| (key.clone(), *date)));
+    }
+    do_click(s, outcome, bring_to_front, tx);
+    s.mail.saw_notification(None);
+}
+
+fn do_click(s: &mut App, outcome: ClickOutcome, bring_to_front: fn(), tx: &mut Tx) {
     match outcome {
         ClickOutcome::OpenInboxes => {
             s.native.show();

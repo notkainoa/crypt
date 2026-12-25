@@ -449,7 +449,7 @@ fn specific_toast_parts<S: Host>(
         body = body.child(text("Sign-in link").key("signin-toast-link").font(ty::CONTROL).color(i.muted).a11y_hidden());
     }
 
-    let action = if let Some(ev) = copy_event(found) {
+    let action = if let Some(ev) = found.sign.code.clone().map(|c| Event::Glance(Act::CopyNotice(found.key.clone(), c, found.date_ms))) {
         toast_action::<S>(
             k,
             "signin-toast-copy",
@@ -658,7 +658,7 @@ pub(crate) mod tests {
         let dir = inbox_api::DirectoryPage {
             repairing: false,
             network: inbox_api::NetworkPath::default(),
-            download_anyway: false,
+            download_anyway: false, leaves_replies: true,
             disk_full: false,
             damaged: false,
             repaired: None,

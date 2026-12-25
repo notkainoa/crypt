@@ -382,6 +382,8 @@ pub struct Dir {
     /// Older mail downloads on a metered or Low Data Mode path anyway, this session
     /// (Command::DownloadAnyway).
     pub download_anyway: bool,
+    /// The service leaves alone what got mail since the person looked (DirectoryPage.leaves_replies).
+    pub leaves_replies: bool,
     /// This Mac's own network path, as the engine was told it (DirectoryPage.network): Offline
     /// only when the system says the network is gone, Unknown with no monitor.
     pub network: inbox_api::NetworkPath,
@@ -488,7 +490,7 @@ impl Dir {
             Some(_) => RepairSay::Quiet,
         };
         // Every field by name, so a new one can't be left out of what counts as news.
-        let DirectoryPage { repairing, network, download_anyway, disk_full, damaged, repaired: _, failed_sign_in, revision: _, accounts, boxes, unified, inbox, provider_inbox, needs_you, provider_starred, starred } = &page;
+        let DirectoryPage { repairing, network, download_anyway, leaves_replies, disk_full, damaged, repaired: _, failed_sign_in, revision: _, accounts, boxes, unified, inbox, provider_inbox, needs_you, provider_starred, starred } = &page;
         let news = !self.ready
             || self.unreadable
             || self.repair != repair
@@ -497,9 +499,9 @@ impl Dir {
             || self.unified != *unified
             || self.needs_you != *needs_you
             || (&self.inbox, &self.starred, &self.provider_inbox, &self.provider_starred) != (inbox, starred, provider_inbox, provider_starred)
-            || (&self.disk_full, &self.damaged, &self.download_anyway, &self.network, &self.repairing) != (disk_full, damaged, download_anyway, network, repairing)
+            || (&self.disk_full, &self.damaged, &self.download_anyway, &self.leaves_replies, &self.network, &self.repairing) != (disk_full, damaged, download_anyway, leaves_replies, network, repairing)
             || self.failed_sign_in != *failed_sign_in;
-        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_offline: self.scene_offline, scene_one: self.scene_one, repair };
+        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_offline: self.scene_offline, scene_one: self.scene_one, repair };
         self.progress.retain(|(a, _)| self.accounts.iter().any(|x| x.info.id == *a));
         crate::parts::mark::set_marks(&self.accounts);
         let now = inbox_core::time::since_epoch().as_millis() as i64;
@@ -902,6 +904,7 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::ServerRefused => "The server refused. Try again in a moment.",
         Fault::Provider(p) if p.reason == "noSecretService" => p.sentence(),
         // The mailbox's own reasons (inbox-store's `Fault::from`), each after what didn't happen.
+        Fault::Provider(p) if p.reason == "cameMeanwhile" => "New mail has just come in, so it stays.",
         Fault::Provider(p) if p.reason == "changedSince" => "It was changed again since.",
         Fault::Provider(p) if p.reason == "undoTooLate" => "It's too late for that, or already undone.",
         Fault::Provider(p) if p.reason == "noTrashFolder" => "This account has no Trash folder.",
@@ -966,7 +969,7 @@ mod tests {
     #[test]
     fn the_same_directory_again_is_no_news() {
         let page = || DirectoryPage {
-            repairing: false, network: inbox_api::NetworkPath::Unknown, download_anyway: false, disk_full: false, damaged: false,
+            repairing: false, network: inbox_api::NetworkPath::Unknown, download_anyway: false, leaves_replies: true, disk_full: false, damaged: false,
             repaired: None, failed_sign_in: None, revision: 1, accounts: vec![], boxes: vec![], unified: vec![],
             inbox: inbox_api::Count { total: 3, unread: 1 }, provider_inbox: None, needs_you: Default::default(), provider_starred: None, starred: Default::default(),
         };

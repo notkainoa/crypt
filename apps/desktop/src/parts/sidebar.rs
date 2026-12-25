@@ -2314,7 +2314,7 @@ pub(crate) mod tests {
         inbox_api::DirectoryPage {
             repairing: false,
             network: inbox_api::NetworkPath::default(),
-            download_anyway: false,
+            download_anyway: false, leaves_replies: true,
             disk_full: false,
             damaged: false,
             repaired: None,

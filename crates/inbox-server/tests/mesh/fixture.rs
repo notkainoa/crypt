@@ -840,6 +840,7 @@ impl Server {
                     scope: "@inboxes".into(),
                     revision: d.revision,
                     action: action.clone(),
+                    seen: vec![],
                 })
                 .await
             {

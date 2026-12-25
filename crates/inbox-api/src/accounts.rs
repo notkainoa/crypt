@@ -473,6 +473,10 @@ pub struct DirectoryPage {
     /// fetch-ahead go on a metered or Low Data Mode path, and `Inventory.paused` stays None.
     /// Offer to stop it ("Stop downloading on this connection").
     pub download_anyway: bool,
+    /// This service leaves alone what got mail since the person looked (`Shown`). One from before it could
+    /// doesn't say, and takes no notice of `seen`: nothing is to be tried on it for longer than it was then.
+    #[serde(default)]
+    pub leaves_replies: bool,
     /// A write failed because the disk is full: mail already here still reads; syncing and
     /// changes wait until space is freed (then the next round clears this).
     pub disk_full: bool,

@@ -1243,6 +1243,23 @@ pub fn delete_label_question(name: &str, impact: Option<(usize, usize, usize)>) 
 
 /// Asked to mark done or delete a conversation as new mail came in it, not on screen yet.
 pub const CAME_MEANWHILE: &str = "New mail has just come in this one, so it stays";
+/// The same of one that isn't on the screen any more: which.
+pub fn came_in(subject: &str) -> String {
+    fill("New mail has just come in \u{201c}{subject}\u{201d}, so it stays", &[("subject", &self::subject(subject))])
+}
+/// The same of several, when it came in every one of them.
+pub const CAME_IN_ALL: &str = "New mail has just come in these, so they stay";
+
+/// What was said of `all` conversations ("Marked done: 3"), when mail came to some meanwhile: "Marked done:
+/// 2 of 3 · 1 has new mail, so it stays".
+pub fn some_came(said: &str, all: usize, done: usize) -> String {
+    let (n, of) = (crate::mail::dir::grouped(all), fill("{done} of {all}", &[("done", &crate::mail::dir::grouped(done)), ("all", &crate::mail::dir::grouped(all))]));
+    // (Some notices write it without its comma.)
+    let counted = [format!(": {n}"), format!(": {all}"), format!(" {n}"), format!(" {all}")].into_iter().find(|c| said.contains(c.as_str())).map_or_else(|| said.to_owned(), |c| said.replacen(&c, &format!("{}{of}", c.trim_end_matches(|x: char| x.is_ascii_digit() || x == ',')), 1));
+    let came = plural_grouped(all - done, "{n} has new mail, so it stays", "{n} have new mail, so they stay");
+    // (After "Kept: “Tickets”." it's a sentence of its own.)
+    if counted.ends_with('.') { format!("{counted} {came}.") } else { format!("{counted} · {came}") }
+}
 
 /// The question before many of a sender's mails go to Trash at once, and what of theirs stays.
 pub fn delete_sender_question(name: &str, count: usize, left: &[String]) -> (String, String) {
