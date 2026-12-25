@@ -24,8 +24,8 @@ const KEPT: usize = 64 << 20;
 #[cfg(target_arch = "wasm32")]
 const KEPT: usize = 48;
 /// What is on the page may take more than `KEPT`, and a mail can have hundreds of large pictures. Past
-/// this many bytes the others are kept no larger than `SOFT` pixels a side asks for, and animations as
-/// their first picture: softer, and never missing.
+/// this many bytes every other one is a still that fits into `SOFT` pixels a side (1.4 MB at most), until
+/// there is room again.
 const PAGE: usize = 512 << 20;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const SOFT: u32 = 512;
@@ -150,13 +150,15 @@ impl Pictures {
 
     /// Whether one landed since this was last asked. (Asked between frames, never in one.)
     pub fn landed(&mut self) -> bool {
-        let rev = self.revision();
+        self.settle();
         if self.left == Some(true) {
             self.left = None;
             self.clear_away();
             self.count();
+            // Room again for what is soft on this page: another frame asks for it.
+            self.rev += usize::from(self.held <= PAGE / 2 && self.entries.values().any(|e| e.shown.as_ref().is_some_and(|s| s.soft)));
         }
-        std::mem::replace(&mut self.told, rev) != rev
+        std::mem::replace(&mut self.told, self.rev) != self.rev
     }
 
     /// The picture `name`, large enough to fill `room` (points; 0 for a side that follows from
@@ -169,8 +171,9 @@ impl Pictures {
         let desk = self.desk.as_mut()?;
         let entry = self.entries.entry(name.clone()).or_default();
         entry.seen = turn;
-        // (A soft one is asked for again only once there is room: then it's sharp, and counts in full.)
-        if !entry.shown.as_ref().is_some_and(|s| s.covers(room) || s.soft && self.held > PAGE / 2) {
+        // (A soft one is asked for again only once there is room, and then whatever its size: it may be the
+        // first picture of an animation.)
+        if !entry.shown.as_ref().is_some_and(|s| if s.soft { self.held > PAGE / 2 } else { s.covers(room) }) {
             match entry.asked {
                 Some(id) => desk.touch(id, room, turn),
                 None => {
@@ -202,7 +205,12 @@ impl Pictures {
             {
                 // The larger copy can't be had (its file is gone): the one here stays, and isn't
                 // asked for again.
-                old.kept = old.natural;
+                (old.kept, old.soft) = (old.natural, false);
+            } else if new.soft
+                && let Some(old) = entry.shown.as_mut().filter(|old| old.kept[0] >= new.kept[0])
+            {
+                // No room for a larger copy: the one here is no worse, and stays until there is.
+                old.soft = true;
             } else {
                 entry.shown = Some(new);
             }
@@ -319,11 +327,10 @@ mod desk {
 #[cfg(not(target_arch = "wasm32"))]
 mod desk {
     use std::cmp::Reverse;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
     use super::shrink::{self, Shrunk};
-    use super::{Job, Name, PAGE, SOFT, Shown, away};
+    use super::{Job, Name, PAGE, Shown, away};
 
     /// How many decode at once: each holds its photo whole meanwhile.
     const AT_ONCE: usize = 2;
@@ -337,8 +344,6 @@ mod desk {
         images: rune::ImageCache,
         wake: rune::Waker,
         threads: usize,
-        /// What the window keeps, and what was decoded since it counted.
-        held: AtomicUsize,
         state: Mutex<State>,
     }
 
@@ -347,6 +352,8 @@ mod desk {
         waiting: Vec<Job>,
         working: usize,
         done: Vec<(Name, u64, Shown)>,
+        /// What the window keeps, and what is `done`.
+        held: usize,
     }
 
     impl State {
@@ -362,7 +369,7 @@ mod desk {
             Desk::with_threads(images, wake, AT_ONCE)
         }
         fn with_threads(images: rune::ImageCache, wake: rune::Waker, threads: usize) -> Desk {
-            Desk(Arc::new(Shared { images, wake, threads, held: AtomicUsize::new(0), state: Mutex::default() }))
+            Desk(Arc::new(Shared { images, wake, threads, state: Mutex::default() }))
         }
         /// One that decodes only when told to (`work`).
         #[cfg(test)]
@@ -373,6 +380,10 @@ mod desk {
         #[cfg(test)]
         pub fn work(&self) -> bool {
             self.0.work()
+        }
+        #[cfg(test)]
+        pub fn held(&self) -> usize {
+            self.0.state().held
         }
         #[cfg(test)]
         pub fn waiting(&self) -> Vec<Name> {
@@ -394,7 +405,8 @@ mod desk {
             }
         }
         pub fn hold(&self, bytes: usize) {
-            self.0.held.store(bytes, Ordering::Relaxed);
+            let mut state = self.0.state();
+            state.held = bytes + state.done.iter().map(|(_, _, shown)| shown.cost).sum::<usize>();
         }
         /// Asks for the window's attention, as a picture that lands does.
         pub fn wake(&self) {
@@ -445,8 +457,10 @@ mod desk {
             // A file a sender made can trip a codec: that picture fails, the app goes on.
             let mut shown = crate::mail::shield::quietly("pictures", || self.decode(job)).unwrap_or_else(Shown::nothing);
             shown.cost += LEAST;
-            self.held.fetch_add(shown.cost, Ordering::Relaxed);
-            self.state().done.push((name, id, shown));
+            let mut state = self.state();
+            state.held += shown.cost;
+            state.done.push((name, id, shown));
+            drop(state);
             (self.wake)();
             true
         }
@@ -454,16 +468,15 @@ mod desk {
         fn decode(&self, job: Job) -> Shown {
             let bytes = match (job.bytes, &job.name) {
                 (Some(bytes), _) => bytes,
-                // (A file being written to may have grown since it was looked at.)
-                (None, Name::File(path)) => match std::fs::metadata(path).ok().filter(|m| m.len() <= crate::mail::files::THUMB_MAX).and_then(|_| std::fs::read(path).ok()) {
+                (None, Name::File(path)) => match read(path) {
                     Some(bytes) => bytes,
                     None => return Shown::nothing(),
                 },
                 (None, Name::Inline(_)) => return Shown::nothing(),
             };
-            let soft = self.held.load(Ordering::Relaxed) > PAGE;
-            let room = if soft { job.room.map(|n| n.min(SOFT)) } else { job.room };
-            match shrink::shrink(&bytes, room, soft) {
+            // (Two at once can each find the last room there is: past it by one picture.)
+            let soft = self.state().held > PAGE;
+            match shrink::shrink(&bytes, job.room, soft) {
                 Shrunk::Small { natural, size: [w, h], rgba } => {
                     drop(bytes);
                     let image = self.images.rgba(w, h, rgba);
@@ -472,23 +485,24 @@ mod desk {
                 }
                 // An animation, or a kind left to Rune: decoded by it, and kept whole as ever.
                 Shrunk::Whole => {
-                    let length = bytes.len();
-                    let image = match &job.name {
-                        Name::File(path) => {
-                            drop(bytes);
-                            self.images.file(path, crate::mail::files::PHOTO_PT, 2.0)
-                        }
-                        Name::Inline(_) => self.images.load(bytes),
-                    };
+                    let frames = shrink::frames(&bytes);
+                    let image = self.images.load(bytes);
                     let Ok(size) = image.wait() else { return Shown::nothing() };
-                    // How many frames it has isn't said: guessed from its length, up to the most
-                    // Rune gives an animation.
-                    let cost = levels(size).saturating_add(length.saturating_mul(24)).min(256 << 20);
+                    // Rune keeps every frame at the size of the whole picture, up to this much.
+                    let cost = levels(size).saturating_mul(frames).min(256 << 20);
                     Shown { image: Some(image), natural: size, kept: size, cost, soft: false }
                 }
                 Shrunk::Broken => Shown::nothing(),
             }
         }
+    }
+
+    /// A file, unless it's larger than is shown (one being written to may have grown).
+    fn read(path: &std::path::Path) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let (most, mut bytes) = (crate::mail::files::THUMB_MAX, Vec::new());
+        std::fs::File::open(path).ok()?.take(most + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= most).then_some(bytes)
     }
 
     /// The bytes Rune holds for a picture: its pixels and its halvings.
@@ -506,7 +520,7 @@ mod shrink {
 
     use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
-    use super::drawn;
+    use super::{SOFT, drawn};
 
     pub enum Shrunk {
         /// Straight-alpha RGBA at `size`, of a picture of `natural` size.
@@ -516,12 +530,15 @@ mod shrink {
         Broken,
     }
 
-    /// `still`: an animation too, as its first picture.
-    pub fn shrink(bytes: &[u8], room: [u32; 2], still: bool) -> Shrunk {
-        let still = still || match image::guess_format(bytes) {
+    /// `soft`: no larger than `SOFT` a side, and an animation as its first picture.
+    pub fn shrink(bytes: &[u8], room: [u32; 2], soft: bool) -> Shrunk {
+        let still = soft || match image::guess_format(bytes) {
             Ok(ImageFormat::Jpeg | ImageFormat::Bmp) => true,
             Ok(ImageFormat::Png) => !png_moves(bytes, limits()),
             Ok(ImageFormat::WebP) => !image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.has_animation()),
+            Ok(ImageFormat::Gif) => false,
+            // An icon with a PNG in it, whose colour profile Rune would unpack without a limit.
+            _ if bytes.windows(4).any(|w| w == b"iCCP") => return Shrunk::Broken,
             _ => false,
         };
         if !still {
@@ -532,7 +549,10 @@ mod shrink {
         if natural.contains(&0) {
             return Shrunk::Broken;
         }
-        let times = halvings(natural, room);
+        let mut times = halvings(natural, room);
+        while soft && natural.iter().any(|n| n >> times > SOFT) {
+            times += 1;
+        }
         // A photo is halved from its three channels: a fourth would cost another copy of it.
         let (mut pixels, mut channels) = match picture {
             DynamicImage::ImageRgb8(rgb) if times > 0 => (rgb.into_raw(), 3),
@@ -557,6 +577,18 @@ mod shrink {
         limits.max_image_height = Some(8192);
         limits.max_alloc = Some(256 * 1024 * 1024);
         limits
+    }
+
+    /// How many frames a picture has, or a few more: by the mark each one begins with, which can also be
+    /// there by chance. (In a GIF it follows the 0 that ends whatever was before, but for the first.)
+    pub fn frames(bytes: &[u8]) -> usize {
+        let marks = |mark: &[u8]| bytes.windows(mark.len()).filter(|w| *w == mark).count();
+        match image::guess_format(bytes) {
+            Ok(ImageFormat::Gif) => 1 + marks(b"\0,"),
+            Ok(ImageFormat::WebP) => marks(b"ANMF").max(1),
+            Ok(ImageFormat::Png) => marks(b"fcTL").max(1),
+            _ => 1,
+        }
     }
 
     /// Whether a PNG is an animation, for Rune to play. Its colour profile is unpacked as it is opened, and
@@ -710,7 +742,7 @@ mod tests {
 
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
-    use super::shrink::{LIGHT, Shrunk, halve, halvings, limits, png_moves, shrink, straighten};
+    use super::shrink::{LIGHT, Shrunk, frames, halve, halvings, limits, png_moves, shrink, straighten};
     use super::*;
 
     fn encoded(picture: DynamicImage, as_a: ImageFormat) -> Vec<u8> {
@@ -1106,7 +1138,7 @@ mod tests {
         inline(&mut p, 1, &large, [1900.0, 1400.0]);
         work(&p);
         p.landed();
-        let soft = Some(([1000, 750], [2000.0, 1500.0]));
+        let soft = Some(([500, 375], [2000.0, 1500.0]));
         assert_eq!(inline(&mut p, 1, &large, [1900.0, 1400.0]), soft, "smaller, and it says its own size");
         assert!(!work(&p), "and isn't decoded over and over");
         // The large one stays as it is.
@@ -1120,15 +1152,134 @@ mod tests {
         assert_eq!(inline(&mut p, 1, &large, [1900.0, 1400.0]), sharp);
     }
 
-    #[test]
-    fn past_the_limit_an_animation_is_its_first_picture() {
+    /// An animation with frames of these sizes, the first the whole picture.
+    fn gif(frames: &[(u32, u32)]) -> Vec<u8> {
         let mut gif = Vec::new();
         {
             let mut to = image::codecs::gif::GifEncoder::new(&mut gif);
-            for shade in [0, 250] {
-                to.encode_frame(image::Frame::new(RgbaImage::from_pixel(300, 200, Rgba([shade, 0, 0, 255])))).unwrap();
+            for (n, (w, h)) in frames.iter().enumerate() {
+                to.encode_frame(image::Frame::new(RgbaImage::from_pixel(*w, *h, Rgba([if n == 0 { 0 } else { 250 }, 0, 0, 255])))).unwrap();
             }
         }
+        gif
+    }
+
+    /// Something else on the page that takes more than a page may.
+    fn too_much(p: &mut Pictures) {
+        let seen = p.turn;
+        p.entries.insert(Name::Inline("rest".to_owned()), Entry { shown: Some(Shown { cost: PAGE + 1, ..Shown::nothing() }), seen, ..Entry::default() });
+        p.count();
+    }
+
+    #[test]
+    fn an_animation_plays_once_there_is_room() {
+        let gif = gif(&[(300, 200), (300, 200)]);
+        let mut p = by_hand();
+        too_much(&mut p);
+        // The next page's first frame asks for its animation, decoded before the old page is let go.
+        p.leave_page();
+        p.set_scale(1.0);
+        assert!(inline(&mut p, 1, &gif, [300.0, 200.0]).is_none());
+        assert!(work(&p));
+        assert!(p.landed());
+        assert!(p.held < PAGE / 2, "the old page is gone: there is room");
+        assert!(inline(&mut p, 1, &gif, [300.0, 200.0]).is_some());
+        assert!(work(&p), "asked for again, to be played");
+        assert!(p.landed());
+        inline(&mut p, 1, &gif, [300.0, 200.0]);
+        assert!(!work(&p), "and that was all");
+        assert!(!p.entries[&Name::Inline("1".to_owned())].shown.as_ref().unwrap().soft);
+    }
+
+    /// The page is drawn again for its soft pictures when there is room, though nothing else lands.
+    #[test]
+    fn room_for_soft_pictures_draws_the_page_again() {
+        let mut p = by_hand();
+        too_much(&mut p);
+        let large = encoded(photo(2000, 1500), ImageFormat::Jpeg);
+        inline(&mut p, 1, &large, [1900.0, 1400.0]);
+        assert!(work(&p) && p.landed());
+        p.leave_page();
+        assert!(p.landed(), "the page is left");
+        p.set_scale(1.0);
+        assert_eq!(inline(&mut p, 1, &large, [1900.0, 1400.0]).unwrap().0, [500, 375]);
+        assert!(!work(&p), "no room yet as this frame is drawn");
+        assert!(p.landed(), "there is room now");
+        assert!(!p.landed(), "once");
+        inline(&mut p, 1, &large, [1900.0, 1400.0]);
+        assert!(work(&p) && p.landed());
+        assert_eq!(inline(&mut p, 1, &large, [1900.0, 1400.0]).unwrap().0, [2000, 1500]);
+    }
+
+    #[test]
+    fn an_animation_counts_every_frame_whole() {
+        let held = |frames: usize| frames * 1000 * 1000 * 16 / 3;
+        let mut sizes = vec![(1, 1); 41];
+        sizes[0] = (1000, 1000);
+        let mut p = by_hand();
+        inline(&mut p, 0, &gif(&sizes), [100.0, 100.0]);
+        assert!(work(&p) && p.landed());
+        assert!(p.cost() >= held(41) && p.cost() < held(44), "{} MB", p.cost() >> 20);
+        // A still says so.
+        assert_eq!(frames(&encoded(photo(300, 200), ImageFormat::Png)), 1);
+        assert_eq!(frames(&encoded(photo(300, 200), ImageFormat::WebP)), 1);
+    }
+
+    #[test]
+    fn a_larger_place_never_gets_a_smaller_copy() {
+        let bytes = encoded(photo(2100, 1575), ImageFormat::Jpeg);
+        let mut p = by_hand();
+        inline(&mut p, 0, &bytes, [900.0, 0.0]);
+        assert!(work(&p) && p.landed());
+        too_much(&mut p);
+        // The window is made wider.
+        for _ in 0..2 {
+            assert_eq!(inline(&mut p, 0, &bytes, [1200.0, 0.0]).unwrap().0, [1050, 787]);
+            work(&p);
+            p.landed();
+        }
+        // Room again.
+        p.entries.remove(&Name::Inline("rest".to_owned()));
+        p.count();
+        inline(&mut p, 0, &bytes, [1200.0, 0.0]);
+        assert!(work(&p) && p.landed());
+        assert_eq!(inline(&mut p, 0, &bytes, [1200.0, 0.0]).unwrap().0, [2100, 1575]);
+    }
+
+    #[test]
+    fn past_the_limit_every_shape_fits_into_the_same_square() {
+        for (w, h) in [(8192, 1024), (1023, 8192), (2048, 2048), (8191, 3), (600, 500), (90, 60)] {
+            let Shrunk::Small { natural, size, .. } = shrink(&encoded(photo(w, h), ImageFormat::Png), [600, 600], true) else { panic!("a still") };
+            assert_eq!(natural, [w, h]);
+            assert!(size.iter().all(|n| *n <= SOFT) && (size[0].max(size[1]) > SOFT / 2 || size == natural), "{natural:?}: {size:?}");
+        }
+    }
+
+    /// One picture lands between the window taking what is done and saying what it keeps.
+    #[test]
+    fn a_picture_that_lands_while_the_window_counts_is_counted() {
+        let mut p = by_hand();
+        for n in 0..2 {
+            inline(&mut p, n, &encoded(photo(300, 200), ImageFormat::Png), [300.0, 200.0]);
+        }
+        work(&p);
+        let desk = p.desk.as_mut().unwrap();
+        let taken: usize = desk.done().iter().map(|(_, _, shown)| shown.cost).sum();
+        desk.work();
+        desk.hold(taken);
+        assert_eq!(desk.held(), 2 * taken);
+    }
+
+    #[test]
+    fn an_icon_with_a_colour_profile_isnt_left_to_rune() {
+        let icon = |png: Vec<u8>| [&b"icns"[..], &(png.len() as u32 + 16).to_be_bytes(), b"icp4", &(png.len() as u32 + 8).to_be_bytes(), &png].concat();
+        assert!(matches!(shrink(&icon(png_with(&[(b"iCCP", profile(9))])), [10, 10], false), Shrunk::Broken));
+        assert!(matches!(shrink(&icon(png_with(&[])), [10, 10], false), Shrunk::Whole));
+    }
+
+    #[test]
+    fn past_the_limit_an_animation_is_its_first_picture() {
+        let gif = gif(&[(300, 200), (300, 200)]);
         let Shrunk::Small { natural, rgba, .. } = shrink(&gif, [20, 20], true) else { panic!("a still") };
         assert_eq!((natural, rgba[0]), ([300, 200], 0));
     }
@@ -1195,7 +1346,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("grown.png");
         std::fs::write(&path, encoded(photo(60, 40), ImageFormat::Png)).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().set_len(crate::mail::files::THUMB_MAX + 1).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(crate::mail::files::THUMB_MAX + 1).unwrap();
         let mut p = by_hand();
         p.ask(Name::File(path.clone()), None, [30.0, 20.0]);
         assert!(work(&p) && p.landed());
