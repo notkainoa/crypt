@@ -41,6 +41,11 @@ impl Worker {
             self.reply(id, Ok(Answer::Written(no_words(WriteProblem::AccountOff))));
             return Ok(());
         }
+        // Its own default may cost: only one the person picked is asked.
+        let Some(model) = self.open_writes_with() else {
+            self.reply(id, Ok(Answer::Written(no_words(WriteProblem::NoModel))));
+            return Ok(());
+        };
         if !self.ensure_client() {
             self.reply(id, Ok(Answer::Written(no_words(WriteProblem::Away))));
             return Ok(());
@@ -99,7 +104,7 @@ impl Worker {
         let mine = self.open.generation.load(Ordering::SeqCst);
         let generation = self.open.generation.clone();
         self.jobs.spawn(async move {
-            let written = generate(&client, &text, &signature).await;
+            let written = generate(&client, &text, &signature, &model).await;
             // Connected or disconnected since it was asked: its answer is dropped.
             let written = if generation.load(Ordering::SeqCst) == mine {
                 written
@@ -115,11 +120,11 @@ impl Worker {
     }
 }
 
-/// What one writing call sends: the prompt, and OpenCode's own default model.
+/// What one writing call sends: the prompt, and the model chosen.
 #[derive(serde::Serialize)]
 struct Request<'a> {
     prompt: &'a str,
-    model: Option<()>,
+    model: opencode::ModelRef<'a>,
 }
 /// The words written.
 #[derive(serde::Deserialize)]
@@ -137,13 +142,21 @@ struct ServerError {
     reason: Option<String>,
     #[serde(default, rename = "retryAfterMs")]
     retry_after_ms: Option<i64>,
+    #[serde(default)]
+    message: String,
 }
 
 /// The words, or why there are none.
-pub(super) async fn generate(c: &opencode::Client, prompt: &str, signature: &str) -> Written {
+pub(super) async fn generate(c: &opencode::Client, prompt: &str, signature: &str, model: &str) -> Written {
+    let Some(model) = opencode::model_ref(model) else {
+        return no_words(WriteProblem::NoModel);
+    };
+    if !c.answers().await {
+        return no_words(WriteProblem::Away);
+    }
     let Ok(bytes) = serde_json::to_vec(&Request {
         prompt,
-        model: None,
+        model,
     }) else {
         return no_words(WriteProblem::Empty);
     };
@@ -190,6 +203,10 @@ pub(super) async fn generate(c: &opencode::Client, prompt: &str, signature: &str
         && let Ok(error) = serde_json::from_slice::<ServerError>(&body)
         && error.reason.as_deref() == Some("rate_limit")
     {
+        // Not a limit that ends: OpenCode's free models answer nobody but OpenCode itself.
+        if crate::ai::provider::free_only_inside_opencode(&error.message) {
+            return no_words(WriteProblem::FreeModel);
+        }
         return Written {
             text: String::new(),
             problem: Some(WriteProblem::Limit),

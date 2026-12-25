@@ -390,7 +390,28 @@ enum Done {
         generation: u64,
         /// The address and password were typed (another server), not this Mac's own.
         typed: bool,
-        result: std::result::Result<(opencode::Client, Vec<OpenCodeModel>), opencode::Failed>,
+        /// This computer's own OpenCode, looked at after the attempt.
+        here: Option<inbox_api::OpenCodeHere>,
+        result: std::result::Result<(opencode::Client, opencode::Offered), opencode::Failed>,
+    },
+    /// Short replies OpenCode wrote, or didn't, and what they took of the day's tokens.
+    RepliesSuggested {
+        id: u64,
+        reserved: u64,
+        model: String,
+        usage: crate::ai::provider::TokenUsage,
+        answer: Answer,
+    },
+    /// New mail OpenCode read, or didn't.
+    OpenCodeRead {
+        generation: u64,
+        asked: usize,
+        results: Vec<opencode::Read>,
+    },
+    /// Settings › OpenCode: whether this computer's own server answers.
+    OpenCodeLooked {
+        id: u64,
+        here: inbox_api::OpenCodeHere,
     },
     ImapSnoozeFolder {
         a: String,
@@ -1783,7 +1804,14 @@ impl Worker {
             Command::DisconnectOpenCode => {
                 return self.open_disconnect().map(|a| self.reply(id, Ok(a)));
             }
-            Command::OpenCodeStatus => Answer::OpenCode(self.open_status()),
+            Command::StartOpenCode => {
+                self.open_start(id);
+                return Ok(());
+            }
+            Command::OpenCodeStatus => {
+                self.open_look(id);
+                return Ok(());
+            }
             Command::SetOpenCodeModel { provider, id: model } => return self.open_model(&provider, &model).map(|a| self.reply(id, Ok(a))),
             Command::Know(k) => return self.know(id, k),
             Command::WriteDraft { account, conversation, message, to, draft, instruction, signature } => {
@@ -5042,7 +5070,10 @@ impl Worker {
                 });
                 self.reply(id, r)
             }
-            Done::OpenCodeConnected { id, generation, typed, result } => self.open_connected(id, generation, typed, result),
+            Done::OpenCodeConnected { id, generation, typed, here, result } => self.open_connected(id, generation, typed, here, result),
+            Done::RepliesSuggested { id, reserved, model, usage, answer } => self.replies_suggested(id, reserved, &model, usage, answer),
+            Done::OpenCodeRead { generation, asked, results } => self.open_read(generation, asked, results),
+            Done::OpenCodeLooked { id, here } => self.open_looked(id, here),
             Done::Asked { id, asked, reply } => self.finish_asked(id, asked, reply),
             Done::Interpreted { id, text, query } => self.reply(id, Ok(Answer::Know(inbox_api::know::KnowAnswer::Interpreted { text, query, read: true }))),
             Done::ImapSnoozeFolder { a, epoch, result } => {

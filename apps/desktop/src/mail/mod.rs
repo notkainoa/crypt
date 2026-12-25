@@ -820,8 +820,12 @@ pub enum Event {
     OpenCodeConnect,
     /// Stop sorting new mail with OpenCode, and drop the verdicts kept.
     OpenCodeDisconnect,
-    /// Sort new mail with this model, one the server offered.
-    OpenCodeModel { provider: String, id: String },
+    /// Start this Mac's own OpenCode (its own command does it), then connect.
+    OpenCodeStart,
+    /// Look again whether OpenCode is here, after installing it.
+    OpenCodeLook,
+    /// OpenCode's download page, in the browser.
+    OpenCodeGet,
     ResetAppearance,
     ResetPreset,
     SetTab(&'static str),
@@ -3035,10 +3039,12 @@ pub struct OpenCodeState {
     pub password: rune::TextEdit,
     /// A connect is on its way.
     pub busy: bool,
+    /// It starts OpenCode first.
+    pub starting: bool,
 }
 impl Default for OpenCodeState {
     fn default() -> Self {
-        Self { status: None, remote: false, address: rune::TextEdit::default(), password: rune::TextEdit::default(), busy: false }
+        Self { status: None, remote: false, address: rune::TextEdit::default(), password: rune::TextEdit::default(), busy: false, starting: false }
     }
 }
 
@@ -6186,6 +6192,8 @@ impl Mail {
     /// The engine's answer (asked as Settings opens, on every connect, and on model change).
     pub fn set_opencode(&mut self, status: inbox_api::OpenCode) {
         self.opencode.busy = false;
+        self.opencode.starting = false;
+        self.ai.sorting_went_off |= status.sorting_off;
         if status.on {
             // Connected: the typed address and password have done their work and go.
             self.opencode.remote = false;
@@ -13308,7 +13316,7 @@ impl Mail {
             }
             // Settings › OpenCode: the app asks the engine for these (App::send); the mail model
             // has nothing of its own to do.
-            Event::OpenCodeRemote | Event::OpenCodeConnect | Event::OpenCodeDisconnect | Event::OpenCodeModel { .. } => {}
+            Event::OpenCodeRemote | Event::OpenCodeConnect | Event::OpenCodeDisconnect | Event::OpenCodeStart | Event::OpenCodeLook | Event::OpenCodeGet => {}
             // Remind me if no reply: the app asks the engine (or keeps it with the message).
             Event::FollowUp(at) => {
                 self.set_overlay(Overlay::None);

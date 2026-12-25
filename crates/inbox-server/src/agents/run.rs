@@ -4,7 +4,6 @@
 //! so a retry never acts twice where the other end can tell (an Idempotency-Key header; OpenCode's
 //! prompt id), and is never tried again where it can't (a command that started).
 
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -12,7 +11,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use zeroize::Zeroizing;
 
 /// The longest a command may run.
 const MINUTE: Duration = Duration::from_secs(60);
@@ -379,8 +377,9 @@ fn https() -> Option<&'static reqwest::Client> {
 /// Sends the prompt to an OpenCode session on this Mac, making one first when asked to: the same
 /// key names the same session and the same prompt, so a retry adds nothing.
 async fn opencode(target: &OpenCodeTarget, text: &str, key: &str) -> Outcome {
-    // Read again on every run: a restarted OpenCode has a new address and password.
-    let Some((base, password)) = local() else {
+    // Asked again on every run: a restarted OpenCode has a new address and password, and one that
+    // ended has left its port to any other program.
+    let Some((base, password)) = inbox_engine::opencode_here().await else {
         return Outcome::NotDelivered("OpenCode isn't running on this Mac.".to_owned());
     };
     let Some(http) = http() else {
@@ -507,126 +506,4 @@ fn allowed(url: &str) -> bool {
         },
         _ => false,
     }
-}
-
-/// OpenCode's own service registration on this Mac: where it listens and the password it made.
-/// The installed version writes {"id","version","url","pid","password"} to
-/// $XDG_STATE_HOME/opencode/service.json (~/.local/state by default), and a named runtime's to
-/// service-<name>.json beside it. Read again at every run, never kept.
-#[cfg(not(target_os = "windows"))]
-fn local() -> Option<(String, Zeroizing<String>)> {
-    #[derive(serde::Deserialize)]
-    struct Registration {
-        url: String,
-        password: String,
-    }
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
-        })?;
-    let dir = state.join("opencode");
-    let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("service") && n.ends_with(".json"))
-        })
-        .collect();
-    names.sort();
-    // service.json is the default runtime's; a named runtime's comes after it.
-    if let Some(i) = names
-        .iter()
-        .position(|p| p.file_name().is_some_and(|n| n == "service.json"))
-    {
-        let first = names.remove(i);
-        names.insert(0, first);
-    }
-    for p in names {
-        let Ok(text) = std::fs::read_to_string(&p) else {
-            continue;
-        };
-        let Ok(r) = serde_json::from_str::<Registration>(&text) else {
-            continue;
-        };
-        if allowed(&r.url) {
-            return Some((
-                r.url.trim_end_matches('/').to_owned(),
-                Zeroizing::new(r.password),
-            ));
-        }
-    }
-    None
-}
-
-/// OpenCode's own service registration on this PC: where it listens and the password it made.
-/// Its installed version writes {"id","version","url","pid","password"} to
-/// %USERPROFILE%\.local\state\opencode\service.json, and a named runtime's to
-/// service-<name>.json beside it; %XDG_STATE_HOME% and %LOCALAPPDATA% are looked in too. Read
-/// again at every run, never kept.
-#[cfg(target_os = "windows")]
-fn local() -> Option<(String, Zeroizing<String>)> {
-    #[derive(serde::Deserialize)]
-    struct Registration {
-        url: String,
-        password: String,
-    }
-    // A folder from an environment variable: unset or empty is none.
-    fn folder(name: &str) -> Option<PathBuf> {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
-    let mut dirs = Vec::new();
-    if let Some(state) = folder("XDG_STATE_HOME") {
-        dirs.push(state.join("opencode"));
-    }
-    if let Some(home) = folder("USERPROFILE").or_else(|| folder("HOME")) {
-        dirs.push(home.join(".local").join("state").join("opencode"));
-    }
-    if let Some(local_app_data) = folder("LOCALAPPDATA") {
-        dirs.push(local_app_data.join("opencode").join("state"));
-        dirs.push(local_app_data.join("opencode"));
-    }
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut names: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("service") && n.ends_with(".json"))
-            })
-            .collect();
-        names.sort();
-        // service.json is the default runtime's; a named runtime's comes after it.
-        if let Some(i) = names
-            .iter()
-            .position(|p| p.file_name().is_some_and(|n| n == "service.json"))
-        {
-            let first = names.remove(i);
-            names.insert(0, first);
-        }
-        for p in names {
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let Ok(r) = serde_json::from_str::<Registration>(&text) else {
-                continue;
-            };
-            if allowed(&r.url) {
-                return Some((
-                    r.url.trim_end_matches('/').to_owned(),
-                    Zeroizing::new(r.password),
-                ));
-            }
-        }
-    }
-    None
 }

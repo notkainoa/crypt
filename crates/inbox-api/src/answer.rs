@@ -261,12 +261,21 @@ pub struct OpenCode {
     pub models: Vec<OpenCodeModel>,
     /// The server's address, when it isn't this Mac's own (typed in Settings).
     pub address: Option<String>,
-    /// This Mac's OpenCode isn't running: its registration can't be read.
+    /// This Mac's OpenCode isn't running: nothing answers where its registration says.
     pub absent: bool,
+    /// This computer's own OpenCode, as last looked at.
+    #[serde(default)]
+    pub here: OpenCodeHere,
     /// Why connecting was refused, when it was.
     pub problem: Option<OpenCodeProblem>,
     /// The free tier is spent until this UTC ms (the server's Retry-After).
     pub resumes_at_ms: Option<i64>,
+    /// This connect turned sorting new mail by itself off (AiConfigView.auto_triage).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sorting_off: bool,
+    /// Connected, and a model was picked for writing with it, whichever provider is chosen now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes: bool,
 }
 /// One model an OpenCode server offers for a decision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +285,22 @@ pub struct OpenCodeModel {
     /// The name the server gives it; its id when it gives none.
     pub name: String,
 }
+/// How this computer's own OpenCode stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpenCodeHere {
+    /// Not looked at yet.
+    #[default]
+    Unknown,
+    /// Its background server answers.
+    Running,
+    /// It is installed, and its server doesn't answer (it may have left its registration behind).
+    Stopped,
+    /// It isn't installed where this app can find it.
+    Missing,
+    /// One runs that is too old for this app (before 2.2).
+    Old,
+}
 /// Why an OpenCode server wasn't connected to (the app's words are its own).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,6 +309,12 @@ pub enum OpenCodeProblem {
     Password,
     /// That address isn't an OpenCode server.
     Address,
+    /// It answers, and offers no model yet or any more.
+    NoModels,
+    /// The OpenCode installed here is too old for this app (before 2.2).
+    Old,
+    /// OpenCode was told to start and didn't.
+    Start,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Notice {
@@ -362,6 +393,10 @@ pub enum WriteProblem {
     Empty,
     /// The person switched the AI off for this account (Settings › AI): nothing was sent.
     AccountOff,
+    /// The model is one of OpenCode's free ones, which only answer inside OpenCode.
+    FreeModel,
+    /// No model was picked for writing with OpenCode, and its own default may cost.
+    NoModel,
 }
 /// Short replies OpenCode offers for a conversation's newest message (SuggestReplies): none when
 /// it doesn't plainly ask the person something, or OpenCode is off or unsure.

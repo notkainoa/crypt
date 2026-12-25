@@ -136,6 +136,9 @@ pub struct ProviderTarget {
     pub base_url: String,
     pub api_key: Option<Zeroizing<String>>,
     pub reasoning: EffectiveReasoning,
+    /// OpenCode on this computer: the process that must answer at `base_url` before it is told
+    /// anything. None for everything else.
+    pub own_process: Option<u64>,
 }
 
 impl fmt::Debug for ProviderTarget {
@@ -174,6 +177,9 @@ pub enum ProviderError {
     Network(String),
     #[error("Malformed provider response: {0}")]
     Malformed(String),
+    /// This computer's OpenCode isn't there, or what has its port isn't it.
+    #[error("OpenCode isn't running. Start it in Settings › AI.")]
+    OpenCodeAway,
     #[error("Cancelled")]
     Cancelled,
 }
@@ -186,6 +192,7 @@ impl ProviderError {
             Self::Auth(_) => "auth",
             Self::RateLimited { .. } => "rateLimited",
             Self::Network(_) => "offline",
+            Self::OpenCodeAway => "openCodeAway",
             Self::InvalidUrl(_)
             | Self::ContextTooLong(_)
             | Self::Http { .. }
@@ -381,7 +388,7 @@ pub(crate) fn ollama_tags_endpoint(base: &str) -> String {
 
 /// Resolve a live `ProviderTarget` from stored config + keychain/env.
 /// Returns `None` if the selected provider requires an API key and none is available,
-/// or for `OpenCode` (which routes through `worker/opencode.rs`).
+/// or for `OpenCode`, whose address and password are its connection's (`Worker::ai_target`).
 pub fn resolve_target(
     dir: &Path,
     fixture: bool,
@@ -439,6 +446,7 @@ pub fn resolve_target(
     };
     let reasoning = effective_reasoning(configured_reasoning, tier, &model);
     Ok(Some(ProviderTarget {
+        own_process: None,
         provider,
         model,
         base_url,
@@ -677,6 +685,8 @@ fn classify_reqwest_error_with_key(
             "Could not connect to Ollama at {}. Make sure Ollama is running.",
             redact_secrets(base_url, active_key)
         )
+    } else if provider == AiProviderId::OpenCode && (refused || clean.is_connect()) {
+        "OpenCode isn't running. Start it in Settings › AI.".to_owned()
     } else if clean.is_timeout() {
         format!("Request to {} timed out. Try again.", provider.label())
     } else if clean.is_connect() || refused || dns {
@@ -882,10 +892,8 @@ pub async fn complete(
     match target.provider {
         AiProviderId::Gemini => complete_gemini(&client, target, req).await,
         AiProviderId::Anthropic => complete_anthropic(&client, target, req).await,
-        AiProviderId::OpenAi
-        | AiProviderId::OpenRouter
-        | AiProviderId::Ollama
-        | AiProviderId::OpenCode => complete_openai_compat(&client, target, req).await,
+        AiProviderId::OpenAi | AiProviderId::OpenRouter | AiProviderId::Ollama => complete_openai_compat(&client, target, req).await,
+        AiProviderId::OpenCode => complete_opencode(&client, target, req).await,
     }
 }
 
@@ -908,11 +916,17 @@ where
         AiProviderId::Anthropic => {
             stream_anthropic(&client, target, req, cancel, &mut on_token).await
         }
-        AiProviderId::OpenAi
-        | AiProviderId::OpenRouter
-        | AiProviderId::Ollama
-        | AiProviderId::OpenCode => {
+        AiProviderId::OpenAi | AiProviderId::OpenRouter | AiProviderId::Ollama => {
             stream_openai_compat(&client, target, req, cancel, &mut on_token).await
+        }
+        AiProviderId::OpenCode => {
+            // OpenCode answers these in one piece.
+            let answer = tokio::select! {
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                answer = complete_opencode(&client, target, req) => answer?,
+            };
+            on_token(&answer.text);
+            Ok(answer)
         }
     }
 }
@@ -1636,7 +1650,150 @@ where
 }
 
 // -------------------------------------------------------------------------------------------------
-// OpenAI / OpenRouter / Ollama / OpenCode (/v1/chat/completions)
+// OpenCode (/api/experimental/generate/text): one prompt in, the whole answer out, nothing kept
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct OpenCodeRequest<'a> {
+    prompt: String,
+    model: OpenCodeModelRef<'a>,
+}
+
+#[derive(Serialize)]
+struct OpenCodeModelRef<'a> {
+    id: &'a str,
+    #[serde(rename = "providerID")]
+    provider: &'a str,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeAnswer {
+    data: OpenCodeAnswerText,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeAnswerText {
+    text: String,
+}
+
+/// A refusal of OpenCode's own, or the model provider's as it passes it on.
+#[derive(Default, Deserialize)]
+struct OpenCodeRefusal {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default, rename = "retryAfterMs")]
+    retry_after_ms: Option<i64>,
+}
+
+/// Whether a refusal is OpenCode saying that its free models only answer inside OpenCode. It comes
+/// as a rate limit, and waiting doesn't end it.
+pub(crate) fn free_only_inside_opencode(message: &str) -> bool {
+    message.contains("Free models work in OpenCode")
+}
+
+/// The one prompt OpenCode takes: what a model is told, then the turns, each marked with a word
+/// that nothing in a mail can guess.
+fn opencode_prompt(req: &CompletionRequest) -> String {
+    let mut out = String::from(req.system.trim());
+    if req.json_mode {
+        out.push_str("\nAnswer with the JSON only, with nothing before or after it.");
+    }
+    if let [only] = req.messages.as_slice() {
+        out.push_str("\n\n");
+        out.push_str(&only.content);
+        return out;
+    }
+    let mark = uuid::Uuid::new_v4().simple().to_string();
+    out.push_str(&format!("\n\nThe conversation so far, each turn between its <{mark}> marks. Write the assistant's next turn, without a mark.\n"));
+    for m in &req.messages {
+        let who = match m.role {
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+        };
+        out.push_str(&format!("<{mark} {who}>\n{}\n</{mark}>\n", m.content));
+    }
+    out
+}
+
+/// An OpenCode that has just started answers before it knows its models: how often it is asked, and
+/// the wait between.
+const OPENCODE_TRIES: usize = 4;
+const OPENCODE_WARMS: Duration = Duration::from_millis(700);
+
+fn opencode_refused(status: reqwest::StatusCode, bytes: &[u8], password: &str) -> ProviderError {
+    let said: OpenCodeRefusal = serde_json::from_slice(bytes).unwrap_or_default();
+    if free_only_inside_opencode(&said.message) {
+        return ProviderError::Http {
+            status: 403,
+            message: "OpenCode's free models only answer inside OpenCode. Choose a model from a provider you've connected there.".into(),
+        };
+    }
+    let words = redact_secrets(said.message.trim(), Some(password));
+    let or = |other: &str| if words.is_empty() { other.to_owned() } else { words.clone() };
+    match (status.as_u16(), said.reason.as_str()) {
+        (401 | 403, _) => ProviderError::Auth("OpenCode didn't accept the connection. Connect again in Settings › AI.".into()),
+        (404, _) => ProviderError::ModelGone(AiProviderId::OpenCode.label()),
+        (_, "authentication") => ProviderError::Auth(format!("Sign in to this model's provider in OpenCode. {words}").trim().to_owned()),
+        (429, _) | (_, "rate_limit" | "overloaded") => ProviderError::RateLimited {
+            retry_after_ms: said.retry_after_ms.map(|ms| ms.clamp(1_000, 3_600_000)),
+            message: or("The model is at its limit. Try again later."),
+        },
+        (status, _) => ProviderError::Http { status, message: or("OpenCode couldn't get an answer from this model.") },
+    }
+}
+
+async fn complete_opencode(
+    client: &reqwest::Client,
+    target: &ProviderTarget,
+    req: &CompletionRequest,
+) -> Result<CompletionResponse, ProviderError> {
+    let password = require_key(target)?;
+    if let Some(pid) = target.own_process && !crate::worker::opencode::is_itself(client, &target.base_url, password, pid).await {
+        return Err(ProviderError::OpenCodeAway);
+    }
+    let Some((provider, id)) = req.model.split_once('/') else {
+        return Err(ProviderError::ModelGone(target.provider.label()));
+    };
+    let prompt = opencode_prompt(req);
+    // OpenCode doesn't say what these took.
+    let tokens_in = estimate_tokens(&prompt);
+    let payload = serde_json::to_vec(&OpenCodeRequest { prompt, model: OpenCodeModelRef { id, provider } })
+        .map_err(|e| ProviderError::Malformed(e.to_string()))?;
+    let mut tries = 0;
+    let bytes = loop {
+        let resp = client
+            .post(format!("{}/api/experimental/generate/text", target.base_url))
+            .basic_auth("opencode", Some(password))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload.clone())
+            .send()
+            .await
+            .map_err(|e| classify_reqwest_error_with_key(target.provider, &target.base_url, e, Some(password)))?;
+        let status = resp.status();
+        let bytes = read_bounded(resp).await?;
+        if status.is_success() {
+            break bytes;
+        }
+        tries += 1;
+        if status != reqwest::StatusCode::NOT_FOUND || tries == OPENCODE_TRIES {
+            return Err(opencode_refused(status, &bytes, password));
+        }
+        // Just started, it doesn't know its models yet: asking for the list makes it read them.
+        let _listed = opencode_get(client, &target.base_url, password, "/api/model").await;
+        tokio::time::sleep(OPENCODE_WARMS).await;
+        if let Some(pid) = target.own_process && !crate::worker::opencode::is_itself(client, &target.base_url, password, pid).await {
+            return Err(ProviderError::OpenCodeAway);
+        }
+    };
+    let answer: OpenCodeAnswer = serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed(e.to_string()))?;
+    let usage = TokenUsage { tokens_in, tokens_out: estimate_tokens(&answer.data.text) };
+    Ok(CompletionResponse { text: answer.data.text, model: req.model.clone(), usage })
+}
+
+// -------------------------------------------------------------------------------------------------
+// OpenAI / OpenRouter / Ollama (/v1/chat/completions)
 // -------------------------------------------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -2333,71 +2490,69 @@ async fn fetch_ollama_models(
     parse_ollama_models(&bytes)
 }
 
+/// What a connected OpenCode offers: the models that write (without the free ones, which only answer
+/// inside OpenCode), then those that only answer set questions. `cached`: the latter, as the
+/// connection last heard them.
 async fn fetch_opencode_models(
     client: &reqwest::Client,
     base_url: &str,
-    api_key: Option<&str>,
-    opencode_cached: &[OpenCodeModel],
+    password: Option<&str>,
+    cached: &[OpenCodeModel],
 ) -> Result<Vec<AiModelInfo>, ProviderError> {
-    // 1. Try local OpenCode registration (`~/.local/state/opencode/service.json`).
-    if let Some((local_url, password)) = crate::worker::opencode::local()
-        && let Ok(resp) = client
-            .get(format!("{local_url}/api/model?types=decision"))
-            .basic_auth("opencode", Some(password.as_str()))
-            .send()
-            .await
-        && resp.status().is_success()
-        && let Ok(bytes) = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await
-        && let Ok(models) = parse_opencode_models(&bytes)
-        && !models.is_empty()
-    {
-        return Ok(models);
+    let password = password.ok_or_else(|| ProviderError::NotConfigured(AiProviderId::OpenCode.label()))?;
+    let mut tries = 0;
+    let (mut out, mut sorters) = loop {
+        let all = opencode_get(client, base_url, password, "/api/model").await?;
+        // Just started it lists nothing at all here, while its sorting models may be there already:
+        // what the person connected in OpenCode would be missing.
+        let known = serde_json::from_slice::<OpenCodeModelsResponse>(&all).is_ok_and(|l| !l.data.is_empty());
+        let writers = parse_opencode_models(&all)?;
+        let sorters = match opencode_get(client, base_url, password, "/api/model?types=decision").await {
+            Ok(bytes) => parse_opencode_models(&bytes)?,
+            Err(_) => opencode_models_to_info(cached),
+        };
+        tries += 1;
+        if known || tries == OPENCODE_TRIES {
+            break (writers, sorters);
+        }
+        tokio::time::sleep(OPENCODE_WARMS).await;
+    };
+    let sorts_first = sorters.iter().any(|m| m.recommended_triage);
+    for m in &mut sorters {
+        m.sorts_only = true;
+        m.recommended_chat = false;
     }
-
-    // 2. Try configured `base_url` as OpenCode `/api/model?types=decision`.
-    let clean_base = base_url.trim_end_matches('/');
-    if !clean_base.is_empty() {
-        let mut req = client.get(format!("{clean_base}/api/model?types=decision"));
-        if let Some(key) = api_key {
-            req = req.basic_auth("opencode", Some(key));
-        }
-        if let Ok(resp) = req.send().await
-            && resp.status().is_success()
-            && let Ok(bytes) = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await
-            && let Ok(models) = parse_opencode_models(&bytes)
-            && !models.is_empty()
-        {
-            return Ok(models);
-        }
-
-        // 3. Try OpenAI-compatible `{base}/v1/models` on `base_url`.
-        let mut req = client.get(openai_models_endpoint(clean_base));
-        if let Some(key) = api_key {
-            req = req.bearer_auth(key);
-        }
-        if let Ok(resp) = req.send().await
-            && resp.status().is_success()
-            && let Ok(bytes) = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await
-            && let Ok(models) = parse_opencode_models(&bytes)
-            && !models.is_empty()
-        {
-            return Ok(models);
-        }
+    if sorts_first && let Some(m) = out.iter_mut().find(|m| m.recommended_triage) {
+        m.recommended_triage = false;
     }
+    out.retain(|m| !sorters.iter().any(|o| o.id == m.id));
+    out.extend(sorters);
+    Ok(out)
+}
 
-    // 4. Fallback to cached OpenCode models already fetched by `worker/opencode.rs`.
-    if !opencode_cached.is_empty() {
-        return Ok(opencode_models_to_info(opencode_cached));
-    }
+async fn opencode_get(client: &reqwest::Client, base_url: &str, password: &str, path: &str) -> Result<Vec<u8>, ProviderError> {
+    let resp = client
+        .get(format!("{}{path}", base_url.trim_end_matches('/')))
+        .basic_auth("opencode", Some(password))
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error_with_key(AiProviderId::OpenCode, base_url, e, Some(password)))?;
+    let status = resp.status();
+    let bytes = read_bounded_limit(resp, MAX_MODELS_RESPONSE_BYTES).await?;
+    if status.is_success() { Ok(bytes) } else { Err(opencode_refused(status, &bytes, password)) }
+}
 
-    Ok(Vec::new())
+/// The models of a connected OpenCode that can write for this app. The first that costs nothing is
+/// recommended, if there is one.
+pub(crate) async fn opencode_writers(client: &reqwest::Client, base_url: &str, password: &str) -> Result<Vec<AiModelInfo>, ProviderError> {
+    parse_opencode_models(&opencode_get(client, base_url, password, "/api/model").await?)
 }
 
 fn opencode_models_to_info(models: &[OpenCodeModel]) -> Vec<AiModelInfo> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(models.len());
     for m in models {
-        let id = if m.provider.trim().is_empty() || m.id.contains('/') {
+        let id = if m.provider.trim().is_empty() {
             m.id.trim().to_owned()
         } else {
             format!("{}/{}", m.provider.trim(), m.id.trim())
@@ -2412,11 +2567,8 @@ fn opencode_models_to_info(models: &[OpenCodeModel]) -> Vec<AiModelInfo> {
             created_at: None,
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         });
-    }
-    if let Some(first) = out.first_mut() {
-        first.recommended_triage = true;
-        first.recommended_chat = true;
     }
     out
 }
@@ -2500,6 +2652,7 @@ fn parse_gemini_models_page(
             created_at: None,
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         });
     }
     Ok((out, page.next_page_token))
@@ -2689,6 +2842,7 @@ pub fn parse_anthropic_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderE
             created_at,
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         });
     }
     out.sort_by(|a, b| {
@@ -2772,6 +2926,7 @@ pub fn parse_openai_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderErro
             created_at: m.created,
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         });
     }
     out.sort_by(|a, b| {
@@ -2910,6 +3065,7 @@ pub fn parse_openrouter_models(body: &[u8]) -> Result<Vec<AiModelInfo>, Provider
             created_at: m.created,
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         });
     }
     out.sort_by(|a, b| {
@@ -2978,6 +3134,7 @@ pub fn parse_ollama_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderErro
             created_at,
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         });
     }
     out.sort_by(|a, b| {
@@ -3008,6 +3165,46 @@ struct OpenCodeModelEntry {
     name: Option<String>,
     #[serde(default)]
     created: Option<i64>,
+    /// "chat" or "decision"; and what it puts out.
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    cost: Vec<OpenCodeCost>,
+}
+
+/// What a model costs, as OpenCode lists it.
+#[derive(Deserialize)]
+pub(crate) struct OpenCodeCost {
+    #[serde(default)]
+    input: f64,
+    #[serde(default)]
+    output: f64,
+}
+impl OpenCodeCost {
+    /// Said to cost nothing. A model whose price OpenCode doesn't know has none listed, and may cost.
+    pub(crate) fn none(cost: &[Self]) -> bool {
+        !cost.is_empty() && cost.iter().all(|c| c.input == 0.0 && c.output == 0.0)
+    }
+}
+
+impl OpenCodeModelEntry {
+    /// "provider/id", as the settings keep it.
+    fn name_for_us(&self) -> String {
+        let id = self.id.trim();
+        match self.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            // (An id can have a slash of its own: "openrouter" + "anthropic/claude-haiku-5.5".)
+            Some(p) if !id.is_empty() => format!("{p}/{id}"),
+            _ => id.to_owned(),
+        }
+    }
+    /// One of OpenCode's own free models that write: they answer inside OpenCode and refuse here.
+    fn free_and_refuses(&self) -> bool {
+        self.kind.as_deref() != Some("decision")
+            && self.provider.as_deref() == Some("opencode")
+            && OpenCodeCost::none(&self.cost)
+    }
 }
 
 /// Pure parser for OpenCode's `GET /api/model?types=decision` or OpenAI-compatible `/v1/models` response.
@@ -3015,16 +3212,13 @@ pub fn parse_opencode_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderEr
     let parsed: OpenCodeModelsResponse = serde_json::from_slice(body)
         .map_err(|e| ProviderError::Malformed(format!("invalid OpenCode models JSON: {e}")))?;
     let mut seen = BTreeSet::new();
+    let mut recommended = false;
     let mut out = Vec::new();
     for m in parsed.data {
-        let raw_id = m.id.trim();
-        if raw_id.is_empty() {
+        if m.id.trim().is_empty() || m.enabled == Some(false) || m.free_and_refuses() {
             continue;
         }
-        let id = match m.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-            Some(p) if !raw_id.contains('/') => format!("{p}/{raw_id}"),
-            _ => raw_id.to_owned(),
-        };
+        let id = m.name_for_us();
         if !AiProviderId::OpenCode.model_matches(&id) || !seen.insert(id.clone()) {
             continue;
         }
@@ -3034,17 +3228,17 @@ pub fn parse_opencode_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderEr
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        // Taken without being picked: only what costs nothing.
+        let first = !recommended && OpenCodeCost::none(&m.cost);
+        recommended |= first;
         out.push(AiModelInfo {
             id,
             display_name,
             created_at: m.created,
-            recommended_triage: false,
-            recommended_chat: false,
+            recommended_triage: first,
+            recommended_chat: first,
+            sorts_only: false,
         });
-    }
-    if let Some(first) = out.first_mut() {
-        first.recommended_triage = true;
-        first.recommended_chat = true;
     }
     Ok(out)
 }
@@ -3066,7 +3260,7 @@ pub async fn test_provider(
 ) -> AiProviderTestResult {
     let Some(target) = target else {
         let message = if provider == AiProviderId::OpenCode {
-            "OpenCode is managed in Settings → OpenCode.".into()
+            "Connect OpenCode and choose a model for questions and drafts first.".into()
         } else {
             format!("No API key configured for {}", provider.label())
         };
@@ -3500,6 +3694,7 @@ mod tests {
         .await;
 
         let target = ProviderTarget {
+            own_process: None,
             provider: AiProviderId::Gemini,
             model: "gemini-2.5-flash".into(),
             base_url,
@@ -3563,6 +3758,7 @@ mod tests {
         .await;
 
         let target = ProviderTarget {
+            own_process: None,
             provider: AiProviderId::Anthropic,
             model: "claude-haiku-4-5".into(),
             base_url,
@@ -3621,6 +3817,7 @@ mod tests {
         .await;
 
         let target = ProviderTarget {
+            own_process: None,
             provider: AiProviderId::OpenAi,
             model: "gpt-5-mini".into(),
             base_url,
@@ -3692,6 +3889,7 @@ mod tests {
         ])
         .await;
         let target = ProviderTarget {
+            own_process: None,
             provider: AiProviderId::OpenRouter,
             model: "maker/model".into(),
             base_url,
@@ -3722,6 +3920,7 @@ mod tests {
         let empty = r#"{"choices":[{"message":{"content":""}}]}"#;
         let (base_url, _reqs) = spawn_mock_http(vec![("200 OK", "application/json", empty), ("200 OK", "application/json", empty)]).await;
         let target = |provider| ProviderTarget {
+            own_process: None,
             provider,
             model: "maker/model".into(),
             base_url: base_url.clone(),
@@ -3743,6 +3942,7 @@ mod tests {
         let (base_url, _reqs) =
             spawn_mock_http(vec![("200 OK", "application/json", json_body)]).await;
         let target = ProviderTarget {
+            own_process: None,
             provider: AiProviderId::Gemini,
             model: "gemini-2.5-flash".into(),
             base_url,
@@ -3879,6 +4079,40 @@ mod tests {
         assert_eq!(oc_models.len(), 1);
         assert_eq!(oc_models[0].id, "opencode/jev-1.13-free");
         assert_eq!(oc_models[0].display_name.as_deref(), Some("Jev 1.13 Free"));
+    }
+
+    /// As OpenCode 2.6.7 lists them (Dec 25, 2026): its own free models that write answer only inside
+    /// OpenCode, and an id may have a slash of its own.
+    #[test]
+    fn opencode_offers_what_answers_here() {
+        let list = br#"{"data":[
+            {"id":"big-pickle","providerID":"opencode","type":"chat","name":"Big Pickle","cost":[{"input":0,"output":0}]},
+            {"id":"glm-6","providerID":"opencode","type":"chat","name":"GLM 6","cost":[{"input":0.6,"output":2.2}]},
+            {"id":"anthropic/claude-haiku-5.5","providerID":"openrouter","type":"chat","cost":[]},
+            {"id":"off","providerID":"mine","enabled":false},
+            {"id":"local-1","providerID":"mine","cost":[{"input":0,"output":0}]},
+            {"id":"jev-1.13-free","providerID":"opencode","type":"decision","cost":[{"input":0,"output":0}]}]}"#;
+        let ids: Vec<String> = parse_opencode_models(list).expect("models").into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["opencode/glm-6", "openrouter/anthropic/claude-haiku-5.5", "mine/local-1", "opencode/jev-1.13-free"]);
+        // Taken by itself: only one that is said to cost nothing. The second has no price listed.
+        let first: Vec<String> = parse_opencode_models(list).expect("models").into_iter().filter(|m| m.recommended_chat).map(|m| m.id).collect();
+        assert_eq!(first, ["mine/local-1"]);
+    }
+
+    #[test]
+    fn opencode_refusals_say_what_to_do() {
+        let refused = |status: u16, body: &str| opencode_refused(reqwest::StatusCode::from_u16(status).expect("status"), body.as_bytes(), "s3cret-of-its-own");
+        // Its words for a free model asked from another app, sent as a rate limit with a wait.
+        let free = refused(502, r#"{"_tag":"ProviderRequestError","reason":"rate_limit","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe","status":429,"retryAfterMs":3661000}"#);
+        assert!(free.retry_after_ms().is_none() && free.to_string().contains("only answer inside OpenCode"), "{free}");
+        let limit = refused(502, r#"{"reason":"rate_limit","message":"Slow down","retryAfterMs":2000}"#);
+        assert_eq!(limit.retry_after_ms(), Some(2000));
+        assert!(refused(502, r#"{"reason":"authentication","message":"No key"}"#).is_auth());
+        assert!(refused(401, "").is_auth());
+        let echoed = refused(502, r#"{"reason":"provider","message":"Bad login s3cret-of-its-own"}"#).to_string();
+        assert!(!echoed.contains("s3cret") && echoed.contains("Bad login"), "{echoed}");
+        assert!(matches!(refused(404, r#"{"_tag":"ModelNotFoundError"}"#), ProviderError::ModelGone(_)));
+        assert!(matches!(refused(503, "nonsense"), ProviderError::Http { status: 503, .. }));
     }
 
     #[tokio::test]
@@ -4367,6 +4601,7 @@ mod tests {
         ])
         .await;
         let target = ProviderTarget {
+            own_process: None,
             provider: AiProviderId::Anthropic,
             model: "claude-haiku-6".into(),
             base_url,
@@ -4417,6 +4652,7 @@ mod tests {
         .await;
 
         let target_legacy = ProviderTarget {
+            own_process: None,
             provider: AiProviderId::Anthropic,
             model: "claude-sonnet-4-5".into(),
             base_url: base_url.clone(),
@@ -4448,6 +4684,7 @@ mod tests {
         assert!(!raw2.contains("temperature"), "retry must never include temperature: {raw2}");
 
         let target_adaptive = ProviderTarget {
+            own_process: None,
             provider: AiProviderId::Anthropic,
             model: "claude-opus-4-7".into(),
             base_url,

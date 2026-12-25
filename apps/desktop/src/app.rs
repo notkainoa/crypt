@@ -2966,6 +2966,10 @@ impl App {
     fn overlay_moved(&mut self, before: &Overlay) {
         let form = |o: &Overlay| matches!(o, Overlay::AddAccount { .. });
         let now = self.mail.overlay().clone();
+        if now != Overlay::Settings && *before == Overlay::Settings {
+            // What was picked there may be another model for OpenCode.
+            self.ask_opencode();
+        }
         if now == Overlay::Settings && *before != Overlay::Settings {
             self.fill_signatures();
             self.ask_opencode();
@@ -5235,9 +5239,22 @@ impl App {
         if matches!(p, Pending::OpenCode | Pending::OpenCodeStatus) {
             // A refusal the engine couldn't ask its server about (closed, a full disk): the
             // button is free again and the row says nothing more than it knows.
+            let asked = matches!(p, Pending::OpenCode);
             match result {
                 Ok(Answer::OpenCode(status)) => self.mail.set_opencode(status),
-                _ => self.mail.opencode_mut().busy = false,
+                _ => {
+                    self.mail.opencode_mut().busy = false;
+                    self.mail.opencode_mut().starting = false;
+                }
+            }
+            // Connected or not any more: the models to pick from, and what the settings say now.
+            if asked {
+                use crate::mail::ai_state::AiReq;
+                self.mail.ai.ask(AiReq::ConfigGet);
+                if self.mail.ai.config.as_ref().is_some_and(|c| c.provider == inbox_api::AiProviderId::OpenCode) {
+                    self.mail.ai.ask(AiReq::FetchModels { provider: inbox_api::AiProviderId::OpenCode, force_refresh: true });
+                }
+                self.pump();
             }
             return;
         }
@@ -6045,10 +6062,23 @@ impl Host for App {
                 tx.wake_at(tx.clock());
                 return;
             }
-            Event::OpenCodeModel { provider, id } => {
-                self.mail.opencode_mut().busy = true;
-                self.submit(Command::SetOpenCodeModel { provider: provider.clone(), id: id.clone() }, Pending::OpenCode);
+            Event::OpenCodeStart => {
+                let state = self.mail.opencode_mut();
+                (state.busy, state.starting) = (true, true);
+                self.submit(Command::StartOpenCode, Pending::OpenCode);
                 tx.wake_at(tx.clock());
+                return;
+            }
+            Event::OpenCodeLook => {
+                self.ask_opencode();
+                tx.wake_at(tx.clock());
+                return;
+            }
+            Event::OpenCodeGet => {
+                if self.headless {
+                    eprintln!("inbox: open link {}", crate::words::OPENCODE_SITE);
+                }
+                let _refused = tx.open_url(crate::words::OPENCODE_SITE);
                 return;
             }
             _ => {}

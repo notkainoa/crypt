@@ -19,10 +19,11 @@ impl Worker {
                     return Ok(());
                 };
                 let prompt = crate::knowing::prompt(&asked);
+                let model = self.open_writes_with().unwrap_or_default();
                 let mine = self.open.generation.load(Ordering::SeqCst);
                 let generation = self.open.generation.clone();
                 self.jobs.spawn(async move {
-                    let reply = opencode::write_text(&client, &prompt).await;
+                    let reply = opencode::write_text(&client, &prompt, &model).await;
                     // Connected or disconnected since it was asked: the mail's own answer.
                     let reply = if generation.load(Ordering::SeqCst) == mine { reply } else { None };
                     Done::Asked { id, asked, reply }
@@ -36,10 +37,11 @@ impl Worker {
                     return Ok(());
                 };
                 let prompt = crate::knowing::interpret_prompt(&text);
+                let model = self.open_writes_with().unwrap_or_default();
                 let mine = self.open.generation.load(Ordering::SeqCst);
                 let generation = self.open.generation.clone();
                 self.jobs.spawn(async move {
-                    let reply = opencode::write_text(&client, &prompt).await;
+                    let reply = opencode::write_text(&client, &prompt, &model).await;
                     // Connected or disconnected since it was asked: no reading, as when not connected.
                     if generation.load(Ordering::SeqCst) != mine {
                         return Done::FinishedCheck {

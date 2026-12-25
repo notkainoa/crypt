@@ -912,6 +912,11 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Provider(p) if p.reason == "noSpamFolder" => "This account has no Spam folder.",
         Fault::Provider(p) if p.reason == "noInboxFolder" => "This account has no Inbox folder.",
         Fault::Provider(p) if p.reason == "actionUnavailable" => "This account doesn't allow changes in that folder.",
+        // Sort again and Catch up with OpenCode (the engine's `open_cannot_sort_again`).
+        Fault::Provider(p) if p.reason == "openCodeSortsArrivals" => "Nothing was sorted again: this OpenCode model only sorts new mail as it arrives. To sort again, choose a model that writes in Settings › AI.",
+        Fault::Provider(p) if p.reason == "openCodeSortNone" => "Nothing was sorted: choose a model for sorting in Settings › AI first.",
+        Fault::Provider(p) if p.reason == "openCodeSortOff" => "Nothing was sorted: OpenCode isn't connected. Connect it in Settings › AI.",
+        Fault::Provider(p) if p.reason == "openCodeSortAway" => "Nothing was sorted: OpenCode isn't running. Start it in Settings › AI.",
         Fault::Provider(p) => provider_sentence(p.kind),
         Fault::Credentials => concat!("Aplos Mail couldn't open ", mac!(keychain), ". Unlock it, then try again."),
         Fault::ReadOnly => crate::words::READ_ONLY,

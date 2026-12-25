@@ -420,7 +420,7 @@ pub fn mark_section(key: Option<String>) {
     MARKED.with(|m| *m.borrow_mut() = key);
 }
 
-fn is_marked(key: &str) -> bool {
+pub(super) fn is_marked(key: &str) -> bool {
     MARKED.with(|m| m.borrow().as_deref() == Some(key))
 }
 
@@ -2225,23 +2225,26 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         provider_rows.push(ollama_col);
     }
 
-    out = out.child(group_card(k, "ai-provider-grp", Some("ai-heading"), Some("Provider"), provider_rows));
-
-    // Embedded OpenCode section when OpenCode provider is selected or deep-linked via `opencode-row`.
-    if !cfg!(target_arch = "wasm32") && (provider == AiProviderId::OpenCode || is_marked("opencode-row")) {
-        out = out.child(card_box(
-            k,
-            "ai-opencode-box",
-            Some(("opencode-heading", "OpenCode")),
-            crate::parts::opencode::section::<S>(k, mail),
-        ));
+    // OpenCode's connection, where the others have their key. Also while it is connected beside
+    // another provider, and when a draft that needs it led here.
+    let by_opencode = provider == AiProviderId::OpenCode;
+    let opencode_on = mail.opencode_on() == Some(true);
+    if !cfg!(target_arch = "wasm32") && (by_opencode || opencode_on || is_marked("opencode-row")) {
+        provider_rows.push(crate::parts::opencode::connection::<S>(k, mail, by_opencode));
     }
+    if mail.ai.sorting_went_off {
+        provider_rows.push(
+            row().key("ai-sorting-off").w_full().px(16.0).py(12.0).child(text(crate::words::SORTING_WENT_OFF).role("status").font(ty::META).color(i.text).wrap().w_full()),
+        );
+    }
+    out = out.child(group_card(k, "ai-provider-grp", Some("ai-heading"), Some("Provider"), provider_rows));
 
     // ── Card 2: Models & Reasoning (Curated Latest-Per-Family + Show More + Reasoning) ──────
     // Not while OpenCode does the work and this one has no key: two cards then each said which model
     // sorts the mail, and this one asked for a key nothing needed.
-    let idle = mail.opencode_on() == Some(true) && provider.needs_key() && cfg.key_source == KeySource::None;
-    if provider != AiProviderId::OpenCode && !idle {
+    let idle = opencode_on && provider.needs_key() && cfg.key_source == KeySource::None;
+    // OpenCode's come with its connection.
+    if !idle && (!by_opencode || opencode_on) {
         let fetched = mail.ai.models.get(&provider);
         let fallback_models;
         let model_slice: &[AiModelInfo] = match fetched {
@@ -2264,10 +2267,19 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         let (curated_models, hidden_models) =
             curated_latest_models(provider, model_slice, &[triage_seed.as_str(), chat_seed.as_str()]);
         let total_hidden = hidden_models.len();
-        let (triage_shown, triage_opts, _) =
+        let (mut triage_shown, triage_opts, _) =
             model_picker_items(provider, model_slice, &cfg.triage_model, false, show_all_models);
-        let (chat_shown, chat_opts, _) =
-            model_picker_items(provider, model_slice, &cfg.chat_model, true, show_all_models);
+        // (OpenCode has models that only sort.)
+        let writers: Vec<AiModelInfo> = model_slice.iter().filter(|m| !m.sorts_only).cloned().collect();
+        let (mut chat_shown, chat_opts, _) =
+            model_picker_items(provider, &writers, &cfg.chat_model, true, show_all_models);
+        for shown in [&mut triage_shown, &mut chat_shown] {
+            if shown.is_empty() {
+                *shown = "None yet".to_owned();
+            }
+        }
+        let free_only = by_opencode && writers.is_empty() && cfg.chat_model.is_empty() && fetched.is_some_and(|l| !l.models.is_empty());
+        let sorts_only = model_slice.iter().any(|m| m.sorts_only && m.id == triage_seed);
 
         let no_key_yet = format!("Add a key for {} above to use these models.", provider.label());
         let models_status_text = if loading_models {
@@ -2283,6 +2295,8 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                             total_hidden,
                             if total_hidden == 1 { "one is" } else { "ones are" }
                         )
+                    } else if list.models.len() == 1 {
+                        format!("One model from {}.", provider.label())
                     } else {
                         format!("All {} models from {}.", list.models.len(), provider.label())
                     }
@@ -2371,7 +2385,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             k,
             "ai-triage-model",
             "Model for sorting",
-            Some("Sorts new mail and writes the one-line summaries."),
+            Some(if sorts_only { crate::words::OPENCODE_SORTS_ONLY } else { "Sorts new mail and writes the one-line summaries." }),
             ai_popup_entries_button::<S>(
                 k,
                 "ai-triage-model-menu",
@@ -2478,7 +2492,8 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             );
         }
 
-        model_rows.push(ai_reasoning_row::<S>(
+        // (How long to think is set in OpenCode for its models.)
+        model_rows.extend((!by_opencode).then(|| ai_reasoning_row::<S>(
             k,
             "ai-triage-reasoning",
             "Thinking when sorting",
@@ -2495,14 +2510,14 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     tx,
                 );
             },
-        ));
+        )));
 
         let chat_seed_pick = chat_seed.clone();
         model_rows.push(card_row(
             k,
             "ai-chat-model",
             "Model for questions and drafts",
-            Some("Answers what you ask, sums up long conversations and drafts replies."),
+            Some(if free_only { crate::words::OPENCODE_FREE_ONLY } else if by_opencode && cfg.chat_model.is_empty() && !writers.is_empty() { crate::words::OPENCODE_PICK_WRITER } else { "Answers what you ask, sums up long conversations and drafts replies." }),
             ai_popup_entries_button::<S>(
                 k,
                 "ai-chat-model-menu",
@@ -2609,7 +2624,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             );
         }
 
-        model_rows.push(ai_reasoning_row::<S>(
+        model_rows.extend((!by_opencode).then(|| ai_reasoning_row::<S>(
             k,
             "ai-chat-reasoning",
             "Thinking when answering",
@@ -2626,7 +2641,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     tx,
                 );
             },
-        ));
+        )));
 
         if let Some((msg, is_err)) = model_notice {
             model_rows.push(
@@ -3853,7 +3868,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "AI accounts", subtitle: "Which accounts the AI sorts", keywords: "account toggle disable enable per account ai triage", section: Section::Ai, target_key: "ai-accounts" },
     SearchEntry { title: "About me & sorting rules", subtitle: "What the AI should know about you and your mail", keywords: "personal context about me prompt sorting instructions rules ai", section: Section::Ai, target_key: "ai-personal-context-heading" },
     SearchEntry { title: "Learned rules", subtitle: "Where a sender's mail always goes", keywords: "learned rules sender always file routing delete remove ai", section: Section::Ai, target_key: "ai-learned-rules" },
-    SearchEntry { title: "OpenCode", subtitle: "Local or remote OpenCode AI server connection", keywords: "ai llm model draft sort opencode server", section: Section::Ai, target_key: "opencode-row" },
+    SearchEntry { title: "OpenCode", subtitle: "Start or connect OpenCode, here or on another server", keywords: "ai llm model draft sort opencode server", section: Section::Ai, target_key: "opencode-row" },
     // Inbox
     SearchEntry { title: "Bundles", subtitle: "One list with newsletters and updates in bundles, no tabs", keywords: "inbox tabs categories group newsletters", section: Section::Inbox, target_key: "bundles" },
     SearchEntry { title: "One row per sender", subtitle: "Updates, Newsletters and Other show each sender once", keywords: "fold senders group collapse", section: Section::Inbox, target_key: "fold-senders" },
@@ -5566,6 +5581,7 @@ mod tests {
             created_at: None,
             recommended_triage: false,
             recommended_chat: false,
+            sorts_only: false,
         };
         let models = vec![
             mk("claude-opus-4-7", "Claude Opus 4.7"),

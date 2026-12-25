@@ -82,6 +82,9 @@ pub enum Command {
         address: Option<String>,
         password: Option<Zeroizing<String>>,
     },
+    /// Start this Mac's own OpenCode with its own command (`opencode service start`), as the person
+    /// asked, then connect to it. Answers as `ConnectOpenCode` does.
+    StartOpenCode,
     /// Stop sorting new mail with OpenCode at once, and drop the verdicts kept here.
     DisconnectOpenCode,
     /// How OpenCode stands here: connected or not, the model in use, and those the server offers.
@@ -1020,7 +1023,7 @@ impl Command {
             Self::NetworkChanged(_) | Self::AdoptClientNow { .. } | Self::ProviderFacts { .. } => true,
             // This Mac's OpenCode server is its own: its registration, or an address and password
             // typed here, kept here.
-            Self::ConnectOpenCode { .. } | Self::DisconnectOpenCode | Self::OpenCodeStatus | Self::SetOpenCodeModel { .. } => true,
+            Self::ConnectOpenCode { .. } | Self::StartOpenCode | Self::DisconnectOpenCode | Self::OpenCodeStatus | Self::SetOpenCodeModel { .. } => true,
             // With no password typed it signs in with the one kept here, at a host the client names.
             Self::TestSmtp { password, .. } => password.is_none(),
             Self::PrepareImap { connection, .. } => connection.names_a_path(),
@@ -1371,6 +1374,7 @@ impl Command {
             | Self::Open { .. }
             | Self::Act { .. }
             | Self::ConnectOpenCode { .. }
+            | Self::StartOpenCode
             | Self::DisconnectOpenCode
             | Self::OpenCodeStatus
             | Self::SetOpenCodeModel { .. }
@@ -1474,6 +1478,7 @@ impl Command {
             | Self::PutDraft { .. }
             | Self::Mesh
             | Self::ConnectOpenCode { .. }
+            | Self::StartOpenCode
             | Self::DisconnectOpenCode
             | Self::OpenCodeStatus
             | Self::SetOpenCodeModel { .. }
