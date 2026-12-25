@@ -157,7 +157,11 @@ fn token_answer(status: u16, raw: &[u8]) -> Result<Grant> {
 }
 async fn post_token(c: &Client, form: &[(&str, &str)]) -> Result<Grant> {
     let (_, token) = endpoints(c)?;
-    let r = client()?.post(token).form(form).send().await.map_err(|_| Error::Offline)?;
+    let r = client()?.post(token).form(form).send().await.map_err(|e| match crate::http::transport(e) {
+        // Somebody answered, and it isn't Microsoft.
+        Error::Tls => Error::Tls,
+        _ => Error::Offline,
+    })?;
     let status = r.status().as_u16();
     if matches!(status, 429 | 503) {
         let retry_after = r.headers().get("Retry-After").and_then(|h| h.to_str().ok()).and_then(|h|

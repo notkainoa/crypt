@@ -620,6 +620,17 @@ fn unavailable(code: Option<&Code<'_>>, text: &str) -> bool {
 fn slow_down() -> Error {
     Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::RateLimited, "rateLimited"))
 }
+/// What a BYE while listening for new mail means: too much, busy or shutting down (both say when to come
+/// back: not at once), or only gone.
+fn left(code: Option<&Code<'_>>, text: &str) -> Error {
+    if throttle(code, text) {
+        slow_down()
+    } else if unavailable(code, text) {
+        server_unavailable()
+    } else {
+        Error::Offline
+    }
+}
 fn server_unavailable() -> Error {
     Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Unavailable, "serverUnavailable"))
 }
@@ -1120,11 +1131,7 @@ impl Wire {
                     Event::IdleAccepted { .. } => return Ok(()),
                     Event::IdleRejected { .. } => return Err(Error::Unsupported),
                     Event::StatusReceived { status: Status::Bye(b) } => {
-                        return Err(if throttle(b.code.as_ref(), b.text.inner()) {
-                            slow_down()
-                        } else {
-                            Error::Offline
-                        });
+                        return Err(left(b.code.as_ref(), b.text.inner()));
                     }
                     Event::DataReceived { .. } => changed = true,
                     _ => {}
@@ -1145,11 +1152,7 @@ impl Wire {
                 Ok(ev) => match ev? {
                     Event::DataReceived { .. } => changed = true,
                     Event::StatusReceived { status: Status::Bye(b) } => {
-                        return Err(if throttle(b.code.as_ref(), b.text.inner()) {
-                            slow_down()
-                        } else {
-                            Error::Offline
-                        });
+                        return Err(left(b.code.as_ref(), b.text.inner()));
                     }
                     Event::StatusReceived { status: Status::Untagged(_) } | Event::CommandSent { .. } => {}
                     _ => {}
@@ -1164,10 +1167,8 @@ impl Wire {
                     Event::StatusReceived { status: Status::Bye(b) } => {
                         return if changed {
                             Ok(())
-                        } else if throttle(b.code.as_ref(), b.text.inner()) {
-                            Err(slow_down())
                         } else {
-                            Err(Error::Offline)
+                            Err(left(b.code.as_ref(), b.text.inner()))
                         };
                     }
                     Event::DataReceived { .. } => changed = true,
@@ -1441,6 +1442,12 @@ mod gmail_tests {
         assert!(unavailable(c.as_ref(), &t));
         let (c, t) = decode_code(b"G NO Server temporarily unavailable, please try again later\r\n");
         assert!(unavailable(c.as_ref(), &t));
+
+        // While it listens for new mail: only a server that says nothing of the kind is just gone.
+        assert!(!matches!(left(c.as_ref(), &t), Error::Offline));
+        let (c, t) = decode_code(b"G NO Too many simultaneous connections\r\n");
+        assert!(!matches!(left(c.as_ref(), &t), Error::Offline));
+        assert!(matches!(left(None, "Autologout; idle for too long"), Error::Offline));
     }
 
     #[test]

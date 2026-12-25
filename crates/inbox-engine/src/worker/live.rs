@@ -67,8 +67,14 @@ impl Worker {
                 && w.tries.nobody()
                 && self.nobody_answered(&a, cause)
             {
-                if let Some(w) = self.accounts.get_mut(&a) {
-                    w.due = w.tries.forward(w.due, Instant::now());
+                let was = w.due;
+                let due = w.tries.forward(was, Instant::now());
+                if due != was {
+                    if let Some(w) = self.accounts.get_mut(&a) {
+                        w.due = due;
+                    }
+                    // The app shows when the next try comes.
+                    self.notify_account(&a);
                 }
                 looked.push(format!("{a} tries again"));
                 continue;
