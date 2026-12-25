@@ -4609,6 +4609,10 @@ impl Mail {
     pub fn directory(&self) -> &Dir {
         &self.dir
     }
+    #[cfg(test)]
+    pub(crate) fn directory_mut(&mut self) -> &mut Dir {
+        &mut self.dir
+    }
     /// The last directory read failed.
     pub fn set_repair_now(&mut self, now: RepairNow) {
         if self.repair_now != now {
@@ -6876,8 +6880,8 @@ impl Mail {
         self.want_dir = true;
     }
 
-    /// An account's sync moved on.
-    pub fn sync(&mut self, account: &str, state: SyncState, delta: &Delta) {
+    /// An account's sync moved on. Returns whether there's something to draw for it.
+    pub fn sync(&mut self, account: &str, state: SyncState, delta: &Delta) -> bool {
         // Removed, or a sync that couldn't save (the disk may be full: the directory says so,
         // and the engine sends no directory change for a write that failed), or the first
         // clean round after one (the disk has room again).
@@ -6909,9 +6913,12 @@ impl Mail {
         if ended && (first || delta.added > 0) {
             self.read_empty_now();
         }
-        self.dir.set_sync(account, state, delta, now_ms());
+        let news = self.dir.set_sync(account, state, delta, now_ms()) || self.want_dir;
         self.follow_first();
-        self.revs.dir += 1;
+        if news {
+            self.revs.dir += 1;
+        }
+        news
     }
 
     /// The inbox (every account's, or the starred) is the list here, not a mailbox or a search.

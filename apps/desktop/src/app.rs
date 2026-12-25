@@ -45,11 +45,16 @@ mod triage_actions;
 mod snippets;
 /// Autopilot rules' asks and answers (app/rules.rs).
 mod rules;
+#[cfg(test)]
+mod quiet_rounds;
 
 pub const APP_ID: &str = "me.kainoa.aplos";
 
 /// How long one poll spends draining the engine before it leaves the rest for the next frame.
 const DRAIN: Duration = Duration::from_millis(2);
+/// How long, in seconds, the settings file goes between two writes of when each account last
+/// synced (an account's first time is written at once). They're only read at launch.
+const SYNCED_EVERY: f64 = 600.0;
 
 pub struct App {
     pub mail: Mail,
@@ -218,6 +223,8 @@ pub struct App {
     /// frames as a window does, rather than waiting for it.
     realtime: bool,
     store: Store,
+    /// When the sync times were last written to the settings file, on the window's clock.
+    synced_saved: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     control: control::Control,
     #[cfg(not(target_arch = "wasm32"))]
@@ -492,6 +499,7 @@ impl App {
             preview_ready: None,
             realtime: headless && std::env::args().any(|a| a == "--realtime"),
             store,
+            synced_saved: None,
             #[cfg(not(target_arch = "wasm32"))]
             control: control::Control::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1209,6 +1217,26 @@ impl App {
         self.pump_rules();
     }
 
+    /// An account's sync moved on. Returns whether the window has something to draw for it.
+    fn account_synced(&mut self, account: &str, state: inbox_api::SyncState, delta: &inbox_api::Delta, now: f64) -> bool {
+        let before = self.mail.directory().progress(account).synced_ms;
+        if state == inbox_api::SyncState::Removed {
+            self.account_left(account, now);
+        }
+        let news = self.mail.sync(account, state, delta);
+        let dir = self.mail.directory();
+        if dir.progress(account).synced_ms != before && (before.is_none() || self.synced_saved.is_none_or(|t| now - t >= SYNCED_EVERY)) {
+            // When each account last finished a sync outlives this run.
+            let times = dir.accounts.iter().filter_map(|a| dir.progress(&a.info.id).synced_ms.map(|ms| (a.info.id.clone(), ms))).collect();
+            self.store.save_synced(times);
+            self.synced_saved = Some(now);
+        }
+        if news {
+            self.accounts.revision += 1;
+        }
+        news
+    }
+
     /// Takes what the engine sent since the last frame, for at most `DRAIN`. Returns whether
     /// anything changed and whether more is waiting.
     fn drain(&mut self, now: f64, mut tx: Option<&mut Tx>) -> (bool, bool) {
@@ -1298,21 +1326,7 @@ impl App {
                     changed = true;
                     self.mail.ai.chat_event(run_id, event);
                 }
-                EngineEvent::Notice(EngineNotice::Account { account, state, delta }) => {
-                    changed = true;
-                    let before = self.mail.directory().progress(&account).synced_ms;
-                    if state == inbox_api::SyncState::Removed {
-                        self.account_left(&account, now);
-                    }
-                    self.mail.sync(&account, state, &delta);
-                    if self.mail.directory().progress(&account).synced_ms != before {
-                        // When each account last finished a sync outlives this run.
-                        let dir = self.mail.directory();
-                        let times = dir.accounts.iter().filter_map(|a| dir.progress(&a.info.id).synced_ms.map(|ms| (a.info.id.clone(), ms))).collect();
-                        self.store.save_synced(times);
-                    }
-                    self.accounts.revision += 1;
-                }
+                EngineEvent::Notice(EngineNotice::Account { account, state, delta }) => changed |= self.account_synced(&account, state, &delta, now),
                 EngineEvent::Reply { id, result } => {
                     let asked_of = self.asked_of.remove(&id);
                     match self.pending.remove(&id) {

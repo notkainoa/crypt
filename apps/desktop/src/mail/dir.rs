@@ -666,9 +666,19 @@ impl Dir {
         self.progress.iter().find(|(a, _)| a == account).map(|(_, p)| p.clone()).unwrap_or_default()
     }
 
-    /// The engine reported an account's sync state.
-    pub fn set_sync(&mut self, account: &str, state: SyncState, delta: &Delta, now_ms: i64) {
+    /// The engine reported an account's sync state. Returns whether that's news: something drawn may
+    /// say something else now. A routine round's folders with nothing new aren't, nor is another
+    /// look at an account that stays idle. A round's start and its end always are: anything that
+    /// draws in between shows the account syncing, and only the end takes that back.
+    pub fn set_sync(&mut self, account: &str, state: SyncState, delta: &Delta, now_ms: i64) -> bool {
         let (added, pages) = (delta.added, delta.pages);
+        let routine = delta.added + delta.removed + delta.flags + delta.labels == 0
+            && self.account(account).is_some_and(|a| {
+                let same = matches!((&a.sync, &state), (SyncState::Syncing { .. }, SyncState::Syncing { .. }) | (SyncState::Idle, SyncState::Idle));
+                same && !self.never_synced(a) && !Self::downloading(a) && !Self::climbing(a)
+            });
+        // Without a time of the engine's, the one kept here is shown (parts/accounts.rs).
+        let own_time = self.account(account).is_some_and(|a| a.last_synced_ms.is_none());
         let idle = state == SyncState::Idle;
         let finished = self.account(account).is_some_and(|a| matches!(a.sync, SyncState::Syncing { .. })) && state == SyncState::Idle;
         if let Some(a) = self.accounts.iter_mut().find(|a| a.info.id == account) {
@@ -682,6 +692,10 @@ impl Dir {
             }
         };
         let p = &mut self.progress[at].1;
+        // What the words go by (parts/accounts.rs): the count, whether there has been a check or a
+        // sync at all, and the minute of the last one where that is what's shown.
+        let said = |p: &Progress| (p.added, p.checked_ms.is_some(), p.synced_ms.is_some(), p.synced_ms.filter(|_| own_time).map(|ms| ms.div_euclid(60_000)));
+        let before = said(p);
         if !delta.visible_check {
             p.added = added;
             p.pages = pages;
@@ -692,6 +706,7 @@ impl Dir {
         if finished || (delta.visible_check && idle) {
             p.synced_ms = Some(now_ms);
         }
+        !routine || said(p) != before
     }
 }
 
