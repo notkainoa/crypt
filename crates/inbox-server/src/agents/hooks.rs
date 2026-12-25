@@ -231,7 +231,8 @@ impl State {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Log {
     /// The arrivals feed's seq read up to; None while no hook waits for new mail, so mail from
-    /// before a hook was written never fires it. Kept while hooks.json can't be read.
+    /// before a hook was written never fires it. While hooks.json can't be read it goes on moving, so
+    /// what comes then fires nothing later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<i64>,
     /// The event feed's cursor read up to, for sends; None while no hook waits for one, so a
@@ -864,8 +865,9 @@ impl Logs {
     }
 
     /// What this look asks the arrivals feed: nothing while no hook that can run waits for new
-    /// mail. The feed's place is forgotten then, so a hook written later starts from then. Not while
-    /// hooks.json can't be read (`broken`): its hooks go on from their place once it's put right.
+    /// mail. The feed's place is forgotten then, so a hook written later starts from then. While
+    /// hooks.json can't be read (`broken`), a place that was kept is moved past what comes: once the
+    /// file is put right, no hook runs for mail from before, least of all one that is new in it.
     fn look(&self, hooks: &[Hook], broken: bool) -> Look {
         let wanted = hooks.iter().any(|hook| !hook.off && hook.on.contains(&EventKind::Arrived));
         let mut log = self.lock();
@@ -873,7 +875,7 @@ impl Logs {
             (true, None) => Look::Begin,
             (true, Some(_)) => Look::Arrivals,
             (false, None) => Look::Nothing,
-            (false, Some(_)) if broken => Look::Nothing,
+            (false, Some(_)) if broken => Look::Arrivals,
             (false, Some(_)) => {
                 log.after = None;
                 self.save(&log);
@@ -2042,7 +2044,7 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn mail_that_comes_while_the_file_is_broken_fires_once_it_is_put_right() {
+        async fn mail_that_comes_while_the_file_is_broken_never_fires() {
             let mut world = World::new("broken").await;
             world.comes(0).await;
             world.write(&file("mail.arrived", false)).await;
@@ -2052,26 +2054,50 @@ mod tests {
             world.looks(2).await;
             assert_eq!(world.fired(), ["m1"]);
 
-            // Just before the typo is seen, while it's there, and just before it's seen put right.
-            world.comes(2).await;
             world.write(r#"{"hooks": [{"name": "h", "#).await;
             world.looks(1).await;
             assert!(world.session.problem.is_some());
-            world.comes(3).await;
-            world.looks(3).await;
-            assert_eq!(world.fired(), ["m1"], "nothing runs until it's put right");
-            world.comes(4).await;
+            for n in 2..4 {
+                world.comes(n).await;
+                world.looks(2).await;
+            }
             world.write(&file("mail.arrived", false)).await;
+            world.looks(2).await;
+            assert_eq!(world.fired(), ["m1"], "nothing from while it was broken");
+            world.comes(4).await;
             world.looks(3).await;
-            assert_eq!(world.fired(), ["m1", "m2", "m3", "m4"], "each once");
+            assert_eq!(world.fired(), ["m1", "m4"], "what comes after fires once");
 
-            // A mistake is put right by taking the hook out: its place goes too.
+            // Put right by taking the hook out: its place goes too.
             world.write("{").await;
             world.looks(1).await;
-            world.comes(5).await;
             world.write(r#"{"hooks": []}"#).await;
-            world.looks(2).await;
+            world.looks(1).await;
             assert_eq!(world.session.logs.lock().after, None);
+            world.end().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_hook_first_written_as_the_file_is_put_right_hears_only_new_mail() {
+            let hook = |name: &str| json!({"name": name, "on": ["mail.arrived"], "run": {"command": [test_cmd(), "/C", "exit"]}});
+            let mut world = World::new("new-hook").await;
+            let mut expected: Vec<(String, String)> = Vec::new();
+            // In the other's place, then beside it.
+            for (at, names) in [&["second"][..], &["second", "third"]].into_iter().enumerate() {
+                world.write(&json!({"hooks": [hook("first")]}).to_string()).await;
+                world.looks(2).await;
+                world.write("{").await;
+                world.looks(1).await;
+                world.comes(2 * at).await;
+                world.looks(2).await;
+                world.write(&json!({"hooks": names.iter().map(|name| hook(name)).collect::<Vec<_>>()}).to_string()).await;
+                world.looks(2).await;
+                world.comes(2 * at + 1).await;
+                world.looks(2).await;
+                expected.extend(names.iter().map(|name| ((*name).to_owned(), format!("m{}", 2 * at + 1))));
+                let fired: Vec<(String, String)> = world.session.logs.lock().firings.iter().map(|firing| (firing.hook.clone(), firing.key().to_owned())).collect();
+                assert_eq!(fired, expected);
+            }
             world.end().await;
         }
 
