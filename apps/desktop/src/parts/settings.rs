@@ -3625,7 +3625,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     // Rules
     SearchEntry { title: "Rules", subtitle: "Automatic actions on incoming mail", keywords: "filters automation autopilot cold sales outreach", section: Section::Rules, target_key: crate::mail::rules::SECTION },
     // Keyboard
-    SearchEntry { title: "Shortcut preset", subtitle: "Crypt, Gmail, or Superhuman keybindings", keywords: "keymap hotkeys vim superhuman gmail", section: Section::Keyboard, target_key: "keymap-preset" },
+    SearchEntry { title: "Shortcut preset", subtitle: "Superhuman or Gmail keybindings", keywords: "keymap hotkeys vim superhuman gmail", section: Section::Keyboard, target_key: "keymap-preset" },
     SearchEntry { title: "Custom shortcuts", subtitle: "Override individual action keys", keywords: "pin watch archive remind read mute star delete keybind", section: Section::Keyboard, target_key: "keymap-overrides" },
     // Privacy
     SearchEntry { title: "Load images automatically", subtitle: "Remote image loading and trusted senders", keywords: "remote images trackers pixels exceptions privacy", section: Section::Privacy, target_key: "auto-images" },

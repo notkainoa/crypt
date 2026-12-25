@@ -733,7 +733,7 @@ pub enum Event {
     ToggleWatch,
     /// Toggle opt-in auto-archiving of untouched sign-in / 2FA code emails older than 15 min.
     SetAutoArchiveSignin(bool),
-    /// Switch the active keyboard shortcut preset (Crypt, Gmail, Superhuman).
+    /// Switch the active keyboard shortcut preset (Superhuman, Gmail).
     SetKeymapPreset(inbox_core::KeymapPreset),
     /// Cycle a quick override for one customizable command in Settings › Keyboard.
     CycleKeyOverride(String),

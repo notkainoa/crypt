@@ -1597,7 +1597,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_conflicts_between_aplos_and_crypt_preset_keybindings() {
+    fn zero_conflicts_between_aplos_and_default_preset_keybindings() {
         use inbox_core::keybindings::{CUSTOMIZABLE_COMMANDS, KeybindingsConfig, KeymapPreset};
 
         fn to_shortcut(h: inbox_core::Hotkey) -> Shortcut {
@@ -1621,12 +1621,12 @@ mod tests {
             }
         }
 
-        let crypt = KeybindingsConfig {
-            preset: KeymapPreset::Crypt,
+        let preset = KeybindingsConfig {
+            preset: KeymapPreset::Superhuman,
             overrides: Default::default(),
         };
 
-        // None of Crypt's customizable commands may collide with Aplos's 1–4 Home tab keys,
+        // None of the default preset's commands may collide with Aplos's 1–4 Home tab keys,
         // Cmd+K (Command palette), Cmd+L / Cmd+Shift+L (Ask/Chat sidebar), or Cmd+J (Write from notes).
         let reserved_aplos = [
             Shortcut::plain(KeyCode::Char('1')),
@@ -1639,24 +1639,24 @@ mod tests {
             Shortcut::cmd(KeyCode::Char('j')),
         ];
         for spec in CUSTOMIZABLE_COMMANDS {
-            for hk in crypt.keys_for(spec.id) {
+            for hk in preset.keys_for(spec.id) {
                 let sc = to_shortcut(hk);
                 assert!(
                     !reserved_aplos.contains(&sc),
-                    "Crypt command `{}` ({sc}) collides with Aplos reserved shortcut",
+                    "Command `{}` ({sc}) collides with Aplos reserved shortcut",
                     spec.id
                 );
             }
         }
 
-        // Core Crypt shortcuts must match Aplos bindings cleanly.
-        assert!(crypt.keys_for("next").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('j'))));
-        assert!(crypt.keys_for("previous").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('k'))));
-        assert!(crypt.keys_for("reply").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('r'))));
-        assert!(crypt.keys_for("reply_all").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('a'))));
-        assert!(crypt.keys_for("forward").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('f'))));
-        assert!(crypt.keys_for("archive").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('e'))));
-        assert!(crypt.keys_for("find_here").contains(&inbox_core::Hotkey::primary(inbox_core::Key::Char('f'))));
-        assert!(crypt.keys_for("back").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Escape)));
+        // The core shortcuts must match Aplos bindings cleanly.
+        assert!(preset.keys_for("next").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('j'))));
+        assert!(preset.keys_for("previous").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('k'))));
+        assert!(preset.keys_for("reply").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('r'))));
+        assert!(preset.keys_for("reply_all").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('a'))));
+        assert!(preset.keys_for("forward").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('f'))));
+        assert!(preset.keys_for("archive").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Char('e'))));
+        assert!(preset.keys_for("find_here").contains(&inbox_core::Hotkey::primary(inbox_core::Key::Char('f'))));
+        assert!(preset.keys_for("back").contains(&inbox_core::Hotkey::plain(inbox_core::Key::Escape)));
     }
 }

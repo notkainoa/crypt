@@ -266,7 +266,7 @@ pub(super) fn definition(spec: &Spec) -> Value {
 fn valid_pattern(text: &str, pattern: &str) -> bool {
     let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     match pattern {
-        "^(crypt|gmail|superhuman)$" => matches!(text, "crypt" | "gmail" | "superhuman"),
+        "^(superhuman|gmail)$" => matches!(text, "superhuman" | "gmail"),
         "^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$" | "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$" => {
             let punctuation = if pattern.contains(':') { "_.:@-" } else { "_-" };
             text.len() <= 128
@@ -385,7 +385,7 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             }
             if let Some(p) = arguments.get("preset").and_then(Value::as_str) {
                 let Some(preset) = inbox_core::KeymapPreset::from_id(p) else {
-                    return Ok(refusal("Unknown keybindings preset; use crypt, gmail, or superhuman."));
+                    return Ok(refusal("Unknown keybindings preset; use superhuman or gmail."));
                 };
                 cfg.preset = preset;
             }

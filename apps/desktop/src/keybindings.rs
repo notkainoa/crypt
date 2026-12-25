@@ -18,7 +18,7 @@ struct State {
 
 static STATE: RwLock<State> = RwLock::new(State {
     config: KeybindingsConfig {
-        preset: KeymapPreset::Crypt,
+        preset: KeymapPreset::Superhuman,
         overrides: std::collections::BTreeMap::new(),
     },
     #[cfg(not(target_arch = "wasm32"))]
