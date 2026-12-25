@@ -91,8 +91,8 @@ impl Imap {
         wire.gmail_store(uids, false, &want.remove).await
     }
     /// One command's worth: `these` in the open mailbox, `out` theirs. What is in `out` holds when
-    /// it ends early too.
-    async fn change_part(&self, wire: &mut wire::Wire, want: &Wanted, stream: &str, these: &[Member], look: &[bool], out: &mut [SetOutcome]) -> Result<()> {
+    /// it ends early too. `begin` is asked before anything is sent.
+    async fn change_part(&self, wire: &mut wire::Wire, want: &Wanted, stream: &str, (these, look): (&[Member], &[bool]), out: &mut [SetOutcome], begin: impl Fn() -> bool) -> Result<()> {
         let mut send = vec![];
         for (i, has) in self.standing(wire, want, stream, these).await?.into_iter().enumerate() {
             out[i] = match has {
@@ -108,6 +108,9 @@ impl Imap {
         }
         if send.is_empty() {
             return Ok(());
+        }
+        if !begin() {
+            return Err(Error::Offline);
         }
         // From here on it may have been done, whatever is answered or if nothing is.
         for i in &send {
@@ -132,7 +135,7 @@ impl Imap {
         stored
     }
     /// `Source::apply_alike`. An error means that nothing was sent.
-    pub(super) async fn apply_members(&self, op: s::BoundOperation, members: Vec<s::SetMember>) -> Result<s::SetReport> {
+    pub(super) async fn apply_members(&self, op: s::BoundOperation, members: Vec<s::SetMember>, progress: s::SetProgress) -> Result<s::SetReport> {
         if !self.writes || !self.gmail() {
             return Err(Error::Unsupported);
         }
@@ -166,7 +169,8 @@ impl Imap {
             let these: Vec<Member> = part.iter().map(|p| p.1).collect();
             let look: Vec<bool> = part.iter().map(|p| members[p.0].look).collect();
             let mut out = vec![SetOutcome::Untouched; part.len()];
-            let done = self.change_part(&mut st.wire, &want, stream, &these, &look, &mut out).await;
+            let upto = part.last().map_or(0, |p| p.0 + 1);
+            let done = self.change_part(&mut st.wire, &want, stream, (&these, &look), &mut out, || progress.begin(upto)).await;
             for (p, outcome) in part.iter().zip(out) {
                 report.members[p.0] = outcome;
             }

@@ -1733,8 +1733,8 @@ impl s::Source for Imap {
     fn apply(&self, op: s::BoundOperation) -> s::Call<'_, s::ApplyReport> {
         Box::pin(self.apply_bound(op))
     }
-    fn apply_alike(&self, op: s::BoundOperation, members: Vec<s::SetMember>) -> s::Call<'_, s::SetReport> {
-        Box::pin(self.apply_members(op, members))
+    fn apply_alike(&self, op: s::BoundOperation, members: Vec<s::SetMember>, progress: s::SetProgress) -> s::Call<'_, s::SetReport> {
+        Box::pin(self.apply_members(op, members, progress))
     }
     fn save_draft<'a>(&'a self, raw: &'a [u8], _thread: Option<&'a str>, previous: Option<&'a s::DraftCopy>) -> s::Call<'a, s::DraftCopy> {
         Box::pin(self.save_draft_copy(raw, previous))

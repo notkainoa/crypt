@@ -167,7 +167,7 @@ fn signed_in<T>(gmail: &Arc<Lock<Gmail>>, work: impl AsyncFnOnce(&Imap) -> T) ->
     })
 }
 fn set(gmail: &Arc<Lock<Gmail>>, op: &s::BoundOperation, members: &[s::SetMember]) -> Result<s::SetReport> {
-    signed_in(gmail, async |source: &Imap| s::Source::apply_alike(source, op.clone(), members.to_vec()).await)
+    signed_in(gmail, async |source: &Imap| s::Source::apply_alike(source, op.clone(), members.to_vec(), s::SetProgress::default()).await)
 }
 fn words(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|l| (*l).to_owned()).collect()
@@ -238,6 +238,33 @@ fn many_mails_take_one_sign_in_and_four_commands_and_end_as_one_at_a_time() {
         assert_eq!(mail(&by_set), mail(&by_one));
         assert!(mail(&by_set).iter().all(|m| !m.labels.contains("\\Inbox") && m.labels.contains("Home") == ((m.uid / 3) % 2 == 0)));
     }
+}
+/// Told before each command's worth is sent, and once stopped nothing more is.
+#[test]
+fn a_set_that_was_stopped_sends_nothing_more() {
+    let gmail = inbox(300);
+    let progress = s::SetProgress::default();
+    let all = members(1..=300);
+    let report = signed_in(&gmail, async |source: &Imap| s::Source::apply_alike(source, done(), all.clone(), progress.clone()).await).unwrap();
+    assert!(report.failed.is_none());
+    assert_eq!(progress.stop(), 300);
+
+    let gmail = inbox(300);
+    let before = mail(&gmail);
+    let progress = s::SetProgress::default();
+    assert_eq!(progress.stop(), 0, "nothing was sent yet");
+    let report = signed_in(&gmail, async |source: &Imap| s::Source::apply_alike(source, done(), all.clone(), progress.clone()).await).unwrap();
+    assert!(matches!(report.failed, Some(Error::Offline)));
+    assert!(report.members.iter().all(|o| *o == SetOutcome::Untouched));
+    assert!(asked(&gmail).iter().all(|l| !l.contains(" STORE ")));
+    assert_eq!(mail(&gmail), before);
+
+    // Nothing to send: it is as wanted.
+    let progress = s::SetProgress::default();
+    let gmail = inbox(3);
+    set(&gmail, &done(), &members(1..=3)).unwrap();
+    signed_in(&gmail, async |source: &Imap| s::Source::apply_alike(source, done(), members(1..=3), progress.clone()).await).unwrap();
+    assert_eq!(progress.stop(), 0);
 }
 #[test]
 fn labels_are_added_before_others_go_and_a_set_is_no_longer_than_its_most() {

@@ -2,7 +2,8 @@
 //! same are made of all their messages at once, with one sign-in and a few commands, not each by
 //! itself. Only messages that are where and as the change expects them are in it. Every other one
 //! goes the old way (mail::perform), which looks it up wherever it is, and ends as it always did.
-//! Mail put into Trash or Spam or taken out of them always goes that way (Store::next_set).
+//! Mail put into Trash or Spam or taken out of them, or moved from one label to another, always goes
+//! that way (Store::next_set).
 use super::*;
 use inbox_store::outbox::Job;
 
@@ -23,8 +24,41 @@ pub(super) struct Sets {
     off: BTreeSet<(String, String)>,
     /// The mailbox and the change of the set under way.
     now: (String, String),
+    /// Its jobs, and how far it got.
+    under: Option<UnderWay>,
+    /// How often in a row the server asked for a pause and nothing was done: each time the next set is
+    /// half as large, should it be the size that it minds.
+    fewer: u32,
+}
+struct UnderWay {
+    /// Each with the state it had before.
+    jobs: Vec<(i64, &'static str)>,
+    progress: s::SetProgress,
+}
+impl UnderWay {
+    fn new(jobs: &[Job], progress: s::SetProgress) -> Self {
+        Self { jobs: jobs.iter().map(|j| (j.id, before(j))).collect(), progress }
+    }
+    /// Stopped from outside, with no answer to come: what it hadn't come to was never sent, and goes
+    /// back into the outbox, or is canceled where it was undone meanwhile. The rest is in doubt.
+    fn stop(self, store: &mut Store) -> Result<()> {
+        let begun = self.progress.stop().min(self.jobs.len());
+        let undone = store.put_back(&self.jobs[begun..])?;
+        let undone = undone.into_iter().map(|j| store.job(j)).collect::<std::result::Result<Vec<_>, _>>()?;
+        if !undone.is_empty() {
+            store.finish_batch(&undone, "canceled", None)?;
+        }
+        Ok(())
+    }
+}
+fn before(j: &Job) -> &'static str {
+    if j.state == "uncertain" { "uncertain" } else { "queued" }
 }
 impl Sets {
+    /// The most changes the next set takes.
+    fn most(&self) -> usize {
+        (MOST >> self.fewer).max(2)
+    }
     /// Whether what next_set found goes as a set.
     fn takes(&mut self, found: &[(Job, String)]) -> bool {
         let Some((j, at)) = found.first() else { return false };
@@ -43,8 +77,8 @@ enum Next {
 /// was cut short, so what it didn't get to is no fault of the message.
 fn next(j: &Job, outcome: s::SetOutcome, refused: bool, cut: bool) -> Next {
     use s::SetOutcome::*;
-    let tried = j.state == "uncertain";
-    let before = if tried { "uncertain" } else { "queued" };
+    let before = before(j);
+    let tried = before == "uncertain";
     match outcome {
         Changed => Next::Settled("applied"),
         // Tried before and the answer lost: as wanted is this change made.
@@ -116,7 +150,10 @@ fn settle(store: &mut Store, sets: &mut Sets, jobs: Vec<Job>, result: Result<s::
     let slow_down = failed.as_ref().is_some_and(|f| matches!(f.trouble_kind(), TroubleKind::RateLimited));
     if failed.is_none() || !settled.is_empty() {
         sets.cut = 0;
-    } else if began && !slow_down {
+        sets.fewer = sets.fewer.saturating_sub(1);
+    } else if slow_down {
+        sets.fewer = (sets.fewer + 1).min(9);
+    } else if began {
         sets.cut += 1;
         if sets.cut >= TRIES {
             sets.cut = 0;
@@ -132,10 +169,23 @@ fn settle(store: &mut Store, sets: &mut Sets, jobs: Vec<Job>, result: Result<s::
 }
 
 impl Worker {
+    /// The account's change under way was cut off from outside (the network went, another computer leads,
+    /// a new password), and no answer comes any more.
+    pub(super) fn cut_off_writes(&mut self, a: &str) -> Result<()> {
+        self.stop_set(a)?;
+        Ok(self.store.interrupt_writes(a)?)
+    }
+    /// Only what a set hadn't come to (also as the app quits: the rest is in doubt at the next start).
+    pub(super) fn stop_set(&mut self, a: &str) -> Result<()> {
+        match self.accounts.get_mut(a).and_then(|w| w.sets.under.take()) {
+            Some(set) => set.stop(&mut self.store),
+            None => Ok(()),
+        }
+    }
     /// Some(false): the account's next change goes by itself. None: not a Gmail account over IMAP.
     pub(super) fn start_gmail_set(&mut self, a: &str, req: Option<u64>, limit: Option<usize>) -> Result<Option<bool>> {
         let sets = &mut self.accounts.get_mut(a).ok_or(Fault::Invalid)?.sets;
-        let Some(found) = self.store.next_set(a, MOST, &sets.alone)? else { return Ok(None) };
+        let Some(found) = self.store.next_set(a, sets.most(), &sets.alone)? else { return Ok(None) };
         if !sets.takes(&found) {
             return Ok(Some(false));
         }
@@ -146,6 +196,10 @@ impl Worker {
         }
         if self.fixture && inbox_source::lab_var_os!("INBOX_TEST_TIMING").is_some() {
             eprintln!("timing gmail_set verb={} jobs={}", jobs[0].verb, jobs.len());
+        }
+        let progress = s::SetProgress::default();
+        if let Some(w) = self.accounts.get_mut(a) {
+            w.sets.under = Some(UnderWay::new(&jobs, progress.clone()));
         }
         // What it read before this write must not be taken as after it.
         self.drop_head(a);
@@ -164,7 +218,7 @@ impl Worker {
             let result = Lane::new(Priority::Interactive)
                 .run(async {
                     let (src, _, _) = remote.open_source(&dir, false).await?;
-                    src.apply_alike(op, members).await.map_err(Fault::from)
+                    src.apply_alike(op, members, progress).await.map_err(Fault::from)
                 })
                 .await;
             Done::GmailSet { a: a1, epoch, jobs, result }
@@ -176,6 +230,7 @@ impl Worker {
         let Some(w) = self.accounts.get_mut(&a).filter(|w| w.run == epoch) else { return };
         w.writing = false;
         w.job = None;
+        w.sets.under = None;
         let (req, limit) = (w.request, w.limit);
         let kept = settle(&mut self.store, &mut w.sets, jobs, result);
         let r = (|| -> Result<()> {

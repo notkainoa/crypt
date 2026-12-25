@@ -780,6 +780,23 @@ pub enum SetOutcome {
     /// Sent, and not seen as wanted afterwards: it may have been changed or not.
     Unsure,
 }
+/// How far a set got, shared with whoever may have to stop it on the way.
+#[derive(Clone, Debug, Default)]
+pub struct SetProgress(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl SetProgress {
+    const STOPPED: usize = usize::MAX;
+    /// The first `upto` messages may have been changed from here on. False: the set was stopped, and
+    /// nothing more may be sent.
+    pub fn begin(&self, upto: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.fetch_update(SeqCst, SeqCst, |n| (n != Self::STOPPED).then_some(n.max(upto))).is_ok()
+    }
+    /// Stops it, and says how many of the first messages may have been changed. None of the others is
+    /// from now on, whatever still runs.
+    pub fn stop(&self) -> usize {
+        self.0.swap(Self::STOPPED, std::sync::atomic::Ordering::SeqCst)
+    }
+}
 pub struct SetReport {
     /// One for each message asked about, in their order.
     pub members: Vec<SetOutcome>,
@@ -970,8 +987,9 @@ pub trait Source: Send + Sync {
     fn apply(&self, operation: BoundOperation) -> Call<'_, ApplyReport>;
     /// The same change (`operation`, whose own targets aren't read) to many messages of one
     /// mailbox at once, each checked by the provider's own ID before and after. A message that
-    /// isn't as expected is left alone and said so. An error: nothing was sent for any.
-    fn apply_alike(&self, _operation: BoundOperation, _members: Vec<SetMember>) -> Call<'_, SetReport> {
+    /// isn't as expected is left alone and said so. An error: nothing was sent for any. `progress` is
+    /// told before anything is sent.
+    fn apply_alike(&self, _operation: BoundOperation, _members: Vec<SetMember>, _progress: SetProgress) -> Call<'_, SetReport> {
         Box::pin(async { Err(SourceError::Unsupported) })
     }
     fn probe(&self, _: ProbeRequest) -> Call<'_, Evidence> {

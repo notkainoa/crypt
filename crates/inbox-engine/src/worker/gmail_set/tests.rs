@@ -106,7 +106,7 @@ impl Source for Server {
         })
     }
     /// As `Source::apply_alike` promises it.
-    fn apply_alike(&self, op: s::BoundOperation, members: Vec<s::SetMember>) -> s::Call<'_, s::SetReport> {
+    fn apply_alike(&self, op: s::BoundOperation, members: Vec<s::SetMember>, _: s::SetProgress) -> s::Call<'_, s::SetReport> {
         Box::pin(async move {
             let mut g = self.0.lock().unwrap();
             if g.trouble == Trouble::Unsupported {
@@ -251,11 +251,11 @@ impl World {
     /// One connection's worth, as start_sync picks it. False: nothing left.
     fn step(&mut self) -> bool {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let found = self.store.next_set(A, MOST, &self.sets.alone).unwrap().unwrap();
+        let found = self.store.next_set(A, self.sets.most(), &self.sets.alone).unwrap().unwrap();
         if !self.singly && self.sets.takes(&found) {
             self.sign_ins += 1;
             let (op, jobs, members) = take(&mut self.store, found).unwrap();
-            let result = rt.block_on(self.server.apply_alike(op, members)).map_err(Fault::from);
+            let result = rt.block_on(self.server.apply_alike(op, members, s::SetProgress::default())).map_err(Fault::from);
             settle(&mut self.store, &mut self.sets, jobs, result).unwrap();
             assert!(self.store.sending_jobs(A).unwrap().is_empty());
             return true;
@@ -359,26 +359,30 @@ fn a_small_set_is_one_too_and_a_single_mail_goes_as_before() {
 }
 #[test]
 fn mail_changed_elsewhere_ends_as_one_at_a_time() {
-    let (now, before) = alike("elsewhere", 12, |w| {
-        {
-            let mut g = w.server();
-            // Gone; in Trash; another number; done already; labelled already.
-            g.mail.remove(&entry(1));
-            let m = g.mail.get_mut(&entry(2)).unwrap();
-            (m.home, m.uid) = ("trash", 90);
-            g.mail.get_mut(&entry(3)).unwrap().uid = 91;
-            g.mail.get_mut(&entry(5)).unwrap().labels.clear();
-            g.mail.get_mut(&entry(7)).unwrap().labels.insert("work".into());
-        }
-        let op = w.queue(1..=12, &MailAction::Move { collection: folder("work") });
-        w.work();
-        let undo = w.undo(op);
-        w.server().mail.get_mut(&entry(9)).unwrap().labels = ["in".to_owned(), "work".to_owned()].into();
-        w.work();
-        vec![op, undo]
-    });
-    // Those that needed it went by themselves, and the others shared theirs.
-    assert!(now.sign_ins < before.sign_ins, "{} and {}", now.sign_ins, before.sign_ins);
+    // (A move to a label is no set.)
+    for (act, set) in [(MailAction::Archive, true), (label("work", true), true), (MailAction::Move { collection: folder("work") }, false)] {
+        let (now, before) = alike("elsewhere", 12, |w| changed_elsewhere(w, &act));
+        // Those that needed it went by themselves, and the others shared theirs.
+        assert_eq!(now.sign_ins < before.sign_ins, set, "{act:?}: {} and {}", now.sign_ins, before.sign_ins);
+    }
+}
+fn changed_elsewhere(w: &mut World, act: &MailAction) -> Vec<i64> {
+    {
+        let mut g = w.server();
+        // Gone; in Trash; another number; done already; labelled already.
+        g.mail.remove(&entry(1));
+        let m = g.mail.get_mut(&entry(2)).unwrap();
+        (m.home, m.uid) = ("trash", 90);
+        g.mail.get_mut(&entry(3)).unwrap().uid = 91;
+        g.mail.get_mut(&entry(5)).unwrap().labels.clear();
+        g.mail.get_mut(&entry(7)).unwrap().labels.insert("work".into());
+    }
+    let op = w.queue(1..=12, act);
+    w.work();
+    let undo = w.undo(op);
+    w.server().mail.get_mut(&entry(9)).unwrap().labels = ["in".to_owned(), "work".to_owned()].into();
+    w.work();
+    vec![op, undo]
 }
 #[test]
 fn a_change_the_server_never_makes_is_told_as_before() {
@@ -438,7 +442,7 @@ fn undo_while_a_set_is_under_way_or_in_doubt_ends_where_it_began() {
         let (change, jobs, members) = take(&mut w.store, found).unwrap();
         w.undo(op);
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let result = rt.block_on(w.server.apply_alike(change, members)).map_err(Fault::from);
+        let result = rt.block_on(w.server.apply_alike(change, members, s::SetProgress::default())).map_err(Fault::from);
         settle(&mut w.store, &mut w.sets, jobs, result).unwrap();
         w.work();
         assert_eq!((w.there(), w.here()), (start.there(), start.here()), "{trouble:?}");
@@ -501,35 +505,84 @@ fn a_set_cut_in_the_middle_and_undone_ends_where_it_began() {
         assert_eq!((w.there(), w.here()), (start.there(), start.here()), "{made}");
     }
 }
-/// The person moved mail to a label and took it back while another device put that label on, or moved the
-/// mail. What the other device did stays, and nothing is sent.
+/// The person archived mail and took it back while another device archived some of it too, or moved it.
+/// What the other device did stays, and nothing is sent.
 #[test]
 fn an_undo_leaves_what_another_device_did() {
-    let mut w = world("device", 8, true);
-    // (The odd ones have no label yet.)
-    let op = {
-        let targets: Vec<(String, Vec<String>)> = [1, 3, 5, 7].iter().map(|i| (format!("t{i}"), vec![entry(*i)])).collect();
-        w.store.queue_mail_many(A, &targets, &MailAction::Move { collection: folder("work") }, NOW).unwrap().unwrap()
-    };
+    let mut w = world("device", 4, true);
+    let op = w.queue(1..=4, &MailAction::Archive);
     {
         let mut g = w.server();
-        g.mail.get_mut(&entry(1)).unwrap().labels.insert("work".into());
-        g.mail.get_mut(&entry(3)).unwrap().labels.insert("work".into());
-        g.mail.get_mut(&entry(5)).unwrap().uid = 91;
-        let m = g.mail.get_mut(&entry(7)).unwrap();
+        g.mail.get_mut(&entry(1)).unwrap().labels.remove("in");
+        g.mail.get_mut(&entry(2)).unwrap().labels.remove("in");
+        g.mail.get_mut(&entry(3)).unwrap().uid = 91;
+        let m = g.mail.get_mut(&entry(4)).unwrap();
         (m.home, m.uid) = ("trash", 92);
     }
     let as_the_other_left_it = w.there();
     let undo = undone_under_way(&mut w, op, |w, change, members| {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let report = rt.block_on(w.server.apply_alike(change, members)).map_err(Fault::from)?;
-        assert_eq!(report.members, [SetOutcome::Partly, SetOutcome::Partly, SetOutcome::Elsewhere, SetOutcome::Elsewhere]);
+        let report = rt.block_on(w.server.apply_alike(change, members, s::SetProgress::default())).map_err(Fault::from)?;
+        assert_eq!(report.members, [SetOutcome::Already, SetOutcome::Already, SetOutcome::Elsewhere, SetOutcome::Elsewhere]);
         Ok(report)
     });
-    assert_eq!(states(&w, op), ["canceled".to_owned()].into());
+    assert_eq!(states(&w, op), ["canceled".to_owned(), "satisfied".to_owned()].into());
     assert_eq!(states(&w, undo), ["canceled".to_owned()].into());
     assert_eq!(w.work(), 0);
     assert_eq!(w.there(), as_the_other_left_it);
+}
+/// The network goes, or the app quits, while a set is under way, and no answer ever comes. The person
+/// undoes it, before that or after, and archives some of it on a phone.
+#[test]
+fn a_set_cut_off_from_outside_is_in_doubt_only_as_far_as_it_got() {
+    for (begun, undone_first) in [(0, false), (0, true), (3, false), (3, true)] {
+        let mut w = world("cut-off", 8, true);
+        let op = w.queue(1..=8, &MailAction::Archive);
+        let found = w.store.next_set(A, MOST, &w.sets.alone).unwrap().unwrap();
+        let (_, jobs, _) = take(&mut w.store, found).unwrap();
+        let progress = s::SetProgress::default();
+        let under = UnderWay::new(&jobs, progress.clone());
+        assert!(begun == 0 || progress.begin(begun));
+        if undone_first {
+            w.undo(op);
+        }
+        under.stop(&mut w.store).unwrap();
+        w.store.interrupt_writes(A).unwrap();
+        assert!(!progress.begin(8), "what still runs sends nothing more");
+        let doubt = w.ends(op).into_iter().filter(|e| e.1 == "uncertain").count();
+        assert_eq!(doubt, begun, "{undone_first}");
+        if !undone_first {
+            w.undo(op);
+        }
+        assert_eq!(w.ends(op).into_iter().filter(|e| e.1 == "canceled").count(), 8 - begun);
+        // (On the phone: some that this set never came to.)
+        for i in 5..=8 {
+            w.server().mail.get_mut(&entry(i)).unwrap().labels.remove("in");
+        }
+        let as_the_phone_left_it = w.there();
+        w.work();
+        assert_eq!(w.there(), as_the_phone_left_it, "{begun} {undone_first}");
+    }
+}
+/// A server that answers a set with a limit each time: it may be the size that it minds.
+#[test]
+fn sets_get_smaller_while_the_server_only_asks_for_a_pause() {
+    let mut w = world("smaller", 20, true);
+    w.queue(1..=20, &MailAction::Archive);
+    let slow = || s::SourceError::Provider(s::ProviderFailure::local(s::FailureKind::RateLimited, "rateLimited"));
+    let mut sizes = vec![];
+    for _ in 0..12 {
+        let found = w.store.next_set(A, w.sets.most(), &w.sets.alone).unwrap().unwrap();
+        sizes.push(w.sets.most());
+        let (_, jobs, members) = take(&mut w.store, found).unwrap();
+        settle(&mut w.store, &mut w.sets, jobs, Ok(s::SetReport { members: vec![SetOutcome::Untouched; members.len()], refused: false, failed: Some(slow()) })).unwrap();
+    }
+    assert_eq!(sizes, [1000, 500, 250, 125, 62, 31, 15, 7, 3, 2, 2, 2]);
+    assert!(w.sets.alone.is_empty());
+    // As it takes them again they grow, and the queue gets to its end.
+    w.work();
+    assert_eq!(w.sets.most(), 31);
+    assert!(w.there().values().all(|m| !m.labels.contains("in")));
 }
 /// Mail goes by itself only after sets that got nowhere, and never because the server wants less.
 #[test]
@@ -584,7 +637,7 @@ fn an_app_that_stops_in_the_middle_goes_on_from_there() {
         let (change, _, members) = take(&mut w.store, found).unwrap();
         if made {
             let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            assert!(rt.block_on(w.server.apply_alike(change, members)).is_ok());
+            assert!(rt.block_on(w.server.apply_alike(change, members, s::SetProgress::default())).is_ok());
         }
         // The next start: what was being sent is in doubt, and nothing is remembered.
         w.store.init_outbox().unwrap();

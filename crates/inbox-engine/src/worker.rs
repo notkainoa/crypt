@@ -990,6 +990,7 @@ attach::clean_partial(&o.profile);
     if w.peers.is_some(){w.leave_now();}
     w.flush_drafts_at_quit().await;
     w.withdraw_sends(None);
+    for a in w.accounts.keys().cloned().collect::<Vec<_>>(){crate::log::ok_or_note("a set not put back",w.stop_set(&a));}
     drop(incoming);w.jobs.shutdown().await;let _stopped_ui=read_ui_stop.send(None);let _stopped_bg=read_bg_stop.send(None);reader_ui.join().map_err(|_|Fault::Closed)?;reader_bg.join().map_err(|_|Fault::Closed)?;w.release_google_budgets().await?;
     // Fold the write-ahead log back into the database so a quit leaves no large -wal file.
     #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]{w.monitor=None;}
@@ -4985,7 +4986,7 @@ impl Worker {
                     secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file)
                         .and_then(|v| v.replace(&password))
                         .map_err(|_| Fault::Credentials)?;
-                    self.store.interrupt_writes(&a)?;
+                    self.cut_off_writes(&a)?;
                     self.store.set_imap_signin_needed(&a, false)?;
                     self.store.reset_linked_submission(&a)?;
                     if let Some(w) = self.accounts.remove(&a) {

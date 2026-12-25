@@ -225,6 +225,27 @@ fn trash_spam_and_mail_nobody_has_seen_in_all_mail_go_by_themselves() {
     let second = BTreeSet::from([set[1].0.id]);
     assert_eq!(st.next_set("ana", 1000, &second).unwrap().unwrap().len(), 1);
 }
+/// From one label to another is two commands, and its undo too. One label put on or taken off is one.
+#[test]
+fn a_move_between_labels_goes_by_itself() {
+    let (_dir, mut st) = store("moves");
+    account(&mut st, "ana", GMAIL, 4);
+    let work = || folder("ana", "work");
+    let op = queue(&mut st, "ana", true, &[1, 2, 3, 4], &MailAction::Move { collection: work() });
+    assert!(next(&st, "ana").is_empty());
+    finish(&mut st, op);
+    let undo = st.undo_mail(op, NOW).unwrap().unwrap();
+    assert!(next(&st, "ana").is_empty(), "its undo");
+    finish(&mut st, undo);
+    for act in [MailAction::Label { collection: work(), apply: true }, MailAction::Label { collection: work(), apply: false }, MailAction::Archive] {
+        let op = queue(&mut st, "ana", true, &[1, 2, 3, 4], &act);
+        assert_eq!(next(&st, "ana").len(), 4, "{act:?}");
+        finish(&mut st, op);
+        let undo = st.undo_mail(op, NOW).unwrap().unwrap();
+        assert_eq!(next(&st, "ana").len(), 4, "undo of {act:?}");
+        finish(&mut st, undo);
+    }
+}
 #[test]
 fn another_imap_account_is_batched_as_before() {
     let (_dir, mut st) = store("plain");

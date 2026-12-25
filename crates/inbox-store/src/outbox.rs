@@ -417,7 +417,9 @@ impl Store {
     /// All are in one mailbox: All Mail for labels, which keeps a message's number whatever its
     /// labels. Trash and Spam are no such labels (a message leaves All Mail for them, and gets
     /// another number), so what puts mail there or takes it out isn't in a set, and nor are the
-    /// jobs in `alone`. Empty: the next job goes by itself. None: not such an account.
+    /// jobs in `alone`. Nor is a move from one label to another: that is two commands, and cut off
+    /// between them many messages would have both labels, which an undo can't tell from what another
+    /// device did. Empty: the next job goes by itself. None: not such an account.
     pub fn next_set(&self, a: &str, max: usize, alone: &std::collections::BTreeSet<i64>) -> Result<Option<Vec<(Job, String)>>> {
         let gmail = self.db.query_row("SELECT instr(' '||upper(server_caps)||' ',' X-GM-EXT-1 ')>0 FROM imap_accounts WHERE a=?1", [a], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false);
         if !gmail {
@@ -427,6 +429,12 @@ impl Store {
         let Some(first) = self.next_write(a, 0)?.filter(|j| !alone.contains(&j.id) && matches!(j.verb.as_str(), "flag" | "labels")) else { return Ok(Some(out)) };
         let away: Vec<String> = self.db.prepare("SELECT 'box:'||id FROM collections WHERE a=?1 AND role IN ('trash','junk')")?.query_map([a], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         if first.patches.iter().any(|(f, _, _)| away.contains(f)) {
+            return Ok(Some(out));
+        }
+        // (All Mail is where a message is without the Inbox's label, not a label of its own.)
+        let all: Vec<String> = self.db.prepare("SELECT 'box:'||id FROM collections WHERE a=?1 AND role='archive'")?.query_map([a], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let labels = |on: bool| first.patches.iter().any(|(f, _, d)| f.starts_with("box:") && *d == on && !all.contains(f));
+        if labels(true) && labels(false) {
             return Ok(Some(out));
         }
         let Some((folder, _)) = self.last_seen(a, &first)? else { return Ok(Some(out)) };
