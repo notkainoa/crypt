@@ -1493,9 +1493,15 @@ impl Worker {
     /// A conversation that was sorted before, sorted again by this computer's rules alone. `keep_words`:
     /// what its row says stays while the mail it is about is the same.
     fn sort_by_rules(&mut self, account: &str, conversation: &str, keep_words: bool) {
-        let Ok(Some((before, _))) = self.store.triage_record(account, conversation) else { return };
         let now = submission::now();
         let mut updated = Vec::new();
+        if let Some((snap, record)) = self.decided_by_rules(account, conversation, keep_words, now) {
+            self.commit_single_record(&snap, &record, now, &mut updated);
+        }
+        crate::log::ok_or_note("tell of an answered conversation", self.aplos_changed(updated));
+    }
+    fn decided_by_rules(&self, account: &str, conversation: &str, keep_words: bool, now: i64) -> Option<(ThreadSnapshot, TriageRecord)> {
+        let Ok(Some((before, _))) = self.store.triage_record(account, conversation) else { return None };
         match heuristic::snapshot_thread(&self.store, account, conversation) {
             Ok(Some(snap)) => {
                 let mut record = heuristic::classify(&snap, now).record;
@@ -1503,12 +1509,34 @@ impl Worker {
                 if keep_words && (snap.replied || before.decided_from_entry == record.decided_from_entry) && before.short_summary.is_some() {
                     record.short_summary = before.short_summary;
                 }
-                self.commit_single_record(&snap, &record, now, &mut updated);
+                Some((snap, record))
             }
-            Ok(None) => {}
-            Err(e) => crate::log::note("sorting an answered conversation failed", e),
+            Ok(None) => None,
+            Err(e) => {
+                crate::log::note("sorting an answered conversation failed", e);
+                None
+            }
         }
-        crate::log::ok_or_note("tell of an answered conversation", self.aplos_changed(updated));
+    }
+    /// `aplos_answered` for a portion of an account's conversations, `about` them all: one write, and
+    /// told once.
+    pub(super) fn aplos_answered_all(&mut self, account: &str, answered: &[String], about: Vec<Key>) -> Result<()> {
+        let now = submission::now();
+        let mut records = Vec::new();
+        for c in answered {
+            if let Some((snap, record)) = self.decided_by_rules(account, c, true, now) {
+                self.maybe_hold_visible(&snap.account, &snap.conversation, &record, now);
+                records.push((record, snap.expect_rev));
+            }
+        }
+        let commits = self.store.put_thread_triages(&records, now)?;
+        let updated: Vec<Key> = records.iter().zip(&commits).filter(|(_, c)| matches!(c, TriageCommit::Written { .. })).map(|((r, _), _)| Key::new(&r.account, &r.conversation)).collect();
+        self.changed(vec![account.to_owned()], about, false, true, true, false)?;
+        if !updated.is_empty() {
+            let rev = self.store.triage_rev()?;
+            self.notice(Notice::Triage { rev, updated });
+        }
+        Ok(())
     }
 
     fn newest_message_is_external(&self, account: &str, conversation: &str, own: &[String]) -> bool {

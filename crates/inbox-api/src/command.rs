@@ -307,6 +307,18 @@ pub enum Command {
     /// one of its verified send-as addresses; refused fromNotVerified otherwise), or back to the
     /// provider's own default (None). Gmail's own setting is not changed. Answers Configured.
     SetDefaultFrom { account: String, address: Option<String> },
+    /// The person says which addresses are theirs on this IMAP account (aliases, or ones on their
+    /// own domain that arrive in the same mailbox), all or none. One confirmed is in From, it is
+    /// "me" everywhere, and mail that came to it is answered from it; mail never goes from one they
+    /// haven't confirmed. One dropped isn't theirs, or no longer: out of From, and never suggested
+    /// again. The account's first address is SetImapIdentity's. Refused: of a Google account, whose
+    /// list is Google's; "fromRewritten", where the server sends every message from the sign-in
+    /// address (Gmail with an app password); "addressElsewhere", for an address that is another
+    /// account here. Answers Configured.
+    ChangeAddresses { account: String, confirm: Vec<crate::mail::OwnAddress>, drop: Vec<String> },
+    /// Addresses that look like the person's on this IMAP account, by its own mail, the likeliest
+    /// first: they decide (ChangeAddresses). Answers SuggestedAddresses.
+    SuggestedAddresses { account: String },
     /// Round 12: send a message refused as MaybeSentElsewhere anyway (the person chose to):
     /// held again, its resemblance check off. Answers Submission.
     SendAnyway(i64),
@@ -1069,6 +1081,7 @@ impl Command {
             | Self::RespondInvitation { .. }
             | Self::CheckStep { .. }
             | Self::SetDefaultFrom { .. }
+            | Self::ChangeAddresses { .. }
             | Self::SendAnyway(_)
             | Self::Unreadable(_)
             | Self::RetryUnreadable(_)
@@ -1111,6 +1124,7 @@ impl Command {
             | Self::MailSummary(_)
             | Self::BulkParts(_)
             | Self::SentCounts { .. }
+            | Self::SuggestedAddresses { .. }
             | Self::AddPrepared(_)
             | Self::DiscardPrepared(_)
             | Self::SetImapPassword { .. }
@@ -1247,6 +1261,7 @@ impl Command {
             | Self::Invitation { .. }
             | Self::LabelImpact { .. }
             | Self::SentCounts { .. }
+            | Self::SuggestedAddresses { .. }
             | Self::Snoozes(_)
             | Self::ImageSenders
             | Self::Unreadable(_)
@@ -1272,6 +1287,7 @@ impl Command {
             | Self::ForbidImages(_)
             | Self::SetAutoImages(_)
             | Self::SetDefaultFrom { .. }
+            | Self::ChangeAddresses { .. }
             | Self::PutDraft { .. }
             | Self::PutRule(_)
             | Self::DeleteRule(_)
@@ -1516,6 +1532,7 @@ impl Command {
             | Self::CheckStep { .. }
             | Self::ProviderFacts { .. }
             | Self::SetDefaultFrom { .. }
+            | Self::ChangeAddresses { .. }
             | Self::Unreadable(_)
             | Self::RetryUnreadable(_)
             | Self::Snooze { .. }
@@ -1545,6 +1562,7 @@ impl Command {
             | Self::ListOutgoing(_)
             | Self::ConfigureImapWrites { .. }
             | Self::SentCounts { .. }
+            | Self::SuggestedAddresses { .. }
             | Self::PrepareImap { .. }
             | Self::SetImapPassword { .. }
             | Self::Directory
@@ -1676,6 +1694,7 @@ impl Command {
             | Self::SearchMail { .. }
             | Self::Locate(_)
             | Self::DraftRows { .. }
+            | Self::SuggestedAddresses { .. }
             | Self::Files { .. }
             | Self::SenderGroups
             | Self::NewsletterReading

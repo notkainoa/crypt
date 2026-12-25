@@ -59,6 +59,11 @@ pub enum Pending {
     Writes(String),
     /// SetDefaultFrom: the directory brings the change.
     DefaultFrom,
+    /// An address confirmed or dropped: the directory brings the change, and the rest of the
+    /// account's suggestions are read again.
+    OwnAddress(String),
+    /// The addresses that may be the person's on this account (SuggestedAddresses): a local read.
+    SuggestedAddresses(String),
     /// Settings › OpenCode: how it stands, or how a connect or a model change went.
     OpenCode,
     /// Settings › OpenCode's status: a local read, so a headless run waits for it.
@@ -97,6 +102,7 @@ impl Pending {
             Pending::FollowUps => true,
             Pending::QuietList => true,
             Pending::Snoozes => true,
+            Pending::SuggestedAddresses(_) => true,
             Pending::Rule(a) => a.local(),
             _ => false,
         }

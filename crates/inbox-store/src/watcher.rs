@@ -30,12 +30,17 @@ impl Store {
             WHERE NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (m.a,m.box)=(b.a,b.id)
                              WHERE (m.a,m.entry)=(v.a,v.entry) AND b.role IN ('sent','drafts'))
               AND NOT EXISTS(SELECT 1 FROM send_as s WHERE s.a=v.a AND s.address=e.endpoint COLLATE NOCASE)
+              AND NOT EXISTS(SELECT 1 FROM account_address d WHERE d.a=v.a AND d.address=e.endpoint AND d.confirmed)
               AND NOT EXISTS(SELECT 1 FROM accounts a WHERE a.id=v.a AND a.endpoint=e.endpoint COLLATE NOCASE)
               AND NOT EXISTS(SELECT 1 FROM imap_accounts i WHERE i.a=v.a AND i.username=e.endpoint COLLATE NOCASE)";
         let insert = format!(
             "INSERT OR IGNORE INTO watcher_event(a,kind,at_ms,entry,conversation)
             SELECT v.a,'message.new',v.at_ms,v.entry,v.conversation {incoming}"
         );
+        // One made before the person could confirm addresses doesn't know them.
+        if tx.prepare("SELECT 1 FROM sqlite_master WHERE name='watcher_incoming' AND instr(sql,'account_address')=0")?.exists([])? {
+            tx.execute_batch("DROP TRIGGER watcher_incoming")?;
+        }
         tx.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS watcher_incoming AFTER INSERT ON arrival BEGIN
             {insert} AND v.seq=new.seq; END;"

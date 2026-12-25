@@ -1121,6 +1121,20 @@ The person answers Accepted, Maybe or Declined, and that goes back to the organi
 - **Rows** (2e2f0ab): `Summary.facts.arrived_at`, the address the newest message arrived at.
 - **Default From** (24bc65e): `Command::SetDefaultFrom { account, address }` (None: the provider's
   own); Gmail's setting is not changed.
+- **An IMAP account's other addresses** (schema 30, `account_address`): no server lists an account's
+  aliases or custom-domain addresses, so the person says which are theirs.
+  `Command::SuggestedAddresses { account }` answers those the account's own mail points to (sent from,
+  or written to alone by three senders' domains or more; lists, spam and private relay addresses left
+  out), `ChangeAddresses { account, confirm, drop }` decides, all or none. A
+  confirmed one is in `Account.identities` (so in From, "me", and what a reply leaves out), a mail that
+  came to it is answered from it, and nothing is ever sent from one not confirmed. A server that
+  refuses a From (`SendFailure::SenderNotAllowed`) leaves the draft as it was. Gmail with an app
+  password doesn't refuse one but puts the sign-in address there, so nothing is suggested or taken
+  there (`fromRewritten`); any other server whose copy in Sent is from another address than the one
+  chosen is said in `Account.identity_facts` (`passed` false, why "rewritten"). The
+  last message says: a later one whose copy is right takes that back. Recent conversations are sorted
+  again in portions after the answer; `addresses-to-sort.json` in the profile's folder says what a quit
+  cut off, and the next start finishes it.
 - **Send size** (89960d2): `Account.send_limit` is what fits once encoded: Gmail about 18.2 MB of
   files in a 25 MB message.
 - **Twin drafts** (b33b1de): `SendFailure::MaybeSentElsewhere { entry }` and `Command::SendAnyway(op)`.

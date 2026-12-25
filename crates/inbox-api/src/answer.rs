@@ -128,6 +128,8 @@ pub enum Answer {
     /// (address lowercased, messages in Sent from it), most first; addresses not used are
     /// left out (0).
     SentCounts(Vec<(String, usize)>),
+    /// Addresses that may be the person's on an IMAP account (Command::SuggestedAddresses).
+    SuggestedAddresses(Vec<crate::mail::SuggestedAddress>),
     Prepared(TestedImap),
     Directory(DirectoryPage),
     View(ListPage),

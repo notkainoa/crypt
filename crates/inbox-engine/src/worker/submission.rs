@@ -21,20 +21,10 @@ impl Worker {
             .map(|e| self.store.origin(a, e))
             .transpose()?
             .flatten();
-        // Round 12: the address it arrived at first (inbox_mail::arrived_at), then To, Cc and
-        // the delivery headers, for select_from to take the first verified identity among them.
+        // Its own address where they sent it themselves, else the one it arrived at, then To, Cc and the
+        // delivery headers, for select_from to take the first verified identity among them.
         let primary = self.store.identity(a).ok().map(|v| v.1);
-        let addressed = origin
-            .as_ref()
-            .map(|o| {
-                inbox_mail::arrived_at(&owners, primary.as_deref(), &o.delivery_addresses, &o.to, &o.cc)
-                    .into_iter()
-                    .chain(o.to.iter().cloned())
-                    .chain(o.cc.iter().cloned())
-                    .chain(o.delivery_addresses.iter().cloned())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let addressed = origin.as_ref().map(|o| inbox_mail::answer_from(&owners, primary.as_deref(), o)).unwrap_or_default();
         let selected = self.store.select_from(a, from, &addressed)?;
         // The quote's date in the person's zone at the time it was sent, in the app's own words.
         let clock = inbox_core::LocalClock::now();

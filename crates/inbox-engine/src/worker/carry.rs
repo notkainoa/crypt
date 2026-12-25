@@ -18,23 +18,7 @@ impl Worker {
             .transpose()?
             .flatten();
         let primary = self.store.identity(account).ok().map(|v| v.1);
-        let addressed = origin
-            .as_ref()
-            .map(|o| {
-                inbox_mail::arrived_at(
-                    &owners,
-                    primary.as_deref(),
-                    &o.delivery_addresses,
-                    &o.to,
-                    &o.cc,
-                )
-                .into_iter()
-                .chain(o.to.iter().cloned())
-                .chain(o.cc.iter().cloned())
-                .chain(o.delivery_addresses.iter().cloned())
-                .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let addressed = origin.as_ref().map(|o| inbox_mail::answer_from(&owners, primary.as_deref(), o)).unwrap_or_default();
         let selected = self.store.select_from(account, from, &addressed)?;
         let clock = inbox_core::LocalClock::now();
         let mut d = inbox_mail::make_draft_dated(account, &owners, mode, origin, |t| clock.mail_date(t))
@@ -88,7 +72,7 @@ impl Worker {
                 d
             }
         };
-        if let Some(addr) = from {
+        if let Some(addr) = from.filter(|v| !d.from.as_deref().is_some_and(|had| had.eq_ignore_ascii_case(v))) {
             d.from = Some(self.store.select_from(account, Some(addr), &[])?.address);
         }
         inbox_mail::normalize_recipients(&mut fields);

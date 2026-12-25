@@ -67,6 +67,12 @@ pub struct GoogleInput {
     pub api_base: Option<String>,
     pub paste: bool,
 }
+/// A mail server that doesn't refuse a From it doesn't know, but puts the sign-in address there:
+/// Gmail's, signed in to with an app password. What it would let through is only in Gmail's own
+/// settings, which such a sign-in can't read.
+pub fn rewrites_from(host: &str) -> bool {
+    matches!(host.trim_end_matches('.').to_ascii_lowercase().as_str(), "imap.gmail.com" | "imap.googlemail.com" | "smtp.gmail.com" | "smtp.googlemail.com" | "smtp-relay.gmail.com")
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MailIdentity {
     pub name: String,

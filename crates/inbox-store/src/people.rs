@@ -177,8 +177,12 @@ fn index(
     }
     Ok(())
 }
-/// The person's own address on this account (its address, sign-in or a send-as identity).
+/// The person's own address on this account (its address, sign-in, a send-as identity or one they
+/// confirmed).
 fn own(tx: &Transaction, a: &str, addr: &str) -> Result<bool> {
+    if confirmed(tx, a, addr)? {
+        return Ok(true);
+    }
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1 AND endpoint=?2 COLLATE NOCASE)", params![a, addr], |r| r.get::<_, bool>(0))? {
         return Ok(true);
     }
@@ -188,6 +192,10 @@ fn own(tx: &Transaction, a: &str, addr: &str) -> Result<bool> {
     }
     let aliases: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='send_as')", [], |r| r.get(0))?;
     Ok(aliases && tx.query_row("SELECT EXISTS(SELECT 1 FROM send_as WHERE a=?1 AND address=?2 COLLATE NOCASE)", params![a, addr], |r| r.get(0))?)
+}
+/// An address the person confirmed for an IMAP account (addresses.rs).
+fn confirmed(tx: &Transaction, a: &str, addr: &str) -> Result<bool> {
+    Ok(tx.prepare_cached("SELECT 1 FROM account_address WHERE a=?1 AND address=?2 AND confirmed")?.exists(params![a, addr])?)
 }
 fn hit(r: &rusqlite::Row) -> rusqlite::Result<PersonHit> {
     Ok(PersonHit {
@@ -214,7 +222,7 @@ impl Store {
         };
         // A message that went: the person's own address in From, an alias, or placed in Sent;
         // and not a draft, which wins over Sent.
-        let wrote = format!("((coalesce(ac.endpoint=e.endpoint COLLATE NOCASE,0){aliases}) OR EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='sent')) AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='drafts')");
+        let wrote = format!("((coalesce(ac.endpoint=e.endpoint COLLATE NOCASE,0){aliases} OR EXISTS(SELECT 1 FROM account_address d WHERE d.a=e.a AND d.address=e.endpoint AND d.confirmed)) OR EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='sent')) AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='drafts')");
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='correspondent')",
             [],
@@ -429,6 +437,9 @@ pub(super) fn observe(tx: &Transaction, a: &str, m: &s::Entry) -> Result<()> {
     let mut written = own
         .as_deref()
         .is_some_and(|v| v.eq_ignore_ascii_case(sender));
+    if !google && !written {
+        written = confirmed(tx, a, sender)?;
+    }
     if google && !written {
         written = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM send_as WHERE a=? AND address=? COLLATE NOCASE)",

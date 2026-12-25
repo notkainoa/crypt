@@ -18,6 +18,7 @@ pub mod reveal;
 pub mod notice;
 pub mod preview;
 pub mod opencode;
+pub mod own_addresses;
 pub mod rows;
 pub mod remote;
 pub mod servers;

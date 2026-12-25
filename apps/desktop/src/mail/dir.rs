@@ -351,6 +351,8 @@ pub struct Dir {
     scene_trouble: Option<inbox_api::Trouble>,
     /// `show_refused`'s.
     scene_refused: bool,
+    /// `show_addresses`'s.
+    scene_addresses: Vec<String>,
     /// `show_one`'s.
     scene_one: bool,
     /// `show_offline`'s.
@@ -428,7 +430,20 @@ impl Dir {
         self.scene_refused = true;
         self.troubled();
     }
+    /// A headless scene's: the first account is an iCloud one, with these addresses.
+    pub fn show_addresses(&mut self, all: Vec<String>) {
+        self.scene_addresses = all;
+        self.troubled();
+    }
     fn troubled(&mut self) {
+        if let (Some(first), Some(a)) = (self.scene_addresses.first(), self.accounts.first_mut()) {
+            a.info.kind = "imap".into();
+            a.info.name = "iCloud".into();
+            a.info.address = Some(first.clone());
+            a.server = Some("imap.mail.me.com".into());
+            a.rights.can_send = true;
+            a.identities = self.scene_addresses.iter().map(|x| serde_json::from_value(serde_json::json!({ "address": x, "name": "Jordan Reed", "default": x == first, "verified": true, "signature_html": "", "signature": "" }))).collect::<Result<_, _>>().unwrap_or_default();
+        }
         if self.scene_one {
             self.accounts.truncate(1);
         }
@@ -501,7 +516,7 @@ impl Dir {
             || (&self.inbox, &self.starred, &self.provider_inbox, &self.provider_starred) != (inbox, starred, provider_inbox, provider_starred)
             || (&self.disk_full, &self.damaged, &self.download_anyway, &self.leaves_replies, &self.network, &self.repairing) != (disk_full, damaged, download_anyway, leaves_replies, network, repairing)
             || self.failed_sign_in != *failed_sign_in;
-        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_offline: self.scene_offline, scene_one: self.scene_one, repair };
+        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_addresses: std::mem::take(&mut self.scene_addresses), scene_offline: self.scene_offline, scene_one: self.scene_one, repair };
         self.progress.retain(|(a, _)| self.accounts.iter().any(|x| x.info.id == *a));
         crate::parts::mark::set_marks(&self.accounts);
         let now = inbox_core::time::since_epoch().as_millis() as i64;
@@ -905,6 +920,8 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Provider(p) if p.reason == "noSecretService" => p.sentence(),
         // The mailbox's own reasons (inbox-store's `Fault::from`), each after what didn't happen.
         Fault::Provider(p) if p.reason == "cameMeanwhile" => "New mail has just come in, so it stays.",
+        Fault::Provider(p) if p.reason == "addressElsewhere" => crate::words::OWN_ADDRESS_ELSEWHERE,
+        Fault::Provider(p) if p.reason == "fromRewritten" => crate::words::OWN_ADDRESS_REWRITTEN,
         Fault::Provider(p) if p.reason == "changedSince" => "It was changed again since.",
         Fault::Provider(p) if p.reason == "undoTooLate" => "It's too late for that, or already undone.",
         Fault::Provider(p) if p.reason == "noTrashFolder" => "This account has no Trash folder.",

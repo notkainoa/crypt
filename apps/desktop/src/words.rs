@@ -375,6 +375,7 @@ pub fn unusable_short(why: &str) -> &'static str {
 pub fn unusable_line(address: &str, why: &str) -> String {
     let t = match why {
         "notVerified" => "{address} isn't verified in Gmail, so it can't send yet. Choose another From.",
+        "notConfirmed" => "{address} isn't one of this account's addresses here. Add it in Settings, or choose another From.",
         _ => "{address} is no longer an address of this account. Choose another From.",
     };
     fill(t, &[("address", address)])
@@ -409,7 +410,15 @@ pub fn goes_at(clock: &inbox_core::time::LocalClock, at_ms: i64) -> String {
 
 /// The server refused the From address (SMTP 553 5.7.1, Gmail's sender refused): another From
 /// is the way on. Round 18: with only one address to send from, there is no other From to choose.
-pub const SENDER_REFUSED: &str = "The server doesn't let this account send from that address. Choose another From.";
+pub const SENDER_REFUSED: &str = "This account can't send from that address. Choose another From.";
+/// The same, before it is sent: an IMAP account's address that isn't confirmed there.
+pub const FROM_NOT_CONFIRMED: &str = "This From address isn't one of the account's addresses here. Add it in Settings, or choose another From.";
+/// The server's copy in Sent is from another address than the one chosen.
+pub fn from_rewritten(address: &str) -> String {
+    fill("Your mail server put another address on your message from {address}. Check it in Sent.", &[("address", address)])
+}
+/// By From, when an address its server did that to is chosen again.
+pub const FROM_REWRITTEN_BEFORE: &str = "Your mail server put another address on the last message from this one.";
 pub const SENDER_REFUSED_ONE: &str = "The server doesn't let this account send from its address. Ask whoever runs the server why.";
 
 /// Round 18. The engine couldn't make a draft (a reply's original gone, the account without its
@@ -528,7 +537,9 @@ pub fn arrived_to(address: &str) -> String {
 
 pub fn identity_check_failed(why: Option<&str>) -> &'static str {
     let w = why.unwrap_or("").to_ascii_lowercase();
-    if w.contains("from's name") {
+    if w == "rewritten" {
+        FROM_REWRITTEN_BEFORE
+    } else if w.contains("from's name") {
         "Not usable: the last test message from it arrived with another name."
     } else if w.contains("from") {
         "Not usable: the last test message from it went from another address."
@@ -608,6 +619,29 @@ pub const NO_ARCHIVE_FOLDER: &str = "Aplos Mail doesn't know which folder is thi
 /// Google refused the account's refresh because its access ended (revoked, expired, a password
 /// change): the engine's grantEnded.
 pub const GRANT_ENDED: &str = "Google ended Aplos Mail's access to this account, so it needs to be signed in again.";
+/// Settings, an IMAP account's other addresses.
+pub const OWN_ADDRESS_ADD: &str = "Add an address";
+pub const OWN_ADDRESS_WHOLE: &str = "Type a whole address, like you@example.com.";
+pub const OWN_ADDRESS_HERE: &str = "This account has that address already.";
+pub const OWN_ADDRESS_ELSEWHERE: &str = "That address is an account of its own in Aplos Mail.";
+pub const OWN_ADDRESS_REWRITTEN: &str = "This account's server sends all its mail from the sign-in address.";
+pub const OWN_ADDRESS_NOTE: &str = "Only add addresses that your mail provider lets you send from.";
+pub const OWN_ADDRESS_REMOVE: &str = "Remove address";
+pub const OWN_ADDRESSES_ASK: &str = "Are these yours too?";
+pub const OWN_ADDRESS_YES: &str = "Add";
+pub const OWN_ADDRESS_NOT_SAVED: &str = "Your addresses weren't changed.";
+pub const OWN_ADDRESS_NO: &str = "Not mine";
+/// Why an address is suggested: what of the account's mail it is in.
+pub fn own_address_seen(sent: usize, received: usize) -> String {
+    match (sent, received) {
+        (0, r) => plural(r, "{n} message came to it", "{n} messages came to it"),
+        (s, 0) => plural(s, "You sent {n} message from it", "You sent {n} messages from it"),
+        (s, r) => fill("You sent {s} from it, {r} came to it", &[("s", &s.to_string()), ("r", &r.to_string())]),
+    }
+}
+pub fn own_addresses_add(n: usize) -> String {
+    plural(n, "Add {n} address", "Add {n} addresses")
+}
 /// Settings' addresses: the one new mail starts from (SetDefaultFrom).
 pub const MAKE_DEFAULT: &str = "Use for new mail";
 /// The server names no Archive or Trash folder: the person chooses one, once.

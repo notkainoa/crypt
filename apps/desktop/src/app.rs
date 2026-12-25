@@ -73,6 +73,8 @@ mod no_nudges;
 #[cfg(test)]
 mod refused;
 #[cfg(test)]
+mod own_addresses;
+#[cfg(test)]
 mod asked;
 // Snippets: the message's offer and Settings › Snippets (parts/snippets.rs).
 mod snippets;
@@ -176,6 +178,10 @@ pub struct App {
     quiet_back: bool,
     /// The refused messages the last such notice was about, and what it said.
     refused_said: (Vec<String>, String),
+    /// When each address's mail was last seen to go out under another (`compose::rewritten`), and when
+    /// this start began.
+    rewritten_said: std::collections::HashMap<(String, String), i64>,
+    began_ms: i64,
     /// The window's width as the view last laid it out (0 before the first frame).
     pub window_width: std::cell::Cell<f32>,
     /// Split view (shell/split.rs): where its divider is being dragged to, and whether the
@@ -516,6 +522,8 @@ impl App {
             placed: None,
             quiet_back: false,
             refused_said: (Vec::new(), String::new()),
+            rewritten_said: std::collections::HashMap::new(),
+            began_ms: inbox_core::time::now_ms(),
             window_width: std::cell::Cell::new(0.0),
             split_drag: std::cell::Cell::new(None),
             split_fits: std::cell::Cell::new(None),
@@ -2896,6 +2904,27 @@ impl App {
         self.composer.swap_signature(&block);
     }
 
+    /// A server that put another address on what was just sent: said once for each time. What was so
+    /// before this start is on the account's page.
+    fn tell_rewritten(&mut self, now: f64) {
+        for (account, address, at) in crate::compose::rewritten(self.mail.directory()) {
+            let new = self.rewritten_said.get(&(account.clone(), address.clone())).is_none_or(|said| at > *said);
+            self.rewritten_said.insert((account, address.clone()), at);
+            if new && at > self.began_ms {
+                let fx = self.mail.compose_late_notice(NoticeKind::Failed, crate::words::from_rewritten(&address), None, UndoRef::None, crate::mail::NOTICE_SECS * 2.0, now);
+                self.run(fx, None);
+            }
+        }
+    }
+    /// Asks which addresses in an IMAP account's own mail may be the person's too.
+    fn ask_own_addresses(&mut self, account: String) {
+        if !self.mail.directory().account(&account).is_some_and(crate::compose::takes_addresses) {
+            return;
+        }
+        self.accounts.own.account.clone_from(&account);
+        let _asked = self.submit(Command::SuggestedAddresses { account: account.clone() }, Pending::SuggestedAddresses(account));
+    }
+
     /// Settings' signature fields, one per send-as address, filled from the settings as the
     /// sheet opens (what's typed then saves as it goes).
     fn fill_signatures(&mut self) {
@@ -2917,7 +2946,7 @@ impl App {
         }
         let settings = self.mail.settings().clone();
         let mut fields = std::collections::BTreeMap::new();
-        for (_, address, _) in crate::compose::identities(self.mail.directory()) {
+        for (_, address, _) in crate::compose::identities(self.mail.directory(), None) {
             let key = address.to_lowercase();
             let text = settings.signatures.get(&key).map(|s| s.text.clone()).unwrap_or_default();
             fields.insert(key, TextEdit::new(text));
@@ -2958,6 +2987,8 @@ impl App {
             // The most sent from; on a tie, the first in the list.
             let pick = dir.accounts.iter().filter(|a| a.info.kind != "synthetic" && !a.identities.is_empty()).rev().max_by_key(|a| used(a)).map(|a| a.info.id.clone());
             if let Some(id) = pick {
+                self.accounts.own = crate::accounts::OwnAddresses::default();
+                self.ask_own_addresses(id.clone());
                 self.accounts.detail = Some(id);
                 self.accounts.revision += 1;
             }
@@ -3891,7 +3922,8 @@ impl App {
             let own = dir.accounts.iter().filter(|a| a.info.kind != "synthetic" && a.rights.can_send).map(|a| a.info.id.clone()).collect::<Vec<_>>();
             self.composer.outbox.sync_accounts(own.into_iter());
             self.composer.own = crate::compose::own_addresses(self.mail.directory());
-            self.composer.own_ids = crate::compose::identities(self.mail.directory());
+            self.composer.own_ids = crate::compose::identities(self.mail.directory(), None);
+            self.tell_rewritten(now);
         }
         // Settings › Images is the engine's list now (`ImageSenders`): the senders the settings
         // file kept go to it once, and leave the file when the engine's list has them.
@@ -3901,6 +3933,17 @@ impl App {
                 self.composer.outbox.images(inbox_api::Command::AllowImages { sender: sender.clone(), account: None, added_ms: None });
             }
             self.composer.outbox.images(inbox_api::Command::ImageSenders);
+        }
+        // An address that came while Settings is open has its signature's field too.
+        if *self.mail.overlay() == Overlay::Settings {
+            for (_, address, _) in crate::compose::identities(self.mail.directory(), None) {
+                let key = address.to_lowercase();
+                if !self.composer.signatures.contains_key(&key) {
+                    let text = self.mail.settings().signatures.get(&key).map(|s| s.text.clone()).unwrap_or_default();
+                    self.composer.signatures.insert(key, TextEdit::new(text));
+                    self.composer.revision += 1;
+                }
+            }
         }
         if let Some(list) = self.composer.outbox.take_images() {
             let senders: Vec<String> = list.iter().map(|s| s.sender.clone()).collect();
@@ -5153,6 +5196,15 @@ impl App {
         if matches!(p, Pending::Repair) {
             return;
         }
+        if let Pending::SuggestedAddresses(account) = p {
+            if let Ok(Answer::SuggestedAddresses(list)) = result
+                && self.accounts.own.account == account
+            {
+                self.accounts.own.suggested = list;
+                self.accounts.revision += 1;
+            }
+            return;
+        }
         if matches!(p, Pending::DefaultFrom) {
             self.mail.want_directory();
             self.pump();
@@ -5458,6 +5510,16 @@ impl App {
                 self.mail.want_directory();
                 if let Err(f) = result {
                     self.not_done(account, "That change wasn't saved.", f);
+                }
+            }
+            Pending::OwnAddress(account) => {
+                self.mail.want_directory();
+                // Taken or refused, what is left to ask about is read again.
+                if self.accounts.detail.as_ref() == Some(&account) {
+                    self.ask_own_addresses(account.clone());
+                }
+                if let Err(f) = result {
+                    self.not_done(account, crate::words::OWN_ADDRESS_NOT_SAVED, f);
                 }
             }
             Pending::Rename(account) => {
@@ -6411,6 +6473,40 @@ impl Host for App {
             self.accounts.revision += 1;
         }
         match action {
+            Action::AnswerAddresses { account, yes, no } => {
+                // Gone from the suggestions at once; they are read again as the answer comes.
+                self.accounts.own.suggested.retain(|s| !yes.iter().map(|o| &o.address).chain(&no).any(|v| v.eq_ignore_ascii_case(&s.address)));
+                if !no.is_empty() {
+                    self.composer.signature_open = None;
+                }
+                let _sent = self.submit(Command::ChangeAddresses { account: account.clone(), confirm: yes, drop: no }, Pending::OwnAddress(account));
+            }
+            Action::PickAddress(address) => {
+                if let Some(on) = self.accounts.own.suggested.iter().find(|s| s.address == address).map(|s| self.accounts.own.ticked(s)) {
+                    self.accounts.own.picked.insert(address, !on);
+                }
+            }
+            Action::TypeAddress => {
+                self.accounts.form.own_address = TextEdit::new("");
+                self.accounts.own.typing = true;
+                self.accounts.own.problem = None;
+                tx.focus_when_shown("own-address-field", true);
+            }
+            Action::KeepAddress(account) => {
+                let typed = self.accounts.form.own_address.text.trim().to_owned();
+                self.accounts.own.problem = crate::compose::own_address_problem(self.mail.directory(), &account, &typed);
+                if self.accounts.own.problem.is_none() {
+                    self.accounts.own.typing = false;
+                    let confirm = vec![inbox_api::mail::OwnAddress { address: typed, name: None }];
+                    let _sent = self.submit(Command::ChangeAddresses { account: account.clone(), confirm, drop: vec![] }, Pending::OwnAddress(account));
+                    tx.focus_when_shown("own-address-add", true);
+                }
+            }
+            Action::CancelAddress => {
+                self.accounts.own.typing = false;
+                self.accounts.own.problem = None;
+                tx.focus_when_shown("own-address-add", true);
+            }
             Action::Open => return self.send(Event::AddAccount, tx),
             Action::Continue => {
                 // Return in the field of an address no step can add: it stays (the button there
@@ -6846,6 +6942,8 @@ impl Host for App {
             }
             Action::CancelRemove => self.accounts.confirm = None,
             Action::OpenDetail(account) => {
+                self.accounts.own = crate::accounts::OwnAddresses::default();
+                self.ask_own_addresses(account.clone());
                 self.accounts.detail = Some(account);
                 self.accounts.confirm = None;
                 self.accounts.renaming = None;

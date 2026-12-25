@@ -45,6 +45,7 @@ mod autopilot;
 mod unsub_agent;
 mod screener;
 mod ai_triage;
+mod addresses;
 mod ai_chat;
 use super::*;
 use inbox_source::{self as s, Source};
@@ -342,6 +343,8 @@ enum Done {
         host: String,
         result: Result<Option<source_gmail::oauth::ClientProblem>>,
     },
+    /// The next portion of an account's conversations to sort again, its addresses changed.
+    Resort(addresses::Resort),
     /// Sent copies looked for once more.
     Sure {
         a: String,
@@ -783,6 +786,8 @@ struct Worker {
     /// Pending coalesced Notice::Changed merged across back-to-back queued commands.
     pending_change: Option<PendingChange>,
     coalescing: bool,
+    /// Accounts whose mail is sorted again, their addresses changed (worker/addresses.rs).
+    resorts: addresses::Resorts,
     /// Aplos off-actor async triage state (worker/ai_triage.rs).
     triage: ai_triage::TriageRunner,
     /// Active streaming AI chat runs keyed by `run_id` -> `(session_id, cancel_token)` (worker/ai_chat.rs).
@@ -890,7 +895,7 @@ attach::clean_partial(&o.profile);
     store.init_local_journal()?;
     let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),clean_held:Default::default(),snooze_held:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
-      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,triage:Default::default(),chat_runs:Default::default()};
+      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,resorts:Default::default(),triage:Default::default(),chat_runs:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
     crate::log::ok_or_note("store: collect_blobs failed", w.store.collect_blobs(&w.dir));
@@ -966,6 +971,7 @@ attach::clean_partial(&o.profile);
     w.launch_check();
     w.resume_drafts();
     w.compare_folders_once();
+    w.finish_resorts();
     w.sure_open();
     crate::log::ok_or_note("check messages", w.tidy_checks());
     // Set up any outstanding outgoing transport.
@@ -2367,6 +2373,7 @@ impl Worker {
                 Answer::OutgoingList(self.store.outgoing_list(&self.account_id(&a)?)?.into_iter().map(|o| self.explained(o)).collect())
             }
             Command::People { .. }
+            | Command::SuggestedAddresses { .. }
             | Command::Directory
             | Command::View(_)
             | Command::StackPreview { .. }
@@ -2681,6 +2688,11 @@ impl Worker {
                 let a = self.account_id(&account)?;
                 self.store.set_default_from(&a, address.as_deref())?;
                 self.changed(vec![a], vec![], true, false, false, false)?;
+                Answer::Configured
+            }
+            Command::ChangeAddresses { account, confirm, drop } => {
+                let a = self.account_id(&account)?;
+                self.change_addresses(a, confirm, drop)?;
                 Answer::Configured
             }
             Command::SendAnyway(op) => {
@@ -5094,6 +5106,7 @@ impl Worker {
             Done::Batch { a, epoch, result } => self.finish_batch(a, epoch, result),
             Done::LaunchChecked => {}
             Done::Scrubbed { ok } => self.finish_scrub(ok),
+            Done::Resort(r) => self.resort_addresses(r),
             Done::ImapBatch { a, epoch, result } => self.finish_imap_batch(a, epoch, result),
             Done::AuthFill { a, result } => {
                 let result = if self.fetches(&a) { result } else { Err(Fault::Stale) };

@@ -53,6 +53,26 @@ fn open_sender(s: &mut App, n: usize) {
     }
 }
 
+/// Settings on the page of an iCloud account with other addresses: offered, or added.
+fn own_addresses(s: &mut App, added: bool) {
+    preset(s, PresetId::Column);
+    s.step(Event::OpenSettings);
+    let others = [("jordan@fieldnote.example", 212, 640), ("hello@fieldnote.example", 38, 171), ("jordan@postbox.example", 9, 94), ("orders@postbox.example", 0, 57)];
+    s.mail.show_addresses(std::iter::once("jordan.reed@icloud.example").chain(others.iter().filter(|_| added).map(|o| o.0)).map(str::to_owned).collect());
+    let id = s.mail.directory().accounts.first().map(|a| a.info.id.clone()).unwrap_or_default();
+    for (_, address, _) in crate::compose::identities(s.mail.directory(), None) {
+        s.composer.signatures.insert(address.to_lowercase(), TextEdit::new(""));
+    }
+    s.accounts.detail = Some(id.clone());
+    s.accounts.own = crate::accounts::OwnAddresses {
+        account: id,
+        suggested: others.iter().filter(|_| !added).map(|(address, sent, received)| inbox_api::mail::SuggestedAddress { address: (*address).into(), name: String::new(), sent: *sent, received: *received }).collect(),
+        ..Default::default()
+    };
+    s.settings_section = crate::parts::settings::Section::Accounts;
+    s.accounts.revision += 1;
+}
+
 /// The add account form on Google, saying `status`.
 fn google(s: &mut App, status: Status) {
     s.step(Event::OpenSettings);
@@ -501,6 +521,15 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         s.step(Event::OpenSettings);
     }),
+    // An iCloud account whose own mail names other addresses of the person's.
+    ("settings-own-addresses", |s| own_addresses(s, false)),
+    ("settings-own-addresses-typed", |s| {
+        own_addresses(s, true);
+        s.accounts.own.typing = true;
+        s.accounts.form.own_address = TextEdit::new("jordan");
+        s.accounts.own.problem = Some(crate::words::OWN_ADDRESS_WHOLE);
+    }),
+    ("settings-own-addresses-added", |s| own_addresses(s, true)),
     // Settings › Remote access, on, and with a link to connect a device.
     ("settings-remote", |s| {
         preset(s, PresetId::Column);

@@ -257,6 +257,26 @@ pub struct Problem {
     pub tries: i64,
     pub next_ms: Option<i64>,
 }
+/// An address the person says is theirs on an IMAP account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnAddress {
+    pub address: String,
+    /// The name their mail from it carries. None: the account's own.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+/// An address that may be the person's on an IMAP account, by the account's own mail. Nothing is
+/// sent from it until they confirm it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedAddress {
+    pub address: String,
+    /// The name their mail from it carries ("" when none was sent from it).
+    pub name: String,
+    /// Messages in Sent that went from it.
+    pub sent: usize,
+    /// Messages that came to it alone.
+    pub received: usize,
+}
 /// What the app can say about one address in From.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityFact {

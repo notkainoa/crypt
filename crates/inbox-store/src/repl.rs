@@ -460,6 +460,10 @@ impl Store {
     pub(crate) fn has_imports(&self) -> Result<bool> {
         Ok(self.db.table_exists(Some(c"main"), c"repl_import")?)
     }
+    #[cfg(test)]
+    pub(crate) fn catalog_json(&self, a: &str) -> Result<String> {
+        Ok(self.db.query_row(CATALOG, [a], |r| r.get(0))?)
+    }
     pub(crate) fn unsigned_catalog(db: &Connection, a: &str) -> Result<Option<Catalog>> {
         if !db.table_exists(Some(c"main"), c"repl_import")? {
             return Ok(None);
@@ -641,6 +645,16 @@ fn install_marks(tx: &Transaction) -> Result<()> {
     tx.execute_batch(&triggers)?;
     Ok(())
 }
+/// The marks an account's own tables make on its catalog. Made apart from the rest: a computer that
+/// was linked before a table was there has the others already.
+fn install_account_marks(tx: &Transaction) -> Result<()> {
+    for table in ["account_address", "default_from"] {
+        for (event, row) in [("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")] {
+            tx.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS mesh_{table}_{event} AFTER {event} ON {table} BEGIN INSERT INTO repl_mark(a,kind,id) SELECT {row}.a,'k','' WHERE true{RENEW}; END;"))?;
+        }
+    }
+    Ok(())
+}
 impl Store {
     pub fn repl_enable(&mut self) -> Result<u64> {
         let tx = self.db.transaction()?;
@@ -663,6 +677,7 @@ impl Store {
             tx.execute("INSERT INTO repl_mark(a,kind,id) SELECT a,'b',json_array(entry,id) FROM parts WHERE original IS NOT NULL",[])?;
             install_marks(&tx)?;
         }
+        install_account_marks(&tx)?;
         tx.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS mesh_body_resorted AFTER UPDATE OF date_ms ON entries WHEN old.date_ms!=new.date_ms BEGIN
             INSERT INTO repl_mark(a,kind,id) SELECT a,'b',json_array(entry,id) FROM parts WHERE a=new.a AND entry=new.id AND original IS NOT NULL{RENEW}; END;"))?;
         // A relayed message's end, for the server that relayed it. Accepted and rejected are final;
@@ -2100,7 +2115,8 @@ const CATALOG: &str = "
       'name',name,
       'preferred',json(iif(preferred,'true','false')),
       'verified',json(iif(verified,'true','false')),
-      'signature_html',(SELECT html FROM send_as_signature s WHERE (s.a,s.address)=(i.a,i.address))) ORDER BY address) FROM send_as i WHERE a=ac.id)),
+      'signature_html',(SELECT html FROM send_as_signature s WHERE (s.a,s.address)=(i.a,i.address))) ORDER BY address) FROM (SELECT a,address,name,preferred,verified FROM send_as UNION ALL
+      SELECT d.a,d.address,d.name,EXISTS(SELECT 1 FROM default_from f WHERE f.a=d.a AND f.address=d.address),1 FROM account_address d WHERE d.confirmed) i WHERE a=ac.id)),
       'write',json_object('enabled',json(iif(EXISTS(SELECT 1 FROM modify_grant WHERE a=ac.id AND enabled) OR EXISTS(SELECT 1 FROM write_policy WHERE a=ac.id),'true','false')),
       'archive',(SELECT archive FROM write_policy WHERE a=ac.id),
       'trash',(SELECT trash FROM write_policy WHERE a=ac.id),
