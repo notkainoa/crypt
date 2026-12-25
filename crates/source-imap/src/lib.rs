@@ -902,12 +902,8 @@ impl Imap {
             if exists as usize > here.len() + new.len() || !self.has_esearch() {
                 return Ok(None);
             }
-            let live = match wire.esearch_all_ranges().await {
-                Ok(ranges) => ranges,
-                Err(Error::Limit | Error::Refused | Error::Protocol | Error::Uncertain) => {
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
+            let Some(live) = wire.esearch_all_ranges().await? else {
+                return Ok(None);
             };
             if range_count(&live) != Some(u64::from(exists))
                 || !new.iter().all(|u| in_ranges(&live, *u))
@@ -2329,6 +2325,10 @@ mod vanished_reconcile_tests {
         RefuseNo,
         /// Mutate the folder by adding a new message between `EXAMINE` and `UID SEARCH RETURN (ALL) ALL`.
         ArriveBeforeEsearch { msg: MockMsg, send_untagged_exists: bool },
+        /// Emit > 200,000 ranges followed by `G OK` to exceed `MAX_ESEARCH_RANGES`.
+        TooManyRanges,
+        /// Emit an unknown line in the middle of a multi-line ESEARCH reply before `G OK`.
+        UnknownLineInMiddle { untagged: bool },
     }
 
     #[derive(Clone, Debug)]
@@ -2337,9 +2337,13 @@ mod vanished_reconcile_tests {
         folders: BTreeMap<String, MockFolder>,
         /// Optional phantom FETCH emitted on CHANGEDSINCE even for an already-expunged UID.
         phantom_changedsince_fetch: Option<(u32, bool, bool)>,
+        /// Optional silent double-mutation fired once right after EXAMINE INBOX returns:
+        /// `(expunge_uid, arrive_msg, keep_in_all_mail)`.
+        post_examine_silent_swap: Option<(u32, MockMsg, bool)>,
         esearch_quirk: EsearchQuirk,
         esearch_quirk_once: bool,
         commands: Vec<String>,
+        connections: usize,
     }
 
     fn format_ranges(uids: &[u32]) -> String {
@@ -2417,7 +2421,11 @@ mod vanished_reconcile_tests {
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else { return };
                     let mut r = BufReader::new(tls);
-                    let caps = state.lock().unwrap().caps.clone();
+                    let caps = {
+                        let mut st = state.lock().unwrap();
+                        st.connections += 1;
+                        st.caps.clone()
+                    };
                     let _ = r
                         .get_mut()
                         .write_all(format!("* OK [CAPABILITY {caps}] ready\r\n").as_bytes())
@@ -2455,18 +2463,43 @@ mod vanished_reconcile_tests {
                             } else if upper.starts_with("EXAMINE ") {
                                 let name = cmd[8..].trim().trim_matches('"').to_owned();
                                 selected = Some(name.clone());
-                                if let Some(f) = st.folders.get(&name) {
+                                let out = if let Some(f) = st.folders.get(&name) {
                                     let next_uid = f.msgs.keys().next_back().copied().unwrap_or(0) + 1;
-                                    (format!(
+                                    format!(
                                         "* {} EXISTS\r\n* OK [UIDVALIDITY {}] ok\r\n* OK [UIDNEXT {}] ok\r\n* OK [HIGHESTMODSEQ {}] ok\r\n{tag} OK [READ-ONLY] EXAMINE done\r\n",
                                         f.msgs.len(),
                                         f.uidvalidity,
                                         next_uid,
                                         f.highestmodseq
-                                    ), false)
+                                    )
                                 } else {
-                                    (format!("{tag} NO missing folder\r\n"), false)
+                                    format!("{tag} NO missing folder\r\n")
+                                };
+                                if name == "INBOX"
+                                    && let Some((expunge_uid, arrive_msg, keep_in_all_mail)) =
+                                        st.post_examine_silent_swap.take()
+                                {
+                                    if let Some(f) = st.folders.get_mut("INBOX") {
+                                        f.msgs.remove(&expunge_uid);
+                                        f.highestmodseq = f.highestmodseq.max(arrive_msg.modseq);
+                                        f.msgs.insert(arrive_msg.uid, arrive_msg.clone());
+                                    }
+                                    if let Some(am) = st.folders.get_mut("[Gmail]/All Mail") {
+                                        if keep_in_all_mail {
+                                            if let Some(m) = am.msgs.get_mut(&(expunge_uid + 500)) {
+                                                m.labels.clear();
+                                                m.modseq = arrive_msg.modseq;
+                                            }
+                                        } else {
+                                            am.msgs.remove(&(expunge_uid + 500));
+                                        }
+                                        let mut am_new = arrive_msg.clone();
+                                        am_new.uid += 500;
+                                        am.highestmodseq = am.highestmodseq.max(am_new.modseq);
+                                        am.msgs.insert(am_new.uid, am_new);
+                                    }
                                 }
+                                (out, false)
                             } else if upper.starts_with("STATUS ") {
                                 let name = cmd[7..].split(" (").next().unwrap_or("").trim().trim_matches('"');
                                 let unseen = st
@@ -2535,6 +2568,33 @@ mod vanished_reconcile_tests {
                                         }
                                         out.push_str(&format!("{tag} OK done\r\n"));
                                         out
+                                    }
+                                    EsearchQuirk::TooManyRanges => {
+                                        let mut all = String::with_capacity(1_600_000);
+                                        for i in 0..200_005u32 {
+                                            if i > 0 {
+                                                all.push(',');
+                                            }
+                                            use std::fmt::Write as _;
+                                            let _ = write!(all, "{}", i * 2 + 1);
+                                        }
+                                        format!("* ESEARCH (TAG \"{tag}\") UID ALL {all}\r\n{tag} OK done\r\n")
+                                    }
+                                    EsearchQuirk::UnknownLineInMiddle { untagged } => {
+                                        let mid = uids.len() / 2;
+                                        let p1 = format_ranges(&uids[..mid]);
+                                        let p2 = format_ranges(&uids[mid..]);
+                                        let weird = if untagged {
+                                            "* UNKNOWN_EXTENSION foo bar\r\n"
+                                        } else {
+                                            "UNKNOWN_LINE_WITHOUT_STAR foo bar\r\n"
+                                        };
+                                        format!(
+                                            "* ESEARCH (TAG \"{tag}\") UID ALL {p1}\r\n\
+                                             {weird}\
+                                             * ESEARCH (TAG \"{tag}\") UID ALL {p2}\r\n\
+                                             {tag} OK done\r\n"
+                                        )
                                     }
                                     EsearchQuirk::Normal | EsearchQuirk::ArriveBeforeEsearch { .. } => {
                                         if uids.is_empty() {
@@ -2777,9 +2837,11 @@ mod vanished_reconcile_tests {
                         },
                     )]),
                     phantom_changedsince_fetch: Some((5, true, true)),
+                    post_examine_silent_swap: None,
                     esearch_quirk: EsearchQuirk::Normal,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let known: Known = (1..=12u32)
@@ -2841,9 +2903,11 @@ mod vanished_reconcile_tests {
                         },
                     )]),
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
                     esearch_quirk: EsearchQuirk::Normal,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let known: Known = (1..=12u32)
@@ -2907,9 +2971,11 @@ mod vanished_reconcile_tests {
                     // Also simulate a stale CHANGEDSINCE FETCH for vanished UID 3: must be filtered
                     // out of `changed_labels` so gmail_fetch never requests vanished UID 3.
                     phantom_changedsince_fetch: Some((3, true, true)),
+                    post_examine_silent_swap: None,
                     esearch_quirk: EsearchQuirk::Normal,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let known: Known = (1..=5u32)
@@ -2958,9 +3024,11 @@ mod vanished_reconcile_tests {
                         },
                     )]),
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
                     esearch_quirk: EsearchQuirk::Normal,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let known: Known = (1..=4u32)
@@ -3023,9 +3091,11 @@ mod vanished_reconcile_tests {
                         },
                     )]),
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
                     esearch_quirk: EsearchQuirk::Normal,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let imap = Imap::connect(&cfg, "pw", base_known()).await?;
@@ -3060,9 +3130,11 @@ mod vanished_reconcile_tests {
                         },
                     )]),
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
                     esearch_quirk: EsearchQuirk::InPieces,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let imap = Imap::connect(&cfg, "pw", base_known()).await?;
@@ -3103,9 +3175,11 @@ mod vanished_reconcile_tests {
                         },
                     )]),
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
                     esearch_quirk: quirk.clone(),
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let imap = Imap::connect(&cfg, "pw", base_known()).await?;
@@ -3140,12 +3214,14 @@ mod vanished_reconcile_tests {
                         },
                     )]),
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
                     esearch_quirk: EsearchQuirk::ArriveBeforeEsearch {
                         msg: plain_msg(9, 502, false, false),
                         send_untagged_exists,
                     },
                     esearch_quirk_once: true,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let imap = Imap::connect(&cfg, "pw", base_known()).await?;
@@ -3184,9 +3260,11 @@ mod vanished_reconcile_tests {
                         },
                     )]),
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
                     esearch_quirk: EsearchQuirk::Normal,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let imap = Imap::connect(&cfg, "pw", base_known()).await?;
@@ -3405,6 +3483,27 @@ mod vanished_reconcile_tests {
                     next_uid += (next_u64() % 2 + 1) as u32;
                 }
 
+                // Occasionally perform a silent double-mutation (1 expunged + 1 arrived, no
+                // untagged EXISTS/EXPUNGE) between EXAMINE and UID SEARCH UID high+1:*.
+                let silent_swap = if !wipe_all
+                    && highestmodseq > then_modseq
+                    && inbox_msgs.len() >= 2
+                    && next_u64() % 4 == 0
+                {
+                    let victim = *inbox_msgs.keys().next().unwrap();
+                    let new_ms = highestmodseq + 1;
+                    let mid = 60_000 + (trial as u64) * 1000 + u64::from(next_uid);
+                    let arrival = if is_gmail {
+                        gmail_msg(next_uid, new_ms, false, false, mid, &[r"\Inbox"])
+                    } else {
+                        plain_msg(next_uid, new_ms, false, false)
+                    };
+                    let keep_in_all_mail = next_u64() % 2 == 0;
+                    Some((victim, arrival, keep_in_all_mail))
+                } else {
+                    None
+                };
+
                 let mut folders = BTreeMap::from([(
                     "INBOX".into(),
                     MockFolder {
@@ -3440,9 +3539,11 @@ mod vanished_reconcile_tests {
                     caps: base_caps.into(),
                     folders: folders.clone(),
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: silent_swap.clone(),
                     esearch_quirk: EsearchQuirk::Normal,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (old_cfg, old_task) = start_mock(old_state.clone()).await?;
                 let old_imap = Imap::connect(&old_cfg, "pw", known.clone()).await?;
@@ -3455,9 +3556,11 @@ mod vanished_reconcile_tests {
                     caps: format!("{base_caps} ESEARCH"),
                     folders,
                     phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: silent_swap.clone(),
                     esearch_quirk: EsearchQuirk::Normal,
                     esearch_quirk_once: false,
                     commands: vec![],
+                    connections: 0,
                 }));
                 let (new_cfg, new_task) = start_mock(new_state.clone()).await?;
                 let new_imap = Imap::connect(&new_cfg, "pw", known).await?;
@@ -3475,11 +3578,13 @@ mod vanished_reconcile_tests {
 
                 assert_eq!(
                     new_entries, old_entries,
-                    "trial {trial} (gmail={is_gmail}) final entries mismatch"
+                    "trial {trial} (gmail={is_gmail}, swap={}) final entries mismatch",
+                    silent_swap.is_some()
                 );
                 assert_eq!(
                     new_locs, old_locs,
-                    "trial {trial} (gmail={is_gmail}) final locations mismatch"
+                    "trial {trial} (gmail={is_gmail}, swap={}) final locations mismatch",
+                    silent_swap.is_some()
                 );
 
                 let new_cmds = new_state.lock().unwrap().commands.clone();
@@ -3487,7 +3592,7 @@ mod vanished_reconcile_tests {
                     !new_cmds.iter().any(|c| c == "UID SEARCH ALL"),
                     "trial {trial} unexpectedly fell back to full UID SEARCH ALL"
                 );
-                if any_expunged {
+                if any_expunged || silent_swap.is_some() {
                     assert!(
                         new_cmds.iter().any(|c| c == "UID SEARCH RETURN (ALL) ALL"),
                         "trial {trial} with expunges should have used ESEARCH"
@@ -3498,6 +3603,93 @@ mod vanished_reconcile_tests {
 
             assert!(esearch_used_trials >= 20, "expected randomized trials to exercise ESEARCH");
             let _ = all_mail;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn esearch_too_long_and_unknown_line_in_middle_never_desync_next_command()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let inbox = inbox_stream();
+            for (label, quirk, expect_same_conn) in [
+                ("too_many_ranges", EsearchQuirk::TooManyRanges, true),
+                (
+                    "unknown_untagged_in_middle",
+                    EsearchQuirk::UnknownLineInMiddle { untagged: true },
+                    true,
+                ),
+                (
+                    "unknown_unframed_in_middle",
+                    EsearchQuirk::UnknownLineInMiddle { untagged: false },
+                    false,
+                ),
+            ] {
+                // Server mailbox has 1..=8 with UID 5 expunged and UID 2 starred.
+                let msgs: BTreeMap<u32, MockMsg> = (1..=8u32)
+                    .filter(|&u| u != 5)
+                    .map(|u| (u, plain_msg(u, if u == 2 { 501 } else { 500 }, false, u == 2)))
+                    .collect();
+                let known: Known = (1..=8u32)
+                    .map(|u| (inbox.clone(), format!("{inbox}:1:{u}"), true, false, None))
+                    .collect();
+                let state = Arc::new(StdMutex::new(MockState {
+                    caps: "IMAP4rev1 CONDSTORE ENABLE ESEARCH".into(),
+                    folders: BTreeMap::from([(
+                        "INBOX".into(),
+                        MockFolder {
+                            name: "INBOX".into(),
+                            attrs: r"\HasNoChildren".into(),
+                            uidvalidity: 1,
+                            highestmodseq: 501,
+                            msgs,
+                        },
+                    )]),
+                    phantom_changedsince_fetch: None,
+                    post_examine_silent_swap: None,
+                    esearch_quirk: quirk,
+                    esearch_quirk_once: false,
+                    commands: vec![],
+                    connections: 0,
+                }));
+                let (cfg, task) = start_mock(state.clone()).await?;
+                let imap = Imap::connect(&cfg, "pw", known).await?;
+                let (changes, ck) = pull_all(&imap, &inbox, "1:8:500").await?;
+                assert_eq!(ck, "1:8:501", "{label}: expected clean Complete checkpoint");
+
+                let (cmds, conns) = {
+                    let st = state.lock().unwrap();
+                    (st.commands.clone(), st.connections)
+                };
+                assert!(cmds.iter().any(|c| c == "UID SEARCH RETURN (ALL) ALL"), "{label}");
+                assert!(cmds.iter().any(|c| c == "UID SEARCH ALL"), "{label}: must fall back to old way");
+                if expect_same_conn {
+                    assert_eq!(conns, 1, "{label}: should drain to tagged end and reuse same connection");
+                } else {
+                    assert!(conns >= 2, "{label}: mid-stream protocol error must reconnect, never reuse desynced wire");
+                }
+
+                // Exact server mailbox: ONLY UID 5 removed, ZERO live UIDs removed, UID 2 starred.
+                let removed: Vec<&str> = changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        s::Change::RemoveEntry(k) => Some(k.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(removed, vec![format!("{inbox}:1:5")], "{label}: must remove only UID 5");
+                assert!(
+                    changes.iter().any(|c| matches!(
+                        c,
+                        s::Change::Flags { entry, unread: true, starred: true }
+                            if entry == &format!("{inbox}:1:2")
+                    )),
+                    "{label}: must preserve UID 2 flag edit"
+                );
+                imap.logout().await;
+                task.abort();
+            }
             Ok(())
         })
     }

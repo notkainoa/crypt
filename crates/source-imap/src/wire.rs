@@ -78,6 +78,7 @@ pub(crate) struct Reply {
     pub data: Vec<Data<'static>>,
     pub gmail: Vec<GmailMessage>,
     pub esearch_ranges: Vec<(u32, u32)>,
+    pub esearch_unusable: bool,
     pub codes: Vec<Code<'static>>,
     /// Untagged responses no parser could read, even after repair; skipped, not fatal.
     pub skipped: usize,
@@ -253,7 +254,7 @@ fn coalesce_ranges(ranges: &mut Vec<(u32, u32)>) {
     ranges.truncate(out + 1);
 }
 
-fn push_search_ids_as_ranges(out: &mut Vec<(u32, u32)>, ids: &[std::num::NonZeroU32]) -> Result<()> {
+fn push_search_ids_as_ranges(out: &mut Vec<(u32, u32)>, ids: &[std::num::NonZeroU32]) -> bool {
     for id in ids {
         let u = id.get();
         if let Some(last) = out.last_mut()
@@ -263,31 +264,30 @@ fn push_search_ids_as_ranges(out: &mut Vec<(u32, u32)>, ids: &[std::num::NonZero
             last.1 = last.1.max(u);
         } else {
             if out.len() >= MAX_ESEARCH_RANGES {
-                return Err(Error::Limit);
+                return false;
             }
             out.push((u, u));
         }
     }
-    Ok(())
+    true
 }
 
 /// Parse one untagged `* ESEARCH` response line into inclusive `(lo, hi)` UID ranges without
 /// expanding large sets. Requires the `UID` marker whenever return data is present so message
-/// sequence numbers are never mistaken for UIDs.
-fn parse_esearch_ranges(raw: &[u8]) -> std::result::Result<Option<EsearchLine>, Error> {
-    let Some(raw) = raw.strip_suffix(b"\r\n").map(|s| s.trim_ascii_end()) else {
-        return Ok(None);
-    };
+/// sequence numbers are never mistaken for UIDs. Returns `None` if malformed or over
+/// `MAX_ESEARCH_RANGES` so the caller drains cleanly to the tagged end.
+fn parse_esearch_ranges(raw: &[u8]) -> Option<EsearchLine> {
+    let raw = raw.strip_suffix(b"\r\n").map(|s| s.trim_ascii_end())?;
     let mut fields = raw.splitn(3, |b| *b == b' ');
     if fields.next() != Some(b"*")
         || !fields
             .next()
             .is_some_and(|tok| tok.eq_ignore_ascii_case(b"ESEARCH"))
     {
-        return Ok(None);
+        return None;
     }
     let Some(mut rest) = fields.next().map(|s| s.trim_ascii_start()) else {
-        return Ok(Some(EsearchLine::default()));
+        return Some(EsearchLine::default());
     };
     if rest.get(..5).is_some_and(|tag| tag.eq_ignore_ascii_case(b"(TAG ")) {
         let tag = &rest[5..];
@@ -301,92 +301,63 @@ fn parse_esearch_ranges(raw: &[u8]) -> std::result::Result<Option<EsearchLine>, 
                         .is_some_and(|i| &value[i + 1..] == b"G");
             (end, m)
         } else {
-            let Some(close) = tag.iter().position(|&b| b == b')') else {
-                return Ok(None);
-            };
+            let close = tag.iter().position(|&b| b == b')')?;
             (close, &tag[..close] == b"G")
         };
         if !matches {
-            return Ok(None);
+            return None;
         }
-        let Some(after) = tag[end..].strip_prefix(b")") else {
-            return Ok(None);
-        };
+        let after = tag[end..].strip_prefix(b")")?;
         if after.is_empty() {
-            return Ok(Some(EsearchLine::default()));
+            return Some(EsearchLine::default());
         }
-        let Some(next) = after.strip_prefix(b" ").map(|s| s.trim_ascii_start()) else {
-            return Ok(None);
-        };
-        rest = next;
+        rest = after.strip_prefix(b" ")?.trim_ascii_start();
     }
     if rest.is_empty() {
-        return Ok(Some(EsearchLine::default()));
+        return Some(EsearchLine::default());
     }
     let (marker, mut rest) =
         rest.split_at(rest.iter().position(|b| *b == b' ').unwrap_or(rest.len()));
     if !marker.eq_ignore_ascii_case(b"UID") {
-        return Ok(None);
+        return None;
     }
     let mut line = EsearchLine::default();
     while !rest.is_empty() {
-        let Some(fields) = rest.strip_prefix(b" ").map(|s| s.trim_ascii_start()) else {
-            return Ok(None);
-        };
-        let Some(space) = fields.iter().position(|b| *b == b' ') else {
-            return Ok(None);
-        };
+        let fields = rest.strip_prefix(b" ")?.trim_ascii_start();
+        let space = fields.iter().position(|b| *b == b' ')?;
         let key = &fields[..space];
         let tail = fields[space + 1..].trim_ascii_start();
-        let Some(end) = value_end(tail) else {
-            return Ok(None);
-        };
+        let end = value_end(tail)?;
         let value = &tail[..end];
         rest = &tail[end..];
         if key.eq_ignore_ascii_case(b"ALL") {
-            let Ok(text) = std::str::from_utf8(value) else {
-                return Ok(None);
-            };
+            let text = std::str::from_utf8(value).ok()?;
             for seg in text.split(',') {
                 let (lo, hi) = seg.split_once(':').unwrap_or((seg, seg));
-                let (Ok(a), Ok(b)) = (lo.parse::<u32>(), hi.parse::<u32>()) else {
-                    return Ok(None);
-                };
-                if a == 0 || b == 0 {
-                    return Ok(None);
-                }
-                if line.ranges.len() >= MAX_ESEARCH_RANGES {
-                    return Err(Error::Limit);
+                let (a, b) = (lo.parse::<u32>().ok()?, hi.parse::<u32>().ok()?);
+                if a == 0 || b == 0 || line.ranges.len() >= MAX_ESEARCH_RANGES {
+                    return None;
                 }
                 line.ranges.push((a.min(b), a.max(b)));
             }
         } else if key.eq_ignore_ascii_case(b"COUNT") {
-            let Some(n) = std::str::from_utf8(value).ok().and_then(|s| s.parse::<u64>().ok()) else {
-                return Ok(None);
-            };
+            let n = std::str::from_utf8(value).ok()?.parse::<u64>().ok()?;
             if line.count.replace(n).is_some() {
-                return Ok(None);
+                return None;
             }
         } else if key.eq_ignore_ascii_case(b"MIN") || key.eq_ignore_ascii_case(b"MAX") {
-            let Ok(text) = std::str::from_utf8(value) else {
-                return Ok(None);
-            };
-            if text.parse::<std::num::NonZeroU32>().is_err() {
-                return Ok(None);
-            }
+            std::str::from_utf8(value)
+                .ok()?
+                .parse::<std::num::NonZeroU32>()
+                .ok()?;
             line.extrema = true;
         } else if key.eq_ignore_ascii_case(b"MODSEQ") {
-            let Ok(text) = std::str::from_utf8(value) else {
-                return Ok(None);
-            };
-            if text.parse::<u64>().is_err() {
-                return Ok(None);
-            }
+            std::str::from_utf8(value).ok()?.parse::<u64>().ok()?;
         } else {
-            return Ok(None);
+            return None;
         }
     }
-    Ok(Some(line))
+    Some(line)
 }
 
 enum QueryMode {
@@ -1473,23 +1444,25 @@ impl Wire {
         self.gmail_command(format!("UID STORE {uid} {}X-GM-LABELS ({})", if add { "+" } else { "-" }, args.join(" "))).await?;
         Ok(())
     }
-    pub async fn esearch_all_ranges(&mut self) -> Result<Vec<(u32, u32)>> {
-        let reply = self
+    /// Ask once for every live UID as coalesced inclusive ranges via ESEARCH.
+    /// Returns `Ok(Some(ranges))` when usable, `Ok(None)` when the command completed cleanly
+    /// at its tagged end (wire still synchronized) but the answer wasn't usable (refused,
+    /// over-limit, malformed, or concurrent folder mutation), and `Err(e)` when the answer
+    /// did not finish cleanly (caller must not reuse the connection without reconnecting).
+    pub async fn esearch_all_ranges(&mut self) -> Result<Option<Vec<(u32, u32)>>> {
+        match self
             .run_command(
                 None,
                 QueryMode::EsearchRanges,
                 Some(b"G UID SEARCH RETURN (ALL) ALL\r\n".to_vec()),
             )
-            .await?;
-        if reply.skipped > 0
-            || reply
-                .data
-                .iter()
-                .any(|d| matches!(d, Data::Exists(_) | Data::Expunge(_) | Data::Vanished { .. }))
+            .await
         {
-            return Err(Error::Uncertain);
+            Ok(reply) if reply.esearch_unusable => Ok(None),
+            Ok(reply) => Ok(Some(reply.esearch_ranges)),
+            Err(Error::Refused) => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(reply.esearch_ranges)
     }
     async fn run_command(&mut self, body: Option<CommandBody<'static>>, mode: QueryMode, extension: Option<Vec<u8>>) -> Result<Reply> {
         let esearch_ranges_mode = matches!(mode, QueryMode::EsearchRanges);
@@ -1520,14 +1493,17 @@ impl Wire {
             let mut unexpected = None;
             let mut search_ids = None;
             let mut search_lines = 0;
+            let drain_limit = self.reply_items.saturating_mul(4);
             let mut esearch_ranges: Vec<(u32, u32)> = vec![];
             let mut esearch_count: Option<u64> = None;
             let mut esearch_extrema = false;
+            let mut esearch_unusable = false;
             let mut reply = Reply {
                 data: vec![],
                 codes: vec![],
                 gmail: vec![],
                 esearch_ranges: vec![],
+                esearch_unusable: false,
                 skipped: 0,
                 first_issue: None,
             };
@@ -1556,50 +1532,47 @@ impl Wire {
                         if let Some(status) = repair_status(raw) {
                             Event::StatusReceived { status }
                         } else if esearch_ranges_mode {
-                            let token = raw.split(|b| b.is_ascii_whitespace()).nth(1).unwrap_or_default();
-                            if token.eq_ignore_ascii_case(b"ESEARCH") {
-                                match parse_esearch_ranges(raw)? {
-                                    Some(line) => {
-                                        search_lines += 1;
-                                        if search_lines > self.reply_items
-                                            || esearch_ranges.len().saturating_add(line.ranges.len())
-                                                > MAX_ESEARCH_RANGES
-                                        {
-                                            return Err(Error::Limit);
-                                        }
-                                        esearch_ranges.extend(line.ranges);
-                                        if let Some(n) = line.count
-                                            && esearch_count.replace(n).is_some()
-                                        {
-                                            reply.first_issue = Some("ESEARCH");
-                                        }
-                                        esearch_extrema |= line.extrema;
-                                        continue;
-                                    }
-                                    None => {
-                                        reply.first_issue = Some("ESEARCH");
-                                        reply.skipped += 1;
-                                        continue;
-                                    }
-                                }
-                            } else if token.eq_ignore_ascii_case(b"SEARCH") {
-                                if let Some(Data::Search(ids, _)) = repaired_search(raw) {
-                                    search_lines += 1;
-                                    if search_lines > self.reply_items {
-                                        return Err(Error::Limit);
-                                    }
-                                    push_search_ids_as_ranges(&mut esearch_ranges, &ids)?;
-                                    continue;
-                                }
-                                reply.first_issue = Some("SEARCH");
-                                reply.skipped += 1;
-                                continue;
-                            } else if raw.starts_with(b"* ") {
-                                reply.skipped += 1;
-                                continue;
-                            } else {
+                            if !raw.starts_with(b"* ") {
                                 return Err(Error::Protocol);
                             }
+                            search_lines += 1;
+                            if search_lines > drain_limit {
+                                return Err(Error::Limit);
+                            }
+                            if esearch_unusable {
+                                continue;
+                            }
+                            if search_lines > self.reply_items {
+                                esearch_unusable = true;
+                                esearch_ranges.clear();
+                                continue;
+                            }
+                            let token = raw.split(|b| b.is_ascii_whitespace()).nth(1).unwrap_or_default();
+                            if token.eq_ignore_ascii_case(b"ESEARCH") {
+                                if let Some(line) = parse_esearch_ranges(raw)
+                                    && esearch_ranges.len().saturating_add(line.ranges.len())
+                                        <= MAX_ESEARCH_RANGES
+                                    && line.count.is_none_or(|n| esearch_count.replace(n).is_none())
+                                {
+                                    esearch_ranges.extend(line.ranges);
+                                    esearch_extrema |= line.extrema;
+                                } else {
+                                    esearch_unusable = true;
+                                    esearch_ranges.clear();
+                                }
+                            } else if token.eq_ignore_ascii_case(b"SEARCH") {
+                                if let Some(Data::Search(ids, _)) = repaired_search(raw)
+                                    && push_search_ids_as_ranges(&mut esearch_ranges, &ids)
+                                {
+                                } else {
+                                    esearch_unusable = true;
+                                    esearch_ranges.clear();
+                                }
+                            } else {
+                                esearch_unusable = true;
+                                esearch_ranges.clear();
+                            }
+                            continue;
                         } else if gmail && let Some(message) = gmail_fetch(raw) {
                             if reply.gmail.len() >= self.reply_items { return Err(Error::Limit) }
                             reply.gmail.push(message);
@@ -1661,8 +1634,46 @@ impl Wire {
                         && unavailable(b.code.as_ref(), b.text.inner()) => return Err(server_unavailable()),
                     Event::DataReceived { data: Data::Search(ids, _) } if esearch_ranges_mode => {
                         search_lines += 1;
-                        if search_lines > self.reply_items { return Err(Error::Limit) }
-                        push_search_ids_as_ranges(&mut esearch_ranges, &ids)?;
+                        if search_lines > drain_limit {
+                            return Err(Error::Limit);
+                        }
+                        if !esearch_unusable
+                            && (search_lines > self.reply_items
+                                || !push_search_ids_as_ranges(&mut esearch_ranges, &ids))
+                        {
+                            esearch_unusable = true;
+                            esearch_ranges.clear();
+                        }
+                    }
+                    Event::DataReceived { data } if esearch_ranges_mode => {
+                        search_lines += 1;
+                        if search_lines > drain_limit {
+                            return Err(Error::Limit);
+                        }
+                        if matches!(data, Data::Exists(_) | Data::Expunge(_) | Data::Vanished { .. })
+                            || reply.data.len() >= self.reply_items
+                        {
+                            esearch_unusable = true;
+                            esearch_ranges.clear();
+                        } else if !esearch_unusable {
+                            reply.data.push(data);
+                        }
+                    }
+                    Event::StatusReceived {
+                        status: Status::Untagged(b),
+                    } if esearch_ranges_mode => {
+                        search_lines += 1;
+                        if search_lines > drain_limit {
+                            return Err(Error::Limit);
+                        }
+                        if let Some(c) = b.code {
+                            if reply.codes.len() >= 1024 {
+                                esearch_unusable = true;
+                                esearch_ranges.clear();
+                            } else if !esearch_unusable {
+                                reply.codes.push(c);
+                            }
+                        }
                     }
                     Event::DataReceived { data: Data::Search(ids, _) } if uid_search => {
                         search_lines += 1;
@@ -1695,15 +1706,19 @@ impl Wire {
                             return Err(search_failure(token));
                         }
                         if esearch_ranges_mode {
-                            if reply.first_issue.is_some() {
-                                return Err(Error::Protocol);
+                            if esearch_unusable || reply.skipped > 0 || reply.first_issue.is_some() {
+                                reply.esearch_unusable = true;
+                                reply.esearch_ranges.clear();
+                                return Ok(reply);
                             }
                             coalesce_ranges(&mut esearch_ranges);
                             let total = crate::range_count(&esearch_ranges);
                             if esearch_count.is_some_and(|n| total != Some(n))
                                 || esearch_extrema && esearch_ranges.is_empty()
                             {
-                                return Err(Error::Protocol);
+                                reply.esearch_unusable = true;
+                                reply.esearch_ranges.clear();
+                                return Ok(reply);
                             }
                             reply.esearch_ranges = esearch_ranges;
                             return Ok(reply);
@@ -2339,7 +2354,7 @@ mod gmail_tests {
     #[test]
     fn parses_esearch_ranges_and_rejects_malformed_or_non_uid() {
         let ranges = |raw: &[u8]| -> Option<Vec<(u32, u32)>> {
-            let mut r = parse_esearch_ranges(raw).ok()??.ranges;
+            let mut r = parse_esearch_ranges(raw)?.ranges;
             coalesce_ranges(&mut r);
             Some(r)
         };
@@ -2420,11 +2435,24 @@ mod gmail_tests {
                     .write_all(b"G NO RETURN (ALL) unsupported\r\n")
                     .await?;
 
-                // 6. Missing UID marker -> Protocol
+                // 6. Missing UID marker -> drained to tagged end -> Ok(None)
                 line.clear();
                 r.read_line(&mut line).await?;
                 r.get_mut()
                     .write_all(b"* ESEARCH (TAG \"G\") ALL 1:5\r\nG OK SEARCH completed\r\n")
+                    .await?;
+
+                // 7. Follow-up NOOP confirms wire stayed synchronized after every Ok(None)
+                line.clear();
+                r.read_line(&mut line).await?;
+                assert_eq!(line, "G NOOP\r\n");
+                r.get_mut().write_all(b"G OK NOOP completed\r\n").await?;
+
+                // 8. Unframed garbage (no `* `) mid-stream -> Err(Error::Protocol), not Ok(None)
+                line.clear();
+                r.read_line(&mut line).await?;
+                r.get_mut()
+                    .write_all(b"NOT_IMAP_AT_ALL\r\nG OK SEARCH completed\r\n")
                     .await?;
 
                 Ok::<_, std::io::Error>(())
@@ -2440,11 +2468,13 @@ mod gmail_tests {
                 gmail: false,
             };
 
-            assert_eq!(w.esearch_all_ranges().await?, vec![(1, 4999), (5001, 10000)]);
-            assert_eq!(w.esearch_all_ranges().await?, Vec::<(u32, u32)>::new());
-            assert!(matches!(w.esearch_all_ranges().await, Err(Error::Protocol)));
-            assert!(matches!(w.esearch_all_ranges().await, Err(Error::Uncertain)));
-            assert!(matches!(w.esearch_all_ranges().await, Err(Error::Refused)));
+            assert_eq!(w.esearch_all_ranges().await?, Some(vec![(1, 4999), (5001, 10000)]));
+            assert_eq!(w.esearch_all_ranges().await?, Some(Vec::<(u32, u32)>::new()));
+            assert_eq!(w.esearch_all_ranges().await?, None);
+            assert_eq!(w.esearch_all_ranges().await?, None);
+            assert_eq!(w.esearch_all_ranges().await?, None);
+            assert_eq!(w.esearch_all_ranges().await?, None);
+            w.command(CommandBody::Noop).await?;
             assert!(matches!(w.esearch_all_ranges().await, Err(Error::Protocol)));
 
             server.await??;
