@@ -780,21 +780,30 @@ pub enum SetOutcome {
     /// Sent, and not seen as wanted afterwards: it may have been changed or not.
     Unsure,
 }
-/// How far a set got, shared with whoever may have to stop it on the way.
+/// What a set has sent, shared with whoever may have to stop it on the way.
 #[derive(Clone, Debug, Default)]
-pub struct SetProgress(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+pub struct SetProgress(std::sync::Arc<std::sync::Mutex<Sent>>);
+#[derive(Debug, Default)]
+struct Sent {
+    messages: std::collections::BTreeSet<usize>,
+    stopped: bool,
+}
 impl SetProgress {
-    const STOPPED: usize = usize::MAX;
-    /// The first `upto` messages may have been changed from here on. False: the set was stopped, and
-    /// nothing more may be sent.
-    pub fn begin(&self, upto: usize) -> bool {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.0.fetch_update(SeqCst, SeqCst, |n| (n != Self::STOPPED).then_some(n.max(upto))).is_ok()
+    /// These messages (their places in the set) may have been changed from here on. False: the set was
+    /// stopped, and nothing more may be sent.
+    pub fn begin(&self, these: impl IntoIterator<Item = usize>) -> bool {
+        let mut sent = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if !sent.stopped {
+            sent.messages.extend(these);
+        }
+        !sent.stopped
     }
-    /// Stops it, and says how many of the first messages may have been changed. None of the others is
-    /// from now on, whatever still runs.
-    pub fn stop(&self) -> usize {
-        self.0.swap(Self::STOPPED, std::sync::atomic::Ordering::SeqCst)
+    /// Stops it, and says which messages may have been changed. None of the others was, also not one
+    /// that was found as wanted, and none is from now on, whatever still runs.
+    pub fn stop(&self) -> std::collections::BTreeSet<usize> {
+        let mut sent = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        sent.stopped = true;
+        sent.messages.clone()
     }
 }
 pub struct SetReport {

@@ -32,6 +32,7 @@ impl Worker {
             if let Some(w) = self.accounts.get_mut(&a)
                 && let Some(h) = w.job.take()
             {
+                w.sets.drop_under_way();
                 h.abort();
                 w.run = 0;
                 w.writing = false;

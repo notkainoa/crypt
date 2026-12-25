@@ -7,8 +7,8 @@
 use super::*;
 use inbox_store::outbox::Job;
 
-/// The most changes sent over one connection (s::SET_PART of them in a command).
-const MOST: usize = 1000;
+/// The most changes in a set: one command's worth, so that each is written down before the next is sent.
+const MOST: usize = s::SET_PART;
 /// So many sets in a row cut short, and the messages the next one would begin with go one at a time.
 const TRIES: u8 = 3;
 
@@ -24,7 +24,7 @@ pub(super) struct Sets {
     off: BTreeSet<(String, String)>,
     /// The mailbox and the change of the set under way.
     now: (String, String),
-    /// Its jobs, and how far it got.
+    /// Its jobs, and what it sent.
     under: Option<UnderWay>,
     /// How often in a row the server asked for a pause and nothing was done: each time the next set is
     /// half as large, should it be the size that it minds.
@@ -39,11 +39,13 @@ impl UnderWay {
     fn new(jobs: &[Job], progress: s::SetProgress) -> Self {
         Self { jobs: jobs.iter().map(|j| (j.id, before(j))).collect(), progress }
     }
-    /// Stopped from outside, with no answer to come: what it hadn't come to was never sent, and goes
-    /// back into the outbox, or is canceled where it was undone meanwhile. The rest is in doubt.
+    /// Stopped from outside, with no answer to come: what it hadn't sent goes back into the outbox, or
+    /// is canceled where it was undone meanwhile. The rest is in doubt. (Not one that was found as
+    /// wanted: another device did that, and an undo here must not take it back.)
     fn stop(self, store: &mut Store) -> Result<()> {
-        let begun = self.progress.stop().min(self.jobs.len());
-        let undone = store.put_back(&self.jobs[begun..])?;
+        let sent = self.progress.stop();
+        let back: Vec<_> = self.jobs.into_iter().enumerate().filter(|(i, _)| !sent.contains(i)).map(|(_, j)| j).collect();
+        let undone = store.put_back(&back)?;
         let undone = undone.into_iter().map(|j| store.job(j)).collect::<std::result::Result<Vec<_>, _>>()?;
         if !undone.is_empty() {
             store.finish_batch(&undone, "canceled", None)?;
@@ -55,6 +57,13 @@ fn before(j: &Job) -> &'static str {
     if j.state == "uncertain" { "uncertain" } else { "queued" }
 }
 impl Sets {
+    /// The set under way sends nothing more, and what it holds isn't put back: the account goes, or the
+    /// store is opened anew and says itself what is in doubt.
+    pub(super) fn drop_under_way(&mut self) {
+        if let Some(set) = self.under.take() {
+            set.progress.stop();
+        }
+    }
     /// The most changes the next set takes.
     fn most(&self) -> usize {
         (MOST >> self.fewer).max(2)
@@ -172,10 +181,11 @@ impl Worker {
     /// The account's change under way was cut off from outside (the network went, another computer leads,
     /// a new password), and no answer comes any more.
     pub(super) fn cut_off_writes(&mut self, a: &str) -> Result<()> {
-        self.stop_set(a)?;
-        Ok(self.store.interrupt_writes(a)?)
+        let stopped = self.stop_set(a);
+        self.store.interrupt_writes(a)?;
+        stopped
     }
-    /// Only what a set hadn't come to (also as the app quits: the rest is in doubt at the next start).
+    /// Only what a set hadn't sent (also as the app quits: the rest is in doubt at the next start).
     pub(super) fn stop_set(&mut self, a: &str) -> Result<()> {
         match self.accounts.get_mut(a).and_then(|w| w.sets.under.take()) {
             Some(set) => set.stop(&mut self.store),

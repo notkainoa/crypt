@@ -470,12 +470,12 @@ impl Store {
     /// nothing of it was sent). One the person has undone meanwhile must not be queued again: it would
     /// be sent first and only then taken back. Those stay claimed and are returned, to be settled as
     /// "canceled" with their undo. (Stopped before that, they are in doubt at the next start, and are
-    /// looked at before anything is sent.)
+    /// looked at before anything is sent.) A job that isn't claimed any more is left as it is.
     pub fn put_back(&mut self, jobs: &[(i64, &str)]) -> Result<std::collections::BTreeSet<i64>> {
         let tx = self.db.transaction()?;
         let mut undone = std::collections::BTreeSet::new();
         for (j, state) in jobs {
-            if *state == "queued" && tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job WHERE wait_for=?1 AND state='waiting')", [j], |r| r.get(0))? {
+            if *state == "queued" && tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job j JOIN write_job k ON k.wait_for=j.j WHERE j.j=?1 AND j.state='sending' AND k.state='waiting')", [j], |r| r.get(0))? {
                 undone.insert(*j);
                 continue;
             }

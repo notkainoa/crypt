@@ -191,6 +191,9 @@ fn what_was_undone_meanwhile_is_not_queued_again() {
     // This one may have been made: it is looked at first.
     assert_eq!((of(&st, done, &claimed[2]), of(&st, undo, &claimed[2])), ("uncertain".into(), "waiting".into()));
     assert!(st.next_write("ana", 0).unwrap().is_some_and(|j| j.id == claimed[2].id && j.undo_requested));
+    // And stays so, whoever still takes it for claimed.
+    assert!(st.put_back(&[(claimed[2].id, "queued")]).unwrap().is_empty());
+    assert_eq!((of(&st, done, &claimed[2]), of(&st, undo, &claimed[2])), ("uncertain".into(), "waiting".into()));
 }
 #[test]
 fn trash_spam_and_mail_nobody_has_seen_in_all_mail_go_by_themselves() {
@@ -237,8 +240,16 @@ fn a_move_between_labels_goes_by_itself() {
     let undo = st.undo_mail(op, NOW).unwrap().unwrap();
     assert!(next(&st, "ana").is_empty(), "its undo");
     finish(&mut st, undo);
-    for act in [MailAction::Label { collection: work(), apply: true }, MailAction::Label { collection: work(), apply: false }, MailAction::Archive] {
-        let op = queue(&mut st, "ana", true, &[1, 2, 3, 4], &act);
+    // Four more, which have the label.
+    for i in 5..=8 {
+        add(&mut st, "ana", true, i, "work");
+    }
+    for (act, mails) in [
+        (MailAction::Label { collection: work(), apply: true }, [1, 2, 3, 4]),
+        (MailAction::Label { collection: work(), apply: false }, [5, 6, 7, 8]),
+        (MailAction::Archive, [1, 2, 3, 4]),
+    ] {
+        let op = queue(&mut st, "ana", true, &mails, &act);
         assert_eq!(next(&st, "ana").len(), 4, "{act:?}");
         finish(&mut st, op);
         let undo = st.undo_mail(op, NOW).unwrap().unwrap();

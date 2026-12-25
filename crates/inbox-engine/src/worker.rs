@@ -2632,6 +2632,9 @@ impl Worker {
             Command::Remove(a) => {
                 let key = self.account_id(&a)?;
                 self.cancel_account_reads(&key);
+                if let Some(w) = self.accounts.get_mut(&key) {
+                    w.sets.drop_under_way();
+                }
                 if let Some(j) = self.idlers.remove(&key) {
                     j.abort();
                 }

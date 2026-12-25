@@ -359,11 +359,11 @@ fn a_small_set_is_one_too_and_a_single_mail_goes_as_before() {
 }
 #[test]
 fn mail_changed_elsewhere_ends_as_one_at_a_time() {
-    // (A move to a label is no set.)
-    for (act, set) in [(MailAction::Archive, true), (label("work", true), true), (MailAction::Move { collection: folder("work") }, false)] {
+    // (A move to a label that a mail has already is one command, and may go as a set.)
+    for act in [MailAction::Archive, label("work", true), MailAction::Move { collection: folder("work") }] {
         let (now, before) = alike("elsewhere", 12, |w| changed_elsewhere(w, &act));
         // Those that needed it went by themselves, and the others shared theirs.
-        assert_eq!(now.sign_ins < before.sign_ins, set, "{act:?}: {} and {}", now.sign_ins, before.sign_ins);
+        assert!(now.sign_ins < before.sign_ins, "{act:?}: {} and {}", now.sign_ins, before.sign_ins);
     }
 }
 fn changed_elsewhere(w: &mut World, act: &MailAction) -> Vec<i64> {
@@ -542,17 +542,19 @@ fn a_set_cut_off_from_outside_is_in_doubt_only_as_far_as_it_got() {
         let (_, jobs, _) = take(&mut w.store, found).unwrap();
         let progress = s::SetProgress::default();
         let under = UnderWay::new(&jobs, progress.clone());
-        assert!(begun == 0 || progress.begin(begun));
+        assert!(progress.begin(0..begun));
+        // (None: nothing was sent, so there is only something to cancel.)
+        let undo = |w: &mut World| w.store.undo_mail(op, NOW).unwrap();
         if undone_first {
-            w.undo(op);
+            assert!(undo(&mut w).is_some());
         }
         under.stop(&mut w.store).unwrap();
         w.store.interrupt_writes(A).unwrap();
-        assert!(!progress.begin(8), "what still runs sends nothing more");
+        assert!(!progress.begin([7]), "what still runs sends nothing more");
         let doubt = w.ends(op).into_iter().filter(|e| e.1 == "uncertain").count();
         assert_eq!(doubt, begun, "{undone_first}");
         if !undone_first {
-            w.undo(op);
+            assert_eq!(undo(&mut w).is_some(), begun > 0);
         }
         assert_eq!(w.ends(op).into_iter().filter(|e| e.1 == "canceled").count(), 8 - begun);
         // (On the phone: some that this set never came to.)
@@ -563,6 +565,27 @@ fn a_set_cut_off_from_outside_is_in_doubt_only_as_far_as_it_got() {
         w.work();
         assert_eq!(w.there(), as_the_phone_left_it, "{begun} {undone_first}");
     }
+}
+/// Two sets, the second cut off. What the first did is written down, and isn't done again over what the
+/// phone does then.
+#[test]
+fn a_set_is_written_down_before_the_next_is_sent() {
+    let mut w = world("confirmed", 260, true);
+    let op = w.queue(1..=260, &MailAction::Archive);
+    assert!(w.step());
+    assert_eq!(w.ends(op).into_iter().filter(|e| e.1 == "applied").count(), 250);
+    let found = w.store.next_set(A, w.sets.most(), &w.sets.alone).unwrap().unwrap();
+    let (_, jobs, _) = take(&mut w.store, found).unwrap();
+    let progress = s::SetProgress::default();
+    let under = UnderWay::new(&jobs, progress.clone());
+    assert!(progress.begin(0..10));
+    under.stop(&mut w.store).unwrap();
+    w.store.interrupt_writes(A).unwrap();
+    w.server().mail.get_mut(&entry(5)).unwrap().labels.insert("in".into());
+    w.work();
+    let there = w.there();
+    assert!(there[&entry(5)].labels.contains("in"));
+    assert_eq!(there.values().filter(|m| m.labels.contains("in")).count(), 1);
 }
 /// A server that answers a set with a limit each time: it may be the size that it minds.
 #[test]
@@ -577,7 +600,7 @@ fn sets_get_smaller_while_the_server_only_asks_for_a_pause() {
         let (_, jobs, members) = take(&mut w.store, found).unwrap();
         settle(&mut w.store, &mut w.sets, jobs, Ok(s::SetReport { members: vec![SetOutcome::Untouched; members.len()], refused: false, failed: Some(slow()) })).unwrap();
     }
-    assert_eq!(sizes, [1000, 500, 250, 125, 62, 31, 15, 7, 3, 2, 2, 2]);
+    assert_eq!(sizes, [250, 125, 62, 31, 15, 7, 3, 2, 2, 2, 2, 2]);
     assert!(w.sets.alone.is_empty());
     // As it takes them again they grow, and the queue gets to its end.
     w.work();
@@ -659,4 +682,50 @@ fn nothing_is_known_of_a_mail_when_no_connection_was_made() {
         assert!(w.ends(op).iter().all(|(_, state, _)| state == "queued"));
         assert!(w.sets.alone.is_empty() && w.sets.cut == 0);
     }
+}
+/// Mails 1, 3, 5, 7 have no label here. Another device has labelled 1 and 3 already, which isn't synced yet.
+fn labelled_by_another_device_too(name: &str, sets: bool) -> (World, i64) {
+    let mut w = world(name, 8, sets);
+    let targets: Vec<(String, Vec<String>)> = [1, 3, 5, 7].iter().map(|i| (format!("t{i}"), vec![entry(*i)])).collect();
+    let op = w.store.queue_mail_many(A, &targets, &label("work", true), NOW).unwrap().unwrap();
+    for i in [1, 3] {
+        w.server().mail.get_mut(&entry(i)).unwrap().labels.insert("work".into());
+    }
+    (w, op)
+}
+fn theirs_is_still_there(w: &World) {
+    let there = w.there();
+    let has = |i: u32| there[&entry(i)].labels.contains("work");
+    assert!(!has(5) && !has(7), "ours is taken back");
+    assert!(has(1) && has(3), "the other device's label stays");
+}
+
+/// The network goes after the command for 5 and 7 was sent; 1 and 3 were seen as labelled and left out.
+#[test]
+fn a_label_another_device_put_on_outlives_a_cut_off_set_and_its_undo() {
+    let (mut w, op) = labelled_by_another_device_too("theirs-cut", true);
+    let found = w.store.next_set(A, MOST, &w.sets.alone).unwrap().unwrap();
+    assert_eq!(found.len(), 4);
+    let (_, jobs, _) = take(&mut w.store, found).unwrap();
+    let progress = s::SetProgress::default();
+    let under = UnderWay::new(&jobs, progress.clone());
+    // Only 5 and 7 are in the STORE.
+    assert!(progress.begin([2, 3]));
+    for i in [5, 7] {
+        w.server().mail.get_mut(&entry(i)).unwrap().labels.insert("work".into());
+    }
+    under.stop(&mut w.store).unwrap();
+    w.store.interrupt_writes(A).unwrap();
+    w.undo(op);
+    w.work();
+    theirs_is_still_there(&w);
+}
+/// One at a time, 1 and 3 are looked at before they are claimed, and so never in doubt.
+#[test]
+fn a_label_another_device_put_on_stays_one_at_a_time() {
+    let (mut w, op) = labelled_by_another_device_too("theirs-single", false);
+    w.work();
+    w.undo(op);
+    w.work();
+    theirs_is_still_there(&w);
 }

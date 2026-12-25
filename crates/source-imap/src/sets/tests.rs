@@ -247,24 +247,38 @@ fn a_set_that_was_stopped_sends_nothing_more() {
     let all = members(1..=300);
     let report = signed_in(&gmail, async |source: &Imap| s::Source::apply_alike(source, done(), all.clone(), progress.clone()).await).unwrap();
     assert!(report.failed.is_none());
-    assert_eq!(progress.stop(), 300);
+    assert_eq!(progress.stop().len(), 300);
 
     let gmail = inbox(300);
     let before = mail(&gmail);
     let progress = s::SetProgress::default();
-    assert_eq!(progress.stop(), 0, "nothing was sent yet");
+    assert!(progress.stop().is_empty(), "nothing was sent yet");
     let report = signed_in(&gmail, async |source: &Imap| s::Source::apply_alike(source, done(), all.clone(), progress.clone()).await).unwrap();
     assert!(matches!(report.failed, Some(Error::Offline)));
     assert!(report.members.iter().all(|o| *o == SetOutcome::Untouched));
     assert!(asked(&gmail).iter().all(|l| !l.contains(" STORE ")));
     assert_eq!(mail(&gmail), before);
 
-    // Nothing to send: it is as wanted.
-    let progress = s::SetProgress::default();
-    let gmail = inbox(3);
-    set(&gmail, &done(), &members(1..=3)).unwrap();
-    signed_in(&gmail, async |source: &Imap| s::Source::apply_alike(source, done(), members(1..=3), progress.clone()).await).unwrap();
-    assert_eq!(progress.stop(), 0);
+}
+/// Only what was in a command may have been changed: not a mail beside it that is as wanted already, nor
+/// one that is left out before any is looked at, nor a whole command's worth before it that needed none.
+#[test]
+fn what_a_set_leaves_out_doesnt_count_as_sent() {
+    for (already, lost) in [(vec![2, 260], None), (vec![], Some(1)), ((1..=250).collect::<Vec<u32>>(), None), ((2..=250).collect(), Some(1))] {
+        let gmail = inbox(300);
+        for i in &already {
+            gmail.lock().unwrap().mail[*i as usize - 1].labels.remove("\\Inbox");
+        }
+        let mut all = members(1..=300);
+        if let Some(i) = lost {
+            // Its number is from before the mailbox was numbered anew.
+            all[i as usize - 1].location = format!("{}:{}:{}", folder(ALL), GENERATION - 1, i * 3);
+        }
+        let progress = s::SetProgress::default();
+        signed_in(&gmail, async |source: &Imap| s::Source::apply_alike(source, done(), all.clone(), progress.clone()).await).unwrap();
+        let sent: BTreeSet<usize> = (0..300).filter(|n| !already.contains(&(*n as u32 + 1)) && lost != Some(*n as u32 + 1)).collect();
+        assert_eq!(progress.stop(), sent, "{lost:?}");
+    }
 }
 #[test]
 fn labels_are_added_before_others_go_and_a_set_is_no_longer_than_its_most() {
