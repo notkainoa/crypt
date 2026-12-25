@@ -4538,6 +4538,10 @@ impl Mail {
     pub fn directory(&self) -> &Dir {
         &self.dir
     }
+    #[cfg(test)]
+    pub(crate) fn directory_mut(&mut self) -> &mut Dir {
+        &mut self.dir
+    }
     /// The last directory read failed.
     pub fn set_repair_now(&mut self, now: RepairNow) {
         if self.repair_now != now {

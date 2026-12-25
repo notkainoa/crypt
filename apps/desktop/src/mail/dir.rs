@@ -677,6 +677,8 @@ impl Dir {
                 let same = matches!((&a.sync, &state), (SyncState::Syncing { .. }, SyncState::Syncing { .. }) | (SyncState::Idle, SyncState::Idle));
                 same && !self.never_synced(a) && !Self::downloading(a) && !Self::climbing(a)
             });
+        // Without a time of the engine's, the one kept here is shown (parts/accounts.rs).
+        let own_time = self.account(account).is_some_and(|a| a.last_synced_ms.is_none());
         let idle = state == SyncState::Idle;
         let finished = self.account(account).is_some_and(|a| matches!(a.sync, SyncState::Syncing { .. })) && state == SyncState::Idle;
         if let Some(a) = self.accounts.iter_mut().find(|a| a.info.id == account) {
@@ -690,9 +692,9 @@ impl Dir {
             }
         };
         let p = &mut self.progress[at].1;
-        // What the words go by (parts/accounts.rs): the count, and whether there has been a check
-        // or a sync at all. When the last one was comes with the directory.
-        let said = |p: &Progress| (p.added, p.checked_ms.is_some(), p.synced_ms.is_some());
+        // What the words go by (parts/accounts.rs): the count, whether there has been a check or a
+        // sync at all, and the minute of the last one where that is what's shown.
+        let said = |p: &Progress| (p.added, p.checked_ms.is_some(), p.synced_ms.is_some(), p.synced_ms.filter(|_| own_time).map(|ms| ms.div_euclid(60_000)));
         let before = said(p);
         if !delta.visible_check {
             p.added = added;

@@ -157,6 +157,35 @@ fn a_look_that_finds_nothing_draws_once() {
     assert!(ran.hears("g", SyncState::Idle, look(1)), "one new mail");
 }
 
+/// An account the engine gave no time for shows the app's own ("Up to date at 10:14", or "Last synced"
+/// and the day): a look that finds nothing draws when that says something else, and only then.
+#[test]
+fn a_look_draws_the_time_it_changes() {
+    const MINUTE: i64 = 60_000;
+    let look = Delta { visible_check: true, complete: true, pages: 1, ..Delta::default() };
+    for own in [true, false] {
+        let mut ran = Ran::new("quiet-time", &[("a", "imap")]);
+        if own {
+            ran.accounts[0].last_synced_ms = None;
+            ran.directory(false);
+        }
+        for ago in [2 * MINUTE, 24 * 60 * MINUTE] {
+            ran.app.mail.directory_mut().set_sync("a", SyncState::Idle, &look, crate::compose::now_ms() - ago);
+            ran.drawn = ran.words();
+            let was = ran.drawn.clone();
+            assert_eq!(ran.hears("a", SyncState::Idle, look.clone()), own, "{ago} ms later: {was:?}");
+            assert_eq!(ran.drawn != was, own, "{was:?}");
+        }
+        // The minute it shows, to the millisecond.
+        let dir = ran.app.mail.directory_mut();
+        let ten = 29_000_000 * MINUTE;
+        dir.set_sync("a", SyncState::Idle, &look, ten);
+        for (at, news) in [(ten + MINUTE - 1, false), (ten + MINUTE, own), (ten + MINUTE + 5_000, false), (ten + 24 * 60 * MINUTE, own)] {
+            assert_eq!(dir.set_sync("a", SyncState::Idle, &look, at), news, "{} ms on", at - ten);
+        }
+    }
+}
+
 #[test]
 fn anything_new_draws() {
     let mut ran = Ran::new("quiet-news", &[("a", "imap"), ("b", "imap")]);
