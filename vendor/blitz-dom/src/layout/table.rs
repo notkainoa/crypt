@@ -508,7 +508,8 @@ fn collect_columns(
                 ),
                 _ => column,
             };
-            for _ in 0..span {
+            // No more than a table has.
+            for _ in 0..usize::from(span).min(usize::from(MAX_COLUMNS).saturating_sub(columns.len())) {
                 columns.push(TableColumn {
                     node_id,
                     group: None,

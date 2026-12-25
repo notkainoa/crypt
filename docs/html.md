@@ -376,7 +376,7 @@ s() { inbox --html-batch /tmp/hostile-$1 --files crates/inbox-html/corpus/hostil
 | Laid-out words | `MAX_TEXT_CHARS` = 500,000 non-space characters, refused and shown as text (the real set's largest is 63,683) | `lib.rs` | 7.5 MB of words refused in 0.00 s (was 20 s and 3.4 GB) |
 | Nesting | flattened past `MAX_DEPTH` = 400 | `sanitize.rs` | 5,000 deep: 0.04 s (was a stack overflow that killed the app) |
 | Worker stack | 64 MB, its own thread | `lib.rs` | |
-| Table cells | Blitz's u16 column count; its panic is caught and the mail is shown as text | Blitz (upstream note, §13) | 100,000 cells: 0.10 s, 165 MB peak |
+| Boxes | 150,000 elements, 80,000 table cells and 5,000 in one row, and the rows and columns the cells of all tables claim together; refused before the first layout and shown as text. A `rowspan` ends with its table, and a table keeps 1,000 columns | `limits.rs` | Refused in 0.2 to 0.9 s |
 | Pictures | `MAX_IMAGE_PIXELS` 4096², `MAX_IMAGE_SIDE` 16,384, `MAX_MESSAGE_PIXELS` 2 × 4096² | `net.rs` | 10,000 pictures 0.07 s; a 6 MB data URL in `image-set` 0.08 s |
 | Find | `MAX_MATCHES` 1,000 | `find.rs` | |
 | Accessibility | `MAX_NODES` 4,000 pieces of `MAX_TEXT` 4,000 characters | `a11y.rs` | |
@@ -406,7 +406,7 @@ s() { inbox --html-batch /tmp/hostile-$1 --files crates/inbox-html/corpus/hostil
 
 ### 10.7 Open
 
-- **Tables:** Blitz's u16 column count (#23).
+- **Tables:** at most 1,000 columns, as many as browsers let a cell span (#23); a row with more goes on in its last one.
 - **Pre-painted tiles of a long conversation:** every prepared message keeps its first screen's tiles (25 MiB at 640 pt), on screen or not; only the open conversation's are kept, and the bound above caps how many.
 
 ### 10.8 History: round 5's before and after
@@ -426,7 +426,7 @@ s() { inbox --html-batch /tmp/hostile-$1 --files crates/inbox-html/corpus/hostil
 | A link whose words name another address (h11) | The reader shows where it really goes | Nothing | `inbox_html::check_link(text, href)` / `Html::check_link(id, href)`: the host to show and `mismatch` |
 | Homographs and direction tricks: mixed-script hosts, punycode, U+202E in names and links (h12) | Mixed-script hosts shown as punycode; direction controls never shown in a host | Nothing | Pass (`check_link`) |
 | Charset tricks: a UTF-7 `meta`, BOMs, overlong sequences, a lying charset (h12) | The text is decoded once (by the mail layer); the export declares UTF-8 first and carries no other | Overlong and invalid bytes became U+FFFD (pass); the export **kept the mail's own charset declarations** after its own | Pass: every `meta` of the mail's dropped |
-| Exhaustion (generated in the test) | Each finishes or is refused off the interface thread within its ceiling; the worker survives | **5,000-deep nesting aborted the whole app** (stack overflow); 7.5 MB of words took 20 s and 3.4 GB; a million-character line 2 s and 508 MB; 100,000 cells panicked inside Blitz (caught) | Pass: worker stack 64 MB and nesting flattened past 400 levels (0.04 s); more than `MAX_TEXT_CHARS` (500,000; the real set's largest is 63,683) refused at once and shown as text; 20 MB refused by size (0.03 s); 100,000 cells still Blitz's u16 column limit, caught, shown as text (0.10 s, 165 MB peak); selector bomb 0.06 s; 10,000 pictures 0.07 s; a 6 MB data URL in image-set 0.08 s; animations 0.11 s (no animation runs: layout is static). Peak resident for any case under 170 MB |
+| Exhaustion (generated in the test) | Each finishes or is refused off the interface thread within its ceiling; the worker survives | **5,000-deep nesting aborted the whole app** (stack overflow); 7.5 MB of words took 20 s and 3.4 GB; a million-character line 2 s and 508 MB; 100,000 cells panicked inside Blitz (caught) | Pass: worker stack 64 MB and nesting flattened past 400 levels (0.04 s); more than `MAX_TEXT_CHARS` (500,000; the real set's largest is 63,683) refused at once and shown as text; 20 MB refused by size (0.03 s); 100,000 cells and other ways to as many boxes refused before the layout, shown as text (`limits.rs`, 0.2 to 0.9 s); selector bomb 0.06 s; 10,000 pictures 0.07 s; a 6 MB data URL in image-set 0.08 s; animations 0.11 s (no animation runs: layout is static). Peak resident for any case under 170 MB |
 
 ---
 
@@ -633,7 +633,7 @@ Inbox renders mail with `blitz-dom`, `blitz-html` and `blitz-paint` 0.3.0-beta.5
 | 10 | Borders snap to device pixels on restyle at a fractional ratio: a restyled 1px border becomes 0.53px | A `border:1px solid` table at zoom 0.9375 whose style attribute changes after layout | Same width | The dark pass keeps restyled borders' device pixels |
 | 11 | Underline runs into the trailing space at a soft line break | Section 7 | Stops at the last word | Patch 13.2 a |
 | 12 | A `<style>` queued for processing, then removed before the next resolve, panics (`document.rs:1276`, `self.nodes[target_id]`) | Set a `<style>`'s text through the mutator, then `remove_and_drop_node` it, then `resolve` | n/a | Never rewrite a sheet that is being dropped (`sanitize::clean`); patch 13.2 b |
-| 13 | More than 65,535 columns overflow a u16 and panic | 100,000 cells in a row | Lays out | `catch_unwind`; the mail shows as text |
+| 13 | More than 65,535 columns overflow a u16 and panic | 100,000 cells in a row | Lays out | held to 1,000 columns; past 5,000 cells in a row the mail shows as text (`limits.rs`) |
 | 14 | `bdo` and `unicode-bidi: bidi-override` aren't applied | `<bdo dir="rtl">abc</bdo>` draws "abc" | "cba" | Nothing (direction controls are taken out of mail's words anyway) |
 | 15 | Phone layouts built wider than a browser's: some templates' narrow layouts overflow 480 | Mailchimp classic `templateContainer`, Foundation 580 (public 0196–0199, 0301, 0302, 0439–0441) | Fit | Fit-to-width scales the desktop layout instead |
 | 16 | Per-glyph fallback weight: a digit in a missing light web font comes out bold | "©2016" in public 0143–0151 | Regular | Nothing |
@@ -661,7 +661,7 @@ What remains in the public corpus that is Blitz's, each with an invented reducti
 - **Fixed cells don't stretch** (worked around in round 6: `stretch_fixed_cells`). A row of fixed-width cells narrower than its table keeps the cells' widths and leaves a strip; browsers share out the extra (Mailchimp classic, 15 templates). Reduction: `<table width="600"><tr><td width="130">One</td><td width="130">Two</td><td width="130">Three</td><td width="130">Four</td></tr></table>`.
 - **Descenders under the next row.** A heading whose `line-height` is smaller than its font size has its descenders painted over by the next row's background ("Exnerience"). Reduction: `<tr><td style="font-size:48px;line-height:40px">Experience</td></tr><tr><td style="background:#0a3cff;height:40px"></td></tr>`.
 - **Phone layouts built wider than a browser's.** Some templates' narrow layouts (Mailchimp's classic `templateContainer`, Foundation's 580 container) still overflow 480 in Blitz, so fit-to-width scales the desktop layout instead. Not yet reduced.
-- **100,000 cells** still overflow Blitz's u16 column count (caught; shown as text).
+- **Many boxes:** just below the limits a message can still take some seconds, and the ones opened after it wait.
 - **A design box padded by its wrapper.** A 600 px container inside a cell padded 12 px a side needs 624 at its desktop rules; laid out at the design width found (600) it overflows and falls back to the phone rules (0493–0495's buttons shrink to their labels). Laying such designs out up to 10% wider fixed those, but gave a real message a desktop layout Blitz builds wrongly (HubSpot's right-to-left columns), so it isn't done. Reduction: `<td style="padding:0 12px"><table width="600" class="c">…</table></td>` with `@media (max-width:600px){ .c a { width:100% } }`.
 
 Round 6's notes:

@@ -17,6 +17,7 @@ mod fonts;
 mod ground;
 mod guard;
 mod health;
+mod limits;
 mod plain;
 mod sanitize;
 mod nesting;
@@ -42,6 +43,7 @@ use web_time::Instant;
 pub use a11y::{A11yNode, A11yRole};
 pub use detect::{FallbackReason, FallbackVerdict};
 pub use fonts::BaseStyle;
+pub use limits::{MAX_CELLS, MAX_COLUMNS, MAX_ELEMENTS, MAX_ROW_CELLS, MAX_ROWS_SPANNED};
 pub use health::{ContrastMiss, DarkInk, DarkMeasures, DarkProblem, DarkVerdict};
 pub use code::{set_code_rule, set_code_runs};
 pub use guard::{LinkCheck, LinkOpen, READER_SCHEME, check_link, reader_link, set_reader_link_prefix, display_text, fetch_allowed, link_opens, refused_address, registrable_domain, test_picture_host};
@@ -244,6 +246,9 @@ pub enum PrepareError {
     /// More text than any message a person reads (`MAX_TEXT_CHARS`): laying it out would take
     /// seconds and gigabytes (7.5 MB of words: 20 s, 3.4 GB). The reader shows it as text.
     TooMuchText { chars: usize, limit: usize },
+    /// More boxes than any message a person reads (`MAX_ELEMENTS`), or tables larger
+    /// than any (the other limits of limits.rs): it would hold up the messages opened after it. The reader shows it as text.
+    TooManyBoxes { boxes: usize, limit: usize },
 }
 
 /// `PreparedHtml::approx_bytes`'s fit: least squares against the allocator's count of what each
@@ -285,6 +290,7 @@ impl fmt::Display for PrepareError {
             Self::EnginePanic => write!(f, "HTML engine panicked during preparation"),
             Self::WorkerClosed => write!(f, "HTML engine worker is closed"),
             Self::TooMuchText { chars, limit } => write!(f, "too much text to lay out ({chars} characters, limit {limit})"),
+            Self::TooManyBoxes { boxes, limit } => write!(f, "too many boxes to lay out ({boxes}, limit {limit})"),
         }
     }
 }
@@ -985,6 +991,9 @@ impl WorkerState {
             stage("parse");
             // Only what's allowed, from the tree html5ever built (section 10 of docs/html.md).
             let _cleaned = sanitize::clean(&mut doc, sanitize::Media::Render);
+            if let Err(limits::TooMany { boxes, limit }) = limits::hold(&mut doc) {
+                return Err(Some(PrepareError::TooManyBoxes { boxes, limit }));
+            }
             stage("clean");
             free_page_height(&mut doc);
             // Outlook.com marks what it darkens with `data-ogsc` / `data-ogsb`, and senders write
@@ -1076,7 +1085,7 @@ impl WorkerState {
             // keeps them, and one dark in its own colours keeps those.
             if pass == Pass::Check && design.is_some_and(|d| d >= MIN_DESIGN) && !sender_dark && !dark::own_dark(&doc) {
                 dark_verdict = Some(health::designed());
-                return Err(());
+                return Err(None);
             }
             // The probes left it at their width: back at the width it's laid out at, the design's
             // own when the host gave its room.
@@ -1177,7 +1186,7 @@ impl WorkerState {
                 let light = verdict.light;
                 dark_verdict = Some(verdict);
                 if light {
-                    return Err(());
+                    return Err(None);
                 }
             }
             // INBOX_HTML_DUMP_DOC=FILE: the document as prepared (after every pass), for looking at
@@ -1310,10 +1319,10 @@ impl WorkerState {
             Ok((stored, (blocked, pictures, (pre.tracker_urls, pre.tracker_services)), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground, surface)))
         }));
 
-        let Ok((stored, (blocked_remote_urls, picture_urls, (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground, surface))) =
-            res.map_err(|_| PrepareError::EnginePanic)?
-        else {
-            return Ok(Prepared::Light(dark_verdict.unwrap_or_default()));
+        let (stored, (blocked_remote_urls, picture_urls, (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground, surface)) = match res.map_err(|_| PrepareError::EnginePanic)? {
+            Ok(prepared) => prepared,
+            Err(Some(refused)) => return Err(refused),
+            Err(None) => return Ok(Prepared::Light(dark_verdict.unwrap_or_default())),
         };
         let doc_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let height_pt = stored.height_pt;
