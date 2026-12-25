@@ -73,6 +73,12 @@ pub fn find_field(s: &App, k: &Kit) -> El {
     // What the engine would quietly ignore is marked where it's typed.
     let danger = k.alpha(k.c.danger.fg, if k.dark { 0.32 } else { 0.18 });
     let problems: Vec<rune::TextHighlight> = mail.find_problems().into_iter().map(|(r, _)| rune::TextHighlight::new(r, danger)).collect();
+    let active = mail
+        .find_suggestions()
+        .filter(|(_, choices)| !choices.is_empty())
+        .zip(mail.finder())
+        .map(|((_, choices), f)| format!("suggest-{}", f.pick.min(choices.len() - 1)))
+        .unwrap_or_default();
     rune::text_input(&s.find, QUERY)
         .key(FIND_KEY)
         .single_line()
@@ -83,6 +89,7 @@ pub fn find_field(s: &App, k: &Kit) -> El {
         .placeholder("Search", i.faint)
         .caret(i.text, k.selection())
         .label("Search mail")
+        .active_descendant(active)
         .on_edit(|s: &mut App| &mut s.find)
         .on_input_change(|s: &mut App, tx: &mut Tx| {
             let text = s.find.text.clone();
@@ -113,7 +120,66 @@ pub fn unreadable(k: &Kit, mail: &Mail) -> El {
         .center()
         .pb(80.0)
         .px(32.0)
-        .child(text(if mail.repair_now() == crate::mail::RepairNow::Repairing { crate::words::STORE_REPAIRING } else { crate::words::STORE_UNREADABLE }).font(ty::CONTROL).color(i.muted).wrap().max_w(360.0).role("status"))
+        .child(text(if mail.repair_now() == crate::mail::RepairNow::Repairing { crate::words::STORE_REPAIRING } else if mail.too_old() { crate::words::TOO_OLD } else { crate::words::STORE_UNREADABLE }).font(ty::CONTROL).color(i.muted).wrap().max_w(360.0).role("status"))
+}
+
+/// Over a list whose mail has stopped coming in: that it isn't up to date, since when, and the
+/// one thing to do (`Mail::stopped_line`). In every window and layout, as the sidebar, which says
+/// it too, may be hidden. It wraps in a narrow one rather than cut what to do short.
+pub fn stopped_strip(s: &App, k: &Kit) -> Option<El> {
+    use crate::mail::{UndoRef, stopped::StoppedAction};
+    let line = s.mail.stopped_line()?;
+    let i = theme::ink(k.dark);
+    let trying = matches!(&line.action, StoppedAction::PutRight(UndoRef::Retry(id)) if s.accounts.busy.contains(id));
+    let button = match line.action {
+        StoppedAction::None => None,
+        _ if trying => Some(row().key("stopped-trying").h(30.0).px(12.0).center().child(text("Trying…").font(ty::UI).color(i.faint))),
+        StoppedAction::PutRight(act) => crate::parts::accounts::put_right::<App>(k, act),
+        StoppedAction::Settings => Some(crate::parts::accounts::quiet::<App>(k, "stopped-settings", "Open Settings", |s, tx| s.send(Event::OpenSettingsAt("accounts-heading"), tx))),
+    };
+    let dot = el().size(6.0, 6.0).radius(3.0).fill(if line.offline { i.faint } else if line.needs { k.c.danger.icon } else { k.c.warning.icon }).a11y_hidden();
+    let words = text(line.words.clone()).key("stopped-words").font(ty::UI).color(if line.offline { i.muted } else { i.text }).wrap().shrink().min_w(0.0).py(4.0).role("status").label(line.words).help(tooltip::unless_touch(line.more));
+    Some(
+        row()
+            .key("stopped-strip")
+            .w_full()
+            .min_h(38.0)
+            .pt(6.0)
+            .pb(4.0)
+            .pl(crate::parts::rows::heading_x(true))
+            .pr(f::end())
+            .gap(8.0)
+            .center_y()
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .child(dot)
+            .child(words)
+            .children(button),
+    )
+}
+
+/// Over the inbox's tabs, once, when mail moved because the sorting changed
+/// (`Mail::sorted_again_line`). It wraps in a narrow window.
+pub fn sorted_again_strip(s: &App, k: &Kit) -> Option<El> {
+    let words = s.mail.sorted_again_line()?;
+    let i = theme::ink(k.dark);
+    Some(
+        row()
+            .key("sorted-again-strip")
+            .w_full()
+            .min_h(38.0)
+            .pt(6.0)
+            .pb(4.0)
+            .pl(crate::parts::rows::heading_x(true))
+            .pr(f::end())
+            .gap(12.0)
+            .center_y()
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .child(text(words.clone()).key("sorted-again-words").font(ty::UI).color(i.text).wrap().shrink().min_w(0.0).py(4.0).role("status").label(words))
+            .child(el().grow(1.0))
+            .child(crate::parts::accounts::quiet::<App>(k, "sorted-again-read", "Got it", |s, tx| s.send(Event::SortedAgainRead, tx))),
+    )
 }
 
 /// What's on its way, at the top of Sent.
@@ -232,7 +298,8 @@ fn find_results_with<S: Host>(
     if split && f.answered.is_empty() {
         return el();
     }
-    let look = list::look(mail);
+    let mut look = list::look(mail);
+    look.narrow |= mail.two_line_results();
     let q = f.query.trim();
     // Completely symmetric top / left / right inset for the in-card search header row so the
     // right-aligned Filter icon mirrors the search pill's left edge and aligns crisply with row
@@ -297,6 +364,8 @@ fn find_results_with<S: Host>(
             .child(search_well)
             .child(filter_icon_button(k, &f.query, on_filter_key)),
     );
+    // Everything with someone is headed by who they are and what the person wrote to them.
+    head = head.children(crate::parts::between::head::<S>(k, mail));
     // The model reading a search that found nothing (know.rs).
     head = head.children(crate::parts::answer::reading_search(k, mail));
     // What the operator being typed can take.
@@ -308,6 +377,7 @@ fn find_results_with<S: Host>(
                 .key(format!("suggest-{n}"))
                 .role("option")
                 .label(shown.clone())
+                .focus_selected(here)
                 .w_full()
                 .h(32.0)
                 .pl(f::text_x() - f::inset())
@@ -353,6 +423,8 @@ fn find_results_with<S: Host>(
                     .gap(10.0)
                     .center_y()
                     .radius(theme::depth::row())
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
                     .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                     .cursor(rune::Cursor::Pointer)
                     .child(icon(&glyphs::SEARCH, 14.0).color(i.faint).a11y_hidden())
@@ -554,6 +626,7 @@ fn find_results_with<S: Host>(
             (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions),
         ))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
+            s.send_quiet(Event::FindSeen(r.start, r.end));
             if r.end + 20 >= seen_of.len() {
                 s.send_quiet(Event::FindMore);
             }
@@ -604,6 +677,19 @@ fn find_results_with<S: Host>(
     if split && empty.is_some() {
         empty = Some(super::splits::nothing_here(k, &mail.list_name()));
     }
+    // The keys were in the results when the last of them went (deleted, say): they stay there, so Z
+    // brings it back instead of being typed into the field. With them in the field, it's the field's.
+    if let Some(center) = empty.take() {
+        empty = Some(if split || f.in_field {
+            center
+        } else {
+            let mut room = col().key(RESULTS_KEY).role("listbox").label("Search results").focusable(true).no_focus_ring().w_full().h_full().child(center);
+            if let Some(handler) = on_list_key {
+                room = room.on_key(handler);
+            }
+            room
+        });
+    }
     match empty {
         Some(center) => layer.child(col().key("find-empty-room").w_full().grow(1.0).min_h(0.0).child(center)),
         None => layer.child(k.scroll_bar(scroll)),
@@ -653,7 +739,7 @@ fn sending_rows(s: &App, k: &Kit, holding: bool) -> Vec<El> {
                 St::Unsure => ("Not sure it was sent", true),
                 St::NotFound => ("Not sure it was sent: it isn't in Sent", true),
                 St::Scheduled => ("", false),
-                St::MaybeSent => (crate::words::MAYBE_SENT, true),
+                St::MaybeSent => (o.waiting.as_deref().unwrap_or(crate::words::MAYBE_SENT), true),
             };
             let to = if o.to.is_empty() { "No recipients".to_owned() } else { format!("To {}", o.to) };
             let subject = crate::words::subject(&o.subject);
@@ -689,7 +775,7 @@ fn line_height() -> f32 {
 fn line_row(r: El, who: El, subject: String, preview: String, preview_color: rune::Color, ink: rune::Color, end: El) -> El {
     let row_text = crate::parts::rows::column::ROW_TEXT;
     let subject = text(subject).font(row_text).color(ink).truncate().shrink();
-    let preview = text(preview).font(row_text).color(preview_color).truncate_fade().grow(1.0).shrink().min_w(0.0);
+    let preview = text(preview).font(row_text).color(preview_color).truncate().grow(1.0).shrink().min_w(0.0);
     let r = r
         .w_full()
         .h(line_height())
@@ -736,6 +822,7 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
         let failure = mail.draft_failure(&d.id).map(str::to_owned);
         let mark = match &failure {
             Some(_) => text("Not sent").font(weight(ty::META, 560.0)).color(k.c.danger.fg),
+            None if d.went => text(crate::words::DRAFT_ROW_WENT).font(weight(ty::META, 560.0)).color(k.c.danger.fg),
             None if !d.local => text("On the server").font(ty::META).color(i.faint),
             None => text(crate::words::draft_row_mark(d.local && !d.on_server, &mail.clock().list_date(d.date))).font(ty::META).color(i.muted),
         };
@@ -748,7 +835,7 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
         let mut r = row()
             .key(format!("draft-{}", d.id))
             .role("option")
-            .label(if d.local && !d.on_server && !cfg!(target_arch = "wasm32") { format!("Draft, {}, on this Mac", d.subject) } else { format!("Draft, {}", d.subject) })
+            .label(if d.local && !d.on_server && !cfg!(target_arch = "wasm32") { format!(concat!("Draft, {}, on ", mac!()), d.subject) } else { format!("Draft, {}", d.subject) })
             .hover_group()
             .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::OpenDraftRow(n), tx));
         // Under a finger there's no hover to see it by: Discard is in the draft.
@@ -775,7 +862,10 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
         if here {
             r = r.fill(i.selected).focus_selected(true);
         }
-        body = body.child(col().key(format!("draft-row-{n}")).w_full().px(f::inset()).child(k.interactive(r)));
+        body = body.child(col().key(format!("draft-row-{n}")).w_full().px(f::inset()).child(k.interactive(r)).on_visible(move |s: &mut App, on, tx: &mut Tx| {
+            s.mail.line_seen(n, on);
+            tx.live_only();
+        }));
     }
     let scroll = col().key("drafts-scroll").w_full().h_full().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).items_center().child(body);
     col().key("drafts-layer").transition(rune::Transition::none()).instant_changes().absolute(0.0, 0.0).w_full().h_full().fill(i.page).child(k.scroll_bar(scroll))
@@ -802,7 +892,10 @@ pub fn scheduled_list(s: &App, k: &Kit) -> El {
         if n == at {
             r = r.fill(i.selected).focus_selected(true);
         }
-        body = body.child(col().key(format!("sched-row-{n}")).w_full().px(f::inset()).child(k.interactive(r)));
+        body = body.child(col().key(format!("sched-row-{n}")).w_full().px(f::inset()).child(k.interactive(r)).on_visible(move |s: &mut App, on, tx: &mut Tx| {
+            s.mail.line_seen(n, on);
+            tx.live_only();
+        }));
     }
     let scroll = col().key("sched-scroll").w_full().h_full().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).items_center().child(body);
     col().key("sched-layer").transition(rune::Transition::none()).instant_changes().absolute(0.0, 0.0).w_full().h_full().fill(i.page).child(k.scroll_bar(scroll))
@@ -855,8 +948,8 @@ pub struct Trouble {
 
 /// Every lasting problem with the mail coming in, each said once as a notice as it starts
 /// (`app::tend_troubles`) and on its account's own line while it lasts: the drawer's foot, the
-/// right column's foot (`aside`), Settings. Never a line over the list (it moved the list down
-/// for as long as the problem lasted). Plainly offline, nothing failing yet, is one, without an
+/// right column's foot (`aside`), Settings; over a list with mail in it, once it has lasted
+/// (`stopped_strip`). Plainly offline, nothing failing yet, is one, without an
 /// account.
 pub fn troubles(mail: &crate::mail::Mail) -> Vec<Trouble> {
     let dir = mail.directory();
@@ -864,17 +957,51 @@ pub fn troubles(mail: &crate::mail::Mail) -> Vec<Trouble> {
     let mut out = Vec::new();
     for a in &own {
         let Some((words, needs)) = crate::parts::accounts::trouble_words(mail, a) else { continue };
-        let words = if own.len() > 1 { format!("{}: {words}", a.info.name) } else { words };
+        // What only the person can fix names its account even where there is one: a notice says it
+        // far from any name ("Needs to be signed in again." of what?).
+        let words = match words.as_str() {
+            "Needs to be signed in again." => crate::words::cant_sign_in(&a.info.name),
+            _ if own.len() > 1 || needs => format!("{}: {words}", a.info.name),
+            _ => words,
+        };
         let sign_in = needs && crate::parts::accounts::sign_in_refused(a) || a.trouble.is_some_and(|t| t.kind == inbox_api::TroubleKind::SignIn);
         let id = a.info.id.clone();
-        let action = if sign_in { crate::mail::UndoRef::SignIn(id.clone()) } else { crate::mail::UndoRef::Retry(id.clone()) };
+        let action = if sign_in && !crate::words::password_is_fine(a.trouble.as_ref()) { crate::mail::UndoRef::SignIn(id.clone()) } else { crate::mail::UndoRef::Retry(id.clone()) };
         let what = format!("{:?} {needs} {sign_in}", a.trouble.map(|t| t.kind));
         out.push(Trouble { account: Some(id), words, needs, action, what });
     }
-    if out.is_empty() && !own.is_empty() && own.iter().all(|a| a.prefetch.path == inbox_api::NetworkPath::Offline) {
+    // (The computer's own network: an account's path reads offline too while only its server
+    // doesn't answer.)
+    if out.is_empty() && !own.is_empty() && dir.offline() {
         out.push(Trouble { account: None, words: crate::words::OFFLINE_LINE.to_owned(), needs: false, action: crate::mail::UndoRef::None, what: "offline".to_owned() });
     }
     out
+}
+
+/// How long a problem that may put itself right lasts before the folders' glyph shows it.
+pub const LASTS_MS: i64 = 2 * 60_000;
+
+/// The one problem the folders' glyph points to while the sidebar isn't on screen: what only the
+/// person can put right at once, any other once it has lasted. Its words, and whether it needs them.
+/// None while the whole computer is offline: the dot asks for something to be done.
+pub fn lasting(mail: &crate::mail::Mail) -> Option<(String, bool)> {
+    if mail.away() {
+        return None;
+    }
+    let now = mail.clock().now_ms;
+    let lasts = |t: &Trouble| {
+        let since = t.account.as_deref().and_then(|id| mail.directory().account(id)).and_then(|a| a.trouble).map(|t| t.since_ms);
+        since.is_none_or(|ms| now - ms >= LASTS_MS)
+    };
+    let all = troubles(mail);
+    all.iter().find(|t| t.needs).or_else(|| all.iter().find(|t| lasts(t))).map(|t| (t.words.clone(), t.needs))
+}
+
+/// The dot on the folders' glyph for a lasting problem, at its top right: red where only the
+/// person can fix it, amber otherwise. `target` is the button's side, `glyph` the glyph's.
+pub fn trouble_dot(k: &Kit, needs: bool, target: f32, glyph: f32) -> El {
+    let at = (target + glyph) / 2.0;
+    el().key("folders-trouble").absolute(at - 3.0, target - at - 3.0).size(6.0, 6.0).radius(3.0).fill(if needs { k.c.danger.icon } else { k.c.warning.icon }).a11y_hidden()
 }
 
 /// The selection's filing button: "Label…" (L) while every pick is a Gmail conversation,
@@ -912,7 +1039,7 @@ pub fn selection_bar(s: &App, k: &Kit) -> Option<El> {
     let count = if mail.picking_everything() { format!("All {} selected", crate::mail::dir::grouped(n)) } else { format!("{} selected", crate::mail::dir::grouped(n)) };
     let any = |f: fn(&inbox_api::Summary) -> bool| mail.picked().iter().filter_map(|k| mail.summary(k)).any(f);
     let all_starred = !any(|s| !s.facts.starred);
-    let all_read = !any(|s| s.facts.unread);
+    let all_read = !mail.picks_unread();
     // In Trash and Spam, what's done there.
     let held = |key: &inbox_api::Key| mail.in_trash(key) || mail.in_spam(key);
     let can = |f: fn(&crate::mail::dir::Rights) -> bool| mail.picked().iter().any(|key| !held(key) || f(&mail.rights(key)));

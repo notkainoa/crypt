@@ -149,6 +149,22 @@ impl Facts {
         self.attendees.iter().find(|a| !a.address.is_empty() && mine(&a.address))
     }
 
+    /// Whether it's behind us: its end (or its start) has passed. A series and a time only written
+    /// on a wall aren't told.
+    pub fn over(&self, clock: &LocalClock) -> bool {
+        const DAY_MS: i64 = 86_400_000;
+        if self.recurrence.is_some() {
+            return false;
+        }
+        match (&self.start, &self.end) {
+            // A whole day is the person's own day, whatever the hour is in Greenwich. Its end is the
+            // day after it (RFC 5545, 3.6.1); without one it's a day long.
+            (_, Some(end)) if end.date_only && end.utc_ms != 0 => clock.today() >= end.utc_ms.div_euclid(DAY_MS),
+            (Some(start), None) if start.date_only && start.utc_ms != 0 => clock.today() > start.utc_ms.div_euclid(DAY_MS),
+            (start, end) => end.as_ref().or(start.as_ref()).is_some_and(|w| !w.floating && !w.date_only && w.utc_ms != 0 && w.utc_ms < clock.now_ms),
+        }
+    }
+
     /// Whether the person can answer it here: a request (new or changed) that names them, not
     /// called off, and not one they organise.
     pub fn answerable(&self, mine: &dyn Fn(&str) -> bool) -> bool {
@@ -156,6 +172,16 @@ impl Facts {
             && self.me(mine).is_some()
             && !self.organizer.as_ref().is_some_and(|o| !o.address.is_empty() && mine(&o.address))
     }
+}
+
+/// Whether a mail that brings an invitation says something of its own besides: a few words of the
+/// sender's, not the calendar's page about the event.
+pub fn has_note(text: &str, title: &str) -> bool {
+    const MOST: usize = 600;
+    const PAGE: [&str; 14] = ["http://", "https://", "when:", "where:", "who:", "organizer:", "organiser:", "you have been invited", "invited you", "invitation from", "reply for", "meeting id", "view this event", "has been canceled"];
+    let low = text.trim().to_lowercase();
+    let title = title.trim().to_lowercase();
+    !low.is_empty() && low.chars().count() <= MOST && !PAGE.iter().any(|p| low.contains(p)) && (title.is_empty() || !low.contains(&title))
 }
 
 /// Where the person's answer to an invitation was read from.
@@ -345,7 +371,9 @@ pub fn when_words(clock: &LocalClock, start: &When, end: Option<&When>, all_day:
         None => format!("{}, {}", day_of(clock, s), time_of(clock, s)),
     };
     // The organiser's zone where its clock reads differently from the person's.
-    let theirs = start.zone.as_deref().filter(|z| !z.trim().is_empty()).and_then(|z| {
+    // UTC is how calendars write a time down, not where anyone is.
+    let nowhere = |z: &str| ["", "utc", "etc/utc", "z", "gmt", "etc/gmt"].contains(&z.trim().to_lowercase().as_str());
+    let theirs = start.zone.as_deref().filter(|z| !nowhere(z)).and_then(|z| {
         let w = wall_ms(&start.wall)?;
         let (c, o) = (clock.civil(s), fixed.civil(w));
         if (c.year, c.month, c.day, c.hour, c.minute) == (o.year, o.month, o.day, o.hour, o.minute) {
@@ -422,4 +450,55 @@ pub fn fixture(name: &str) -> Option<Facts> {
 #[cfg(not(debug_assertions))]
 pub fn fixture(_: &str) -> Option<Facts> {
     None
+}
+
+#[cfg(test)]
+mod over_tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_day_is_over_when_the_persons_own_day_is() {
+        const DAY: i64 = 86_400_000;
+        let date = |day: i64| Some(When { utc_ms: day * DAY, date_only: true, ..When::default() });
+        // December 24 (day 20,811), at one minute past four in the afternoon in California: it's
+        // already the 25th in Greenwich.
+        let four = 20_812 * DAY + 60_000;
+        let today = Facts { start: date(20_811), ..Facts::default() };
+        let four = LocalClock::new(four, -8 * 3600);
+        assert!(!today.over(&four), "it's still the 24th here");
+        assert!(!Facts { end: date(20_812), ..today.clone() }.over(&four) && today.over(&LocalClock::new(four.now_ms, 0)));
+        // The end of a whole day is the day after it (RFC 5545): the 23rd is over on the 24th.
+        let yesterday = Facts { start: date(20_810), end: date(20_811), ..Facts::default() };
+        assert!(yesterday.over(&four));
+    }
+
+    #[test]
+    fn one_whose_end_has_passed_is_over() {
+        let at = |ms: i64| Some(When { utc_ms: ms, ..When::default() });
+        let hour = 3_600_000;
+        let f = Facts { start: at(10 * hour), end: at(11 * hour), ..Facts::default() };
+        let clock = |ms: i64| LocalClock::new(ms, 0);
+        assert!(!f.over(&clock(9 * hour)) && !f.over(&clock(10 * hour + 1)) && f.over(&clock(11 * hour + 1)));
+        // With no end it's its start; a date alone lasts its day; a series goes on.
+        assert!(Facts { end: None, ..f.clone() }.over(&clock(10 * hour + 1)));
+        let day = Facts { start: Some(When { utc_ms: 24 * hour, date_only: true, ..When::default() }), end: None, ..Facts::default() };
+        assert!(!day.over(&clock(40 * hour)) && day.over(&clock(49 * hour)));
+        assert!(!Facts { recurrence: Some(Recurrence::default()), ..f }.over(&clock(1_000 * hour)));
+    }
+
+    #[test]
+    fn a_few_words_of_the_senders_are_a_note() {
+        assert!(has_note("It's off. Sorry, the room fell through.\n", "Budget talk"));
+        assert!(!has_note("  \n", "Budget talk"));
+        assert!(!has_note("Budget talk\nWhen: Tuesday\nWhere: Room 4", "Budget talk"));
+        assert!(!has_note("Join the call: https://meet.example/abc", "Standup"));
+    }
+
+    #[test]
+    fn a_time_in_utc_names_no_place() {
+        let clock = LocalClock::new(1_800_000_000_000, -8 * 3600);
+        let start = |zone: &str| When { utc_ms: 1_799_766_000_000, zone: Some(zone.into()), wall: "2027-01-12T15:00".into(), ..When::default() };
+        assert!(!when_words(&clock, &start("UTC"), None, false).contains(" in "));
+        assert!(when_words(&clock, &start("Europe/London"), None, false).contains(" in London"));
+    }
 }

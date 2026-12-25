@@ -18,9 +18,12 @@ pub static ALERT: Icon = Icon {
 /// What the line says for message `m`, when the engine found a sign.
 pub fn words(m: &ReaderMessage) -> Option<String> {
     let from = m.header.from.address.as_deref().unwrap_or("");
-    let name = m.header.from.name.trim();
+    // As it stands over the mail: "Ana Ruiz", and not "Ana Ruiz via Team", is who the person writes to.
+    let name = super::rows::without_relay(&m.header.from.name);
     Some(match m.impostor.as_ref()? {
         Impostor::Name { usual, .. } => format!("You write to {name} at {usual}; this came from {from}."),
+        // A name with no domain of its own: this app's.
+        Impostor::Lookalike { domain, like } if !like.contains('.') => format!("This isn't from {like}. It came from {domain}."),
         Impostor::Lookalike { domain, like } => format!("This came from {domain}, which looks like {like} but isn't."),
         // Only said on Google accounts, whose server always says what authenticated a message.
         Impostor::Unverified { domain, money } => {
@@ -55,5 +58,20 @@ pub fn line(k: &Kit, m: &ReaderMessage) -> Option<El> {
             .label(said.clone())
             .child(row().h(ty::META.line_height).center_y().child(icon(&ALERT, 13.0).color(k.c.danger.fg).a11y_hidden()))
             .child(text(said).font(ty::META).color(i.text).wrap().shrink().a11y_hidden()),
+    )
+}
+
+/// The warning on a row in any list (`Summary.warning`, the engine's words), or None.
+pub fn on_row(k: &Kit, s: &inbox_api::Summary) -> Option<El> {
+    let said = s.warning.clone()?;
+    Some(
+        row()
+            .key("impostor")
+            .gap(6.0)
+            .center_y()
+            .min_w(0.0)
+            .shrink()
+            .child(icon(&ALERT, 13.0).color(k.c.danger.fg).a11y_hidden())
+            .child(text(said).font(crate::theme::weight(ty::META, 560.0)).color(k.c.danger.fg).truncate().shrink().min_w(0.0)),
     )
 }

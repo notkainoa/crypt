@@ -5,7 +5,7 @@
 //! `app/chips.rs`, `app/write.rs`, and `app/followup.rs`.
 
 use inbox_api::{
-    ActionKind, ConfirmationPolicy, DraftTone, HomeSection, Key, KeySource, RecentSearchItem, SidebarBucket, SuggestedAction, TriageFeedback,
+    ActionKind, ConfirmationPolicy, DraftTone, HomeSection, Key, KeySource, RecentSearchItem, SidebarBucket, SuggestedAction, TriageFile, TriageFiled, TriagePlace,
 };
 use rune::{PopupItem, PopupMenu, Tx};
 
@@ -119,6 +119,89 @@ fn has_raw_userinfo(url: &str) -> bool {
         .is_some_and(|auth| auth.contains('@'))
 }
 
+/// Said when a button has no address to open (`chips::leads_somewhere` keeps such ones off).
+const NOWHERE: &str = "This email has no link to open for that.";
+const PAY_REASON: &str = "Confirm the payment domain before continuing.";
+const OTHER_SITE: &str = "Destination domain differs from the sender's domain.";
+
+/// How long a question must have been up before a yes to it counts: the press that asked it, made
+/// twice or held, never answers it too.
+const OWN_PRESS: std::time::Duration = std::time::Duration::from_millis(400);
+/// Whether a yes to a question asked at `asked` may still be the press that asked it.
+fn own_press(asked: std::time::Instant) -> bool {
+    #[cfg(test)]
+    if let Some(own) = tests::OWN.get() {
+        return own;
+    }
+    asked.elapsed() < OWN_PRESS
+}
+/// Said when a yes came sooner.
+const TOO_SOON: &str = "Nothing was opened. Press it again if you meant to.";
+/// The same of an invitation's answer.
+const NOT_ANSWERED: &str = "Nothing was answered. Press it again if you meant to.";
+/// A row's sign-in link, as the question about it knows it (`action_pill`).
+pub(crate) const SIGN_IN: &str = "signin";
+
+/// Opening a sign-in's page, as the question about it knows it.
+pub(crate) fn sign_in(link: String) -> SuggestedAction {
+    let mut open = SuggestedAction::new(SIGN_IN, ActionKind::OpenLink, inbox_api::ActionSlot::RowPrimary, "Sign in");
+    open.url = Some(link);
+    open
+}
+
+/// Where an action was pressed, known at the press.
+#[derive(Clone, Debug)]
+pub(super) struct Press {
+    /// On a mail's row, not under the open mail.
+    pub on_row: bool,
+    /// Its button, for a question to open at. None: it has none on screen, and a question opens at a
+    /// place that's always there.
+    pub at: Option<String>,
+}
+
+/// What `App::mail.ai.asking` holds of a question with no button of its own.
+const NO_BUTTON: &str = "question";
+/// Where a question opens: at its button, or at a place that's always there.
+fn place_of(at: Option<String>) -> rune::PopupAnchor {
+    at.map_or_else(|| rune::PopupAnchor::Point(crate::theme::frame::window_width() / 2.0, 96.0), rune::PopupAnchor::Key)
+}
+/// Said when a button's own content is missing.
+const NOTHING: &str = "This email has nothing for that button.";
+
+/// On a row nobody has read the mail yet, and anybody can send one, from a site of their own too: a
+/// page opens from there only after a question that names the site. All but tracking on a carrier's
+/// own site, one of those listed here.
+fn asked_on_a_row(verdict: UrlVerdict, kind: ActionKind) -> UrlVerdict {
+    match verdict {
+        UrlVerdict::Safe { url, domain } if !(kind == ActionKind::TrackPackage && is_trusted_for_kind(kind, &domain)) => UrlVerdict::NeedsConfirm { url, domain, reasons: Vec::new() },
+        other => other,
+    }
+}
+
+/// What's said before a link is opened: the site it really goes to, then everything that doesn't
+/// look right about it. That it's the sender's own site isn't said: it is a stranger's too.
+fn confirm_lines(action: &SuggestedAction, domain: &str, reasons: &[&'static str]) -> Vec<String> {
+    let pay = action.kind == ActionKind::PayInvoice;
+    // The link's own words, where the engine quotes them: the button is only one verb of it.
+    let quoted = action.detail.as_deref().and_then(|d| d.strip_prefix("Opens \u{201c}")).and_then(|d| d.split_once('\u{201d}')).map(|(words, _)| words);
+    let mut lines = vec![match (pay, quoted) {
+        (true, _) => format!("{} on {domain}?", if action.label.starts_with("Pay ") { action.label.trim_end_matches(" online") } else { "Pay" }),
+        (false, _) if action.id == SIGN_IN => format!("Sign in on {domain}?"),
+        (false, Some(words)) => format!("Open \u{201c}{words}\u{201d} on {domain}?"),
+        (false, None) => format!("Open {domain} in browser?"),
+    }];
+    let doubts: Vec<String> = reasons
+        .iter()
+        .filter(|r| **r != PAY_REASON)
+        .map(|r| if *r == OTHER_SITE { "This isn't the sender's own site.".to_owned() } else { (*r).to_owned() })
+        .collect();
+    if doubts.is_empty() && pay && TRUSTED_PAYMENT_DOMAINS.contains(&domain) {
+        lines.push("A payment service many companies use.".to_owned());
+    }
+    lines.extend(doubts);
+    lines
+}
+
 fn is_trusted_for_kind(kind: ActionKind, registrable: &str) -> bool {
     match kind {
         ActionKind::PayInvoice => TRUSTED_PAYMENT_DOMAINS.contains(&registrable),
@@ -217,7 +300,7 @@ pub fn verify_action_url(
 
     let mut reasons = Vec::new();
     if kind == ActionKind::PayInvoice {
-        reasons.push("Confirm the payment domain before continuing.");
+        reasons.push(PAY_REASON);
     }
     if has_impostor {
         reasons.push("This sender looks unusual.");
@@ -251,7 +334,7 @@ pub fn verify_action_url(
         .map(inbox_html::registrable_domain)
         .is_some_and(|d| d == registrable);
     if !aligned && !is_trusted_for_kind(kind, &registrable) {
-        reasons.push("Destination domain differs from the sender's domain.");
+        reasons.push(OTHER_SITE);
     }
 
     if force_confirm || !reasons.is_empty() {
@@ -265,6 +348,45 @@ pub fn verify_action_url(
             url: parsed.to_string(),
             domain: registrable,
         }
+    }
+}
+
+/// A conversation's place as the person set it (neither: the engine's to decide).
+type Placed = (Option<SidebarBucket>, Option<HomeSection>);
+
+/// Mail the person filed at once, for Undo: a move, and the sender's rule it was then made.
+pub struct Filing {
+    /// Its number in Z's history (`UndoRef::Filed`).
+    id: u64,
+    /// The conversation it began with, its subject, and where it was put.
+    key: Key,
+    subject: Option<String>,
+    dest: String,
+    /// Whose it is (their name), and the others of theirs in the list as it was filed: what the offer
+    /// to do the same for the sender names and counts. Its own row has left the list by the time
+    /// that's pressed.
+    pub(super) sender: Option<String>,
+    pub(super) others: Vec<Key>,
+    /// Part of that list wasn't loaded, so there may be more.
+    rest: bool,
+    /// What undoes it, and where the conversation was, as the engine answered; None until it has.
+    back: Option<TriageFiled>,
+    /// How many of its requests the engine hasn't answered.
+    pub(super) waiting: usize,
+    /// Undo came before the answer did: it goes back once that's here.
+    wanted: bool,
+}
+
+/// The most filings kept to be taken back, as many as Z's history holds.
+const FILINGS: usize = 100;
+
+/// What a place is called: `label` where it's given.
+fn place_name(bucket: Option<SidebarBucket>, section: Option<HomeSection>, label: String) -> String {
+    match (label.trim().is_empty(), bucket, section) {
+        (false, ..) => label,
+        (true, Some(SidebarBucket::Home) | None, Some(sec)) => sec.label().to_owned(),
+        (true, Some(b), _) => b.label().to_owned(),
+        (true, None, None) => "here".to_owned(),
     }
 }
 
@@ -284,7 +406,7 @@ impl App {
         }
         let pending = crate::parts::chips::take_pending_actions();
         for (key, action, anchor) in pending {
-            self.execute_suggested_action(key, &action, anchor, false, tx.as_deref_mut());
+            self.execute_suggested_action(key, &action, Press { on_row: true, at: Some(anchor) }, false, tx.as_deref_mut());
         }
     }
 
@@ -338,46 +460,79 @@ impl App {
         self.mail.ai.ask(AiReq::DismissAction { key, action_id });
     }
 
-    /// Resolves a short, calm sender display label for a conversation (for the "Always file [Sender] here" toast).
-    fn short_sender_label(&self, key: &Key) -> Option<String> {
-        let raw = self
-            .mail
-            .summary(key)
-            .map(|s| crate::parts::rows::who(s).0)
-            .filter(|w| !w.trim().is_empty() && !w.eq_ignore_ascii_case("me"))
-            .or_else(|| {
-                self.mail
-                    .reader()
-                    .page
-                    .as_ref()
-                    .filter(|p| p.key == *key)
-                    .and_then(|p| p.messages.iter().rev().find(|m| !m.from_me))
-                    .map(|m| {
-                        let name = m.header.from.name.trim();
-                        if !name.is_empty() {
-                            crate::parts::rows::without_relay(name).to_owned()
-                        } else {
-                            m.header
-                                .from
-                                .address
-                                .as_deref()
-                                .map(crate::parts::rows::short_address)
-                                .unwrap_or_default()
-                        }
-                    })
-                    .filter(|w| !w.trim().is_empty())
-            })?;
-        let trimmed = raw.trim();
-        let short = if trimmed.chars().count() <= 18 {
-            trimmed.to_owned()
-        } else {
-            format!("{}…", trimmed.chars().take(17).collect::<String>().trim_end())
+    /// The other conversations in the list from the sender of `key`: what a rule for them moves
+    /// along with it.
+    fn others_from_sender(&self, key: &Key) -> Vec<Key> {
+        let Some(address) = self.sender_address(key) else { return Vec::new() };
+        self.mail
+            .list()
+            .held()
+            .iter()
+            .filter_map(|r| match r {
+                inbox_api::Row::Thread(t) | inbox_api::Row::Member { row: t, .. } => Some(t),
+                _ => None,
+            })
+            .filter(|t| t.key != *key && t.key.account == key.account && t.facts.sender_address.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(&address)))
+            .map(|t| t.key.clone())
+            .collect()
+    }
+
+    /// Whether the list on screen has more than is loaded of it: what isn't can't be moved with a rule.
+    fn part_loaded(&self) -> bool {
+        let list = self.mail.list();
+        list.lo() > 0 || list.end() < list.total()
+    }
+
+    /// Who a rule made on this conversation is for: the last to write in it but the person, as the
+    /// engine keeps it. Their name, short enough for a button, and their address.
+    fn rule_sender(&self, key: &Key) -> Option<(String, String)> {
+        let theirs = |a: &str| !self.mail.is_mine(a) && self.mail.own_account(a).is_none();
+        let from_row = self.mail.summary(key).and_then(|s| {
+            let newest = s.facts.sender_address.clone().filter(|a| theirs(a)).map(|a| (s.facts.sender.clone(), a));
+            newest.or_else(|| s.people.iter().rev().find(|p| p.sender && !p.me).and_then(|p| Some((p.name.clone(), p.address.clone()?))))
+        });
+        let (name, address) = from_row.or_else(|| {
+            let page = self.mail.reader().page.as_ref().filter(|p| p.key == *key)?;
+            let from = &page.messages.iter().rev().find(|m| !m.from_me)?.header.from;
+            Some((from.name.clone(), from.address.clone()?))
+        })?;
+        let address = address.trim().to_lowercase();
+        let name = match crate::parts::rows::without_relay(&name).trim() {
+            "" => crate::parts::rows::short_address(&address),
+            name if name.contains('@') => crate::parts::rows::short_address(name),
+            name => name.to_owned(),
         };
-        Some(short)
+        let short = if name.chars().count() <= 24 { name } else { format!("{}…", name.chars().take(23).collect::<String>().trim_end()) };
+        (!address.is_empty()).then_some((short, address))
+    }
+
+    fn sender_address(&self, key: &Key) -> Option<String> {
+        self.rule_sender(key).map(|(_, address)| address)
+    }
+
+    fn file(&mut self, filing: u64, keys: Vec<Key>, (bucket, section): Placed, remember_sender: bool) {
+        if let Some(f) = self.filings.iter_mut().find(|f| f.id == filing) {
+            f.waiting += 1;
+        }
+        // A picked one that's moved isn't picked any more: it leaves the list, and the next key would
+        // act on it unseen.
+        self.mail.let_go(&keys);
+        self.mail.ai.ask(AiReq::File(filing, TriageFile { keys, to: TriagePlace { bucket, section }, remember_sender }));
+    }
+
+    /// A wrong pick put right in one press: out of Needs you and into Updates, where it's still
+    /// in the inbox. The notice says so, takes it back, and offers the same for the sender.
+    pub(super) fn not_needed(&mut self, key: Key, tx: Option<&mut Tx>) {
+        if !self.mail.in_needs_you(&key) {
+            return;
+        }
+        let to = HomeSection::Updates;
+        self.move_triage_thread(key, Some(SidebarBucket::Home), Some(to), to.label().to_owned(), tx);
     }
 
     /// Manually moves a conversation to an Aplos bucket or Home section (`remember_sender: false`)
-    /// and surfaces a calm toast with a 1-click **"Always file [Sender] here"** action button.
+    /// and surfaces a calm toast with Undo and a 1-click "Always for [Sender]" that says how many
+    /// more it would move.
     pub(super) fn move_triage_thread(
         &mut self,
         key: Key,
@@ -389,45 +544,41 @@ impl App {
         if bucket.is_none() && section.is_none() {
             return;
         }
-        let dest = if !label.trim().is_empty() {
-            label
-        } else {
-            match (bucket, section) {
-                (Some(SidebarBucket::Home), Some(sec)) | (None, Some(sec)) => sec.label().to_owned(),
-                (Some(b), _) => b.label().to_owned(),
-                (None, None) => return,
-            }
-        };
-        self.mail.ai.ask(AiReq::Feedback(TriageFeedback {
-            thread_key: key.clone(),
-            bucket,
-            section,
-            treatment: None,
-            remember_sender: false,
-        }));
+        let dest = place_name(bucket, section, label);
+        let filing = self.new_filing(&key, &dest);
+        let offer = self.filings.last().and_then(|f| Some((f.sender.clone()?, f.others.len(), f.rest)));
+        self.file(filing, vec![key.clone()], (bucket, section), false);
         let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
-        let undo = match self.short_sender_label(&key) {
-            Some(sender) => UndoRef::AlwaysFile {
-                key,
-                bucket,
-                section,
-                sender,
-                label: dest.clone(),
-            },
-            None => UndoRef::None,
+        let undo = match offer {
+            Some((sender, more, rest)) => UndoRef::AlwaysFile { filing, key, bucket, section, sender, label: dest.clone(), more, rest },
+            None => UndoRef::Filed(filing),
         };
-        let fx = self.mail.compose_notice(
-            NoticeKind::Moved,
-            format!("Moved to {dest}"),
-            None,
-            undo,
-            crate::mail::NOTICE_SECS,
-            now,
-        );
+        let fx = self.mail.compose_notice(NoticeKind::Moved, format!("Moved to {dest}"), None, undo, crate::mail::UNDO_SECS, now);
         self.run(fx, tx.as_deref_mut());
     }
 
-    /// Persists a permanent sender routing rule (`remember_sender: true`) and refreshes Settings › AI rules.
+    /// The same for what is picked: all of them at once, under one notice and one Undo.
+    pub(super) fn move_triage(&mut self, keys: Vec<Key>, bucket: Option<SidebarBucket>, section: Option<HomeSection>, label: String, mut tx: Option<&mut Tx>) {
+        match keys.as_slice() {
+            [] => {}
+            [one] => self.move_triage_thread(one.clone(), bucket, section, label, tx),
+            [first, ..] => {
+                let dest = place_name(bucket, section, label);
+                let (filing, n) = (self.new_filing(first, &dest), keys.len());
+                // Everything picked, and only some of it read so far: how many moved is said.
+                let all = if self.mail.picking_everything() { self.mail.picked_count() } else { n };
+                self.file(filing, keys, (bucket, section), false);
+                let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
+                let fx = self.mail.step(Event::ClearPicks, now);
+                self.run(fx, tx.as_deref_mut());
+                let fx = self.mail.compose_notice(NoticeKind::Moved, crate::words::moved_several(&dest, n, all), None, UndoRef::Filed(filing), crate::mail::UNDO_SECS, now);
+                self.run(fx, tx);
+            }
+        }
+    }
+
+    /// Keeps the sender's mail there from now on (`remember_sender: true`), takes what's in the
+    /// list from them along, and says both, with Undo.
     pub(super) fn always_file_sender(
         &mut self,
         key: Key,
@@ -436,35 +587,137 @@ impl App {
         label: String,
         mut tx: Option<&mut Tx>,
     ) {
-        let sender = self
-            .short_sender_label(&key)
-            .unwrap_or_else(|| "this sender".to_owned());
-        self.mail.ai.ask(AiReq::Feedback(TriageFeedback {
-            thread_key: key,
-            bucket,
-            section,
-            treatment: None,
-            remember_sender: true,
-        }));
-        self.mail.ai.ask(AiReq::ListRules);
+        let dest = place_name(bucket, section, label);
+        // The move this follows is taken back with it.
+        let follows = self.filings.last().filter(|f| f.key == key && f.dest == dest && !f.wanted).map(|f| f.id);
+        let filing = follows.unwrap_or_else(|| self.new_filing(&key, &dest));
+        // Exactly what was offered: that sender, those conversations.
+        let (sender, others, rest) = self.filings.iter().find(|f| f.id == filing).map_or((None, Vec::new(), false), |f| (f.sender.clone(), f.others.clone(), f.rest));
+        let sender = sender.unwrap_or_else(|| "This sender".to_owned());
+        let more = others.len();
+        let keys = std::iter::once(key).chain(others).collect();
+        self.file(filing, keys, (bucket, section), true);
         let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
-        let dest = if !label.trim().is_empty() {
-            label
-        } else {
-            match (bucket, section) {
-                (Some(SidebarBucket::Home), Some(sec)) | (None, Some(sec)) => sec.label().to_owned(),
-                (Some(b), _) => b.label().to_owned(),
-                (None, None) => "here".to_owned(),
+        let said = crate::words::rule_made(&sender, &dest, more, more, rest);
+        let fx = self.mail.compose_notice(NoticeKind::Moved, said, None, UndoRef::Filed(filing), crate::mail::UNDO_SECS, now);
+        self.run(fx, tx.as_deref_mut());
+    }
+
+    /// A move of `key` about to be made, kept so Undo can take it back: its number.
+    pub(super) fn new_filing(&mut self, key: &Key, dest: &str) -> u64 {
+        let open = || self.mail.reader().page.as_ref().filter(|p| p.key == *key).map(|p| p.title.clone());
+        let subject = self.mail.summary(key).map(|s| s.facts.subject.clone()).or_else(open).map(|s| crate::words::subject(&s)).filter(|s| !s.trim().is_empty());
+        let sender = self.rule_sender(key).map(|(name, _)| name);
+        let (others, rest) = (self.others_from_sender(key), self.part_loaded());
+        let id = self.next_filing;
+        self.next_filing += 1;
+        self.filings.push(Filing { id, key: key.clone(), subject, dest: dest.to_owned(), sender, others, rest, back: None, waiting: 0, wanted: false });
+        if self.filings.len() > FILINGS {
+            self.filings.remove(0);
+        }
+        id
+    }
+
+    /// Undo of a filing (`UndoRef::Filed`), whenever it was made: every conversation it moved goes
+    /// back to where it was, and the sender's rule it made goes (or is what it was before). The
+    /// engine leaves what has moved again since, and says so.
+    pub(super) fn take_back_filing(&mut self, id: u64) {
+        let Some(f) = self.filings.iter_mut().find(|f| f.id == id) else { return };
+        f.wanted = true;
+        if f.waiting > 0 {
+            return;
+        }
+        if let Some(filed) = &f.back {
+            let back = filed.back.clone();
+            self.mail.ai.ask(AiReq::TakeBack(id, back));
+        }
+    }
+
+    /// What the engine answered about filings and their Undo: kept, and said where the person should
+    /// know (it's back; it moved again since; it didn't work). Whether there was anything.
+    pub(super) fn filings_answered(&mut self, mut tx: Option<&mut Tx>) -> bool {
+        let mut any = false;
+        while let Some((id, result)) = self.mail.ai.filed.pop_front() {
+            any = true;
+            let Some(f) = self.filings.iter_mut().find(|f| f.id == id) else { continue };
+            f.waiting = f.waiting.saturating_sub(1);
+            // What the notice says of a rule is what the engine did, not what was offered.
+            let mut corrected = None;
+            let failed = match result {
+                Ok(mut filed) => {
+                    if filed.back.rule.is_some() {
+                        let moved = filed.back.moves.iter().filter(|m| m.key != f.key).count();
+                        if moved != f.others.len() {
+                            corrected = Some(crate::words::rule_made(f.sender.as_deref().unwrap_or("This sender"), &f.dest, moved, f.others.len(), f.rest));
+                        }
+                    }
+                    // Read now that it's made: asked with the filing, the list could come from before it.
+                    if filed.back.rule.is_some() {
+                        self.mail.ai.ask(AiReq::ListRules);
+                    }
+                    // The rule after its move: one Undo for both, to where the mail was before either.
+                    if let Some(first) = f.back.take() {
+                        for m in &mut filed.back.moves {
+                            if let Some(was) = first.back.moves.iter().find(|w| w.key == m.key) {
+                                *m = was.clone();
+                            }
+                        }
+                        filed.stood = first.stood;
+                    }
+                    f.back = Some(filed);
+                    None
+                }
+                Err(why) => Some((crate::words::not_filed(&f.dest, f.back.is_some(), why), f.back.is_none())),
+            };
+            let wanted = f.wanted;
+            if let Some((words, gone)) = failed {
+                // Nothing was moved, so Z goes on to what was done before it.
+                if gone {
+                    self.filings.retain(|f| f.id != id);
+                    self.mail.forget_filing(id);
+                }
+                self.say_filed(NoticeKind::Failed, words, None, tx.as_deref_mut());
+            } else if wanted {
+                self.take_back_filing(id);
+            } else if let Some(words) = corrected {
+                self.mail.filed_now(None);
+                let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
+                let fx = self.mail.compose_notice(NoticeKind::Moved, words, None, UndoRef::Filed(id), crate::mail::UNDO_SECS, now);
+                self.run(fx, tx.as_deref_mut());
+            } else {
+                self.mail.filed_now(None);
             }
-        };
-        let fx = self.mail.compose_notice(
-            NoticeKind::Info,
-            format!("Always filing {sender} in {dest}"),
-            None,
-            UndoRef::None,
-            4.0,
-            now,
-        );
+        }
+        while let Some((id, result)) = self.mail.ai.taken_back.pop_front() {
+            any = true;
+            let Some(at) = self.filings.iter().position(|f| f.id == id) else { continue };
+            let f = self.filings.remove(at);
+            let filed = f.back.unwrap_or_default();
+            if filed.back.rule.is_some() {
+                self.mail.ai.ask(AiReq::ListRules);
+            }
+            let all = filed.back.moves.len();
+            // The list says it with the notice, as every Undo's does, not half a second behind it.
+            if result.is_ok() {
+                self.mail.filed_now(Some(f.key.clone()));
+            }
+            match result {
+                Ok(left) if left.is_empty() => {
+                    let words = filed.stood.map_or_else(|| "Put back".to_owned(), |p| crate::words::back_in(&place_name(p.bucket, p.section, String::new())));
+                    // Of several, how many: not the first one's subject, as if it were alone.
+                    let (words, subject) = if all > 1 { (format!("{words}: {all}"), None) } else { (words, f.subject) };
+                    self.say_filed(NoticeKind::Undone, words, subject, tx.as_deref_mut());
+                }
+                Ok(left) => self.say_filed(NoticeKind::Info, crate::words::moved_since(left.len(), all), None, tx.as_deref_mut()),
+                Err(why) => self.say_filed(NoticeKind::Failed, crate::words::not_taken_back(&f.dest, all, why), None, tx.as_deref_mut()),
+            }
+        }
+        any
+    }
+
+    fn say_filed(&mut self, kind: NoticeKind, words: String, subject: Option<String>, mut tx: Option<&mut Tx>) {
+        let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
+        let fx = self.mail.compose_own_notice(kind, words, subject, UndoRef::None, crate::mail::NOTICE_SECS, now);
         self.run(fx, tx.as_deref_mut());
     }
 
@@ -570,29 +823,7 @@ impl App {
                     .map(|p| p.title.as_str())
             })
             .unwrap_or("");
-        let mut topic = raw_subject.trim();
-        loop {
-            let trimmed = topic.trim_start();
-            if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
-                topic = &trimmed[3..];
-            } else if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("fwd:") {
-                topic = &trimmed[4..];
-            } else if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("fw:") {
-                topic = &trimmed[3..];
-            } else {
-                topic = trimmed;
-                break;
-            }
-        }
-        let greeting = match first_name {
-            Some(name) => format!("Hi {name},"),
-            None => "Hi there,".to_owned(),
-        };
-        if topic.len() >= 4 && !topic.eq_ignore_ascii_case("(no subject)") {
-            format!("{greeting}\n\nJust following up on {topic} — let me know if you need anything from my end.")
-        } else {
-            format!("{greeting}\n\nJust checking in on my last note — let me know when you have a chance to take a look.")
-        }
+        followup_text(first_name.as_deref(), raw_subject)
     }
 
     /// True when running in demo mode with no AI provider API key configured.
@@ -639,7 +870,7 @@ impl App {
             current
         } else {
             self.composer.line = Some((
-                "Type a few rough notes first, then press ⌘J.".to_owned(),
+                crate::keys::here("Type a few rough notes first, then press ⌘J."),
                 false,
             ));
             self.composer.revision += 1;
@@ -689,7 +920,7 @@ impl App {
             let current_now = self.composer.body.text[..end].trim();
             if current_now != req_body {
                 self.composer.line = Some((
-                    "Draft ready, but you edited the text — press ⌘J to rewrite.".to_owned(),
+                    crate::keys::here("Draft ready, but you edited the text. Press ⌘J to rewrite."),
                     false,
                 ));
                 self.composer.revision += 1;
@@ -701,12 +932,7 @@ impl App {
                 self.composer.line = None;
             }
         } else if let Some(problem) = ai_draft.problem.as_deref() {
-            let msg = match problem {
-                "notConfigured" => "Configure an AI provider in Settings to write from notes.",
-                "budget" => "Daily AI token budget reached.",
-                "rateLimited" => "Rate limited by AI provider. Try again in a moment.",
-                _ => "Couldn't write from notes right now.",
-            };
+            let msg = crate::words::draft_problem(problem, self.mail.directory().offline());
             self.composer.line = Some((msg.to_owned(), false));
             self.composer.revision += 1;
         }
@@ -719,7 +945,7 @@ impl App {
         &mut self,
         key: Key,
         action: &SuggestedAction,
-        anchor: String,
+        press: Press,
         confirmed: bool,
         mut tx: Option<&mut Tx>,
     ) {
@@ -743,7 +969,7 @@ impl App {
                     .clone()
                     .filter(|b| !b.trim().is_empty())
                     .unwrap_or_else(|| action.label.clone());
-                self.dispatch_for_thread(key.clone(), Event::OpenReply, tx.as_deref_mut());
+                self.dispatch_for_thread(key.clone(), Event::ReplyNewest, tx.as_deref_mut());
                 if !self.chip_into_draft_safe(&body, false) && self.composer.draft.is_none() {
                     self.mail.ai.draft = Some((
                         key.clone(),
@@ -765,8 +991,11 @@ impl App {
                         .summary(&key)
                         .and_then(|s| s.triage.as_ref())
                         .is_some_and(|tr| tr.waiting_overdue);
-                self.dispatch_for_thread(key.clone(), Event::OpenReply, tx.as_deref_mut());
-                if is_follow_up && self.demo_ai_unconfigured() {
+                self.dispatch_for_thread(key.clone(), Event::ReplyNewest, tx.as_deref_mut());
+                if !is_follow_up && (!self.mail.writes_with_ai() || crate::parts::chips::is_answered(&self.mail, &key)) {
+                    // No AI to draft it, or only their own words to answer: the reply is open, for
+                    // the person to write.
+                } else if is_follow_up && (self.demo_ai_unconfigured() || !self.mail.ai.can_be_asked()) {
                     let body = action
                         .draft_body
                         .clone()
@@ -806,8 +1035,13 @@ impl App {
                 self.mark_action_executed(key, &action.id);
             }
             ActionKind::Archive => {
+                let last = self.mail.last_change();
                 self.dispatch_triage_event(Event::ArchiveItem(Item::Thread(key.clone())), tx.as_deref_mut());
-                self.mark_action_executed(key, &action.id);
+                // Refused (an account that is only read, a full disk, new mail nobody has seen), it's
+                // still to do.
+                if self.mail.last_change() != last {
+                    self.mark_action_executed(key, &action.id);
+                }
             }
             ActionKind::Snooze => {
                 self.dispatch_for_thread(
@@ -832,7 +1066,7 @@ impl App {
                     .is_some_and(|tr| tr.waiting_overdue);
                 if own_last || overdue {
                     crate::parts::thread::summary::ensure_full(&key);
-                    self.dispatch_for_thread(key.clone(), Event::OpenReply, tx.as_deref_mut());
+                    self.dispatch_for_thread(key.clone(), Event::ReplyNewest, tx.as_deref_mut());
                     if let Some(body) = action.draft_body.as_deref().filter(|b| !b.trim().is_empty()) {
                         if !self.chip_into_draft_safe(body, false) {
                             self.mail.ai.draft = Some((
@@ -845,7 +1079,7 @@ impl App {
                             ));
                             self.mail.ai.rev += 1;
                         }
-                    } else if self.demo_ai_unconfigured() {
+                    } else if self.demo_ai_unconfigured() || !self.mail.ai.can_be_asked() {
                         let body = self.build_polite_followup_bump(&key);
                         if !self.chip_into_draft_safe(&body, false) {
                             self.mail.ai.draft = Some((
@@ -880,7 +1114,7 @@ impl App {
             | ActionKind::TrackPackage
             | ActionKind::PayInvoice
             | ActionKind::ReviewDoc => {
-                self.execute_url_action(key, action, anchor, confirmed, tx);
+                self.execute_url_action(key, action, press, confirmed, tx);
             }
             ActionKind::RsvpAccept | ActionKind::RsvpDecline | ActionKind::RsvpMaybe => {
                 let answer = match action.kind {
@@ -888,16 +1122,22 @@ impl App {
                     ActionKind::RsvpDecline => Partstat::Declined,
                     _ => Partstat::Tentative,
                 };
-                self.dispatch_for_thread(
-                    key.clone(),
-                    Event::AnswerInvitationAt(answer),
-                    tx.as_deref_mut(),
-                );
-                self.mark_action_executed(key, &action.id);
+                match tx.as_deref_mut() {
+                    Some(tx) => {
+                        if self.mail.open_key() != Some(&key) {
+                            self.send(Event::Activate(Item::Thread(key.clone())), tx);
+                        }
+                        self.send_when_read(key, Event::AnswerInvitationAt(answer), tx);
+                    }
+                    None => {
+                        self.step(Event::AnswerInvitationAt(answer));
+                    }
+                }
+                // Not marked done here: the answer itself settles all three (`INVITE_ANSWER`).
             }
             ActionKind::AddToCalendar => {
                 if action.url.is_some() {
-                    self.execute_url_action(key, action, anchor, confirmed, tx);
+                    self.execute_url_action(key, action, press, confirmed, tx);
                 } else if let Some(detail) = action.detail.clone() {
                     self.run(vec![Effect::Copy(detail)], tx.as_deref_mut());
                     self.show_triage_notice(
@@ -906,6 +1146,8 @@ impl App {
                         tx.as_deref_mut(),
                     );
                     self.mark_action_executed(key, &action.id);
+                } else {
+                    self.show_triage_notice(NoticeKind::Failed, NOTHING.to_owned(), tx);
                 }
             }
             ActionKind::Unsubscribe => {
@@ -922,7 +1164,17 @@ impl App {
                     self.mail.pending_unsub_ai_action.insert(id.clone(), action.id.clone());
                     self.dispatch_for_thread(key.clone(), Event::Unsubscribe(id), tx.as_deref_mut());
                 } else if action.url.is_some() {
-                    self.execute_url_action(key, action, anchor, confirmed, tx);
+                    self.execute_url_action(key, action, press, confirmed, tx);
+                } else if self.mail.open_key() != Some(&key)
+                    && let Some(tx) = tx.as_deref_mut()
+                {
+                    // Pressed on a row: only the mail itself says how, and its question opens at
+                    // its own link. So the mail opens, then asks.
+                    let again = Event::RunAiAction { key: key.clone(), action: action.clone() };
+                    self.send(Event::Activate(Item::Thread(key.clone())), tx);
+                    self.send_when_read(key, again, tx);
+                } else {
+                    self.show_triage_notice(NoticeKind::Failed, "This email has no unsubscribe link.".to_owned(), tx);
                 }
             }
             ActionKind::CopyCode => {
@@ -932,11 +1184,17 @@ impl App {
                         tx.as_deref_mut(),
                     );
                     self.mark_action_executed(key, &action.id);
+                } else {
+                    self.show_triage_notice(NoticeKind::Failed, NOTHING.to_owned(), tx);
                 }
             }
             ActionKind::ViewAttachment => {
-                self.dispatch_for_thread(key.clone(), Event::OpenFiles, tx.as_deref_mut());
-                self.mark_action_executed(key, &action.id);
+                if self.mail.open_key() == Some(&key) && self.mail.files_to_open().is_none() {
+                    self.show_triage_notice(NoticeKind::Failed, NOTHING.to_owned(), tx);
+                    return;
+                }
+                // Looked at, not done with: the button stays for the next look.
+                self.dispatch_for_thread(key, Event::OpenFiles, tx.as_deref_mut());
             }
             ActionKind::AllowSender => {
                 self.dispatch_for_thread(key.clone(), Event::Block(false), tx.as_deref_mut());
@@ -961,9 +1219,11 @@ impl App {
                         tx.as_deref_mut(),
                     );
                     self.mark_action_executed(key, &action.id);
+                } else {
+                    self.show_triage_notice(NoticeKind::Failed, NOTHING.to_owned(), tx);
                 }
             }
-            ActionKind::Unknown => {}
+            ActionKind::Unknown => self.show_triage_notice(NoticeKind::Failed, NOTHING.to_owned(), tx),
         }
     }
 
@@ -971,7 +1231,7 @@ impl App {
         &mut self,
         key: Key,
         action: &SuggestedAction,
-        anchor: String,
+        press: Press,
         confirmed: bool,
         mut tx: Option<&mut Tx>,
     ) {
@@ -984,6 +1244,8 @@ impl App {
                     tx.as_deref_mut(),
                 );
                 self.mark_action_executed(key, &action.id);
+            } else {
+                self.show_triage_notice(NoticeKind::Failed, NOWHERE.to_owned(), tx);
             }
             return;
         };
@@ -1007,64 +1269,117 @@ impl App {
                     })
                 })
         });
+        // Pressed on a row, the mail isn't open: its sender is the row's.
+        let expected_domain = expected_domain.or_else(|| summary.and_then(|s| s.facts.sender_address.as_deref()).and_then(|a| a.rsplit_once('@')).map(|(_, d)| d));
 
         let html_mismatch = self.html.check_any(raw_url).is_some_and(|c| c.mismatch);
         let force_confirm = html_mismatch || action.confirm == ConfirmationPolicy::ConfirmPopover;
 
-        match verify_action_url(
+        let mut verdict = verify_action_url(
             action.kind,
             raw_url,
             &action.label,
             expected_domain,
             has_impostor,
             force_confirm,
-        ) {
+        );
+        if press.on_row {
+            verdict = asked_on_a_row(verdict, action.kind);
+        }
+        match verdict {
             UrlVerdict::Blocked { reason } => {
                 self.show_triage_notice(NoticeKind::Failed, reason.to_owned(), tx);
             }
-            UrlVerdict::Safe { url, .. } => {
-                self.run(vec![Effect::OpenUrl(url)], tx);
-                self.mark_action_executed(key, &action.id);
-            }
+            UrlVerdict::Safe { url, .. } => self.open_page(key, action, url, tx),
             UrlVerdict::NeedsConfirm { url, domain, reasons } => {
                 if confirmed {
-                    self.run(vec![Effect::OpenUrl(url)], tx);
-                    self.mark_action_executed(key, &action.id);
+                    self.open_page(key, action, url, tx);
                     return;
                 }
                 let Some(tx_ref) = tx.as_deref_mut() else {
+                    // Nothing to ask with (no window): said, never opened unasked.
+                    self.show_triage_notice(NoticeKind::Failed, format!("Open the email to go to {domain}."), None);
                     return;
                 };
-                let title = if action.kind == ActionKind::PayInvoice {
-                    action
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| format!("Open {domain} to pay?"))
-                } else {
-                    format!("Open {domain} in browser?")
-                };
-                let mut menu = PopupMenu::new().item(PopupItem::new("title", title).enabled(false));
-                if let Some(why) = reasons.first() {
-                    menu = menu.item(PopupItem::new("why", *why).enabled(false));
+                let mut menu = PopupMenu::new();
+                for (n, line) in confirm_lines(action, &domain, &reasons).into_iter().enumerate() {
+                    menu = menu.item(PopupItem::new(format!("line-{n}"), line).enabled(false));
                 }
                 menu = menu
                     .separator()
                     .item(PopupItem::new("yes", format!("Open {domain}")))
                     .item(PopupItem::new("no", "Cancel"));
                 let action_c = action.clone();
-                let anchor_c = anchor.clone();
-                tx_ref.popup_menu(menu, anchor, move |app: &mut App, picked, tx| {
-                    if picked == Some("yes") {
+                let press_c = press.clone();
+                self.mail.ai.asking = Some(press.at.clone().unwrap_or_else(|| NO_BUTTON.to_owned()));
+                let place = place_of(press.at);
+                let asked = std::time::Instant::now();
+                tx_ref.popup_menu(menu, place, move |app: &mut App, picked, tx| {
+                    app.mail.ai.asking = None;
+                    if picked == Some("yes") && own_press(asked) {
+                        app.show_triage_notice(NoticeKind::Info, TOO_SOON.to_owned(), Some(tx));
+                    } else if picked == Some("yes") {
                         app.execute_suggested_action(
                             key.clone(),
                             &action_c,
-                            anchor_c.clone(),
+                            press_c.clone(),
                             true,
                             Some(tx),
                         );
                     }
                 });
             }
+        }
+    }
+
+    /// An invitation's answer by key or from the command menu: which, to what, and one more press.
+    /// `at`: the button it opens at.
+    pub(super) fn ask_row_answer(&mut self, key: Key, action: SuggestedAction, at: Option<String>, tx: &mut Tx) {
+        let subject = self.mail.summary(&key).map(|s| crate::words::subject(&s.facts.subject).to_string()).unwrap_or_default();
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("ask", format!("{} this invitation?", action.label)).enabled(false))
+            .item(PopupItem::new("what", subject).enabled(false))
+            .separator()
+            .item(PopupItem::new("yes", action.label.clone()))
+            .item(PopupItem::new("no", "Cancel"));
+        self.mail.ai.asking = Some(at.clone().unwrap_or_else(|| NO_BUTTON.to_owned()));
+        let anchor = place_of(at);
+        let asked = std::time::Instant::now();
+        tx.popup_menu(menu, anchor, move |app: &mut App, picked, tx| {
+            app.mail.ai.asking = None;
+            if picked == Some("yes") && own_press(asked) {
+                app.show_triage_notice(NoticeKind::Info, NOT_ANSWERED.to_owned(), Some(tx));
+            } else if picked == Some("yes") {
+                app.send(Event::RunRowAction { key: key.clone(), action: action.clone() }, tx);
+            }
+        });
+    }
+
+    /// Runs an action of a mail that isn't open. `at`: the button a question about it opens at.
+    pub(super) fn press_on_row(&mut self, key: Key, action: &SuggestedAction, at: Option<String>, tx: &mut Tx) {
+        self.execute_suggested_action(key, action, Press { on_row: true, at }, false, Some(tx));
+        self.pump();
+        tx.wake_at(tx.clock());
+    }
+
+    fn open_page(&mut self, key: Key, action: &SuggestedAction, url: String, tx: Option<&mut Tx>) {
+        // (Where Ask proposed it, its card says so.)
+        self.mail.unified_chat.mark_proposal_executed(&action.id);
+        if action.id == SIGN_IN {
+            // It opens the page, and the sign-in is used.
+            self.dispatch_triage_event(Event::Glance(SmartAct::SignedIn(key, url)), tx);
+            return;
+        }
+        self.run(vec![Effect::OpenUrl(url)], tx);
+        self.mark_page_opened(key, action);
+    }
+
+    /// Its page was opened. A bill isn't paid by that, so Pay stays, and its row says when.
+    fn mark_page_opened(&mut self, key: Key, action: &SuggestedAction) {
+        if action.kind == ActionKind::PayInvoice {
+            self.mail.ai.ask(AiReq::MarkExecuted { key, action_id: action.id.clone() });
+        } else {
+            self.mark_action_executed(key, &action.id);
         }
     }
 
@@ -1106,9 +1421,83 @@ impl App {
     }
 }
 
+/// The follow-up a person starts from, about the conversation's subject when it says something.
+fn followup_text(first_name: Option<&str>, raw_subject: &str) -> String {
+    let topic = crate::parts::rows::strip_re_fwd(raw_subject.trim());
+    let greeting = match first_name {
+        Some(name) => format!("Hi {name},"),
+        None => "Hi there,".to_owned(),
+    };
+    if topic.len() >= 4 && !topic.eq_ignore_ascii_case("(no subject)") {
+        format!("{greeting}\n\nJust following up on {topic} — let me know if you need anything from my end.")
+    } else {
+        format!("{greeting}\n\nJust checking in on my last note — let me know when you have a chance to take a look.")
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Whether a yes counts as the press that asked, where a test says so: how long a question has
+        /// been up depends on how busy the computer is.
+        pub(crate) static OWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_followup_names_a_subject_that_starts_with_any_character() {
+        for subject in ["Café on Friday", "Idées pour Noël", "Très bien", "It’s here", "You’re in", "Für dich", "Año nuevo", "会議 Friday", "회의 일정", "👍 thanks", "r\u{212a}: x"] {
+            for sent in [subject.to_owned(), format!("Re: {subject}"), format!(" fwd: RE: {subject}")] {
+                assert_eq!(followup_text(Some("Ann"), &sent), format!("Hi Ann,\n\nJust following up on {subject} — let me know if you need anything from my end."));
+            }
+        }
+        assert!(followup_text(None, "Re: (no subject)").starts_with("Hi there,\n\nJust checking in"));
+        assert!(followup_text(None, "").starts_with("Hi there,\n\nJust checking in"));
+    }
+
+    #[test]
+    fn a_payment_names_the_real_site_and_every_doubt_first() {
+        let pay = SuggestedAction::new("a", ActionKind::PayInvoice, inbox_api::ActionSlot::RowPrimary, "Pay $3,420");
+        let ask = |url: &str, sender: &str| match verify_action_url(ActionKind::PayInvoice, url, &pay.label, Some(sender), false, true) {
+            UrlVerdict::NeedsConfirm { domain, reasons, .. } => confirm_lines(&pay, &domain, &reasons),
+            other => panic!("a payment is always asked about: {other:?}"),
+        };
+        assert_eq!(ask("https://pay.stratus.com/inv/1", "billing.stratus.com"), ["Pay $3,420 on stratus.com?"]);
+        assert_eq!(ask("https://checkout.stripe.com/i/1", "stratus.com"), ["Pay $3,420 on stripe.com?", "A payment service many companies use."]);
+        assert_eq!(ask("https://stratus-pay.net/inv/1", "stratus.com"), ["Pay $3,420 on stratus-pay.net?", "This isn't the sender's own site."]);
+        // Anything else is asked about in the link's own words, on the site it really goes to.
+        let mut confirm = SuggestedAction::new("b", ActionKind::OpenLink, inbox_api::ActionSlot::RowPrimary, "Confirm");
+        confirm.detail = Some("Opens \u{201c}Confirm your appointment\u{201d} on www.clinic.com".into());
+        assert_eq!(confirm_lines(&confirm, "clinic.com", &[]), ["Open \u{201c}Confirm your appointment\u{201d} on clinic.com?"]);
+        // Mail that fails the scam check is never paid from here.
+        assert!(matches!(verify_action_url(ActionKind::PayInvoice, "https://stratus.com/i", "Pay", Some("stratus.com"), true, true), UrlVerdict::Blocked { .. }));
+    }
+
+    /// Every kind there is: a new one doesn't compile until it's here.
+    pub(crate) const KINDS: [ActionKind; 21] = {
+        use ActionKind::*;
+        const fn known(k: ActionKind) {
+            match k {
+                QuickReply | AiDraftReply | ReplyAll | Archive | Snooze | FollowUp | OpenLink | TrackPackage | PayInvoice | RsvpAccept | RsvpDecline | RsvpMaybe | AddToCalendar | Unsubscribe | CopyCode | ViewAttachment | ReviewDoc | AllowSender | BlockSender | MoveBucket | Unknown => {}
+            }
+        }
+        known(Unknown);
+        [QuickReply, AiDraftReply, ReplyAll, Archive, Snooze, FollowUp, OpenLink, TrackPackage, PayInvoice, RsvpAccept, RsvpDecline, RsvpMaybe, AddToCalendar, Unsubscribe, CopyCode, ViewAttachment, ReviewDoc, AllowSender, BlockSender, MoveBucket, Unknown]
+    };
+
+    #[test]
+    fn on_a_row_every_page_is_asked_about_but_a_known_carriers() {
+        let on_row = |kind: ActionKind, url: &str, sender: &str| asked_on_a_row(verify_action_url(kind, url, "Go on", Some(sender), false, false), kind);
+        for kind in KINDS {
+            // A stranger's mail, to the stranger's own site: nothing about it looks wrong.
+            assert!(matches!(on_row(kind, "https://account.evil.com/sign", "evil.com"), UrlVerdict::NeedsConfirm { domain, .. } if domain == "evil.com"), "{kind:?}");
+            let carrier = on_row(kind, "https://www.ups.com/track?num=1Z", "ups.com");
+            assert_eq!(matches!(carrier, UrlVerdict::Safe { .. }), kind == ActionKind::TrackPackage, "{kind:?}: {carrier:?}");
+        }
+        // What the mail calls itself makes no carrier of it.
+        assert!(matches!(on_row(ActionKind::TrackPackage, "https://ups.com.parcels.net/track", "parcels.net"), UrlVerdict::NeedsConfirm { .. }));
+    }
 
     #[test]
     fn verify_action_url_enforces_https_userinfo_ip_and_payment_policies() {

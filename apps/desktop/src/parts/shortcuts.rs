@@ -57,6 +57,14 @@ fn split_caps(key: &str) -> Vec<String> {
     caps
 }
 
+/// A key of a list without the comma after it ("1,"); the comma key itself keeps its own ("Ctrl+,").
+fn listed(key: &str) -> &str {
+    match key.strip_suffix(',') {
+        Some(k) if !k.is_empty() && !k.ends_with(['+', '\u{2318}', '\u{21e7}', '\u{2325}', '\u{2303}']) => k,
+        _ => key,
+    }
+}
+
 /// The keys as keycaps: "then" between a pair's keys ("G then I"), "or" between choices.
 fn caps(k: &Kit, keys: &str) -> El {
     // A narrow window (or a large text size) still has a keyboard: only a finger hides them.
@@ -72,7 +80,7 @@ fn caps(k: &Kit, keys: &str) -> El {
         }
         for (m, key) in choice.split(' ').filter(|p| !p.is_empty()).enumerate() {
             // "1, 2, 3": keys side by side.
-            let key = key.trim_end_matches(',');
+            let key = listed(key);
             if m > 0 && !choice.contains(',') {
                 r = r.child(word("then"));
             }
@@ -191,7 +199,7 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &mut Vec<El>) {
         .justify_between()
         // The dialog carries the name; the title isn't said a second time.
         .child(text(title).key("title").font(weight(ty::ROW, 620.0).lh(22.0)).color(i.text).a11y_hidden())
-        .child(if theme::frame::finger() { el() } else { keycap::chip(k, "Esc") });
+        .child(crate::parts::settings::close_button::<S>(k));
     let safe = theme::frame::safe();
     let top = safe[0] + if height < 760.0 { 24.0 } else { 64.0 };
     // Opens on its body, as Settings does: the keys scroll it and nothing is armed.
@@ -233,4 +241,15 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &mut Vec<El>) {
     let panel = k.elevate(panel, &k.elevation.overlay);
     layer.push(el().key("shortcuts-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
     layer.push(col().key("shortcuts-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_comma_key_keeps_its_comma() {
+        assert_eq!(["1,", "2,", "3"].map(listed), ["1", "2", "3"]);
+        assert_eq!(["Ctrl+,", "\u{2318},", ","].map(listed), ["Ctrl+,", "\u{2318},", ","]);
+    }
 }

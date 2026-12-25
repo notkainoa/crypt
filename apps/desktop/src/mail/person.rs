@@ -1,55 +1,35 @@
-//! The person the conversation under the cursor (or the open one) is with, for the right
-//! column: who they are, and the latest conversations with them, from the engine's own index
-//! (a search for mail from and to their address). Asked once the cursor rests on it, never
-//! while the person is searching (the engine keeps a few searches pageable), and kept for a
-//! while, so going back to someone shows them at once. Once they're here, the people of the rows
-//! either side are asked for too, so J, K and Done land on someone already known and the column
-//! changes in the key's frame, whole (Superhuman's pane follows the focus in the same frame).
+//! The person the conversation under the cursor (or the open one) is with, for the command menu's
+//! "Files from …", and the menu's own mail from whoever its words name, from the engine's index.
 
 use super::*;
 
-/// How long the cursor rests before their conversations are asked for: a pointer's sweep, and a
-/// key's move (held down, its repeats come quicker than this, so none is asked for on the way).
+/// How long a pointer's move waits before the person changes with it.
 const REST: f64 = 0.25;
-const KEY_REST: f64 = 0.06;
-/// Conversations shown, and people kept.
-const SHOWN: usize = 6;
-const KEPT: usize = 24;
 /// Conversations the command menu shows under a name.
 const NAMED: usize = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct Person {
-    /// Whose column it is: a lowercased address.
-    address: String,
-    due: f64,
     /// The pointer moved the cursor: the person the column showed then (none where it showed no
     /// one) stays until it has rested, so sweeping the pointer across rows doesn't flash names.
     held: Option<Held>,
-    /// The halves of the question still to ask (from them, to them), and the one out.
-    ask: Vec<bool>,
+    /// The menu's question is out.
     busy: bool,
-    known: Vec<Known>,
     named: Named,
     /// The person last shown, while the next list is on its way: (name, address).
     last: Option<(String, Option<String>)>,
-    /// The conversation the column was about with `last`: left out of their list while the
-    /// column keeps them (a list on its way), as it was while their row had the cursor.
-    last_here: Option<Key>,
-    /// The conversation the column was about with them.
-    here: Option<Key>,
 }
 
 impl Person {
     /// The pointer moved the cursor: the column keeps the person it showed until the move has
     /// rested, so sweeping the pointer across rows doesn't flash names.
-    pub(super) fn hold(&mut self, shown: Option<(String, Option<String>)>, here: Option<Key>, now: f64) {
+    pub(super) fn hold(&mut self, shown: Option<(String, Option<String>)>, now: f64) {
         // A move in a sweep that's still waiting keeps what it showed, and waits from this move.
         if let Some(held) = &mut self.held {
             held.due = now + REST;
             return;
         }
-        self.held = Some(Held { who: shown, here, due: now + REST });
+        self.held = Some(Held { who: shown, due: now + REST });
     }
 
     /// A key's or a click's move: the column shows the person the cursor is on at once.
@@ -72,27 +52,7 @@ struct Named {
 #[derive(Clone, Debug)]
 struct Held {
     who: Option<(String, Option<String>)>,
-    /// The conversation the column left out of that person's list when it was held.
-    here: Option<Key>,
     due: f64,
-}
-
-#[derive(Clone, Debug)]
-struct Known {
-    address: String,
-    revision: u64,
-    /// What each half found.
-    from: Option<Vec<Summary>>,
-    to: Option<Vec<Summary>>,
-}
-
-/// A subject as it reads without its "Re:" and "Fwd:", for telling the same one twice.
-fn subject_key(subject: &str) -> String {
-    let mut s = subject.trim();
-    while let Some((_, rest)) = s.split_once(':').filter(|(h, _)| ["re", "fw", "fwd"].contains(&h.trim().to_lowercase().as_str())) {
-        s = rest.trim();
-    }
-    s.to_lowercase()
 }
 
 /// Whether a name, or a word of it, starts with what's typed.
@@ -135,61 +95,6 @@ impl Mail {
             return held.who.clone();
         }
         self.person_for_cursor()
-    }
-
-    /// Whether everything the column shows of someone is here: both halves of their conversations
-    /// and the count of their files.
-    pub(super) fn person_complete(&self, address: &str) -> bool {
-        self.who.known.iter().any(|k| k.address == address && k.from.is_some() && k.to.is_some()) && self.browse.counts.contains_key(address)
-    }
-
-    /// The person whose column comes next, so their files are asked for.
-    pub(super) fn person_coming(&self) -> Option<(String, Option<String>)> {
-        self.person()
-    }
-
-    /// The people of the rows either side of the cursor (the next first), by lowercased address,
-    /// less the one the column is about: asked for ahead, so the next key lands on someone known.
-    pub(super) fn person_ahead(&self) -> Vec<String> {
-        if self.finder.is_some() || self.about_something_else() || self.list_settling() {
-            return Vec::new();
-        }
-        let Some(item @ Item::Thread(_)) = self.cursor() else { return Vec::new() };
-        let Some(at) = self.list.position(&item) else { return Vec::new() };
-        // The nearest conversation row each way (headings and bundles aren't anyone's).
-        let near = |up: bool| -> Option<Key> {
-            let mut j = at;
-            for _ in 0..4 {
-                j = if up { j.checked_sub(1)? } else { j + 1 };
-                if let Some(Item::Thread(k)) = row_item(self.list.row(j)?) {
-                    return Some(k);
-                }
-            }
-            None
-        };
-        let mut out = Vec::new();
-        for k in [near(false), near(true)].into_iter().flatten() {
-            if let Some(s) = self.summary(&k)
-                && let Some((_, Some(a))) = self.other(&k, s)
-            {
-                let a = a.to_lowercase();
-                if a != self.who.address && !out.contains(&a) && !a.chars().any(|c| c.is_whitespace() || c == '"') {
-                    out.push(a);
-                }
-            }
-        }
-        out
-    }
-
-    /// The half of someone's question still to ask (true: mail to them), where what's known of
-    /// them is from an older mailbox or missing.
-    pub(super) fn person_missing(&self, address: &str) -> Option<bool> {
-        match self.who.known.iter().find(|k| k.address == address && k.revision == self.latest) {
-            None => Some(true),
-            Some(k) if k.to.is_none() => Some(true),
-            Some(k) if k.from.is_none() => Some(false),
-            Some(_) => None,
-        }
     }
 
     /// Something other than the cursor's row is what the column is about: a message being written,
@@ -249,84 +154,29 @@ impl Mail {
         })
     }
 
-    /// Their latest conversations with the person, newest first, less the one on screen, one a
-    /// subject; None until the engine has said.
-    pub fn person_recent(&self) -> Option<Vec<&Summary>> {
-        let address = self.person()?.1?.to_lowercase();
-        let k = self.who.known.iter().find(|k| k.address == address)?;
-        let (from, to) = (k.from.as_ref()?, k.to.as_ref()?);
-        // The conversation left out is the one the column was about when it was held: a pointer's
-        // move doesn't put another of that person's conversations in or take one out.
-        // While a list is on its way the column keeps the person it had: what it leaves out is
-        // the conversation it was about with them, not the cursor's row in the coming list.
-        let here = match &self.who.held {
-            Some(held) => held.here.clone(),
-            None => match self.cursor() {
-                Some(Item::Thread(key)) if !self.composing_new() && self.summary(&key).is_some() => Some(key),
-                _ if !self.composing_new() && self.list_settling() => self.who.last_here.clone(),
-                _ => None,
-            },
-        };
-        let mut all: Vec<&Summary> = from.iter().chain(to).filter(|s| Some(&s.key) != here.as_ref()).collect();
-        all.sort_by_key(|s| std::cmp::Reverse(s.facts.date));
-        let mut seen = std::collections::HashSet::new();
-        all.retain(|s| seen.insert(subject_key(&s.facts.subject)));
-        all.truncate(SHOWN);
-        Some(all)
-    }
-
-    /// A conversation the column lists, not the mailbox.
+    /// A conversation the command menu lists, not the mailbox.
     pub(super) fn person_summary(&self, key: &Key) -> Option<&Summary> {
-        self.who.known.iter().flat_map(|k| k.from.iter().chain(&k.to).flatten()).chain(&self.who.named.hits).find(|s| s.key == *key)
+        self.who.named.hits.iter().find(|s| s.key == *key)
     }
 
-    /// After anything that may have moved the cursor: when to look again, if it's someone else.
-    pub(super) fn person_moved(&mut self, now: f64) -> Option<f64> {
-        // The pointer moved the cursor: nothing is shown for the new row, or asked for, until it
-        // has rested (a key's or a click's move lets go at once, in set_selection). So a sweep
-        // across rows leaves the column as it was; the first frame after the rest shows the
-        // person it ended on.
-        let pointer = self.who.held.is_some();
+    /// After anything that may have moved the cursor: a pointer's move that has rested lets the
+    /// person change, and who it is now is kept for while a list is on its way.
+    pub(super) fn person_moved(&mut self, now: f64) {
         if let Some(held) = &self.who.held {
             if now < held.due {
-                return None;
+                return;
             }
             self.who.held = None;
         }
-        self.who.here = match self.cursor() {
-            Some(Item::Thread(key)) => Some(key),
-            _ => None,
-        };
         let person = self.person_for_cursor();
-        // Kept while the list is settling (the column holds it); a row that's here with no one
-        // else in it, or a list that has landed with no one, keeps no one.
+        // Kept while the list is settling; a row that's here with no one else in it, or a list
+        // that has landed with no one, keeps no one.
         let present = matches!(self.cursor(), Some(Item::Thread(key)) if self.summary(&key).is_some());
-        if let Some(p) = &person {
-            self.who.last = Some(p.clone());
-            if present {
-                self.who.last_here = self.who.here.clone();
-            }
+        if person.is_some() {
+            self.who.last = person;
         } else if present || !self.list_settling() {
             self.who.last = None;
         }
-        let address = person.and_then(|p| p.1).map(|a| a.to_lowercase()).unwrap_or_default();
-        if address == self.who.address {
-            return None;
-        }
-        self.who.address = address;
-        self.who.ask.clear();
-        if self.who.address.is_empty() {
-            return None;
-        }
-        self.who.due = now + if pointer { REST } else { KEY_REST };
-        // The column shows the new person in this frame either way: whole where they were asked
-        // for ahead (the row was beside the cursor), else their name now and the rest as it comes.
-        let fresh = self.who.known.iter().any(|k| k.address == self.who.address && k.revision == self.latest && k.from.is_some() && k.to.is_some());
-        if !fresh {
-            self.who.ask = vec![true, false];
-        }
-        // Wake when the rest is due: theirs, or the people either side's.
-        Some(self.who.due)
     }
 
     /// The command menu's words, where they could be someone's name.
@@ -422,55 +272,14 @@ impl Mail {
     }
 
     pub(super) fn person_request(&mut self) -> Option<Req> {
-        if let Some(words) = self.named_words().filter(|w| !self.who.busy && *w != self.who.named.asked) {
-            self.who.named.asked = words.clone();
-            self.who.busy = true;
-            return Some(Req::Person { address: words, to: false });
-        }
-        if self.who.busy || self.last_now < self.who.due || self.finder.is_some() {
-            return None;
-        }
-        if !self.who.ask.is_empty() && !self.who.address.is_empty() {
-            // An address is one word to search's parser; anything else isn't asked.
-            if self.who.address.chars().any(|c| c.is_whitespace() || c == '"') {
-                self.who.ask.clear();
-                return None;
-            }
-            let to = self.who.ask.remove(0);
-            self.who.busy = true;
-            return Some(Req::Person { address: self.who.address.clone(), to });
-        }
-        // The cursor's person is here (or there is none): the people either side, a half at a time.
-        let ahead = self.person_ahead().into_iter().find_map(|a| self.person_missing(&a).map(|to| (a, to)));
-        let (address, to) = ahead?;
+        let words = self.named_words().filter(|w| !self.who.busy && *w != self.who.named.asked)?;
+        self.who.named.asked = words.clone();
         self.who.busy = true;
-        Some(Req::Person { address, to })
+        Some(Req::Named { words })
     }
 
-    /// Whether both halves of the question about this person are out or answered.
-    pub(super) fn person_asked(&self, address: &str) -> bool {
-        self.who.address == address && self.who.ask.is_empty() && self.who.known.iter().any(|k| k.address == address)
-    }
-
-    pub(super) fn person_answer(&mut self, address: String, to: bool, page: Option<inbox_api::SearchPage>) {
+    pub(super) fn person_answer(&mut self, words: String, page: Option<inbox_api::SearchPage>) {
         self.who.busy = false;
-        // A person by address, or the command menu's words.
-        if !address.contains('@') {
-            return self.named_answer(address, page);
-        }
-        let rows: Vec<Summary> = page.map(|p| p.hits.into_iter().map(|h| h.row).collect()).unwrap_or_default();
-        let revision = self.latest;
-        let at = match self.who.known.iter().position(|k| k.address == address) {
-            Some(at) => at,
-            None => {
-                self.who.known.truncate(KEPT - 1);
-                self.who.known.insert(0, Known { address, revision, from: None, to: None });
-                0
-            }
-        };
-        let k = &mut self.who.known[at];
-        k.revision = revision;
-        if to { k.to = Some(rows) } else { k.from = Some(rows) }
-        self.revs.reader += 1;
+        self.named_answer(words, page);
     }
 }

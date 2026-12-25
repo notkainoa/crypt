@@ -38,14 +38,14 @@ pub enum Pending {
     /// Drafts and sending (`compose::Outbox`).
     Compose(crate::compose::Ask),
     /// An account's new name.
-    Rename,
+    Rename(String),
     /// The app's Mac side: the inbox watch for notifications, a check for new mail after a wake.
     Native,
     /// A server draft continued as the app's own (ContinueDraft): its conversation, opened if
     /// it can't be.
     Continue { account: String, conversation: Option<String>, had_text: bool },
-    /// A folder named for a role (SetMailboxRole).
-    Role,
+    /// A folder named for a role (SetMailboxRole), or changes allowed: the account.
+    Role(String),
     /// A Gmail label made, renamed, deleted or taken back, or what deleting one would do.
     Label(crate::mail::LabelAct),
     /// DismissRepair, or DownloadAnyway: what they did is in the next directory page.
@@ -135,7 +135,9 @@ pub fn command(req: &Req) -> Command {
         Req::Summary { op, parts: false } => Command::MailSummary(op),
         Req::Summary { op, parts: true } => Command::BulkParts(op),
         Req::SearchMail { text, scope, after } => Command::SearchMail { limit: if after.is_none() { crate::mail::FIND_FIRST } else { crate::mail::FIND_PAGE }, text, scope, after },
-        Req::Person { address, to } => Command::SearchMail { text: if to { format!("to:{address}") } else { crate::mail::person::from_query(&address) }, scope: "@live".into(), limit: 16, after: None },
+        // Only the preview: it reads the rows and changes nothing.
+        Req::FoundRows { keys } => Command::SubmitMailBatch { preview: true, scope: "@live".into(), conversations: keys.into_iter().map(|k| k.id).collect(), action: None },
+        Req::Named { words } => Command::SearchMail { text: crate::mail::person::from_query(&words), scope: "@live".into(), limit: 16, after: None },
         Req::DraftRows { account } => Command::DraftRows { account, limit: 300 },
         Req::CloseReader => Command::CloseReader,
         Req::VisibleScope { account, scope } => Command::VisibleScope { account, scope },
@@ -173,6 +175,7 @@ pub fn command(req: &Req) -> Command {
             crate::mail::browse::Source::Conversation(key) => Command::Files { text: String::new(), scope: String::new(), conversation: Some(key), after: a.after, limit: a.limit },
         },
         Req::SenderGroups => Command::SenderGroups,
+        Req::NewsletterReading => Command::NewsletterReading,
         Req::SenderChoice { account, sender, choice } => Command::SenderChoice { account, sender, choice },
         Req::ScreenedSenders => Command::ScreenedSenders,
         Req::Screener { on } => Command::Screener { on },

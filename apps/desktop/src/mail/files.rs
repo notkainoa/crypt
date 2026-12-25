@@ -411,7 +411,8 @@ pub fn quick_look_ok(name: &str, mime: &str, detected: Option<&str>, path: Optio
 pub enum Hand {
     /// Hand it to the system's app for it (a page once the person has said yes).
     Open,
-    /// A shortcut, or Outlook's wrapper: Save it; opening one follows its address.
+    /// A shortcut, Outlook's wrapper or a program: Save it; opening one follows its address, or
+    /// runs it.
     Save,
     /// A page a browser would show: ask first.
     Ask,
@@ -419,7 +420,7 @@ pub enum Hand {
     Look,
     /// Not a kind the system's panel draws: Inbox's own preview of its kind, name and size.
     Show,
-    /// Web content and shortcuts open nothing from Space.
+    /// Web content, shortcuts and programs open nothing from Space.
     Nothing,
 }
 
@@ -434,8 +435,14 @@ pub fn hand(name: &str, mime: &str, detected: Option<&str>, path: Option<&Path>,
 /// the panel wouldn't draw is Inbox's own preview.
 fn hand_inner(name: &str, mime: &str, detected: Option<&str>, path: Option<&Path>, look: bool, trusted: bool) -> Hand {
     let copy = copy_name(name, detected);
+    // What would run is saved, never opened, and never drawn as if it were something to read. Its own
+    // first bytes count too, for a file fetched before its type was looked at.
+    let runs = program(name, mime, detected).is_some() || path.is_some_and(runs_at);
+    if !look && runs {
+        return Hand::Save;
+    }
     if look {
-        if shortcut(name, mime) || web_like(mime, name, detected, path) || web_like("", &copy, detected, None) {
+        if runs || shortcut(name, mime) || web_like(mime, name, detected, path) || web_like("", &copy, detected, None) {
             return Hand::Nothing;
         }
         // Outlook's wrapper opens in nothing: Space saves it, as Return does (never a preview).
@@ -451,6 +458,31 @@ fn hand_inner(name: &str, mime: &str, detected: Option<&str>, path: Option<&Path
         return Hand::Save;
     }
     Hand::Open
+}
+
+/// A file that would run something if it were opened, in a word (inbox_core::program): "program",
+/// "installer", "script", "disk image".
+pub fn program(name: &str, mime: &str, detected: Option<&str>) -> Option<&'static str> {
+    inbox_core::program::program(name, mime, detected).or_else(|| inbox_core::program::program(&safe_file_name(name), mime, detected))
+}
+
+/// Whether the file at `path` begins as a program does.
+fn runs_at(path: &Path) -> bool {
+    let mut head = [0u8; 512];
+    let n = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    inbox_core::program::runs(&head[..n])
+}
+
+/// What a file's row says of a program: that it is one, and when its name looks like a document's,
+/// that it isn't that.
+pub fn program_words(name: &str, what: &str) -> String {
+    if inbox_core::program::poses(name) {
+        let a = if what.starts_with('i') { "An" } else { "A" };
+        format!("{a} {what}, not a document")
+    } else {
+        let mut c = what.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    }
 }
 
 pub fn shortcut(name: &str, mime: &str) -> bool {
@@ -807,4 +839,28 @@ fn extension_for(mime: &str) -> Option<&'static str> {
         "text/calendar" => "ics",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_saved_and_never_opened_or_shown() {
+        for (name, mime, bytes) in [("invoice.pdf.exe", "application/pdf", None), ("invoice.pdf", "application/pdf", Some("application/x-executable")), ("Zoom.dmg", "application/octet-stream", None)] {
+            // Not even once the person has said Open to it.
+            assert_eq!(hand(name, mime, bytes, None, false, true), Hand::Save, "{name}");
+            assert_eq!(hand(name, mime, bytes, None, true, false), Hand::Nothing, "{name}");
+        }
+        assert_eq!(hand("invoice.pdf", "application/pdf", Some("application/pdf"), None, false, false), Hand::Open);
+        // A program called a document and sent as one, its type not looked at when it was fetched.
+        let at = std::env::temp_dir().join(format!("aplos-posing-{}", std::process::id()));
+        std::fs::write(&at, b"MZ\x90\0\x03\0\0\0").expect("a file");
+        assert_eq!(hand("Statement.pdf", "application/pdf", None, Some(&at), false, false), Hand::Save);
+        std::fs::write(&at, b"%PDF-1.7\n").expect("a file");
+        assert_eq!(hand("Statement.pdf", "application/pdf", None, Some(&at), false, false), Hand::Open);
+        let _gone = std::fs::remove_file(&at);
+        assert_eq!(program_words("invoice.pdf.exe", "program"), "A program, not a document");
+        assert_eq!(program_words("Zoom.dmg", "disk image"), "Disk image");
+    }
 }

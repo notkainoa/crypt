@@ -55,7 +55,8 @@ pub struct SignIn {
     pub link: Option<String>,
     /// When it stops counting (ms since the Unix epoch).
     pub ends: i64,
-    /// Whether ends is the mail's own word ("expires in 15 minutes"), not the 15-minute rule.
+    /// Whether ends is the mail's own word ("expires in 15 minutes"), and may be told as such: not
+    /// the 15-minute rule, nor the hour after which one that lasts longer stops being offered.
     pub stated: bool,
 }
 
@@ -124,10 +125,14 @@ pub(super) struct SignIns {
     /// A sign-in that arrived while the app was running, paired with its arrival instant.
     /// Drives Phase 1 (specific arrival toast) for `ARRIVAL_WINDOW` (8 s).
     fresh_arrival: Option<(Key, Instant)>,
+    /// Each one offered and how long it has, as last drawn (`signin_tick`).
+    said: Vec<(Key, String)>,
     /// Moves on whenever what's offered may have changed (a page, a use, an expiry).
     rev: u64,
     /// What was offered at the last count, kept for the frame's readers.
     found: RefCell<Counted>,
+    /// `updates_signin_counts` as last counted, at the same and the list's revision.
+    in_updates: std::cell::Cell<Option<((u64, u64, u64, u64, i64), (usize, usize))>>,
     /// Per-row classification cache keyed by conversation key and content stamp, so publishing
     /// more rows or advancing the clock never reclassifies already-inspected rows.
     classified: RefCell<HashMap<Key, (u64, Option<SignIn>)>>,
@@ -165,7 +170,7 @@ pub fn of_row(t: &Summary) -> Option<SignIn> {
     let expires = facts.expires.or_else(|| words::lasts(&f.preview).map(|ms| f.date + ms));
     let ends = words::ends(f.date, expires);
     let service = words::service(&f.subject, &f.sender);
-    let make = |kind, code, link| Some(SignIn { kind, service: service.clone(), code, link, ends, stated: expires.is_some() });
+    let make = |kind, code, link| Some(SignIn { kind, service: service.clone(), code, link, ends, stated: expires == Some(ends) });
     if let Some(code) = words::device_code(&f.subject, &f.preview) {
         return make(Kind::Device, Some(code), facts.link);
     }
@@ -193,6 +198,15 @@ pub fn when_words(s: &SignIn, date_ms: i64, now_ms: i64) -> String {
         ..=0 => "just now".to_owned(),
         n => format!("{n} min ago"),
     }
+}
+
+/// When `when_words` next says something else.
+fn words_change(s: &SignIn, date_ms: i64, now_ms: i64) -> i64 {
+    if s.stated {
+        let left = ((s.ends - now_ms).max(0) + 59_999) / 60_000;
+        return s.ends - (left - 1).max(0) * 60_000;
+    }
+    date_ms + ((now_ms - date_ms).max(0) / 60_000 + 1) * 60_000
 }
 
 impl Mail {
@@ -241,7 +255,7 @@ impl Mail {
             if !seen.insert(&t.key) || self.signins.used.contains(&t.key) || self.signin_locally_removed(&t.key) {
                 continue;
             }
-            if let Some(sign) = self.signins.classify(t).filter(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
+            if let Some(sign) = self.signins.classify(t).filter(|s| words::fresh(t.facts.date, Some(s.ends), now) && now < s.ends) {
                 out.push(Found { key: t.key.clone(), date_ms: t.facts.date, sign });
             }
         }
@@ -249,6 +263,15 @@ impl Mail {
         let v = Rc::new(out);
         *self.signins.found.borrow_mut() = Some((stamp, v.clone()));
         v
+    }
+
+    /// Those of the inbox on screen: one account's own has only its own, in its tab and its counts.
+    /// (The toast says every account's: a code is wanted wherever the person is.)
+    pub fn signins_here(&self) -> usize {
+        self.signins().iter().filter(|f| self.signin_here(&f.key)).count()
+    }
+    fn signin_here(&self, key: &Key) -> bool {
+        self.dir.account_of(&self.route.scope).is_none_or(|a| a.info.id == key.account)
     }
 
     /// Active fresh sign-ins for the bottom floating toast: returns all active fresh sign-ins when
@@ -263,7 +286,7 @@ impl Mail {
         }
     }
 
-    /// Full `Summary` rows for all currently active fresh sign-ins, newest first, for rendering
+    /// Full `Summary` rows for the inbox's currently active fresh sign-ins, newest first, for rendering
     /// the ephemeral `Sign-ins` Home tab.
     pub fn signin_summaries(&self) -> Vec<Summary> {
         let now = self.signin_now();
@@ -280,10 +303,10 @@ impl Mail {
             if self.signins.used.contains(&t.key) || self.signin_locally_removed(&t.key) {
                 continue;
             }
-            if !seen.insert(t.key.clone()) {
+            if !self.signin_here(&t.key) || !seen.insert(t.key.clone()) {
                 continue;
             }
-            if self.signins.classify(t).is_some_and(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
+            if self.signins.classify(t).is_some_and(|s| words::fresh(t.facts.date, Some(s.ends), now) && now < s.ends) {
                 out.push(t.clone());
             }
         }
@@ -294,6 +317,16 @@ impl Mail {
     /// Active fresh sign-in `(total, unread)` threads that came from `Updates` (so `Updates`
     /// excludes them from its count badge while they live in the ephemeral `Sign-ins` tab).
     pub(super) fn updates_signin_counts(&self) -> (usize, usize) {
+        // The tabs, the sidebar and the toast each ask, every time the window is built: counted
+        // once for what `signins` counts once.
+        // (The list's revision too: an archive from search takes a sign-in out that isn't in the
+        // rows held, so their version stands.)
+        let stamp = (self.signins.rev, self.epoch, self.list.version, self.revs.list, self.signin_now() / 1000);
+        if let Some((at, counts)) = self.signins.in_updates.get()
+            && at == stamp
+        {
+            return counts;
+        }
         let mut total = 0usize;
         let mut unread = 0usize;
         for s in self.signin_summaries() {
@@ -308,6 +341,7 @@ impl Mail {
                 }
             }
         }
+        self.signins.in_updates.set(Some((stamp, (total, unread))));
         (total, unread)
     }
 
@@ -316,6 +350,7 @@ impl Mail {
     pub(super) fn remember_signin_summaries(&mut self, rows: &[Row]) {
         let now = self.signin_now();
         let mut changed = false;
+        let mut moved = false;
         for r in rows {
             let (Row::Thread(t) | Row::Member { row: t, .. }) = r else { continue };
             if !(-words::AHEAD_MS..words::LONGEST_MS).contains(&now.saturating_sub(t.facts.date)) {
@@ -324,16 +359,20 @@ impl Mail {
             if self.signins.used.contains(&t.key) || self.signin_locally_removed(&t.key) {
                 continue;
             }
-            if self.signins.classify(t).is_some_and(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
-                if !self.signins.cached_rows.contains_key(&t.key) {
-                    changed = true;
+            if self.signins.classify(t).is_some_and(|s| words::fresh(t.facts.date, Some(s.ends), now) && now < s.ends) {
+                match self.signins.cached_rows.insert(t.key.clone(), t.clone()) {
+                    None => changed = true,
+                    // Read, or sorted, since: the badges count it anew.
+                    Some(was) => moved |= was != *t,
                 }
-                self.signins.cached_rows.insert(t.key.clone(), t.clone());
             }
         }
-        if changed {
+        if changed || moved {
             self.signins.rev += 1;
             *self.signins.found.borrow_mut() = None;
+            self.signins.in_updates.set(None);
+        }
+        if changed {
             self.note_signin_arrivals(false, Instant::now());
         }
     }
@@ -384,7 +423,7 @@ impl Mail {
     /// - If viewing `Updates`, exclude any newly-active fresh sign-ins from `Updates`.
     pub(super) fn sync_signins_view(&mut self, fx: &mut Effects) {
         if self.in_signins_tab() {
-            if self.signins().is_empty() {
+            if self.signins_here() == 0 {
                 let target = Route {
                     scope: self.route.scope.clone(),
                     stack: None,
@@ -444,6 +483,7 @@ impl Mail {
         }
         self.signins.rev += 1;
         *self.signins.found.borrow_mut() = None;
+        self.signins.in_updates.set(None);
         self.revs.list += 1;
     }
 
@@ -589,6 +629,7 @@ impl Mail {
             self.signins.page = v.rows.into_iter().filter_map(|r| if let Row::Thread(t) = r { Some(t) } else { None }).collect();
             self.signins.cached_rows.clear();
             *self.signins.found.borrow_mut() = None;
+            self.signins.in_updates.set(None);
             let after = self.signins();
             let same = before.len() == after.len()
                 && before.iter().zip(after.iter()).all(|(a, b)| a.key == b.key && a.date_ms == b.date_ms && a.sign == b.sign);
@@ -602,24 +643,24 @@ impl Mail {
     }
 
     /// Time moved on (wall clock ms, the app's own now): the clock follows while a sign-in is
-    /// offered, so its minutes count down and it goes when it ends. The next moment worth a
-    /// look: the next minute while one shows, or when the soonest ends.
+    /// offered, so its minutes count down and it goes when it ends, each drawn as it happens.
+    /// Answers when to look next: when the words of one change, or the soonest ends.
     pub fn signin_tick(&mut self, now_ms: i64) -> Option<i64> {
-        let before = self.signins();
-        if before.is_empty() {
+        if self.signins.said.is_empty() && self.signins().is_empty() {
             return None;
         }
         if now_ms > self.clock.now_ms {
             self.clock.now_ms = now_ms;
         }
-        let after = self.signins();
-        if after.len() != before.len() {
+        let now = self.signin_now();
+        let fresh = self.signins();
+        let said: Vec<(Key, String)> = fresh.iter().map(|f| (f.key.clone(), when_words(&f.sign, f.date_ms, now))).collect();
+        if said != self.signins.said {
+            self.signins.said = said;
             self.signins.rev += 1;
             self.revs.list += 1;
         }
-        let soonest = after.iter().map(|f| f.sign.ends).min()?;
-        let minute = (now_ms / 60_000 + 1) * 60_000;
-        Some(soonest.min(minute))
+        fresh.iter().map(|f| words_change(&f.sign, f.date_ms, now).min(f.sign.ends)).min()
     }
 }
 

@@ -2573,6 +2573,7 @@ dependencies = [
  "inbox-html",
  "inbox-html-rune",
  "inbox-mac",
+ "inbox-mail",
  "inbox-mesh",
  "inbox-platform",
  "inbox-server",

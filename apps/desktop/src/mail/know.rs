@@ -146,7 +146,7 @@ impl Mail {
 
     /// Whether OpenCode is connected on the server: Settings' word when it has one, else the last
     /// answer's.
-    fn opencode_on(&self) -> Option<bool> {
+    pub fn opencode_on(&self) -> Option<bool> {
         self.opencode.status.as_ref().map(|s| s.on).or(self.know.connected)
     }
 
@@ -206,7 +206,7 @@ impl Mail {
         let lower = q.to_lowercase();
         let words: Vec<&str> = lower.split_whitespace().collect();
         let mut lead: Vec<Command> = vec![];
-        for (label, also, query) in [("Waiting on you", "unanswered reply owe answer", "is:unanswered"), ("Waiting on others", "waiting follow up reply sent", "is:waiting")] {
+        for (label, also, query) in [("Waiting on you", "unanswered reply owe answer", "is:unanswered"), ("Waiting on others", "waiting follow up reply sent", "is:waiting"), (crate::words::PROMISES, "promises promised owe said will do", "is:promised")] {
             let hay = format!("go to {} {also}", label.to_lowercase());
             if !words.iter().all(|w| hay.contains(w)) || out.iter().any(|c| c.label == label) {
                 continue;
@@ -402,6 +402,7 @@ impl Mail {
                 self.know.morning_slot.busy = false;
                 self.know.morning_at = None;
             }
+            // promises.rs's and between.rs's own.
             Request::Promises | Request::PromiseDone { .. } | Request::Between { .. } => {}
         }
     }
@@ -481,6 +482,7 @@ impl Mail {
                     self.revs.list += 1;
                 }
             }
+            // promises.rs's and between.rs's own.
             Request::Promises | Request::PromiseDone { .. } | Request::Between { .. } => {}
         }
     }

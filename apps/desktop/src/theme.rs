@@ -463,7 +463,7 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             (
                 // Capped, so its 72% keycaps hold 4.5:1 on a lighter dark page; quiet chrome
                 // (Avec) keeps primary buttons calm (#2E2D2C) like its Swipe/action buttons.
-                tinted((pl + if quiet { 0.105 } else { v(0.182, 0.222) }).min(v(0.41, 0.45))),
+                tinted((pl + if quiet { 0.145 } else { v(0.232, 0.262) }).min(v(0.43, 0.47))),
                 grey(v(m.text, (m.text + 0.045).min(0.985))),
             )
         });
@@ -930,6 +930,17 @@ pub mod motion {
     pub const INSTANT: Spring = Spring::NONE;
 }
 
+/// The kit for a check box: an empty one's edge is an ink that shows, not a hairline, or nothing
+/// says there is a box to check; and a checked one's is stronger still, or it reads as switched off.
+pub fn box_kit(k: &Kit) -> Kit {
+    let mut k = k.clone();
+    let i = ink(k.dark);
+    k.c.border_weak = i.faint;
+    k.c.std_border = i.muted;
+    k.c.std_icon = i.text;
+    k
+}
+
 /// rune-kit's palette kit for a look, retinted with these colours so the kit's own controls
 /// (segmented controls, text fields, scroll bars) sit on the same page.
 pub fn kit(look: Look) -> Kit {
@@ -1004,6 +1015,24 @@ type SegmentPick = Box<dyn Fn(usize) -> Box<dyn FnOnce(El) -> El>>;
 const SEG_INSET: f32 = craft::WELL_INSET;
 const SEG_H: f32 = 32.0;
 
+/// The room a segment keeps at each end of its words.
+const SEG_PAD: f32 = 10.0;
+
+/// How wide each segment is in `room`: all alike; where that would cut the longest word and there's
+/// room for every word, by its own ("Everything" beside "Off").
+fn seg_widths(labels: &[String], room: f32) -> Vec<f32> {
+    let n = labels.len().max(1) as f32;
+    let font = weight(ty::UI, 600.0);
+    let own: Vec<f32> = labels.iter().map(|l| rune::text::measure(l, &[], font, None).0.ceil() + 1.0).collect();
+    let words: f32 = own.iter().sum();
+    let widest = own.iter().copied().fold(0.0, f32::max);
+    if widest + 2.0 * SEG_PAD <= room / n {
+        return vec![room / n; labels.len()];
+    }
+    let spare = room - words;
+    if spare >= 0.0 { own.iter().map(|w| w + spare / n).collect() } else { own.iter().map(|w| w * room / words).collect() }
+}
+
 impl Segmented {
     pub fn new<S: AsRef<str>>(labels: &[S], selected: Option<usize>) -> Segmented {
         Segmented { labels: labels.iter().map(|l| l.as_ref().to_owned()).collect(), selected, width: Some(232.0), label: None, pick: None, pressed: false }
@@ -1044,11 +1073,13 @@ impl Segmented {
             None => root.w_full(),
         };
         let cell = SEG_H - 2.0 * SEG_INSET;
+        // Each segment's width: alike, or by its own words where alike would cut the longest.
+        let widths = self.width.map(|w| seg_widths(&self.labels, w - 2.0 * SEG_INSET));
         // The chosen cell slides between segments where the width is known; else each chosen
         // segment carries it.
-        let sliding = self.width.zip(self.selected).map(|(w, sel)| {
-            let seg = (w - 2.0 * SEG_INSET) / n as f32;
-            craft::cell(el().key("indicator").w(seg).h(cell).absolute(SEG_INSET + seg * sel as f32, SEG_INSET).radius(craft::CELL), k.dark).token_motion(craft::DETENT).a11y_hidden()
+        let sliding = widths.as_ref().zip(self.selected).map(|(w, sel)| {
+            let left: f32 = w[..sel.min(w.len())].iter().sum();
+            craft::cell(el().key("indicator").w(w.get(sel).copied().unwrap_or(0.0)).h(cell).absolute(SEG_INSET + left, SEG_INSET).radius(craft::CELL), k.dark).token_motion(craft::DETENT).a11y_hidden()
         });
         root = root.children(sliding);
         let slides = self.width.is_some();
@@ -1068,15 +1099,17 @@ impl Segmented {
                 .focusable(true)
                 .focus_selected(on)
                 .focus_ring(2.0, 1.0, i.accent)
-                .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .h(cell)
-                .px(10.0)
                 .center()
                 .radius(craft::CELL)
                 .cursor(rune::Cursor::Pointer)
                 .child(label);
+            seg = match &widths {
+                Some(w) => seg.w(w[n_at]).px(SEG_PAD.min((w[n_at] / 8.0).max(4.0))),
+                None => seg.grow(1.0).px(SEG_PAD),
+            };
             if on && !slides {
                 seg = craft::cell(seg, k.dark);
             }
@@ -1320,6 +1353,10 @@ pub mod reading {
     pub const BODY: TextStyle = TextStyle::new(15.0, 400.0).lh(24.0);
     /// The body at Text size Larger, so the 1.1 zoom gives exactly 17/28.
     pub const BODY_LARGER: TextStyle = TextStyle::new(15.5, 400.0).lh(25.5);
+    /// An issue read from Newsletters, where the pane has room: a size up on a little more width,
+    /// for reading rather than answering.
+    pub const BODY_CALM: TextStyle = TextStyle::new(17.0, 400.0).lh(28.0);
+    pub const MEASURE_CALM: f32 = 680.0;
     /// Message text in a narrow pane (under `NARROW` points of text).
     pub const BODY_NARROW: TextStyle = TextStyle::new(14.5, 400.0).lh(23.0);
     /// Quoted history, once unfolded: a step down and back.
@@ -1338,7 +1375,7 @@ pub mod reading {
     /// Text narrower than this takes the narrow body.
     pub const NARROW: f32 = 560.0;
     /// The title in a narrow pane.
-    pub const TITLE_NARROW: TextStyle = TextStyle::new(19.0, 400.0).lh(28.0);
+    pub const TITLE_NARROW: TextStyle = TextStyle::new(19.0, 680.0).lh(28.0).tracking(-0.2);
     /// A message's sender.
     pub const SENDER: TextStyle = TextStyle::new(14.5, 600.0).lh(21.0);
     /// A folded message's line.

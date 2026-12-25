@@ -1,6 +1,7 @@
 //! The notice: one small sheet at the foot of the pane it's about, on the left, saying in a
 //! sentence what happened or what's wrong, with at most one thing to do (Undo, Next, Allow
-//! changes, Try again, Sign in again) and, when others wait behind it, how many. A 2 point bar
+//! changes, Try again, Sign in again). Others that wait behind it come by themselves, so it doesn't
+//! say how many. A move of one mail also offers the sender's rule, on a line of its own. A 2 point bar
 //! along its foot empties over the time it stays (linearly); the pointer over it or the keys on
 //! its button hold it. It floats over the list and moves nothing: the list keeps room at its foot
 //! (`LIST_ROOM`) whether a notice is up or not. The rule for which shows when is Mail::present.
@@ -26,19 +27,31 @@ use crate::theme::{self, frame as f, ty, weight};
 pub const HEIGHT: f32 = 40.0;
 /// As wide as this at most (a long sentence); a short one is as wide as its words (`width_for`).
 const WIDTH: f32 = 400.0;
-/// Actionable notices with a sender name ("Always file [Sender] here") may expand up to this.
-const WIDE_ACTION_WIDTH: f32 = 520.0;
+/// One about a sender's rule, which names them and a place, takes this much where it's needed, also
+/// in a pane that leaves less beside a row's buttons.
+const RULE_WIDTH: f32 = 420.0;
+/// Where a notice's words start in it: past its padding, its glyph and the gap after that.
+const WORDS_X: f32 = 14.0 + 15.0 + 10.0;
 /// What it leaves at the pane's right: the room a row's buttons under the pointer take at its
 /// end (an agent's, Copy code, Done, Remind me) and the scroll bar beside them.
 const RESERVE: f32 = 210.0;
+/// In a pane this narrow a little less, or the notice had no room to say which mail it's about.
+const NARROW: f32 = 600.0;
+const RESERVE_NARROW: f32 = 170.0;
 /// The bar's inset from the sheet's sides, clear of its rounded corners.
 const BAR_INSET: f32 = 12.0;
-/// The keys of the layer and of the button the keys go to (F6).
-pub const LAYER: &str = "notice-layer";
+const LAYER: &str = "notice-layer";
+/// The key of the sender's rule it offers.
+pub const ALWAYS: &str = "notice-always-file";
+/// Back to a message put away with words in it.
+const REOPEN: &str = "Keep writing";
+/// Everything a run of keys changed that read as words. (Z takes back one, as ever, so it isn't shown.)
+const UNDO_ALL: &str = "Undo all";
 
 /// Room the list and the attachment browser keep at their foot, always, so their last row can be
-/// scrolled clear of a notice (of two lines) and a notice coming or going moves nothing.
-pub const LIST_ROOM: f32 = 88.0;
+/// scrolled clear of a notice (of two lines, or one that offers a sender's rule) and a notice coming
+/// or going moves nothing.
+pub const LIST_ROOM: f32 = 104.0;
 
 /// Its left edge in its pane: on the rows' fill.
 fn left() -> f32 {
@@ -58,24 +71,57 @@ pub fn room(mail: &Mail) -> f32 {
 /// buttons show under the pointer there).
 pub fn sheet_width(region: (f32, f32)) -> f32 {
     let room = region.1 - 2.0 * left();
-    let room = if f::touch() { room } else { (region.1 - left() - RESERVE).max(room.min(240.0)) };
+    let room = if f::touch() { room } else { (region.1 - left() - if region.1 < NARROW { RESERVE_NARROW } else { RESERVE }).max(room.min(240.0)) };
     WIDTH.min(room).max(160.0)
 }
 
 /// The narrowest a notice is.
 const MIN_WIDTH: f32 = 200.0;
 
+/// What making it the sender's rule would do, whole: whose mail goes where, and how much of it now.
+/// `rest`: part of the list isn't loaded, so it doesn't sound as if that were all of theirs.
+fn always_words(sender: &str, place: &str, more: usize, rest: bool) -> String {
+    let now = match more {
+        0 => String::new(),
+        n => format!(" (moves {} more now{})", crate::mail::dir::grouped(n), if rest { ", any others stay" } else { "" }),
+    };
+    format!("Always put {sender}'s mail in {place}{now}")
+}
+
+/// The most lines the rule takes: one or two, and a third only for the longest in a narrow pane.
+const ALWAYS_LINES: usize = 3;
+
+/// `always_words` within `ALWAYS_LINES` of `room` points: a long name gives way, never the place.
+fn always_fitted(sender: &str, place: &str, more: usize, rest: bool, room: f32) -> String {
+    let font = always_font();
+    let fits = |said: &str| rune::text::measure(said, &[], font, Some(room.max(1.0))).1 <= ALWAYS_LINES as f32 * font.line_height + 0.5;
+    let mut said = always_words(sender, place, more, rest);
+    let mut left = sender.chars().count();
+    while !fits(&said) && left > 3 {
+        left -= 1;
+        let name: String = sender.chars().take(left).collect();
+        said = always_words(&format!("{}\u{2026}", name.trim_end().trim_end_matches('\u{2026}')), place, more, rest);
+    }
+    said
+}
+
+fn always_font() -> rune::TextStyle {
+    weight(ty::CONTROL, 450.0)
+}
+
 /// Its button's words, and whether a key goes beside them (for its width).
 fn button_words(undo: &UndoRef, what: &str) -> Option<(std::borrow::Cow<'static, str>, bool)> {
     use std::borrow::Cow;
     match undo {
-        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) => Some((Cow::Borrowed("Undo"), true)),
+        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) | UndoRef::Unfold(_) | UndoRef::Promise(_) => Some((Cow::Borrowed("Undo"), true)),
         UndoRef::GoOn(_) => Some((Cow::Borrowed("Next"), false)),
+        UndoRef::Reopen(_) => Some((Cow::Borrowed(REOPEN), false)),
+        UndoRef::Run(_) => Some((Cow::Borrowed(UNDO_ALL), false)),
         UndoRef::Allow(_) if what == crate::words::NO_ARCHIVE_FOLDER || what == crate::words::NO_TRASH_FOLDER => Some((Cow::Borrowed(crate::words::CHOOSE_FOLDER), false)),
         UndoRef::Allow(_) => Some((Cow::Borrowed(crate::words::ALLOW_CHANGES), false)),
         UndoRef::Retry(_) => Some((Cow::Borrowed("Try again"), false)),
         UndoRef::SignIn(_) => Some((Cow::Borrowed("Sign in again"), false)),
-        UndoRef::AlwaysFile { sender, .. } => Some((Cow::Owned(format!("Always file {sender} here")), false)),
+        UndoRef::Filed(_) | UndoRef::AlwaysFile { .. } => Some((Cow::Borrowed("Undo"), true)),
         UndoRef::None | UndoRef::Elsewhere { .. } => None,
     }
 }
@@ -95,10 +141,9 @@ fn said_room(what: &str) -> (rune::TextStyle, f32) {
 
 /// Whether the subject goes beside the sentence in a notice `room` wide (one squeezed to a letter
 /// or two reads as broken: under 80 points it's left out).
-fn keeps_subject(room: f32, what: &str, waiting: usize, has_button: bool) -> bool {
+fn keeps_subject(room: f32, what: &str, has_button: bool) -> bool {
     let said = said_room(what).1;
-    let count = if waiting > 0 { 34.0 } else { 0.0 };
-    room - 14.0 - 15.0 - 10.0 - said - 10.0 - count - if has_button { 78.0 } else { 14.0 } >= 80.0
+    room - WORDS_X - said - 10.0 - if has_button { 78.0 } else { 14.0 } >= 80.0
 }
 
 /// The notice's width: what its words, subject and button take, within the pane's room
@@ -107,22 +152,53 @@ fn keeps_subject(room: f32, what: &str, waiting: usize, has_button: bool) -> boo
 pub fn width_for(mail: &Mail, region: (f32, f32)) -> f32 {
     let base_room = sheet_width(region);
     let Notice::Shown { text: what, subject, undo, .. } = mail.notice() else { return base_room };
-    let room = if matches!(undo, UndoRef::AlwaysFile { .. }) {
-        let avail = region.1 - 2.0 * left();
-        let cap = if f::touch() { avail } else { (region.1 - left() - RESERVE).max(avail.min(300.0)) };
-        WIDE_ACTION_WIDTH.min(cap).max(base_room)
+    let room = if matches!(undo, UndoRef::AlwaysFile { .. } | UndoRef::Filed(_)) {
+        RULE_WIDTH.min(region.1 - 2.0 * left()).max(base_room)
     } else {
         base_room
     };
-    let waiting = mail.notices_waiting();
     let button = button_words(undo, what);
     let measure = |t: &str, f: rune::TextStyle| rune::text::measure(t, &[], f, None).0.ceil();
     let said = said_room(what).1.ceil();
-    let subject = subject.as_deref().filter(|_| keeps_subject(room, what, waiting, button.is_some())).map_or(0.0, |s| 10.0 + measure(s, ty::CONTROL));
-    let count = if waiting > 0 { 10.0 + 24.0 } else { 0.0 };
-    let action = button.map_or(14.0, |(words, key)| 10.0 + 10.0 + measure(&words, weight(ty::CONTROL, 520.0)) + if key && !f::touch() { 8.0 + 22.0 + 6.0 } else { 10.0 } + 6.0);
-    let content = 14.0 + 15.0 + 10.0 + said + subject + count + action;
+    let subject = subject.as_deref().filter(|_| keeps_subject(room, what, button.is_some())).map_or(0.0, |s| 10.0 + measure(s, ty::CONTROL));
+    let action = action_wide(undo, what);
+    let first = WORDS_X + said + subject + action;
+    // The sender's rule on the line under it.
+    let second = if let UndoRef::AlwaysFile { sender, label, more, rest, .. } = undo { WORDS_X + measure(&always_words(sender, label, *more, *rest), always_font()) + 14.0 } else { 0.0 };
+    let content = first.max(second);
     content.ceil().clamp(MIN_WIDTH.min(room), room)
+}
+
+/// What its button takes at the end of its line, the gap before it and the notice's own edge with it.
+fn action_wide(undo: &UndoRef, what: &str) -> f32 {
+    let wide = |t: &str| rune::text::measure(t, &[], weight(ty::CONTROL, 520.0), None).0.ceil();
+    button_words(undo, what).map_or(14.0, |(words, key)| 10.0 + 10.0 + wide(&words) + if key && !f::touch() { 8.0 + 22.0 + 6.0 } else { 10.0 } + 6.0)
+}
+
+/// The notice's height in its pane, for what stands on it: one line, a long sentence's two or three,
+/// or the sentence and the sender's rule under it.
+pub fn height_for(mail: &Mail, region: (f32, f32)) -> f32 {
+    let Notice::Shown { text: what, subject, undo, .. } = mail.notice() else { return 0.0 };
+    let width = width_for(mail, region);
+    let tall = |t: &str, f: rune::TextStyle, room: f32, most: usize| rune::text::measure(t, &[], f, Some(room.max(1.0))).1.min(most as f32 * f.line_height);
+    let alone = !subject.as_deref().is_some_and(|_| keeps_subject(width, what, button_words(undo, what).is_some()));
+    let said = if alone { tall(what, said_room(what).0, width - WORDS_X - action_wide(undo, what), said_lines(undo)) } else { 0.0 };
+    let rule = if let UndoRef::AlwaysFile { sender, label, more, rest, .. } = undo {
+        let room = width - WORDS_X - 14.0;
+        2.0 + (tall(&always_fitted(sender, label, *more, *rest, room), always_font(), room, ALWAYS_LINES) + 8.0).max(28.0)
+    } else {
+        0.0
+    };
+    (said.max(HEIGHT - 12.0) + rule + 12.0).ceil()
+}
+
+/// The most lines its sentence takes: a sender's rule names them and a place.
+fn said_lines(undo: &UndoRef) -> usize {
+    match undo {
+        UndoRef::Run(_) => 4,
+        UndoRef::Filed(_) => 3,
+        _ => 2,
+    }
 }
 
 /// The bar that empties while the notice stays, in its track: from `left` of the whole (1 full)
@@ -156,18 +232,76 @@ pub fn action_key(mail: &Mail) -> Option<&'static str> {
     }
     let Notice::Shown { undo, .. } = mail.notice() else { return None };
     match undo {
-        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) => Some("undo"),
+        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) | UndoRef::Filed(_) | UndoRef::Unfold(_) | UndoRef::Promise(_) => Some("undo"),
         UndoRef::GoOn(_) => Some("go-on"),
+        UndoRef::Reopen(_) => Some("notice-reopen"),
+        UndoRef::Run(_) => Some("undo-all"),
         UndoRef::Allow(_) => Some("allow-changes"),
         UndoRef::Retry(_) => Some("notice-retry"),
         UndoRef::SignIn(_) => Some("notice-sign-in"),
-        UndoRef::AlwaysFile { .. } => Some("notice-always-file"),
+        // Undo, not the lasting rule offered under it.
+        UndoRef::AlwaysFile { .. } => Some("undo"),
         UndoRef::None | UndoRef::Elsewhere { .. } => None,
+    }
+}
+
+/// Whether the focused element, by its own key (`Tx::focused`, never its path), is one of the notice's
+/// buttons.
+pub fn holds(focused: &str) -> bool {
+    matches!(focused, "undo" | "go-on" | "allow-changes" | "notice-retry" | "notice-sign-in" | "notice-reopen" | "undo-all" | ALWAYS)
+}
+
+/// F6: the keys go to the notice's button (Try again, Next…; Undo has Z too). Whether they did.
+pub fn reach(mail: &Mail, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let m = ev.mods;
+    if ev.key != rune::Key::Function(6) || m.cmd || m.alt || m.ctrl || m.shift {
+        return false;
+    }
+    let Some(key) = action_key(mail) else { return false };
+    tx.focus(key, true);
+    true
+}
+
+/// The keys on the notice's buttons: F6 again goes back to the list, and beside a sender's rule Tab
+/// goes between Undo and the rule, never on into the window's own round.
+fn keys<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let m = ev.mods;
+    if m.cmd || m.alt || m.ctrl {
+        return false;
+    }
+    let Some(on) = tx.focused().filter(|f| holds(f)).map(str::to_owned) else { return false };
+    match ev.key {
+        rune::Key::Function(6) if !m.shift => {
+            tx.focus(crate::parts::list::KEY, false);
+            true
+        }
+        rune::Key::Tab if matches!(s.mail().notice(), Notice::Shown { undo: UndoRef::AlwaysFile { .. }, .. }) => {
+            tx.focus(if on == ALWAYS { "undo" } else { ALWAYS }, true);
+            true
+        }
+        _ => false,
     }
 }
 
 /// The notice's corners: a float's (theme::depth).
 const RADIUS: f32 = theme::depth::FLOAT;
+
+/// `b` pressed by the pointer, Space or Return. A button hears only Space by itself: Return went on to
+/// the list and opened the mail behind the notice.
+fn pressed<S: Host>(b: El, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    let press = std::rc::Rc::new(press);
+    let by_key = press.clone();
+    b.on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+        if ev.key != rune::Key::Enter || ev.mods != rune::Mods::default() {
+            return false;
+        }
+        if !tx.key_repeat() {
+            by_key(s, tx);
+        }
+        true
+    })
+    .on_press_tx(move |s: &mut S, tx: &mut Tx| press(s, tx))
+}
 
 /// The notice's one button: its words, a key beside them where it has one, what it does.
 fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
@@ -190,8 +324,8 @@ fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(text(words.to_owned()).font(weight(ty::CONTROL, 520.0)).color(i.text).a11y_hidden())
-        .children(keycap.filter(|_| !f::touch()).map(|c| keycap::chip(k, c)))
-        .on_press_tx(press);
+        .children(keycap.filter(|_| !f::touch()).map(|c| keycap::chip(k, c)));
+    let b = pressed(b, press);
     // A key in the notice: it gives under a press (theme::craft).
     let b = theme::craft::press(theme::craft::key(b, k.dark));
     if let Some(c) = keycap { b.shortcut_hint(c.to_owned()) } else { b }
@@ -203,7 +337,7 @@ fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>
 pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, region: (f32, f32), entering: bool) -> Option<El> {
     let (x, w) = region;
     // Over the floating bar at the list's foot, never across it (shell/dock.rs).
-    let layer = col().key(LAYER).role("region").label("Notifications").absolute(x, 0.0).w(w).h_full().justify_end().items_center().pb(crate::shell::dock::notice_foot() + crate::shell::dock::reach(mail));
+    let layer = col().key(LAYER).role("region").label("Notifications").on_key(keys::<S>).absolute(x, 0.0).w(w).h_full().justify_end().items_center().pb(crate::shell::dock::notice_foot() + crate::shell::dock::reach(mail));
     // Under a sheet or the drawer it isn't drawn over their words (it waits: Mail::present).
     if mail.notice_covered() || entering {
         return Some(layer);
@@ -217,45 +351,40 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
         NoticeKind::Reminded => &icons::CLOCK,
         NoticeKind::Moved => &rune_kit::glyphs::FOLDER,
         NoticeKind::Labeled => &icons::TAG,
-        NoticeKind::Failed => &icons::CLOSE,
-        NoticeKind::Sent => &icons::ENVELOPE,
-        NoticeKind::Undone => &icons::REPLY,
-        NoticeKind::Elsewhere => &icons::ARCHIVE,
+        NoticeKind::Failed => &icons::ALERT,
+        NoticeKind::Sent => &icons::SENT,
+        NoticeKind::Kept => &icons::DRAFT,
+        NoticeKind::Undone => &icons::UNDO,
+        // Out of the inbox by another hand, wherever it went.
+        NoticeKind::Elsewhere => &rune_kit::glyphs::FOLDER,
         NoticeKind::Starred => &rune_kit::glyphs::STAR,
         NoticeKind::Marked => &icons::ENVELOPE_OPEN,
-        NoticeKind::Info => &icons::TRAY,
-        NoticeKind::Trouble => &icons::RETRY,
+        NoticeKind::Info => &icons::INFO,
+        NoticeKind::Trouble => &icons::ALERT,
     };
     let room = sheet_width(region);
     let width = width_for(mail, region);
     let subject = subject.clone();
-    // Others waiting behind it: how many, quietly (said with it, not as news of its own).
-    let waiting = mail.notices_waiting();
-    let more = match waiting {
-        0 => String::new(),
-        1 => ", 1 more after it".to_owned(),
-        n => format!(", {n} more after it"),
-    };
     let label = match &subject {
-        Some(s) => format!("{what}: {s}{more}"),
-        None => format!("{what}{more}"),
+        Some(s) => format!("{what}: {s}"),
+        None => what.clone(),
     };
     // A subject squeezed to a letter or two reads as broken ("Reminder set for 8:00 AM Saturday
     // Lu"): where the sentence and the button leave it under 80 points, the sentence is said alone
     // (the subject stays in what VoiceOver reads).
     let has_button = !matches!(undo, UndoRef::None | UndoRef::Elsewhere { .. });
-    let subject = subject.filter(|_| keeps_subject(room, &what, waiting, has_button));
+    let subject = subject.filter(|_| keeps_subject(room, &what, has_button));
     // One sentence; a long one (a server's reason, an account's trouble) wraps to a second line
     // rather than run out of its box; with a subject it keeps to one, the subject cut at its end.
     let (said_font, said_w) = said_room(&what);
     let mut what_el = text(what.clone()).font(said_font).color(i.text).shrink().min_w(0.0).a11y_hidden();
     // A countdown keeps its room as its count drops, so the subject beside it stays put too.
     let counting = crate::words::is_sends_in(&what);
-    what_el = if subject.is_some() { what_el.truncate().min_w(if counting { said_w.ceil() } else { 0.0 }) } else { what_el.wrap().max_lines(2).grow(1.0) };
+    what_el = if subject.is_some() { what_el.truncate().min_w(if counting { said_w.ceil() } else { 0.0 }) } else { what_el.wrap().max_lines(said_lines(undo)).grow(1.0) };
     // The rule: Undo only while what it describes can still be taken back (its UndoRef says so,
     // a late notice's op included: Mail::show_late_notice_about).
     let action = match undo {
-        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) => {
+        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) | UndoRef::Filed(_) | UndoRef::AlwaysFile { .. } | UndoRef::Unfold(_) | UndoRef::Promise(_) => {
             Some(button::<S>(k, "undo", "Undo", Some("Z"), |s: &mut S, tx: &mut Tx| s.send(Event::Undo, tx)))
         }
         // The open conversation left the mailbox elsewhere: go on to the next one.
@@ -264,6 +393,17 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
             Some(button::<S>(k, "go-on", "Next", None, move |s: &mut S, tx: &mut Tx| {
                 s.send(Event::DismissNotice, tx);
                 s.send(Event::Activate(next.clone()), tx);
+            }))
+        }
+        UndoRef::Run(n) => {
+            let n = *n;
+            Some(button::<S>(k, "undo-all", UNDO_ALL, None, move |s: &mut S, tx: &mut Tx| s.send(Event::UndoRun(n), tx)))
+        }
+        UndoRef::Reopen(id) => {
+            let id = id.clone();
+            Some(button::<S>(k, "notice-reopen", REOPEN, None, move |s: &mut S, tx: &mut Tx| {
+                s.send(Event::DismissNotice, tx);
+                s.send(Event::OpenDraft(id.clone()), tx);
             }))
         }
         UndoRef::Allow(account) => {
@@ -288,39 +428,56 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
                 s.account(crate::accounts::Action::SignInAgain(account.clone()), tx);
             }))
         }
-        UndoRef::AlwaysFile { key, bucket, section, sender, label } => {
-            let key = key.clone();
-            let bucket = *bucket;
-            let section = *section;
-            let label = label.clone();
-            let words = format!("Always file {sender} here");
-            Some(button::<S>(k, "notice-always-file", &words, None, move |s: &mut S, tx: &mut Tx| {
-                s.send(Event::DismissNotice, tx);
-                s.send(
-                    Event::AlwaysFileSender {
-                        key: key.clone(),
-                        bucket,
-                        section,
-                        label: label.clone(),
-                    },
-                    tx,
-                );
-            }))
-        }
         UndoRef::None | UndoRef::Elsewhere { .. } => None,
     };
-    let count = (waiting > 0).then(|| text(format!("+{waiting}")).key("notice-count").font(rune::TextStyle { features: "'tnum' 1", ..ty::META }).color(i.faint).help(if waiting == 1 { "1 more after this one".to_owned() } else { format!("{waiting} more after this one") }).a11y_hidden());
-    let mut sheet = row()
+    // Making it the sender's rule lasts, so it says so whole, and stands away from Undo: on a line of
+    // its own, under the sentence, where nothing else is.
+    let always = if let UndoRef::AlwaysFile { key, bucket, section, sender, label, more, rest, .. } = undo {
+        let (key, bucket, section, place) = (key.clone(), *bucket, *section, label.clone());
+        let b = row()
+            .key(ALWAYS)
+            .role("button")
+            .shrink()
+            .min_w(0.0)
+            .label(always_words(sender, label, *more, *rest))
+            .min_h(28.0)
+            .py(4.0)
+            .px(8.0)
+            .ml(WORDS_X - 14.0 - 8.0)
+            .center_y()
+            .radius(theme::depth::inner(RADIUS, 6.0))
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(always_fitted(sender, label, *more, *rest, width - WORDS_X - 14.0)).font(always_font()).color(i.muted).group_color(i.text).wrap().max_lines(ALWAYS_LINES).shrink().min_w(0.0).a11y_hidden());
+        let b = pressed(b, move |s: &mut S, tx: &mut Tx| {
+            s.send(Event::DismissNotice, tx);
+            s.send(Event::AlwaysFileSender { key: key.clone(), bucket, section, label: place.clone() }, tx);
+        });
+        Some(row().w_full().min_w(0.0).child(k.interactive(b)))
+    } else {
+        None
+    };
+    let mut line = row().w_full().min_h(HEIGHT - 12.0).gap(10.0).center_y().child(icon(glyph, 15.0).color(tone(k, kind, undo)).a11y_hidden()).child(what_el);
+    if let Some(s) = subject {
+        line = line.child(text(s).font(ty::CONTROL).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden());
+    }
+    let mut sheet = col()
         .key("notice")
-        .role("status")
+        // A failure is said at once; the rest wait for a pause.
+        .role(if kind == NoticeKind::Failed { "alert" } else { "status" })
         .label(label)
         .w(width)
         .min_h(HEIGHT)
         .py(6.0)
         .pl(14.0)
         .pr(if action.is_some() { 6.0 } else { 14.0 })
-        .gap(10.0)
-        .center_y()
+        .gap(2.0)
+        .justify_center()
         .radius(RADIUS)
         .fill(i.float)
         .border(1.0, i.edge)
@@ -339,12 +496,8 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
             }
             false
         })
-        .child(icon(glyph, 15.0).color(tone(k, kind, undo)).a11y_hidden())
-        .child(what_el);
-    if let Some(s) = subject {
-        sheet = sheet.child(text(s).font(ty::CONTROL).color(i.muted).truncate_fade().grow(1.0).shrink().min_w(0.0).a11y_hidden());
-    }
-    sheet = sheet.children(count).children(action);
+        .child(line.children(action))
+        .children(always);
     // The time it has left, along its foot.
     if let Some(t) = timer {
         let bar = el().key("timer").fill(k.alpha(i.text, if k.dark { 0.28 } else { 0.18 })).radius(1.0).live_rect(t).a11y_hidden();
@@ -353,4 +506,59 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
     // Tier 2: it floats over the tray as the bar at the foot does, and takes no keys.
     let sheet = k.elevate(sheet, &k.elevation.floating);
     Some(layer.child(sheet))
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    /// What a sender's Done left is named whole within three lines, the longest names there are and
+    /// the widest first half.
+    #[test]
+    fn what_stays_fits_a_notice() {
+        let font = weight(ty::CONTROL, 560.0);
+        let undo = 10.0 + 10.0 + rune::text::measure("Undo", &[], weight(ty::CONTROL, 520.0), None).0.ceil() + 8.0 + 22.0 + 6.0 + 6.0;
+        let room = WIDTH - (14.0 + 15.0 + 10.0) - undo;
+        let line = rune::text::measure("Undo", &[], font, Some(room)).1;
+        let long = "Your confirmation and practical information for Wednesday the 29th of December at the Lantern Theatre".to_owned();
+        for left in [1, 2, 3, 40] {
+            let said = format!("Marked 1,204 conversations done{}", crate::words::and_stays(&vec![long.clone(); left]));
+            let lines = (rune::text::measure(&said, &[], font, Some(room)).1 / line).round();
+            assert!(lines <= 3.0, "{left} left takes {lines} lines in {room}: {said}");
+            // Nothing done: no Undo beside it.
+            let room = WIDTH - (14.0 + 15.0 + 10.0) - 14.0;
+            let said = crate::words::all_stays(&vec![long.clone(); left], false);
+            let lines = (rune::text::measure(&said, &[], font, Some(room)).1 / line).round();
+            assert!(lines <= 3.0, "{left} stay takes {lines} lines in {room}: {said}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rule_says_whose_mail_goes_where() {
+        assert_eq!(always_words("Ruta Balode", "Updates", 0, true), "Always put Ruta Balode's mail in Updates");
+        assert_eq!(always_words("Ruta Balode", "Updates", 1, false), "Always put Ruta Balode's mail in Updates (moves 1 more now)");
+        assert_eq!(always_words("Ruta Balode", "Updates", 1204, false), "Always put Ruta Balode's mail in Updates (moves 1,204 more now)");
+        // Only what the list has loaded goes: it never sounds as if that were all of theirs.
+        assert_eq!(always_words("Ruta Balode", "Updates", 3, true), "Always put Ruta Balode's mail in Updates (moves 3 more now, any others stay)");
+    }
+
+    /// The longest name (rule_sender cuts it to 24 letters) and the longest place, down to a narrow
+    /// window: the name gives way, never the place or how much would move.
+    #[test]
+    fn a_long_name_gives_way_before_the_place() {
+        let (name, place) = ("Bartholomew-Maximilian W\u{2026}", "Receipts & Records");
+        for room in (250..=420).step_by(10) {
+            let said = always_fitted(name, place, 1204, true, room as f32);
+            assert!(said.starts_with("Always put Bar") && said.ends_with("'s mail in Receipts & Records (moves 1,204 more now, any others stay)"), "{room}: {said}");
+            let tall = rune::text::measure(&said, &[], always_font(), Some(room as f32)).1;
+            assert!(tall <= ALWAYS_LINES as f32 * always_font().line_height + 0.5, "{room}: {said} is {tall} tall");
+            assert!(!said.contains("\u{2026}\u{2026}"), "{said}");
+        }
+        assert_eq!(always_fitted("Ruta Balode", "Updates", 0, false, 380.0), "Always put Ruta Balode's mail in Updates");
+    }
 }

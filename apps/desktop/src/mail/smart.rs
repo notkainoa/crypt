@@ -35,9 +35,11 @@ pub enum Act {
     Open(String),
     /// Settings › Inbox: mark sign-in code mail done once its code is copied.
     DoneAfterCopy(bool),
-    /// A sign-in's link, opened in the browser (signin.rs); without one the engine could read,
-    /// its mail, opened here.
+    /// A sign-in's link (signin.rs): the app asks first, with the site's name, then opens it
+    /// (`SignedIn`). Without a link the engine could read, or a window to ask in: its mail, opened here.
     SignIn(Key, Option<String>),
+    /// Its page, opened in the browser: asked for and said yes to, or pressed on a notification.
+    SignedIn(Key, String),
     /// Put sign-ins away: their strip and row actions go, the mail stays (signin.rs).
     PutAway(Vec<Key>),
     /// Dismiss the bottom floating sign-in toast for the current set of sign-ins (reappears if a
@@ -94,6 +96,8 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
         (ContentState::Loaded, Some(t)) => t,
         _ => m.header.preview.as_str(),
     };
+    // The demo's senders are who they say: nothing in it came over a wire to be shown.
+    let demo = mail.reader().page.as_ref().is_some_and(|p| mail.is_demo(&p.key.account));
     let body = mail.html_body(&m.header.id);
     let html: Option<&[u8]> = body.map(|b| b.full.as_deref().unwrap_or(&b.html));
     let from = m.header.from.address.as_deref();
@@ -113,7 +117,10 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
         kept(map, &m.header.id, at, || {
             let html = html.map(String::from_utf8_lossy);
             crate::mail::shield::quietly("glance", || {
-                glance::read(&Source { subject, from, text, html: html.as_deref(), authenticated: m.authenticated_domain.as_deref(), date_ms: m.header.date })
+                // Only what may be said over it unasked, as the engine's card does (`glance::may_say`).
+                let source = Source { subject, from, text, html: html.as_deref(), authenticated: m.authenticated_domain.as_deref(), date_ms: m.header.date };
+                let read = if demo { glance::read(&source) } else { glance::read_for_triage(&source).map(|(g, _)| g) };
+                read.filter(|g| glance::may_say(&source, g, demo))
             })
             .flatten()
         })
@@ -122,13 +129,25 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
 
 /// A row's card, read from its subject and the start of its newest message alone.
 pub fn of_row(t: &Summary) -> Option<Glance> {
+    // Under a warning a mark would lend it the app's voice.
+    if t.impostor.is_some() || t.warning.is_some() {
+        return None;
+    }
     let f = &t.facts;
     let from = f.sender_address.as_deref();
     let at = stamp(&[f.subject.as_bytes(), f.preview.as_bytes(), from.unwrap_or("").as_bytes()]);
     ROWS.with(|map| {
         kept(map, &(t.key.account.clone(), t.key.id.clone()), at, || {
-            crate::mail::shield::quietly("glance", || glance::read(&Source { subject: &f.subject, from, text: &f.preview, html: None, authenticated: None, date_ms: f.date })).flatten()
+            crate::mail::shield::quietly("glance", || {
+                let source = Source { subject: &f.subject, from, text: &f.preview, html: None, authenticated: None, date_ms: f.date };
+                glance::read(&source).filter(|g| glance::may_say(&source, g, true))
+            }).flatten()
         })
+    })
+    // An amount only where the engine, which has read all of it, says that one.
+    .filter(|g| match (g, t.triage.as_ref().and_then(|r| r.short_summary.as_deref())) {
+        (Glance::Total(total), Some(said)) => said.contains(total.amount.as_str()),
+        _ => true,
     })
 }
 
@@ -205,15 +224,14 @@ impl Mail {
             }
             Act::Open(url) => fx.push(Effect::OpenUrl(url)),
             Act::DoneAfterCopy(on) => set_done_after_copy(on),
-            Act::SignIn(key, link) => {
+            Act::SignIn(key, _) => {
                 self.use_signins([key.clone()]);
-                match link {
-                    Some(url) => {
-                        fx.push(Effect::OpenUrl(url));
-                        self.sync_signins_view(&mut fx);
-                    }
-                    None => fx.extend(self.step_inner(Event::Activate(Item::Thread(key)), now)),
-                }
+                fx.extend(self.step_inner(Event::Activate(Item::Thread(key)), now));
+            }
+            Act::SignedIn(key, url) => {
+                self.use_signins([key]);
+                fx.push(Effect::OpenUrl(url));
+                self.sync_signins_view(&mut fx);
             }
             Act::PutAway(keys) => {
                 self.use_signins(keys);

@@ -174,7 +174,11 @@ pub fn cycle_override(id: &str) {
         .iter()
         .position(|c| *c == current)
         .map_or(0, |i| (i + 1) % candidates.len());
-    let next = candidates[idx];
+    // The next one no other command has.
+    let taken = |spec: &str| {
+        keybindings::parse_hotkey(spec).is_some_and(|h| keybindings::CUSTOMIZABLE_COMMANDS.iter().any(|c| c.id != id && keys_for(c.id).contains(&h)))
+    };
+    let Some(next) = (0..candidates.len()).map(|n| candidates[(idx + n) % candidates.len()]).find(|c| !taken(c)) else { return };
     let _ok = set_override(id, Some(vec![next.to_owned()]));
 }
 

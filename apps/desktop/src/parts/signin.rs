@@ -32,6 +32,8 @@ const CODE_ROW: TextStyle = TextStyle::new(13.0, 640.0).lh(17.0).features("'tnum
 pub const TOAST_LAYER: &str = "signin-toast-layer";
 /// The toast pill's own key.
 pub const TOAST_KEY: &str = "signin-toast";
+/// Its Open link.
+const OPEN_BUTTON: &str = "signin-toast-open-link";
 /// Matching Tier-2 float corners (`notice.rs`).
 const RADIUS: f32 = theme::depth::FLOAT;
 
@@ -142,6 +144,61 @@ pub fn signins_tab_on_screen(mail: &Mail) -> bool {
         && mail.tabs().iter().any(|t| t.key == format!("split-{HOME_SIGNINS}"))
 }
 
+/// Whether a message is being written: its buttons stand where the toast does. The reminder that
+/// sign-ins are waiting stays away till it's done; one that has just arrived still shows, over
+/// them (`WRITING_LIFT`), since its code may be what the person is waiting for.
+fn writing(mail: &Mail) -> bool {
+    !matches!(mail.reply(), crate::mail::Reply::Closed)
+}
+
+/// How far the toast stands up over a message being written: clear of the row that ends in Send.
+const WRITING_LIFT: f32 = 64.0;
+
+/// Between the toast and what it stands clear of.
+const CLEAR: f32 = 8.0;
+
+/// How far the toast stands up from where it rests, `rest` over the window's foot: clear of a
+/// reply's buttons while one is written, and in a conversation of the bar with its suggestions and
+/// Done. That bar holds to the pane's foot under a long conversation (on two lines with large
+/// text) and stands under the last message of a short one, where the toast has room below it.
+fn stands_over(mail: &Mail, window: f32, rest: f32) -> f32 {
+    if *mail.overlay() != Overlay::None {
+        // What's behind a sheet isn't what it stands beside.
+        0.0
+    } else if writing(mail) {
+        WRITING_LIFT
+    } else if mail.open_key().or_else(|| mail.split_key()).is_some() {
+        let foot = window - rest;
+        // Layout says where the bar would be with no sticking: under a long conversation, past the
+        // window's end. It's drawn no lower than this (`sticky_bottom` in thread.rs).
+        let floor = window - theme::depth::outer_gutter() - crate::parts::thread::BAR_FOOT - f::safe()[2];
+        rune::memo::window_layout_with(crate::parts::thread::REPLY_BAR, move |[_, y, _, h]| over_bar(foot, y.min(floor - h), h)).unwrap_or(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Where the toast rests over a notice and the bar at the foot (`lift`), and how much higher it
+/// stands for what's under it.
+fn stands(mail: &Mail, lift: f32) -> (f32, f32) {
+    let rest = crate::shell::dock::notice_foot() + lift;
+    let window = rune::memo::layout_size("window").map_or(0.0, |[_, h]| h);
+    (rest, stands_over(mail, window, rest))
+}
+
+/// The room the toast takes over `lift`, for what stacks on it; none while it isn't up.
+pub fn toast_room(mail: &Mail, lift: f32) -> f32 {
+    if toast_visible(mail) { notice::HEIGHT + CLEAR + stands(mail, lift).1 } else { 0.0 }
+}
+
+/// How far a toast resting with its foot at `foot` moves up for a bar `h` tall at `y`: clear over it
+/// where they'd meet, else not at all. A bar that ends just over it leaves it where it rests: moving
+/// for that would put it over a message instead.
+fn over_bar(foot: f32, y: f32, h: f32) -> f32 {
+    let top = foot - notice::HEIGHT;
+    if y + h <= top || y >= foot + CLEAR { 0.0 } else { (foot - y + CLEAR).max(0.0).round() }
+}
+
 /// Which phase the bottom floating sign-in toast is currently presenting.
 #[derive(Clone, Debug)]
 pub enum ToastMode {
@@ -159,7 +216,9 @@ pub enum ToastMode {
 /// - Phase 1 (`Arrival`): shown for 8 s after a brand-new sign-in arrives, even on Inbox tabs,
 ///   unless the user is already inside the `Sign-ins` tab itself.
 /// - Phase 2 (`Single` / `Summary`): strictly hidden whenever the `Sign-ins` top tab is already
-///   visible on screen, and shown across reader / Search / Settings / sidebar places.
+///   visible on screen, while a mail is open (it lay over what was being read, once over the mail's
+///   own button) or a message is being written, and under Settings, whose sheet it would cover the
+///   foot of; shown in the lists without that tab: Search and the sidebar's places.
 pub fn toast_mode_at(mail: &Mail, now: Instant) -> Option<ToastMode> {
     if !matches!(mail.overlay(), Overlay::None | Overlay::Settings) || mail.in_signins_tab() {
         return None;
@@ -168,7 +227,7 @@ pub fn toast_mode_at(mail: &Mail, now: Instant) -> Option<ToastMode> {
         let dismiss_keys = mail.signins().iter().map(|f| f.key.clone()).collect();
         return Some(ToastMode::Arrival { found, dismiss_keys });
     }
-    if signins_tab_on_screen(mail) {
+    if *mail.overlay() != Overlay::None || signins_tab_on_screen(mail) || writing(mail) || mail.open_key().is_some() {
         return None;
     }
     let all = mail.toast_signins();
@@ -186,6 +245,14 @@ pub fn toast_mode_at(mail: &Mail, now: Instant) -> Option<ToastMode> {
 /// Resolve the active bottom toast mode right now.
 pub fn toast_mode(mail: &Mail) -> Option<ToastMode> {
     toast_mode_at(mail, Instant::now())
+}
+
+/// The message's Open link, while it shows this mail's: where the question about it opens.
+pub fn open_button(mail: &Mail, key: &inbox_api::Key) -> Option<&'static str> {
+    match toast_mode(mail)? {
+        ToastMode::Arrival { found, .. } | ToastMode::Single { found } => (found.key == *key && found.sign.code.is_none()).then_some(OPEN_BUTTON),
+        ToastMode::Summary { .. } => None,
+    }
 }
 
 /// Whether the bottom floating sign-in toast should be shown on the current screen.
@@ -223,6 +290,7 @@ pub(crate) fn toast_for<S: Host>(mail: &Mail, k: &Kit, region: (f32, f32), lift:
 
 pub(crate) fn toast_for_at<S: Host>(mail: &Mail, k: &Kit, region: (f32, f32), lift: f32, now: Instant) -> Option<El> {
     let (x, w) = region;
+    let (rest, over) = stands(mail, lift);
     let layer = col()
         .key(TOAST_LAYER)
         .role("region")
@@ -232,7 +300,7 @@ pub(crate) fn toast_for_at<S: Host>(mail: &Mail, k: &Kit, region: (f32, f32), li
         .h_full()
         .justify_end()
         .items_center()
-        .pb(crate::shell::dock::notice_foot() + lift);
+        .pb(rest + over);
     let Some(mode) = toast_mode_at(mail, now) else {
         return Some(layer);
     };
@@ -261,7 +329,7 @@ pub(crate) fn toast_for_at<S: Host>(mail: &Mail, k: &Kit, region: (f32, f32), li
             let words = if all_codes {
                 format!("{count} sign-in codes")
             } else {
-                format!("{count} sign-ins")
+                format!("{count} sign-in emails")
             };
             let body_label = format!("{words} — open Sign-ins tab");
             let body = row()
@@ -398,7 +466,7 @@ fn specific_toast_parts<S: Host>(
     } else {
         toast_action::<S>(
             k,
-            "signin-toast-open-link",
+            OPEN_BUTTON,
             "Open link",
             format!("Open {who}'s sign-in link"),
             &crate::mail::commands::SIGNIN_OPEN[0],
@@ -416,8 +484,10 @@ pub fn row_action<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     let (parts, ev, label): (Vec<El>, Event, String) = match &f.sign.code {
         Some(code) => (vec![text(words::shown(code)).font(CODE_ROW).color(i.text), text("Copy").font(weight(ty::META, 520.0)).color(i.muted)], copy_event(&f)?, format!("Copy {}'s code", f.sign.service)),
         None => {
-            let words = if f.sign.link.is_some() || f.sign.kind == Kind::Link { "Sign in" } else { "Open email" };
-            (vec![text(words).font(weight(ty::META, 560.0)).color(i.text)], open_event(&f), format!("{words}: {}", title(&f.sign)))
+            // No page opens from a row unasked, and there's no room for the question here: the mail
+            // opens, and its link is in it.
+            let words = "Open email";
+            (vec![text(words).font(weight(ty::META, 560.0)).color(i.text)], Event::Glance(Act::SignIn(f.key.clone(), None)), format!("{words}: {}", title(&f.sign)))
         }
     };
     Some(k.interactive(
@@ -440,7 +510,7 @@ pub fn row_action<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use inbox_api::{Answer, Card, Count, ListPage, Row, Section, SignInFacts, Summary};
     use inbox_core::views::{HOME_NEEDS_YOU, HOME_UPDATES};
@@ -562,7 +632,7 @@ mod tests {
         }
     }
 
-    fn test_mail() -> Mail {
+    pub(crate) fn test_mail() -> Mail {
         let clock = inbox_core::LocalClock::new(NOW_MS, 0);
         let mut mail = Mail::new(inbox_core::Settings::default(), clock, &std::collections::HashMap::new());
         let dir = inbox_api::DirectoryPage {
@@ -618,8 +688,7 @@ mod tests {
             boxes: Vec::new(),
             unified: Vec::new(),
             inbox: Count { total: 4, unread: 3 },
-            provider_inbox: None,
-            needs_you: Vec::new(),
+            provider_inbox: None, needs_you: vec![],
             provider_starred: None,
             starred: Count::default(),
         };
@@ -688,7 +757,7 @@ mod tests {
         let tabs = mail.tabs();
         let signins_tab = tabs.iter().find(|t| t.key == "split-signins").expect("Sign-ins tab must appear when >= 1 fresh sign-in exists");
         assert_eq!(signins_tab.name, "Sign-ins");
-        assert_eq!(signins_tab.unread, 1);
+        assert_eq!(signins_tab.count, 1);
         assert!(mail.signin_of_row(&code_row.key).is_some(), "single fresh sign-in row must still expose pinned action pill");
 
         // Navigating to `Updates` excludes the fresh sign-in row and decrements Updates count.
@@ -720,7 +789,7 @@ mod tests {
         assert!(mail.list().summary(&code_row.key).is_none(), "fresh sign-in must be routed out of Updates");
         assert!(mail.list().summary(&delivery_row.key).is_some(), "non-signin update must remain in Updates");
         let updates_tab = mail.tabs().into_iter().find(|t| t.key == "split-updates").unwrap();
-        assert_eq!(updates_tab.unread, 1, "Updates badge should exclude routed fresh sign-ins");
+        assert_eq!(updates_tab.count, 1, "Updates badge should exclude routed fresh sign-ins");
 
         // Switching to `Sign-ins` shows the fresh sign-in immediately with zero engine round-trip.
         let _ = mail.step(Event::SetTab(HOME_SIGNINS), 2.0);
@@ -735,6 +804,44 @@ mod tests {
         assert!(!mail.in_signins_tab(), "clearing the last sign-in must leave Sign-ins tab");
         assert_eq!(mail.route().tab, Some(HOME_NEEDS_YOU), "clearing the last sign-in must return to Needs you");
         assert!(!mail.tabs().iter().any(|t| t.key == "split-signins"), "Sign-ins tab must disappear when empty");
+    }
+
+    /// What a sign-in says of its time is true at every moment, with nothing else happening: the
+    /// window is woken when the words change, and draws them.
+    #[test]
+    fn a_countdown_is_true_in_an_idle_window() {
+        // The mail's own time; none; and one longer than a code is offered for, which would be told
+        // as the hour it's offered.
+        for (says, stated) in [(" Expires in 10 minutes.", true), ("", false), (" Valid for 24 hours.", false)] {
+            let mut mail = test_mail();
+            let mut row = code_summary("s-1", "Kestrel Bank", "705218", 90_000, true);
+            row.facts.preview = format!("Use verification code 705218 to sign in.{says}");
+            row.signin = None;
+            feed_signins(&mut mail, vec![row]);
+            assert_eq!(mail.signins()[0].sign.stated, stated);
+            let mut now = mail.clock().now_ms;
+            let words = |mail: &Mail, at: i64| mail.signins().first().filter(|f| at < f.sign.ends).map(|f| when_words(&f.sign, f.date_ms, at));
+            let mut due = mail.signin_tick(now);
+            let mut steps = 0;
+            while let Some(at) = due {
+                let shown = words(&mail, now).expect("one is offered");
+                assert!(at > now && at <= now + 60_000, "{at} after {now}");
+                for t in [now + 1, at - 1] {
+                    assert_eq!(words(&mail, t.max(now)).as_ref(), Some(&shown), "{stated}: until it's drawn again");
+                }
+                let before = mail.sight();
+                due = mail.signin_tick(at);
+                assert!(mail.sight() != before, "{stated}: drawn, after {shown:?}");
+                assert_ne!(words(&mail, at), Some(shown));
+                now = at;
+                steps += 1;
+            }
+            assert!(steps > 5, "{stated}: {steps}");
+            assert!(mail.signins().is_empty(), "and it goes when it ends");
+            let before = mail.sight();
+            assert_eq!(mail.signin_tick(now + 60_000), None);
+            assert!(mail.sight() == before, "with none there is nothing to draw");
+        }
     }
 
     #[test]
@@ -758,13 +865,19 @@ mod tests {
         }
 
         // 2. Visible when `Sign-ins` tab is NOT visible:
-        //    a) Inside an open email reader in Zen mode
+        //    a) Never over an open mail, but for one that has just arrived.
         let _ = mail.step(Event::SetTab(HOME_NEEDS_YOU), 0.3);
         let _ = mail.step(Event::Activate(crate::mail::Item::Thread(s1.key.clone())), 0.4);
         assert!(mail.open_key().is_some());
-        assert!(toast_visible(&mail), "toast must show inside an open email reader in Zen mode");
+        assert!(!toast_visible(&mail), "the reminder must not lie over the mail being read");
+        let now = Instant::now();
+        mail.trigger_signin_arrival_at(s1.key.clone(), now);
+        assert!(toast_visible_at(&mail, now), "one that has just arrived shows there");
+        let later = now + std::time::Duration::from_secs(9);
+        assert!(mail.clear_expired_signin_arrival(later));
+        assert!(!toast_visible_at(&mail, later), "and goes once it has been seen");
         let _ = mail.step(Event::Back, 0.45);
-        assert!(!toast_visible(&mail), "closing Zen reader back to Inbox list hides toast again");
+        assert!(!toast_visible(&mail), "nor beside the tab that counts them");
 
         //    b) In Search
         let _ = mail.step(Event::FindWith("invoice".to_owned()), 0.5);
@@ -773,7 +886,13 @@ mod tests {
 
         //    c) In Settings
         let _ = mail.step(Event::OpenSettings, 0.6);
-        assert!(toast_visible(&mail), "toast must show in Settings");
+        assert!(!toast_visible(&mail), "the reminder must not stand over the Settings sheet");
+        let now = Instant::now();
+        mail.trigger_signin_arrival_at(s1.key.clone(), now);
+        assert!(toast_visible_at(&mail, now), "a sign-in that has just arrived still shows there");
+        let later = now + std::time::Duration::from_secs(9);
+        assert!(mail.clear_expired_signin_arrival(later));
+        assert!(!toast_visible_at(&mail, later), "and goes once it has been seen");
         let _ = mail.step(Event::CloseOverlay, 0.65);
 
         //    d) In non-Inbox sidebar places (`Receipts & Records`, `Newsletters`, `Starred`, `All mail`)
@@ -806,7 +925,7 @@ mod tests {
             let region = (0.0, 900.0);
             let mut layer = Vec::new();
             layer.extend(notice::notice::<ToastHost>(&k, &s.mail, None, region, false));
-            let lift = notice::HEIGHT + 8.0;
+            let lift = notice::height_for(&s.mail, region) + 8.0;
             layer.extend(toast_for::<ToastHost>(&s.mail, &k, region, lift));
             rune_kit::root(col().w(900.0).h(600.0), layer)
         }
@@ -1036,6 +1155,39 @@ mod tests {
     }
 
     #[test]
+    fn the_toast_moves_only_for_a_bar_it_would_meet() {
+        let foot = 740.0;
+        // Under a short conversation's bar there's room: it rests where it does everywhere.
+        assert_eq!(over_bar(foot, 600.0, 46.0), 0.0);
+        // One that ends 4 points over it (a conversation at rest a little short of its end).
+        assert_eq!(over_bar(foot, foot - notice::HEIGHT - 4.0 - 46.0, 46.0), 0.0);
+        // The bar at the pane's foot, on one line and on two: over it, clear by the same air.
+        for h in [46.0, 82.0] {
+            let y = 748.0 - h;
+            assert_eq!(foot - over_bar(foot, y, h), y - CLEAR);
+        }
+    }
+
+    #[test]
+    fn the_resting_pill_stays_off_a_message_being_written() {
+        let mut mail = test_mail();
+        feed_signins(&mut mail, vec![code_summary("s-1", "GitHub", "482910", 60_000, true), code_summary("s-2", "Kestrel Bank", "705218", 90_000, true)]);
+        let _ = mail.step(
+            Event::SetScope(inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new("@bucket:records".to_owned()))),
+            0.5,
+        );
+        assert!(toast_visible(&mail), "over a list the reminder shows");
+
+        // Its buttons stand where the pill does (it covered Send).
+        let _ = mail.step(Event::Compose(crate::compose::Mode::New), 1.0);
+        assert!(writing(&mail) && !toast_visible(&mail));
+        // One that just came still shows.
+        let t0 = Instant::now();
+        mail.trigger_signin_arrival_at(inbox_api::Key::new("acct", "s-1"), t0);
+        assert!(matches!(toast_mode_at(&mail, t0), Some(ToastMode::Arrival { .. })));
+    }
+
+    #[test]
     fn phase2_resting_summary_for_many_and_specific_for_single_and_navigation() {
         let mut mail = test_mail();
         let s1 = code_summary("s-1", "Kestrel Bank", "705218", 90_000, true);
@@ -1053,7 +1205,7 @@ mod tests {
         rt.frame(1.0);
         let els = rt.elements();
         // Clean "3 sign-ins" summary with View cue, ZERO single-sender mashup or vague Open button!
-        assert_eq!(els.iter().find(|e| e.key.as_deref() == Some("signin-toast-count")).and_then(|e| e.text.as_deref()), Some("3 sign-ins"));
+        assert_eq!(els.iter().find(|e| e.key.as_deref() == Some("signin-toast-count")).and_then(|e| e.text.as_deref()), Some("3 sign-in emails"));
         assert!(els.iter().any(|e| e.key.as_deref() == Some("signin-toast-view")), "summary pill must show View chevron cue");
         assert!(els.iter().all(|e| e.key.as_deref() != Some("signin-toast-service")), "summary pill must NOT show a single sender name");
         assert!(els.iter().all(|e| e.key.as_deref() != Some("signin-toast-copy")), "summary pill must NOT show single Copy button");

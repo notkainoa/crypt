@@ -50,6 +50,12 @@ impl Mail {
     pub(super) fn mute_step(&mut self, on: bool, now: f64, fx: &mut Effects) {
         let Some(Item::Thread(key)) = self.cursor() else { return };
         let subject = self.summary(&key).map(|s| s.facts.subject.clone());
+        let inbox = self.inbox_box(&key.account);
+        let in_inbox = inbox.is_some_and(|b| self.summary(&key).is_some_and(|s| s.mailboxes.contains(&b)));
+        let goes = on && in_inbox && self.rights(&key).archive;
+        if goes && self.waits_for_a_look(&key, now, fx) {
+            return;
+        }
         if on {
             self.quiet.muted.insert(0, Muted { a: key.account.clone(), conversation: key.id.clone(), at_ms: 0 });
         } else {
@@ -57,9 +63,7 @@ impl Mail {
         }
         self.revs.reader += 1;
         let quiet = QuietAct::Mute { key: key.clone(), on };
-        let inbox = self.inbox_box(&key.account);
-        let in_inbox = inbox.is_some_and(|b| self.summary(&key).is_some_and(|s| s.mailboxes.contains(&b)));
-        if on && in_inbox && self.rights(&key).archive {
+        if goes {
             self.remove_thread(key.clone(), Edit::Archive, now, fx);
             self.say_instead(crate::words::MUTED, &quiet);
         } else {
@@ -74,9 +78,13 @@ impl Mail {
         let Some(Item::Thread(key)) = self.cursor() else { return };
         let Some((name, address)) = self.block_target(&key) else { return };
         let subject = self.summary(&key).map(|s| s.facts.subject.clone());
+        let goes = on && self.rights(&key).trash;
+        if goes && self.waits_for_a_look(&key, now, fx) {
+            return;
+        }
         let quiet = QuietAct::Block { address: address.clone(), name: name.clone(), on, from: Some(key.clone()) };
         self.note_blocked(&address, &name, on);
-        if on && self.rights(&key).trash {
+        if goes {
             self.remove_thread(key.clone(), Edit::Trash, now, fx);
             self.say_instead(&crate::words::blocked(&name), &quiet);
         } else {
