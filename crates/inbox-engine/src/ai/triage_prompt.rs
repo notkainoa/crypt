@@ -65,6 +65,9 @@ pub struct TriageItemOutcome {
     pub is_machine: bool,
     pub record: TriageRecord,
     pub defer_transient: bool,
+    /// The provider doesn't have the model, or refuses a setting: only the rules' answer is here, and
+    /// another model or address may well give one.
+    pub refused: bool,
 }
 
 /// Reserved speaker display names that external senders cannot impersonate in prompts.
@@ -757,14 +760,14 @@ fn run_recursive<'a>(
             Err(ProviderError::ModelGone(provider)) => {
                 crate::log::note("AI model not found", format!("{provider} {}", target.model));
                 for item in slice {
-                    outcomes.push(fallback_outcome(item, false));
+                    outcomes.push(TriageItemOutcome { refused: true, ..fallback_outcome(item, false) });
                 }
                 return;
             }
             Err(e) if e.refuses_a_setting() => {
                 crate::log::note("AI provider refuses a setting", e);
                 for item in slice {
-                    outcomes.push(fallback_outcome(item, false));
+                    outcomes.push(TriageItemOutcome { refused: true, ..fallback_outcome(item, false) });
                 }
                 return;
             }
@@ -897,6 +900,7 @@ fn run_recursive<'a>(
                 is_machine: !item.snapshot.is_human,
                 record,
                 defer_transient: false,
+                refused: false,
             });
         }
     })
@@ -916,6 +920,7 @@ fn fallback_outcome(item: &TriageBatchItem, defer_transient: bool) -> TriageItem
         is_machine: !item.snapshot.is_human,
         record: rec,
         defer_transient,
+        refused: false,
     }
 }
 

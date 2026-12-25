@@ -1,6 +1,7 @@
 //! Mail that one provider refused goes to the next: a conversation that is given up on after
-//! three failed tries is given up on for that provider, model, address and key alone. Through the
-//! engine's own commands, with made-up providers and one made-up mail.
+//! three failed tries is given up on for that provider, model, address and key alone, what was refused
+//! for good is due again, and what the old one still says doesn't count. Through the engine's own
+//! commands, with made-up providers and one made-up mail.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -21,6 +22,14 @@ const REFUSED: (&str, &str) = (
     "400 Bad Request",
     r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}"#,
 );
+/// What OpenAI says of a model it doesn't have.
+const GONE: (&str, &str) = (
+    "404 Not Found",
+    r#"{"error":{"message":"The model `model-one` does not exist or you do not have access to it.","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#,
+);
+const WRONG_KEY: (&str, &str) = ("401 Unauthorized", r#"{"error":{"message":"Incorrect API key provided."}}"#);
+/// Too busy for the next five minutes.
+const BUSY_FOR_LONG: (&str, &str) = ("429 Too Many Requests\r\nRetry-After: 300", r#"{"error":{"message":"Slow down"}}"#);
 const SORTED: &str = r#"{"model":"made-up","choices":[{"message":{"content":"{\"results\":[{\"id\":\"1\",\"job\":\"ask\",\"alt_job\":null,\"sure\":true,\"confidence\":0.92,\"waiting\":false,\"injection\":false,\"why\":\"Asks for a review\",\"short\":\"Review the checklist\",\"facts\":{},\"open_questions\":[],\"settled\":[],\"action\":null}]}"}}],"usage":{"prompt_tokens":50,"completion_tokens":20}}"#;
 
 /// A provider that sorts a request with `works` somewhere in it, and turns every other one away.
@@ -31,7 +40,11 @@ struct Provider {
 }
 
 impl Provider {
-    fn start(works: &'static str, (status, body): (&'static str, &'static str)) -> Provider {
+    fn start(works: &'static str, refusal: (&'static str, &'static str)) -> Provider {
+        Provider::slow(works, refusal, Duration::ZERO)
+    }
+    /// The same, taking so long over each answer.
+    fn slow(works: &'static str, (status, body): (&'static str, &'static str), takes: Duration) -> Provider {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
         let address = format!("http://{}", listener.local_addr().expect("an address"));
         let (sorted, turned_away) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -57,6 +70,7 @@ impl Provider {
                 if text.contains("/chat/completions") {
                     if good { &yes } else { &no }.fetch_add(1, Ordering::SeqCst);
                 }
+                std::thread::sleep(takes);
                 let (status, body) = if good { ("200 OK", SORTED) } else { (status, body) };
                 let _sent = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
@@ -267,4 +281,106 @@ fn a_refused_setting_leaves_the_mail_for_the_next_provider() {
     app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
     app.settled();
     assert_eq!((provider.turned_away(), provider.sorted()), (1, 1));
+}
+
+fn model(name: &str) -> AiConfigPatch {
+    AiConfigPatch { triage_model: Some(name.to_owned()), ..AiConfigPatch::default() }
+}
+fn address(provider: &Provider) -> AiConfigPatch {
+    AiConfigPatch { custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() }
+}
+
+/// A model that is missing, or a setting that is refused: the rules' answer at once, and the mail goes to
+/// the next model or address by itself.
+#[test]
+fn another_model_or_address_gets_the_mail_that_was_refused_for_good() {
+    for (at, refusal) in [GONE, REFUSED].into_iter().enumerate() {
+        let provider = Provider::start("model-two", refusal);
+        let mut app = App::start(&format!("next-model-{at}"), &provider.address);
+        app.settled();
+        assert_eq!((provider.turned_away(), provider.sorted()), (1, 0), "{refusal:?}");
+        app.set(model("model-two"));
+        app.settled();
+        assert_eq!((provider.turned_away(), provider.sorted()), (1, 1), "{refusal:?}");
+        // It has a model's answer now: the next change asks nothing.
+        app.set(model("model-two-b"));
+        app.settled();
+        assert_eq!((provider.turned_away(), provider.sorted()), (1, 1), "{refusal:?}");
+
+        let (first, second) = (Provider::start("nothing works here", refusal), Provider::start("", refusal));
+        let mut app = App::start(&format!("next-address-{at}"), &first.address);
+        app.settled();
+        app.set(address(&second));
+        app.settled();
+        assert_eq!((first.turned_away(), second.sorted()), (1, 1), "{refusal:?}");
+    }
+}
+
+/// Only what was refused is due again: mail given up on for other reasons stays as the rules sorted it.
+#[test]
+fn another_model_is_not_sent_what_was_sorted_for_another_reason() {
+    let provider = Provider::start("model-two", BUSY);
+    let mut app = App::start("only-refused", &provider.address);
+    app.settled();
+    assert_eq!(provider.turned_away(), 3);
+    app.set(model("model-two"));
+    app.settled();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((provider.turned_away(), provider.sorted()), (3, 0));
+}
+
+/// With Auto-triage off, a change sends nothing by itself.
+#[test]
+fn with_auto_triage_off_another_model_is_sent_nothing() {
+    let provider = Provider::start("model-two", GONE);
+    let mut app = App::start("refused-off", &provider.address);
+    app.settled();
+    app.set(AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() });
+    app.set(model("model-two"));
+    app.settled();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((provider.turned_away(), provider.sorted()), (1, 0));
+    app.set(AiConfigPatch { auto_triage: Some(true), ..AiConfigPatch::default() });
+    app.settled();
+    assert_eq!((provider.turned_away(), provider.sorted()), (1, 1));
+}
+
+/// The old provider's answer comes after the switch: its refusal, its wait and its word on the key say
+/// nothing about the new one, which gets the mail at once.
+#[test]
+fn what_the_old_provider_says_after_the_switch_does_not_count() {
+    const TAKES: Duration = Duration::from_secs(2);
+    let asked = |app: &mut App, provider: &Provider| {
+        let began = Instant::now();
+        while provider.turned_away() + provider.sorted() == 0 {
+            assert!(began.elapsed() < Duration::from_secs(30), "never asked");
+            app.ask(Command::TriageStatus);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for (at, refusal) in [GONE, REFUSED, BUSY_FOR_LONG, WRONG_KEY].into_iter().enumerate() {
+        let (first, second) = (Provider::slow("nothing works here", refusal, TAKES), Provider::start("", refusal));
+        let mut app = App::start(&format!("late-{at}"), &first.address);
+        asked(&mut app, &first);
+        app.set(address(&second));
+        let took = app.settled();
+        assert_eq!((first.turned_away(), second.sorted()), (1, 1), "{refusal:?}");
+        assert!(took < Duration::from_secs(10), "{refusal:?}: {took:?}");
+    }
+    // The new key works, whatever is said of the old one.
+    let provider = Provider::slow("sk-two", WRONG_KEY, TAKES);
+    let mut app = App::start("late-key", &provider.address);
+    asked(&mut app, &provider);
+    app.key("sk-two");
+    app.settled();
+    assert_eq!((provider.turned_away(), provider.sorted()), (1, 1));
+
+    // An answer that sorts the mail is kept: it isn't paid for twice.
+    let (first, second) = (Provider::slow("", GONE, TAKES), Provider::start("", GONE));
+    let mut app = App::start("late-answer", &first.address);
+    asked(&mut app, &first);
+    app.set(address(&second));
+    app.settled();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((first.sorted(), second.sorted()), (1, 0));
 }

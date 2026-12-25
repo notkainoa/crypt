@@ -53,6 +53,11 @@ pub(super) struct TriageRunner {
     /// Failed tries for each conversation, and until when it's given up on. They say something about
     /// the provider, model, address and key that were asked: another of these starts from none.
     pub(super) failures: BTreeMap<(String, String), (u32, i64)>,
+    /// What the rules sorted only because the provider doesn't have the model or refuses a setting:
+    /// due again once another model or address is chosen.
+    refused: BTreeSet<(String, String)>,
+    /// The last batch that was sent before the provider, model, address or key changed.
+    asked_before: u64,
 }
 
 impl TriageRunner {
@@ -166,8 +171,10 @@ impl Worker {
         // Turned on, or on with another provider: mail sorted on this device until now is due.
         let auto_triage_starts =
             preview.auto_triage && (!current.auto_triage || preview.provider != current.provider);
+        // (Another thinking level is another setting, which the provider may take.)
         let asks_another = preview.provider != current.provider
             || preview.triage_model != current.triage_model
+            || preview.triage_reasoning != current.triage_reasoning
             || preview.custom_base_url != current.custom_base_url;
 
         self.store.patch_ai_config(&patch, submission::now())?;
@@ -178,7 +185,7 @@ impl Worker {
         self.triage.auth_paused = None;
         self.triage.backoff_until = None;
         if asks_another {
-            self.triage.failures.clear();
+            self.aplos_asks_another(preview.auto_triage);
         }
         if auto_triage_starts {
             self.aplos_revisit_local();
@@ -187,6 +194,27 @@ impl Worker {
         self.triage_kick();
         self.emit_triage_progress(true, None);
         Ok(Answer::AiConfig(self.aplos_config_view()?))
+    }
+
+    /// Sorting asks another provider, model or address from now on, or with another key. Failed tries
+    /// don't count for it, nor does what the one before still answers. With Auto-triage on, the mail
+    /// that one refused for good is due again; nothing else is.
+    fn aplos_asks_another(&mut self, auto_triage: bool) {
+        self.triage.failures.clear();
+        self.triage.asked_before = self.triage.batch_epoch;
+        let refused = std::mem::take(&mut self.triage.refused);
+        if !auto_triage {
+            return;
+        }
+        // Not what the person has filed since, or another device's model has sorted.
+        let by_the_rules = |r: &TriageRecord| r.model.is_none() && !r.prompt_injection_suspected && matches!(r.decided_by, DecidedBy::Facts | DecidedBy::Heuristic | DecidedBy::KindMemory);
+        let due: Vec<(String, String)> = refused.into_iter().filter(|(a, c)| self.store.triage_record(a, c).ok().flatten().is_some_and(|(r, _)| by_the_rules(&r))).collect();
+        if due.is_empty() {
+            return;
+        }
+        let now = submission::now();
+        crate::log::ok_or_note("mark refused triage stale", self.store.mark_triage_stale(&due, now));
+        crate::log::ok_or_note("enqueue refused triage", self.store.enqueue_triage(&due, 2, "refused", now));
     }
 
     /// Store `key` in OS Keychain under `AI_SERVICE` with a deterministic 36-char lowercase UUIDv4
@@ -215,7 +243,7 @@ impl Worker {
         }
         self.triage.backoff_until = None;
         if cfg.provider == provider {
-            self.triage.failures.clear();
+            self.aplos_asks_another(cfg.auto_triage);
         }
         if cfg.auto_triage && cfg.provider == provider {
             self.aplos_revisit_local();
@@ -241,7 +269,7 @@ impl Worker {
         }
         // (A key from the environment may take its place.)
         if cfg.provider == provider {
-            self.triage.failures.clear();
+            self.aplos_asks_another(cfg.auto_triage);
         }
         Ok(Answer::AiConfig(self.aplos_config_view()?))
     }
@@ -1574,7 +1602,7 @@ impl Worker {
     /// Settle a finished off-actor LLM triage batch back on the single writer actor.
     pub(super) fn aplos_triage_settle(
         &mut self,
-        _epoch: u64,
+        epoch: u64,
         provider: AiProviderId,
         lane: &'static str,
         reserved_tokens: u64,
@@ -1612,13 +1640,18 @@ impl Worker {
             ),
         );
 
+        // Another provider, model, address or key was chosen meanwhile. A model's answer still counts
+        // (it's paid for), but a failure or a refusal says nothing about the one asked now.
+        let old = epoch <= self.triage.asked_before;
+        let auto_triage = self.store.ai_config().is_ok_and(|cfg| cfg.auto_triage);
+
         let mut pause_reason: Option<&'static str> = None;
-        if let Some(err) = &result.auth_error {
+        if let Some(err) = result.auth_error.as_ref().filter(|_| !old) {
             crate::log::note("AI triage auth paused", err);
             self.triage.auth_paused = Some(provider);
             pause_reason = Some("auth");
         }
-        if let Some(wait_ms) = result.rate_limited_ms {
+        if let Some(wait_ms) = result.rate_limited_ms.filter(|_| !old) {
             let clamped = wait_ms.clamp(2_000, 300_000) as u64;
             self.triage.backoff_until = Some(Instant::now() + Duration::from_millis(clamped));
         }
@@ -1630,6 +1663,16 @@ impl Worker {
         for item in result.items {
             let pair = (item.account.clone(), item.conversation.clone());
             self.triage.processing.remove(&pair);
+
+            if old && item.record.model.is_none() && !item.record.prompt_injection_suspected {
+                // It's in the queue still, and due.
+                continue;
+            }
+            if item.refused && auto_triage {
+                self.triage.refused.insert(pair.clone());
+            } else {
+                self.triage.refused.remove(&pair);
+            }
 
             if item.defer_transient {
                 let failed = self.triage.count_failure(&pair, now);
@@ -1723,7 +1766,7 @@ impl Worker {
     /// Recover cleanly when an off-actor triage batch panicked, timed out, or was cancelled.
     pub(super) fn aplos_triage_aborted(
         &mut self,
-        _epoch: u64,
+        epoch: u64,
         provider: AiProviderId,
         lane: &'static str,
         reserved_tokens: u64,
@@ -1755,9 +1798,13 @@ impl Worker {
             );
         }
         crate::log::note("AI triage batch aborted", reason);
-        self.triage.count_aborted(&pairs, reason, now);
+        // Asked before another provider, model, address or key was chosen: the mail is due for that one.
+        let old = epoch <= self.triage.asked_before;
+        if !old {
+            self.triage.count_aborted(&pairs, reason, now);
+        }
 
-        if reason == "timeout" || reason == "aborted" {
+        if !old && (reason == "timeout" || reason == "aborted") {
             let defer_ms = if reason == "timeout" { 30_000 } else { 15_000 };
             for (a, c) in &pairs {
                 crate::log::ok_or_note(
@@ -1828,6 +1875,7 @@ impl Worker {
         now: i64,
         updated_keys: &mut Vec<Key>,
     ) {
+        self.triage.refused.remove(&(snap.account.clone(), snap.conversation.clone()));
         self.maybe_hold_visible(&snap.account, &snap.conversation, rec, now);
         match self
             .store
