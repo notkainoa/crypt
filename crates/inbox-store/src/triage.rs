@@ -330,6 +330,19 @@ const LIVE_CONVS_SLOT_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox) AS 
       AND s.a NOT IN (SELECT value FROM json_each(?1))
 )";
 
+/// `LIVE_CONVS_SLOT_CTE` from the older of the two cutoffs (`?2`, `?3`) on, so `slot_date` skips the
+/// mail before both. Only for questions that take nothing older than either: `triage_scope_counts`
+/// also counts 90 days and everything.
+const LIVE_CONVS_SINCE_SLOT_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox) AS (
+    SELECT s.a, s.id, s.date,
+           EXISTS(SELECT 1 FROM scope_slot i WHERE i.scope = '@inboxes' AND i.a = s.a AND i.id = s.id)
+    FROM scope_slot s
+    WHERE s.scope = '@live'
+      AND s.date >= min(?2,?3)
+      AND s.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+      AND s.a NOT IN (SELECT value FROM json_each(?1))
+)";
+
 const LIVE_CONVS_FALLBACK_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox) AS (
     SELECT c.a, c.id, c.last_ms,
            EXISTS(
@@ -1118,6 +1131,15 @@ impl Store {
         }
     }
 
+    /// `live_convs_cte` for a question whose cutoffs are `?2` and `?3`.
+    fn live_convs_since_cte(&self) -> Result<&'static str> {
+        if self.has_table("scope_slot")? {
+            Ok(LIVE_CONVS_SINCE_SLOT_CTE)
+        } else {
+            Ok(LIVE_CONVS_FALLBACK_CTE)
+        }
+    }
+
     /// Live conversation counts (total and untriaged) across all four catch-up scopes,
     /// excluding disabled accounts. Guaranteed monotonic:
     /// `active_14d <= last_30d <= last_90d <= everything`.
@@ -1189,29 +1211,13 @@ impl Store {
         })
     }
 
-    /// Triage coverage for a specific catch-up scope, excluding `disabled_accounts`.
-    pub fn triage_coverage_for(
-        &self,
-        disabled_accounts: &BTreeSet<String>,
-        scope: TriageCatchupScope,
-        now_ms: i64,
-    ) -> Result<TriageCoverage> {
-        let cte = self.live_convs_cte()?;
-        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
-        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
-        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
-        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+    fn triage_coverage_sql(&self) -> Result<String> {
+        let cte = self.live_convs_since_cte()?;
         let scope_where = "((?4 = 1 AND lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2)";
         if !self.has_table("thread_triage")? {
-            let sql = format!("{cte} SELECT count(*) FROM live_convs lc WHERE {scope_where}");
-            let total: i64 = self
-                .db
-                .prepare_cached(&sql)?
-                .query_row(params![disabled_json, scope_cutoff, active_cutoff, include_active], |r| r.get(0))?;
-            let total = total.max(0) as u64;
-            return Ok(TriageCoverage { total, triaged: 0, untriaged: total, failed: 0, pending: 0 });
+            return Ok(format!("{cte} SELECT count(*) FROM live_convs lc WHERE {scope_where}"));
         }
-        let sql = format!(
+        Ok(format!(
             "{cte}
              SELECT
                count(*),
@@ -1220,7 +1226,29 @@ impl Store {
              FROM live_convs lc
              LEFT JOIN thread_triage t ON (t.a, t.conversation) = (lc.a, lc.id)
              WHERE {scope_where}"
-        );
+        ))
+    }
+
+    /// Triage coverage for a specific catch-up scope, excluding `disabled_accounts`.
+    pub fn triage_coverage_for(
+        &self,
+        disabled_accounts: &BTreeSet<String>,
+        scope: TriageCatchupScope,
+        now_ms: i64,
+    ) -> Result<TriageCoverage> {
+        let sql = self.triage_coverage_sql()?;
+        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
+        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
+        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+        if !self.has_table("thread_triage")? {
+            let total: i64 = self
+                .db
+                .prepare_cached(&sql)?
+                .query_row(params![disabled_json, scope_cutoff, active_cutoff, include_active], |r| r.get(0))?;
+            let total = total.max(0) as u64;
+            return Ok(TriageCoverage { total, triaged: 0, untriaged: total, failed: 0, pending: 0 });
+        }
         let (total, triaged, failed): (i64, i64, i64) = self
             .db
             .prepare_cached(&sql)?
@@ -1241,26 +1269,10 @@ impl Store {
         Ok(TriageCoverage { total, triaged, untriaged: total.saturating_sub(triaged), failed, pending })
     }
 
-    /// Scoped conversations eligible for a triage run, newest first, excluding `disabled_accounts`.
-    pub fn inbox_triage_targets_scoped(
-        &self,
-        mode: TriageRunMode,
-        scope: TriageCatchupScope,
-        disabled_accounts: &BTreeSet<String>,
-        now_ms: i64,
-        limit: Option<usize>,
-    ) -> Result<Vec<(String, String)>> {
-        if limit == Some(0) {
-            return Ok(vec![]);
-        }
-        let cte = self.live_convs_cte()?;
-        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
-        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
-        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
-        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
-        let limit_sql = limit.map_or(-1_i64, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    fn inbox_triage_targets_sql(&self, mode: TriageRunMode) -> Result<String> {
+        let cte = self.live_convs_since_cte()?;
         let scope_where = "((?4 = 1 AND lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2)";
-        let sql = match mode {
+        Ok(match mode {
             TriageRunMode::RetriageAll => format!(
                 "{cte}
                  SELECT lc.a, lc.id
@@ -1287,7 +1299,27 @@ impl Store {
                  ORDER BY lc.sort_ms DESC, lc.a, lc.id
                  LIMIT ?5"
             ),
-        };
+        })
+    }
+
+    /// Scoped conversations eligible for a triage run, newest first, excluding `disabled_accounts`.
+    pub fn inbox_triage_targets_scoped(
+        &self,
+        mode: TriageRunMode,
+        scope: TriageCatchupScope,
+        disabled_accounts: &BTreeSet<String>,
+        now_ms: i64,
+        limit: Option<usize>,
+    ) -> Result<Vec<(String, String)>> {
+        if limit == Some(0) {
+            return Ok(vec![]);
+        }
+        let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+        let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
+        let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
+        let include_active = i64::from(matches!(scope, TriageCatchupScope::ActiveAnd14Days));
+        let limit_sql = limit.map_or(-1_i64, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let sql = self.inbox_triage_targets_sql(mode)?;
         let mut st = self.db.prepare_cached(&sql)?;
         Ok(st
             .query_map(params![disabled_json, scope_cutoff, active_cutoff, include_active, limit_sql], |r| {
@@ -2375,5 +2407,79 @@ mod tests {
         let limited = st.inbox_triage_targets(TriageRunMode::RetriageAll, Some(2)).unwrap();
         assert_eq!(limited.len(), 2);
         assert!(st.inbox_triage_targets(TriageRunMode::RetriageAll, Some(0)).unwrap().is_empty());
+    }
+
+    /// `messages` made-up messages in 5/8 as many conversations, spread evenly over five years: a
+    /// mailbox of mostly old mail, a quarter of it in the inbox and all but one in eleven sorted.
+    fn settled(st: &Store, messages: i64, t: i64) {
+        let all = "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<?1)";
+        let run = |sql: &str, p: &[&dyn rusqlite::ToSql]| st.db.execute(&format!("{all} {sql}"), p).unwrap();
+        let convs = messages * 5 / 8;
+        let step = 5 * 365 * DAY_MS / convs;
+        run("INSERT INTO conversations(a,id,title,last_ms,category,team) SELECT 'acct1','c'||i,'Subject',?2-i*?3,'People',0 FROM n WHERE true", &[&convs, &t, &step]);
+        run("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) SELECT 'acct1','e'||i,'c'||(i%?4),'Ann','ann@example.com',?2-(i%?4)*?3,'Hello',0,0 FROM n WHERE true", &[&messages, &t, &step, &convs]);
+        run("INSERT INTO memberships(a,entry,box) SELECT 'acct1','e'||i,'acct1:all' FROM n WHERE true", &[&messages]);
+        run("INSERT INTO memberships(a,entry,box) SELECT 'acct1','e'||i,'acct1:inbox' FROM n WHERE (i%?2)%4=0", &[&messages, &convs]);
+        run("INSERT INTO thread_triage(a,conversation,rev,content_hash,job,bucket,treatment,state,decided_by,updated_ms) SELECT 'acct1','c'||i,i+1,'h','update','home','row',CASE WHEN i%11=10 THEN 'stale' ELSE 'ready' END,'facts',?2 FROM n WHERE true", &[&convs, &t]);
+    }
+
+    /// A statement's answer, the steps SQLite took for it, and its plan.
+    fn ask(st: &Store, sql: &str, p: &[&dyn rusqlite::ToSql]) -> (Vec<Vec<rusqlite::types::Value>>, i32, String) {
+        let mut q = st.db.prepare(sql).unwrap();
+        let n = q.column_count();
+        let rows = q.query_map(p, |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect()).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let steps = q.get_status(rusqlite::StatementStatus::VmStep);
+        let plan: Vec<String> = st.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map(p, |r| r.get(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        (rows, steps, plan.join("\n"))
+    }
+
+    /// The search and the count over a settled mailbox, with the date floor and without it (as
+    /// before): the same answers. Steps for the default scope: [search before, after, count before, after].
+    fn floor_steps(name: &str, messages: i64) -> [i32; 4] {
+        let (_d, mut st) = store(name);
+        let t = now();
+        settled(&st, messages, t);
+        st.refresh_projection().unwrap();
+        let floor = "\n      AND s.date >= min(?2,?3)";
+        assert_eq!(LIVE_CONVS_SINCE_SLOT_CTE.replace(floor, ""), LIVE_CONVS_SLOT_CTE, "the floor is the only difference");
+        let active = t - ACTIVE_INBOX_DAYS * DAY_MS;
+        let mut out = [0; 4];
+        for scope in TriageCatchupScope::ALL {
+            let cutoff = scope.days().map_or(i64::MIN, |d| t - d * DAY_MS);
+            let inbox = i64::from(scope == TriageCatchupScope::ActiveAnd14Days);
+            let with_limit: &[&dyn rusqlite::ToSql] = &[&"[]", &cutoff, &active, &inbox, &200];
+            for (at, sql, p) in [
+                (0, st.inbox_triage_targets_sql(TriageRunMode::CatchUp).unwrap(), with_limit),
+                (4, st.inbox_triage_targets_sql(TriageRunMode::RetriageAll).unwrap(), with_limit),
+                (2, st.triage_coverage_sql().unwrap(), &with_limit[..4]),
+            ] {
+                let (rows, steps, plan) = ask(&st, &sql, p);
+                let (rows_before, steps_before, plan_before) = ask(&st, &sql.replace(floor, ""), p);
+                assert_eq!(rows, rows_before, "{scope:?}");
+                assert!(!rows.is_empty());
+                assert!(plan.contains("date>?"), "from the floor on, not all mail: {plan}");
+                assert!(!plan_before.contains("date>?"), "{plan_before}");
+                if scope == TriageCatchupScope::default() && at < 4 {
+                    out[at] = steps_before;
+                    out[at + 1] = steps;
+                }
+            }
+        }
+        println!("{messages} messages, default scope: search {} -> {} steps, count {} -> {}", out[0], out[1], out[2], out[3]);
+        out
+    }
+
+    #[test]
+    fn a_settled_mailbox_is_searched_and_counted_from_the_floor_on() {
+        let [search_before, search, count_before, count] = floor_steps("floor", 4_000);
+        // A sixtieth of the conversations is inside the 30 days.
+        assert!(search * 20 < search_before, "{search_before} -> {search}");
+        assert!(count * 20 < count_before, "{count_before} -> {count}");
+    }
+
+    #[test]
+    #[ignore = "100,000 messages, for the numbers: run with --ignored --nocapture"]
+    fn a_large_settled_mailbox_is_searched_and_counted_from_the_floor_on() {
+        floor_steps("floor-large", 100_000);
     }
 }

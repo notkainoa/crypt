@@ -1661,6 +1661,178 @@ fn pass3_scoped_counts_coverage_targets_and_disabled_accounts() {
     assert!(targets_all.iter().all(|(a, _)| a == "acct1"));
 }
 
+/// A conversation the catch-up scopes may take, read straight from the mailbox's rows.
+struct LiveRow {
+    key: (String, String),
+    date: i64,
+    in_inbox: bool,
+    state: Option<String>,
+}
+
+fn live_rows(dir: &TempProfile) -> Vec<LiveRow> {
+    let conn = Connection::open_with_flags(dir.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open ro conn");
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.a, s.id, s.date, \
+             EXISTS(SELECT 1 FROM scope_slot i WHERE (i.scope, i.a, i.id) = ('@inboxes', s.a, s.id)), \
+             (SELECT t.state FROM thread_triage t WHERE (t.a, t.conversation) = (s.a, s.id)) \
+             FROM scope_slot s WHERE s.scope = '@live'",
+        )
+        .expect("prepare");
+    stmt.query_map([], |r| {
+        Ok(LiveRow {
+            key: (r.get(0)?, r.get(1)?),
+            date: r.get(2)?,
+            in_inbox: r.get(3)?,
+            state: r.get(4)?,
+        })
+    })
+    .expect("query")
+    .collect::<rusqlite::Result<_>>()
+    .expect("collect")
+}
+
+/// The scopes' own rule, over every conversation: what a run takes, what it counts, in order.
+#[test]
+fn catchup_scopes_take_the_same_conversations_as_a_look_through_all_mail() {
+    let (dir, mut st) = open_test_store("scopes-all-mail");
+    st.init_local_journal().unwrap(); // for the snoozes below
+    let day = 86_400_000_i64;
+    let t = now_ms();
+    let none = std::collections::BTreeSet::new();
+    for scope in TriageCatchupScope::ALL {
+        assert_eq!(st.triage_coverage_for(&none, scope, t).unwrap().total, 0, "an empty mailbox");
+        assert!(st.inbox_triage_targets_scoped(TriageRunMode::RetriageAll, scope, &none, t, None).unwrap().is_empty());
+    }
+
+    // The same dates in three accounts, two conversations each in the inbox and out of it: new and
+    // old mail, and a millisecond before, on and after each bound.
+    let mut ages = vec![3_600_000, 45 * day, 400 * day, 2_000 * day];
+    for days in [14, 30, 90] {
+        ages.extend([days * day - 1, days * day, days * day + 1]);
+    }
+    for account in ["acct1", "acct2", "acct3"] {
+        st.register(&s::Discovery {
+            account: account.into(),
+            name: account.into(),
+            source_kind: "synthetic".into(),
+            identity: s::Actor { name: "Owner".into(), endpoint: Some(format!("{account}@example.test")) },
+            mark_hue: 0.2,
+            filing: s::Filing::Labels,
+            capabilities: vec![(s::Feature::Archive, s::Support::Native)],
+            stream: "main".into(),
+            collections: vec![
+                s::Collection { key: format!("{account}:inbox"), name: "Inbox".into(), role: s::Role::Inbox },
+                s::Collection { key: format!("{account}:all"), name: "All Mail".into(), role: s::Role::All },
+            ],
+            label_colors: vec![],
+        })
+        .unwrap();
+        let mut changes = vec![];
+        for (i, age) in ages.iter().enumerate() {
+            for (place, inbox) in [("in", true), ("in2", true), ("arch", false), ("arch2", false)] {
+                let conv = format!("c{i}-{place}");
+                let mut collections = vec![format!("{account}:all")];
+                if inbox {
+                    collections.push(format!("{account}:inbox"));
+                }
+                changes.push(s::Change::Conversation(s::Conversation {
+                    key: conv.clone(),
+                    title: "Subject".into(),
+                    last_ms: t - age,
+                    category: "People".into(),
+                    team: false,
+                }));
+                changes.push(s::Change::Entry(s::Entry {
+                    size_estimate: None,
+                    key: format!("{conv}-m"),
+                    conversation: conv,
+                    author: s::Actor { name: "Ann".into(), endpoint: Some("ann@example.com".into()) },
+                    to: vec![],
+                    cc: vec![],
+                    date_ms: t - age,
+                    preview: "Hello".into(),
+                    unread: true,
+                    starred: false,
+                    collections,
+                    parts: vec![],
+                    quoted: None,
+                    invite: None,
+                }));
+            }
+        }
+        st.ingest(account, "main", s::ChangePage { changes, end: s::PageEnd::Complete("1".into()) }).unwrap();
+        // One of each pair sorted, in every state a decision can be in.
+        let states = [TriageState::Ready, TriageState::Seeded, TriageState::Stale, TriageState::Failed, TriageState::Pending];
+        for i in 0..ages.len() {
+            for (n, place) in ["in", "arch"].into_iter().enumerate() {
+                let mut rec = make_record(&format!("c{i}-{place}"), AplosJob::Update);
+                rec.account = account.into();
+                rec.state = states[(i + n) % states.len()];
+                st.put_thread_triage(&rec, None, t).unwrap();
+            }
+        }
+    }
+
+    // Mail 400 days old that was snoozed: one came back a second ago, one is still away.
+    st.local_snooze("acct1", "c2-in2", t - 1_000, t - day).unwrap().expect("snoozed");
+    st.local_snooze_return("acct1", "c2-in2", t - 1_000).unwrap().expect("returned");
+    st.local_snooze("acct1", "c2-arch2", t + day, t - day).unwrap().expect("snoozed");
+    let rows = live_rows(&dir);
+    assert_eq!(rows.len(), 3 * 4 * ages.len());
+    let back = rows.iter().find(|r| r.key == ("acct1".into(), "c2-in2".into())).unwrap();
+    assert_eq!((back.date, back.in_inbox), (t - 1_000, true), "listed at the time it returned");
+
+    let sorted = |r: &LiveRow| matches!(r.state.as_deref(), Some("ready" | "seeded"));
+    for off in [vec![], vec!["acct2"], vec!["acct1", "acct2", "acct3"]] {
+        let off: std::collections::BTreeSet<String> = off.into_iter().map(str::to_owned).collect();
+        let mut totals = vec![];
+        for scope in TriageCatchupScope::ALL {
+            let mut takes: Vec<&LiveRow> = rows
+                .iter()
+                .filter(|r| !off.contains(&r.key.0))
+                .filter(|r| {
+                    scope.days().is_none_or(|d| r.date >= t - d * day)
+                        || (scope == TriageCatchupScope::ActiveAnd14Days && r.in_inbox && r.date >= t - 30 * day)
+                })
+                .collect();
+            takes.sort_by(|x, y| y.date.cmp(&x.date).then_with(|| x.key.cmp(&y.key)));
+
+            for mode in [TriageRunMode::CatchUp, TriageRunMode::RetriageAll] {
+                let wanted: Vec<_> = takes
+                    .iter()
+                    .filter(|r| mode == TriageRunMode::RetriageAll || !sorted(r))
+                    .map(|r| r.key.clone())
+                    .collect();
+                assert_eq!(wanted.is_empty(), off.len() == 3);
+                for limit in [None, Some(7)] {
+                    let found = st.inbox_triage_targets_scoped(mode, scope, &off, t, limit).unwrap();
+                    assert_eq!(found, wanted[..limit.unwrap_or(wanted.len()).min(wanted.len())], "{scope:?} {mode:?} {limit:?}");
+                }
+            }
+
+            let done = takes.iter().filter(|r| sorted(r)).count() as u64;
+            let coverage = st.triage_coverage_for(&off, scope, t).unwrap();
+            assert_eq!((coverage.total, coverage.triaged), (takes.len() as u64, done), "{scope:?}");
+            assert_eq!(coverage.failed, takes.iter().filter(|r| r.state.as_deref() == Some("failed")).count() as u64);
+            totals.push((coverage.total, coverage.untriaged));
+        }
+        // The four counts in Settings look past both cutoffs: 90 days and everything stay whole.
+        let c = st.triage_scope_counts(&off, t).unwrap();
+        assert_eq!(
+            vec![
+                (c.active_14d, c.active_14d_untriaged),
+                (c.last_30d, c.last_30d_untriaged),
+                (c.last_90d, c.last_90d_untriaged),
+                (c.everything, c.everything_untriaged),
+            ],
+            totals
+        );
+        assert!(off.len() == 3 || (c.last_30d < c.last_90d && c.last_90d < c.everything));
+    }
+}
+
 #[test]
 fn pass3_chat_preview_recent_searches_and_clear_waiting_on_on_reply() {
     let (dir, mut st) = open_test_store("pass3-chat-recent-waiting");
