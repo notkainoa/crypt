@@ -6,6 +6,8 @@
 //! engine said); [`Mail::pump`] says which requests to send next. Nothing here waits.
 
 #[cfg(test)]
+mod ahead_tests;
+#[cfg(test)]
 mod first_inbox_tests;
 pub mod find;
 pub mod commands;
@@ -2323,6 +2325,10 @@ struct Ahead {
     /// The conversations to read ahead, nearest first, as the cursor last left them.
     order: Vec<Key>,
     asking: Option<Key>,
+    /// Conversations asked for that gave no page to keep, passed over until the engine says they
+    /// changed or they leave the plan: one that came in part (it's read when it's reached), and
+    /// one that couldn't be read, which is asked for again at the time given.
+    unkept: Vec<(Key, Option<f64>)>,
     want_body: Vec<(Key, String)>,
     asking_body: Vec<(Key, String)>,
     /// The next conversation whose missing text was last asked for (once per time it's next).
@@ -2336,6 +2342,8 @@ struct Ahead {
 /// Pages kept read ahead or recently shown (a page and its HTML bodies: going back to one of
 /// the last few reads nothing again; their documents are Html's to keep or not).
 const AHEAD_KEEP: usize = 24;
+/// Seconds before a conversation that couldn't be read ahead is asked for again.
+const AHEAD_RETRY: f64 = 30.0;
 /// Conversations whose formatted mail is prepared ahead, in the direction of travel. (Their
 /// pages are read for one more, behind.) INBOX_READ_AHEAD overrides it, to measure.
 const HTML_AHEAD: usize = 4;
@@ -2352,8 +2360,10 @@ impl Ahead {
         self.outdated.retain(|k| *k != key && self.order.contains(k));
         self.outdated.push(key);
     }
-    /// Any of them may have changed: no page here is shown again before it's read again.
+    /// Any of them may have changed: no page here is shown again before it's read again, and what
+    /// gave none is asked for again.
     fn outdate_all(&mut self) {
+        self.unkept.clear();
         let kept: Vec<Key> = self.pages.iter().map(|p| p.key.clone()).collect();
         for k in kept {
             self.forget(&k);
@@ -2366,7 +2376,28 @@ impl Ahead {
     fn turn(&self, key: &Key) -> usize {
         self.outdated.iter().position(|k| k == key).map_or(0, |i| i + 1)
     }
+    /// The conversations to read ahead from here on. What gave no page is remembered only while
+    /// it's among them, or is the one in the reader (`shown`), so the memory stays that small and
+    /// a row that comes back is asked for again.
+    fn plan(&mut self, order: Vec<Key>, shown: Option<&Key>) {
+        self.unkept.retain(|(k, _)| order.contains(k) || shown == Some(k));
+        self.order = order;
+    }
+    /// Whether asking for this conversation now would only give no page again.
+    fn passed_over(&self, key: &Key, now: f64) -> bool {
+        self.unkept.iter().any(|(k, again)| k == key && again.is_none_or(|t| now < t))
+    }
+    /// What was asked for came back: whole, or not to be asked for again until `again` (None:
+    /// until it changes).
+    fn answered(&mut self, key: &Key, whole: bool, again: Option<f64>) {
+        self.asking = None;
+        self.unkept.retain(|(k, _)| k != key);
+        if !whole && !self.outdated.contains(key) {
+            self.unkept.push((key.clone(), again));
+        }
+    }
     fn forget(&mut self, key: &Key) {
+        self.unkept.retain(|(k, _)| k != key);
         // Drop the stale page metadata (flags/messages may have changed), but keep immutable
         // HTML bodies bounded in self.bodies so re-opening after mark-read skips re-decoding.
         if let Some(i) = self.pages.iter().position(|p| p.key == *key) {
@@ -6391,7 +6422,7 @@ impl Mail {
         // Reading ahead waits for the reader's own requests and any tab/place navigation: one page and two bodies at a time.
         if !self.reader_busy && self.want_reader.is_none() && self.reader.want_body.is_empty() && self.reader.asking_body.is_empty() && !matches!(self.load, Some(Load { kind: LoadKind::Replace, .. })) {
             if self.ahead.asking.is_none()
-                && let Some(key) = self.launch_read.clone().filter(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(k)).or_else(|| self.ahead.order.iter().filter(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(*k)).min_by_key(|k| self.ahead.turn(k)).cloned())
+                && let Some(key) = self.launch_read.clone().filter(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(k)).or_else(|| self.ahead.order.iter().filter(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(*k) && !self.ahead.passed_over(k, self.last_now)).min_by_key(|k| self.ahead.turn(k)).cloned())
             {
                 self.ahead.outdated.retain(|k| *k != key);
                 self.ahead.asking = Some(key.clone());
@@ -6784,13 +6815,14 @@ impl Mail {
             self.want_reader.get_or_insert((key, false, None));
             self.reader_again = None;
         }
-        // A page read ahead that changed is read again when it's next wanted, one on its way too.
+        // A page read ahead that changed is read again when it's next wanted, and so is a
+        // conversation that gave none: it may be whole now.
         if c.reader {
             let changed = |k: &Key| c.whole_account && c.accounts.contains(&k.account) || c.threads.contains(k) || c.accounts.is_empty() && c.threads.is_empty();
             if let Some(k) = self.ahead.asking.clone().filter(changed) {
                 self.ahead.outdate(k);
             }
-            let gone: Vec<Key> = self.ahead.pages.iter().map(|p| p.key.clone()).filter(changed).collect();
+            let gone: Vec<Key> = self.ahead.pages.iter().map(|p| &p.key).chain(self.ahead.unkept.iter().map(|(k, _)| k)).filter(|k| changed(k)).cloned().collect();
             for k in gone {
                 self.ahead.forget(&k);
             }
@@ -7731,17 +7763,19 @@ impl Mail {
                 }
             }
             Req::Ahead { key } => {
-                self.ahead.asking = None;
                 if self.launch_read.as_ref() == Some(&key) {
                     self.launch_read = None;
                 }
                 // A whole page (a long conversation read in parts is read when it's reached), and
                 // its formatted bodies when it came with them.
+                let failed = result.is_err();
                 let (page, bodies) = match result {
                     Ok(Answer::ReaderWithBodies { page, bodies }) => (Some(page), bodies),
                     Ok(Answer::Reader(page)) => (Some(page), Vec::new()),
                     _ => (None, Vec::new()),
                 };
+                let whole = page.as_ref().is_some_and(|p| p.next.is_none() && p.start.is_none());
+                self.ahead.answered(&key, whole, failed.then_some(now.max(self.last_now) + AHEAD_RETRY));
                 if let Some(page) = page
                     && page.next.is_none()
                     && page.start.is_none()
@@ -9478,11 +9512,11 @@ impl Mail {
                     order.push(t.key.clone());
                 }
             }
-            self.ahead.order = order;
+            self.ahead.plan(order, self.reader.key.as_ref());
         } else {
             let items = self.cursor_items();
             let Some(at) = self.reader.key.as_ref().and_then(|k| items.iter().position(|i| matches!(i, Item::Thread(t) if t == k))) else {
-                self.ahead.order.clear();
+                self.ahead.plan(Vec::new(), self.reader.key.as_ref());
                 return;
             };
             let t = self.travel as i64;
@@ -9495,7 +9529,7 @@ impl Mail {
                     order.push(k.clone());
                 }
             }
-            self.ahead.order = order;
+            self.ahead.plan(order, self.reader.key.as_ref());
         }
         // The next conversation's page may already be here (read when it was further ahead):
         // its text is downloaded now that it's next, where the network allows.
