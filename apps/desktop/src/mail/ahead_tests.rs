@@ -273,3 +273,55 @@ fn the_reader_reaching_a_long_conversation_reads_it_itself() {
     assert!(!m.ahead.order.contains(&long));
     assert!(m.ahead.passed_over(&long, m.last_now));
 }
+
+/// What one computer's server gave no page for, another's may.
+#[test]
+fn another_computers_server_is_asked_again() {
+    let bad = key(1);
+    let mut m = resting(&rows(3));
+    assert_eq!(read(&mut m, |k| if *k == bad { Err(Fault::Full) } else { whole(k) }), rows(3));
+    assert_eq!(asks(&mut m), None);
+    let _ = m.moved(Some("one"), "Mac", "two", 0.0);
+    assert!(read(&mut m, whole).contains(&bad));
+    assert!(m.ahead.page(&bad).is_some());
+}
+
+/// An answer from before a change says nothing about the conversation as it is now: a failure isn't
+/// waited out, and a whole page isn't kept.
+#[test]
+fn a_change_meanwhile_counts_for_a_failure_and_for_lost_notices_too() {
+    let mut m = resting(&rows(3));
+    assert_eq!(asks(&mut m), Some(key(0)));
+    change(&mut m, &[key(0)]);
+    answers(&mut m, &key(0), Err(Fault::Full));
+    assert_eq!(read(&mut m, |k| if *k == key(0) { Err(Fault::Full) } else { whole(k) }), [key(1), key(2), key(0)]);
+    assert!(m.ahead.passed_over(&key(0), m.last_now), "failed again with no change since: it waits now");
+
+    let mut m = resting(&rows(3));
+    assert_eq!(asks(&mut m), Some(key(0)));
+    m.refresh_all();
+    answers(&mut m, &key(0), whole(&key(0)));
+    assert!(m.ahead.page(&key(0)).is_none());
+    assert_eq!(read(&mut m, whole), [key(1), key(2), key(0)]);
+}
+
+/// A long conversation and one that changed, side by side, and the list scrolled while an answer is
+/// on its way.
+#[test]
+fn a_long_one_and_one_that_changed_dont_disturb_each_other() {
+    let (long, changed) = (key(0), key(1));
+    let engine = |k: &Key| if *k == long { part(k) } else { whole(k) };
+    let mut m = resting(&rows(300));
+    m.set_visible(0..16);
+    assert_eq!(asks(&mut m), Some(long.clone()));
+    answers(&mut m, &long, part(&long));
+    assert_eq!(asks(&mut m), Some(changed.clone()));
+    change(&mut m, std::slice::from_ref(&changed));
+    m.set_visible(1..17);
+    answers(&mut m, &changed, whole(&changed));
+    assert!(m.ahead.page(&changed).is_none(), "from before the change, also after scrolling");
+    let mut asked = read(&mut m, engine);
+    assert_eq!(asked.pop(), Some(changed.clone()), "after the others");
+    assert_eq!(asked, (2..17).map(key).collect::<Vec<_>>());
+    assert!(m.ahead.page(&changed).is_some());
+}
