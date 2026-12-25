@@ -9609,9 +9609,10 @@ impl Mail {
                 self.set_notice(Notice::None);
             }
             // The page left keeps a while (going back shows it at once), with its bodies: not one
-            // that's being read again, or was and waits for a text, since it lacks what changed.
+            // that's being read again, or was and waits for a text or failed, since it lacks what
+            // changed.
             let left = std::mem::take(&mut self.reader);
-            let again = left.held.is_some() || left.key.as_ref().is_some_and(|k| self.want_reader.as_ref().is_some_and(|(w, ..)| w == k) || self.reader_busy && self.reader_asked.as_ref() == Some(k));
+            let again = left.held.is_some() || left.failed.is_some() || left.key.as_ref().is_some_and(|k| self.want_reader.as_ref().is_some_and(|(w, ..)| w == k) || self.reader_busy && self.reader_asked.as_ref() == Some(k));
             // Stepped is true only when moving directly between two open conversations, never
             // when opening a conversation from the list after pressing Back.
             let stepped = left.key.is_some() && left.was_open;
