@@ -3775,7 +3775,7 @@ impl Worker {
                 });
                 let deep = Lane::new(Priority::Backfill);
                 let fresh = Lane::new(Priority::Fresh);
-                let (mut src, folders, d, caps) = foreground.run(remote.clone().open(&dir, true)).await?;
+                let (mut src, folders, d, caps, mut loader_fault) = foreground.run(remote.clone().open(&dir, true)).await?;
                 if !gmail {
                     meta.folders_listed(&a1, &folders);
                 }
@@ -3796,7 +3796,9 @@ impl Worker {
                             let Fault::Provider(mut p) = Fault::from(e) else { return Err(Fault::Invalid) };
                             p.domain = "client at IMAP SELECT rights: unexpected response";
                             folder_problem = Some(p);
-                            src = foreground.run(remote.clone().open_source(&dir, true)).await?.0;
+                            let (fresh_src, _, _, fresh_fault) = foreground.run(remote.clone().open_source_tracked(&dir, true)).await?;
+                            src = fresh_src;
+                            loader_fault = fresh_fault;
                             None
                         }
                         Err(e) => return Err(e.into()),
@@ -3836,7 +3838,11 @@ impl Worker {
                     let walk = front_due || !source_gmail::front_settled(&main, &front, &live);
                     if let Some(mut progress) = source_gmail::front_start(&main, &front).filter(|_| walk) {
                         loop {
-                            let page = match fresh.run(src.pull(s::PullRequest { new_only: false, stream: FRONT_STREAM.into(), progress: progress.clone(), page_size: 256 })).await {
+                            let pulled = fresh.run(src.pull(s::PullRequest { new_only: false, stream: FRONT_STREAM.into(), progress: progress.clone(), page_size: 256 })).await;
+                            if pulled.is_err() && let Some(f) = loader_fault.take() {
+                                return Err(f);
+                            }
+                            let page = match pulled {
                                 // An answer that can't be read isn't a reason to hold the pass up.
                                 Err(e @ (s::SourceError::Protocol | s::SourceError::Limit | s::SourceError::InvalidCheckpoint)) => {
                                     crate::log::note("the newest mail's walk stopped", format!("{a1}: {e:?}"));
@@ -3859,7 +3865,11 @@ impl Worker {
                         && let Some(mut progress) = source_gmail::front_history(&main, &live)
                     {
                         loop {
-                            let page = match fresh.run(src.pull(s::PullRequest { new_only: false, stream: LIVE_STREAM.into(), progress: progress.clone(), page_size: 256 })).await {
+                            let pulled = fresh.run(src.pull(s::PullRequest { new_only: false, stream: LIVE_STREAM.into(), progress: progress.clone(), page_size: 256 })).await;
+                            if pulled.is_err() && let Some(f) = loader_fault.take() {
+                                return Err(f);
+                            }
+                            let page = match pulled {
                                 // Older than the provider keeps: followed from the walk on. (The
                                 // pass's own end lists the mailbox again for what came before.)
                                 Err(e @ (s::SourceError::Protocol | s::SourceError::Limit)) => {
@@ -3965,19 +3975,23 @@ impl Worker {
                                 },
                             }));
                         if gmail { pace.progress.stage("Gmail inventory", None); }
-                        let page = if background {
+                        let pulled = if background {
                             {
                                 let _wait = pace.progress.waiting(s::download::Wait::Budget);
                                 tokio::time::sleep(s::download::WINDOW_PAUSE).await;
                             }
                             let meter: Arc<dyn s::download::Download> = pace.clone();
-                            source_imap::INVENTORY_READ.scope(Some(meter.clone()), source_gmail::INVENTORY_READ.scope(meter, pull)).await?
+                            source_imap::INVENTORY_READ.scope(Some(meter.clone()), source_gmail::INVENTORY_READ.scope(meter, pull)).await
                         } else if gmail_imap {
                             // Even the first (and recent) Gmail IMAP pages transfer inventory;
                             // a large Inbox must not spend its daily cap on the foreground lane.
                             let meter: Arc<dyn s::download::Download> = pace.clone();
-                            source_imap::INVENTORY_READ.scope(Some(meter), pull).await?
-                        } else { pull.await? };
+                            source_imap::INVENTORY_READ.scope(Some(meter), pull).await
+                        } else { pull.await };
+                        let page = match pulled {
+                            Ok(page) => page,
+                            Err(e) => return Err(loader_fault.take().unwrap_or_else(|| Fault::from(e))),
+                        };
                         if let Some(oldest) = page.changes.iter().filter_map(|c| match c {
                             s::Change::Entry(e) => Some(e.date_ms), _ => None,
                         }).min() {

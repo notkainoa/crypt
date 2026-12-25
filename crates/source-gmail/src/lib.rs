@@ -824,7 +824,11 @@ impl Gmail {
             return Ok(());
         }
         if let Some(load) = lookup {
-            for e in load(keys).await? {
+            let loaded = load(keys.clone()).await?;
+            if !state.all_loaded {
+                state.loaded_keys.extend(keys);
+            }
+            for e in loaded {
                 state.entries.insert(e.id.clone(), e);
             }
             return Ok(());
@@ -836,13 +840,18 @@ impl Gmail {
             return Ok(());
         };
         let mut missing = Vec::new();
+        let mut seen = BTreeSet::new();
         for k in keys {
-            if state.loaded_keys.insert(k.clone()) {
+            if !state.loaded_keys.contains(&k) && seen.insert(k.clone()) {
                 missing.push(k);
             }
         }
         if !missing.is_empty() {
-            for e in (loader.subset)(missing).await? {
+            let loaded = (loader.subset)(missing.clone()).await?;
+            // Record keys only after the subset load succeeds so a transient failure never
+            // causes a subsequent `ensure_all_known` to omit those entries.
+            state.loaded_keys.extend(missing);
+            for e in loaded {
                 state.entries.insert(e.id.clone(), e);
             }
         }
@@ -1930,8 +1939,11 @@ impl Gmail {
                 valid(&i.thread_id)?;
             }
             let keys: Vec<String> = ids.messages.iter().map(|i| self.mid(&i.id)).collect();
-            let loaded = lookup(keys).await?;
+            let loaded = lookup(keys.clone()).await?;
             let mut state = self.known.lock().await;
+            if !state.all_loaded {
+                state.loaded_keys.extend(keys);
+            }
             let known = &mut state.entries;
             for e in loaded {
                 known.insert(e.id.clone(), e);
@@ -3964,6 +3976,403 @@ mod lazy_known_tests {
                 assert_eq!(new_all, 0);
                 assert_eq!(new_sub, 0);
                 let _ = m_old.clear_requests();
+            }
+        });
+    }
+
+    #[test]
+    fn failed_subset_load_does_not_poison_loaded_keys_for_subsequent_full_load() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let acct = "g1";
+            let db_map: BTreeMap<String, s::ReplicaEntry> = (1..=3)
+                .map(|i| {
+                    let e = replica_entry(acct, &format!("m{i}"), &["INBOX", "UNREAD"], 100, i);
+                    (e.id.clone(), e)
+                })
+                .collect();
+
+            // Simulate the exact failure scenario from review finding #2:
+            // 1) LIVE_STREAM history names deletion of m1; subset loader fails transiently once.
+            // 2) Next pull on the SAME Gmail (STREAM continuation / History with generation) calls
+            //    ensure_all_known -> m1 MUST still be loaded so its deletion emits RemoveEntry!
+            let mock = MockGoogle::start(Arc::new(|path, _| match path {
+                "history" => (
+                    200,
+                    String::new(),
+                    r#"{"historyId":"102","history":[{"id":"101","messagesDeleted":[{"message":{"id":"m1","threadId":"t1"}}]}]}"#.into(),
+                ),
+                other => panic!("unexpected path {other}"),
+            }))
+            .await;
+
+            let fail_once = Arc::new(AtomicUsize::new(0));
+            let fo = fail_once.clone();
+            let db_s = Arc::new(StdMutex::new(clone_map(&db_map)));
+            let db_a = db_s.clone();
+            let subset_calls = Arc::new(AtomicUsize::new(0));
+            let all_calls = Arc::new(AtomicUsize::new(0));
+            let sc = subset_calls.clone();
+            let ac = all_calls.clone();
+
+            let subset: SubsetLoader = Arc::new(move |ids: Vec<String>| {
+                sc.fetch_add(1, Ordering::SeqCst);
+                if fo.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Box::pin(async { Err(s::SourceError::Protocol) });
+                }
+                let rows: Vec<s::ReplicaEntry> = {
+                    let g = db_s.lock().unwrap();
+                    ids.iter().filter_map(|k| g.get(k).map(clone_entry)).collect()
+                };
+                Box::pin(async move { Ok(rows) })
+            });
+            let all: FullLoader = Arc::new(move || {
+                ac.fetch_add(1, Ordering::SeqCst);
+                let rows: Vec<s::ReplicaEntry> =
+                    db_a.lock().unwrap().values().map(clone_entry).collect();
+                Box::pin(async move { Ok(rows) })
+            });
+
+            let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+
+            // Step 1: LIVE_STREAM fails inside subset loader.
+            let err = s::Source::pull(
+                &g,
+                s::PullRequest {
+                    stream: LIVE_STREAM.into(),
+                    progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                    page_size: 64,
+                    new_only: false,
+                },
+            )
+            .await;
+            assert!(matches!(err, Err(s::SourceError::Protocol)));
+            assert_eq!(subset_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(all_calls.load(Ordering::SeqCst), 0);
+
+            // Step 2: STREAM continuation triggers ensure_all_known on the SAME Gmail.
+            let cont = serde_json::to_string(&Cursor::History {
+                start: "100".into(),
+                page: None,
+                skip: 0,
+                after: None,
+                generation: Some("gen1".into()),
+            })
+            .expect("cursor");
+            let page = s::Source::pull(
+                &g,
+                s::PullRequest {
+                    stream: STREAM.into(),
+                    progress: s::Progress { checkpoint: None, continuation: Some(cont) },
+                    page_size: 64,
+                    new_only: false,
+                },
+            )
+            .await
+            .expect("stream pull after failed subset");
+            assert_eq!(all_calls.load(Ordering::SeqCst), 1);
+            assert!(
+                page.changes
+                    .iter()
+                    .any(|c| matches!(c, s::Change::RemoveEntry(k) if k == "g1:g:m:m1")),
+                "m1 must NOT be omitted from ensure_all_known after failed subset load; got {:?}",
+                page.changes
+            );
+        });
+    }
+
+    #[test]
+    fn check_visible_and_newest_inbox_record_loaded_keys_on_lazy_gmail() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let acct = "g1";
+            let db_map: BTreeMap<String, s::ReplicaEntry> = (1..=3)
+                .map(|i| {
+                    let e = replica_entry(acct, &format!("m{i}"), &["INBOX", "UNREAD"], 100, i);
+                    (e.id.clone(), e)
+                })
+                .collect();
+
+            // History deletes m1 and stars m2; returns nextPageToken so check_visible also calls
+            // newest_inbox (which lists m3 from INBOX).
+            let mock = MockGoogle::start(Arc::new(|path, _| match path {
+                "profile" => (
+                    200,
+                    String::new(),
+                    r#"{"emailAddress":"me@example.test","historyId":"105","messagesTotal":3}"#.into(),
+                ),
+                "history" => (
+                    200,
+                    String::new(),
+                    r#"{"historyId":"105","nextPageToken":"p2","history":[{"id":"101","messagesDeleted":[{"message":{"id":"m1","threadId":"t1"}}]},{"id":"102","labelsAdded":[{"message":{"id":"m2","threadId":"t2","labelIds":["INBOX","UNREAD","STARRED"]},"labelIds":["STARRED"]}]}]}"#.into(),
+                ),
+                "messages" => (
+                    200,
+                    String::new(),
+                    r#"{"messages":[{"id":"m3","threadId":"t3"}]}"#.into(),
+                ),
+                other => panic!("unexpected path {other}"),
+            }))
+            .await;
+
+            let db = Arc::new(StdMutex::new(clone_map(&db_map)));
+            let (subset, all, _, ac, _) = make_loaders(db.clone());
+            let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+
+            let db_lookup = db.clone();
+            let lookup = move |ids: Vec<String>| -> s::Call<'static, Vec<s::ReplicaEntry>> {
+                let rows: Vec<s::ReplicaEntry> = {
+                    let guard = db_lookup.lock().unwrap();
+                    ids.iter().filter_map(|k| guard.get(k).map(clone_entry)).collect()
+                };
+                Box::pin(async move { Ok(rows) })
+            };
+            let vis = g
+                .check_visible(
+                    s::Progress { checkpoint: Some("100".into()), continuation: None },
+                    &lookup,
+                    false,
+                    false,
+                )
+                .await
+                .expect("check_visible");
+            assert!(vis.changes.iter().any(|c| matches!(c, s::Change::RemoveEntry(k) if k == "g1:g:m:m1")));
+            assert!(vis.changes.iter().any(|c| matches!(c, s::Change::Labels { entry, starred: true, .. } if entry == "g1:g:m:m2")));
+
+            // Now force ensure_all_known against the SAME pre-ingest DB (which still has m1 and unstarred m2).
+            {
+                let mut state = g.known.lock().await;
+                g.ensure_all_known(&mut state).await.expect("ensure_all_known");
+                assert_eq!(ac.load(Ordering::SeqCst), 1);
+                assert!(
+                    !state.entries.contains_key("g1:g:m:m1"),
+                    "m1 erased during check_visible must NOT be resurrected by ensure_all_known"
+                );
+                assert!(
+                    state.entries.get("g1:g:m:m2").is_some_and(|e| e.starred),
+                    "m2 starred during check_visible must NOT be overwritten by ensure_all_known"
+                );
+                assert!(state.entries.contains_key("g1:g:m:m3"));
+            }
+        });
+    }
+
+    #[test]
+    fn single_page_over_page_size_loads_all_and_matches_eager() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let acct = "g1";
+            let db_map: BTreeMap<String, s::ReplicaEntry> = (1..=8)
+                .map(|i| {
+                    let e = replica_entry(acct, &format!("m{i}"), &["INBOX", "UNREAD"], 100, i);
+                    (e.id.clone(), e)
+                })
+                .collect();
+
+            // 6 distinct messages added/changed on ONE history page (NO nextPageToken), with page_size=4
+            // (so n=6 > size=4): must load full replica upfront (all_calls=1, subset_calls=0) and match eager!
+            let h: Handler = Arc::new(|path, _| match path {
+                "history" => (
+                    200,
+                    String::new(),
+                    r#"{"historyId":"110","history":[
+                        {"id":"101","messagesAdded":[{"message":{"id":"n1","threadId":"tn1"}}]},
+                        {"id":"102","messagesAdded":[{"message":{"id":"n2","threadId":"tn2"}}]},
+                        {"id":"103","messagesAdded":[{"message":{"id":"n3","threadId":"tn3"}}]},
+                        {"id":"104","messagesAdded":[{"message":{"id":"n4","threadId":"tn4"}}]},
+                        {"id":"105","messagesAdded":[{"message":{"id":"n5","threadId":"tn5"}}]},
+                        {"id":"106","messagesDeleted":[{"message":{"id":"m1","threadId":"t1"}}]}
+                    ]}"#.into(),
+                ),
+                p if p.starts_with("messages/") => {
+                    let id = &p[9..];
+                    (200, String::new(), msg_json(id, "tn", 110, &["INBOX", "UNREAD"], 1_700_002_000_000))
+                }
+                other => panic!("unexpected path {other}"),
+            });
+
+            let run = |lazy: bool| {
+                let h = h.clone();
+                let db_map = clone_map(&db_map);
+                async move {
+                    let mock = MockGoogle::start(h).await;
+                    let db = Arc::new(StdMutex::new(clone_map(&db_map)));
+                    let (subset, all, sc, ac, _) = make_loaders(db);
+                    let g = if lazy {
+                        Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all)
+                    } else {
+                        Gmail::new(mock.api(), acct.into(), Some("me@example.test".into()), db_map.into_values().collect())
+                    };
+                    let mut prog = s::Progress { checkpoint: Some("100".into()), continuation: None };
+                    let mut changes = Vec::new();
+                    let mut pages = 0usize;
+                    let final_ck;
+                    loop {
+                        let p = s::Source::pull(
+                            &g,
+                            s::PullRequest { stream: STREAM.into(), progress: prog.clone(), page_size: 4, new_only: false },
+                        )
+                        .await
+                        .expect("pull");
+                        pages += 1;
+                        changes.extend(p.changes);
+                        match p.end {
+                            s::PageEnd::Complete(ck) => {
+                                final_ck = ck;
+                                break;
+                            }
+                            s::PageEnd::More(tok) => prog.continuation = Some(tok),
+                            _ => panic!("unexpected end"),
+                        }
+                    }
+                    (changes, final_ck, pages, sc.load(Ordering::SeqCst), ac.load(Ordering::SeqCst), mock.sorted_requests())
+                }
+            };
+
+            let (old_c, old_ck, old_pages, _, _, old_reqs) = run(false).await;
+            let (new_c, new_ck, new_pages, new_sc, new_ac, new_reqs) = run(true).await;
+            assert!(new_pages >= 2, "must split into multiple pages when n > size");
+            assert_eq!(new_pages, old_pages);
+            assert_eq!(new_ck, old_ck);
+            assert_eq!(format!("{new_c:?}"), format!("{old_c:?}"));
+            assert_eq!(new_reqs, old_reqs);
+            assert_eq!(new_ac, 1, "n > size must load full replica upfront once");
+            assert_eq!(new_sc, 0);
+        });
+    }
+
+    #[test]
+    fn front_stream_and_live_stream_work_lazily_and_match_eager() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let acct = "g1";
+            let db_map: BTreeMap<String, s::ReplicaEntry> = (1..=4)
+                .map(|i| {
+                    let e = replica_entry(acct, &format!("m{i}"), &["INBOX", "UNREAD"], 100, i);
+                    (e.id.clone(), e)
+                })
+                .collect();
+
+            // (a) FRONT_STREAM on lazy Gmail: loads full replica once, matches eager Gmail::new.
+            {
+                let h: Handler = Arc::new(|path, _| match path {
+                    "profile" => (200, String::new(), r#"{"emailAddress":"me@example.test","historyId":"120","messagesTotal":5}"#.into()),
+                    "messages" => (
+                        200,
+                        String::new(),
+                        r#"{"messages":[{"id":"m5","threadId":"t5"},{"id":"m4","threadId":"t4"}]}"#.into(),
+                    ),
+                    "messages/m5" => (200, String::new(), msg_json("m5", "t5", 120, &["INBOX", "UNREAD"], 1_700_005_000_000)),
+                    other => panic!("unexpected {other}"),
+                });
+                let front_tok = serde_json::to_string(&Front {
+                    generation: "gen1".into(),
+                    history: String::new(),
+                    floor: None,
+                    all: false,
+                    everything: false,
+                    page: None,
+                    ids: vec![],
+                    last: false,
+                    listed: false,
+                    newest: 0,
+                    met: 0,
+                    gap: false,
+                })
+                .unwrap();
+
+                let m_old = MockGoogle::start(h.clone()).await;
+                let g_old = Gmail::new(m_old.api(), acct.into(), Some("me@example.test".into()), clone_map(&db_map).into_values().collect());
+                let p_old = s::Source::pull(
+                    &g_old,
+                    s::PullRequest {
+                        stream: FRONT_STREAM.into(),
+                        progress: s::Progress { checkpoint: None, continuation: Some(front_tok.clone()) },
+                        page_size: 256,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("old front");
+
+                let m_new = MockGoogle::start(h).await;
+                let db = Arc::new(StdMutex::new(clone_map(&db_map)));
+                let (subset, all, sc, ac, _) = make_loaders(db);
+                let g_new = Gmail::new_lazy(m_new.api(), acct.into(), Some("me@example.test".into()), subset, all);
+                let p_new = s::Source::pull(
+                    &g_new,
+                    s::PullRequest {
+                        stream: FRONT_STREAM.into(),
+                        progress: s::Progress { checkpoint: None, continuation: Some(front_tok) },
+                        page_size: 256,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("new front");
+
+                assert_eq!(ac.load(Ordering::SeqCst), 1, "FRONT_STREAM must load full replica");
+                assert_eq!(sc.load(Ordering::SeqCst), 0);
+                assert_eq!(format!("{:?}", p_new.changes), format!("{:?}", p_old.changes));
+                assert_eq!(m_new.sorted_requests(), m_old.sorted_requests());
+            }
+
+            // (b) LIVE_STREAM on lazy Gmail: single-page small change uses subset only; continuation loads full.
+            {
+                let h: Handler = Arc::new(|path, _| match path {
+                    "history" => (
+                        200,
+                        String::new(),
+                        r#"{"historyId":"105","history":[{"id":"101","labelsAdded":[{"message":{"id":"m1","threadId":"t1","labelIds":["INBOX","UNREAD","STARRED"]},"labelIds":["STARRED"]}]}]}"#.into(),
+                    ),
+                    other => panic!("unexpected {other}"),
+                });
+                let m_old = MockGoogle::start(h.clone()).await;
+                let g_old = Gmail::new(m_old.api(), acct.into(), Some("me@example.test".into()), clone_map(&db_map).into_values().collect());
+                let p_old = s::Source::pull(
+                    &g_old,
+                    s::PullRequest {
+                        stream: LIVE_STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 256,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("old live");
+
+                let m_new = MockGoogle::start(h).await;
+                let db = Arc::new(StdMutex::new(clone_map(&db_map)));
+                let (subset, all, sc, ac, _) = make_loaders(db);
+                let g_new = Gmail::new_lazy(m_new.api(), acct.into(), Some("me@example.test".into()), subset, all);
+                let p_new = s::Source::pull(
+                    &g_new,
+                    s::PullRequest {
+                        stream: LIVE_STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 256,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("new live");
+
+                assert_eq!(sc.load(Ordering::SeqCst), 1, "single-page LIVE_STREAM uses subset loader");
+                assert_eq!(ac.load(Ordering::SeqCst), 0);
+                assert_eq!(format!("{:?}", p_new.changes), format!("{:?}", p_old.changes));
+                assert_eq!(m_new.sorted_requests(), m_old.sorted_requests());
             }
         });
     }

@@ -767,10 +767,13 @@ impl Worker {
         let epoch = self.accounts[a].epoch;
         let abort = self.jobs.spawn(async move {
             let result = within(limit, source_imap::INVENTORY_READ.scope(None, async {
-                let (src, _, discovery, _) = remote.open(&dir, true).await?;
+                let (src, _, discovery, _, loader_fault) = remote.open(&dir, true).await?;
                 let stream = discovery.collections.iter().find(|c| c.role == s::Role::Inbox).ok_or(Fault::Invalid)?.key.clone();
                 let progress = Store::open(&dir, false)?.progress(&account, &stream)?;
-                let page = src.pull(s::PullRequest { new_only: true, stream, progress, page_size: LOOK_MAX }).await?;
+                let page = match src.pull(s::PullRequest { new_only: true, stream, progress, page_size: LOOK_MAX }).await {
+                    Ok(page) => page,
+                    Err(e) => return Err(loader_fault.take().unwrap_or_else(|| Fault::from(e))),
+                };
                 let _closed = src.close().await;
                 if let s::PageEnd::Deferred(f) = page.end { return Err(Fault::Provider(f)) }
                 Ok(page)
