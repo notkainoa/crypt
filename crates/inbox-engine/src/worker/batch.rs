@@ -191,7 +191,8 @@ impl Worker {
                             s::Outcome::Unchanged if undo => "conflict",
                             s::Outcome::Unchanged => "satisfied",
                             s::Outcome::Gone => "gone",
-                            s::Outcome::Conflict | s::Outcome::Denied => "conflict",
+                            s::Outcome::Conflict => "conflict",
+                            s::Outcome::Denied => "refused",
                             s::Outcome::Uncertain => "uncertain",
                             s::Outcome::CopiedUnconfirmed => "copied-unconfirmed",
                         };

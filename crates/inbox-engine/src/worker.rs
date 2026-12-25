@@ -704,6 +704,19 @@ struct Worker {
     /// Active streaming AI chat runs keyed by `run_id` -> `(session_id, cancel_token)` (worker/ai_chat.rs).
     chat_runs: BTreeMap<String, (String, crate::ai::provider::CancelToken)>,
 }
+/// The engine's own runtime: one thread for the work itself, and up to eight for jobs that
+/// block. Passwords, server names, attachments, the daily check and picture lookups all share
+/// those, so a slow few must not hold them all.
+fn io_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(8)
+        .thread_keep_alive(Duration::from_secs(2))
+        .thread_name("inbox-io")
+        .enable_all()
+        .build()
+        .map_err(|_| Fault::Closed)
+}
 #[allow(clippy::too_many_arguments, reason = "the worker's start: one call, each channel the engine hands it")]
 pub(super) fn run(
     o: Options,
@@ -723,14 +736,7 @@ pub(super) fn run(
     told: Arc<crate::mesh::Told>,
     read_flags: Arc<read::ReadFlags>,
 ) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .max_blocking_threads(2)
-        .thread_keep_alive(Duration::from_secs(2))
-        .thread_name("inbox-io")
-        .enable_all()
-        .build()
-        .map_err(|_| Fault::Closed)?;
+    let runtime = io_runtime()?;
     runtime.block_on(async move{
     let clock=LocalClock::now();
     inbox_api::state::on_damage(crate::api::write_check_marker);

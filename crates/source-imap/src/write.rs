@@ -66,6 +66,8 @@ fn identity(items: &[Item]) -> Option<(u32, String)> {
         format!("{size}:{date}:{}", URL_SAFE_NO_PAD.encode(mid)),
     ))
 }
+#[cfg(test)]
+mod each_tests;
 async fn evidence(w: &mut wire::Wire, set: &str) -> Result<Vec<(u32, String)>> {
     Ok(w.query(&format!(
         "UID FETCH {set} (UID RFC822.SIZE INTERNALDATE ENVELOPE)"
@@ -513,10 +515,39 @@ impl Imap {
         }
         Ok(s::ApplyReport { targets })
     }
+    /// Many Gmail messages on one connection, each by itself: what the server says of one (it is
+    /// gone, or the change is refused) ends that one, as when it goes alone, and not the others.
+    async fn gmail_apply_each(&self, op: s::BoundOperation) -> Result<s::ApplyReport> {
+        let mut targets: Vec<s::TargetResult> = Vec::with_capacity(op.targets.len());
+        let mut lost = false;
+        for t in op.targets {
+            let key = t.key.clone();
+            let one = s::BoundOperation { id: op.id.clone(), action: op.action.clone(), memberships: op.memberships.clone(), targets: vec![t] };
+            let outcome = if lost {
+                s::Outcome::Uncertain
+            } else {
+                match self.gmail_apply(&one).await {
+                    Ok(_) => s::Outcome::Changed,
+                    Err(e) if e.not_found() => s::Outcome::Gone,
+                    Err(Error::Refused) => s::Outcome::Denied,
+                    Err(Error::Unsupported) => s::Outcome::Conflict,
+                    // The connection went: what was done before is kept, and the rest goes again.
+                    Err(Error::Offline) if !targets.is_empty() => {
+                        lost = true;
+                        s::Outcome::Uncertain
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            targets.push(s::TargetResult { key, outcome, replacement: None });
+        }
+        Ok(s::ApplyReport { targets })
+    }
     pub(super) async fn apply_bound(&self, op: s::BoundOperation) -> Result<s::ApplyReport> {
         if !self.writes {
             return Err(Error::Unsupported);
         }
+        if self.gmail() && op.targets.len() > 1 { return self.gmail_apply_each(op).await; }
         if self.gmail() { return self.gmail_apply(&op).await; }
         // Round 12: a move of one message too goes the set's way (MOVE, or a COPY confirmed by
         // COPYUID before its source goes, where MOVE is missing; was refused without MOVE).

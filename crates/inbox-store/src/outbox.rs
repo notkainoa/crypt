@@ -5,6 +5,8 @@ use inbox_source::WritableFolder;
 use rusqlite::{OptionalExtension, Transaction, params};
 pub use inbox_api::mail::{ActionFailure, Job, MailAction, WriteRights};
 pub const ACTIVE: &str = "('queued','handed','sending','uncertain','waiting','accepted')";
+#[cfg(test)]
+mod each_tests;
 impl Store {
     pub fn init_outbox(&self) -> Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS write_policy(a TEXT PRIMARY KEY REFERENCES accounts ON DELETE CASCADE,archive TEXT,trash TEXT);
@@ -636,6 +638,8 @@ impl Store {
         // Round 13: a COPY the server didn't confirm (no MOVE, no COPYUID): refused, in the
         // person's words; the original stays where it was.
         let (state, rejected) = if state == "copied-unconfirmed" { ("conflict", Some(COPY_UNCONFIRMED)) } else { (state, rejected) };
+        // One message of many that the server refused: as finish_mail says it of one alone.
+        let (state, rejected) = if state == "refused" { ("conflict", Some("serverRefused")) } else { (state, rejected) };
         let state = if state == "conflict" && rejected.is_some() { "rejected" } else { state };
         if !tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job WHERE j=?1 AND state IN ('sending','uncertain','queued'))",[j.id],|r|r.get::<_,bool>(0))?{return Ok(false)}
         let e = if let Some(new) = replacement {

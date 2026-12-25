@@ -9,7 +9,7 @@ use crate::{Result, Store};
 use rusqlite::{OptionalExtension, params};
 
 /// Index version: raise to rebuild every profile's search index once.
-const SEARCH_INDEX: i64 = 4;
+pub(crate) const SEARCH_INDEX: i64 = 4;
 /// Messages indexed per writer transaction; the rest follow in later ones.
 pub const INDEX_BATCH: usize = 2000;
 

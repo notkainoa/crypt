@@ -1607,6 +1607,8 @@ struct OpenAiResponseFormat {
 #[derive(Deserialize)]
 struct OpenAiResponse {
     #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
     choices: Vec<OpenAiChoice>,
     #[serde(default)]
     usage: Option<OpenAiUsage>,
@@ -1616,6 +1618,8 @@ struct OpenAiResponse {
 
 #[derive(Deserialize)]
 struct OpenAiChoice {
+    #[serde(default)]
+    error: Option<serde_json::Value>,
     #[serde(default)]
     message: Option<OpenAiMessageOut>,
     #[serde(default)]
@@ -1716,6 +1720,28 @@ fn openai_body<'a>(
     }
 }
 
+/// An error inside an answer whose status is 200: OpenRouter sends one when the model's host fails
+/// after the headers have gone out, next to whatever was written until then.
+fn openai_error_in_answer(
+    provider: AiProviderId,
+    answer: &OpenAiResponse,
+    active_key: Option<&str>,
+) -> Option<ProviderError> {
+    let error = answer
+        .error
+        .as_ref()
+        .or_else(|| answer.choices.first().and_then(|c| c.error.as_ref()))?;
+    let status = error
+        .get("code")
+        .and_then(|c| c.as_u64())
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|c| (400..600).contains(c))
+        .and_then(|c| reqwest::StatusCode::from_u16(c).ok())
+        .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+    let body = serde_json::json!({ "error": error }).to_string();
+    Some(classify_http_error(provider, status, None, body.as_bytes(), active_key))
+}
+
 async fn complete_openai_compat(
     client: &reqwest::Client,
     target: &ProviderTarget,
@@ -1771,6 +1797,9 @@ async fn complete_openai_compat(
         }
         let parsed: OpenAiResponse =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed(e.to_string()))?;
+        if let Some(e) = openai_error_in_answer(target.provider, &parsed, active_key) {
+            return Err(e);
+        }
         let text = parsed
             .choices
             .first()
@@ -1865,6 +1894,9 @@ where
         let Ok(chunk) = serde_json::from_str::<OpenAiResponse>(data) else {
             return Ok(());
         };
+        if let Some(e) = openai_error_in_answer(target.provider, &chunk, active_key) {
+            return Err(e);
+        }
         if let Some(u) = &chunk.usage {
             usage.tokens_in = usage.tokens_in.max(u.prompt_tokens);
             usage.tokens_out = usage.tokens_out.max(u.completion_tokens);
@@ -3500,6 +3532,46 @@ mod tests {
             .await
             .expect_err("413 split");
         assert!(err_413.is_splittable());
+    }
+
+    /// The three shapes OpenRouter documents, and an answer that says there was no error.
+    #[tokio::test]
+    async fn an_error_inside_a_200_answer_is_an_error() {
+        let limited = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"The invoice is\"}}]}\n\n",
+            "data: {\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n",
+        );
+        let (base_url, _reqs) = spawn_mock_http(vec![
+            ("200 OK", "text/event-stream", limited),
+            ("200 OK", "application/json", r#"{"error":{"code":502,"message":"Provider returned error"}}"#),
+            ("200 OK", "application/json", r#"{"choices":[{"message":{"content":"Half"},"finish_reason":"error","error":{"code":502,"message":"Provider disconnected mid-stream"}}]}"#),
+            ("200 OK", "application/json", r#"{"error":null,"choices":[{"message":{"content":"Whole"},"error":null}]}"#),
+        ])
+        .await;
+        let target = ProviderTarget {
+            provider: AiProviderId::OpenRouter,
+            model: "maker/model".into(),
+            base_url,
+            api_key: Some(Zeroizing::new("sk-or-test-key".into())),
+            reasoning: EffectiveReasoning::Off,
+        };
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![ChatTurn { role: ChatRole::User, content: "hi".into() }],
+            model: target.model.clone(),
+            temperature: None,
+            max_tokens: 64,
+            json_mode: false,
+            reasoning: Some(EffectiveReasoning::Off),
+        };
+        let wait = Duration::from_secs(5);
+        let mut seen = String::new();
+        let half = stream_complete(&target, &req, wait, &mut CancelToken::new(), |t| seen.push_str(t)).await;
+        assert_eq!(seen, "The invoice is", "what was written stays on screen");
+        assert!(matches!(half, Err(ProviderError::RateLimited { .. })), "{half:?}");
+        assert!(!test_provider(target.provider, Some(&target)).await.ok, "not connected");
+        assert!(complete(&target, &req, wait).await.is_err());
+        assert_eq!(complete(&target, &req, wait).await.expect("no error").text, "Whole");
     }
 
     #[tokio::test]
