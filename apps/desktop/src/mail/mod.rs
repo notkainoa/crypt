@@ -3061,6 +3061,28 @@ impl Default for OpenCodeState {
     }
 }
 
+/// What a test makes of the demo's accounts.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum AsIf {
+    /// They can really send.
+    Real,
+    /// And their servers can file what is done, or not.
+    Filing(bool),
+}
+#[cfg(test)]
+impl AsIf {
+    fn make(self, accounts: &mut [inbox_api::Account]) {
+        for a in accounts {
+            a.info.kind = "imap".into();
+            a.rights.can_send = true;
+            if let Self::Filing(can) = self {
+                a.write_rights.archive = can.then(|| "archive".to_owned());
+            }
+        }
+    }
+}
+
 pub struct Mail {
     /// Aplos: the engine's AI pushes (triage progress and revision, chat events).
     pub ai: ai_state::AiState,
@@ -3269,6 +3291,9 @@ pub struct Mail {
     /// The last directory read failed (the store couldn't be read): the Mac's launch holds on
     /// "Checking your mail…" rather than look empty (native/launch.rs).
     dir_failed: bool,
+    /// What a test has made of the demo's accounts (`as_if_real`, `as_if_filing`).
+    #[cfg(test)]
+    as_if: Option<AsIf>,
     /// The last answer about the accounts and places, or about the list, was one this build can't
     /// read: said, not drawn as an empty place.
     unread_dir: bool,
@@ -3786,6 +3811,8 @@ impl Mail {
             want_dir: false,
             dir_busy: false,
             dir_failed: false,
+            #[cfg(test)]
+            as_if: None,
             unread_dir: false,
             unread_list: false,
             repair_now: RepairNow::Done,
@@ -6412,10 +6439,7 @@ impl Mail {
     /// The demo's accounts as ones that can really send, with the reader's page here or not yet.
     #[cfg(test)]
     pub fn as_if_real(&mut self, page: bool) {
-        for a in &mut self.dir.accounts {
-            a.info.kind = "imap".into();
-            a.rights.can_send = true;
-        }
+        self.as_if(AsIf::Real);
         if !page {
             self.reader.page = None;
         }
@@ -6423,10 +6447,14 @@ impl Mail {
     /// `as_if_real`, on servers where mail can be marked done, or not.
     #[cfg(test)]
     pub fn as_if_filing(&mut self, can: bool) {
-        self.as_if_real(true);
-        for a in &mut self.dir.accounts {
-            a.write_rights.archive = can.then(|| "archive".to_owned());
-        }
+        self.as_if(AsIf::Filing(can));
+    }
+    /// Here and in every directory that comes after: the engine answers when it likes, and a late one
+    /// would bring the demo's accounts back in the middle of a test.
+    #[cfg(test)]
+    fn as_if(&mut self, what: AsIf) {
+        self.as_if = Some(what);
+        what.make(&mut self.dir.accounts);
     }
     /// The id of the folder with this role, made when the demo has none.
     #[cfg(test)]
@@ -8103,7 +8131,12 @@ impl Mail {
                     self.revs.dir += 1;
                 }
                 match result {
-                    Ok(Answer::Directory(page)) => {
+                    #[cfg_attr(not(test), allow(unused_mut))]
+                    Ok(Answer::Directory(mut page)) => {
+                        #[cfg(test)]
+                        if let Some(what) = self.as_if {
+                            what.make(&mut page.accounts);
+                        }
                         self.dir_failed = false;
                         // The mailbox in view as it was named, in case it goes.
                         let was = match &self.route.scope {

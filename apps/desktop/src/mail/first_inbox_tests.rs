@@ -128,6 +128,27 @@ fn a_first_download_that_keeps_failing_says_why() {
     }
 }
 
+/// The tests' own `as_if_real` and `as_if_filing` hold when a directory comes after them: on a busy
+/// computer the demo's came late, and the test went on with made-up mail.
+#[test]
+fn what_a_test_makes_of_the_accounts_outlasts_a_late_directory() {
+    let mut m = downloading();
+    let demo = || {
+        let Answer::Directory(mut page) = directory(BackfillState::Partial, SyncState::Syncing { pages: 1 }) else { unreachable!() };
+        page.accounts[0].info.kind = "synthetic".into();
+        page.accounts[0].rights.can_send = false;
+        Ok(Answer::Directory(page))
+    };
+    let _ = m.answer(Req::Directory, demo(), 0.0);
+    assert_eq!(m.directory().accounts[0].info.kind, "synthetic");
+    for can in [true, false] {
+        m.as_if_filing(can);
+        let _ = m.answer(Req::Directory, demo(), 1.0);
+        let a = &m.directory().accounts[0];
+        assert_eq!((a.info.kind.as_str(), a.rights.can_send, a.write_rights.archive.is_some()), ("imap", true, can));
+    }
+}
+
 #[test]
 fn the_directory_says_its_over_before_the_sync_does() {
     let mut m = downloading();
