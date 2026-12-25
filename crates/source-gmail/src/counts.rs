@@ -14,6 +14,8 @@ const INBOX: &str = "INBOX";
 const AT_ONCE: usize = 3;
 /// The most labels counted.
 const MOST: usize = 500;
+/// Refusals in a row after which the labels left get no count: each one can hold up the mail too.
+const TRIES: usize = 3;
 
 /// The first count of every label, as far as it got: a round that ends early leaves the rest to
 /// the next one.
@@ -23,6 +25,8 @@ pub(crate) struct Counting {
     left: Option<Vec<String>>,
     /// Answers not kept in the mailbox yet: (label, total, unread).
     got: Vec<(String, u64, u64)>,
+    /// Refusals since the last answer.
+    refused: usize,
 }
 impl Counting {
     fn done(&self) -> bool {
@@ -63,8 +67,11 @@ pub(crate) async fn inbox_again(api: &Api, account: &str, out: &mut Vec<s::Chang
 
 /// Whether labels are still to be counted for the pass this progress is in: from its first page
 /// on, until each was asked for once (and nobody is at it now). New mail that takes several pages of
-/// history is no such pass.
+/// history is no such pass, nor is the end of a reconciling (Relist, then Sweep): the mail is here.
 pub fn counts_due(api: &Api, p: &s::Progress) -> bool {
+    if p.checkpoint.is_some() && p.continuation.as_deref().is_some_and(|v| matches!(serde_json::from_str(v), Ok(crate::Cursor::Sweep { .. }))) {
+        return false;
+    }
     let begun = api.counted.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     begun && p.continuation.is_some() && crate::inventory_pending(p) && api.counting.try_lock().is_ok_and(|c| !c.done())
 }
@@ -75,7 +82,7 @@ pub fn counts_due(api: &Api, p: &s::Progress) -> bool {
 pub async fn counts_over(api: &Api) {
     let mut counting = api.counting.lock().await;
     if counting.left.is_some() {
-        *counting = Counting { left: Some(vec![]), got: vec![] };
+        *counting = Counting { left: Some(vec![]), ..Counting::default() };
     }
 }
 
@@ -88,7 +95,7 @@ pub async fn count_labels<F: Future<Output = bool>>(api: &Api, account: &str, ke
 }
 async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn(Vec<s::Change>) -> F) {
     let mut counting = api.counting.lock().await;
-    let Counting { left, got } = &mut *counting;
+    let Counting { left, got, refused } = &mut *counting;
     if left.is_none() {
         *left = labels(api).await;
     }
@@ -111,13 +118,25 @@ async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn
     while let Some((id, n)) = answers.next().await {
         match n {
             Ok(n) => got.push((id.clone(), n.threads_total, n.threads_unread)),
-            // No answer about this label: it and the rest wait for the next call. Nor is a refusal of too
-            // many requests, even after waiting, one: the account is left to its mail for now.
-            Err(Error::Provider(p)) if p.retry_after.is_some() => break,
+            // Too many requests, even after waiting, or trouble at Google: no answer about this label. The
+            // account is left to its mail for now, and the next call asks again, but not without end.
+            Err(Error::Provider(p)) if p.retry_after.is_some() || matches!(p.kind, s::FailureKind::RateLimited | s::FailureKind::Unavailable) => {
+                *refused += 1;
+                if *refused >= TRIES {
+                    left.clear();
+                } else {
+                    // Behind the others, which may well be answered.
+                    left.retain(|l| *l != id);
+                    left.push(id);
+                }
+                break;
+            }
+            // Nor here: it and the rest wait for the next call.
             Err(Error::Offline | Error::NotSent | Error::Tls | Error::Authorization | Error::Credentials | Error::Throttled | Error::RetryAfter(_) | Error::InvalidCheckpoint) => break,
             // Refused, gone, unreadable: passed over.
             Err(_) => {}
         }
+        *refused = 0;
         left.retain(|l| *l != id);
         if id == INBOX && !hand_over(account, left, got, &keep).await {
             return;
@@ -414,10 +433,10 @@ mod tests {
         let plain = Server::new(Arc::new(mailbox_of_three)).await;
         plain.gate.add_permits(1000);
         let want = one_by_one(&plain.api(), "a").await;
-        for refused in ["labels/INBOX", "labels/Label_1"] {
+        for (refused, status) in [("labels/INBOX", 429), ("labels/Label_1", 429), ("labels/Label_1", 503)] {
             let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let now = slow.clone();
-            let server = Server::new(Arc::new(move |path: &str| if path == refused && now.load(Ordering::SeqCst) { (429, "Retry-After: 60\r\n", "{}".into()) } else { mailbox_of_three(path) })).await;
+            let server = Server::new(Arc::new(move |path: &str| if path == refused && now.load(Ordering::SeqCst) { (status, "Retry-After: 60\r\n", "{}".into()) } else { mailbox_of_three(path) })).await;
             server.gate.add_permits(1000);
             let api = server.api();
             Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
@@ -434,6 +453,54 @@ mod tests {
             api.pause_over();
             count_labels(&api, "a", keep).await;
             assert_eq!(*kept.lock().unwrap(), want, "{refused}");
+        }
+    }
+
+    /// A label that is refused every time is given up, and every other one has its count.
+    #[tokio::test]
+    async fn a_label_refused_again_and_again_is_given_up() {
+        let plain = Server::new(Arc::new(mailbox_of_three)).await;
+        plain.gate.add_permits(1000);
+        let all = one_by_one(&plain.api(), "a").await;
+        for (refused, status) in [(INBOX, 429), ("Label_1", 429), ("Label_1", 503)] {
+            let server = Server::new(Arc::new(move |path: &str| if path.strip_prefix("labels/") == Some(refused) { (status, "Retry-After: 60\r\n", "{}".into()) } else { mailbox_of_three(path) })).await;
+            server.gate.add_permits(1000);
+            let api = server.api();
+            Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+            let next = s::Progress { checkpoint: None, continuation: Some("x".into()) };
+            let kept = Mutex::new(Rows::new());
+            let mut calls = 0;
+            while calls == 0 || counts_due(&api, &next) {
+                calls += 1;
+                // Refused before the last of the others had its answer, it's asked for once more.
+                assert!(calls <= TRIES + AT_ONCE, "{refused} is asked for at every page");
+                count_labels(&api, "a", |c| {
+                    kept.lock().unwrap().extend(rows(&c));
+                    std::future::ready(true)
+                }).await;
+                api.pause_over();
+            }
+            let mut want = all.clone();
+            want.remove(&mailbox("a", refused));
+            assert_eq!(kept.into_inner().unwrap(), want, "{refused} {status}");
+        }
+    }
+
+    /// Where every count is refused, three pages are held up at most, not one for each label.
+    #[tokio::test]
+    async fn an_outage_ends_the_counts() {
+        for status in [429, 503] {
+            let server = Server::new(Arc::new(move |path: &str| if path.starts_with("labels/") { (status, "Retry-After: 60\r\n", "{}".into()) } else { mailbox_of_three(path) })).await;
+            server.gate.add_permits(1000);
+            let api = server.api();
+            Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+            let next = s::Progress { checkpoint: None, continuation: Some("x".into()) };
+            for _ in 0..TRIES {
+                count_labels(&api, "a", |_| std::future::ready(true)).await;
+                api.pause_over();
+            }
+            assert!(!counts_due(&api, &next), "{status}");
+            assert!(server.counted().len() <= TRIES * AT_ONCE, "{status}: {:?}", server.counted());
         }
     }
 
@@ -474,6 +541,10 @@ mod tests {
         let p = s::Progress { checkpoint: Some("100".into()), continuation: Some(next.into()) };
         assert!(!crate::inventory_pending(&p), "the probe's cursor is an ordinary history");
         assert!(!counts_due(&api, &p), "labels are counted for a first pass only");
+        // Nor when a history that had expired was caught up with.
+        let sweep = Some(r#"{"Sweep":{"generation":"g","head":"100"}}"#.to_owned());
+        assert!(!counts_due(&api, &s::Progress { checkpoint: Some("100".into()), continuation: sweep.clone() }));
+        assert!(counts_due(&api, &s::Progress { checkpoint: None, continuation: sweep }), "the end of a first pass");
     }
 
     /// Figures that weren't kept are read again, not handed over as new hours later.
