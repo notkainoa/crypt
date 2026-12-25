@@ -305,7 +305,7 @@ impl Worker {
                     w.run = 0;
                     w.writing = false;
                     self.withdraw_sends(Some(&a));
-                    self.store.interrupt_writes(&a)?;
+                    self.cut_off_writes(&a)?;
                     self.sync_end(&a, Err(Fault::Offline));
                 }
             } else {

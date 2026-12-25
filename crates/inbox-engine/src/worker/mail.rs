@@ -4,7 +4,7 @@ use super::*;
 use inbox_store::outbox::Job;
 
 pub(super) struct Settlement {
-    state: &'static str,
+    pub(super) state: &'static str,
     replacement: Option<String>,
 }
 impl Settlement {
@@ -111,7 +111,7 @@ pub(super) fn bound(j: &Job, fields: &[(String, bool, bool)]) -> Result<s::Bound
         }],
     })
 }
-async fn perform(
+pub(super) async fn perform(
     src: &dyn Source,
     j: &Job,
     epoch: u64,
@@ -326,8 +326,12 @@ impl Worker {
         if self.path == NetworkPath::Offline {
             return Ok(());
         }
-        // Never interrupt a claimed writer. A normal scan can resume from committed cursors.
+        // Never interrupt a claimed writer (but a set undone before its command, whose task ends below).
+        // A normal scan can resume from committed cursors.
         let w = self.accounts.get_mut(a).ok_or(Fault::Invalid)?;
+        if w.writing && w.sets.stop_undone(&mut self.store)? {
+            w.writing = false;
+        }
         if w.writing {
             return Ok(());
         }

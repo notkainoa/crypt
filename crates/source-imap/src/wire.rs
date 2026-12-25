@@ -1170,8 +1170,8 @@ impl Wire {
         let ids = self.gmail_command(format!("UID SEARCH X-GM-MSGID {message}")).await?.uids()?;
         match ids.as_slice() { [] => Ok(None), [uid] => Ok(Some(*uid)), _ => Err(Error::Protocol) }
     }
-    pub async fn gmail_store(&mut self, uid: u32, add: bool, labels: &[String]) -> Result<()> {
-        if labels.is_empty() { return Ok(()) }
+    pub async fn gmail_store(&mut self, uids: &[u32], add: bool, labels: &[String]) -> Result<()> {
+        if labels.is_empty() || uids.is_empty() { return Ok(()) }
         let mut args = Vec::new();
         for label in labels {
             if !label.is_ascii() || label.bytes().any(|b| b.is_ascii_control()) { return Err(Error::Protocol) }
@@ -1179,7 +1179,7 @@ impl Wire {
                 label.clone()
             } else { format!("\"{}\"", label.replace('\\', "\\\\").replace('"', "\\\"")) });
         }
-        self.gmail_command(format!("UID STORE {uid} {}X-GM-LABELS ({})", if add { "+" } else { "-" }, args.join(" "))).await?;
+        self.gmail_command(format!("UID STORE {} {}X-GM-LABELS ({})", super::uid_set(uids), if add { "+" } else { "-" }, args.join(" "))).await?;
         Ok(())
     }
     async fn run_command(&mut self, body: Option<CommandBody<'static>>, mode: QueryMode, extension: Option<Vec<u8>>) -> Result<Reply> {

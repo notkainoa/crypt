@@ -1683,7 +1683,7 @@ impl Worker {
                     self.withdraw_sends(Some(a));
                     crate::log::ok_or_note(
                         "store: interrupt_writes failed",
-                        self.store.interrupt_writes(a),
+                        self.cut_off_writes(a),
                     );
                 }
             }

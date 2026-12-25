@@ -36,7 +36,10 @@ impl Worker {
             return Ok(false);
         }
         if self.google_config(a)?.is_none() {
-            return self.start_imap_batch(a, req, limit);
+            return match self.start_gmail_set(a, req, limit)? {
+                Some(started) => Ok(started),
+                None => self.start_imap_batch(a, req, limit),
+            };
         }
         let timing = self.fixture && inbox_source::lab_var_os!("INBOX_TEST_TIMING").is_some();
         let t = Instant::now();

@@ -163,7 +163,7 @@ impl Worker {
                 }
                 named(self)?;
                 ACCESS.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
-                self.store.interrupt_writes(&key)?;
+                self.cut_off_writes(&key)?;
                 // (Not reset_linked_submission: its SMTP settings use this same token and stay.)
                 self.store.set_imap_signin_needed(&key, false)?;
                 if let Some(w) = self.accounts.remove(&key) {
