@@ -198,17 +198,41 @@ impl Remote {
                 Ok((Box::new(src), caps, false))
             }
             Self::Google(c, api) => {
-                let known = if replica {
-                    let d = dir.to_owned();
-                    let a = c.id.clone();
-                    tokio::task::spawn_blocking(move || Store::open(&d, false)?.google_known(&a))
-                        .await
-                        .map_err(|_| Fault::Closed)??
+                let gmail = if replica {
+                    let d_sub = dir.to_owned();
+                    let a_sub = c.id.clone();
+                    let subset: source_gmail::SubsetLoader = Arc::new(move |ids: Vec<String>| {
+                        let d = d_sub.clone();
+                        let a = a_sub.clone();
+                        Box::pin(async move {
+                            tokio::task::spawn_blocking(move || {
+                                Store::open(&d, false)?.google_subset(&a, &ids)
+                            })
+                            .await
+                            .map_err(|_| s::SourceError::Offline)?
+                            .map_err(|_| s::SourceError::Protocol)
+                        })
+                    });
+                    let d_all = dir.to_owned();
+                    let a_all = c.id.clone();
+                    let all: source_gmail::FullLoader = Arc::new(move || {
+                        let d = d_all.clone();
+                        let a = a_all.clone();
+                        Box::pin(async move {
+                            tokio::task::spawn_blocking(move || {
+                                Store::open(&d, false)?.google_known(&a)
+                            })
+                            .await
+                            .map_err(|_| s::SourceError::Offline)?
+                            .map_err(|_| s::SourceError::Protocol)
+                        })
+                    });
+                    Gmail::new_lazy(api, c.id, Some(c.email), subset, all)
                 } else {
-                    vec![]
+                    Gmail::new(api, c.id, Some(c.email), vec![])
                 };
                 Ok((
-                    Box::new(Gmail::new(api, c.id, Some(c.email), known)),
+                    Box::new(gmail),
                     "gmail.readonly history native-threads labels".into(),
                     true,
                 ))

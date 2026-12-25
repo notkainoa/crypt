@@ -707,6 +707,27 @@ fn collection(a: &str, id: &str, name: String, system: bool) -> s::Collection {
         },
     }
 }
+/// Lazy loader for the known entries of a subset of message keys (`Store::google_subset`).
+pub type SubsetLoader =
+    Arc<dyn Fn(Vec<String>) -> s::Call<'static, Vec<s::ReplicaEntry>> + Send + Sync>;
+/// Lazy loader for all known entries of the account (`Store::google_known`), run at most once.
+pub type FullLoader = Arc<dyn Fn() -> s::Call<'static, Vec<s::ReplicaEntry>> + Send + Sync>;
+
+struct KnownLoader {
+    subset: SubsetLoader,
+    all: FullLoader,
+}
+
+struct KnownState {
+    entries: BTreeMap<String, s::ReplicaEntry>,
+    /// True once `entries` holds the full account replica (passed eagerly or loaded via `all`).
+    all_loaded: bool,
+    /// Keys already loaded (found or absent) or mutated/erased while `!all_loaded`.
+    /// When `ensure_all_known` runs later on the same `Gmail`, these keys keep their in-memory
+    /// state (including erasures) over what the database snapshot returns.
+    loaded_keys: BTreeSet<String>,
+}
+
 pub struct Gmail {
     api: Arc<Api>,
     account: String,
@@ -718,7 +739,8 @@ pub struct Gmail {
     /// restart, which restarts that label's listing.
     relisted: Mutex<Option<(String, String, BTreeSet<String>)>>,
     first_pull: std::sync::atomic::AtomicBool,
-    known: Mutex<BTreeMap<String, s::ReplicaEntry>>,
+    known: Mutex<KnownState>,
+    loader: Option<KnownLoader>,
     labels: Mutex<BTreeSet<String>>,
     /// The pass whose front was walked by this source (its generation).
     pass: Mutex<Option<String>>,
@@ -738,10 +760,93 @@ impl Gmail {
             estimate: Default::default(),
             relisted: Default::default(),
             first_pull: true.into(),
-            known: Mutex::new(entries.into_iter().map(|e| (e.id.clone(), e)).collect()),
+            known: Mutex::new(KnownState {
+                entries: entries.into_iter().map(|e| (e.id.clone(), e)).collect(),
+                all_loaded: true,
+                loaded_keys: BTreeSet::new(),
+            }),
+            loader: None,
             labels: Default::default(),
             pass: Default::default(),
         }
+    }
+    /// Construct a `Gmail` source that defers reading the account's replica until `pull` needs it:
+    /// caught-up single-page history rounds ask `subset` for changed keys only (0 DB work when
+    /// nothing changed), while multi-page histories, continuations, scans, relists, sweeps,
+    /// front walks, and expired/unreadable histories load everything once via `all`.
+    pub fn new_lazy(
+        api: Arc<Api>,
+        account: String,
+        expected: Option<String>,
+        subset: SubsetLoader,
+        all: FullLoader,
+    ) -> Self {
+        Self {
+            api,
+            account,
+            expected,
+            baseline: Default::default(),
+            estimate: Default::default(),
+            relisted: Default::default(),
+            first_pull: true.into(),
+            known: Mutex::new(KnownState {
+                entries: BTreeMap::new(),
+                all_loaded: false,
+                loaded_keys: BTreeSet::new(),
+            }),
+            loader: Some(KnownLoader { subset, all }),
+            labels: Default::default(),
+            pass: Default::default(),
+        }
+    }
+    async fn ensure_all_known(&self, state: &mut KnownState) -> Result<()> {
+        if state.all_loaded {
+            return Ok(());
+        }
+        if let Some(loader) = &self.loader {
+            for e in (loader.all)().await? {
+                if !state.loaded_keys.contains(&e.id) {
+                    state.entries.insert(e.id.clone(), e);
+                }
+            }
+        }
+        state.all_loaded = true;
+        state.loaded_keys.clear();
+        Ok(())
+    }
+    async fn load_subset_known(
+        &self,
+        state: &mut KnownState,
+        lookup: Option<&LiveLookup<'_>>,
+        keys: Vec<String>,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if let Some(load) = lookup {
+            for e in load(keys).await? {
+                state.entries.insert(e.id.clone(), e);
+            }
+            return Ok(());
+        }
+        if state.all_loaded {
+            return Ok(());
+        }
+        let Some(loader) = &self.loader else {
+            return Ok(());
+        };
+        let mut missing = Vec::new();
+        for k in keys {
+            if state.loaded_keys.insert(k.clone()) {
+                missing.push(k);
+            }
+        }
+        if !missing.is_empty() {
+            for e in (loader.subset)(missing).await? {
+                state.entries.insert(e.id.clone(), e);
+            }
+        }
+        Ok(())
     }
     fn mid(&self, id: &str) -> String {
         format!("{}:g:m:{id}", self.account)
@@ -1372,7 +1477,7 @@ impl Gmail {
         after: Option<(u64, String)>,
         generation: Option<String>,
         size: usize,
-        known: &mut BTreeMap<String, s::ReplicaEntry>,
+        state: &mut KnownState,
     ) -> Result<s::ChangePage> {
         let live = follow.live;
         // What it reads is marked as seen by the pass under way, which then leaves it.
@@ -1408,39 +1513,44 @@ impl Gmail {
             }
             Err(e) if (e.not_found() || s::unreadable(&e).is_some()) && live => return Err(Error::InvalidCheckpoint),
             // A history page that can't be read (round 12) is treated as history gone: the
-            // mailbox is listed again, each message read alone.
-            Err(e) if (e.not_found() || s::unreadable(&e).is_some()) && !known.is_empty() => {
-                let h = self.profile().await?.history_id;
-                let mut labels: Vec<String> = self.labels.lock().await.iter().filter(|l| *l != "CHAT").cloned().collect();
-                for l in ["INBOX", "UNREAD", "STARRED", "SENT", "DRAFT", "SPAM", "TRASH", "IMPORTANT"] {
-                    if !labels.iter().any(|v| v == l) {
-                        labels.push(l.into());
+            // mailbox is listed again, each message read alone. Load everything before checking
+            // `is_empty()` so an unloaded lazy replica is never mistaken for an empty mailbox.
+            Err(e) if (e.not_found() || s::unreadable(&e).is_some()) && !live => {
+                self.ensure_all_known(state).await?;
+                if !state.entries.is_empty() {
+                    let h = self.profile().await?.history_id;
+                    let mut labels: Vec<String> = self.labels.lock().await.iter().filter(|l| *l != "CHAT").cloned().collect();
+                    for l in ["INBOX", "UNREAD", "STARRED", "SENT", "DRAFT", "SPAM", "TRASH", "IMPORTANT"] {
+                        if !labels.iter().any(|v| v == l) {
+                            labels.push(l.into());
+                        }
                     }
+                    return Ok(s::ChangePage {
+                        changes: vec![],
+                        end: more(Cursor::Relist {
+                            generation: uuid::Uuid::new_v4().to_string(),
+                            base: h,
+                            labels,
+                            at: 0,
+                            page: None,
+                            fetch: vec![],
+                        })?,
+                    });
+                } else if e.not_found() {
+                    let h = self.profile().await?.history_id;
+                    return self
+                        .scan(
+                            Pass::Inbox,
+                            uuid::Uuid::new_v4().to_string(),
+                            h,
+                            None,
+                            size,
+                            &mut state.entries,
+                        )
+                        .await;
+                } else {
+                    return Err(e);
                 }
-                return Ok(s::ChangePage {
-                    changes: vec![],
-                    end: more(Cursor::Relist {
-                        generation: uuid::Uuid::new_v4().to_string(),
-                        base: h,
-                        labels,
-                        at: 0,
-                        page: None,
-                        fetch: vec![],
-                    })?,
-                });
-            }
-            Err(e) if e.not_found() => {
-                let h = self.profile().await?.history_id;
-                return self
-                    .scan(
-                        Pass::Inbox,
-                        uuid::Uuid::new_v4().to_string(),
-                        h,
-                        None,
-                        size,
-                        known,
-                    )
-                    .await;
             }
             Err(e) => return Err(e),
         };
@@ -1488,14 +1598,16 @@ impl Gmail {
         events.sort_by(|a, b| a.0.cmp(&b.0));
         let n = events.len();
         let mut changes = vec![];
-        if let Some(load) = lookup
-            && n > 0
-        {
+        // If this round has more pages to come (another history page or more events than one
+        // page can take), load the full replica once before touching any entry so continuation
+        // pages never merge a stale database snapshot over earlier in-round edits or erasures.
+        if lookup.is_none() && !state.all_loaded && (h.next_page_token.is_some() || n > size) {
+            self.ensure_all_known(state).await?;
+        } else if n > 0 {
             let keys = events.iter().map(|((_, id), _)| self.mid(id)).collect();
-            for e in load(keys).await? {
-                known.insert(e.id.clone(), e);
-            }
+            self.load_subset_known(state, lookup, keys).await?;
         }
+        let known = &mut state.entries;
         let mut targets: Vec<_> = vec![];
         let mut taken = 0;
         let mut upto = None;
@@ -1819,7 +1931,8 @@ impl Gmail {
             }
             let keys: Vec<String> = ids.messages.iter().map(|i| self.mid(&i.id)).collect();
             let loaded = lookup(keys).await?;
-            let mut known = self.known.lock().await;
+            let mut state = self.known.lock().await;
+            let known = &mut state.entries;
             for e in loaded {
                 known.insert(e.id.clone(), e);
             }
@@ -1837,10 +1950,10 @@ impl Gmail {
                     continue;
                 }
                 match self.fetch(&i.id, true).await {
-                    Ok(m) => self.take(&mut known, m, Seen { newer_than: Some(0), ..Default::default() }, None, &mut out.changes).await?,
+                    Ok(m) => self.take(known, m, Seen { newer_than: Some(0), ..Default::default() }, None, &mut out.changes).await?,
                     Err(e) if e.not_found() => {}
                     Err(e) => match s::unreadable(&e) {
-                        Some(why) => self.mark(&mut known, &i.id, Some(&i.thread_id), &["INBOX".to_owned()], None, why, &mut out.changes).await,
+                        Some(why) => self.mark(known, &i.id, Some(&i.thread_id), &["INBOX".to_owned()], None, why, &mut out.changes).await,
                         None => return Err(e),
                     },
                 }
@@ -2665,23 +2778,32 @@ impl s::Source for Gmail {
                 // The walk reads the mailbox's size itself; the one read for the labels may be ten
                 // minutes old.
                 self.estimate.lock().await.take();
-                let mut page = self.front(f, &mut *self.known.lock().await).await?;
+                let mut state = self.known.lock().await;
+                self.ensure_all_known(&mut state).await?;
+                let mut page = self.front(f, &mut state.entries).await?;
                 counts::inbox_again(&self.api, &self.account, &mut page.changes).await;
                 return Ok(page);
             }
             if r.stream == LIVE_STREAM {
+                let has_continuation = r.progress.continuation.is_some();
                 let (start, page, after) = match r.progress.continuation.as_deref().map(serde_json::from_str::<Cursor>) {
                     Some(Ok(Cursor::History { start, page, after, .. })) => (start, page, after),
                     Some(_) => return Err(Error::InvalidCheckpoint),
                     None => (r.progress.checkpoint.ok_or(Error::InvalidCheckpoint)?, None, None),
                 };
                 let follow = Follow { live: true, pass: true, mark: self.pass.lock().await.clone() };
-                return self.history(None, follow, start, page, after, None, 64, &mut *self.known.lock().await).await;
+                let mut state = self.known.lock().await;
+                if has_continuation {
+                    self.ensure_all_known(&mut state).await?;
+                }
+                return self.history(None, follow, start, page, after, None, 64, &mut state).await;
             }
             if r.stream != STREAM {
                 return Err(Error::InvalidCheckpoint);
             }
             let size = r.page_size.min(256);
+            let from_finished_checkpoint =
+                r.progress.continuation.is_none() && r.progress.checkpoint.is_some();
             let cursor = if let Some(token) = r.progress.continuation {
                 serde_json::from_str(&token).map_err(|_| Error::InvalidCheckpoint)?
             } else if let Some(start) = r.progress.checkpoint {
@@ -2710,7 +2832,10 @@ impl s::Source for Gmail {
             if matches!(cursor, Cursor::Scan { .. } | Cursor::Chunk { .. }) {
                 counts::inbox_again(&self.api, &self.account, &mut counts).await;
             }
-            let mut known = self.known.lock().await;
+            let mut state = self.known.lock().await;
+            if !from_finished_checkpoint {
+                self.ensure_all_known(&mut state).await?;
+            }
             let estimate = self.estimate.lock().await.take();
             let mut page = match cursor {
                 Cursor::Scan {
@@ -2719,7 +2844,7 @@ impl s::Source for Gmail {
                     base,
                     page,
                 } => {
-                    self.scan(pass, generation, base, page, size, &mut known)
+                    self.scan(pass, generation, base, page, size, &mut state.entries)
                         .await
                 }
                 Cursor::Chunk {
@@ -2729,7 +2854,7 @@ impl s::Source for Gmail {
                     page,
                     ids,
                 } => {
-                    self.chunk(pass, generation, base, page, ids, false, &mut known)
+                    self.chunk(pass, generation, base, page, ids, false, &mut state.entries)
                         .await
                 }
                 Cursor::History {
@@ -2739,13 +2864,14 @@ impl s::Source for Gmail {
                     generation,
                     ..
                 } => {
-                    self.history(None, Follow::default(), start, page, after, generation, size, &mut known)
+                    self.history(None, Follow::default(), start, page, after, generation, size, &mut state)
                         .await
                 }
                 Cursor::Relist { generation, base, labels, at, page, fetch } => {
-                    self.relist(generation, base, labels, at, page, fetch, size, &mut known).await
+                    self.relist(generation, base, labels, at, page, fetch, size, &mut state.entries).await
                 }
                 Cursor::Sweep { generation, head } => {
+                    let known = &mut state.entries;
                     let missing: Vec<_> = known
                         .iter()
                         .filter(|(_, e)| e.generation.as_deref() != Some(&generation))
@@ -2770,12 +2896,12 @@ impl s::Source for Gmail {
                         .buffered(6);
                     while let Some((id, m)) = reads.try_next().await? {
                         if let Got::Unreadable(why) = m {
-                            self.mark(&mut known, &id, None, &[], Some(&generation), why, &mut changes).await;
+                            self.mark(known, &id, None, &[], Some(&generation), why, &mut changes).await;
                         } else if let Got::Message(m) = m {
-                            self.take(&mut known, *m, Seen { newer_than: head.parse().ok(), ..Default::default() }, Some(&generation), &mut changes)
+                            self.take(known, *m, Seen { newer_than: head.parse().ok(), ..Default::default() }, Some(&generation), &mut changes)
                                 .await?;
                         } else {
-                            self.erased(&mut known, &id, &mut changes);
+                            self.erased(known, &id, &mut changes);
                         }
                     }
                     let end = if has_more {
@@ -2894,5 +3020,951 @@ impl s::Source for Gmail {
                 }],
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod lazy_known_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    type Handler =
+        Arc<dyn Fn(&str, &str) -> (u16, String, String) + Send + Sync>;
+
+    struct MockGoogle {
+        base: String,
+        requests: Arc<StdMutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockGoogle {
+        async fn start(handler: Handler) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().expect("addr").port());
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let log = requests.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((mut c, _)) = listener.accept().await {
+                    let log = log.clone();
+                    let handler = handler.clone();
+                    tokio::spawn(async move {
+                        let mut seen = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match c.read(&mut buf).await {
+                                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                                    _ => return,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&seen).into_owned();
+                            seen.clear();
+                            let target = head.split(' ').nth(1).unwrap_or("");
+                            let (raw_path, qs) = target.split_once('?').unwrap_or((target, ""));
+                            let path = raw_path
+                                .trim_start_matches("/gmail/v1/users/me/")
+                                .to_owned();
+                            log.lock().unwrap().push(format!("{path}?{qs}"));
+                            let (status, extra_headers, body) = handler(&path, qs);
+                            let resp = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}\r\n{body}",
+                                body.len()
+                            );
+                            if c.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            Self { base, requests, task }
+        }
+
+        fn api(&self) -> Arc<Api> {
+            let access = oauth::Access {
+                token: zeroize::Zeroizing::new("test-token".into()),
+                expires: Instant::now() + Duration::from_secs(3600),
+            };
+            Arc::new(
+                Api::new(
+                    Some(&self.base),
+                    &oauth::ClientConfig::BuiltIn,
+                    Some(access),
+                    None,
+                )
+                .expect("api"),
+            )
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn sorted_requests(&self) -> Vec<String> {
+            let mut v = self.requests();
+            v.sort();
+            v
+        }
+
+        fn clear_requests(&self) {
+            self.requests.lock().unwrap().clear();
+        }
+    }
+
+    impl Drop for MockGoogle {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn replica_entry(acct: &str, id: &str, labels: &[&str], at: u64, row: i64) -> s::ReplicaEntry {
+        let mut boxes: Vec<String> = labels.iter().map(|l| mailbox(acct, l)).collect();
+        boxes.sort();
+        boxes.dedup();
+        s::ReplicaEntry {
+            id: format!("{acct}:g:m:{id}"),
+            boxes,
+            unread: labels.contains(&"UNREAD"),
+            starred: labels.contains(&"STARRED"),
+            generation: Some("gen0".into()),
+            size_estimate: Some(512),
+            date_ms: 1_700_000_000_000 + row * 1000,
+            at,
+            row,
+        }
+    }
+
+    fn msg_json(id: &str, thr: &str, history_id: u64, labels: &[&str], date_ms: i64) -> String {
+        let lbls: Vec<String> = labels.iter().map(|l| format!("\"{l}\"")).collect();
+        format!(
+            r#"{{"id":"{id}","threadId":"{thr}","historyId":"{history_id}","labelIds":[{}],"snippet":"Hello {id}","internalDate":"{date_ms}","sizeEstimate":512,"payload":{{"mimeType":"text/plain","headers":[{{"name":"From","value":"Alice <a@example.test>"}},{{"name":"To","value":"Me <me@example.test>"}},{{"name":"Subject","value":"Subj {id}"}},{{"name":"Message-ID","value":"<{id}@example.test>"}}]}}}}"#,
+            lbls.join(",")
+        )
+    }
+
+    fn clone_entry(e: &s::ReplicaEntry) -> s::ReplicaEntry {
+        s::ReplicaEntry {
+            id: e.id.clone(),
+            boxes: e.boxes.clone(),
+            unread: e.unread,
+            starred: e.starred,
+            generation: e.generation.clone(),
+            size_estimate: e.size_estimate,
+            date_ms: e.date_ms,
+            at: e.at,
+            row: e.row,
+        }
+    }
+
+    fn clone_map(m: &BTreeMap<String, s::ReplicaEntry>) -> BTreeMap<String, s::ReplicaEntry> {
+        m.iter().map(|(k, v)| (k.clone(), clone_entry(v))).collect()
+    }
+
+    fn make_loaders(
+        db: Arc<StdMutex<BTreeMap<String, s::ReplicaEntry>>>,
+    ) -> (
+        SubsetLoader,
+        FullLoader,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<StdMutex<Vec<Vec<String>>>>,
+    ) {
+        let subset_calls = Arc::new(AtomicUsize::new(0));
+        let all_calls = Arc::new(AtomicUsize::new(0));
+        let subset_args = Arc::new(StdMutex::new(Vec::<Vec<String>>::new()));
+
+        let db_s = db.clone();
+        let sc = subset_calls.clone();
+        let sa = subset_args.clone();
+        let subset: SubsetLoader = Arc::new(move |ids: Vec<String>| {
+            sc.fetch_add(1, Ordering::SeqCst);
+            sa.lock().unwrap().push(ids.clone());
+            let rows: Vec<s::ReplicaEntry> = {
+                let g = db_s.lock().unwrap();
+                ids.iter().filter_map(|k| g.get(k).map(clone_entry)).collect()
+            };
+            Box::pin(async move { Ok(rows) })
+        });
+
+        let db_a = db;
+        let ac = all_calls.clone();
+        let all: FullLoader = Arc::new(move || {
+            ac.fetch_add(1, Ordering::SeqCst);
+            let rows: Vec<s::ReplicaEntry> =
+                db_a.lock().unwrap().values().map(clone_entry).collect();
+            Box::pin(async move { Ok(rows) })
+        });
+
+        (subset, all, subset_calls, all_calls, subset_args)
+    }
+
+    #[test]
+    fn lazy_known_paths_zero_change_subset_multipage_empty_vs_unloaded_and_fallbacks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let acct = "g1";
+            let db_map: BTreeMap<String, s::ReplicaEntry> = (1..=10)
+                .map(|i| {
+                    let e = replica_entry(acct, &format!("m{i}"), &["INBOX", "UNREAD"], 100, i);
+                    (e.id.clone(), e)
+                })
+                .collect();
+
+            // (a) 0-change caught-up history poll: 0 subset loads, 0 full loads.
+            {
+                let mock = MockGoogle::start(Arc::new(|path, _| match path {
+                    "profile" => (
+                        200,
+                        String::new(),
+                        r#"{"emailAddress":"me@example.test","historyId":"100","messagesTotal":10}"#.into(),
+                    ),
+                    "labels" => (
+                        200,
+                        String::new(),
+                        r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"},{"id":"UNREAD","name":"UNREAD","type":"system"},{"id":"STARRED","name":"STARRED","type":"system"}]}"#.into(),
+                    ),
+                    "history" => (200, String::new(), r#"{"historyId":"100"}"#.into()),
+                    other => panic!("unexpected path {other}"),
+                }))
+                .await;
+                let db = Arc::new(StdMutex::new(clone_map(&db_map)));
+                let (subset, all, sc, ac, _) = make_loaders(db);
+                let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+                let _ = s::Source::discover(&g).await.expect("discover");
+                assert_eq!(sc.load(Ordering::SeqCst), 0);
+                assert_eq!(ac.load(Ordering::SeqCst), 0);
+
+                let page = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("pull 0-change");
+                assert!(matches!(page.end, s::PageEnd::Complete(ref h) if h == "100"));
+                assert_eq!(sc.load(Ordering::SeqCst), 0, "0-change poll must not call google_subset");
+                assert_eq!(ac.load(Ordering::SeqCst), 0, "0-change poll must not call google_known");
+            }
+
+            // (b) Small-change caught-up history poll (m1 starred, m2 deleted): 1 subset load of ONLY [m1, m2], 0 full loads.
+            {
+                let mock = MockGoogle::start(Arc::new(|path, _| match path {
+                    "history" => (
+                        200,
+                        String::new(),
+                        r#"{"historyId":"102","history":[{"id":"101","labelsAdded":[{"message":{"id":"m1","threadId":"t1","labelIds":["INBOX","UNREAD","STARRED"]},"labelIds":["STARRED"]}]},{"id":"102","messagesDeleted":[{"message":{"id":"m2","threadId":"t2"}}]}]}"#.into(),
+                    ),
+                    other => panic!("unexpected path {other}"),
+                }))
+                .await;
+                let db = Arc::new(StdMutex::new(clone_map(&db_map)));
+                let (subset, all, sc, ac, sa) = make_loaders(db);
+                let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+                let page = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("pull 2-change");
+                assert!(matches!(page.end, s::PageEnd::Complete(ref h) if h == "102"));
+                assert_eq!(ac.load(Ordering::SeqCst), 0);
+                assert_eq!(sc.load(Ordering::SeqCst), 1);
+                let asked = sa.lock().unwrap()[0].clone();
+                assert_eq!(asked, vec!["g1:g:m:m1".to_owned(), "g1:g:m:m2".to_owned()]);
+                assert!(page.changes.iter().any(|c| matches!(c, s::Change::Labels { entry, starred: true, .. } if entry == "g1:g:m:m1")));
+                assert!(page.changes.iter().any(|c| matches!(c, s::Change::RemoveEntry(k) if k == "g1:g:m:m2")));
+            }
+
+            // (c1) Watch-point #1: Multi-page history (nextPageToken present on page 1, deleting m1 on page 1).
+            //      Must load full replica ONCE upfront before touching page 1; page 2 does not reload; m1 stays erased.
+            {
+                let mock = MockGoogle::start(Arc::new(|path, qs| match path {
+                    "history" if !qs.contains("pageToken=p2") => (
+                        200,
+                        String::new(),
+                        r#"{"historyId":"105","nextPageToken":"p2","history":[{"id":"101","messagesDeleted":[{"message":{"id":"m1","threadId":"t1"}}]}]}"#.into(),
+                    ),
+                    "history" => (
+                        200,
+                        String::new(),
+                        r#"{"historyId":"105","history":[{"id":"104","messagesDeleted":[{"message":{"id":"m1","threadId":"t1"}}]}]}"#.into(),
+                    ),
+                    other => panic!("unexpected path {other}"),
+                }))
+                .await;
+                let db = Arc::new(StdMutex::new(clone_map(&db_map)));
+                let (subset, all, sc, ac, _) = make_loaders(db);
+                let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+                let p1 = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("multipage p1");
+                let s::PageEnd::More(tok) = p1.end else { panic!("expected More") };
+                assert_eq!(ac.load(Ordering::SeqCst), 1, "multi-page history loads full replica upfront");
+                assert_eq!(sc.load(Ordering::SeqCst), 0);
+                assert!(p1.changes.iter().any(|c| matches!(c, s::Change::RemoveEntry(k) if k == "g1:g:m:m1")));
+
+                // Page 2 sees m1 already erased in memory (no duplicate RemoveEntry, no second full load).
+                let p2 = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: Some(tok) },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("multipage p2");
+                assert!(matches!(p2.end, s::PageEnd::Complete(ref h) if h == "105"));
+                assert_eq!(ac.load(Ordering::SeqCst), 1, "full replica loaded at most once");
+                assert!(!p2.changes.iter().any(|c| matches!(c, s::Change::RemoveEntry(k) if k == "g1:g:m:m1")));
+            }
+
+            // (c2) Watch-point #1 belt-and-suspenders: single-page subset load erases m1 and stars m2,
+            //      then a later call on the same Gmail triggers ensure_all_known against a DB snapshot
+            //      that still has m1 and unstarred m2 -> m1 must NOT come back and m2 must stay starred.
+            {
+                let step = Arc::new(AtomicUsize::new(0));
+                let step_h = step.clone();
+                let mock = MockGoogle::start(Arc::new(move |path, _| match path {
+                    "history" => {
+                        if step_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (
+                                200,
+                                String::new(),
+                                r#"{"historyId":"102","history":[{"id":"101","messagesDeleted":[{"message":{"id":"m1","threadId":"t1"}}]},{"id":"102","labelsAdded":[{"message":{"id":"m2","threadId":"t2","labelIds":["INBOX","UNREAD","STARRED"]},"labelIds":["STARRED"]}]}]}"#.into(),
+                            )
+                        } else {
+                            (404, String::new(), r#"{"error":{"code":404,"message":"notFound"}}"#.into())
+                        }
+                    }
+                    "profile" => (200, String::new(), r#"{"emailAddress":"me@example.test","historyId":"200","messagesTotal":9}"#.into()),
+                    other => panic!("unexpected path {other}"),
+                }))
+                .await;
+                let db = Arc::new(StdMutex::new(clone_map(&db_map)));
+                let (subset, all, sc, ac, _) = make_loaders(db);
+                let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+
+                let p1 = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("subset pull");
+                assert!(matches!(p1.end, s::PageEnd::Complete(_)));
+                assert_eq!(sc.load(Ordering::SeqCst), 1);
+                assert_eq!(ac.load(Ordering::SeqCst), 0);
+
+                // Second pull hits 404 -> calls ensure_all_known against stale DB snapshot still holding m1 & unstarred m2.
+                let p2 = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("102".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("expired after subset");
+                assert!(matches!(p2.end, s::PageEnd::More(ref tok) if tok.contains("Relist")));
+                assert_eq!(ac.load(Ordering::SeqCst), 1);
+                let ks = g.known.lock().await;
+                assert!(!ks.entries.contains_key("g1:g:m:m1"), "erased m1 must never be resurrected by full load");
+                assert!(ks.entries["g1:g:m:m2"].starred, "edited m2 must keep in-memory state over stale DB");
+                assert_eq!(ks.entries.len(), 9, "remaining 8 unloaded entries loaded cleanly");
+            }
+
+            // (d) Watch-point #3 ("Empty isn't unknown"):
+            //     1. Non-empty DB + expired history (404) on fresh lazy Gmail -> Relist (NOT Scan!).
+            //     2. Truly empty DB + expired history (404) on fresh lazy Gmail -> Scan!
+            //     3. Non-empty DB + unreadable history (corrupt JSON) -> Relist!
+            {
+                let mock = MockGoogle::start(Arc::new(|path, _| match path {
+                    "history" => (404, String::new(), r#"{"error":{"code":404,"message":"notFound"}}"#.into()),
+                    "profile" => (200, String::new(), r#"{"emailAddress":"me@example.test","historyId":"200","messagesTotal":10}"#.into()),
+                    "messages" => (200, String::new(), r#"{"messages":[]}"#.into()),
+                    other => panic!("unexpected path {other}"),
+                }))
+                .await;
+                // Non-empty DB -> Relist
+                let (subset, all, _, ac, _) = make_loaders(Arc::new(StdMutex::new(clone_map(&db_map))));
+                let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+                let p = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("expired non-empty");
+                assert_eq!(ac.load(Ordering::SeqCst), 1);
+                assert!(
+                    matches!(p.end, s::PageEnd::More(ref tok) if tok.contains("Relist")),
+                    "unloaded non-empty DB must Relist on 404"
+                );
+
+                // Truly empty DB -> Scan (finishes Inbox/Starred/All scan, not Relist)
+                let (subset2, all2, _, ac2, _) = make_loaders(Arc::new(StdMutex::new(BTreeMap::new())));
+                let g2 = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset2, all2);
+                let p2 = s::Source::pull(
+                    &g2,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("expired truly empty");
+                assert_eq!(ac2.load(Ordering::SeqCst), 1);
+                assert!(
+                    !matches!(p2.end, s::PageEnd::More(ref tok) if tok.contains("Relist")),
+                    "truly empty DB must Scan, not Relist"
+                );
+            }
+
+            // Unreadable history JSON on non-empty DB -> loads full replica and returns Relist.
+            {
+                let mock = MockGoogle::start(Arc::new(|path, _| match path {
+                    "history" => (200, String::new(), "not-json{".into()),
+                    "profile" => (200, String::new(), r#"{"emailAddress":"me@example.test","historyId":"200","messagesTotal":10}"#.into()),
+                    other => panic!("unexpected path {other}"),
+                }))
+                .await;
+                let (subset, all, _, ac, _) = make_loaders(Arc::new(StdMutex::new(clone_map(&db_map))));
+                let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+                let p = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: Some("100".into()), continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("unreadable non-empty");
+                assert_eq!(ac.load(Ordering::SeqCst), 1);
+                assert!(matches!(p.end, s::PageEnd::More(ref tok) if tok.contains("Relist")));
+            }
+
+            // (e) Initial Scan (no checkpoint) and Sweep continuation load full replica once.
+            {
+                let mock = MockGoogle::start(Arc::new(|path, _| match path {
+                    "profile" => (200, String::new(), r#"{"emailAddress":"me@example.test","historyId":"200","messagesTotal":0}"#.into()),
+                    "messages" => (200, String::new(), r#"{"messages":[]}"#.into()),
+                    "labels/INBOX" => (200, String::new(), r#"{"id":"INBOX","messagesTotal":0,"messagesUnread":0}"#.into()),
+                    other => panic!("unexpected path {other}"),
+                }))
+                .await;
+                let (subset, all, sc, ac, _) = make_loaders(Arc::new(StdMutex::new(BTreeMap::new())));
+                let g = Gmail::new_lazy(mock.api(), acct.into(), Some("me@example.test".into()), subset, all);
+                let _ = s::Source::pull(
+                    &g,
+                    s::PullRequest {
+                        stream: STREAM.into(),
+                        progress: s::Progress { checkpoint: None, continuation: None },
+                        page_size: 64,
+                        new_only: false,
+                    },
+                )
+                .await
+                .expect("scan");
+                assert_eq!(ac.load(Ordering::SeqCst), 1);
+                assert_eq!(sc.load(Ordering::SeqCst), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn randomized_history_parity_lazy_vs_eager() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let acct = "g1";
+            let mut seed: u64 = 0x2026_1225_9988_7766;
+            let mut next_u64 = || -> u64 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+
+            let all_labels = ["INBOX", "UNREAD", "STARRED", "IMPORTANT", "Label_1"];
+
+            for trial in 0..40usize {
+                let init_n = (next_u64() % 18) as usize;
+                let mut db_entries = Vec::new();
+                let mut server_msgs: BTreeMap<String, (String, u64, Vec<&'static str>, i64)> = BTreeMap::new();
+                for i in 1..=init_n {
+                    let id = format!("m{i}");
+                    let thr = format!("t{i}");
+                    let mut lbls = Vec::new();
+                    for &l in &all_labels {
+                        if next_u64() % 2 == 0 {
+                            lbls.push(l);
+                        }
+                    }
+                    let at = if next_u64() % 3 == 0 { 100 } else { 0 };
+                    let mut e = replica_entry(acct, &id, &lbls, at, i as i64);
+                    if next_u64() % 5 == 0 {
+                        e.size_estimate = None; // forces meta fetch path too
+                    }
+                    db_entries.push(e);
+                    server_msgs.insert(id, (thr, 100, lbls, 1_700_000_000_000 + (i as i64) * 1000));
+                }
+
+                // Decide scenario: 0 = empty history, 1..6 = single-page events, 7 = multi-page, 8 = expired 404.
+                let kind = next_u64() % 9;
+                let mut page1_recs = Vec::new();
+                let mut page2_recs = Vec::new();
+                let mut h_id = 100u64;
+
+                let mut push_random_event = |recs: &mut Vec<String>, h_id: &mut u64, next_u64: &mut dyn FnMut() -> u64| {
+                    *h_id += 1;
+                    let ev_kind = next_u64() % 4;
+                    if ev_kind == 0 || server_msgs.is_empty() {
+                        // Message added
+                        let new_i = server_msgs.len() + 100 + (*h_id as usize);
+                        let id = format!("m{new_i}");
+                        let thr = format!("t{new_i}");
+                        let lbls = vec!["INBOX", "UNREAD"];
+                        server_msgs.insert(id.clone(), (thr.clone(), *h_id, lbls, 1_700_001_000_000 + (*h_id as i64) * 1000));
+                        recs.push(format!(
+                            r#"{{"id":"{}","messagesAdded":[{{"message":{{"id":"{id}","threadId":"{thr}"}}}}]}}"#,
+                            *h_id
+                        ));
+                    } else {
+                        let keys: Vec<String> = server_msgs.keys().cloned().collect();
+                        let id = keys[(next_u64() as usize) % keys.len()].clone();
+                        let (thr, _, lbls, _) = server_msgs.get_mut(&id).unwrap();
+                        let thr = thr.clone();
+                        if ev_kind == 1 {
+                            // Label added or removed (with full labelIds or bare archived)
+                            let target = all_labels[(next_u64() as usize) % all_labels.len()];
+                            if lbls.contains(&target) {
+                                lbls.retain(|l| *l != target);
+                                if lbls.is_empty() {
+                                    // Bare label removal leaving no labels (archived read message)
+                                    recs.push(format!(
+                                        r#"{{"id":"{}","labelsRemoved":[{{"message":{{"id":"{id}","threadId":"{thr}"}},"labelIds":["{target}"]}}]}}"#,
+                                        *h_id
+                                    ));
+                                } else {
+                                    let cur: Vec<String> = lbls.iter().map(|l| format!("\"{l}\"")).collect();
+                                    recs.push(format!(
+                                        r#"{{"id":"{}","labelsRemoved":[{{"message":{{"id":"{id}","threadId":"{thr}","labelIds":[{}]}},"labelIds":["{target}"]}}]}}"#,
+                                        *h_id,
+                                        cur.join(",")
+                                    ));
+                                }
+                            } else {
+                                lbls.push(target);
+                                let cur: Vec<String> = lbls.iter().map(|l| format!("\"{l}\"")).collect();
+                                recs.push(format!(
+                                    r#"{{"id":"{}","labelsAdded":[{{"message":{{"id":"{id}","threadId":"{thr}","labelIds":[{}]}},"labelIds":["{target}"]}}]}}"#,
+                                    *h_id,
+                                    cur.join(",")
+                                ));
+                            }
+                        } else if ev_kind == 2 {
+                            // Message deleted (including occasionally an already-absent ID)
+                            server_msgs.remove(&id);
+                            recs.push(format!(
+                                r#"{{"id":"{}","messagesDeleted":[{{"message":{{"id":"{id}","threadId":"{thr}"}}}}]}}"#,
+                                *h_id
+                            ));
+                        } else {
+                            // Unknown/already-deleted ID
+                            recs.push(format!(
+                                r#"{{"id":"{}","messagesDeleted":[{{"message":{{"id":"ghost{trial}","threadId":"tghost"}}}}]}}"#,
+                                *h_id
+                            ));
+                        }
+                    }
+                };
+
+                if (1..=6).contains(&kind) {
+                    let count = (next_u64() % 6 + 1) as usize;
+                    for _ in 0..count {
+                        push_random_event(&mut page1_recs, &mut h_id, &mut next_u64);
+                    }
+                } else if kind == 7 {
+                    for _ in 0..3 {
+                        push_random_event(&mut page1_recs, &mut h_id, &mut next_u64);
+                    }
+                    for _ in 0..3 {
+                        push_random_event(&mut page2_recs, &mut h_id, &mut next_u64);
+                    }
+                }
+
+                let expired = kind == 8;
+                let final_hid = h_id.max(100);
+                let msgs_snap = Arc::new(server_msgs);
+                let p1_body = if page2_recs.is_empty() {
+                    format!(r#"{{"historyId":"{final_hid}","history":[{}]}}"#, page1_recs.join(","))
+                } else {
+                    format!(
+                        r#"{{"historyId":"{final_hid}","nextPageToken":"p2","history":[{}]}}"#,
+                        page1_recs.join(",")
+                    )
+                };
+                let p2_body = format!(
+                    r#"{{"historyId":"{final_hid}","history":[{}]}}"#,
+                    page2_recs.join(",")
+                );
+                let total_msgs = msgs_snap.len();
+
+                let make_mock = || {
+                    let msgs_snap = msgs_snap.clone();
+                    let p1_body = p1_body.clone();
+                    let p2_body = p2_body.clone();
+                    MockGoogle::start(Arc::new(move |path, qs| match path {
+                        "profile" => (
+                            200,
+                            String::new(),
+                            format!(
+                                r#"{{"emailAddress":"me@example.test","historyId":"{final_hid}","messagesTotal":{total_msgs}}}"#
+                            ),
+                        ),
+                        "labels" => (
+                            200,
+                            String::new(),
+                            r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"},{"id":"UNREAD","name":"UNREAD","type":"system"},{"id":"STARRED","name":"STARRED","type":"system"},{"id":"IMPORTANT","name":"IMPORTANT","type":"system"},{"id":"Label_1","name":"Work","type":"user"}]}"#.into(),
+                        ),
+                        "history" if expired => (
+                            404,
+                            String::new(),
+                            r#"{"error":{"code":404,"message":"notFound"}}"#.into(),
+                        ),
+                        "history" if qs.contains("pageToken=p2") => (200, String::new(), p2_body.clone()),
+                        "history" => (200, String::new(), p1_body.clone()),
+                        "messages" => (200, String::new(), r#"{"messages":[]}"#.into()),
+                        p if p.starts_with("messages/") => {
+                            let id = &p[9..];
+                            if let Some((thr, mh, lbls, dt)) = msgs_snap.get(id) {
+                                (200, String::new(), msg_json(id, thr, *mh, lbls, *dt))
+                            } else {
+                                (404, String::new(), r#"{"error":{"code":404,"message":"notFound"}}"#.into())
+                            }
+                        }
+                        other => panic!("unexpected path {other}"),
+                    }))
+                };
+
+                // Run EAGER (old way)
+                let mock_old = make_mock().await;
+                let g_old = Gmail::new(
+                    mock_old.api(),
+                    acct.into(),
+                    Some("me@example.test".into()),
+                    db_entries.iter().map(clone_entry).collect(),
+                );
+                let _ = s::Source::discover(&g_old).await.expect("old discover");
+                let mut old_changes = Vec::new();
+                let mut old_ends = Vec::new();
+                let mut prog = s::Progress { checkpoint: Some("100".into()), continuation: None };
+                for _ in 0..4 {
+                    let page = s::Source::pull(
+                        &g_old,
+                        s::PullRequest { stream: STREAM.into(), progress: prog.clone(), page_size: 64, new_only: false },
+                    )
+                    .await
+                    .expect("old pull");
+                    old_changes.extend(page.changes);
+                    match &page.end {
+                        s::PageEnd::Complete(h) => {
+                            old_ends.push(format!("Complete:{h}"));
+                            break;
+                        }
+                        s::PageEnd::More(tok) if tok.contains("Relist") || tok.contains("Scan") => {
+                            old_ends.push(if tok.contains("Relist") { "Relist".into() } else { "Scan".into() });
+                            break;
+                        }
+                        s::PageEnd::More(tok) => {
+                            old_ends.push("More:History".into());
+                            prog.continuation = Some(tok.clone());
+                        }
+                        _ => panic!("unexpected PageEnd"),
+                    }
+                }
+
+                // Run LAZY (new way)
+                let mock_new = make_mock().await;
+                let db_map: BTreeMap<String, s::ReplicaEntry> =
+                    db_entries.into_iter().map(|e| (e.id.clone(), e)).collect();
+                let (subset, all, sc, ac, _) = make_loaders(Arc::new(StdMutex::new(db_map)));
+                let g_new = Gmail::new_lazy(
+                    mock_new.api(),
+                    acct.into(),
+                    Some("me@example.test".into()),
+                    subset,
+                    all,
+                );
+                let _ = s::Source::discover(&g_new).await.expect("new discover");
+                let mut new_changes = Vec::new();
+                let mut new_ends = Vec::new();
+                let mut prog = s::Progress { checkpoint: Some("100".into()), continuation: None };
+                for _ in 0..4 {
+                    let page = s::Source::pull(
+                        &g_new,
+                        s::PullRequest { stream: STREAM.into(), progress: prog.clone(), page_size: 64, new_only: false },
+                    )
+                    .await
+                    .expect("new pull");
+                    new_changes.extend(page.changes);
+                    match &page.end {
+                        s::PageEnd::Complete(h) => {
+                            new_ends.push(format!("Complete:{h}"));
+                            break;
+                        }
+                        s::PageEnd::More(tok) if tok.contains("Relist") || tok.contains("Scan") => {
+                            new_ends.push(if tok.contains("Relist") { "Relist".into() } else { "Scan".into() });
+                            break;
+                        }
+                        s::PageEnd::More(tok) => {
+                            new_ends.push("More:History".into());
+                            prog.continuation = Some(tok.clone());
+                        }
+                        _ => panic!("unexpected PageEnd"),
+                    }
+                }
+
+                assert_eq!(new_ends, old_ends, "trial {trial} (kind={kind}) PageEnd mismatch");
+                assert_eq!(
+                    format!("{new_changes:?}"),
+                    format!("{old_changes:?}"),
+                    "trial {trial} (kind={kind}) changes/order mismatch"
+                );
+                assert_eq!(
+                    mock_new.sorted_requests(),
+                    mock_old.sorted_requests(),
+                    "trial {trial} (kind={kind}) Google HTTP requests mismatch"
+                );
+                if kind == 0 {
+                    assert_eq!(ac.load(Ordering::SeqCst), 0);
+                    assert_eq!(sc.load(Ordering::SeqCst), 0);
+                } else if (1..=6).contains(&kind) {
+                    assert_eq!(ac.load(Ordering::SeqCst), 0);
+                } else {
+                    assert_eq!(ac.load(Ordering::SeqCst), 1);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn request_counts_match_eager_when_idle_active_and_rate_limited() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let acct = "g1";
+            let db_entries: Vec<s::ReplicaEntry> = (1..=10)
+                .map(|i| replica_entry(acct, &format!("m{i}"), &["INBOX", "UNREAD"], 100, i))
+                .collect();
+            let db_map: BTreeMap<String, s::ReplicaEntry> =
+                db_entries.iter().map(|e| (e.id.clone(), clone_entry(e))).collect();
+
+            // Helper: simulate N caught-up rounds sharing one Api (catalog cached 10 min, just like Worker).
+            let run_rounds = |lazy: bool, rounds: usize, mock: &MockGoogle| {
+                let db_entries: Vec<s::ReplicaEntry> = db_entries.iter().map(clone_entry).collect();
+                let db_map = clone_map(&db_map);
+                let api = mock.api();
+                async move {
+                    let mut all_loads = 0usize;
+                    let mut subset_loads = 0usize;
+                    let mut results = Vec::new();
+                    let mut ck = "100".to_owned();
+                    for _ in 0..rounds {
+                        let (g, sc, ac) = if lazy {
+                            let (subset, all, sc, ac, _) =
+                                make_loaders(Arc::new(StdMutex::new(clone_map(&db_map))));
+                            (
+                                Gmail::new_lazy(api.clone(), acct.into(), Some("me@example.test".into()), subset, all),
+                                Some(sc),
+                                Some(ac),
+                            )
+                        } else {
+                            all_loads += 1; // eager Remote::open_source always calls google_known
+                            (
+                                Gmail::new(
+                                    api.clone(),
+                                    acct.into(),
+                                    Some("me@example.test".into()),
+                                    db_entries.iter().map(clone_entry).collect(),
+                                ),
+                                None,
+                                None,
+                            )
+                        };
+                        let res = async {
+                            let _ = s::Source::discover(&g).await?;
+                            s::Source::pull(
+                                &g,
+                                s::PullRequest {
+                                    stream: STREAM.into(),
+                                    progress: s::Progress { checkpoint: Some(ck.clone()), continuation: None },
+                                    page_size: 64,
+                                    new_only: false,
+                                },
+                            )
+                            .await
+                        }
+                        .await;
+                        if let Some(sc) = sc {
+                            subset_loads += sc.load(Ordering::SeqCst);
+                        }
+                        if let Some(ac) = ac {
+                            all_loads += ac.load(Ordering::SeqCst);
+                        }
+                        match res {
+                            Ok(page) => {
+                                if let s::PageEnd::Complete(next) = page.end {
+                                    ck = next;
+                                }
+                                results.push(Ok(()));
+                            }
+                            Err(e) => results.push(Err(format!("{e:?}"))),
+                        }
+                    }
+                    (results, all_loads, subset_loads)
+                }
+            };
+
+            // (1) Idle: 12 rounds (= 1 min of 5 s polls; 60x = 1 hour -> 720 history + 6 profile + 6 labels = 732 reqs/hr)
+            {
+                let h: Handler = Arc::new(|path, _| match path {
+                    "profile" => (200, String::new(), r#"{"emailAddress":"me@example.test","historyId":"100","messagesTotal":10}"#.into()),
+                    "labels" => (200, String::new(), r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"}]}"#.into()),
+                    "history" => (200, String::new(), r#"{"historyId":"100"}"#.into()),
+                    other => panic!("unexpected {other}"),
+                });
+                let m_old = MockGoogle::start(h.clone()).await;
+                let (r_old, old_all, _) = run_rounds(false, 12, &m_old).await;
+                let m_new = MockGoogle::start(h).await;
+                let (r_new, new_all, new_sub) = run_rounds(true, 12, &m_new).await;
+                assert_eq!(r_old, r_new);
+                assert_eq!(m_old.sorted_requests(), m_new.sorted_requests());
+                assert_eq!(m_new.requests().len(), 14); // 1 profile + 1 labels + 12 history
+                assert_eq!(old_all, 12);
+                assert_eq!(new_all, 0);
+                assert_eq!(new_sub, 0);
+            }
+
+            // (2) Active (new mail arriving every round): 1 new msg + 1 label edit per round.
+            {
+                let mk_handler = || -> Handler {
+                    let seq = Arc::new(AtomicUsize::new(0));
+                    Arc::new(move |path, _| match path {
+                        "profile" => (200, String::new(), r#"{"emailAddress":"me@example.test","historyId":"100","messagesTotal":10}"#.into()),
+                        "labels" => (200, String::new(), r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"},{"id":"UNREAD","name":"UNREAD","type":"system"},{"id":"STARRED","name":"STARRED","type":"system"}]}"#.into()),
+                        "history" => {
+                            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let hid = 100 + n;
+                            (
+                                200,
+                                String::new(),
+                                format!(
+                                    r#"{{"historyId":"{hid}","history":[{{"id":"{hid}","messagesAdded":[{{"message":{{"id":"new{n}","threadId":"tn{n}"}}}}],"labelsAdded":[{{"message":{{"id":"m1","threadId":"t1","labelIds":["INBOX","UNREAD","STARRED"]}},"labelIds":["STARRED"]}}]}}]}}"#
+                                ),
+                            )
+                        }
+                        p if p.starts_with("messages/") => {
+                            let id = &p[9..];
+                            (200, String::new(), msg_json(id, "tn", 101, &["INBOX", "UNREAD"], 1_700_001_000_000))
+                        }
+                        other => panic!("unexpected {other}"),
+                    })
+                };
+                let m_old = MockGoogle::start(mk_handler()).await;
+                let (r_old, old_all, _) = run_rounds(false, 5, &m_old).await;
+                let m_new = MockGoogle::start(mk_handler()).await;
+                let (r_new, new_all, new_sub) = run_rounds(true, 5, &m_new).await;
+                assert_eq!(r_old, r_new);
+                assert_eq!(m_old.sorted_requests(), m_new.sorted_requests());
+                // 1 profile + 1 labels + 5 * (1 history + 1 messages.get for new mail; 0 for named m1 label edit) = 12
+                assert_eq!(m_new.requests().len(), 12);
+                assert_eq!(old_all, 5);
+                assert_eq!(new_all, 0);
+                assert_eq!(new_sub, 5);
+            }
+
+            // (3) Google says "too many": 429 with Retry-After (>30s gives up immediately with
+            //     RateLimited + retry_after) and 403 userRateLimitExceeded, plus a short 429
+            //     that retries once and succeeds.
+            for (status, headers, body) in [
+                (
+                    429u16,
+                    "Retry-After: 31\r\n".to_owned(),
+                    r#"{"error":{"code":429,"message":"Too Many Requests","errors":[{"reason":"rateLimitExceeded"}]}}"#.to_owned(),
+                ),
+                (
+                    403u16,
+                    "Retry-After: 45\r\n".to_owned(),
+                    r#"{"error":{"code":403,"message":"User-rate limit exceeded","errors":[{"reason":"userRateLimitExceeded"}]}}"#.to_owned(),
+                ),
+            ] {
+                let h: Handler = Arc::new(move |path, _| match path {
+                    "profile" => (200, String::new(), r#"{"emailAddress":"me@example.test","historyId":"100","messagesTotal":10}"#.into()),
+                    "labels" => (200, String::new(), r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"}]}"#.into()),
+                    "history" => (status, headers.clone(), body.clone()),
+                    other => panic!("unexpected {other}"),
+                });
+                let m_old = MockGoogle::start(h.clone()).await;
+                let (r_old, old_all, _) = run_rounds(false, 1, &m_old).await;
+                let m_new = MockGoogle::start(h).await;
+                let (r_new, new_all, new_sub) = run_rounds(true, 1, &m_new).await;
+                assert_eq!(r_old, r_new, "status {status}: error must match eager");
+                assert!(
+                    matches!(r_new.first(), Some(Err(e)) if e.contains("RateLimited")),
+                    "status {status}: expected RateLimited, got {r_new:?}"
+                );
+                assert_eq!(m_old.sorted_requests(), m_new.sorted_requests(), "status {status}: request list must match");
+                assert_eq!(old_all, 1);
+                assert_eq!(new_all, 0);
+                assert_eq!(new_sub, 0);
+                let _ = m_old.clear_requests();
+            }
+        });
     }
 }
