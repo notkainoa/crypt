@@ -457,7 +457,7 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
         ["reschedule", op, at] => status(&outgoing(cl.ask(e::Command::Reschedule { op: op.parse()?, at_ms: at.parse()? })?)?),
         ["later-now"] => println!("{:?}", cl.ask(e::Command::LaterNow)?),
         // Round 11: snooze a conversation until a time; back now; the snoozed.
-        ["snooze", a, thread, until] => println!("{:?}", cl.ask(e::Command::Snooze { key: e::Key::new(*a, *thread), until_ms: until.parse()? })?),
+        ["snooze", a, thread, until] => println!("{:?}", cl.ask(e::Command::Snooze { key: e::Key::new(*a, *thread), until_ms: until.parse()?, seen: vec![] })?),
         ["unsnooze", a, thread] => println!("{:?}", cl.ask(e::Command::Unsnooze(e::Key::new(*a, *thread)))?),
         ["snoozed", rest @ ..] => {
             if let e::Answer::Snoozes(v) = cl.ask(e::Command::Snoozes(rest.first().map(|s| s.to_string())))? {

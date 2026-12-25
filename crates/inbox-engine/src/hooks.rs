@@ -60,7 +60,7 @@ pub fn intent(command: &Command) -> Option<Signal> {
         Command::SubmitMail { key, action, .. } => Some(Signal { did: did(action)?, which: keys(std::slice::from_ref(key)) }),
         Command::SubmitMailKeys { keys: picked, action, .. } => Some(Signal { did: did(action)?, which: keys(picked) }),
         Command::SubmitMailBatch { preview: false, conversations, action: Some(action), .. } => Some(Signal { did: did(action)?, which: Which::Ids(conversations.clone()) }),
-        Command::Snooze { key, until_ms } => Some(Signal { did: Did::Snoozed(*until_ms), which: keys(std::slice::from_ref(key)) }),
+        Command::Snooze { key, until_ms, .. } => Some(Signal { did: Did::Snoozed(*until_ms), which: keys(std::slice::from_ref(key)) }),
         _ => None,
     }
 }
@@ -88,6 +88,8 @@ pub fn outcome(signal: Signal, answer: &Answer) -> Option<Signal> {
         }
         // A batch answered any other way didn't say which changed.
         (_, Which::Ids(_)) => None,
+        // (Some were left alone: mail came to them meanwhile.)
+        (Answer::Bulk { left, .. }, Which::Keys(keys)) if !left.is_empty() => Some(Signal { did: signal.did, which: Which::Keys(keys.into_iter().filter(|k| !left.contains(k)).collect()) }),
         (Answer::Opened { .. } | Answer::Action(_) | Answer::Bulk { .. }, which) => Some(Signal { did: signal.did, which }),
         _ => None,
     }
@@ -108,25 +110,25 @@ mod tests {
 
     #[test]
     fn the_app_s_own_actions_are_heard() {
-        let archive = Command::Act { target: Target::Thread(key("c1")), view: view(), revision: 1, edit: Edit::Archive };
+        let archive = Command::Act { target: Target::Thread(key("c1")), view: view(), revision: 1, edit: Edit::Archive, seen: vec![] };
         assert_eq!(intent(&archive), Some(Signal { did: Did::Archived, which: Which::Keys(vec![key("c1")]) }));
-        let trash = Command::SubmitMail { key: key("c1"), scope: "@inboxes".into(), revision: 1, action: MailAction::Trash };
+        let trash = Command::SubmitMail { key: key("c1"), scope: "@inboxes".into(), revision: 1, action: MailAction::Trash, seen: vec![] };
         assert_eq!(intent(&trash).map(|signal| signal.did), Some(Did::Deleted));
-        let star = Command::SubmitMailKeys { scope: "@inboxes".into(), revision: 1, action: MailAction::Star(true), keys: vec![key("c1"), key("c2")] };
+        let star = Command::SubmitMailKeys { scope: "@inboxes".into(), revision: 1, action: MailAction::Star(true), keys: vec![key("c1"), key("c2")], seen: vec![] };
         assert_eq!(intent(&star), Some(Signal { did: Did::Starred, which: Which::Keys(vec![key("c1"), key("c2")]) }));
-        let label = Command::SubmitMail { key: key("c1"), scope: "@live".into(), revision: 1, action: MailAction::Label { collection: "Label_7".into(), apply: true } };
+        let label = Command::SubmitMail { key: key("c1"), scope: "@live".into(), revision: 1, action: MailAction::Label { collection: "Label_7".into(), apply: true }, seen: vec![] };
         assert_eq!(intent(&label).map(|signal| signal.did), Some(Did::Labeled("Label_7".into())));
-        let snooze = Command::Snooze { key: key("c1"), until_ms: 9 };
+        let snooze = Command::Snooze { key: key("c1"), until_ms: 9, seen: vec![] };
         assert_eq!(intent(&snooze).map(|signal| signal.did), Some(Did::Snoozed(9)));
     }
 
     #[test]
     fn what_no_event_names_is_not_heard() {
-        let read = Command::SubmitMail { key: key("c1"), scope: "@live".into(), revision: 1, action: MailAction::Read(true) };
+        let read = Command::SubmitMail { key: key("c1"), scope: "@live".into(), revision: 1, action: MailAction::Read(true), seen: vec![] };
         assert_eq!(intent(&read), None);
-        let unstar = Command::Act { target: Target::Thread(key("c1")), view: view(), revision: 1, edit: Edit::Star(false) };
+        let unstar = Command::Act { target: Target::Thread(key("c1")), view: view(), revision: 1, edit: Edit::Star(false), seen: vec![] };
         assert_eq!(intent(&unstar), None);
-        let off = Command::SubmitMail { key: key("c1"), scope: "@live".into(), revision: 1, action: MailAction::Label { collection: "L".into(), apply: false } };
+        let off = Command::SubmitMail { key: key("c1"), scope: "@live".into(), revision: 1, action: MailAction::Label { collection: "L".into(), apply: false }, seen: vec![] };
         assert_eq!(intent(&off), None);
         let all = Command::SubmitMailAll { scope: "@inboxes".into(), revision: 1, action: MailAction::Archive, except: vec![] };
         assert_eq!(intent(&all), None);
@@ -140,7 +142,7 @@ mod tests {
         let signal = Signal { did: Did::Archived, which: Which::Keys(vec![key("c1")]) };
         assert_eq!(outcome(signal.clone(), &Answer::NoChange), None);
         assert_eq!(outcome(signal.clone(), &Answer::Action(4)), Some(signal.clone()));
-        assert_eq!(outcome(signal.clone(), &Answer::Bulk { op: 4, conversations: 1 }), Some(signal));
+        assert_eq!(outcome(signal.clone(), &Answer::Bulk { op: 4, conversations: 1, left: vec![] }), Some(signal));
     }
 
     #[test]
@@ -155,7 +157,7 @@ mod tests {
     #[test]
     fn a_large_selection_signals_only_its_first() {
         let keys: Vec<Key> = (0..200).map(|n| key(&format!("c{n}"))).collect();
-        let command = Command::SubmitMailKeys { scope: "@inboxes".into(), revision: 1, action: MailAction::Archive, keys };
+        let command = Command::SubmitMailKeys { scope: "@inboxes".into(), revision: 1, action: MailAction::Archive, keys, seen: vec![] };
         let Some(Signal { which: Which::Keys(kept), .. }) = intent(&command) else { panic!("no signal") };
         assert_eq!(kept.len(), MOST);
     }

@@ -3032,7 +3032,7 @@ pub(crate) mod tests {
         );
         let dir = inbox_api::DirectoryPage {
             network: inbox_api::NetworkPath::default(),
-            download_anyway: false,
+            download_anyway: false, leaves_replies: true,
             disk_full: false,
             damaged: false,
             repairing: false,

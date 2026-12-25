@@ -332,7 +332,7 @@ fn random_run(seed: u64, rounds: usize, caps: Option<&str>) {
             };
             let revision = app.state().2;
             // Refused where it doesn't apply (archiving what is archived) or the list moved on.
-            if let Ok(Answer::Action(op)) = app.ask(Command::SubmitMail { key: Key::new(&app.account, conversation), scope: place, revision, action }) {
+            if let Ok(Answer::Action(op)) = app.ask(Command::SubmitMail { key: Key::new(&app.account, conversation), scope: place, revision, action, seen: vec![] }) {
                 last_op = Some(op);
                 done.1 += 1;
             }
@@ -1192,12 +1192,20 @@ impl App {
         let conversation = self.store().conversation_for(&self.account, &entry).expect("conversation").expect("has one");
         (place, entry, conversation)
     }
+    /// What the person sees of these there, told with a change. (It is then taken at any
+    /// revision: mail being sorted, eight at a time, makes the one just told an old one by the time it's asked.)
+    fn saw(&mut self, scope: &str, keys: &[Key], action: &MailAction) -> Vec<inbox_api::Shown> {
+        let stays = matches!(action, MailAction::Star(_) | MailAction::Read(_));
+        let Ok(Answer::Summaries(rows)) = self.ask(Command::Summaries { scope: scope.to_owned(), keys: keys.to_vec() }) else { panic!("no rows") };
+        rows.into_iter().map(|r| inbox_api::Shown { messages: Some(r.facts.messages), date_ms: r.facts.date, key: r.key, stays }).collect()
+    }
     /// A change as the app makes it, asked again where the list has moved on.
     fn change(&mut self, conversation: &str, place: &str, action: &MailAction) -> bool {
+        let seen = self.saw(place, &[Key::new(&self.account.clone(), conversation)], action);
         let until = Instant::now() + Duration::from_secs(20);
         loop {
             let revision = self.state().2;
-            match self.ask(Command::SubmitMail { key: Key::new(&self.account, conversation), scope: place.to_owned(), revision, action: action.clone() }) {
+            match self.ask(Command::SubmitMail { key: Key::new(&self.account, conversation), scope: place.to_owned(), revision, action: action.clone(), seen: seen.clone() }) {
                 Ok(Answer::Action(_)) => return true,
                 Ok(Answer::NoChange) => return false,
                 Err(Fault::Stale) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
@@ -2036,10 +2044,11 @@ impl App {
     }
     /// The number to undo it by.
     fn change_in(&mut self, scope: &str, keys: &[Key], action: &MailAction) -> i64 {
+        let seen = self.saw(scope, keys, action);
         let until = Instant::now() + Duration::from_secs(20);
         loop {
             let revision = self.state().2;
-            match self.ask(Command::SubmitMailKeys { scope: scope.into(), revision, action: action.clone(), keys: keys.to_vec() }) {
+            match self.ask(Command::SubmitMailKeys { scope: scope.into(), revision, action: action.clone(), keys: keys.to_vec(), seen: seen.clone() }) {
                 Err(Fault::Stale) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
                 Ok(Answer::Bulk { op, .. } | Answer::Action(op)) => return op,
                 Ok(other) => panic!("{action:?} in {scope}: {other:?}"),
@@ -2210,4 +2219,101 @@ fn a_second_change_made_while_the_server_is_away_arrives() {
             });
         }
     });
+}
+
+/// Done, Delete or a reminder on a conversation that got a reply since the person looked: it stays whole, alone
+/// or among others, however often and however late the change is tried. Older mail of it that is still being
+/// downloaded is no reply.
+#[test]
+fn a_reply_nobody_has_seen_is_never_taken_along() {
+    let folder = Folder::new("came-meanwhile");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::added(&folder, &server, Duration::from_millis(300));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+    app.in_step(&mut server, Duration::from_secs(30), "three more");
+    let (keys, _) = app.newest_of(&mut server, 3);
+    let saw = |app: &mut App, key: &Key| app.saw("@inboxes", std::slice::from_ref(key), &MailAction::Archive).remove(0);
+    let seen: Vec<_> = keys.iter().map(|k| saw(&mut app, k)).collect();
+    let answers = |server: &mut Server, key: &Key, app: &App, mid: &str, ago: u64| {
+        let entry = app.store().known(&app.account).expect("known").into_iter().map(|k| k.1).find(|e| app.store().conversation_for(&app.account, e).expect("conversation").as_deref() == Some(&key.id)).expect("its mail");
+        let uid = entry.rsplit(':').next().and_then(|n| n.parse::<u64>().ok()).expect("its number");
+        let dump = server.ask(json!({"do": "dump", "user": USER}));
+        let to = dump["folders"]["INBOX"]["messages"].as_array().expect("messages").iter().find(|m| m[0].as_u64() == Some(uid)).and_then(|m| m[3].as_str()).expect("its id").trim_matches(['<', '>']).to_owned();
+        server.ask(json!({"do": "put", "user": USER, "in": "INBOX", "ago": ago, "raw": format!("From: Ann <ann@shop.example>\r\nTo: {USER}\r\nSubject: Re: that\r\nMessage-ID: <{mid}>\r\nIn-Reply-To: <{to}>\r\nReferences: <{to}>\r\nDate: {{now}}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nWait!\r\n")}));
+    };
+    // The first gets a reply, dated the very second of the mail it answers; to the second an older mail of the
+    // conversation is added.
+    let now_ms = inbox_api::LocalClock::now().now_ms;
+    let same = u64::try_from((now_ms / 1000 * 1000 - seen[0].date_ms) / 1000).unwrap_or(0);
+    answers(&mut server, &keys[0], &app, "reply@shop.example", same);
+    answers(&mut server, &keys[1], &app, "older@shop.example", 86_400);
+    app.in_step(&mut server, Duration::from_secs(30), "a reply");
+    assert_eq!([saw(&mut app, &keys[0]).messages, saw(&mut app, &keys[1]).messages], [Some(2), Some(2)], "both are in their conversations");
+    // The newest is their own, sent back unread by a mailing list, and what they saw is dated by the mail before it:
+    // it's no news, for there aren't more mails than they saw.
+    let own = |messages| inbox_api::Shown { messages, date_ms: seen[1].date_ms - 1_000, ..seen[1].clone() };
+    let news = |s: &inbox_api::Shown| app.store().unseen_mail(s).expect("looked").len();
+    assert_eq!((news(&own(Some(2))), news(&own(Some(1)))), (0, 1));
+    let came = |r: Result<Answer, Fault>| matches!(r, Err(Fault::Provider(p)) if p.reason == "cameMeanwhile");
+    // Opening it had marked it read, before the reply was seen: only what was seen is. Else the reply would pass
+    // for read, and go with the Done that follows. A star leaves the mail in its place, and is for all of it.
+    for (action, how) in [(MailAction::Read(true), "read"), (MailAction::Star(true), "star")] {
+        let stays = inbox_api::Shown { stays: true, ..seen[0].clone() };
+        let one = Command::SubmitMail { key: keys[0].clone(), scope: "@inboxes".into(), revision: 1, action, seen: vec![stays.clone()] };
+        assert!(matches!(app.ask(one), Ok(Answer::Action(_))), "{how}, at any revision");
+        assert_eq!(app.store().unseen_mail(&stays).expect("looked").len(), 1, "the reply, and only it, is still unread after the {how}");
+    }
+    let revision = app.state().2;
+    for action in [MailAction::Archive, MailAction::Trash] {
+        let one = Command::SubmitMail { key: keys[0].clone(), scope: "@inboxes".into(), revision, action, seen: vec![seen[0].clone()] };
+        assert!(came(app.ask(one)), "one alone");
+    }
+    let later = inbox_api::LocalClock::now().now_ms + 3_600_000;
+    assert!(came(app.ask(Command::Snooze { key: keys[0].clone(), until_ms: later, seen: vec![seen[0].clone()] })), "a reminder");
+    let until = Instant::now() + Duration::from_secs(20);
+    let left = loop {
+        let revision = app.state().2;
+        match app.ask(Command::SubmitMailKeys { scope: "@inboxes".into(), revision, action: MailAction::Archive, keys: keys.clone(), seen: seen.clone() }) {
+            Err(Fault::Stale) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            Ok(Answer::Bulk { conversations, left, .. }) => {
+                assert_eq!(conversations, 2);
+                break left;
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(left, [keys[0].clone()], "the one with the reply, and not the one with older mail");
+    app.in_step(&mut server, Duration::from_secs(30), "two of three done");
+    let ids = |of: &[&str]| of.iter().map(|m| format!("<{m}>")).collect::<BTreeSet<_>>();
+    assert_eq!((server.has("INBOX", &ids(&["reply@shop.example"])), server.has("INBOX", &ids(&["older@shop.example"]))), (1, 0));
+    // (As the app does: again where the list has moved on.)
+    let taken = |app: &mut App, change: &dyn Fn(u64) -> Command| {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let revision = app.state().2;
+            match app.ask(change(revision)) {
+                Ok(Answer::Action(_)) => break,
+                Err(Fault::Stale) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    // Asked again of all three: the others are done already, and what there is to say is that this one stays.
+    let again = Command::SubmitMailKeys { scope: "@inboxes".into(), revision: 1, action: MailAction::Archive, keys: keys.clone(), seen: seen.clone() };
+    assert!(came(app.ask(again)), "not that nothing changed");
+    // Told what was seen, it's taken at once, however far the engine is by now.
+    let star = |revision, seen| Command::SubmitMail { key: keys[0].clone(), scope: "@inboxes".into(), revision, action: MailAction::Star(false), seen };
+    let now = saw(&mut app, &keys[0]);
+    assert!(matches!(app.ask(star(1, vec![])), Err(Fault::Stale)), "not told");
+    assert!(matches!(app.ask(star(1, vec![now])), Ok(Answer::Action(_))), "told");
+    // A window or phone from before this doesn't say what was seen: it's served as it was.
+    taken(&mut app, &|revision| serde_json::from_value(json!({"SubmitMail": {"key": keys[0], "scope": "@inboxes", "revision": revision, "action": {"Star": true}}})).expect("read"));
+    // Read on another device meanwhile, the reply isn't news any more: it goes, whatever was seen here.
+    server.ask(json!({"do": "read", "user": USER, "in": "INBOX", "mid": "reply@shop.example"}));
+    app.in_step(&mut server, Duration::from_secs(30), "read on another device");
+    taken(&mut app, &|revision| Command::SubmitMail { key: keys[0].clone(), scope: "@inboxes".into(), revision, action: MailAction::Archive, seen: vec![seen[0].clone()] });
+    app.in_step(&mut server, Duration::from_secs(30), "done");
+    assert_eq!(server.has("INBOX", &ids(&["reply@shop.example"])), 0);
 }

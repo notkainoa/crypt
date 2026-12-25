@@ -473,7 +473,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             let keys: Vec<e::Key> = list.split(',').filter_map(|k| k.split_once('/').map(|(a, t)| e::Key::new(a, t))).collect();
             let revision = cl.directory()?.revision;
             let t = Instant::now();
-            println!("{:?} ms={}", cl.ask(e::Command::SubmitMailKeys { scope: scope.to_string(), revision, action, keys })?, t.elapsed().as_millis());
+            println!("{:?} ms={}", cl.ask(e::Command::SubmitMailKeys { scope: scope.to_string(), revision, action, keys, seen: vec![] })?, t.elapsed().as_millis());
             if !rest.contains(&"--offline") {
                 for a in cl.directory()?.accounts {
                     if matches!(a.info.kind.as_str(), "google" | "imap" | "microsoft") {
@@ -537,7 +537,8 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                     key: e::Key::new(*a, *thread),
                     scope: scope.to_string(),
                     revision,
-                    action
+                    action,
+                    seen: vec![],
                 })?
             );
             if !offline {
@@ -1853,6 +1854,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                 view: e::ViewQuery::new(e::PresetId::Column),
                 revision: rev,
                 edit,
+                seen: vec![],
             })? {
                 println!("local_action={id}");
             }
@@ -2340,7 +2342,7 @@ fn scale_measure(cl: &mut Client, args: &[&str], started: Instant) -> Result<()>
     let target = inbox.rows.iter().find_map(|r| match r { e::Row::Thread(t) => Some(t.key.clone()), _ => None }).ok_or("no inbox rows")?;
     let rev = cl.directory()?.revision;
     let t = Instant::now();
-    let op = match cl.ask(e::Command::SubmitMail { key: target, scope: "@inboxes".into(), revision: rev, action: e::MailAction::Archive })? {
+    let op = match cl.ask(e::Command::SubmitMail { key: target, scope: "@inboxes".into(), revision: rev, action: e::MailAction::Archive, seen: vec![] })? {
         e::Answer::Action(op) => op,
         other => return Err(format!("archive: {other:?}").into()),
     };

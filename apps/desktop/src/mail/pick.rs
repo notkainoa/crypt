@@ -166,9 +166,24 @@ impl Mail {
     }
 
     pub(super) fn picks_changed(&mut self) {
+        let mut had = std::mem::take(&mut self.picked_seen);
+        self.picked_seen = self.picked.iter().filter_map(|k| had.remove(k).or_else(|| self.saw(k, false)).map(|s| (k.clone(), s))).collect();
         self.pick_rev += 1;
         self.revs.list += 1;
         self.revs.reader += 1;
+    }
+
+    /// What the person saw of one they act on with others. A row picked before it went out of view can have got a
+    /// reply there: then it is what it showed as they picked it.
+    pub(super) fn saw_picked(&self, key: &Key, stays: bool) -> Option<Shown> {
+        let in_view = match &self.finder {
+            Some(f) => self.found_at(key).is_some_and(|i| f.drawn.contains(&i)),
+            None => self.list.position(&Item::Thread(key.clone())).is_some_and(|i| self.visible.contains(&i)),
+        };
+        match self.picked_seen.get(key).filter(|_| !in_view) {
+            Some(s) => Some(Shown { stays, ..s.clone() }),
+            None => self.saw(key, stays),
+        }
     }
 
     /// X, or Cmd-click: this conversation in or out.
@@ -802,6 +817,8 @@ impl Mail {
         // The demo's several are one action too, on this computer: one answer, one undo.
         let together = edit.filter(|_| !subset && !apart && !each && keys.len() > 1 && keys.iter().all(|k| self.mail_action(&Target::Thread(k.clone()), MailAction::Archive).is_none()));
         let whole = subset || together.is_some();
+        // What they show now (before the rows of those it takes away go).
+        let seen: Vec<Shown> = keys.iter().filter_map(|k| self.saw_picked(k, !self.takes_out(&what, k))).collect();
         self.list.begin_batch();
         if let Some(e) = together {
             self.act_seq += 1;
@@ -825,7 +842,7 @@ impl Mail {
             }
             self.revs.list += 1;
             self.revs.reader += 1;
-            self.acts.push_back(Act { id, target: Target::Threads(keys.clone()), edit: e, mail: None, place: place.clone(), until: None, subject: None, retried: 0 });
+            self.acts.push_back(Act { id, target: Target::Threads(keys.clone()), edit: e, mail: None, place: place.clone(), until: None, subject: None, seen: seen.clone(), stale: Stale::default() });
             ids.push(id);
         }
         if subset {
@@ -890,6 +907,7 @@ impl Mail {
                 }
                 // Its failure line names what it did ("Couldn't archive"), not "change".
                 self.all_words.insert(id, (String::new(), super::verb(&action)));
+                self.all_seen.insert(id, seen.clone());
                 self.all_acts.push_back((id, scope.clone(), action, Vec::new(), Some(keys.clone())));
                 ids.push(id);
             }
@@ -919,16 +937,16 @@ impl Mail {
                 }
                 (Bulk::Label { collection, apply }, None) => {
                     let action = MailAction::Label { collection: collection.clone(), apply: *apply };
-                    self.server_act(k, action, leaving)
+                    self.server_act(k, action, leaving, !leaving)
                 }
-                (Bulk::Move(c), None) if matches!(gmail_off, Off::Held) => self.server_act(k, MailAction::Move { collection: c.clone() }, true),
+                (Bulk::Move(c), None) if matches!(gmail_off, Off::Held) => self.server_act(k, MailAction::Move { collection: c.clone() }, true, false),
                 (Bulk::Move(c), None) if !self.rights(k).move_to => {
                     // Labels, no folders: the label added, and the one in view taken off (the
                     // inbox by archiving); where nothing in view is a label, it only adds.
-                    let add = self.server_act(k, MailAction::Label { collection: c.clone(), apply: true }, false);
+                    let add = self.server_act(k, MailAction::Label { collection: c.clone(), apply: true }, false, matches!(gmail_off, Off::Nothing));
                     let off = match &gmail_off {
                         Off::Inbox => self.edit(Target::Thread(k.clone()), Edit::Archive),
-                        Off::Label(id) => self.server_act(k, MailAction::Label { collection: id.clone(), apply: false }, true),
+                        Off::Label(id) => self.server_act(k, MailAction::Label { collection: id.clone(), apply: false }, true, false),
                         Off::Held | Off::Nothing => 0,
                     };
                     if off != 0 {
@@ -937,8 +955,8 @@ impl Mail {
                     }
                     add
                 }
-                (Bulk::Move(c), None) => self.server_act(k, MailAction::Move { collection: c.clone() }, true),
-                (Bulk::Spam(v), None) => self.server_act(k, MailAction::Spam(*v), true),
+                (Bulk::Move(c), None) => self.server_act(k, MailAction::Move { collection: c.clone() }, true, false),
+                (Bulk::Spam(v), None) => self.server_act(k, MailAction::Spam(*v), true, false),
                 _ => continue,
             };
             if id != 0 {
@@ -947,6 +965,12 @@ impl Mail {
             }
         }
         self.list.end_batch();
+        // (Each on its own says the same as all in one would.)
+        for (id, key) in &owners {
+            if let Some(a) = self.acts.iter_mut().find(|a| a.id == *id) {
+                a.seen = seen.iter().filter(|s| s.key == *key).cloned().collect();
+            }
+        }
         if ids.is_empty() {
             self.picks_changed();
             return;
@@ -1016,8 +1040,9 @@ impl Mail {
     }
 
     /// A label or move for one conversation, as part of a bulk action: the row leaves at once
-    /// when it leaves the view; the server makes the change. The act's ID, 0 if none.
-    fn server_act(&mut self, key: &Key, action: MailAction, leaves: bool) -> u64 {
+    /// when it leaves the view; the server makes the change. The act's ID, 0 if none. `stays`: all of the
+    /// action leaves it where it is (the first half of a move doesn't, though it only adds a label).
+    fn server_act(&mut self, key: &Key, action: MailAction, leaves: bool, stays: bool) -> u64 {
         let shown = if matches!(action, MailAction::Spam(true)) { Edit::Trash } else { Edit::Archive };
         let Some(mail) = self.mail_action(&Target::Thread(key.clone()), action.clone()) else { return 0 };
         if leaves {
@@ -1026,8 +1051,9 @@ impl Mail {
             self.act_seq += 1;
             let id = self.act_seq;
             let subject = self.summary(key).map(|s| s.facts.subject.clone());
+            let seen = self.saw(key, stays).into_iter().collect();
             self.found_moved(key, &mail.0, &mail.1);
-            self.acts.push_back(Act { id, target: Target::Thread(key.clone()), edit: Edit::Star(false), mail: Some(mail), place: None, until: None, subject, retried: 0 });
+            self.acts.push_back(Act { id, target: Target::Thread(key.clone()), edit: Edit::Star(false), mail: Some(mail), place: None, until: None, subject, seen, stale: Stale::default() });
             id
         }
     }

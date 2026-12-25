@@ -73,6 +73,20 @@ pub struct ConversationTriage {
     pub has_unsubscribe: bool,
 }
 
+/// A conversation as the person saw it when they acted on it. One with unread mail newer than this stays
+/// where it is: what they asked for wasn't meant for mail they haven't seen. Marked read, only what they saw is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub key: Key,
+    /// How many messages its row said. None behind a sender's closed row, which doesn't say.
+    pub messages: Option<usize>,
+    /// The date of the newest.
+    pub date_ms: i64,
+    /// What was asked leaves it where it is (a star, a read mark, a label added): done whatever came.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
+}
+
 /// A mailbox's row changes since a revision, net per conversation, oldest first.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangeFeed {

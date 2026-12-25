@@ -29,6 +29,8 @@ pub enum Act {
     /// Put this conversation's sign-in code on the clipboard; mark it done when the person chose
     /// that.
     CopyCode(Key, String),
+    /// The same from the sign-in's notice, with the date of the mail that it showed: that one was seen.
+    CopyNotice(Key, String, i64),
     /// Put a tracking number or a confirmation on the clipboard; the notice names it.
     Copy(String, &'static str),
     /// Open the card's link (https, checked by `glance`) in the browser.
@@ -222,6 +224,11 @@ impl Mail {
                     self.show_notice(NoticeKind::Info, CODE_COPIED.to_owned(), None, UndoRef::None, now, &mut fx);
                 }
                 self.sync_signins_view(&mut fx);
+            }
+            Act::CopyNotice(key, code, date_ms) => {
+                self.saw_notification(Some((key.clone(), date_ms)));
+                fx = self.glance_step(Act::CopyCode(key, code), now);
+                self.saw_notification(None);
             }
             Act::Copy(text, what) => {
                 fx.push(Effect::Copy(text));

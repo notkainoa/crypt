@@ -12,7 +12,7 @@ fn directory(backfill: BackfillState, sync: SyncState) -> Answer {
         repairing: false,
         needs_you: Vec::new(),
         network: inbox_api::NetworkPath::default(),
-        download_anyway: false,
+        download_anyway: false, leaves_replies: true,
         disk_full: false,
         damaged: false,
         repaired: None,

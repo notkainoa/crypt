@@ -633,7 +633,7 @@ mod tests {
         let mut read = |needs_you: usize, inbox: usize| {
             let count = |n| Count { total: 9, unread: n };
             let page = DirectoryPage {
-                repairing: false, network: inbox_api::NetworkPath::Unknown, download_anyway: false, disk_full: false, damaged: false, repaired: None, failed_sign_in: None, revision: 1,
+                repairing: false, network: inbox_api::NetworkPath::Unknown, download_anyway: false, leaves_replies: true, disk_full: false, damaged: false, repaired: None, failed_sign_in: None, revision: 1,
                 accounts: vec![], boxes: vec![], unified: vec![], inbox: count(inbox), provider_inbox: None, needs_you: vec![("@inboxes".into(), count(needs_you))], provider_starred: None, starred: Count::default(),
             };
             let before = m.sight();

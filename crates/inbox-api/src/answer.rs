@@ -35,6 +35,9 @@ pub enum Answer {
     Bulk {
         op: i64,
         conversations: usize,
+        /// Not touched: mail came to them that the person hadn't seen (`Shown`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left: Vec<Key>,
     },
     /// Per-conversation outcomes of `Command::SubmitMailBatch`, in input order.
     MailBatch(Vec<MailBatchOutcome>),
