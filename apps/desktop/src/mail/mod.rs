@@ -2906,6 +2906,8 @@ pub struct Mail {
     /// "Checking your mail…" rather than look empty (native/launch.rs).
     dir_failed: bool,
     repair_now: RepairNow,
+    /// Always for the conversation in the reader (`open_reader` lets go of another's): one that was
+    /// left would keep the place, and a change to the one shown would go unread.
     want_reader: Option<(Key, bool, Option<String>)>,
     /// The engine had no room to read this conversation: it's asked for again at this time, or
     /// as soon as the engine says that it changed. Another one is asked for at once.
@@ -6559,11 +6561,15 @@ impl Mail {
             Req::Ai(r) => self.ai.unsent(r),
             Req::Reader { key, after } => {
                 self.reader_busy = false;
-                self.want_reader.get_or_insert((key, false, after));
+                if self.reader.key.as_ref() == Some(&key) {
+                    self.want_reader.get_or_insert((key, false, after));
+                }
             }
             Req::Tail { key } => {
                 self.reader_busy = false;
-                self.want_reader.get_or_insert((key, false, None));
+                if self.reader.key.as_ref() == Some(&key) {
+                    self.want_reader.get_or_insert((key, false, None));
+                }
             }
             Req::Earlier { before, refresh, .. } => {
                 if refresh {
@@ -7959,12 +7965,14 @@ impl Mail {
             }
             Err(Fault::Stale) => {
                 // As it was asked: an open retried as a page read never marks it read.
-                self.want_reader.get_or_insert((key, open, None));
+                if self.reader.key.as_ref() == Some(&key) {
+                    self.want_reader.get_or_insert((key, open, None));
+                }
                 if self.load.is_none() {
                     self.start_load(LoadKind::Buffer);
                 }
             }
-            Err(Fault::Full) => {
+            Err(Fault::Full) if self.reader.key.as_ref() == Some(&key) => {
                 // Not at once: it would be answered the same, over and over. From when this answer came:
                 // `last_now` is the last step's, long ago in a resting window.
                 let at = now + READER_AGAIN;
@@ -9537,6 +9545,8 @@ impl Mail {
                 }
                 self.ahead.keep(page);
             }
+            self.want_reader = None;
+            self.reader_again = None;
             self.reader = Reader {
                 key: Some(key.clone()),
                 stepped,

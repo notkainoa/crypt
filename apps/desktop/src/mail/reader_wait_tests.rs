@@ -137,3 +137,82 @@ fn the_wait_is_counted_from_the_answer() {
         assert!(asks(&mut m).is_some());
     }
 }
+
+fn titled(key: &Key, title: &str) -> ReaderPage {
+    let Ok(Answer::ReaderWithBodies { page: mut p, .. }) = page(key) else { unreachable!() };
+    p.title = title.to_owned();
+    p
+}
+
+/// t1 has no room; the person steps to t2, whose page was read ahead. `late`: that answer comes only
+/// after the step.
+fn stepped_away(late: bool) -> Mail {
+    let mut m = mail();
+    m.ahead.keep(titled(&key("t2"), "old"));
+    m.open_reader(key("t1"), true);
+    let req = asks(&mut m).expect("asked for");
+    let mut on_its_way = Some(req);
+    if !late {
+        full(&mut m, on_its_way.take().unwrap());
+        assert!(asks(&mut m).is_none(), "it waits");
+    }
+    m.open_reader(key("t2"), true);
+    let shown = m.reader.from_ahead.take().expect("read ahead");
+    m.land_reader(shown, true, &mut Effects::new());
+    if let Some(req) = on_its_way {
+        full(&mut m, req);
+    }
+    m
+}
+
+/// What is asked for in a second when the engine can read again, each answered with a page titled "new".
+fn asked_in_a_second(m: &mut Mail) -> Vec<Key> {
+    let mut asked = Vec::new();
+    for _ in 0..60 {
+        while let Some(req) = asks(m) {
+            let (Req::Reader { key: k, .. } | Req::Tail { key: k }) = &req else { unreachable!() };
+            let (k, now) = (k.clone(), m.last_now);
+            let _ = m.answer(req, Ok(Answer::ReaderWithBodies { page: titled(&k, "new"), bodies: Vec::new() }), now);
+            asked.push(k);
+        }
+        let now = m.last_now + 1.0 / 60.0;
+        m.step(Event::Tick, now);
+    }
+    asked
+}
+
+/// A conversation that waits holds the reader's one request. Left, it must let go of it, or a change to
+/// the one shown now is never read.
+#[test]
+fn a_wait_for_one_left_behind_never_keeps_the_one_shown_from_being_read_again() {
+    let news: [fn(&mut Mail); 4] = [
+        |m| m.changed(Changed { revision: 2, accounts: vec!["a".into()], threads: Vec::new(), directory: true, list: true, reader: true, whole_account: true }),
+        |m| m.refresh_all(),
+        |m| drop(m.moved(Some("one"), "Mac", "two", 0.0)),
+        |m| m.triage_updated(1, vec![key("t2")]),
+    ];
+    for late in [false, true] {
+        for (i, said) in news.iter().enumerate() {
+            let mut m = stepped_away(late);
+            assert!(asks(&mut m).is_none(), "nobody looks at t1 any more");
+            said(&mut m);
+            assert_eq!(asked_in_a_second(&mut m), [key("t2")], "late: {late}, news {i}");
+            assert_eq!(m.reader.page.as_ref().map(|p| p.title.as_str()), Some("new"));
+            // Nor does its page from before go back among those read ahead.
+            m.open_reader(key("t3"), true);
+            assert!(m.ahead.page(&key("t2")).is_none_or(|p| p.title == "new"));
+        }
+    }
+}
+
+/// Going back to it asks at once, and a request that never got to the engine isn't sent for one left.
+#[test]
+fn back_on_the_one_that_waited_it_is_asked_for_at_once() {
+    let mut m = stepped_away(false);
+    m.open_reader(key("t1"), true);
+    let req = asks(&mut m).expect("asked for");
+    assert!(matches!(&req, Req::Reader { key: k, .. } if *k == key("t1")));
+    m.open_reader(key("t2"), true);
+    m.unsent(req);
+    assert!(!matches!(asks(&mut m), Some(Req::Reader { key: k, .. }) if k == key("t1")));
+}
