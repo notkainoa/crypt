@@ -172,3 +172,111 @@ fn what_scrolled_away_isnt_remembered() {
         assert!(m.ahead.outdated.len() <= 17);
     }
 }
+
+/// Notices were lost (RefreshRequired): any page read ahead may be from before a lost one.
+#[test]
+fn after_lost_notices_a_kept_page_isnt_shown() {
+    let mut m = resting(3);
+    assert_eq!(read(&mut m, "old").len(), 3);
+    m.refresh_all();
+    assert_eq!(opens(&mut m, &key(0)), None);
+
+    // One on its way too, and the same after a move to another computer's server.
+    let ways: [fn(&mut Mail); 2] = [|m| m.refresh_all(), |m| drop(m.moved(Some("one"), "Mac", "two", 0.0))];
+    for lost in ways {
+        let mut m = resting(3);
+        assert_eq!(asks(&mut m), Some(key(0)));
+        lands(&mut m, &key(0), "old");
+        assert_eq!(asks(&mut m), Some(key(1)));
+        lost(&mut m);
+        lands(&mut m, &key(1), "old");
+        assert!(rows(3).iter().all(|k| m.ahead.page(k).is_none()));
+        assert_eq!(read(&mut m, "new"), [key(0), key(2), key(1)]);
+        assert_eq!(opens(&mut m, &key(1)).as_deref(), Some("new"));
+    }
+}
+
+/// New mail in the open conversation; the person steps away before its page is read again.
+#[test]
+fn a_page_left_before_it_was_read_again_isnt_shown() {
+    let mut m = resting(3);
+    assert_eq!(read(&mut m, "old").len(), 3);
+    assert_eq!(opens(&mut m, &key(0)).as_deref(), Some("old"));
+    let page = m.reader.from_ahead.take().expect("read ahead");
+    m.land_reader(page, true, &mut Effects::new());
+
+    new_mail(&mut m, &key(0));
+    assert!(m.ahead.page(&key(0)).is_none(), "the page read ahead was let go");
+    assert!(m.pump().iter().any(|r| matches!(r, Req::Reader { key: k, .. } if *k == key(0))), "and it's being read again");
+
+    // Away before the answer: the old page goes back among those read ahead.
+    m.open_reader(key(1), true);
+    let fresh = ReaderPage {
+        earlier: None,
+        failure: None,
+        failed: 0,
+        ready: 0,
+        start: None,
+        focus: None,
+        key: key(0),
+        title: "new".to_owned(),
+        revision: 2,
+        total: 0,
+        messages: Vec::new(),
+        next: None,
+        triage: None,
+    };
+    let _ = m.answer(Req::Reader { key: key(0), after: None }, Ok(Answer::ReaderWithBodies { page: fresh, bodies: Vec::new() }), 0.0);
+    assert_eq!(opens(&mut m, &key(0)), None);
+}
+
+/// Its page with one formatted message, m1, downloaded or not yet, and that message's text.
+fn formatted(key: &Key, title: &str, here: bool) -> Answer {
+    let content = if here { ContentState::Loaded } else { ContentState::NotLoaded };
+    let message = serde_json::json!({
+        "text_cut": null, "from_raw": "Ana <ana@x.example>", "text": inbox_api::TextState::Here, "from_me": false, "content": content, "markup": [], "authenticated_domain": null,
+        "header": {
+            "automated": null, "images_allowed": false, "unsubscribe": null, "problem": null, "arrived_at": null, "starred": false, "size_estimate": null,
+            "unread": false, "mailboxes": [], "id": "m1", "date": 1_700_000_000_000_i64, "from": {"name": "Ana", "address": "ana@x.example"}, "to": [], "cc": [],
+            "preview": "Hello", "quoted": null, "invite": null, "attachments": [], "mime": null, "fetchable": true, "text": "Hello", "clipped": false,
+            "parts": [{"id": "1", "mime": "text/html", "bytes": 12, "attachment": false, "cached": here}]
+        }
+    });
+    let page = ReaderPage {
+        earlier: None,
+        failure: None,
+        failed: 0,
+        ready: 0,
+        start: None,
+        focus: None,
+        key: key.clone(),
+        title: title.to_owned(),
+        revision: 1,
+        total: 1,
+        messages: vec![serde_json::from_value(message).expect("a message")],
+        next: None,
+        triage: None,
+    };
+    let body = here.then(|| inbox_api::HtmlBody { html: "<p>Hello</p>".into(), inline_images: Vec::new(), legacy_metadata: false });
+    Answer::ReaderWithBodies { page, bodies: vec![("m1".to_owned(), body)] }
+}
+
+/// Read by hand while it was still being read ahead: that answer, from before its text was
+/// downloaded, must take neither the page nor the text that came since.
+#[test]
+fn a_late_answer_doesnt_take_a_text_away() {
+    let mut m = resting(3);
+    assert_eq!(asks(&mut m), Some(key(0)));
+    // Opened meanwhile; its text comes, and the engine says so.
+    m.open_reader(key(0), true);
+    new_mail(&mut m, &key(0));
+    assert!(m.pump().iter().any(|r| matches!(r, Req::Reader { key: k, .. } if *k == key(0))));
+    let _ = m.answer(Req::Reader { key: key(0), after: None }, Ok(formatted(&key(0), "with its text", true)), 0.0);
+    assert!(m.html_body("m1").is_some());
+    m.open_reader(key(1), true);
+    assert!(m.ahead.page(&key(0)).is_some_and(|p| p.title == "with its text") && m.ahead.bodies["m1"].is_some());
+
+    let _ = m.answer(Req::Ahead { key: key(0) }, Ok(formatted(&key(0), "before it", false)), 0.0);
+    assert_eq!(opens(&mut m, &key(0)).as_deref(), Some("with its text"));
+    assert!(m.html_body("m1").is_some(), "the text is still here");
+}
