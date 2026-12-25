@@ -114,3 +114,26 @@ fn another_conversation_opened_meanwhile_is_asked_for_at_once() {
     m.open_reader(key("t2"), true);
     assert!(matches!(asks(&mut m), Some(Req::Reader { key: k, .. }) if k == key("t2")));
 }
+
+/// Answers land before the frame's own tick, and the last step may be long ago (a resting window) or
+/// have come with no time at all (a conversation opened from a notice): the wait is counted from the
+/// answer, or that tick would end it at once.
+#[test]
+fn the_wait_is_counted_from_the_answer() {
+    let mut m = mail();
+    m.open_reader(key("t1"), true);
+    let req = asks(&mut m).expect("asked for");
+    assert!(m.last_now < 1.0);
+    // A long conversation's end is asked for by itself, and waits the same.
+    for (req, now) in [(req, 50.0), (Req::Tail { key: key("t1") }, 60.0)] {
+        m.step(Event::Tick, 0.0);
+        let fx = m.answer(req, Err(Fault::Full), now);
+        assert!(fx.iter().any(|e| matches!(e, Effect::WakeAt(at) if *at == now + READER_AGAIN)));
+        m.step(Event::Tick, now);
+        assert!(asks(&mut m).is_none(), "not in the frame it was answered in");
+        m.step(Event::Tick, now + READER_AGAIN - 0.01);
+        assert!(asks(&mut m).is_none(), "nor before its time");
+        m.step(Event::Tick, now + READER_AGAIN + 0.01);
+        assert!(asks(&mut m).is_some());
+    }
+}

@@ -7306,8 +7306,8 @@ impl Mail {
                     }
                 }
             }
-            Req::Reader { key, after } => self.answer_reader(key, false, after.is_some(), result, &mut fx),
-            Req::Tail { key } => self.answer_tail(key, result, &mut fx),
+            Req::Reader { key, after } => self.answer_reader(key, false, after.is_some(), result, now, &mut fx),
+            Req::Tail { key } => self.answer_tail(key, result, now, &mut fx),
             Req::Earlier { key, refresh: false, .. } => self.answer_earlier(key, result),
             Req::Earlier { key, before, refresh: true } => self.answer_refreshed(key, before, result),
             Req::FindIn { key, text } => self.answer_find(key, text, result),
@@ -7944,7 +7944,7 @@ impl Mail {
         }
     }
 
-    fn answer_reader(&mut self, key: Key, open: bool, continues: bool, result: Result<Answer, Fault>, fx: &mut Effects) {
+    fn answer_reader(&mut self, key: Key, open: bool, continues: bool, result: Result<Answer, Fault>, now: f64, fx: &mut Effects) {
         self.reader_busy = false;
         match result {
             Ok(Answer::Reader(page) | Answer::Opened { reader: page, .. }) => self.accept_reader(page, continues, fx),
@@ -7965,8 +7965,9 @@ impl Mail {
                 }
             }
             Err(Fault::Full) => {
-                // Not at once: it would be answered the same, over and over.
-                let at = self.last_now + READER_AGAIN;
+                // Not at once: it would be answered the same, over and over. From when this answer came:
+                // `last_now` is the last step's, long ago in a resting window.
+                let at = now + READER_AGAIN;
                 self.reader_again = Some((key.clone(), at));
                 fx.push(Effect::WakeAt(at));
                 self.want_reader.get_or_insert((key, open, None));
@@ -7981,10 +7982,10 @@ impl Mail {
 
     /// A long conversation's end landed (ReaderTail). Refreshing, the messages above it that
     /// were already shown stay; the first time, it's the page.
-    fn answer_tail(&mut self, key: Key, result: Result<Answer, Fault>, fx: &mut Effects) {
+    fn answer_tail(&mut self, key: Key, result: Result<Answer, Fault>, now: f64, fx: &mut Effects) {
         self.reader_busy = false;
         let Ok(Answer::Reader(mut page)) = result else {
-            return self.answer_reader(key, false, false, result, fx);
+            return self.answer_reader(key, false, false, result, now, fx);
         };
         if self.reader.key.as_ref() != Some(&page.key) {
             return;
