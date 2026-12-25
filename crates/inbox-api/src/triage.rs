@@ -1311,10 +1311,10 @@ impl AiProviderId {
     /// The fast triage model a new configuration starts with.
     pub fn default_triage_model(self) -> &'static str {
         match self {
-            AiProviderId::Gemini => "gemini-2.5-flash",
-            AiProviderId::Anthropic => "claude-haiku-4-5",
-            AiProviderId::OpenAi => "gpt-5-mini",
-            AiProviderId::OpenRouter => "google/gemini-2.5-flash",
+            AiProviderId::Gemini => "gemini-3.5-flash-lite",
+            AiProviderId::Anthropic => "claude-haiku-5-5",
+            AiProviderId::OpenAi => "gpt-6-luna",
+            AiProviderId::OpenRouter => "anthropic/claude-haiku-5.5",
             AiProviderId::Ollama => "llama3.2",
             AiProviderId::OpenCode => "",
         }
@@ -1322,13 +1322,30 @@ impl AiProviderId {
     /// The capable chat model a new configuration starts with.
     pub fn default_chat_model(self) -> &'static str {
         match self {
-            AiProviderId::Gemini => "gemini-2.5-pro",
-            AiProviderId::Anthropic => "claude-sonnet-4-5",
-            AiProviderId::OpenAi => "gpt-5",
-            AiProviderId::OpenRouter => "anthropic/claude-sonnet-4.5",
+            AiProviderId::Gemini => "gemini-4-hydrogen",
+            AiProviderId::Anthropic => "claude-sonnet-5-6",
+            AiProviderId::OpenAi => "gpt-6.2-sol",
+            AiProviderId::OpenRouter => "anthropic/claude-sonnet-5.6",
             AiProviderId::Ollama => "llama3.2",
             AiProviderId::OpenCode => "",
         }
+    }
+    /// The model to use instead of `model`, when that is one Aplos itself used to start this task
+    /// with and its maker has shut it down or passes it on to another. The settings keep such a name
+    /// for people who never picked one. An old starting model that still works is left alone. The
+    /// new one is of the same maker: this never changes which company reads the mail.
+    pub fn retired_default_replacement(self, model: &str, for_chat: bool) -> Option<&'static str> {
+        let (retired, new) = match (self, for_chat) {
+            (AiProviderId::Gemini, false) => ("gemini-2.5-flash", self.default_triage_model()),
+            (AiProviderId::Gemini, true) => ("gemini-2.5-pro", self.default_chat_model()),
+            (AiProviderId::Anthropic, true) => ("claude-sonnet-4-5", self.default_chat_model()),
+            (AiProviderId::OpenAi, false) => ("gpt-5-mini", self.default_triage_model()),
+            (AiProviderId::OpenAi, true) => ("gpt-5", self.default_chat_model()),
+            // Not today's start, which is Anthropic's.
+            (AiProviderId::OpenRouter, false) => ("google/gemini-2.5-flash", "google/gemini-3.5-flash-lite"),
+            _ => return None,
+        };
+        (model.trim() == retired).then_some(new)
     }
     /// Curated fallback models offered when live discovery is unavailable.
     pub fn default_models(self) -> Vec<AiModelInfo> {
@@ -1341,27 +1358,27 @@ impl AiProviderId {
         };
         match self {
             AiProviderId::Gemini => vec![
-                model("gemini-2.5-flash", "Gemini 2.5 Flash", true, false),
-                model("gemini-2.5-pro", "Gemini 2.5 Pro", false, true),
-                model("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", false, false),
-                model("gemini-2.0-flash", "Gemini 2.0 Flash", false, false),
+                model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", true, false),
+                model("gemini-4-hydrogen", "Gemini 4 Hydrogen", false, true),
+                model("gemini-3.8-flash", "Gemini 3.8 Flash", false, false),
+                model("gemini-4-neon", "Gemini 4 Neon", false, false),
             ],
             AiProviderId::Anthropic => vec![
-                model("claude-haiku-4-5", "Claude Haiku 4.5", true, false),
-                model("claude-sonnet-4-5", "Claude Sonnet 4.5", false, true),
-                model("claude-opus-4-1", "Claude Opus 4.1", false, false),
+                model("claude-haiku-5-5", "Claude Haiku 5.5", true, false),
+                model("claude-sonnet-5-6", "Claude Sonnet 5.6", false, true),
+                model("claude-opus-5-6", "Claude Opus 5.6", false, false),
             ],
             AiProviderId::OpenAi => vec![
-                model("gpt-5-mini", "GPT-5 mini", true, false),
-                model("gpt-5", "GPT-5", false, true),
-                model("gpt-4.1-mini", "GPT-4.1 mini", false, false),
-                model("gpt-4.1", "GPT-4.1", false, false),
+                model("gpt-6-luna", "GPT-6 Luna", true, false),
+                model("gpt-6.2-sol", "GPT-6.2 Sol", false, true),
+                model("gpt-6.1-terra", "GPT-6.1 Terra", false, false),
             ],
             AiProviderId::OpenRouter => vec![
-                model("google/gemini-2.5-flash", "Google: Gemini 2.5 Flash", true, false),
-                model("anthropic/claude-sonnet-4.5", "Anthropic: Claude Sonnet 4.5", false, true),
-                model("openai/gpt-5-mini", "OpenAI: GPT-5 mini", false, false),
-                model("openai/gpt-5", "OpenAI: GPT-5", false, false),
+                model("anthropic/claude-haiku-5.5", "Anthropic: Claude Haiku 5.5", true, false),
+                model("anthropic/claude-sonnet-5.6", "Anthropic: Claude Sonnet 5.6", false, true),
+                model("google/gemini-3.5-flash-lite", "Google: Gemini 3.5 Flash-Lite", false, false),
+                model("openai/gpt-6-luna", "OpenAI: GPT-6 Luna", false, false),
+                model("openai/gpt-6.2-sol", "OpenAI: GPT-6.2 Sol", false, false),
                 model("openrouter/auto", "OpenRouter Auto", false, false),
             ],
             AiProviderId::Ollama => vec![
@@ -1417,7 +1434,7 @@ impl AiProviderId {
                 if model.starts_with('/') || model.ends_with('/') || model.contains("//") {
                     return false;
                 }
-                const CLOUD: &[&str] = &["claude-", "gpt-4", "gpt-5", "gemini-", "o1-", "o3-", "o4-"];
+                const CLOUD: &[&str] = &["claude-", "gpt-4", "gpt-5", "gpt-6", "gemini-", "o1-", "o3-", "o4-"];
                 !CLOUD.iter().any(|p| lower.starts_with(p))
             }
             AiProviderId::OpenCode => true,
@@ -1568,37 +1585,94 @@ impl EffectiveReasoning {
     }
 }
 
-/// Returns `true` for reasoning-only models that cannot disable thinking completely
-/// (e.g., OpenAI o-series, Gemini 2.5/3 Pro, DeepSeek R1).
-pub fn model_requires_min_thinking(model_id: &str) -> bool {
-    let bare = model_id
-        .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if bare.is_empty() {
-        return false;
+/// A model id in its plain form: without vendor (`google/`), tag (`:free`) and the `~` of
+/// OpenRouter's "latest" names, in lower case. Every rule about models reads this form.
+pub fn plain_model_id(model_id: &str) -> String {
+    let last = model_id.trim().rsplit('/').next().unwrap_or("");
+    last.trim_start_matches('~').split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// Efforts from least to most thinking.
+const EFFORTS: [&str; 5] = ["none", "minimal", "low", "medium", "high"];
+
+/// The lowest effort a model takes: name start (whole words), a part of the name, from which version, effort. The
+/// first row that fits counts. From the makers' pages and OpenRouter's list, Dec 24, 2026. A model
+/// without a row (an unknown one, `gemini-flash-latest`, `gpt-oss`) isn't sent any for "Off".
+const LOWEST_EFFORT: &[(&str, &str, (u32, u32), &str)] = &[
+    ("claude-", "-fable", (0, 0), "low"),
+    ("claude-", "-mythos", (0, 0), "low"),
+    ("claude-", "-opus", (5, 5), "low"),
+    ("claude-", "-sonnet", (5, 5), "low"),
+    ("claude-", "", (5, 0), "none"),
+    ("gemini-", "-pro", (2, 5), "low"),
+    ("gemini-", "-lite", (3, 0), "minimal"),
+    ("gemini-", "-helium", (0, 0), "minimal"),
+    ("gemini-", "", (3, 7), "low"),
+    ("gemini-", "", (3, 0), "minimal"),
+    ("gpt-", "-codex", (5, 0), "low"),
+    ("gpt-", "-astra", (6, 0), "low"),
+    ("gpt-", "-sol", (6, 1), "low"),
+    ("gpt-", "-terra-pro", (6, 1), "low"),
+    ("gpt-", "-sol", (5, 1), "none"),
+    ("gpt-", "-terra", (5, 1), "none"),
+    ("gpt-", "-luna", (5, 1), "none"),
+    ("gpt-", "-pro", (5, 1), "medium"),
+    ("gpt-", "-pro", (5, 0), "high"),
+    ("gpt-", "", (5, 1), "none"),
+    ("gpt-", "", (5, 0), "minimal"),
+    ("o1", "", (0, 0), "low"),
+    ("o3", "", (0, 0), "low"),
+    ("o4", "", (0, 0), "low"),
+    ("deepseek-r1", "", (0, 0), "low"),
+];
+
+/// Models that never think and whose answers may only be short, by the start of their names: all of
+/// those on OpenRouter's list of Dec 24, 2026 that manage less than 8,000 tokens. It finds no host for them when asked for more tokens.
+const NEVER_THINKS: &[&str] = &[
+    "command-r", "gemma-2-", "gpt-4", "hy-mt2", "l3-lunaris", "mythomax", "nova-lite", "nova-micro", "nova-pro", "summarize", "ui-tars",
+];
+
+/// Whether `model_id` is known never to think, so that its answers need no room for it.
+pub fn model_never_thinks(model_id: &str) -> bool {
+    let bare = plain_model_id(model_id);
+    NEVER_THINKS.iter().any(|start| bare.starts_with(start))
+}
+
+/// The lowest effort `model_id` is known to take, or `None` where that isn't known.
+pub fn lowest_effort(model_id: &str) -> Option<&'static str> {
+    let bare = plain_model_id(model_id);
+    // ChatGPT's own variants (`gpt-5.2-chat`) take none at all.
+    if bare.starts_with("gpt-") && bare.contains("-chat") {
+        return None;
     }
-    // OpenAI o1 / o3 / o4 reasoning-only series.
-    let is_openai_o_series = bare == "o1"
-        || bare.starts_with("o1-")
-        || bare == "o3"
-        || bare.starts_with("o3-")
-        || bare == "o4"
-        || bare.starts_with("o4-");
-    // Gemini 2.5 Pro / Gemini 3+ Pro cannot turn thinking fully off (budget=0 is rejected).
-    let is_gemini_pro_thinking = bare.starts_with("gemini-")
-        && bare.contains("pro")
-        && (bare.starts_with("gemini-2.5-")
-            || bare.starts_with("gemini-3-")
-            || bare.starts_with("gemini-3."));
-    // DeepSeek R1 always reasons.
-    let is_deepseek_r1 = bare == "deepseek-r1" || bare.starts_with("deepseek-r1-");
-    is_openai_o_series || is_gemini_pro_thinking || is_deepseek_r1
+    let rank = if bare.starts_with("claude-") {
+        classify_anthropic_model(&bare, None).1
+    } else if bare.starts_with("gemini-") {
+        classify_gemini_model(&bare, None).1
+    } else {
+        classify_openai_model(&bare, None).1
+    };
+    LOWEST_EFFORT
+        .iter()
+        .find(|(start, part, from, _)| {
+            let starts = bare.strip_prefix(start).is_some_and(|rest| start.ends_with('-') || rest.is_empty() || rest.starts_with('-'));
+            starts && bare.contains(part) && (rank.major, rank.minor) >= *from
+        })
+        .map(|(.., effort)| *effort)
+}
+
+/// The effort to send for a level: the level itself, or the model's lowest where that is higher.
+/// `None` where it isn't known what the model takes.
+pub fn effort_to_send(model_id: &str, level: EffectiveReasoning) -> Option<&'static str> {
+    let place = |effort: &str| EFFORTS.iter().position(|e| *e == effort).unwrap_or(0);
+    let wanted = if level == EffectiveReasoning::Off { "none" } else { level.slug() };
+    lowest_effort(model_id).map(|lowest| EFFORTS[place(lowest).max(place(wanted))])
+}
+
+/// Returns `true` for models that cannot disable thinking completely (e.g., OpenAI o-series, Gemini
+/// Pro, Claude Sonnet 5.6).
+pub fn model_requires_min_thinking(model_id: &str) -> bool {
+    matches!(lowest_effort(model_id), Some("low" | "medium" | "high"))
 }
 
 /// Deterministic resolution shared by both UI and engine so `Auto` always reports and runs the
@@ -1862,19 +1936,20 @@ fn classify_gemini_model(id: &str, created_at: Option<i64>) -> (String, ModelRan
 
     let (family, rest) = if let Some(r) = lower.strip_prefix("gemini-") {
         let variant = if r.contains("flash-lite") {
-            "gemini-flash-lite"
+            "flash-lite"
         } else if r.contains("flash") {
-            "gemini-flash"
+            "flash"
         } else if r.contains("pro") {
-            "gemini-pro"
+            "pro"
         } else if r.contains("ultra") {
-            "gemini-ultra"
+            "ultra"
         } else if r.contains("nano") {
-            "gemini-nano"
+            "nano"
         } else {
-            "gemini-other"
+            // From Gemini 4 on each model has a name: `gemini-4-hydrogen`, `gemini-helium`.
+            r.split('-').find(|t| t.starts_with(|c: char| c.is_ascii_alphabetic())).unwrap_or("other")
         };
-        (variant.to_owned(), r)
+        (format!("gemini-{variant}"), r)
     } else if let Some(r) = lower.strip_prefix("gemma-") {
         ("gemma".to_owned(), r)
     } else {
@@ -1959,14 +2034,19 @@ fn classify_openai_model(id: &str, created_at: Option<i64>) -> (String, ModelRan
 
     // gpt / chatgpt series
     if lower.starts_with("gpt-") || lower.starts_with("chatgpt-") {
-        let family = if tokens.iter().any(|&t| t == "nano") {
-            "gpt-nano"
+        // From GPT-5.6 on the sizes have names: `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`.
+        let named = ["luna", "terra", "sol", "astra"].into_iter().find(|n| tokens.contains(n));
+        let family = if let Some(name) = named {
+            let pro = if tokens.contains(&"pro") { "-pro" } else { "" };
+            format!("gpt-{name}{pro}")
+        } else if tokens.iter().any(|&t| t == "nano") {
+            "gpt-nano".to_owned()
         } else if tokens.iter().any(|&t| t == "mini") {
-            "gpt-mini"
+            "gpt-mini".to_owned()
         } else if tokens.iter().any(|&t| t == "codex") {
-            "gpt-codex"
+            "gpt-codex".to_owned()
         } else {
-            "gpt-flagship"
+            "gpt-flagship".to_owned()
         };
         let mut major = 0u32;
         let mut minor = 0u32;
@@ -1995,7 +2075,7 @@ fn classify_openai_model(id: &str, created_at: Option<i64>) -> (String, ModelRan
             date_num,
             created_at: created_at.unwrap_or(0),
         };
-        return (family.to_owned(), rank);
+        return (family, rank);
     }
 
     // Fallback for any other OpenAI model: group by undating the id.
@@ -2678,13 +2758,13 @@ mod tests {
         assert!(!AiProviderId::Gemini.model_matches("claude-sonnet-4-5"));
         assert!(!AiProviderId::Gemini.model_matches("google/gemini-2.5-flash"));
         assert!(!AiProviderId::Gemini.model_matches("gpt-5"));
-        assert_eq!(AiProviderId::Gemini.normalize_model("claude-sonnet-4-5", true), "gemini-2.5-pro");
+        assert_eq!(AiProviderId::Gemini.normalize_model("claude-sonnet-4-5", true), "gemini-4-hydrogen");
 
         assert!(AiProviderId::Anthropic.model_matches("claude-haiku-4-5"));
         assert!(!AiProviderId::Anthropic.model_matches("gemini-2.5-flash"));
         assert!(!AiProviderId::Anthropic.model_matches("gpt-5"));
         assert!(!AiProviderId::Anthropic.model_matches("anthropic/claude-sonnet-4.5"));
-        assert_eq!(AiProviderId::Anthropic.normalize_model("gpt-5", false), "claude-haiku-4-5");
+        assert_eq!(AiProviderId::Anthropic.normalize_model("gpt-5", false), "claude-haiku-5-5");
 
         assert!(AiProviderId::OpenAi.model_matches("gpt-5-mini"));
         assert!(AiProviderId::OpenAi.model_matches("o4-mini"));
@@ -2698,7 +2778,7 @@ mod tests {
         assert!(!AiProviderId::OpenRouter.model_matches("claude-sonnet-4-5"));
         assert!(!AiProviderId::OpenRouter.model_matches("/google/gemini-2.5-flash"));
         assert!(!AiProviderId::OpenRouter.model_matches("google/gemini-2.5-flash/"));
-        assert_eq!(AiProviderId::OpenRouter.normalize_model("gemini-2.5-flash", false), "google/gemini-2.5-flash");
+        assert_eq!(AiProviderId::OpenRouter.normalize_model("gemini-2.5-flash", false), "anthropic/claude-haiku-5.5");
 
         assert!(AiProviderId::Ollama.model_matches("llama3.2"));
         assert!(AiProviderId::Ollama.model_matches("qwen2.5:7b"));
@@ -2890,6 +2970,114 @@ mod tests {
             reasoning_resolved_label(ReasoningLevel::High, AiTaskTier::Chat, "gpt-5"),
             "High"
         );
+    }
+
+    #[test]
+    fn each_model_is_sent_only_an_effort_it_takes() {
+        // What goes out for Off, Low, Medium and High.
+        const FROM_NONE: Option<[&str; 4]> = Some(["none", "low", "medium", "high"]);
+        const FROM_MINIMAL: Option<[&str; 4]> = Some(["minimal", "low", "medium", "high"]);
+        const FROM_LOW: Option<[&str; 4]> = Some(["low", "low", "medium", "high"]);
+        const FROM_MEDIUM: Option<[&str; 4]> = Some(["medium", "medium", "medium", "high"]);
+        const ONLY_HIGH: Option<[&str; 4]> = Some(["high"; 4]);
+        let table: &[(&[&str], Option<[&str; 4]>)] = &[
+            (&["claude-haiku-5-5", "anthropic/claude-haiku-5.5", "claude-opus-5", "claude-sonnet-5"], FROM_NONE),
+            (&["claude-sonnet-5-5", "claude-sonnet-5-6", "anthropic/claude-sonnet-5.6", "claude-opus-5-6", "claude-fable-5-2", "claude-mythos-5-2", "claude-mythos-preview"], FROM_LOW),
+            (&["claude-haiku-4-5-20251001", "claude-opus-4-8", "~anthropic/claude-sonnet-latest"], None),
+            (&["gemini-3.5-flash-lite", "google/gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-helium"], FROM_MINIMAL),
+            (&["gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "google/gemini-4-neon", "gemini-3.1-pro-preview", "gemini-2.5-pro"], FROM_LOW),
+            (&["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"], None),
+            (&["gpt-6-luna", "openai/gpt-6-luna:batch", "openai/gpt-6-luna-pro", "gpt-6.1-terra", "gpt-6-sol", "gpt-5.5", "gpt-5.4-mini"], FROM_NONE),
+            (&["gpt-6.2-sol", "openai/gpt-6.2-sol-pro", "openai/gpt-6.1-terra-pro", "gpt-6.3-astra", "o3", "o4-mini"], FROM_LOW),
+            (&["gpt-5-codex", "openai/gpt-5.1-codex-mini", "openai/gpt-5.1-codex-max", "gpt-5.2-codex"], FROM_LOW),
+            (&["gpt-5", "openai/gpt-5-mini", "gpt-5-nano-2025-08-07"], FROM_MINIMAL),
+            (&["openai/gpt-5.5-pro", "gpt-5.2-pro-2025-12-11"], FROM_MEDIUM),
+            (&["gpt-5-pro", "gpt-5-pro-2025-10-06"], ONLY_HIGH),
+            (&["gpt-5-chat-latest", "openai/gpt-5.2-chat", "gpt-chat-latest", "gpt-4.1", "gpt-4o", "openai/gpt-oss-120b", "~openai/gpt-sol-latest"], None),
+            (&["deepseek/deepseek-r1"], FROM_LOW),
+            (&["mistralai/mistral-large", "openrouter/auto", "maker/new-model", "maker/o10-chat", "maker/o365-mini", "maker/deepseek-r10", ""], None),
+            (&["OpenAI/GPT-6-Luna:nitro", " ~openai/gpt-6-luna "], FROM_NONE),
+        ];
+        for &(models, sent) in table {
+            for model in models {
+                use EffectiveReasoning::{High, Low, Medium, Off};
+                let got = [Off, Low, Medium, High].map(|level| effort_to_send(model, level));
+                assert_eq!(got, sent.map_or([None; 4], |s| s.map(Some)), "{model}");
+                // Settings says "Off" only where thinking can be off, or nearly.
+                assert_eq!(model_requires_min_thinking(model), sent.is_some_and(|s| !matches!(s[0], "none" | "minimal")), "{model}");
+            }
+        }
+        for provider in [AiProviderId::Gemini, AiProviderId::Anthropic, AiProviderId::OpenAi, AiProviderId::OpenRouter] {
+            assert!(!model_requires_min_thinking(provider.default_triage_model()), "{provider:?} sorts without thinking");
+        }
+    }
+
+    #[test]
+    fn models_with_short_answers_are_known_never_to_think() {
+        for model in [
+            "cohere/command-r-08-2024", "cohere/command-r-plus-08-2024", "cohere/command-r7b-12-2024", "amazon/nova-lite-v1", "amazon/nova-micro-v1",
+            "amazon/nova-pro-v1", "google/gemma-2-27b-it", "openai/gpt-4o-2024-05-13", "tencent/hy-mt2-1.8b", "tencent/hy-mt2-30b-a3b",
+            "tencent/hy-mt2-7b", "bytedance/ui-tars-1.5-7b", "scaledown/summarize", "sao10k/l3-lunaris-8b", "gryphe/mythomax-l2-13b",
+        ] {
+            assert!(model_never_thinks(model) && lowest_effort(model).is_none(), "{model}");
+        }
+        for model in ["maker/new-model", "amazon/nova-2-lite-v1", "openai/gpt-oss-120b", "gpt-5-mini", "google/gemma-4-31b-it", "tencent/hy4.1-flash", "deepseek/deepseek-r1", ""] {
+            assert!(!model_never_thinks(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn only_a_starting_model_that_is_gone_is_replaced() {
+        use AiProviderId::{Anthropic, Gemini, Ollama, OpenAi, OpenRouter};
+        for (provider, chat, old, new) in [
+            (Gemini, false, "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+            (Gemini, true, "gemini-2.5-pro", "gemini-4-hydrogen"),
+            (Anthropic, true, "claude-sonnet-4-5", "claude-sonnet-5-6"),
+            (OpenAi, false, "gpt-5-mini", "gpt-6-luna"),
+            (OpenAi, true, "gpt-5", "gpt-6.2-sol"),
+            (OpenRouter, false, "google/gemini-2.5-flash", "google/gemini-3.5-flash-lite"),
+        ] {
+            assert_eq!(provider.retired_default_replacement(old, chat), Some(new), "{old}");
+            assert_eq!(provider.retired_default_replacement(old, !chat), None, "{old} was never the start of the other task");
+            assert!(provider.default_models().iter().any(|m| m.id == new), "{new} is offered");
+            let maker = |id: &str| id.split_once('/').map(|(maker, _)| maker.to_owned());
+            assert_eq!(maker(old), maker(new), "the same company reads the mail");
+        }
+        for (provider, chat, kept) in [
+            // Old starting models that still work.
+            (Anthropic, false, "claude-haiku-4-5"),
+            (OpenRouter, true, "anthropic/claude-sonnet-4.5"),
+            (Ollama, false, "llama3.2"),
+            // Gone or not, never Aplos's own choice.
+            (Anthropic, true, "claude-opus-4-1"),
+            (Anthropic, true, "claude-sonnet-4-5-20250929"),
+            (OpenAi, true, "gpt-4.1"),
+            (Gemini, false, "gemini-2.5-flash-lite"),
+        ] {
+            assert_eq!(provider.retired_default_replacement(kept, chat), None, "{kept}");
+        }
+    }
+
+    #[test]
+    fn the_picker_shows_one_of_each_named_model() {
+        let shown = |provider: AiProviderId, ids: &[&str]| {
+            let all: Vec<AiModelInfo> = ids.iter().map(|id| AiModelInfo { id: (*id).to_owned(), ..AiModelInfo::default() }).collect();
+            let (visible, _) = curated_latest_models(provider, &all, &[]);
+            visible.into_iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(AiProviderId::Gemini, &["gemini-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]),
+            ["gemini-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+        );
+        assert_eq!(
+            shown(AiProviderId::OpenAi, &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-6-luna", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4"]),
+            ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.5"]
+        );
+        for provider in AiProviderId::ALL {
+            let defaults = provider.default_models();
+            let (visible, hidden) = curated_latest_models(provider, &defaults, &[]);
+            assert_eq!(visible.len(), defaults.len(), "{provider:?} hides {hidden:?}");
+        }
     }
 
     #[test]

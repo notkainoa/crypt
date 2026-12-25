@@ -13,7 +13,10 @@
 pub use inbox_api::{
     AiTaskTier, EffectiveReasoning, ReasoningLevel, curated_latest_models, effective_reasoning,
 };
-use inbox_api::{AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel};
+use inbox_api::{
+    AiDraft, AiModelInfo, AiProviderId, AiProviderTestResult, OpenCodeModel, effort_to_send, lowest_effort,
+    model_never_thinks, model_requires_min_thinking, plain_model_id,
+};
 use inbox_store::triage::StoredAiConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -962,19 +965,17 @@ struct GeminiThinkingConfig<'a> {
 enum GeminiThinkingMode {
     None,
     Budget { allows_zero: bool },
-    Level { allows_minimal: bool },
+    Level,
 }
 
 fn gemini_thinking_mode(model: &str) -> GeminiThinkingMode {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("gemini-3-") || lower.starts_with("gemini-3.") {
-        GeminiThinkingMode::Level {
-            allows_minimal: !lower.contains("pro"),
-        }
-    } else if lower.starts_with("gemini-2.5-") || lower.contains("-thinking") {
+    let lower = plain_model_id(model);
+    if lower.starts_with("gemini-2.5-") || lower.contains("-thinking") {
         GeminiThinkingMode::Budget {
             allows_zero: !lower.contains("pro"),
         }
+    } else if lowest_effort(&lower).is_some() {
+        GeminiThinkingMode::Level
     } else {
         GeminiThinkingMode::None
     }
@@ -1035,6 +1036,12 @@ fn gemini_body<'a>(req: &'a CompletionRequest) -> GeminiRequest<'a> {
     let mut max_output_tokens = req.max_tokens;
     let mut thinking_active = false;
     let thinking_config = match (req.reasoning, gemini_thinking_mode(&req.model)) {
+        // Google passes this name on to 3.5 Flash-Lite, which is reported to refuse a budget of zero.
+        // Without the setting it hardly thinks, but thinking counts toward the limit.
+        (Some(EffectiveReasoning::Off), _) if plain_model_id(&req.model) == "gemini-2.5-flash" => {
+            max_output_tokens = req.max_tokens.saturating_add(1_024);
+            None
+        }
         (Some(eff), GeminiThinkingMode::Budget { allows_zero }) => {
             let budget = match eff {
                 EffectiveReasoning::Off => {
@@ -1050,36 +1057,31 @@ fn gemini_body<'a>(req: &'a CompletionRequest) -> GeminiRequest<'a> {
             };
             if budget > 0 {
                 thinking_active = true;
-                max_output_tokens = req.max_tokens.saturating_add(budget).min(65_536);
+                // 2.5 Pro is passed on to 3.8 Flash, which may think past the smallest budget.
+                max_output_tokens = req.max_tokens.saturating_add(budget.max(1_024)).min(65_536);
             }
             Some(GeminiThinkingConfig {
                 thinking_budget: Some(budget),
                 thinking_level: None,
             })
         }
-        (Some(eff), GeminiThinkingMode::Level { allows_minimal }) => {
-            let (level, headroom) = match eff {
-                EffectiveReasoning::Off => {
-                    if allows_minimal {
-                        ("minimal", 0u32)
-                    } else {
-                        ("low", 1_024)
-                    }
-                }
-                EffectiveReasoning::Low => ("low", 1_024),
-                EffectiveReasoning::Medium => ("medium", 4_096),
-                EffectiveReasoning::High => ("high", 16_384),
-            };
-            if headroom > 0 {
-                thinking_active = true;
-                max_output_tokens = req.max_tokens.saturating_add(headroom).min(65_536);
-            }
+        (Some(eff), GeminiThinkingMode::Level) => {
+            let level = effort_to_send(&req.model, eff).unwrap_or("low");
+            // Even `minimal` may think a little, and thinking counts toward the limit.
+            thinking_active = level != "minimal";
+            let headroom = if level == "high" { 16_384 } else { thinking_room(level) };
+            max_output_tokens = req.max_tokens.saturating_add(headroom).min(65_536);
             Some(GeminiThinkingConfig {
                 thinking_budget: None,
                 thinking_level: Some(level),
             })
         }
-        _ => None,
+        // Not known what it takes (`gemini-flash-latest`): it may think at its own default.
+        (Some(_), GeminiThinkingMode::None) => {
+            max_output_tokens = req.max_tokens.saturating_add(thinking_room("medium"));
+            None
+        }
+        (None, _) => None,
     };
     GeminiRequest {
         system_instruction,
@@ -1227,6 +1229,8 @@ enum AnthropicThinkingMode {
     None,
     LegacyEnabled,
     Adaptive,
+    /// `thinking: { type: "disabled" }`, for models that think when the setting is left out.
+    Disabled,
 }
 
 #[derive(Serialize)]
@@ -1258,16 +1262,16 @@ struct AnthropicRequest<'a> {
 }
 
 /// Determines which Anthropic thinking protocol a Claude model supports:
-/// - Claude 4.6+, 4.7+, 5.x, and Fable -> `Adaptive` (`thinking: { type: "adaptive" }` + `output_config: { effort }`)
+/// - Claude 4.6+, 4.7+, 5.x, Fable and Mythos -> `Adaptive` (`thinking: { type: "adaptive" }` + `output_config: { effort }`)
 /// - Legacy extended-thinking Claude 3.7 / 4.0 / 4.1 / 4.5 -> `LegacyEnabled` (`thinking: { type: "enabled", budget_tokens }`)
 /// - Older Claude models (< 3.7) -> `None`
 fn anthropic_thinking_mode(model: &str) -> AnthropicThinkingMode {
-    let lower = model.trim().to_ascii_lowercase();
-    let lower = lower.strip_prefix("anthropic/").unwrap_or(&lower);
-    if lower.contains("fable") {
+    let lower = plain_model_id(model);
+    // Also the names without a version: `claude-fable`, `claude-mythos-preview`.
+    if model_requires_min_thinking(&lower) {
         return AnthropicThinkingMode::Adaptive;
     }
-    let rest = lower.strip_prefix("claude-").unwrap_or(lower);
+    let rest = lower.strip_prefix("claude-").unwrap_or(&lower);
     let mut major = 0u32;
     let mut minor = 0u32;
     let mut saw_major = false;
@@ -1304,6 +1308,21 @@ fn anthropic_thinking_mode(model: &str) -> AnthropicThinkingMode {
     }
 }
 
+/// The thinking setting the first try sends. "Off" is `Disabled` or the lowest effort on models
+/// that think by default, and left out on the rest.
+fn anthropic_first_mode(req: &CompletionRequest) -> AnthropicThinkingMode {
+    match req.reasoning {
+        Some(EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High) => {
+            anthropic_thinking_mode(&req.model)
+        }
+        Some(EffectiveReasoning::Off) | None => match lowest_effort(&req.model) {
+            Some("none") => AnthropicThinkingMode::Disabled,
+            Some(_) => AnthropicThinkingMode::Adaptive,
+            None => AnthropicThinkingMode::None,
+        },
+    }
+}
+
 fn anthropic_fallback_mode(
     current: AnthropicThinkingMode,
     status: reqwest::StatusCode,
@@ -1324,6 +1343,9 @@ fn anthropic_fallback_mode(
             } else {
                 None
             }
+        }
+        AnthropicThinkingMode::Disabled => {
+            lower.contains("thinking").then_some(AnthropicThinkingMode::Adaptive)
         }
         AnthropicThinkingMode::Adaptive => {
             if lower.contains("adaptive")
@@ -1389,15 +1411,11 @@ fn anthropic_body_with_mode<'a>(
         })
         .collect();
     let (thinking, output_config, headroom) = match (mode, req.reasoning) {
-        (
-            AnthropicThinkingMode::Adaptive,
-            Some(eff @ (EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High)),
-        ) => {
+        (AnthropicThinkingMode::Adaptive, eff) => {
             let (effort, pad) = match eff {
-                EffectiveReasoning::Low => ("low", 1_024u32),
-                EffectiveReasoning::Medium => ("medium", 4_096u32),
-                EffectiveReasoning::High => ("high", 10_240u32),
-                EffectiveReasoning::Off => unreachable!(),
+                Some(EffectiveReasoning::Medium) => ("medium", 4_096u32),
+                Some(EffectiveReasoning::High) => ("high", 10_240u32),
+                Some(EffectiveReasoning::Low | EffectiveReasoning::Off) | None => ("low", 1_024u32),
             };
             (
                 Some(AnthropicThinking {
@@ -1427,6 +1445,16 @@ fn anthropic_body_with_mode<'a>(
                 budget,
             )
         }
+        (AnthropicThinkingMode::Disabled, _) => (
+            Some(AnthropicThinking {
+                kind: "disabled",
+                budget_tokens: None,
+            }),
+            None,
+            0u32,
+        ),
+        // Left out, these models think at their own default, so they still need the room.
+        _ if lowest_effort(&req.model).is_some() => (None, None, 4_096u32),
         _ => (None, None, 0u32),
     };
     let max_tokens = req.max_tokens.saturating_add(headroom);
@@ -1445,7 +1473,7 @@ fn anthropic_body_with_mode<'a>(
 
 #[cfg(test)]
 fn anthropic_body<'a>(req: &'a CompletionRequest, stream: bool) -> AnthropicRequest<'a> {
-    anthropic_body_with_mode(req, stream, anthropic_thinking_mode(&req.model))
+    anthropic_body_with_mode(req, stream, anthropic_first_mode(req))
 }
 
 async fn complete_anthropic(
@@ -1455,12 +1483,7 @@ async fn complete_anthropic(
 ) -> Result<CompletionResponse, ProviderError> {
     let key = require_key(target)?;
     let url = format!("{}/v1/messages", anthropic_root(&target.base_url));
-    let mut mode = match req.reasoning {
-        Some(EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High) => {
-            anthropic_thinking_mode(&req.model)
-        }
-        _ => AnthropicThinkingMode::None,
-    };
+    let mut mode = anthropic_first_mode(req);
     for _attempt in 0..3 {
         let payload = serde_json::to_vec(&anthropic_body_with_mode(req, false, mode))
             .map_err(|e| ProviderError::Malformed(e.to_string()))?;
@@ -1524,12 +1547,7 @@ where
 {
     let key = require_key(target)?;
     let url = format!("{}/v1/messages", anthropic_root(&target.base_url));
-    let mut mode = match req.reasoning {
-        Some(EffectiveReasoning::Low | EffectiveReasoning::Medium | EffectiveReasoning::High) => {
-            anthropic_thinking_mode(&req.model)
-        }
-        _ => AnthropicThinkingMode::None,
-    };
+    let mut mode = anthropic_first_mode(req);
     let resp = {
         let mut ok_resp = None;
         for _attempt in 0..3 {
@@ -1630,7 +1648,11 @@ struct OpenRouterReasoning {
 struct OpenAiRequest<'a> {
     model: &'a str,
     messages: Vec<OpenAiMessage<'a>>,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    /// What OpenAI's thinking models take instead of `max_tokens`; it includes the thinking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1645,28 +1667,27 @@ struct OpenAiRequest<'a> {
     think: Option<bool>,
 }
 
-fn openai_is_reasoning_model(model: &str) -> bool {
-    let bare = model
-        .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if bare.starts_with("gpt-5-chat") {
-        return false;
+/// Whether OpenAI's newer rules hold for a model: `max_completion_tokens` instead of `max_tokens`,
+/// and no temperature. True from GPT-5 on, but for its first ChatGPT variant, for the "latest" names
+/// (`gpt-sol-latest`), and for the o-series. Takes the plain name.
+fn openai_has_newer_limits(plain: &str) -> bool {
+    if let Some(rest) = plain.strip_prefix("gpt-") {
+        return match rest.split(['-', '.']).next().unwrap_or("").parse::<u32>() {
+            Ok(major) => major >= 5 && !plain.starts_with("gpt-5-chat"),
+            Err(_) => plain.ends_with("-latest") && !plain.contains("-chat"),
+        };
     }
-    bare == "o1"
-        || bare.starts_with("o1-")
-        || bare == "o3"
-        || bare.starts_with("o3-")
-        || bare == "o4"
-        || bare.starts_with("o4-")
-        || bare == "gpt-5"
-        || bare.starts_with("gpt-5-")
-        || bare.starts_with("gpt-5.")
+    ["o1", "o3", "o4"].iter().any(|o| plain.strip_prefix(o).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
+}
+
+/// Extra tokens allowed for thinking, which counts toward the answer's limit.
+fn thinking_room(effort: &str) -> u32 {
+    match effort {
+        "none" => 0,
+        "minimal" | "low" => 1_024,
+        "medium" => 4_096,
+        _ => 10_240,
+    }
 }
 
 #[derive(Serialize)]
@@ -1740,33 +1761,49 @@ fn openai_body<'a>(
             content: &m.content,
         });
     }
-    let effort_str = |r: EffectiveReasoning| match r {
-        EffectiveReasoning::Off => None,
-        EffectiveReasoning::Low => Some("low"),
-        EffectiveReasoning::Medium => Some("medium"),
-        EffectiveReasoning::High => Some("high"),
-    };
-    let lower_model = req.model.trim().to_ascii_lowercase();
-    let is_openai_reasoning = openai_is_reasoning_model(&lower_model);
+    let level = req.reasoning.unwrap_or_default();
+    let effort = effort_to_send(&req.model, level);
+    let plain = plain_model_id(&req.model);
+    let newer_limits = openai_has_newer_limits(&plain);
     let mut reasoning_effort = None;
     let mut reasoning = None;
     let mut think = None;
     let mut omit_temperature = false;
+    let mut max_tokens = Some(req.max_tokens);
+    let mut max_completion_tokens = None;
 
     match provider {
         AiProviderId::OpenAi => {
-            if is_openai_reasoning {
+            if newer_limits {
                 omit_temperature = true;
-                reasoning_effort = req.reasoning.and_then(effort_str);
+                reasoning_effort = effort;
+                // Without an effort the model thinks at its own default, usually medium.
+                let room = thinking_room(effort.unwrap_or("medium"));
+                max_completion_tokens = Some(req.max_tokens.saturating_add(room));
+                max_tokens = None;
             }
         }
         AiProviderId::OpenRouter => {
-            if let Some(effort) = req.reasoning.and_then(effort_str) {
+            // OpenRouter fits a chosen level to models Aplos doesn't know. ChatGPT's variants take none.
+            let chat_variant = plain.starts_with("gpt-") && plain.contains("-chat");
+            let chosen = (level != EffectiveReasoning::Off && !chat_variant).then(|| level.slug());
+            let known = effort.is_some();
+            let effort = effort.or(chosen);
+            if let Some(effort) = effort {
                 reasoning = Some(OpenRouterReasoning { effort });
-                omit_temperature = true;
+                omit_temperature = !matches!(effort, "none" | "minimal");
             }
+            // Without an effort the model may think at its own default. OpenRouter finds no host for a
+            // model that can't answer at the length asked for. Those not in Aplos's tables all manage
+            // 8,000 (its list of Dec 24, 2026).
+            let room = match thinking_room(effort.unwrap_or("medium")) {
+                _ if model_never_thinks(&plain) => 0,
+                room if known => room,
+                room => room.min(8_000u32.saturating_sub(req.max_tokens)),
+            };
+            max_tokens = Some(req.max_tokens.saturating_add(room));
             // Also omit temperature when routing to Anthropic or OpenAI reasoning models via OpenRouter.
-            if lower_model.starts_with("anthropic/") || is_openai_reasoning {
+            if plain.starts_with("claude-") || newer_limits {
                 omit_temperature = true;
             }
         }
@@ -1785,7 +1822,8 @@ fn openai_body<'a>(
     OpenAiRequest {
         model: &req.model,
         messages,
-        max_tokens: req.max_tokens,
+        max_tokens,
+        max_completion_tokens,
         temperature: if omit_temperature { None } else { req.temperature },
         stream,
         response_format: with_json_format.then_some(OpenAiResponseFormat {
@@ -2418,7 +2456,13 @@ const GEMINI_EXCLUDED: &[&str] = &[
     "chirp",
     "bisheng",
     "vision",
-    "image-generation",
+    "-image",
+    "nano-banana",
+    "omni",
+    "live",
+    "transcribe",
+    "decision",
+    "computer-use",
     "audio",
 ];
 
@@ -2459,6 +2503,18 @@ fn parse_gemini_models_page(
         });
     }
     Ok((out, page.next_page_token))
+}
+
+/// Moves the recommended marks to the models Aplos starts with, where the provider lists them. The
+/// guess by name before it is for lists without them.
+fn recommend_defaults(provider: AiProviderId, models: &mut [AiModelInfo]) {
+    let (triage, chat) = (provider.default_triage_model(), provider.default_chat_model());
+    if models.iter().any(|m| m.id == triage) {
+        models.iter_mut().for_each(|m| m.recommended_triage = m.id == triage);
+    }
+    if models.iter().any(|m| m.id == chat) {
+        models.iter_mut().for_each(|m| m.recommended_chat = m.id == chat);
+    }
 }
 
 fn gemini_version_tuple(id: &str) -> (u8, u32, u32) {
@@ -2576,6 +2632,7 @@ fn finalize_gemini_models(models: Vec<AiModelInfo>) -> Vec<AiModelInfo> {
     {
         unique[idx].recommended_chat = true;
     }
+    recommend_defaults(AiProviderId::Gemini, &mut unique);
     unique
 }
 
@@ -2656,6 +2713,7 @@ pub fn parse_anthropic_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderE
     {
         out[idx].recommended_chat = true;
     }
+    recommend_defaults(AiProviderId::Anthropic, &mut out);
     Ok(out)
 }
 
@@ -2739,6 +2797,7 @@ pub fn parse_openai_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderErro
     {
         out[idx].recommended_chat = true;
     }
+    recommend_defaults(AiProviderId::OpenAi, &mut out);
     Ok(out)
 }
 
@@ -2788,8 +2847,7 @@ fn openrouter_tier(id: &str) -> u8 {
     }
     if l.starts_with("anthropic/claude-")
         || l.starts_with("google/gemini-")
-        || l.starts_with("openai/gpt-5")
-        || l.starts_with("openai/gpt-4")
+        || l.strip_prefix("openai/gpt-").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
         || l.starts_with("openai/o3")
         || l.starts_with("openai/o4")
     {
@@ -2860,32 +2918,24 @@ pub fn parse_openrouter_models(body: &[u8]) -> Result<Vec<AiModelInfo>, Provider
             .then_with(|| b.created_at.cmp(&a.created_at))
             .then_with(|| a.id.cmp(&b.id))
     });
-    if let Some(idx) = out
-        .iter()
-        .position(|m| m.id == "google/gemini-2.5-flash")
-        .or_else(|| {
-            out.iter().position(|m| {
-                let l = m.id.to_ascii_lowercase();
-                (l.starts_with("google/gemini-") && l.contains("flash"))
-                    || (l.starts_with("openai/gpt-") && l.contains("mini"))
-            })
-        })
-    {
+    if let Some(idx) = out.iter().position(|m| {
+        let l = m.id.to_ascii_lowercase();
+        (l.starts_with("google/gemini-") && l.contains("flash"))
+            || (l.starts_with("openai/gpt-") && l.contains("mini"))
+    }) {
         out[idx].recommended_triage = true;
     }
     if let Some(idx) = out
         .iter()
-        .position(|m| m.id == "anthropic/claude-sonnet-4.5")
-        .or_else(|| {
-            out.iter().position(|m| {
-                let l = m.id.to_ascii_lowercase();
-                l.starts_with("anthropic/claude-sonnet") || l.starts_with("openai/gpt-5")
-            })
+        .position(|m| {
+            let l = m.id.to_ascii_lowercase();
+            l.starts_with("anthropic/claude-sonnet") || l.starts_with("openai/gpt-5")
         })
         .or_else(|| (!out.is_empty()).then_some(0))
     {
         out[idx].recommended_chat = true;
     }
+    recommend_defaults(AiProviderId::OpenRouter, &mut out);
     Ok(out)
 }
 
@@ -3003,6 +3053,12 @@ pub fn parse_opencode_models(body: &[u8]) -> Result<Vec<AiModelInfo>, ProviderEr
 // High-Level Provider Operations: test_provider & draft_reply
 // =================================================================================================
 
+/// Whether a server of the person's own answers, not the provider's. A model there may spend the
+/// connection test's short answer on thinking and still work.
+fn on_own_server(target: &ProviderTarget) -> bool {
+    target.provider == AiProviderId::Ollama || target.base_url != default_base_url(target.provider)
+}
+
 /// Lightweight real connectivity test against the provider, measuring latency in ms.
 pub async fn test_provider(
     provider: AiProviderId,
@@ -3031,11 +3087,18 @@ pub async fn test_provider(
         }],
         model: target.model.clone(),
         temperature: Some(0.0),
-        max_tokens: 16,
+        max_tokens: 64,
         json_mode: false,
-        reasoning: None,
+        reasoning: Some(EffectiveReasoning::Off),
     };
     match complete(target, &req, TEST_TIMEOUT).await {
+        Ok(resp) if resp.text.trim().is_empty() && !on_own_server(target) => AiProviderTestResult {
+            provider,
+            ok: false,
+            model: Some(resp.model),
+            latency_ms: Some(start.elapsed().as_millis() as u64),
+            message: "The model sent an empty answer. Try again, or choose another model.".into(),
+        },
         Ok(resp) => AiProviderTestResult {
             provider,
             ok: true,
@@ -3655,6 +3718,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_answer_is_not_a_working_connection() {
+        let empty = r#"{"choices":[{"message":{"content":""}}]}"#;
+        let (base_url, _reqs) = spawn_mock_http(vec![("200 OK", "application/json", empty), ("200 OK", "application/json", empty)]).await;
+        let target = |provider| ProviderTarget {
+            provider,
+            model: "maker/model".into(),
+            base_url: base_url.clone(),
+            api_key: Some(Zeroizing::new("sk-test-key".into())),
+            reasoning: EffectiveReasoning::Off,
+        };
+        // This made-up server is one of the person's own: it works, whatever the model did.
+        assert!(test_provider(AiProviderId::OpenAi, Some(&target(AiProviderId::OpenAi))).await.ok);
+        assert!(test_provider(AiProviderId::Ollama, Some(&target(AiProviderId::Ollama))).await.ok);
+        for provider in [AiProviderId::Gemini, AiProviderId::Anthropic, AiProviderId::OpenAi, AiProviderId::OpenRouter] {
+            let base_url = resolve_base_url(provider, None).unwrap();
+            assert!(!on_own_server(&ProviderTarget { base_url, ..target(provider) }), "{provider:?} itself");
+        }
+    }
+
+    #[tokio::test]
     async fn test_provider_live_loopback_reports_ok_and_latency() {
         let json_body = r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#;
         let (base_url, _reqs) =
@@ -4014,6 +4097,7 @@ mod tests {
             inbox_store::triage::StoredProviderModels {
                 triage_model: "qwen2.5:7b".into(),
                 chat_model: "llama3.2".into(),
+                own_server: false,
             },
         );
 
@@ -4069,6 +4153,10 @@ mod tests {
             ("claude-haiku-4-6", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Adaptive("low")),
             ("claude-5-opus", Some(EffectiveReasoning::Medium), true, ExpectAnthropic::Adaptive("medium")),
             ("claude-fable", Some(EffectiveReasoning::High), true, ExpectAnthropic::Adaptive("high")),
+            ("claude-mythos-preview", Some(EffectiveReasoning::Off), false, ExpectAnthropic::Adaptive("low")),
+            ("claude-mythos-preview", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Adaptive("low")),
+            ("claude-mythos", Some(EffectiveReasoning::Medium), false, ExpectAnthropic::Adaptive("medium")),
+            ("claude-mythos", Some(EffectiveReasoning::High), true, ExpectAnthropic::Adaptive("high")),
             ("claude-sonnet-4-5", Some(EffectiveReasoning::High), true, ExpectAnthropic::Legacy(10_240)),
             ("claude-haiku-4-5", Some(EffectiveReasoning::Off), false, ExpectAnthropic::None),
             ("claude-opus-4-1-20250805", Some(EffectiveReasoning::Low), false, ExpectAnthropic::Legacy(1_024)),
@@ -4103,7 +4191,16 @@ mod tests {
 
         // 2. Gemini: thinkingBudget on 2.5 (0 on Flash Off, 128 on Pro Off, 1024/4096/16384),
         //    thinkingLevel on 3.x, omitted on non-thinking 2.0/1.5; temperature omitted when thinking active.
-        let g_flash_off = serde_json::to_value(gemini_body(&mk_req("gemini-2.5-flash", Some(EffectiveReasoning::Off)))).unwrap();
+        let g_passed_on = serde_json::to_value(gemini_body(&mk_req("gemini-2.5-flash", Some(EffectiveReasoning::Off)))).unwrap();
+        assert!(g_passed_on.pointer("/generationConfig/thinkingConfig").is_none(), "3.5 Flash-Lite answers for it: {g_passed_on}");
+        assert_eq!(g_passed_on.pointer("/generationConfig/maxOutputTokens").and_then(|x| x.as_u64()), Some(512 + 1_024));
+
+        // Not known what it takes: no setting, but room.
+        let latest = serde_json::to_value(gemini_body(&mk_req("gemini-flash-latest", Some(EffectiveReasoning::Medium)))).unwrap();
+        assert!(latest.pointer("/generationConfig/thinkingConfig").is_none());
+        assert_eq!(latest.pointer("/generationConfig/maxOutputTokens").and_then(|x| x.as_u64()), Some(512 + 4_096));
+
+        let g_flash_off = serde_json::to_value(gemini_body(&mk_req("gemini-2.5-flash-lite", Some(EffectiveReasoning::Off)))).unwrap();
         assert_eq!(g_flash_off.pointer("/generationConfig/thinkingConfig/thinkingBudget").and_then(|x| x.as_u64()), Some(0));
         assert!(g_flash_off.pointer("/generationConfig/temperature").is_some());
 
@@ -4129,13 +4226,14 @@ mod tests {
         assert!(g2_non_thinking.pointer("/generationConfig/thinkingConfig").is_none());
         assert!(g2_non_thinking.pointer("/generationConfig/temperature").is_some());
 
-        // 3. OpenAI: reasoning_effort on o1/o3/o4/gpt-5*, omitted on Off & non-reasoning; temperature omitted on reasoning models.
+        // 3. OpenAI: reasoning_effort on o1/o3/o4/gpt-5 and later (Off: the lowest it takes), omitted on non-reasoning;
+        //    temperature omitted on reasoning models.
         let oai_gpt5_med = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5", Some(EffectiveReasoning::Medium)), false, false, false)).unwrap();
         assert_eq!(oai_gpt5_med.get("reasoning_effort").and_then(|x| x.as_str()), Some("medium"));
         assert!(oai_gpt5_med.get("temperature").is_none(), "gpt-5 must omit temperature");
 
         let oai_gpt5_off = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5-mini", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
-        assert!(oai_gpt5_off.get("reasoning_effort").is_none());
+        assert_eq!(oai_gpt5_off.get("reasoning_effort").and_then(|x| x.as_str()), Some("minimal"));
         assert!(oai_gpt5_off.get("temperature").is_none(), "gpt-5-mini must omit temperature");
 
         let oai_o4_low = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("o4-mini", Some(EffectiveReasoning::Low)), false, false, false)).unwrap();
@@ -4145,6 +4243,25 @@ mod tests {
         let oai_gpt41 = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-4.1", Some(EffectiveReasoning::High)), false, false, false)).unwrap();
         assert!(oai_gpt41.get("reasoning_effort").is_none());
         assert!(oai_gpt41.get("temperature").is_some());
+        assert_eq!(oai_gpt41.get("max_tokens").and_then(|x| x.as_u64()), Some(512), "servers that copy OpenAI's API know max_tokens");
+        assert!(oai_gpt41.get("max_completion_tokens").is_none());
+
+        let codex_off = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5-codex", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
+        assert_eq!(codex_off.get("reasoning_effort").and_then(|x| x.as_str()), Some("low"));
+
+        // ChatGPT's own variants get no thinking setting at any level.
+        for level in [EffectiveReasoning::Off, EffectiveReasoning::Low, EffectiveReasoning::Medium, EffectiveReasoning::High] {
+            for (model, newer) in [("gpt-5.2-chat-latest", true), ("gpt-5-chat-latest", false), ("gpt-chat-latest", false)] {
+                let chat = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req(model, Some(level)), false, false, false)).unwrap();
+                assert!(chat.get("reasoning_effort").is_none(), "{chat}");
+                assert_eq!((chat.get("temperature").is_none(), chat.get("max_tokens").is_none(), chat.get("max_completion_tokens").is_some()), (newer, newer, newer), "{chat}");
+                let routed = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req(&format!("openai/{model}"), Some(level)), false, false, false)).unwrap();
+                assert!(routed.get("reasoning").is_none(), "{routed}");
+            }
+        }
+        // A Pro model gets no less than it takes.
+        let pro_low = serde_json::to_value(openai_body(AiProviderId::OpenAi, &mk_req("gpt-5-pro-2025-10-06", Some(EffectiveReasoning::Low)), false, false, false)).unwrap();
+        assert_eq!(pro_low.get("reasoning_effort").and_then(|x| x.as_str()), Some("high"));
 
         // 4. OpenRouter: reasoning: { effort } on Low/Medium/High, omitted on Off; omits temperature when thinking or Anthropic/OpenAI reasoning.
         let or_med = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("google/gemini-2.5-flash", Some(EffectiveReasoning::Medium)), true, false, false)).unwrap();
@@ -4155,6 +4272,34 @@ mod tests {
         assert!(or_anth_off.get("reasoning").is_none());
         assert!(or_anth_off.get("temperature").is_none(), "OpenRouter Anthropic route must omit temperature");
 
+        let or_codex = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("openai/gpt-5.1-codex-mini", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
+        assert_eq!(or_codex.pointer("/reasoning/effort").and_then(|x| x.as_str()), Some("low"));
+        // A model Aplos knows nothing about: no setting, but room in case it thinks.
+        let or_unknown = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("maker/new-model", Some(EffectiveReasoning::Off)), false, false, false)).unwrap();
+        assert!(or_unknown.get("reasoning").is_none());
+        assert_eq!(or_unknown.get("max_tokens").and_then(|x| x.as_u64()), Some(512 + 4_096));
+        // Tag, "~" and capitals change nothing: no temperature for these, whatever the level.
+        for model in ["openai/gpt-5:free", "openai/gpt-6:nitro", "~anthropic/claude-sonnet-latest", "~openai/gpt-sol-latest", "~openai/gpt-5.2-chat", "OpenAI/GPT-5"] {
+            for level in [EffectiveReasoning::Off, EffectiveReasoning::Medium] {
+                let sent = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req(model, Some(level)), false, false, false)).unwrap();
+                assert!(sent.get("temperature").is_none(), "{model}: {sent}");
+                assert_eq!(sent.get("model").and_then(|x| x.as_str()), Some(model), "the name goes out as chosen");
+                assert!(!model.contains("-chat") || sent.get("reasoning").is_none(), "{sent}");
+            }
+        }
+        let g_capitals = serde_json::to_value(gemini_body(&mk_req("Gemini-2.5-Flash", Some(EffectiveReasoning::Off)))).unwrap();
+        assert!(g_capitals.pointer("/generationConfig/thinkingConfig").is_none(), "{g_capitals}");
+
+        // One that never thinks and can't answer at length is asked for no more than before.
+        for level in [EffectiveReasoning::Off, EffectiveReasoning::Medium, EffectiveReasoning::High] {
+            let short = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("cohere/command-r-08-2024", Some(level)), false, false, false)).unwrap();
+            assert_eq!(short.get("max_tokens").and_then(|x| x.as_u64()), Some(512));
+        }
+        // A level somebody chose still goes out for it, as before.
+        let or_chosen = serde_json::to_value(openai_body(AiProviderId::OpenRouter, &mk_req("maker/new-model", Some(EffectiveReasoning::High)), false, false, false)).unwrap();
+        assert_eq!(or_chosen.pointer("/reasoning/effort").and_then(|x| x.as_str()), Some("high"));
+        assert_eq!(or_chosen.get("max_tokens").and_then(|x| x.as_u64()), Some(8_000), "some can't answer at more");
+
         // 5. Ollama: think: false for Off, think: true for Low/Medium/High (and omits temperature when think: true).
         let oll_off = serde_json::to_value(openai_body(AiProviderId::Ollama, &mk_req("qwen3:8b", Some(EffectiveReasoning::Off)), false, false, true)).unwrap();
         assert_eq!(oll_off.get("think").and_then(|x| x.as_bool()), Some(false));
@@ -4163,6 +4308,90 @@ mod tests {
         let oll_high = serde_json::to_value(openai_body(AiProviderId::Ollama, &mk_req("qwen3:8b", Some(EffectiveReasoning::High)), true, false, true)).unwrap();
         assert_eq!(oll_high.get("think").and_then(|x| x.as_bool()), Some(true));
         assert!(oll_high.get("temperature").is_none());
+    }
+
+    /// Today's names on each company's list, among older ones that a guess by name would mark.
+    #[test]
+    fn live_lists_recommend_the_models_aplos_starts_with() {
+        let marked = |models: Vec<AiModelInfo>| {
+            let ids = |f: fn(&AiModelInfo) -> bool| models.iter().filter(|m| f(m)).map(|m| m.id.clone()).collect::<Vec<_>>();
+            (ids(|m| m.recommended_triage), ids(|m| m.recommended_chat))
+        };
+        let expected = |p: AiProviderId| (vec![p.default_triage_model().to_owned()], vec![p.default_chat_model().to_owned()]);
+
+        let google = [
+            "gemini-helium", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash",
+            "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-flash-lite",
+            "gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-omni-1.2-flash", "gemini-decision-2", "gemini-transcribe-1", "gemini-live-1",
+        ]
+        .map(|id| serde_json::json!({ "name": format!("models/{id}"), "supportedGenerationMethods": ["generateContent"] }));
+        let google = parse_gemini_models(serde_json::json!({ "models": google }).to_string().as_bytes()).expect("google");
+        assert_eq!(google.len(), 11, "text models only: {google:?}");
+        assert_eq!(marked(google), expected(AiProviderId::Gemini));
+
+        let anthropic = [
+            ("claude-opus-5-6", "2026-12-21T00:00:00Z"), ("claude-sonnet-5-6", "2026-12-21T00:00:00Z"), ("claude-haiku-5-5", "2026-10-07T00:00:00Z"),
+            ("claude-sonnet-5-5", "2026-09-28T00:00:00Z"), ("claude-haiku-4-5-20251001", "2025-10-01T00:00:00Z"),
+        ]
+        .map(|(id, at)| serde_json::json!({ "id": id, "created_at": at }));
+        let anthropic = parse_anthropic_models(serde_json::json!({ "data": anthropic }).to_string().as_bytes()).expect("anthropic");
+        assert_eq!(marked(anthropic), expected(AiProviderId::Anthropic));
+
+        let openai = [
+            ("gpt-6.3-astra", 1_796_996_550), ("gpt-6.2-sol", 1_794_938_371), ("gpt-6.1-terra", 1_793_038_409), ("gpt-6-luna", 1_790_100_786),
+            ("gpt-5.5", 1_777_051_893), ("gpt-5.4-mini", 1_773_748_178), ("gpt-5.4-nano", 1_773_748_187), ("gpt-4.1-mini", 1_744_651_381),
+        ]
+        .map(|(id, at)| serde_json::json!({ "id": id, "created": at }));
+        let openai = parse_openai_models(serde_json::json!({ "data": openai }).to_string().as_bytes()).expect("openai");
+        assert_eq!(marked(openai), expected(AiProviderId::OpenAi));
+
+        let openrouter = [
+            ("tencent/hy4.1-flash", 1_798_084_902), ("anthropic/claude-opus-5.6", 1_797_877_359), ("anthropic/claude-sonnet-5.6", 1_797_877_358),
+            ("google/gemini-4-hydrogen", 1_794_506_460), ("openai/gpt-6-luna", 1_790_100_786), ("anthropic/claude-haiku-5.5", 1_791_397_883),
+            ("google/gemini-3.8-flash", 1_788_362_056), ("google/gemini-3.5-flash-lite", 1_784_646_726), ("anthropic/claude-sonnet-4.5", 1_759_161_676),
+        ]
+        .map(|(id, at)| serde_json::json!({ "id": id, "created": at }));
+        let openrouter = parse_openrouter_models(serde_json::json!({ "data": openrouter }).to_string().as_bytes()).expect("openrouter");
+        assert_eq!(openrouter.last().map(|m| m.id.as_str()), Some("tencent/hy4.1-flash"), "GPT-6 is listed with the known makers");
+        assert_eq!(marked(openrouter), expected(AiProviderId::OpenRouter));
+    }
+
+    /// A model that can no longer stop thinking, though Aplos expects it to.
+    #[tokio::test]
+    async fn anthropic_refusing_to_stop_thinking_is_asked_again_at_low_effort() {
+        let refused = r#"{"error":{"message":"\"thinking.type.disabled\" is not supported for this model. Use \"thinking.type.adaptive\" and to minimize thinking, set \"output_config.effort\" to \"low\"."}}"#;
+        let taken = r#"{"content":[{"type":"text","text":"Sorted"}]}"#;
+        let (base_url, mut reqs) = spawn_mock_http(vec![
+            ("400 Bad Request", "application/json", refused),
+            ("200 OK", "application/json", taken),
+        ])
+        .await;
+        let target = ProviderTarget {
+            provider: AiProviderId::Anthropic,
+            model: "claude-haiku-6".into(),
+            base_url,
+            api_key: Some(Zeroizing::new("sk-ant-test-key".into())),
+            reasoning: EffectiveReasoning::Off,
+        };
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![ChatTurn { role: ChatRole::User, content: "hi".into() }],
+            model: target.model.clone(),
+            temperature: Some(0.1),
+            max_tokens: 448,
+            json_mode: true,
+            reasoning: Some(EffectiveReasoning::Off),
+        };
+        assert_eq!(complete(&target, &req, Duration::from_secs(5)).await.expect("second try").text, "Sorted");
+        let first = reqs.recv().await.expect("first try");
+        assert!(first.contains(r#""max_tokens":448"#) && first.contains(r#""thinking":{"type":"disabled"}"#), "{first}");
+        let second = reqs.recv().await.expect("second try");
+        assert!(second.contains(r#""max_tokens":1472"#) && second.contains(r#""output_config":{"effort":"low"}"#), "{second}");
+
+        // Refused altogether, the setting is left out: the model still thinks, so the room stays.
+        let last = serde_json::to_value(anthropic_body_with_mode(&req, false, AnthropicThinkingMode::None)).unwrap();
+        assert!(last.get("thinking").is_none());
+        assert_eq!(last["max_tokens"], 448 + 4_096);
     }
 
     #[tokio::test]

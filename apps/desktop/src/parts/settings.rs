@@ -2128,6 +2128,9 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         if let Some(banner) = ai_status_banner(k, mail, provider, key_notice.clone()) {
             key_col = key_col.child(banner);
         }
+        if provider == AiProviderId::Gemini {
+            key_col = key_col.child(text(crate::words::GOOGLE_FREE_KEY).key("ai-google-free-key").font(ty::META).color(i.muted).wrap());
+        }
 
         provider_rows.push(key_col);
     } else if provider == AiProviderId::Ollama {

@@ -117,6 +117,9 @@ pub struct SenderRule {
 pub struct StoredProviderModels {
     pub triage_model: String,
     pub chat_model: String,
+    /// Last used on a server of the person's own, which may have models the provider doesn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_server: bool,
 }
 
 /// The AI settings as kept (`ai_provider_config`): never a key, only each provider's keychain
@@ -198,6 +201,38 @@ impl StoredAiConfig {
         }
     }
 
+    /// Puts current models in place of old starting ones that are gone (`retired_default_replacement`),
+    /// for the provider in use and the remembered ones. Not where the person's own server answers in
+    /// the provider's place: it may still have them.
+    fn replace_retired_defaults(&mut self) {
+        let renew = |provider: AiProviderId, triage: &mut String, chat: &mut String| {
+            for (model, for_chat) in [(triage, false), (chat, true)] {
+                if let Some(new) = provider.retired_default_replacement(model, for_chat) {
+                    *model = new.to_owned();
+                }
+            }
+        };
+        let in_use = self.provider;
+        let own_server = self.names_are_of_own_server();
+        if !own_server {
+            renew(in_use, &mut self.triage_model, &mut self.chat_model);
+        }
+        for (slug, models) in &mut self.provider_models {
+            if let Some(provider) = AiProviderId::from_slug(slug)
+                && !models.own_server
+                && !(own_server && provider == in_use)
+            {
+                renew(provider, &mut models.triage_model, &mut models.chat_model);
+            }
+        }
+    }
+
+    /// Whether the models in use were chosen on a server of the person's own. They stay so while its
+    /// address is gone (another provider was tried in between), until a model is picked.
+    fn names_are_of_own_server(&self) -> bool {
+        self.custom_base_url.is_some() || self.provider_models.get(self.provider.slug()).is_some_and(|m| m.own_server)
+    }
+
     /// The patch applied. Remembers models per provider, clears custom base URL on provider
     /// switch unless explicitly provided, and normalizes model ids against the active provider.
     pub fn apply(&mut self, p: &AiConfigPatch) {
@@ -210,6 +245,7 @@ impl StoredAiConfig {
                 StoredProviderModels {
                     triage_model: prev.normalize_model(&self.triage_model, false),
                     chat_model: prev.normalize_model(&self.chat_model, true),
+                    own_server: self.names_are_of_own_server(),
                 },
             );
             self.provider = next;
@@ -246,19 +282,22 @@ impl StoredAiConfig {
         if let Some(r) = p.chat_reasoning {
             self.chat_reasoning = r;
         }
-        self.provider_models.insert(
-            self.provider.slug().to_owned(),
-            StoredProviderModels {
-                triage_model: self.triage_model.clone(),
-                chat_model: self.chat_model.clone(),
-            },
-        );
         if p.clear_custom_base_url {
             self.custom_base_url = None;
         } else if let Some(u) = &p.custom_base_url {
             let cleaned = u.trim().trim_end_matches('/').to_owned();
             self.custom_base_url = if cleaned.is_empty() { None } else { Some(cleaned) };
         }
+        let changed = p.triage_model.is_some() || p.chat_model.is_some() || p.clear_custom_base_url;
+        let own_server = if changed { self.custom_base_url.is_some() } else { self.names_are_of_own_server() };
+        self.provider_models.insert(
+            self.provider.slug().to_owned(),
+            StoredProviderModels {
+                triage_model: self.triage_model.clone(),
+                chat_model: self.chat_model.clone(),
+                own_server,
+            },
+        );
         if let Some(on) = p.auto_triage {
             self.auto_triage = on;
         }
@@ -1109,7 +1148,9 @@ impl Store {
             return Ok(StoredAiConfig::default());
         }
         let json: Option<String> = self.db.prepare_cached("SELECT config_json FROM ai_provider_config WHERE id=?1")?.query_row([AI_CONFIG_ROW_ID], |r| r.get(0)).optional()?;
-        Ok(json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+        let mut c: StoredAiConfig = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        c.replace_retired_defaults();
+        Ok(c)
     }
 
     /// Keep the AI settings.
@@ -1123,6 +1164,7 @@ impl Store {
     pub fn patch_ai_config(&mut self, patch: &AiConfigPatch, now_ms: i64) -> Result<StoredAiConfig> {
         let mut c = self.ai_config()?;
         c.apply(patch);
+        c.replace_retired_defaults();
         self.put_ai_config(&c, now_ms)?;
         Ok(c)
     }
@@ -3123,6 +3165,57 @@ mod tests {
         .expect("legacy stored ai config deserializes");
         assert_eq!(legacy.triage_reasoning, ReasoningLevel::Auto);
         assert_eq!(legacy.chat_reasoning, ReasoningLevel::Auto);
+
+    }
+
+    #[test]
+    fn a_starting_model_that_is_gone_is_replaced_when_the_settings_are_read() {
+        let (_d, mut st) = store("retired-defaults");
+        let read = |st: &mut Store, json: &str| {
+            st.db.execute("INSERT OR REPLACE INTO ai_provider_config(id,config_json,updated_ms) VALUES(?1,?2,0)", params![AI_CONFIG_ROW_ID, json]).unwrap();
+            st.ai_config().unwrap()
+        };
+        // As the app before this one kept them, for somebody who only saved a key and tried two companies.
+        let old = r#"{"provider":"open_ai","triage_model":"gpt-5-mini","chat_model":"gpt-5","custom_base_url":null,"auto_triage":true,"daily_token_cap":150000,"keys":{},
+            "provider_models":{"open_ai":{"triage_model":"gpt-5-mini","chat_model":"gpt-5"},"anthropic":{"triage_model":"claude-haiku-4-5","chat_model":"claude-sonnet-4-5"},
+            "gemini":{"triage_model":"gemini-2.5-flash","chat_model":"gemini-2.5-pro"},"open_router":{"triage_model":"google/gemini-2.5-flash","chat_model":"anthropic/claude-sonnet-4.5"}}}"#;
+        let c = read(&mut st, old);
+        assert_eq!((c.triage_model.as_str(), c.chat_model.as_str(), c.auto_triage), ("gpt-6-luna", "gpt-6.2-sol", true));
+        let models = |c: &StoredAiConfig, p: AiProviderId| c.provider_models.get(p.slug()).map(|m| (m.triage_model.clone(), m.chat_model.clone())).unwrap();
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(models(&c, AiProviderId::OpenAi), pair("gpt-6-luna", "gpt-6.2-sol"));
+        assert_eq!(models(&c, AiProviderId::Anthropic), pair("claude-haiku-4-5", "claude-sonnet-5-6"), "Haiku 4.5 still works");
+        assert_eq!(models(&c, AiProviderId::Gemini), pair("gemini-3.5-flash-lite", "gemini-4-hydrogen"));
+        assert_eq!(models(&c, AiProviderId::OpenRouter), pair("google/gemini-3.5-flash-lite", "anthropic/claude-sonnet-4.5"), "still Google's; OpenRouter still has Sonnet 4.5");
+        // The next change keeps the new names, and what it answers is what is read again.
+        let c = st.patch_ai_config(&AiConfigPatch { provider: Some(AiProviderId::Anthropic), ..AiConfigPatch::default() }, 1).unwrap();
+        assert_eq!((c.triage_model.as_str(), c.chat_model.as_str()), ("claude-haiku-4-5", "claude-sonnet-5-6"));
+        assert_eq!(st.ai_config().unwrap(), c);
+        let c = st.patch_ai_config(&AiConfigPatch { chat_model: Some("claude-sonnet-4-5".into()), ..AiConfigPatch::default() }, 2).unwrap();
+        assert_eq!((c.chat_model.as_str(), st.ai_config().unwrap()), ("claude-sonnet-5-6", c.clone()));
+
+        // Any other choice stays, a retired one too.
+        let picked = r#"{"provider":"anthropic","triage_model":"claude-haiku-4-5","chat_model":"claude-opus-4-1","custom_base_url":null,"auto_triage":true,"daily_token_cap":150000,"keys":{}}"#;
+        let c = read(&mut st, picked);
+        assert_eq!((c.triage_model.as_str(), c.chat_model.as_str()), ("claude-haiku-4-5", "claude-opus-4-1"));
+        // So do the names on a server of one's own, though not those remembered for other companies.
+        let c = read(&mut st, &old.replace(r#""custom_base_url":null"#, r#""custom_base_url":"https://proxy.example.com/v1""#));
+        assert_eq!((c.triage_model.as_str(), c.chat_model.as_str()), ("gpt-5-mini", "gpt-5"));
+        assert_eq!(models(&c, AiProviderId::OpenAi), pair("gpt-5-mini", "gpt-5"));
+        assert_eq!(models(&c, AiProviderId::Gemini), pair("gemini-3.5-flash-lite", "gemini-4-hydrogen"));
+        // Trying another company forgets the address, not the names used there.
+        let to = |provider| AiConfigPatch { provider: Some(provider), ..AiConfigPatch::default() };
+        let c = st.patch_ai_config(&to(AiProviderId::Gemini), 3).unwrap();
+        assert_eq!((c.custom_base_url.as_deref(), models(&c, AiProviderId::OpenAi)), (None, pair("gpt-5-mini", "gpt-5")));
+        st.patch_ai_config(&to(AiProviderId::OpenAi), 4).unwrap();
+        let c = st.ai_config().unwrap();
+        assert_eq!((c.triage_model.as_str(), c.chat_model.as_str()), ("gpt-5-mini", "gpt-5"));
+        // Picking a model, or taking the address out, ends that.
+        let picked = st.patch_ai_config(&AiConfigPatch { chat_model: Some("gpt-6.1-terra".into()), ..AiConfigPatch::default() }, 5).unwrap();
+        assert_eq!((picked.triage_model.as_str(), picked.chat_model.as_str()), ("gpt-6-luna", "gpt-6.1-terra"));
+        read(&mut st, &old.replace(r#""custom_base_url":null"#, r#""custom_base_url":"https://proxy.example.com/v1""#));
+        let c = st.patch_ai_config(&AiConfigPatch { clear_custom_base_url: true, ..AiConfigPatch::default() }, 6).unwrap();
+        assert_eq!((c.triage_model.as_str(), c.chat_model.as_str()), ("gpt-6-luna", "gpt-6.2-sol"));
     }
 
     #[test]

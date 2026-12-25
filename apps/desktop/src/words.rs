@@ -2005,6 +2005,8 @@ pub const SETTINGS_SNIPPETS: &str = "Settings: Snippets";
 pub const GENERAL: &str = "General";
 /// Settings › OpenCode, the one sentence: what goes out while it's connected.
 pub const OPENCODE_GOES: &str = "While it's connected, parts of your mail go through OpenCode to its models.";
+/// Settings › AI with Google chosen: what a free key allows, by Google's Gemini API terms.
+pub const GOOGLE_FREE_KEY: &str = "With a free key, Google may use what's sent to improve its products, and people may read it. With billing turned on, it doesn't use it that way.";
 /// The menu of OpenCode's models: the one new mail is sorted with.
 pub const OPENCODE_SORTS_WITH: &str = "Sorting new mail with";
 pub const AGENTS_NOTE: &str = concat!("Agents on ", mac!(), " can search, read, organize and draft your mail.");
