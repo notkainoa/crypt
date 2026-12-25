@@ -625,7 +625,7 @@ fn slow_down() -> Error {
 fn left(code: Option<&Code<'_>>, text: &str) -> Error {
     if throttle(code, text) {
         slow_down()
-    } else if unavailable(code, text) {
+    } else if unavailable(code, text) || text.to_ascii_lowercase().contains("shutting down") {
         server_unavailable()
     } else {
         Error::Offline
@@ -1447,6 +1447,7 @@ mod gmail_tests {
         assert!(!matches!(left(c.as_ref(), &t), Error::Offline));
         let (c, t) = decode_code(b"G NO Too many simultaneous connections\r\n");
         assert!(!matches!(left(c.as_ref(), &t), Error::Offline));
+        assert!(!matches!(left(None, "Server shutting down."), Error::Offline));
         assert!(matches!(left(None, "Autologout; idle for too long"), Error::Offline));
     }
 
