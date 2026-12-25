@@ -39,6 +39,10 @@ impl Snapshot {
         if let Some(enabled) = self.values.get("badge").and_then(Value::as_bool) {
             result["values"]["badge"] = json!(Badge::from_flags(enabled, false));
         }
+        // A shortcut set kept here under a retired name ("crypt") is the one it opens as.
+        if let Some(preset) = self.values.get("keybindings_preset").and_then(|v| serde_json::from_value::<inbox_core::KeymapPreset>(v.clone()).ok()) {
+            result["values"]["keybindings_preset"] = json!(preset.id());
+        }
         result
     }
 }
@@ -251,6 +255,20 @@ mod tests {
         assert!(keys.len() >= 30, "{keys:?}");
         let unknown: Vec<&&str> = keys.iter().filter(|k| !catalog::commands().iter().any(|s| matches!(s.action, Action::Preference { key, write: true, .. } if key == **k))).collect();
         assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    /// The Crypt shortcuts are gone: a service that still keeps their name says what they open as, a
+    /// name `set_keybindings_preset` takes.
+    #[tokio::test]
+    async fn a_retired_shortcut_set_is_told_as_the_one_it_opens_as() {
+        let dir = std::env::temp_dir().join(format!("aplos-retired-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (kept, told) in [("crypt", "superhuman"), ("superhuman", "superhuman"), ("gmail", "gmail")] {
+            std::fs::write(dir.join("desktop-preferences.json"), json!({"revision": 1, "values": {"keybindings_preset": kept}}).to_string()).unwrap();
+            assert_eq!(Preferences::open(&dir).snapshot().await.unwrap()["values"]["keybindings_preset"], told);
+            assert!(std::fs::read_to_string(dir.join("desktop-preferences.json")).unwrap().contains(kept), "asking changes nothing kept");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Choices made while none of them arrived aren't undone by the older ones kept here.

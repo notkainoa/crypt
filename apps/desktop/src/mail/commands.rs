@@ -28,7 +28,8 @@ const SEND: &[Hotkey] = &[Hotkey::primary(Key::Enter)];
 const SEND_DONE: &[Hotkey] = &[Hotkey { key: Key::Enter, shift: true, primary: true }];
 const ARCHIVE: &[Hotkey] = &[ch('e')];
 const UNARCHIVE: &[Hotkey] = &[Hotkey::shift(Key::Char('e'))];
-/// H, and B as in Gmail.
+/// Superhuman's key and Gmail's. One of them is the person's (keybindings.rs); the other stays a
+/// command here, so that it's answered (`remind_by`) and the word typed after it goes nowhere.
 const REMIND: &[Hotkey] = &[ch('h'), ch('b')];
 const SPAM: &[Hotkey] = &[ch('!')];
 /// In Spam the same key takes it back out, as moving back to the inbox does.
@@ -142,6 +143,11 @@ pub fn refused_why(key: Hotkey, anything: bool) -> Option<&'static str> {
         Key::Char('c') => crate::words::NO_ACCOUNT_SENDS,
         _ => return None,
     })
+}
+
+/// H or B where a reminder can be set, when it isn't the person's key for one: which key is.
+pub fn remind_by(keys: &[Hotkey]) -> String {
+    keys.first().map_or_else(|| crate::words::REMIND_BY_MENU.to_owned(), |k| crate::words::remind_by(&crate::keys::label(k)))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1741,6 +1747,13 @@ impl Mail {
         Some((m.header.id.clone(), rows(m)))
     }
 
+    /// Whether a reminder can be set on what the keys are on, or on any of those picked.
+    pub fn offers_reminder(&self) -> bool {
+        self.commands().iter().any(|c| matches!(&c.event, Event::CommandsWith(verb) if verb == REMIND_VERB))
+            // (Offered for picked mail wherever it is; which of it can have one is asked only later.)
+            && (!self.picking() || self.picked().iter().any(|k| self.can_remind(k)))
+    }
+
     /// What a key does, given the state: the command menu's own keys while it's open, Escape
     /// closing what's on top, then the command bound to the key. None leaves the key alone.
     pub fn event_for_key(&self, key: Hotkey) -> Option<Event> {
@@ -1901,5 +1914,17 @@ mod tests {
             }
         }
         assert_eq!(refused_why(Hotkey { key: Key::Char('h'), shift: false, primary: true }, true), None);
+    }
+
+    #[test]
+    fn the_other_key_for_a_reminder_names_the_persons_own() {
+        use inbox_core::keybindings::{KeybindingsConfig, KeymapPreset};
+        let mut cfg = KeybindingsConfig::default();
+        assert_eq!(remind_by(&cfg.keys_for("remind")), "Press H to set a reminder.");
+        cfg.preset = KeymapPreset::Gmail;
+        assert_eq!(remind_by(&cfg.keys_for("remind")), "Press B to set a reminder.");
+        assert!(cfg.set_override("remind", Some(vec!["shift+h".to_owned()])));
+        assert_eq!(remind_by(&cfg.keys_for("remind")), format!("Press {} to set a reminder.", crate::keys::label(&Hotkey::shift(Key::Char('h')))));
+        assert_eq!(remind_by(&[]), crate::words::REMIND_BY_MENU);
     }
 }

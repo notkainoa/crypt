@@ -6327,6 +6327,14 @@ impl Mail {
             self.reader.page = None;
         }
     }
+    /// `as_if_real`, on servers where mail can be marked done, or not.
+    #[cfg(test)]
+    pub fn as_if_filing(&mut self, can: bool) {
+        self.as_if_real(true);
+        for a in &mut self.dir.accounts {
+            a.write_rights.archive = can.then(|| "archive".to_owned());
+        }
+    }
     /// The id of the folder with this role, made when the demo has none.
     #[cfg(test)]
     pub fn a_box(&mut self, role: &str) -> String {
