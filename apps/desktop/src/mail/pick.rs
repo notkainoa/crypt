@@ -787,7 +787,7 @@ impl Mail {
             _ => None,
         };
         // One conversation's notice names it (read before its row leaves).
-        let subject = if keys.len() == 1 { self.summary(&keys[0]).map(|s| s.facts.subject.clone()) } else { None };
+        let subject = if keys.len() == 1 && unseen.is_empty() { self.summary(&keys[0]).map(|s| s.facts.subject.clone()) } else { None };
         let mut ids = Vec::new();
         // Which conversation each change is for (a move on labels is two): the tally is by
         // conversation.
@@ -996,7 +996,9 @@ impl Mail {
         // One conversation reads as it always has ("Archived", "Moved to Work"); several say how
         // many. A move that takes nothing off says where it stays.
         let n = keys.len().min(n);
-        let many = |s: String, sep: &str| if n == 1 { s } else { format!("{s}{sep}{n}") };
+        // (With those that stay for their new mail, which it then says.)
+        let all = n + unseen.len();
+        let many = |s: String, sep: &str| if all == 1 { s } else { format!("{s}{sep}{all}") };
         let stays = matches!(&what, Bulk::Move(_)) && !leaving;
         // (A sender's mail with a day still to come: mail/fold.rs.)
         let left = crate::words::and_stays(&std::mem::take(&mut self.left_ahead));
@@ -1018,6 +1020,11 @@ impl Mail {
             Bulk::Spam(false) => (NoticeKind::Archived, many("Moved to Inbox".into(), ": ")),
             // "3 reminders set for 8:00 AM tomorrow", not a count after the time.
             Bulk::Remind(until) => (NoticeKind::Reminded, if n == 1 { crate::words::reminder_set(&self.clock.when(*until)) } else { crate::words::fill("{n} reminders set for {when}", &[("n", &n.to_string()), ("when", &self.clock.when(*until))]) }),
+        };
+        let text = match &what {
+            _ if unseen.is_empty() => text,
+            Bulk::Remind(_) => crate::words::and_some_came(&text, unseen.len()),
+            _ => crate::words::some_came(&text, all, n),
         };
         // One by one: each answer's tally (one engine action answers whole).
         if keys.len() > 1 && !whole {

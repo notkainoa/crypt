@@ -2389,6 +2389,19 @@ pub struct Reader {
     arrive: Option<Arrive>,
     /// A reply was sent here: the page settles on it when it lands (the messages there before).
     settle_sent: Option<Vec<String>>,
+    /// Mail from others that came while the conversation was open, by its id, until it has been seen (`looked`).
+    came: HashMap<String, Came>,
+}
+
+/// One that came into the open conversation.
+#[derive(Clone, Copy, Debug, Default)]
+struct Came {
+    /// For how long its beginning has been in sight.
+    secs: f64,
+    /// Whether it is now, as the reader last said (`mail_in_sight`).
+    shows: bool,
+    /// They wanted it done with the rest, and were told of it: from then on its second counts wherever it's drawn.
+    told: bool,
 }
 
 /// How a message can be unsubscribed from here (its List-Unsubscribe header, as the engine
@@ -6238,6 +6251,17 @@ impl Mail {
     pub fn put_page(&mut self, page: ReaderPage) {
         self.reader.page = Some(page);
     }
+    /// These come into the open conversation as well, as a page read again brings them.
+    #[cfg(test)]
+    pub fn comes_in(&mut self, more: Vec<ReaderMessage>) -> Effects {
+        let mut fx = Effects::new();
+        if let Some(mut page) = self.reader.page.clone() {
+            page.total += more.len();
+            page.messages.extend(more);
+            self.land_reader(page, false, &mut fx);
+        }
+        fx
+    }
     /// Conversation `key`'s messages, open or read ahead.
     pub fn page_for(&self, key: &Key) -> Option<&ReaderPage> {
         self.reader.page.as_ref().filter(|p| p.key == *key).or_else(|| self.ahead.page(key))
@@ -9800,16 +9824,37 @@ impl Mail {
     pub(crate) fn looked(&mut self, now: f64) {
         let secs = (now - self.looked_at).max(0.0);
         self.looked_at = self.looked_at.max(now);
-        if self.landed_in.is_empty() && self.landed_behind.is_empty() && self.finder.as_ref().is_none_or(|f| f.news.came.is_empty()) {
+        if self.landed_in.is_empty() && self.landed_behind.is_empty() && self.reader.came.is_empty() && self.finder.as_ref().is_none_or(|f| f.news.came.is_empty()) {
             return;
         }
         if self.overlay != Overlay::None || self.ask_covers() {
             return;
         }
         let list = self.rows_drawn();
-        // Open, a conversation shows what came in it.
-        let open = self.open_key().cloned();
-        let mut pass = |fresh: &mut HashMap<Key, f64>| {
+        // Left and opened again, the page says anew what's in sight.
+        if self.shown_key() != self.reader.key.as_ref() {
+            self.reader.came.values_mut().for_each(|c| c.shows = false);
+        }
+        if self.page_drawn() && !self.reader.came.is_empty() {
+            self.reader.came.retain(|_, c| {
+                if c.shows || c.told {
+                    c.secs += secs;
+                }
+                c.secs < JUST_LANDED
+            });
+            // Seen on the page, it doesn't have to be seen in its row as well.
+            if self.reader.came.is_empty()
+                && let Some(key) = &self.reader.key
+            {
+                self.landed_in.remove(key);
+                if let Some(f) = &mut self.finder {
+                    f.news.came.remove(key);
+                }
+            }
+        }
+        // Open, a conversation shows what came in it, once that's in sight.
+        let open = self.open_key().filter(|k| !self.came_open(k)).cloned();
+        let pass = |fresh: &mut HashMap<Key, f64>| {
             fresh.retain(|k, seen| {
                 if list || open.as_ref() == Some(k) {
                     *seen += secs;
@@ -9827,15 +9872,42 @@ impl Mail {
     /// New mail in a conversation that the person can't have seen in it: it is in the list that waits
     /// for the pointer to leave, or landed a moment ago. Done or Delete would take it with the rest.
     pub(super) fn unseen_in(&self, key: &Key) -> bool {
+        // From a notification: what they saw is the mail in that, and the engine leaves the conversation alone if more
+        // has come. What this window has of it, maybe in the back, isn't what they're looking at.
+        if self.dir.leaves_replies && self.notified.as_ref().is_some_and(|(k, _)| k == key) {
+            return false;
+        }
+        if self.came_open(key) {
+            return true;
+        }
         if let Some(unseen) = self.found_unseen(key) {
             return unseen;
         }
         let just = self.landed_in.contains_key(key);
-        // Open, it shows what came as it came.
+        // Open, its page says what came (`came_open`).
         if self.reader.key.as_ref() == Some(key) && self.open_key() == Some(key) {
             return just;
         }
         just || self.waits.as_ref().is_some_and(|new| self.list.grown(new, key))
+    }
+
+    /// Mail that came into this conversation while it's been open (also beside the list), and whose beginning
+    /// hasn't been in sight for long enough yet.
+    fn came_open(&self, key: &Key) -> bool {
+        !self.reader.came.is_empty() && self.reader.key.as_ref() == Some(key) && self.shown_key() == Some(key)
+    }
+
+    /// Mail that came into the open conversation and isn't seen yet: the reader says where it's drawn.
+    pub fn came_unseen(&self, id: &str) -> bool {
+        self.reader.came.contains_key(id)
+    }
+
+    /// The beginning of such a mail came into sight, or left it.
+    pub fn mail_in_sight(&mut self, id: &str, on: bool, now: f64) {
+        self.looked(now);
+        if let Some(c) = self.reader.came.get_mut(id) {
+            c.shows = on;
+        }
     }
 
     /// The one gate for all that takes a conversation out of the list: with mail in it nobody has seen,
@@ -9859,6 +9931,19 @@ impl Mail {
         let item = Item::Thread(key.clone());
         if !found && self.open_key() != Some(key) && self.list.position(&item).is_some() {
             self.set_selection(Selection::Cursor(item));
+        }
+        // Open, with what came out of sight: the page goes to it, and asked again a second later, it goes. Of several,
+        // to the first of them that they haven't been shown.
+        if self.came_open(key)
+            && let Some(id) = self.reader.page.as_ref().and_then(|p| p.messages.iter().map(|m| &m.header.id).find(|id| self.reader.came.get(*id).is_some_and(|c| !c.shows && !c.told))).cloned()
+        {
+            if let Some(c) = self.reader.came.get_mut(&id) {
+                c.told = true;
+            }
+            // (Folded away with others it isn't drawn at all.)
+            self.folded.retain(|x| *x != id);
+            self.revs.reader += 1;
+            fx.push(Effect::RevealMessage(id));
         }
         self.notice_own = true;
         self.show_notice_for(NoticeKind::Info, crate::words::CAME_MEANWHILE.to_owned(), subject, UndoRef::None, 5.0, now, fx);
@@ -10548,6 +10633,20 @@ impl Mail {
             .collect()
     }
 
+    /// What's new in `page` since the one on screen, from others: not seen till its beginning has been in sight
+    /// (`looked`). What's further up is only read in late.
+    fn note_came(&mut self, page: &ReaderPage) {
+        let Some(old) = self.reader.page.as_ref().filter(|p| p.key == page.key && p.next.is_none()) else {
+            self.reader.came.clear();
+            return;
+        };
+        let had: std::collections::HashSet<&str> = old.messages.iter().map(|m| m.header.id.as_str()).collect();
+        let from = page.messages.iter().position(|m| had.contains(m.header.id.as_str())).unwrap_or(0);
+        let came: Vec<String> = page.messages[from..].iter().filter(|m| m.header.unread && !m.from_me && !had.contains(m.header.id.as_str()) && !self.a_draft(m)).map(|m| m.header.id.clone()).collect();
+        self.reader.came.retain(|id, _| page.messages.iter().any(|m| m.header.id == *id));
+        self.reader.came.extend(came.into_iter().map(|id| (id, Came::default())));
+    }
+
     /// The reader shows `page`, whole.
     fn land_reader(&mut self, page: ReaderPage, first: bool, fx: &mut Effects) {
         // Earlier messages of a conversation still being indexed arrive above the ones shown,
@@ -10564,6 +10663,7 @@ impl Mail {
                 self.reader.was_unread.push(m.header.id.clone());
             }
         }
+        self.note_came(&page);
         self.reader.page = Some(page);
         self.reader.failed = None;
         self.revs.reader += 1;
@@ -14633,18 +14733,29 @@ impl Mail {
     /// Of the open conversation: how many mails, where the page has them all, and the date of the newest. None while
     /// the page isn't there, or ends before the newest does.
     fn page_saw(&self, key: &Key) -> Option<(Option<usize>, i64)> {
-        if self.reply == Reply::New || self.browse_place().is_some() || self.ask_covers() {
+        if !self.page_drawn() {
             return None;
         }
         let page = self.reader.page.as_ref().filter(|p| p.key == *key && p.next.is_none())?;
-        let draft = |m: &ReaderMessage| m.header.mailboxes.iter().any(|b| self.dir.mailbox(&inbox_core::model::MailboxId::new(b.clone())).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Drafts));
-        let mails: Vec<&ReaderMessage> = page.messages.iter().filter(|m| !draft(m)).collect();
+        // (What came a moment ago, or further down than the window shows, is on the page and not seen.)
+        let mails: Vec<&ReaderMessage> = page.messages.iter().filter(|m| !self.a_draft(m) && !self.came_unseen(&m.header.id)).collect();
         let all = page.earlier.is_none().then_some(mails.len());
         // What they sent themselves can be newer than a reply that comes in late. Unread (a mailing list sends it
         // back so) it counts, as it does for the engine: else it would be news for ever.
         let newest = mails.iter().filter(|m| !m.from_me || m.header.unread).map(|m| m.header.date).max();
         // (All of it their own, and read: whatever unread mail there is came since.)
         newest.or_else(|| (all.is_some() && !mails.is_empty()).then_some(0)).map(|date| (all, date))
+    }
+
+    fn a_draft(&self, m: &ReaderMessage) -> bool {
+        m.header.mailboxes.iter().any(|b| self.dir.mailbox(&inbox_core::model::MailboxId::new(b.clone())).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Drafts))
+    }
+
+    /// Whether the window draws the conversation the reader has: not after Back, nor while a new message, the files
+    /// or Ask in a narrow window has its place.
+    fn page_drawn(&self) -> bool {
+        // (The files stay under a conversation opened from them.)
+        self.reader.key.is_some() && self.shown_key() == self.reader.key.as_ref() && self.reply != Reply::New && !self.browsing() && !self.ask_covers()
     }
 
     /// Of a conversation in the list on screen: what its row says, if the row is in sight.

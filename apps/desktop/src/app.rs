@@ -1190,6 +1190,12 @@ impl App {
                     }
                 }
                 Effect::RevealMessage(id) => {
+                    // A reply nobody has seen: the summary in the mails' place hasn't got it.
+                    if self.mail.came_unseen(&id)
+                        && let Some(key) = self.mail.shown_key()
+                    {
+                        thread::summary::ensure_full(key);
+                    }
                     if let Some(tx) = tx.as_deref_mut() {
                         self.place_page(crate::mail::Opening::Message(id), tx);
                     }
@@ -6298,6 +6304,9 @@ impl Host for App {
     }
     fn receipt_seen(&mut self, key: &Key, on: bool) {
         self.mail.receipt_seen(key, on);
+    }
+    fn mail_in_sight(&mut self, id: &str, on: bool, now: f64) {
+        self.mail.mail_in_sight(id, on, now);
     }
     fn accounts(&self) -> &Accounts {
         &self.accounts

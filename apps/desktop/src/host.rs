@@ -26,6 +26,8 @@ pub trait Host: 'static {
     fn visible_rows(&mut self, range: Range<usize>);
     /// A receipt's row came on screen or left it.
     fn receipt_seen(&mut self, _key: &inbox_api::Key, _on: bool) {}
+    /// The beginning of a mail that just came into the open conversation came into sight, or left it.
+    fn mail_in_sight(&mut self, _id: &str, _on: bool, _now: f64) {}
     fn accounts(&self) -> &Accounts;
     /// The Mac choices: Dock badge, notifications, opening at login (`native`).
     fn mac(&self) -> crate::native::MacState;
