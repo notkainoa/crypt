@@ -27,7 +27,7 @@ impl Sha256 {
 mod parts;
 use futures_util::{StreamExt, TryStreamExt, stream};
 pub use http::{HISTORY, INVENTORY_READ, Api, Lane, Priority, ProbeLimit, ProbeReport, QUOTA_WINDOW, Vault, one_click_gate, one_click_post};
-pub use counts::{count_labels, counts_due};
+pub use counts::{count_labels, counts_due, counts_over};
 use inbox_source as s;
 pub use s::SourceError as Error;
 pub type Result<T> = std::result::Result<T, Error>;

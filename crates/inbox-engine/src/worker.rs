@@ -3836,6 +3836,12 @@ impl Worker {
                         if done {
                             // The pass has ended: the counts here are true now.
                             counting.abort_all();
+                            if let google::Remote::Google(_, api) = &remote
+                                && stream == source_gmail::STREAM
+                            {
+                                while counting.join_next().await.is_some() {}
+                                source_gmail::counts_over(api).await;
+                            }
                             break;
                         }
                     }

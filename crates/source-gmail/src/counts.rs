@@ -9,8 +9,9 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 const INBOX: &str = "INBOX";
-/// How many counts are asked for at once.
-const AT_ONCE: usize = 6;
+/// How many counts are asked for at once: beside up to six reads of mail (Api::admit), and Gmail also
+/// refuses too many requests at the same moment, which would hold up the mail as well.
+const AT_ONCE: usize = 3;
 /// The most labels counted.
 const MOST: usize = 500;
 
@@ -61,16 +62,27 @@ pub(crate) async fn inbox_again(api: &Api, account: &str, out: &mut Vec<s::Chang
 }
 
 /// Whether labels are still to be counted for the pass this progress is in: from its first page
-/// on, until each was asked for once (and nobody is at it now).
+/// on, until each was asked for once (and nobody is at it now). New mail that takes several pages of
+/// history is no such pass.
 pub fn counts_due(api: &Api, p: &s::Progress) -> bool {
     let begun = api.counted.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    begun && p.continuation.is_some() && api.counting.try_lock().is_ok_and(|c| !c.done())
+    begun && p.continuation.is_some() && crate::inventory_pending(p) && api.counting.try_lock().is_ok_and(|c| !c.done())
+}
+
+/// The pass has ended, and the mailbox's own counts are true: what is left isn't counted any more, and
+/// figures that were read but not kept are forgotten, or a later pass would take them for new. (Where
+/// no count has begun, the first pass is still to come.)
+pub async fn counts_over(api: &Api) {
+    let mut counting = api.counting.lock().await;
+    if counting.left.is_some() {
+        *counting = Counting { left: Some(vec![]), got: vec![] };
+    }
 }
 
 /// Every label's count, once, a few at a time and beside the mail (http::aside). `keep` stores
 /// them: the Inbox's as soon as it is there, the others together, so the sidebar changes once. It
-/// answers whether they were kept; if not, this stops. Dropped or stopped on the way, the next
-/// call goes on with the labels that had no answer.
+/// answers whether they were kept; if not, this stops, and those are asked for again. Dropped or
+/// stopped on the way, the next call goes on with the labels that had no answer.
 pub async fn count_labels<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn(Vec<s::Change>) -> F) {
     Lane::new(Priority::Fresh).run(http::aside(count(api, account, keep))).await;
 }
@@ -104,20 +116,22 @@ async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn
         if slow_down {
             break;
         }
-        if id == INBOX && !hand_over(account, got, &keep).await {
+        if id == INBOX && !hand_over(account, left, got, &keep).await {
             return;
         }
     }
     drop(answers);
-    hand_over(account, got, &keep).await;
+    hand_over(account, left, got, &keep).await;
 }
-async fn hand_over<F: Future<Output = bool>>(account: &str, got: &mut Vec<(String, u64, u64)>, keep: &impl Fn(Vec<s::Change>) -> F) -> bool {
+async fn hand_over<F: Future<Output = bool>>(account: &str, left: &mut Vec<String>, got: &mut Vec<(String, u64, u64)>, keep: &impl Fn(Vec<s::Change>) -> F) -> bool {
     if got.is_empty() {
         return true;
     }
     let kept = keep(got.iter().map(|(id, total, unread)| change(account, id, *total, *unread)).collect()).await;
-    if kept {
-        got.clear();
+    let read = std::mem::take(got).into_iter().map(|(id, ..)| id);
+    if !kept {
+        left.extend(read);
+        left.sort_by_key(|l| l != INBOX);
     }
     kept
 }
@@ -341,8 +355,8 @@ mod tests {
         counting.abort();
     }
 
-    /// A round that ends on the way, its first counts not kept: the next one asks only for what had
-    /// no answer, and hands over what was read before.
+    /// A round that ends on the way, its first count not kept: the next one asks for that and for what
+    /// had no answer.
     #[tokio::test]
     async fn a_round_cut_short_goes_on_where_it_was() {
         let server = Server::new(Arc::new(mailbox_of_three)).await;
@@ -356,7 +370,7 @@ mod tests {
             kept.lock().unwrap().extend(rows(&c));
             std::future::ready(true)
         }).await;
-        assert_eq!(server.counted().iter().filter(|l| *l == INBOX).count(), 1);
+        assert_eq!(server.counted().iter().filter(|l| *l == INBOX).count(), 2);
         let want = one_by_one(&server.api(), "a").await;
         assert_eq!(kept.into_inner().unwrap(), want);
         assert!(!counts_due(&api, &s::Progress { checkpoint: None, continuation: Some("x".into()) }));
@@ -382,5 +396,78 @@ mod tests {
         count_labels(&api, "a", |_| std::future::ready(true)).await;
         // The first few, and nothing during the pause.
         assert!(server.counted().len() <= AT_ONCE + 1, "{:?}", server.counted());
+    }
+
+    /// More new mail than one page of history holds, long after the first pass.
+    #[tokio::test]
+    async fn ordinary_history_is_not_a_first_pass() {
+        let server = Server::new(Arc::new(mailbox_of_three)).await;
+        server.gate.add_permits(1000);
+        let api = server.api();
+        Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+        // The first pass ended while the counts were under way: the worker refused them.
+        count_labels(&api, "a", |_| std::future::ready(false)).await;
+        // Hours later: more new mail than one page of history holds.
+        let next = r#"{"History":{"start":"100","page":null,"skip":0,"after":[101,"a1"],"generation":null}}"#;
+        let p = s::Progress { checkpoint: Some("100".into()), continuation: Some(next.into()) };
+        assert!(!crate::inventory_pending(&p), "the probe's cursor is an ordinary history");
+        assert!(!counts_due(&api, &p), "labels are counted for a first pass only");
+    }
+
+    /// Figures that weren't kept are read again, not handed over as new hours later.
+    #[tokio::test]
+    async fn counts_of_an_ended_pass_are_not_handed_over_later() {
+        let unread = Arc::new(AtomicUsize::new(5));
+        let now = unread.clone();
+        let server = Server::new(Arc::new(move |path: &str| {
+            if path.starts_with("labels/") {
+                (200, "", format!(r#"{{"threadsTotal":50,"threadsUnread":{}}}"#, now.load(Ordering::SeqCst)))
+            } else {
+                mailbox_of_three(path)
+            }
+        })).await;
+        server.gate.add_permits(1000);
+        let api = server.api();
+        Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+        // The Inbox's count is kept; the pass then ends, and the rest is refused (keep_counts: Stale).
+        let calls = AtomicUsize::new(0);
+        count_labels(&api, "a", |_| std::future::ready(calls.fetch_add(1, Ordering::SeqCst) == 0)).await;
+        // Much later the mailbox looks different.
+        unread.store(9, Ordering::SeqCst);
+        let kept = Mutex::new(Rows::new());
+        count_labels(&api, "a", |c| {
+            kept.lock().unwrap().extend(rows(&c));
+            std::future::ready(true)
+        }).await;
+        let kept = kept.into_inner().unwrap();
+        assert!(kept.values().all(|(_, unread, _)| *unread == 9), "old figures handed over as new: {kept:?}");
+    }
+
+    /// Stopped in the middle by the end of its pass: nothing of it is left for a later one.
+    #[tokio::test]
+    async fn the_end_of_a_pass_ends_its_counts() {
+        let server = Server::new(Arc::new(mailbox_of_three)).await;
+        let api = server.api();
+        let counting = {
+            let api = api.clone();
+            tokio::spawn(async move { count_labels(&api, "a", |_| std::future::ready(true)).await })
+        };
+        until(|| server.counted().len() == AT_ONCE + 1).await;
+        let pass = s::Progress { checkpoint: None, continuation: Some("x".into()) };
+        counting.abort();
+        assert!(counting.await.is_err());
+        assert!(counts_due(&api, &pass), "cut short, it would go on");
+        comes(counts_over(&api)).await;
+        assert!(!counts_due(&api, &pass));
+        server.gate.add_permits(1000);
+        let handed = AtomicUsize::new(0);
+        count_labels(&api, "a", |_| std::future::ready(handed.fetch_add(1, Ordering::SeqCst) == 0)).await;
+        assert_eq!(handed.load(Ordering::SeqCst), 0);
+        assert_eq!(server.counted().len(), AT_ONCE + 1, "and nothing more is asked for");
+        // An ordinary round that ends before any first pass takes nothing from that one.
+        let api = server.api();
+        counts_over(&api).await;
+        Gmail::new(api.clone(), "a".into(), None, vec![]).pull(asking(None)).await.unwrap();
+        assert!(counts_due(&api, &pass));
     }
 }
