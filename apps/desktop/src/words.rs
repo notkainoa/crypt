@@ -798,6 +798,12 @@ pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you";
 pub const INBOX_ZERO: &str = "Inbox zero";
 pub const UNARCHIVE: &str = "Move back to inbox";
 pub const REMIND: &str = "Remind me";
+/// H or B, when the other one is the person's key for a reminder.
+pub fn remind_by(key: &str) -> String {
+    fill("Press {key} to set a reminder.", &[("key", key)])
+}
+/// The same with no key set for it.
+pub const REMIND_BY_MENU: &str = "Remind me is in the command menu.";
 /// Later in the sidebar, pressed while nothing is in it.
 pub const LATER_IS_EMPTY: &str = "Nothing in Later. To put an email there, choose Remind me.";
 pub const REMINDERS: &str = "Reminders";

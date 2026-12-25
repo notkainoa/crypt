@@ -194,7 +194,7 @@ Split view (`shell/split.rs`, Settings › Appearance › View, the `\` key, ⌘
 | J K, ↓ ↑ | Next, previous |
 | ↩ O | Open; in a conversation ↩ replies to all and O opens or folds a message |
 | E, ⇧E | Mark done, back to the inbox |
-| H, B | Remind me (B as in Gmail) |
+| H | Remind me (B with Gmail's shortcuts) |
 | R A F C | Reply, reply all, forward, new message |
 | S, U | Star, read or unread |
 | #, ! | Delete, mark as spam (in Spam: not spam, as ⇧E is) |
@@ -213,7 +213,7 @@ Split view (`shell/split.rs`, Settings › Appearance › View, the `\` key, ⌘
 | ⌘↩, ⇧⌘↩ | Send, send and mark done |
 | Y M D | Answer an invitation, only with the keys on its answers |
 | An action's own key | That action, on the row under the pointer or the picks (never one of the keys above) |
-| ? | Keyboard shortcuts: every key, grouped as Superhuman's sheet is, read from the same table, as keycaps ("G then I", "H or B"; Escape or ? closes) |
+| ? | Keyboard shortcuts: every key, grouped as Superhuman's sheet is, read from the same table, as keycaps ("G then I"; Escape or ? closes) |
 
 ## Words for states
 

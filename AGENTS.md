@@ -2,7 +2,7 @@
 
 **Aplos Mail** is the user's own mail app: a native Rust desktop client on the Rune UI toolkit, forked from Crypt. The user reads their real mail in it every day and improves it through small changes, usually one per thread.
 
-- **Names:** the repo and folder are still called `crypt`, and the crates and binary `inbox-*` / `inbox`. User-facing text says "Aplos Mail", never "Crypt" (the "Crypt" shortcut preset is the exception).
+- **Names:** the repo and folder are still called `crypt`, and the crates and binary `inbox-*` / `inbox`. User-facing text says "Aplos Mail", never "Crypt".
 - **Remotes:** `fork` is ours (`notkainoa/crypt`, default branch `main`). `origin` is upstream (`anomalyco/crypt`): read-only, never push there. Upstream's `dev` was rewritten from scratch, so its fixes are ported by hand, not merged.
 - **Not this project:** `~/Github/aplos-mail` is a separate, earlier TypeScript app, and `/Applications/Crypt.app` is upstream's app, kept as the user's fallback. Leave both alone.
 - **Design:** this is our own product, not a Crypt lookalike. Treat upstream UI comments and layout rules as historical context when redesigning, and build on the design tokens (`theme::ink`, `theme::depth`, `theme::craft`) so the UI stays cohesive.

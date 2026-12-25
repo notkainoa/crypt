@@ -803,7 +803,7 @@ pub enum Event {
     ToggleWatch,
     /// Toggle opt-in auto-archiving of untouched sign-in / 2FA code emails older than 15 min.
     SetAutoArchiveSignin(bool),
-    /// Switch the active keyboard shortcut preset (Crypt, Gmail, Superhuman).
+    /// Switch the active keyboard shortcut preset (Superhuman, Gmail).
     SetKeymapPreset(inbox_core::KeymapPreset),
     /// Cycle a quick override for one customizable command in Settings › Keyboard.
     CycleKeyOverride(String),
@@ -6326,6 +6326,14 @@ impl Mail {
         }
         if !page {
             self.reader.page = None;
+        }
+    }
+    /// `as_if_real`, on servers where mail can be marked done, or not.
+    #[cfg(test)]
+    pub fn as_if_filing(&mut self, can: bool) {
+        self.as_if_real(true);
+        for a in &mut self.dir.accounts {
+            a.write_rights.archive = can.then(|| "archive".to_owned());
         }
     }
     /// The id of the folder with this role, made when the demo has none.

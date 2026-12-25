@@ -91,20 +91,20 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "General",
             name: "get_keybindings_preset",
-            description: "Which keyboard shortcut preset is active: crypt, gmail, or superhuman.",
+            description: "Which keyboard shortcut preset is active: superhuman or gmail.",
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({}), &[]),
-            action: Action::Preference { key: "keybindings_preset", default: json!("crypt"), write: false },
+            action: Action::Preference { key: "keybindings_preset", default: json!("superhuman"), write: false },
         },
         Spec {
             group: "General",
             name: "set_keybindings_preset",
-            description: "Switches the active keyboard shortcut preset (crypt, gmail, or superhuman) and updates keys.json.",
+            description: "Switches the active keyboard shortcut preset (superhuman or gmail) and updates keys.json.",
             tier: Tier::Manage,
             confirm: false,
-            schema: object(json!({"value": {"type": "string", "enum": ["crypt", "gmail", "superhuman"]}}), &["value"]),
-            action: Action::Preference { key: "keybindings_preset", default: json!("crypt"), write: true },
+            schema: object(json!({"value": {"type": "string", "enum": ["superhuman", "gmail"]}}), &["value"]),
+            action: Action::Preference { key: "keybindings_preset", default: json!("superhuman"), write: true },
         },
         Spec {
             group: "General",
@@ -122,7 +122,7 @@ pub(super) fn commands() -> Vec<Spec> {
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
-                "preset": { "type": "string", "pattern": "^(crypt|gmail|superhuman)$", "description": "Optional preset name: crypt, gmail, or superhuman." },
+                "preset": { "type": "string", "pattern": "^(superhuman|gmail)$", "description": "Optional preset name: superhuman or gmail." },
                 "overrides": {
                     "type": "object",
                     "maxProperties": 64,

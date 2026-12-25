@@ -7505,15 +7505,20 @@ impl App {
             inbox_core::Key::Char('l') if !anything && !key.primary && !self.mail.directory().any_labels() => crate::mail::commands::refused_why(inbox_core::Hotkey::plain(inbox_core::Key::Char('v')), false),
             _ => crate::mail::commands::refused_why(key, anything),
         };
-        // Made-up mail: it's not this conversation that can't.
-        let why = why.map(|w| if anything && self.mail.directory().demo() && matches!(key.key, inbox_core::Key::Char('h' | 'b')) { crate::words::DEMO_REMINDER } else { w });
+        let why = why.map(|w| match key.key {
+            // Made-up mail: it's not this conversation that can't.
+            inbox_core::Key::Char('h' | 'b') if anything && self.mail.directory().demo() => crate::words::DEMO_REMINDER.to_owned(),
+            // Superhuman's key where Gmail's are set, or the other way round.
+            inbox_core::Key::Char('h' | 'b') if self.mail.offers_reminder() => crate::mail::commands::remind_by(&crate::keybindings::keys_for("remind")),
+            _ => w.to_owned(),
+        });
         if let Some(why) = why {
             // The rest of the word meant for the field that didn't open goes nowhere (4W3); only
             // with this line saying why, and only for a key that would have opened a field.
             if opens_field(key) {
                 self.swallow_until = now + SWALLOW_SECS;
             }
-            let fx = self.mail.compose_notice(NoticeKind::Failed, why.to_owned(), None, UndoRef::None, 3.0, now);
+            let fx = self.mail.compose_notice(NoticeKind::Failed, why.clone(), None, UndoRef::None, 3.0, now);
             self.run(fx, Some(tx));
             tx.announce(why, rune::LiveRegion::Polite);
         }

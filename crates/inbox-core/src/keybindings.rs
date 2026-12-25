@@ -1,4 +1,4 @@
-//! Customizable keyboard shortcuts: built-in presets (`Crypt`, `Gmail`, `Superhuman`) plus
+//! Customizable keyboard shortcuts: built-in presets (`Superhuman`, `Gmail`) plus
 //! per-command overrides stored in `<profile>/keys.json`. Pure data and parsing so every client
 //! (desktop, web, server/MCP) agrees on command IDs, preset defaults and key notation.
 
@@ -12,25 +12,24 @@ use crate::commands::{Hotkey, Key};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeymapPreset {
-    /// Crypt's own default bindings.
+    /// Superhuman-style shortcuts (H remind, U read, Shift+M mute, Shift+U/S filters, Y remove label).
+    /// Also what a file saved with the retired "crypt" preset opens as: the two differed only in
+    /// B, which was a second key for Remind me.
     #[default]
-    Crypt,
+    #[serde(alias = "crypt")]
+    Superhuman,
     /// Gmail-style shortcuts (B snooze, Shift+U/Shift+I unread/read, M mute, U back).
     Gmail,
-    /// Superhuman-style shortcuts (H remind, U read, Shift+M mute, Shift+U/S filters, Y remove label).
-    Superhuman,
 }
 
 impl KeymapPreset {
-    pub const ALL: [KeymapPreset; 3] = [
-        KeymapPreset::Crypt,
-        KeymapPreset::Gmail,
+    pub const ALL: [KeymapPreset; 2] = [
         KeymapPreset::Superhuman,
+        KeymapPreset::Gmail,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
-            KeymapPreset::Crypt => "crypt",
             KeymapPreset::Gmail => "gmail",
             KeymapPreset::Superhuman => "superhuman",
         }
@@ -44,7 +43,6 @@ impl KeymapPreset {
 
     pub fn name(self) -> &'static str {
         match self {
-            KeymapPreset::Crypt => "Crypt",
             KeymapPreset::Gmail => "Gmail",
             KeymapPreset::Superhuman => "Superhuman",
         }
@@ -131,7 +129,6 @@ pub fn preset_defaults(preset: KeymapPreset, id: &str) -> &'static [&'static str
         (_, "watch") => &["w"],
         (KeymapPreset::Gmail, "remind") => &["b"],
         (KeymapPreset::Superhuman, "remind") => &["h"],
-        (KeymapPreset::Crypt, "remind") => &["h", "b"],
         (KeymapPreset::Gmail, "mute") => &["m"],
         (_, "mute") => &["shift+m"],
         // Enter opens it; with Shift, it does what its button says.
@@ -393,13 +390,10 @@ mod tests {
     #[test]
     fn preset_switching_and_overrides_work() {
         let mut cfg = KeybindingsConfig::default();
-        assert_eq!(cfg.preset, KeymapPreset::Crypt);
+        assert_eq!(cfg.preset, KeymapPreset::Superhuman);
         assert_eq!(cfg.keys_for("pin"), vec![Hotkey::plain(Key::Char('p'))]);
         assert_eq!(cfg.keys_for("watch"), vec![Hotkey::plain(Key::Char('w'))]);
-        assert_eq!(
-            cfg.keys_for("remind"),
-            vec![Hotkey::plain(Key::Char('h')), Hotkey::plain(Key::Char('b'))]
-        );
+        assert_eq!(cfg.keys_for("remind"), vec![Hotkey::plain(Key::Char('h'))]);
 
         cfg.preset = KeymapPreset::Gmail;
         assert_eq!(cfg.keys_for("remind"), vec![Hotkey::plain(Key::Char('b'))]);
@@ -424,6 +418,16 @@ mod tests {
         // Clearing override falls back to preset
         assert!(cfg.set_override("pin", None));
         assert_eq!(cfg.keys_for("pin"), vec![Hotkey::plain(Key::Char('p'))]);
+    }
+
+    #[test]
+    fn a_file_saved_with_the_retired_crypt_preset_opens_as_superhuman_with_its_own_keys() {
+        let old: KeybindingsConfig = serde_json::from_str(r#"{"preset":"crypt","overrides":{"pin":["shift+p"]}}"#).expect("reads");
+        assert_eq!(old.preset, KeymapPreset::Superhuman);
+        assert_eq!(old.keys_for("pin"), vec![Hotkey::shift(Key::Char('p'))]);
+        assert!(serde_json::to_string(&old).expect("writes").contains(r#""preset":"superhuman""#));
+        // No longer offered by name.
+        assert_eq!(KeymapPreset::from_id("crypt"), None);
     }
 
     #[test]
