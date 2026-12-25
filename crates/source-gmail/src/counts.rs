@@ -3,7 +3,7 @@
 //! one with none.
 use crate::http::{self, Api, Lane, Priority};
 use crate::{Error, Labels, Result, mailbox, query, s, valid};
-use futures_util::{StreamExt, stream};
+use futures_util::future::join_all;
 use serde::Deserialize;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -14,7 +14,8 @@ const INBOX: &str = "INBOX";
 const AT_ONCE: usize = 3;
 /// The most labels counted.
 const MOST: usize = 500;
-/// Refusals in a row after which the labels left get no count: each one can hold up the mail too.
+/// So many times in a row nothing but refusals, and the labels left get no count: each time can hold up
+/// the mail too.
 const TRIES: usize = 3;
 
 /// The first count of every label, as far as it got: a round that ends early leaves the rest to
@@ -25,7 +26,7 @@ pub(crate) struct Counting {
     left: Option<Vec<String>>,
     /// Answers not kept in the mailbox yet: (label, total, unread).
     got: Vec<(String, u64, u64)>,
-    /// Refusals since the last answer.
+    /// How often there were only refusals since the last answer.
     refused: usize,
 }
 impl Counting {
@@ -109,40 +110,54 @@ async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn
     if left.first().is_some_and(|l| l == INBOX) {
         *api.counted.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     }
-    let mut answers = stream::iter(left.clone())
-        .map(|id| async move {
+    while !left.is_empty() {
+        // The Inbox's by itself, which waits for no other. The rest a few at a time, and all of those are
+        // waited for: a quick refusal says nothing of the others.
+        let few = if left[0] == INBOX { 1 } else { AT_ONCE.min(left.len()) };
+        let answers = join_all(left[..few].to_vec().into_iter().map(|id| async move {
             let n = read(api, &id).await;
             (id, n)
-        })
-        .buffer_unordered(AT_ONCE);
-    while let Some((id, n)) = answers.next().await {
-        match n {
-            Ok(n) => got.push((id.clone(), n.threads_total, n.threads_unread)),
-            // Too many requests, even after waiting, or trouble at Google: no answer about this label. The
-            // account is left to its mail for now, and the next call asks again, but not without end.
-            Err(Error::Provider(p)) if p.retry_after.is_some() || matches!(p.kind, s::FailureKind::RateLimited | s::FailureKind::Unavailable) => {
-                *refused += 1;
-                if *refused >= TRIES {
-                    left.clear();
-                } else {
-                    // Behind the others, which may well be answered.
+        }))
+        .await;
+        let (mut answered, mut declined, mut stopped) = (false, false, false);
+        for (id, n) in answers {
+            match n {
+                Ok(n) => got.push((id.clone(), n.threads_total, n.threads_unread)),
+                // Too many requests, even after waiting, trouble at Google, or no right to ask: no answer
+                // about this label. It goes behind the others, which may well be answered.
+                Err(Error::Provider(p)) if p.retry_after.is_some() || matches!(p.kind, s::FailureKind::RateLimited | s::FailureKind::Unavailable | s::FailureKind::Permission) => {
+                    declined = true;
                     left.retain(|l| *l != id);
                     left.push(id);
+                    continue;
                 }
-                break;
+                // Nor here: it waits for the next call.
+                Err(Error::Offline | Error::NotSent | Error::Tls | Error::Authorization | Error::Credentials | Error::Throttled | Error::RetryAfter(_) | Error::InvalidCheckpoint) => {
+                    stopped = true;
+                    continue;
+                }
+                // Refused, gone, unreadable: passed over.
+                Err(_) => {}
             }
-            // Nor here: it and the rest wait for the next call.
-            Err(Error::Offline | Error::NotSent | Error::Tls | Error::Authorization | Error::Credentials | Error::Throttled | Error::RetryAfter(_) | Error::InvalidCheckpoint) => break,
-            // Refused, gone, unreadable: passed over.
-            Err(_) => {}
+            answered = true;
+            left.retain(|l| *l != id);
         }
-        *refused = 0;
-        left.retain(|l| *l != id);
-        if id == INBOX && !hand_over(account, left, got, &keep).await {
+        if answered {
+            *refused = 0;
+        } else if declined {
+            *refused += 1;
+            if *refused >= TRIES {
+                left.clear();
+            }
+        }
+        if got.iter().any(|(id, ..)| id == INBOX) && !hand_over(account, left, got, &keep).await {
             return;
         }
+        // The account is left to its mail for now, and the next call asks again.
+        if declined || stopped {
+            break;
+        }
     }
-    drop(answers);
     hand_over(account, left, got, &keep).await;
 }
 async fn hand_over<F: Future<Output = bool>>(account: &str, left: &mut Vec<String>, got: &mut Vec<(String, u64, u64)>, keep: &impl Fn(Vec<s::Change>) -> F) -> bool {
@@ -228,6 +243,10 @@ mod tests {
                                 now.fetch_sub(1, Ordering::SeqCst);
                             }
                             let (status, more, body) = answers(&path);
+                            // A count takes longer than a refusal.
+                            if status == 200 && path.starts_with("labels/") {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
                             let said = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{more}\r\n{body}", body.len());
                             if c.write_all(said.as_bytes()).await.is_err() {
                                 return;
@@ -486,10 +505,38 @@ mod tests {
         }
     }
 
+    /// The others' answers count though a refusal is quicker than any of them, also in a small mailbox.
+    #[tokio::test]
+    async fn a_quick_refusal_costs_no_other_label_its_count() {
+        for (names, refused) in [(&["INBOX", "Bad", "SENT"][..], "Bad"), (&["Bad", "SENT", "Label_1", "Label_6", "Label_7", "INBOX"][..], "Bad"), (&["INBOX", "SENT", "Label_1"][..], "INBOX")] {
+            let server = Server::new(Arc::new(move |path: &str| match path {
+                "labels" => (200, "", format!(r#"{{"labels":[{}]}}"#, names.iter().map(|n| format!(r#"{{"id":"{n}","name":"{n}","type":"user"}}"#)).collect::<Vec<_>>().join(","))),
+                p if p.strip_prefix("labels/") == Some(refused) => (503, "Retry-After: 60\r\n", "{}".into()),
+                p => mailbox_of_three(p),
+            })).await;
+            server.gate.add_permits(1000);
+            let api = server.api();
+            Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+            let next = s::Progress { checkpoint: None, continuation: Some("x".into()) };
+            let kept = Mutex::new(Rows::new());
+            for _ in 0..TRIES + AT_ONCE {
+                count_labels(&api, "a", |c| {
+                    kept.lock().unwrap().extend(rows(&c));
+                    std::future::ready(true)
+                }).await;
+            }
+            assert!(!counts_due(&api, &next));
+            let kept: Vec<String> = kept.into_inner().unwrap().into_keys().collect();
+            let mut want: Vec<String> = names.iter().filter(|n| **n != refused).map(|n| mailbox("a", n)).collect();
+            want.sort();
+            assert_eq!(kept, want, "{names:?}");
+        }
+    }
+
     /// Where every count is refused, three pages are held up at most, not one for each label.
     #[tokio::test]
     async fn an_outage_ends_the_counts() {
-        for status in [429, 503] {
+        for status in [429, 503, 403] {
             let server = Server::new(Arc::new(move |path: &str| if path.starts_with("labels/") { (status, "Retry-After: 60\r\n", "{}".into()) } else { mailbox_of_three(path) })).await;
             server.gate.add_permits(1000);
             let api = server.api();

@@ -3853,9 +3853,10 @@ impl Worker {
                 }
               };
               let result = source_imap::HISTORY.scope(progress.clone(), source_gmail::HISTORY.scope(progress.clone(), source_imap::INVENTORY_READ.scope(None, round))).await;
-              // A round that ends before its pass (a page limit, a paused download) has them whole.
+              // A round that ends before its pass (a page limit, a paused download) gives them a moment:
+              // cut off at once each time, they would never be there on a metered path. The next goes on.
               if result.is_ok() {
-                  while counting.join_next().await.is_some() {}
+                  let _in_time = tokio::time::timeout(Duration::from_secs(10), async { while counting.join_next().await.is_some() {} }).await;
               }
               let Err(f) = result else {
                   *cooldown.lock().unwrap_or_else(|p| p.into_inner()) = pacing::Cooldown::default();
