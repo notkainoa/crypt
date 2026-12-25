@@ -153,6 +153,9 @@ impl Worker {
             Done::Idle { a: account, result }
         });
         self.idlers.insert(a.into(), job);
+        if let Some(w) = self.accounts.get_mut(a) {
+            w.tries.listens(Instant::now());
+        }
         Ok(())
     }
     /// Abort one account's IDLE task, or all of them (offline, sleep/wake).

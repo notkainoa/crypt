@@ -14,12 +14,19 @@ const LONGEST_BEHIND: Duration = Duration::from_secs(60);
 /// The window coming forward is a reason to try at once, but never sooner than this after the last
 /// try ended: going back and forth between windows asks no more of a server.
 const BETWEEN: Duration = Duration::from_secs(5);
+/// Accounts that sync at a time.
+pub(super) const PLACES: usize = 4;
+/// So many of them at most by accounts whose last try nobody answered. Such a try may take 15 s, and
+/// comes often: many of them would leave no place to the accounts that work.
+const SILENT_PLACES: usize = 2;
 
 /// An account's failed tries since it last synced, and its lost listening connections.
 #[derive(Default)]
 pub(super) struct Tries {
     /// In a row where nobody answered.
     unanswered: u8,
+    /// The server has been heard since the last failure.
+    heard: bool,
     /// Every other failure.
     refused: u8,
     /// When the last one ended.
@@ -27,6 +34,8 @@ pub(super) struct Tries {
     /// Listening connections lost one soon after another, and when the last one went.
     lost: u8,
     lost_at: Option<Instant>,
+    /// When the one there is now, or was last, began.
+    listening: Option<Instant>,
 }
 /// A round that failed.
 pub(super) struct Failed {
@@ -50,6 +59,7 @@ impl Tries {
             self.refused = 0;
         }
         self.ended = Some(now);
+        self.heard = false;
         if f.nobody {
             self.unanswered = self.unanswered.saturating_add(1);
         } else {
@@ -70,16 +80,27 @@ impl Tries {
             wait
         }
     }
+    /// The account's server answered in the round under way, or the round was fine.
+    pub fn heard(&mut self) {
+        self.heard = true;
+    }
+    /// Whether nobody answered the last try, nor has anybody since.
+    pub fn silent(&self) -> bool {
+        self.unanswered > 0 && !self.heard
+    }
     /// Whether the last failure was one that nobody answered.
     pub fn nobody(&self) -> bool {
         self.unanswered > 0
     }
     /// The listening connection went, and nobody hears of new mail until the next round has looked
     /// and listens again: how long until that. `usual` is the wait without one. At once, spread
-    /// over a second by chance; where it keeps going within two minutes, later each time and then
-    /// as usual, so that a server that drops every connection is asked a few times more in all.
+    /// over a second by chance; where each goes soon after it began, later each time and then
+    /// as usual, so that a server that drops every connection is asked a few times more in all. It
+    /// starts anew after one that held for two minutes, or a long time without a loss (new mail ends a
+    /// listening connection too, so a short one alone says little).
     pub fn lost(&mut self, usual: Duration, chance: u64, now: Instant) -> Duration {
-        let again = self.lost_at.is_some_and(|t| now.saturating_duration_since(t) < LONGEST_BEHIND * 2);
+        let held = self.listening.take().map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        let again = held < LONGEST_BEHIND * 2 && self.lost_at.is_some_and(|t| now.saturating_duration_since(t) < usual * 2 + LONGEST_BEHIND * 10);
         self.lost = if again { self.lost.saturating_add(1) } else { 1 };
         self.lost_at = Some(now);
         let wait = match self.lost {
@@ -88,6 +109,10 @@ impl Tries {
             _ => usual,
         };
         wait.min(usual)
+    }
+    /// It listens for new mail from now on.
+    pub fn listens(&mut self, now: Instant) {
+        self.listening = Some(now);
     }
     /// The window came forward while the next try waits until `due`: when it comes instead.
     pub fn forward(&self, due: Instant, now: Instant) -> Instant {
@@ -100,6 +125,25 @@ fn unanswered(nth: u8, front: bool, chance: u64) -> Duration {
     let longest = if front { LONGEST_FRONT } else { LONGEST_BEHIND };
     let full = (FIRST * 2u32.pow(u32::from(nth.clamp(1, 8) - 1))).min(longest);
     full - full / 4 * u32::try_from(chance % 1001).unwrap_or(0) / 1000
+}
+/// An account that syncs, or waits to.
+#[derive(Clone, Copy)]
+pub(super) struct Round<'a> {
+    pub account: &'a str,
+    pub due: Instant,
+    /// It syncs now.
+    pub busy: bool,
+    pub silent: bool,
+}
+/// Which account syncs next, and when: the one that is due first, of those there's a place for. (By
+/// name, those at the end would never have their turn behind many that nobody answers.)
+pub(super) fn next<'a>(rounds: impl Iterator<Item = Round<'a>> + Clone) -> Option<(&'a str, Instant)> {
+    let busy = rounds.clone().filter(|r| r.busy).count();
+    let silent = rounds.clone().filter(|r| r.busy && r.silent).count();
+    if busy >= PLACES {
+        return None;
+    }
+    rounds.filter(|r| !r.busy && (!r.silent || silent < SILENT_PLACES)).min_by_key(|r| r.due).map(|r| (r.account, r.due))
 }
 /// A number that differs from one call, account and computer to the next.
 pub(super) fn chance(a: &str) -> u64 {
@@ -121,6 +165,16 @@ pub(super) fn plainly(f: Fault) -> Fault {
     }
 }
 impl Worker {
+    /// The account whose round starts next by itself, and when.
+    pub(super) fn next_round(&self) -> Option<(String, Instant)> {
+        next(self.accounts.iter().filter(|(_, w)| w.job.is_some() || w.state != SyncState::SignInNeeded).map(|(a, w)| Round { account: a, due: w.due, busy: w.job.is_some(), silent: w.tries.silent() })).map(|(a, due)| (a.to_owned(), due))
+    }
+    /// Something came from the account's server in the round under way.
+    pub(super) fn heard(&mut self, a: &str) {
+        if let Some(w) = self.accounts.get_mut(a) {
+            w.tries.heard();
+        }
+    }
     /// Whether a round failed because nobody answered (`away`).
     pub(super) fn nobody_answered(&self, a: &str, f: &Fault) -> bool {
         // (A copy follows another of the person's computers, not the mail server.)
@@ -265,34 +319,43 @@ mod tests {
     }
     #[test]
     fn a_lost_listener_comes_back_at_once_but_not_over_and_over() {
-        // An hour of a server that drops every listening connection after 4 s: the rounds there are.
-        let rounds = |wait: &mut dyn FnMut(Instant) -> Duration| {
+        // Hours of a server that drops every listening connection when it has held for `held`: the
+        // rounds there are.
+        let rounds = |held: Duration, wait: &mut dyn FnMut(Instant) -> Duration| {
             let start = Instant::now();
-            let (mut at, mut rounds) = (Duration::ZERO, 0);
-            while at < s(3600) {
-                at += wait(start + at) + s(4);
+            let (mut at, mut rounds) = (held, 0);
+            while at < s(6 * 3600) {
+                at += wait(start + at) + held;
                 rounds += 1;
             }
             rounds
         };
-        for usual in [s(15), s(60)] {
-            for chance in [0, 999, 1000] {
+        for usual in [s(15), s(60), s(180), s(3600)] {
+            for (held, chance) in [(s(4), 0), (s(4), 999), (s(4), 1000), (s(65), 0), (s(119), 0)] {
                 let mut tries = Tries::default();
                 assert!(tries.lost(usual, chance, Instant::now()) < s(1));
                 let mut tries = Tries::default();
-                let now = rounds(&mut |at| tries.lost(usual, chance, at));
-                let before = rounds(&mut |_| usual);
-                assert!(now > before && now <= before + 6, "{now} rounds, {before} before");
+                let now = rounds(held, &mut |at| {
+                    tries.listens(at.checked_sub(held).unwrap_or(at));
+                    tries.lost(usual, chance, at)
+                });
+                let before = rounds(held, &mut |_| usual);
+                assert!(now >= before && now <= before + 6, "{usual:?}, held {held:?}: {now} rounds, {before} before");
             }
         }
-        // One that went after it had listened for a while: at once again. A round that fails
-        // meanwhile doesn't make the next loss the first.
+        // One that had held for a while: at once again. A round that fails meanwhile doesn't make the
+        // next loss the first.
         let start = Instant::now();
         let mut tries = Tries::default();
         tries.lost(POLL, 0, start);
-        assert_eq!(tries.lost(POLL, 0, start + s(120)), Duration::ZERO);
-        tries.failed(&gone(true, true, 0), start + s(121));
+        tries.listens(start + s(1));
+        assert_eq!(tries.lost(POLL, 0, start + s(121)), Duration::ZERO);
+        tries.failed(&gone(true, true, 0), start + s(122));
+        tries.listens(start + s(125));
         assert_eq!(tries.lost(POLL, 0, start + s(130)), FIRST);
+        // Long after the last one, though new mail ended the listening just before.
+        tries.listens(start + s(4000));
+        assert_eq!(tries.lost(POLL, 0, start + s(4003)), Duration::ZERO);
     }
     #[test]
     fn coming_forward_tries_now_but_not_over_and_over() {
@@ -316,5 +379,73 @@ mod tests {
         assert_eq!(tries.forward(later + s(20), later), later);
         // Just before a try that comes anyway: as it was.
         assert_eq!(tries.forward(later, later), later);
+    }
+    /// Accounts whose servers swallow everything beside one that works, on a made-up clock for an hour.
+    /// Each try at a silent one takes 15 s. How late the working one's rounds were at most, and the
+    /// longest that a silent one waited for its turn.
+    fn an_hour_beside(silent: u32, places: impl Fn(&[(String, Instant, Option<Instant>, Tries)], Instant) -> Option<usize>) -> (Duration, Duration) {
+        let start = Instant::now();
+        let mut accounts: Vec<(String, Instant, Option<Instant>, Tries)> = (0..silent).map(|n| (format!("a{n:02}"), start, None, Tries::default())).collect();
+        accounts.push(("z".into(), start, None, Tries::default()));
+        let works = accounts.len() - 1;
+        let (mut late, mut waited) = (Duration::ZERO, Duration::ZERO);
+        for tick in 0..36_000u32 {
+            let now = start + Duration::from_millis(100) * tick;
+            for (i, (_, due, ends, tries)) in accounts.iter_mut().enumerate() {
+                if ends.is_some_and(|t| t <= now) {
+                    *ends = None;
+                    *due = now + if i == works { tries.heard(); s(15) } else { tries.failed(&gone(false, true, u64::from(tick)), now) };
+                }
+            }
+            while let Some(i) = places(&accounts, now) {
+                accounts[i].2 = Some(now + if i == works { s(1) } else { s(15) });
+            }
+            for (i, (_, due, ends, _)) in accounts.iter().enumerate() {
+                if ends.is_none() {
+                    let since = now.saturating_duration_since(*due);
+                    if i == works { late = late.max(since) } else { waited = waited.max(since) }
+                }
+            }
+        }
+        (late, waited)
+    }
+    #[test]
+    fn servers_that_are_silent_leave_places_to_the_accounts_that_work() {
+        // As it was: by name, four at a time, whoever is due.
+        let by_name = |v: &[(String, Instant, Option<Instant>, Tries)], now: Instant| (v.iter().filter(|a| a.2.is_some()).count() < PLACES).then(|| v.iter().position(|a| a.2.is_none() && a.1 <= now)).flatten();
+        let now_is = |v: &[(String, Instant, Option<Instant>, Tries)], now: Instant| {
+            let rounds = v.iter().map(|(account, due, ends, tries)| Round { account, due: *due, busy: ends.is_some(), silent: tries.silent() });
+            next(rounds).filter(|(_, due)| *due <= now).and_then(|(a, _)| v.iter().position(|b| b.0 == a))
+        };
+        assert!(an_hour_beside(12, by_name).0 > s(1800), "twelve take every place, and the one that works has none");
+        for silent in [1, 4, 6, 12, 30] {
+            let (late, waited) = an_hour_beside(silent, now_is);
+            // Only at the very start, when nothing is known of any yet.
+            assert!(late <= s(15) * silent.div_ceil(4), "{silent} silent: {late:?} late");
+            // They take turns, and none is forgotten.
+            assert!(waited <= s(15) * (silent / 2 + 2), "{silent} silent: one waited {waited:?}");
+        }
+    }
+    #[test]
+    fn a_place_is_kept_only_from_those_nobody_answers() {
+        let now = Instant::now();
+        let round = |account, busy, silent| Round { account, due: now, busy, silent };
+        let who = |rounds: &[Round<'static>]| next(rounds.iter().copied()).map(|v| v.0);
+        let two = [round("a", true, true), round("b", true, true)];
+        assert_eq!(who(&[two[0], two[1], round("c", false, true)]), None, "and the engine doesn't wake for it");
+        assert_eq!(who(&[two[0], two[1], round("c", false, true), round("d", false, false)]), Some("d"));
+        assert_eq!(who(&[two[0], round("c", false, true)]), Some("c"));
+        assert_eq!(who(&[two[0], two[1], round("d", true, false), round("e", true, false), round("f", false, false)]), None);
+        // The first one due, whatever its name.
+        assert_eq!(who(&[Round { due: now + s(1), ..round("a", false, false) }, round("b", false, false)]), Some("b"));
+        // Back again: once its server is heard, a long round of its doesn't count as silent.
+        let mut tries = Tries::default();
+        assert!(!tries.silent());
+        tries.failed(&gone(true, true, 0), now);
+        assert!(tries.silent());
+        tries.heard();
+        assert!(!tries.silent() && tries.nobody());
+        tries.failed(&gone(false, true, 0), now);
+        assert!(tries.silent());
     }
 }

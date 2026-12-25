@@ -213,7 +213,7 @@ impl Worker {
                 let hits = match r {
                     Ok(h) => h,
                     Err(f) => {
-                        not_searched.push((a, f.to_string()));
+                        not_searched.push((a, reconnect::plainly(f).to_string()));
                         continue;
                     }
                 };

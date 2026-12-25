@@ -888,7 +888,7 @@ attach::clean_partial(&o.profile);
       // either side of a change until then).
       let now_clock=LocalClock::now();
       if now_clock.offset_s!=w.clock.offset_s{w.clock=now_clock;w.store.enable_projection(now_clock.offset_s)?;w.changed(vec![],vec![],false,true,false,true)?;}
-      let due=if w.auto && w.path!=NetworkPath::Offline && w.accounts.values().filter(|a|a.job.is_some()).count()<4{w.accounts.values().filter(|a|a.job.is_none()&&a.state!=SyncState::SignInNeeded).map(|a|a.due).min()}else{None};
+      let due=if w.auto && w.path!=NetworkPath::Offline{w.next_round().map(|(_,due)|due)}else{None};
       let busy = w.server_searches > 0 || !w.sendoffs.is_empty() || !w.heads.is_empty()
           || !w.thread_bodies.is_empty() || !w.fetching.is_empty() || w.hydrating.values().any(|j| !j.spec)
           || w.accounts.values().any(|a| a.writing);
@@ -965,9 +965,12 @@ attach::clean_partial(&o.profile);
           if let Err(f)=w.command(id,command,Asker::ThisComputer).await{w.reply(id,Err(f))}
         },other=>w.push_page(other).await}},
         done=w.jobs.join_next(), if !w.jobs.is_empty()=>match done{Some(Ok(d))=>w.finish(d).await,Some(Err(e)) if e.is_cancelled()=>(),_=>break},
-        _=tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some()=>{let due=w.accounts.iter().filter(|(_,s)|s.job.is_none()&&s.state!=SyncState::SignInNeeded&&s.due<=Instant::now()).map(|(a,_)|a.clone()).collect::<Vec<_>>();
-          for a in due{if w.accounts.values().filter(|s|s.job.is_some()).count()>=4{break;}
-          if let Err(f)=w.start_sync(&a,None,None){w.sync_end(&a,Err(f));}}}
+        _=tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some()=>{
+          // Each at most once here: one that can't start is due again later.
+          for _ in 0..w.accounts.len(){
+            let Some((a,_))=w.next_round().filter(|(_,due)|*due<=Instant::now())else{break};
+            if let Err(f)=w.start_sync(&a,None,None){w.sync_end(&a,Err(f));}
+          }}
       }
       w.send_setup_tick();
       for change in w.store.take_outgoing_changes()?{if outgoing.send(change).is_ok(){(w.wake)()}}
@@ -3487,7 +3490,7 @@ impl Worker {
             }
             return Err(Fault::Full);
         }
-        if self.accounts.values().filter(|w| w.job.is_some()).count() >= 4 {
+        if self.accounts.values().filter(|w| w.job.is_some()).count() >= reconnect::PLACES {
             return Err(Fault::Full);
         }
         if let Some(op) = self.store.next_submission(a, submission::now())? {
@@ -3915,6 +3918,7 @@ impl Worker {
                     if !self.accounts.get(&a).is_some_and(|w| w.run == epoch) {
                         return Err(Fault::Stale);
                     }
+                    self.heard(&a);
                     let before = self
                         .store
                         .catalog()?
@@ -4206,6 +4210,7 @@ impl Worker {
                 w.delta.complete = complete;
                 w.fresh_ms = submission::now();
                 w.attempt = 0;
+                w.tries.heard();
                 w.fail_since = None;
                 w.sign_in_reason = None;
                 w.due = Instant::now() + live::interval(self.poll, self.foreground || watched, self.idlers.contains_key(a), self.google_clients.contains_key(a));
