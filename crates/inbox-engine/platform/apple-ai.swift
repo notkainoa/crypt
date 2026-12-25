@@ -100,7 +100,9 @@ func answer(_ request: Request) async {
             text = whole
         }
     } catch {
-        fail(kind(of: error), String(describing: error))
+        // Its kind and number only: the engine logs this, and Apple's own words could quote the mail.
+        let plain = error as NSError
+        fail(kind(of: error), "\(plain.domain) \(plain.code)")
     }
     var tokensOut = 0
     if #available(macOS 26.4, *) { tokensOut = (try? await model.tokenCount(for: text)) ?? 0 }

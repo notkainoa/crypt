@@ -105,6 +105,9 @@ out="$CARGO_TARGET_DIR/daily"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
 install -m 755 "$out/inbox" "$out/inbox-network-path" "$bundle/Contents/MacOS/"
 install -m 755 "$out/inboxctl" "$out/inbox-network-path" "$bundle/Contents/Helpers/"
+# Asks Apple Intelligence. Without the Swift tools the build has none, and Settings › AI says so.
+apple_ai="$bundle/Contents/MacOS/inbox-apple-ai"
+if [ -f "$out/inbox-apple-ai" ]; then install -m 755 "$out/inbox-apple-ai" "$apple_ai"; fi
 
 icon=apps/desktop/assets/Aplos.png
 mkdir "$stage/Aplos.iconset"
@@ -145,6 +148,7 @@ sign() { codesign --force --sign "$certificate" --identifier "$2" --options runt
 # Inside out.
 sign "$bundle/Contents/Helpers/inbox-network-path" "$id.network-path" "$monitor"
 sign "$bundle/Contents/MacOS/inbox-network-path" "$id.network-path" "$monitor"
+if [ -f "$apple_ai" ]; then sign "$apple_ai" "$id.apple-ai" "${mail%% and (identifier*} and identifier \"$id.apple-ai\""; fi
 sign "$bundle/Contents/Helpers/inboxctl" "$id.inboxctl" "$mail"
 sign "$bundle" "$id" "$mail"
 codesign --verify --deep --strict "$bundle" || die 'The signature does not verify; nothing was installed.'
