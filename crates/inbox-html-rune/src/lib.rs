@@ -168,13 +168,21 @@ impl TileState {
         }
     }
 
+    const MAX_VIEW_TILES: usize = 4_096;
+
     fn tile_count(&self) -> usize {
-        (self.doc.height_pt() / TILE_HEIGHT_PT).ceil().max(1.0) as usize
+        let h = self.doc.height_pt();
+        if !h.is_finite() || h <= 0.0 {
+            return 1;
+        }
+        ((h / TILE_HEIGHT_PT).ceil().max(1.0) as usize).min(Self::MAX_VIEW_TILES)
     }
 
     fn tile_geometry(&self, idx: usize) -> (f32, f32) {
         let y = idx as f32 * TILE_HEIGHT_PT;
-        let h = (self.doc.height_pt() - y).clamp(1.0, TILE_HEIGHT_PT);
+        let doc_h = self.doc.height_pt();
+        let doc_h = if doc_h.is_finite() && doc_h > 0.0 { doc_h } else { TILE_HEIGHT_PT };
+        let h = (doc_h - y).clamp(1.0, TILE_HEIGHT_PT);
         (y, h)
     }
 
@@ -1414,4 +1422,22 @@ fn timing(what: &str, t0: rune::time::Instant) {
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
     Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod hardening_tests {
+    use super::*;
+    use inbox_html::{HtmlEngine, PrepareOptions};
+
+    #[test]
+    fn huge_document_height_tile_count_is_bounded() {
+        let engine = HtmlEngine::new();
+        let html = br#"<div style="height:100000000px">tall</div>"#;
+        let doc = engine.prepare(html, &[], &PrepareOptions::default()).unwrap();
+        let view = HtmlViewState::new(doc);
+        let tiles = view.tile_count();
+        eprintln!("inbox-html-rune huge height: height_pt={}, tile_count={tiles}", view.height_pt());
+        assert!(tiles <= 10_000, "tile_count blew up to {tiles} (height_pt={})", view.height_pt());
+    }
 }

@@ -434,6 +434,18 @@ impl LocalClock {
         self.render_civil(if c.year == now_year { &f.day_month } else { &f.day_month_year }, c)
     }
 
+    /// When a message in an open conversation came: the list's short date, and the time of day
+    /// after it on every day but today. "Wed" alone on three messages says neither their order
+    /// nor how long each answer took.
+    pub fn message_date(&self, t: i64) -> String {
+        let (date, time) = (self.list_date(t), self.time(t));
+        match self.today() - self.day(t) {
+            0 => time,
+            1..=6 => format!("{date} {time}"),
+            _ => format!("{date}, {time}"),
+        }
+    }
+
     /// "Tue 12 Nov, 14:05" (the year added outside this one), as the region writes it.
     pub fn full_date(&self, t: i64) -> String {
         let f = formats();
@@ -684,5 +696,26 @@ impl LocalClock {
     /// "Wednesday 26 November, 14:00–15:00".
     pub fn span(&self, start: i64, end: i64) -> String {
         format!("{}, {}–{}", self.render(&formats().long_weekday, start), self.time(start), self.time(end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Messages of one conversation keep their order and their gaps on every day, not only today.
+    #[test]
+    fn a_message_says_its_time_on_every_day() {
+        let day = days_from_civil(2026, 11, 26) * DAY_MS;
+        let clock = LocalClock::new(day + 15 * HOUR_MS, 0);
+        let at = |days: i64, hour: i64, minute: i64| clock.message_date(day - days * DAY_MS + hour * HOUR_MS + minute * MINUTE_MS);
+        assert_eq!(at(0, 9, 5), "09:05");
+        assert_eq!(at(1, 14, 35), "Wed 14:35");
+        assert_eq!(at(1, 14, 50), "Wed 14:50");
+        assert_eq!(at(6, 0, 0), "Fri 00:00");
+        assert_eq!(at(7, 23, 59), "19 Nov, 23:59");
+        assert_eq!(at(365, 14, 5), "26 Nov 2025, 14:05");
+        // Mail dated after today is never called by a weekday that has passed.
+        assert_eq!(at(-1, 8, 0), "27 Nov, 08:00");
     }
 }

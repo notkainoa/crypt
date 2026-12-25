@@ -270,9 +270,8 @@ fn least(ratios: &[f32]) -> f32 {
 }
 
 /// A box in document coordinates: x, y, width, height.
-fn rect(base: &BaseDocument, id: NodeId) -> Option<[f32; 4]> {
-    let r = base.get_client_bounding_rect(id)?;
-    Some([r.x as f32, r.y as f32, r.width as f32, r.height as f32])
+fn rect(rects: &crate::Rects<'_>, id: NodeId) -> Option<[f32; 4]> {
+    rects.get(id).map(|r| r.map(|v| v as f32))
 }
 
 /// `c` at `alpha` over `under`.
@@ -506,6 +505,7 @@ impl Picture<'_> {
 /// with `grid` (measure's), painting the light grid and collecting what the picture checks need.
 fn walk(doc: &HtmlDocument, page: Rgb, mut grid: Option<&mut Grid>) -> Walked {
     let base: &BaseDocument = doc;
+    let rects = crate::Rects::of(base);
     let mut walked = Walked::default();
     let Some(root) = base.try_root_element() else { return walked };
     // (element, the ground behind it now, the nearest background picture in effect)
@@ -536,7 +536,7 @@ fn walk(doc: &HtmlDocument, page: Rgb, mut grid: Option<&mut Grid>) -> Walked {
             if grid.is_some()
                 && node.final_layout().size.width > 0.0
                 && node.final_layout().size.height > 0.0
-                && let Some(r) = rect(base, id)
+                && let Some(r) = rect(&rects, id)
             {
                 // A picture that isn't shown (pending or blocked) covers nothing a plate could crowd.
                 let shown = el.attr(markup5ever::LocalName::from("data-inbox-pending-img")).is_none()
@@ -570,7 +570,7 @@ fn walk(doc: &HtmlDocument, page: Rgb, mut grid: Option<&mut Grid>) -> Walked {
         if let Some(wash) = wash {
             ground = wash;
         }
-        let box_rect = rect(base, id);
+        let box_rect = rect(&rects, id);
         // Its own opaque background (a colour or a gradient wash) is what the area shows there,
         // light or dark; what it covers no longer counts.
         let own = wash.or_else(|| (alpha >= 0.5).then(|| over(bg, alpha, behind)));

@@ -46,14 +46,30 @@ impl Store {
         Ok(self.db.query_row("SELECT min(until_ms) FROM snoozes WHERE state='away'", [], |r| r.get(0))?)
     }
     /// Snoozes moved back to the inbox elsewhere before their time (a message of the conversation
-    /// is in the account's inbox again): ended without a write. Their (account, conversation).
+    /// is in the account's inbox again): ended without a write. Their (account, conversation). Not
+    /// while anything of the conversation is on its way: the reminder's own move out of the inbox may
+    /// be with another Mac, or taken by the server and not seen here yet, and the mail then looks as
+    /// if it were back. Its reminder was forgotten, and it never came back.
     pub fn snoozes_ended_elsewhere(&self) -> Result<Vec<(String, String)>> {
-        let gone: Vec<(String, String)> = self.db.prepare("SELECT z.a,z.conversation FROM snoozes z WHERE z.state='away' AND EXISTS(SELECT 1 FROM entries e JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE e.a=z.a AND e.conversation=z.conversation AND b.role='inbox') AND NOT EXISTS(SELECT 1 FROM write_job j JOIN write_group g ON g.id=j.op WHERE g.a=z.a AND j.thread=z.conversation AND j.state IN ('queued','sending','uncertain','waiting'))")?
+        let gone: Vec<(String, String)> = self.db.prepare(&format!("SELECT z.a,z.conversation FROM snoozes z WHERE z.state='away' AND EXISTS(SELECT 1 FROM entries e JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE e.a=z.a AND e.conversation=z.conversation AND b.role='inbox') AND NOT EXISTS(SELECT 1 FROM write_job j JOIN write_group g ON g.id=j.op WHERE g.a=z.a AND j.thread=z.conversation AND j.state IN {})", crate::outbox::ACTIVE))?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         for (a, c) in &gone {
             self.db.execute("DELETE FROM snoozes WHERE a=?1 AND conversation=?2 AND state='away'", params![a, c])?;
         }
         Ok(gone)
+    }
+    /// The messages of a conversation that wait in the reminder's label. Not those deleted or marked
+    /// spam since: on Gmail they keep the label there, and Inbox put on takes them out of the Trash.
+    pub fn waiting_targets(&self, z: &Snooze) -> Result<Vec<String>> {
+        let mut ids = self.scoped_targets(&z.label, &z.a, &z.conversation)?;
+        if !ids.is_empty() {
+            let trash = self.write_rights(&z.a)?.trash;
+            for gone in ["@trash", "@junk"].into_iter().chain(trash.as_deref().filter(|t| *t != z.label)) {
+                let gone = self.scoped_targets(gone, &z.a, &z.conversation)?;
+                ids.retain(|id| !gone.contains(id));
+            }
+        }
+        Ok(ids)
     }
     /// Back in the inbox at `now`: placed at the top of the inbox (its list date is now).
     pub fn snooze_returned(&mut self, a: &str, conversation: &str, now: i64) -> Result<()> {
@@ -66,6 +82,34 @@ impl Store {
     }
     pub fn snooze_cancel(&self, a: &str, conversation: &str) -> Result<bool> {
         Ok(self.db.execute("DELETE FROM snoozes WHERE a=?1 AND conversation=?2 AND state='away'", params![a, conversation])? == 1)
+    }
+    /// The reminder this mail action began was undone: set aside ("undone") until its move back has
+    /// landed. snooze_now gives the action and the reminder the same time.
+    pub fn snoozes_set_aside(&self, op: i64) -> Result<usize> {
+        Ok(self.db.execute("UPDATE snoozes SET state='undone' WHERE state='away' AND EXISTS(SELECT 1 FROM write_group g JOIN write_job j ON j.op=g.id WHERE g.id=?1 AND g.a=snoozes.a AND g.created=snoozes.at_ms AND j.thread=snoozes.conversation)", [op])?)
+    }
+    /// Marked done or deleted while it waited: the wait is over ("done"). It is kept for as long as
+    /// that can be undone, so that an undo has it wait again, for the time it had.
+    pub fn snooze_done(&self, a: &str, conversation: &str, now: i64) -> Result<bool> {
+        Ok(self.db.execute("UPDATE snoozes SET state='done',at_ms=?3 WHERE a=?1 AND conversation=?2 AND state='away'", params![a, conversation, now])? == 1)
+    }
+    /// Reminders set aside whose conversation has nothing on its way any more: gone, unless it still
+    /// waits in the reminder's label (the server refused the move back). Then the reminder is what
+    /// brings it back, so it stands again. So does one ended by Done or Delete (`snooze_done`) that
+    /// is in the label again: refused, or undone. Not one in the Trash or Spam, which on Gmail are
+    /// labels over the others: it keeps the reminder's. Answers how many stand again.
+    pub fn snoozes_settle(&mut self) -> Result<usize> {
+        if !self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM snoozes WHERE state IN ('undone','done'))")?.query_row([], |r| r.get::<_, bool>(0))? {
+            return Ok(0);
+        }
+        let settled = format!("state IN ('undone','done') AND NOT EXISTS(SELECT 1 FROM write_job j JOIN write_group g ON g.id=j.op WHERE g.a=snoozes.a AND j.thread=snoozes.conversation AND j.state IN {})", crate::outbox::ACTIVE);
+        let tx = self.db.transaction()?;
+        let again = tx.execute(&format!("UPDATE snoozes SET state='away' WHERE {settled} AND EXISTS(SELECT 1 FROM entries e JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) WHERE e.a=snoozes.a AND e.conversation=snoozes.conversation AND m.box=snoozes.label
+            AND NOT EXISTS(SELECT 1 FROM memberships g JOIN collections b ON (b.a,b.id)=(g.a,g.box) WHERE (g.a,g.entry)=(e.a,e.id) AND (b.role IN ('junk','trash') OR b.id=(SELECT trash FROM write_policy p WHERE p.a=b.a))))"), [])?;
+        // (The engine keeps an action's undo for a day.)
+        tx.execute(&format!("DELETE FROM snoozes WHERE {settled} AND (state='undone' OR at_ms<(unixepoch('subsec')-172800)*1000)"), [])?;
+        tx.commit()?;
+        Ok(again)
     }
     /// Put a held message in the outbox until `at_ms` (send later).
     pub fn schedule_submission(&mut self, id: i64, at_ms: i64) -> Result<()> {
@@ -98,5 +142,47 @@ impl Store {
     /// (scheduled for, released at) of a submission.
     pub fn schedule_of(&self, id: i64) -> Result<(Option<i64>, Option<i64>)> {
         Ok(self.db.query_row("SELECT scheduled_ms,released_ms FROM submission WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// While the reminder's own move out of the inbox is on its way, wherever it is just then, the mail
+    /// still counts as in the inbox. That isn't somebody bringing it back.
+    #[test]
+    fn a_reminder_stands_while_its_move_is_on_its_way() -> Result<()> {
+        const A: &str = "me@x.test";
+        let dir = std::env::temp_dir().join(format!("inbox-reminder-stands-{}", std::process::id()));
+        let _gone = std::fs::remove_dir_all(&dir);
+        let store = Store::create(&dir, None, true)?;
+        store.init_credentials()?;
+        store.init_google()?;
+        store.init_outbox()?;
+        store.init_submissions()?;
+        store.init_later()?;
+        store.db.execute("INSERT INTO accounts VALUES(?1,?1,'imap',?1,?1,0,'labels',0)", [A])?;
+        for (id, role) in [("in", "inbox"), ("later", "")] {
+            store.db.execute("INSERT INTO collections VALUES(?1,?2,?2,?3)", params![A, id, role])?;
+        }
+        store.db.execute("INSERT INTO conversations VALUES(?1,'c','Lease',1,'People',0)", [A])?;
+        store.db.execute("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) VALUES(?1,'e','c','S','s@x.test',1,'',0,0)", [A])?;
+        store.db.execute("INSERT INTO memberships VALUES(?1,'e','in')", [A])?;
+        store.db.execute_batch("PRAGMA foreign_keys=OFF")?;
+        store.db.execute("INSERT INTO write_group(id,a,created) VALUES(1,?1,5)", [A])?;
+        store.db.execute("INSERT INTO write_job(j,op,entry,thread,verb,dest,state) VALUES(1,1,'e','c','move','later','queued')", [])?;
+        for state in ["queued", "handed", "sending", "uncertain", "waiting", "accepted"] {
+            store.snooze_add(A, "c", 9_000, "later", 5)?;
+            store.db.execute("UPDATE write_job SET state=?1", [state])?;
+            assert!(store.snoozes_ended_elsewhere()?.is_empty(), "forgotten while its move is {state}");
+            assert!(store.snooze_of(A, "c")?.is_some(), "{state}");
+        }
+        // Done with, and the mail is in the inbox all the same: somebody brought it back.
+        store.db.execute("UPDATE write_job SET state='applied'", [])?;
+        assert_eq!(store.snoozes_ended_elsewhere()?.len(), 1);
+        drop(store);
+        let _gone = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

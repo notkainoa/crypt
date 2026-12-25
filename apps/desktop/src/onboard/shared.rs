@@ -31,10 +31,7 @@ pub fn welcome(k: &Kit, v: &View) -> El {
     ];
     let outlook = v.provider == Some(Provider::Outlook);
     let foot = if outlook && !v.ms_ready {
-        vec![
-            kit::primary(k, "onboard-continue", words::USE_ANOTHER, None, true, Act::UseAnother),
-            kit::links("onboard-welcome-links", vec![kit::quiet(k, "onboard-privacy", words::PRIVACY, Act::Open(crate::words::PRIVACY_URL))]),
-        ]
+        vec![kit::primary(k, "onboard-continue", words::USE_ANOTHER, None, true, Act::UseAnother)]
     } else {
         let (label, lead, enabled) = if v.looking {
             (crate::words::CHECKING.to_owned(), None, false)
@@ -44,12 +41,11 @@ pub fn welcome(k: &Kit, v: &View) -> El {
             (words::CONTINUE.to_owned(), None, true)
         };
         let demo = (v.demo_offered && v.provider.is_none()).then(|| kit::link(k, "onboard-demo-link", words::DEMO, Act::DemoMail));
-        vec![
-            kit::primary(k, "onboard-continue", &label, lead, enabled, Act::Continue),
-            // Demo mail only where the build offers it, before an address of the person's own is
-            // recognised (round 3, Ryan).
-            kit::links("onboard-welcome-links", demo.into_iter().chain([kit::quiet(k, "onboard-privacy", words::PRIVACY, Act::Open(crate::words::PRIVACY_URL))]).collect()),
-        ]
+        let mut foot = vec![kit::primary(k, "onboard-continue", &label, lead, enabled, Act::Continue)];
+        // Demo mail only where the build offers it, before an address of the person's own is
+        // recognised (round 3, Ryan).
+        foot.extend(demo.map(|d| kit::links("onboard-welcome-links", vec![d])));
+        foot
     };
     kit::card(k, v, "welcome", body, foot)
 }

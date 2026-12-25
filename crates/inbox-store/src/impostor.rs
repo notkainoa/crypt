@@ -14,9 +14,31 @@ impl Store {
     pub fn has_written_to(&self, a: &str, address: &str) -> Result<bool> {
         Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM correspondent WHERE a=?1 AND address=?2 AND written)")?.query_row(params![a, address.trim().to_lowercase()], |r| r.get(0))?)
     }
+    /// Whether the account had mail from an address a week or more before `before_ms`, and it wasn't
+    /// thrown out as junk: somebody the person has dealt with.
+    pub fn heard_before(&self, a: &str, address: &str, before_ms: i64) -> Result<bool> {
+        const WEEK_MS: i64 = 7 * 86_400_000;
+        if address.trim().is_empty() {
+            return Ok(false);
+        }
+        // Almost every sender is told by the index of people first: no mail from them, no scan.
+        let once: Option<i64> = self.db.prepare_cached("SELECT last_ms FROM correspondent WHERE a=?1 AND address=?2")?.query_row(params![a, address.trim().to_lowercase()], |r| r.get(0)).optional()?;
+        if once.is_none() {
+            return Ok(false);
+        }
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM entries e WHERE e.a=?1 AND e.endpoint=?2 COLLATE NOCASE AND e.date_ms<=?3 AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash')))")?
+            .query_row(params![a, address.trim(), before_ms - WEEK_MS], |r| r.get(0))?)
+    }
     /// The domains (after the @, lower case) of the addresses the person has written to.
     pub fn written_domains(&self, a: &str) -> Result<Vec<String>> {
         Ok(self.db.prepare_cached("SELECT DISTINCT lower(substr(address,instr(address,'@')+1)) FROM correspondent WHERE a=?1 AND written AND instr(address,'@')>0 LIMIT 20000")?.query_map([a], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+    /// `heard_before`, a week before the message `id` came.
+    pub fn heard_a_week_before(&self, a: &str, address: &str, id: &str) -> Result<bool> {
+        let at: Option<i64> = self.db.prepare_cached("SELECT date_ms FROM entries WHERE a=?1 AND id=?2")?.query_row(params![a, id], |r| r.get(0)).optional()?;
+        at.map_or(Ok(false), |at| self.heard_before(a, address, at))
     }
     /// What authenticated a message: Some("") when its headers were read and nothing did, None
     /// when they weren't read (mail synced before round 7, demo mail).

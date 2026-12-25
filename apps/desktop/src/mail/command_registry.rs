@@ -7,9 +7,9 @@
 //! - **Complete Aplos command surface:** Covers every navigation (`Go to Needs you`, `Updates`,
 //!   `New people`, `Waiting on`, `Receipts & Records`, `Newsletters`, `Everything Else`, `Later`,
 //!   plus core mailboxes and tools), compose (`New Email`, `Reply`, `Reply all`, `Forward`,
-//!   `Draft reply with AI`), triage (`Archive / Done`, `Snooze`, `Unsubscribe`, `Mark all read`,
-//!   `Re-triage Inbox`, `Move to section or bucket…`, `Why is this here`), reader (`Toggle Summary
-//!   / Full`), and AI (`Ask AI about current thread`, `Open AI Chat`, `Open AI Settings`,
+//!   `Draft reply with AI`), triage (`Mark done`, `Remind me`, `Unsubscribe`, `Mark all read`,
+//!   `Sort the inbox again`, `Move to section or bucket…`, `Why is this here`), reader (`Toggle Summary
+//!   / Full`), and AI (`Ask AI about this conversation`, `Open AI Chat`, `Open AI Settings`,
 //!   `Switch AI Provider`) action.
 //! - **4-tier fuzzy scoring with total-order determinism:** `Exact > Prefix > WordBoundary >
 //!   Subsequence`, with Unicode accent/diacritic folding, char-boundary-safe UTF-8 highlight
@@ -97,7 +97,7 @@ pub fn ask_row_label(query: &str) -> String {
 
 /// Canonical zero-local-hits hint copy (Wave 4C §10).
 pub fn no_local_hits_hint(query: &str) -> String {
-    format!("No mail matches “{}”. ⌘↵ to ask instead.", query.trim())
+    crate::keys::here(&format!("No mail matches “{}”. ⌘↵ to ask instead.", query.trim()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -873,10 +873,10 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         push(CommandDef {
             id: "compose.send_archive".into(),
             group: CommandGroup::Conversation,
-            label: "Send and archive".into(),
+            label: "Send and mark done".into(),
             detail: None,
             action: CommandAction::SendAndArchive,
-            primary_aliases: vec!["send and done"],
+            primary_aliases: vec!["send and archive", "send and done"],
             weak_keywords: vec!["deliver"],
             shortcut: Some(ShortcutHint::cmd_shift("Enter")),
             verb_prefix: None,
@@ -1008,10 +1008,10 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
             push(CommandDef {
                 id: "conv.archive".into(),
                 group: CommandGroup::Conversation,
-                label: "Archive / Done".into(),
+                label: "Mark done".into(),
                 detail: None,
                 action: CommandAction::Archive,
-                primary_aliases: vec!["archive", "mark done", "done"],
+                primary_aliases: vec!["archive", "done"],
                 weak_keywords: vec!["finish", "complete", "clear"],
                 shortcut: Some(ShortcutHint::plain("E")),
                 verb_prefix: None,
@@ -1048,10 +1048,10 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
             push(CommandDef {
                 id: "conv.snooze".into(),
                 group: CommandGroup::Conversation,
-                label: "Snooze".into(),
+                label: "Remind me".into(),
                 detail: None,
                 action: CommandAction::Snooze,
-                primary_aliases: vec!["remind me", "snooze thread", "defer"],
+                primary_aliases: vec!["snooze", "defer"],
                 weak_keywords: vec!["later", "postpone", "reminder"],
                 shortcut: Some(ShortcutHint::plain("H")),
                 verb_prefix: Some(VERB_REMIND),
@@ -1149,7 +1149,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
                 id: "conv.triage_why".into(),
                 group: CommandGroup::Conversation,
                 label: "Why is this here".into(),
-                detail: Some("Inspect AI triage rationale".into()),
+                detail: Some("What put it in this place".into()),
                 action: CommandAction::WhyIsThisHere,
                 primary_aliases: vec!["triage rationale", "explain triage"],
                 weak_keywords: vec!["why", "sorting", "reason"],
@@ -1234,7 +1234,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
                 label: if ctx.thread_watched {
                     "Stop watching"
                 } else {
-                    "Watch thread"
+                    "Watch this conversation"
                 }
                 .into(),
                 detail: None,
@@ -1928,7 +1928,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         id: "go.done".into(),
         group: CommandGroup::GoTo,
         label: "Go to Done".into(),
-        detail: Some("Archive".into()),
+        detail: None,
         action: CommandAction::GoTo(NavigationTarget::Done),
         primary_aliases: vec!["go to archive"],
         weak_keywords: vec!["archive", "completed"],
@@ -2054,7 +2054,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         id: "go.check_my_work".into(),
         group: CommandGroup::GoTo,
         label: "Go to Check my work".into(),
-        detail: Some("Uncertain AI triage review".into()),
+        detail: Some("Mail the AI wasn't sure about".into()),
         action: CommandAction::GoTo(NavigationTarget::CheckMyWork),
         primary_aliases: vec!["check my work", "review triage"],
         weak_keywords: vec!["uncertain", "audit", "triage"],
@@ -2151,10 +2151,10 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         push(CommandDef {
             id: "ai.ask_current_thread".into(),
             group: CommandGroup::Ai,
-            label: "Ask AI about current thread".into(),
-            detail: Some("Pinned to open thread".into()),
+            label: "Ask AI about this conversation".into(),
+            detail: Some("Only the open conversation".into()),
             action: CommandAction::AskAiAboutCurrentThread,
-            primary_aliases: vec!["ask about this thread", "chat about thread", "ask thread"],
+            primary_aliases: vec!["ask ai about current thread", "ask about this thread", "chat about thread", "ask thread"],
             weak_keywords: vec!["ai", "assistant", "explain"],
             shortcut: None,
             verb_prefix: None,
@@ -2246,10 +2246,10 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
     push(CommandDef {
         id: "ai.retriage_inbox".into(),
         group: CommandGroup::Ai,
-        label: "Re-triage Inbox".into(),
+        label: "Sort the inbox again".into(),
         detail: None,
         action: CommandAction::RetriageInbox,
-        primary_aliases: vec!["retriage inbox", "retriage", "reclassify inbox", "re-sort inbox"],
+        primary_aliases: vec!["re-triage inbox", "retriage inbox", "retriage", "reclassify inbox", "re-sort inbox"],
         weak_keywords: vec!["triage", "ai sort", "re-rank"],
         shortcut: None,
         verb_prefix: None,
@@ -2265,7 +2265,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         push(CommandDef {
             id: "ai.retriage_thread".into(),
             group: CommandGroup::Ai,
-            label: "Re-triage current thread".into(),
+            label: "Sort this conversation again".into(),
             detail: None,
             action: CommandAction::RetriageCurrentThread,
             primary_aliases: vec!["retriage thread", "reclassify thread"],
@@ -2689,6 +2689,13 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
             vec!["keyboard settings", "keybindings"],
             vec!["keymap", "superhuman", "gmail"],
         ),
+        (
+            "quiet_hours",
+            "Settings: Quiet hours",
+            SettingsDestination::General,
+            vec!["quiet hours", "do not disturb"],
+            vec!["dnd", "silence", "mute", "schedule", "night", "sleep", "notifications"],
+        ),
     ] {
         push(CommandDef {
             id: format!("app.settings.{slug}"),
@@ -2891,7 +2898,7 @@ pub fn merge_spans(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
 pub enum MatchTier {
     /// Tier 0: Exact match against command label (ignoring trailing `…`/`.`) or exact primary synonym.
     Exact = 0,
-    /// Tier 1: Command label starts with the query (`"arch"` -> `"Archive / Done"`).
+    /// Tier 1: Command label starts with the query (`"mark"` -> `"Mark done"`).
     Prefix = 1,
     /// Tier 2: Every query token matches a label word boundary, alphabetic initials prefix (`"ks"`),
     /// or primary synonym prefix (`>= 3` chars).
@@ -4332,14 +4339,14 @@ mod tests {
         let by_id = |id: &str| catalog.iter().find(|c| c.id == id).unwrap();
 
         // Tier 0: Exact label match
-        let exact = score_command(by_id("conv.snooze"), "snooze", false, &ctx, None).unwrap();
+        let exact = score_command(by_id("conv.snooze"), "remind me", false, &ctx, None).unwrap();
         assert_eq!(exact.tier, MatchTier::Exact);
         assert!(exact.exact_label);
         assert!(exact.is_strong);
-        assert_eq!(exact.match_spans, vec![0..6]);
+        assert_eq!(exact.match_spans, vec![0..9]);
 
         // Tier 1: Prefix match
-        let prefix = score_command(by_id("conv.archive"), "arch", false, &ctx, None).unwrap();
+        let prefix = score_command(by_id("conv.archive"), "mark", false, &ctx, None).unwrap();
         assert_eq!(prefix.tier, MatchTier::Prefix);
         assert!(!prefix.exact_label);
         assert!(prefix.is_strong);
@@ -4403,12 +4410,12 @@ mod tests {
         let ctx = open_thread_ctx();
         let mut reg = CommandRegistry::new();
 
-        // Boost `go.later` (which matches "snooze" via primary alias "snoozed" at WordBoundary/Prefix)
+        // Boost `go.later`, which is about reminders too.
         reg.record_execution("go.later");
-        let res = reg.query(&ctx, "snooze", false);
+        let res = reg.query(&ctx, "remind me", false);
         assert_eq!(
             res.commands[0].def.id, "conv.snooze",
-            "recency must NEVER beat an Exact label match (`Snooze`)"
+            "recency must NEVER beat an Exact label match (`Remind me`)"
         );
         assert!(res.commands[0].exact_label);
 
@@ -4509,7 +4516,7 @@ mod tests {
             Some(bare.commands[0].row_key.as_str())
         );
 
-        // `> arch` highlights Archive / Done even if query has leading/trailing spaces.
+        // `> arch` highlights Mark done (once called Archive) even if query has leading/trailing spaces.
         let arch = reg.query(&ctx, "  >   arch  ", false);
         assert_eq!(arch.mode, PaletteMode::CommandsOnly);
         assert_eq!(arch.effective_query, "arch");
@@ -4548,7 +4555,7 @@ mod tests {
         let ctx = open_thread_ctx();
         let reg = CommandRegistry::new();
 
-        // #1: `arch` + Enter -> Archive / Done (CommandMatch, NO Ask AI)
+        // #1: `arch` + Enter -> Mark done (CommandMatch, NO Ask AI)
         let r1 = reg.query(&ctx, "arch", false);
         assert_eq!(r1.intent, QueryIntent::CommandMatch);
         assert_eq!(r1.commands[0].def.id, "conv.archive");
@@ -4951,7 +4958,7 @@ mod tests {
         assert_eq!(ask_row_label("when is the offsite?"), "Ask “when is the offsite?”");
         assert_eq!(
             no_local_hits_hint("xyz"),
-            "No mail matches “xyz”. ⌘↵ to ask instead."
+            crate::keys::here("No mail matches “xyz”. ⌘↵ to ask instead.")
         );
     }
 

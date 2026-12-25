@@ -86,6 +86,10 @@ pub struct Draft {
     /// Files the message carries, in order: copies the engine holds (see AttachFile).
     #[serde(default)]
     pub attachments: Vec<DraftAttachment>,
+    /// It, or the draft its words come from, was sent from elsewhere: the message that went, or "" where that
+    /// isn't known. Kept with the draft for as long as there is one, and Send asks first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub went: Option<String>,
 }
 /// A file on a draft. The bytes are the engine's own copy (content-addressed by `blob`), taken
 /// when the file was attached, so moving or editing the original later changes nothing sent.
@@ -331,11 +335,22 @@ pub fn thread_subject(subject: &str) -> String {
 }
 /// `own`: every address that is the person's on this account (its address and sign-in, every
 /// send-as identity); the answered message's delivery addresses count too.
+/// Whether an address is one of the person's own, also with a tag ("ana+shop@x.example" for
+/// ana@x.example).
+fn owns(own: &[String], e: &str) -> bool {
+    let is = |e: &str| own.iter().filter_map(|v| email_of(v)).any(|o| o == e);
+    is(e) || e.split_once('@').and_then(|(local, domain)| local.split_once('+').map(|(name, _)| format!("{name}@{domain}"))).is_some_and(|e| is(&e))
+}
 pub fn make_draft(a: &str, own: &[String], mode: Mode, o: Option<Origin>) -> Option<Draft> {
     make_draft_at(a, own, mode, o, 0)
 }
 /// make_draft, with the quote's date in the person's offset from UTC (seconds).
 pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, offset_s: i32) -> Option<Draft> {
+    make_draft_dated(a, own, mode, o, |ms| rfc5322_date(ms, offset_s))
+}
+/// The same, with the date above the quote ("On …, Ana wrote:") and in a forward's lines in the words
+/// `when` gives it. People read that line, so it is written as the app writes it, not as a header is.
+pub fn make_draft_dated(a: &str, own: &[String], mode: Mode, o: Option<Origin>, when: impl Fn(i64) -> String) -> Option<Draft> {
     let mut d = Draft {
         action: None,
         server: DraftServer::Local,
@@ -351,6 +366,7 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
         thread: None,
         parent_id: None,
         refs: vec![],
+        went: None,
     };
     if mode == Mode::New {
         return o.is_none().then_some(d);
@@ -374,18 +390,17 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
     }
     // Re: / Fwd: in front; Gmail threads by References whatever the prefix.
     d.fields.subject = prefixed(&o.subject, mode);
-    let mine = own
-        .iter()
-        .chain(&o.delivery_addresses)
-        .filter_map(|v| email_of(v))
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut seen = mine.clone();
+    // Only what is known to be the person's own. The delivery headers name a group or a list just
+    // as they name an alias, and Reply all left the whole group out (Dec 24).
+    let mine = |e: &str| owns(own, e);
+    let mut seen = std::collections::BTreeSet::new();
     let mut add = |v: &str, out: &mut Vec<String>| {
         let token = v.trim();
         // A stored name that reads as several addresses can't be sent as one (freeze says so,
         // visibly), but it stays in the draft: the person sees it instead of losing it.
         let key = email_of(token).or_else(|| last_bracketed(token).map(|_| token.to_lowercase()));
         if let Some(key) = key
+            && !mine(&key)
             && seen.insert(key)
         {
             out.push(token.into())
@@ -393,10 +408,18 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
     };
     if mode != Mode::Forward {
         // Compare the sender by address, so "Name <me@…>" is the person too.
-        let from_me = email_of(&o.from).is_some_and(|e| mine.contains(&e));
+        let from_me = email_of(&o.from).is_some_and(|e| mine(&e));
         if from_me {
             for v in &o.to {
                 add(v, &mut d.fields.to)
+            }
+            // From the person to nobody but the person, and somebody else asks for the answer: the
+            // contact form of their own website. (Mail to others with a Reply-To is mail they sent:
+            // it goes on with those others.)
+            if d.fields.to.is_empty() {
+                for v in &o.reply_to {
+                    add(v, &mut d.fields.to)
+                }
             }
             // Mail only to the person's own addresses. From one of them to another (jordan@fieldnote.example
             // to jordan@postbox.example, one message in Sent and Inbox): answered as the address it
@@ -418,6 +441,10 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
                 let named = email_of(v).is_some_and(|e| email_of(&o.from).as_deref() == Some(e.as_str()));
                 add(if named { &o.from } else { v }, &mut d.fields.to)
             }
+            // Asked to answer the person themselves: somebody has to get it, so the sender does.
+            if d.fields.to.is_empty() {
+                add(&o.from, &mut d.fields.to)
+            }
         }
         if mode == Mode::ReplyAll {
             // As Gmail, Outlook and Apple Mail: the sender above, then the original's To in To
@@ -430,7 +457,7 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
             }
         }
     }
-    let when = o.date_ms.map(|ms| rfc5322_date(ms, offset_s));
+    let when = o.date_ms.map(when);
     let mut body = if mode == Mode::Forward {
         // A forward is a header block, then the original's text as it was.
         let mut b = String::from("\n\n---------- Forwarded message ----------\n");
@@ -453,9 +480,18 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
             None => format!("\n\n{} wrote:\n", o.from),
         }
     };
+    // A forward is the message: all of it goes, or it says that it didn't. A reply's quote only
+    // reminds, and stops sooner.
+    let most = if mode == Mode::Forward { FORWARD_MOST } else { QUOTE_MOST };
     for line in o.text.lines() {
-        if body.len() + line.len() > 256 * 1024 {
-            body.push_str(if mode == Mode::Forward { "[…]\n" } else { "> […]\n" });
+        if body.len() + line.len() > most {
+            if mode == Mode::Forward {
+                // As much of the line as fits, never part of a character.
+                body.push_str(&line[..line.floor_char_boundary(most.saturating_sub(body.len()))]);
+                body.push_str(&format!("\n\n{TOO_LONG}\n"));
+            } else {
+                body.push_str("> […]\n");
+            }
             break;
         }
         if mode != Mode::Forward {
@@ -469,8 +505,16 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
     normalize_recipients(&mut d.fields);
     Some(d)
 }
+/// The most of a message a forward carries, and of one a reply quotes, in bytes.
+const FORWARD_MOST: usize = 6 * 1024 * 1024;
+const QUOTE_MOST: usize = 256 * 1024;
+/// The most a message's text may be, with what it quotes: a whole forward, and words over it.
+pub const BODY_MOST: usize = 8 * 1024 * 1024;
+/// Ends a forward that couldn't carry its message whole, for whoever reads it and for whoever
+/// sends it.
+pub const TOO_LONG: &str = "[The rest of this message was too long to forward.]";
 pub fn fields_fit(f: &Fields) -> bool {
-    f.body.len() <= 1024 * 1024
+    f.body.len() <= BODY_MOST
         && f.subject.len() <= 2048
         && !f.subject.chars().any(char::is_control)
         && f.to.len() + f.cc.len() + f.bcc.len() <= 100
@@ -1188,6 +1232,11 @@ pub fn gmail_snippet(value: &str) -> String {
 }
 
 impl Draft {
+    /// An answer to an invitation (`RespondInvitation`), written by the app: refused, it's given
+    /// again from the invitation, never from Drafts.
+    pub fn is_invitation_answer(&self) -> bool {
+        self.attachments.iter().any(|a| a.name == "reply.ics" && a.mime.to_ascii_lowercase().replace(' ', "").contains("text/calendar;method=reply"))
+    }
     /// Legacy Fields.body is the complete wire text. Separation uses the recorded
     /// boundary, not a search for a phrase in what the person typed.
     pub fn authored_body(&self) -> &str {
@@ -1229,6 +1278,22 @@ impl Draft {
     }
 }
 
+/// Where an encoded word's text ends: at its "?=". None where another word begins first, so a
+/// header of beginnings without ends is read once, not again to its end from each of them. A lone
+/// "?" is text, as mail programs do write it ("=?utf-8?Q?How are you??=").
+pub(crate) fn encoded_end(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    for (i, _) in text.match_indices('?') {
+        if b.get(i + 1) == Some(&b'=') {
+            return Some(i);
+        }
+        if i > 0 && b[i - 1] == b'=' {
+            return None;
+        }
+    }
+    None
+}
+
 /// RFC 2047 in practice: adjacent encoded words of the same charset are joined (their bytes,
 /// not their text) before decoding, so a character split across two words decodes whole
 /// ("=?utf-8?B?4o?= =?utf-8?B?KC?=" is one euro sign). Returns None when nothing needed joining.
@@ -1250,7 +1315,7 @@ pub fn join_encoded_words(s: &str) -> Option<String> {
         let rest2 = &rest[q1 + 1..];
         let enc = rest2.get(..2)?;
         let body = rest2.get(2..)?;
-        let close = body.find("?=")?;
+        let close = encoded_end(body)?;
         let payload = &body[..close];
         if payload.contains(char::is_whitespace) {
             return None;
@@ -1350,6 +1415,81 @@ mod tests {
         }
     }
 
+    /// The text of a finished plain message, as its reader's program decodes it.
+    fn read_back(raw: &[u8]) -> String {
+        use base64::Engine;
+        let raw = String::from_utf8_lossy(raw);
+        let Some((head, body)) = raw.split_once("\r\n\r\n") else { panic!("no body") };
+        let head = head.to_ascii_lowercase();
+        let bytes = if head.contains("content-transfer-encoding: base64") {
+            base64::engine::general_purpose::STANDARD.decode(body.split_whitespace().collect::<String>()).unwrap_or_default()
+        } else if head.contains("content-transfer-encoding: quoted-printable") {
+            let mut out = Vec::new();
+            let joined = body.replace("=\r\n", "");
+            let mut rest = joined.as_bytes();
+            while let Some((b, tail)) = rest.split_first() {
+                match (b, tail.get(..2).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+                    (b'=', Some(x)) => {
+                        out.push(x);
+                        rest = &tail[2..];
+                    }
+                    _ => {
+                        out.push(*b);
+                        rest = tail;
+                    }
+                }
+            }
+            out
+        } else {
+            body.as_bytes().to_vec()
+        };
+        String::from_utf8_lossy(&bytes).replace("\r\n", "\n")
+    }
+
+    /// A message of about `size` bytes in lines of one text, and its very last words.
+    fn long(size: usize, line: &str) -> String {
+        let mut t = line.repeat(size / line.len());
+        t.push_str("\nThe very last words: signed, Nadia.");
+        t
+    }
+
+    #[test]
+    fn a_forward_carries_a_long_message_to_its_last_word() {
+        for text in [long(80_000, "What was agreed that day.\n"), long(1024 * 1024, "What was agreed that day.\n"), long(1024 * 1024, "その日に決まったこと、\u{1F33F} すべて。\n"), long(1024 * 1024, "one line without an end é ")] {
+            let mut d = draft(Mode::Forward, Origin { text: text.clone(), ..origin("ana@x.example", &["me@here.example"], &[]) });
+            assert!(d.quote.ends_with("The very last words: signed, Nadia.\n") && d.quote.contains(text.trim_end()) && !d.quote.contains(TOO_LONG));
+            // Kept with words over it, and in the message that goes out.
+            let (fields, quote) = (Fields { to: vec!["dave@x.example".into()], subject: "Fwd: x".into(), body: "For you.".into(), ..d.fields.clone() }, d.quote.clone());
+            d.set_parts(fields, quote);
+            assert!(fields_fit(&d.fields));
+            let Some(sent) = freeze(&d, "Me", "me@here.example") else { panic!("not sent") };
+            let body = read_back(&sent.raw);
+            assert!(body.starts_with("For you.") && body.trim_end().ends_with("The very last words: signed, Nadia."), "{} bytes", text.len());
+        }
+    }
+
+    #[test]
+    fn a_forward_too_long_to_carry_says_so_and_never_splits_a_character() {
+        for line in ["その日に決まったこと\u{1F33F}", "What was agreed that day.\n"] {
+            // Each place in a character the limit can fall at.
+            for by in 0..4 {
+                let text = format!("{}{}", "x".repeat(by), long(FORWARD_MOST + 100, line));
+                let d = draft(Mode::Forward, Origin { text: text.clone(), ..origin("ana@x.example", &["me@here.example"], &[]) });
+                let Some(kept) = d.quote.trim_end().strip_suffix(TOO_LONG) else { panic!("it doesn't say it was cut") };
+                let Some((_, kept)) = kept.split_once("\n\n") else { panic!("no text under its headers") };
+                assert!(text.starts_with(kept.trim_end()) && kept.len() > FORWARD_MOST - 1000 && fields_fit(&d.fields));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_quotes_a_long_message_or_shows_where_it_stopped() {
+        let d = draft(Mode::Reply, Origin { text: long(80_000, "What was agreed that day.\n"), ..origin("ana@x.example", &["me@here.example"], &[]) });
+        assert!(d.quote.ends_with("> The very last words: signed, Nadia.\n"));
+        let d = draft(Mode::Reply, Origin { text: long(1024 * 1024, "What was agreed that day.\n"), ..origin("ana@x.example", &["me@here.example"], &[]) });
+        assert!(d.quote.ends_with("> […]\n") && d.quote.len() <= QUOTE_MOST + 10);
+    }
+
     #[test]
     fn reply_all_keeps_the_originals_to_and_cc_apart() {
         let d = draft(
@@ -1395,6 +1535,42 @@ mod tests {
         );
         assert_eq!(d.fields.to, ["ana@x.example", "bob@x.example"]);
         assert_eq!(d.fields.cc, ["carol@x.example"]);
+    }
+
+    #[test]
+    fn reply_all_keeps_a_group_the_delivery_headers_name() {
+        let group = |to: &[&str], cc: &[&str]| Origin { delivery_addresses: vec!["me@here.example".into(), "team@here.example".into()], ..origin("ana@x.example", to, cc) };
+        let d = draft(Mode::ReplyAll, group(&["Team <team@here.example>"], &["bob@x.example"]));
+        assert_eq!((d.fields.to, d.fields.cc), (vec!["ana@x.example".to_owned(), "Team <team@here.example>".into()], vec!["bob@x.example".to_owned()]));
+        let d = draft(Mode::ReplyAll, group(&["me@here.example"], &["team@here.example"]));
+        assert_eq!((d.fields.to, d.fields.cc), (vec!["ana@x.example".to_owned()], vec!["team@here.example".to_owned()]));
+        // Written by the group's own address: its mail, not the person's.
+        let d = draft(Mode::Reply, Origin { from: "team@here.example".into(), ..group(&["bob@x.example"], &[]) });
+        assert_eq!(d.fields.to, ["team@here.example"]);
+    }
+
+    #[test]
+    fn reply_all_leaves_out_the_persons_address_with_a_tag() {
+        let d = draft(Mode::ReplyAll, origin("ana@x.example", &["Me+Shop@here.example", "me+bob@x.example"], &[]));
+        assert_eq!(d.fields.to, ["ana@x.example", "me+bob@x.example"]);
+    }
+
+    #[test]
+    fn a_reply_to_the_persons_own_contact_form_goes_to_who_filled_it_in() {
+        let form = |to: &[&str], cc: &[&str]| Origin { reply_to: vec!["Cora <cora@shop.example>".into()], ..origin("Website <me@here.example>", to, cc) };
+        for (to, cc) in [(vec!["me@here.example"], vec![]), (vec!["alias@here.example"], vec!["bob@x.example"])] {
+            let d = draft(Mode::Reply, form(&to, &cc));
+            assert_eq!((d.fields.to, d.fields.cc), (vec!["Cora <cora@shop.example>".to_owned()], vec![]));
+            let d = draft(Mode::ReplyAll, form(&to, &cc));
+            assert_eq!((d.fields.to, d.fields.cc), (vec!["Cora <cora@shop.example>".to_owned()], cc.iter().map(|v| v.to_string()).collect()));
+        }
+        // Mail they sent to somebody, with an address for answers: it goes on with that somebody.
+        assert_eq!(draft(Mode::Reply, form(&["bob@x.example"], &[])).fields.to, ["bob@x.example"]);
+        // Somebody who names the person's own address for answers gets the answer.
+        assert_eq!(draft(Mode::Reply, Origin { reply_to: vec!["me@here.example".into()], ..origin("ana@x.example", &["me@here.example"], &[]) }).fields.to, ["ana@x.example"]);
+        // Their own address as the one for answers: still a note to themselves.
+        let note = Origin { reply_to: vec!["alias@here.example".into()], ..origin("me@here.example", &["me@here.example"], &[]) };
+        assert_eq!(draft(Mode::Reply, note).fields.to, ["me@here.example"]);
     }
 
     #[test]
@@ -1540,5 +1716,27 @@ mod tests {
         let want = "From: a@x.example\rSubject: s\r\rbody Bcc: keep\r";
         assert_eq!(without_bcc(cr.as_bytes(), 1), want.as_bytes());
     }
-}
 
+    #[test]
+    fn malformed_rfc2047_does_not_hang_join_encoded_words() {
+        assert_eq!(join_encoded_words("=?utf-8?B?4oI=?= =?utf-8?B?rA==?=").as_deref(), Some("=?utf-8?B?4oKs?="));
+        let b_bomb = format!("{}?=", "=?a?B?x".repeat(30_000));
+        let q_bomb = "=?a?Q?x".repeat(30_000);
+        let t = std::time::Instant::now();
+        assert_eq!(join_encoded_words(&b_bomb), None);
+        assert_eq!(join_encoded_words(&q_bomb), None);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_date_above_a_quote_is_in_the_words_given_and_nowhere_else() {
+        let from = || Origin { date_ms: Some(1_796_137_200_000), text: "Soup?".into(), ..origin("Ben Ode <ben@mail.example>", &["me@here.example"], &[]) };
+        let made = |mode| make_draft_dated("a", &["me@here.example".into()], mode, Some(from()), |ms| format!("day {ms}")).unwrap();
+        assert!(made(Mode::Reply).quote.starts_with("On day 1796137200000, Ben Ode <ben@mail.example> wrote:\n> Soup?"));
+        assert!(made(Mode::Forward).quote.contains("\nDate: day 1796137200000\n"));
+        // Without words of its own, as a header has it.
+        let plain = make_draft("a", &["me@here.example".into()], Mode::Reply, Some(from())).unwrap();
+        assert!(plain.quote.starts_with("On Tue, 1 Dec 2026 15:00:00 +0000, Ben Ode"), "{}", plain.quote);
+    }
+}

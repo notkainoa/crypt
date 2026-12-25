@@ -6,6 +6,8 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 /// The text rules every side reads mail by (inbox-core's), for the store and the engine.
 pub use inbox_core::know_text as text;
+/// What the person promises in what they write, and the calendar it names days in.
+pub use inbox_core::{promise, tender, time::days_from_civil};
 
 /// A request of this kind (`Command::Know`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +28,15 @@ pub enum Know {
     /// to, and checked here (only known operators, and only words that were typed). Answers
     /// `KnowAnswer::Interpreted`, with nothing when there's no connection or no good reading.
     Interpret { text: String },
+    /// What the person promised in mail they sent and hasn't seen to ("I'll send it on Friday"),
+    /// by the app's own rules. Answers `KnowAnswer::Promises`.
+    Promises,
+    /// The person says a promise is done, or isn't one (`done`), or takes that back. Answers
+    /// `KnowAnswer::Promises`, as they stand now.
+    PromiseDone { key: Key, quote: String, done: bool },
+    /// What heads someone's page, by their address: what the person wrote to them that they'd do,
+    /// and how many files they've sent. Answers `KnowAnswer::Between`.
+    Between { address: String },
 }
 impl Know {
     /// Only reads what is here (the read pool answers it): everything but a written answer.
@@ -35,6 +46,9 @@ impl Know {
             Know::Write { .. } => false,
             Know::Morning { .. } => true,
             Know::Interpret { .. } => false,
+            Know::Promises => true,
+            Know::PromiseDone { .. } => false,
+            Know::Between { .. } => true,
         }
     }
 }
@@ -47,6 +61,45 @@ pub enum KnowAnswer {
     /// Words typed in search, and the search's own words for them when the model gave good ones.
     /// `read`: a model was asked (OpenCode is connected here).
     Interpreted { text: String, query: Option<String>, read: bool },
+    /// Those with a day first, soonest first, then the rest, newest first.
+    Promises(Vec<Promise>),
+    Between(Between),
+}
+
+/// What heads someone's page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Between {
+    pub address: String,
+    /// Their name as their mail has it (a clean name, or the address).
+    pub name: String,
+    /// What the person wrote to them that they'd do, newest first. Notes of what was written: some
+    /// will have been done since, where the mail doesn't say so.
+    pub wrote: Vec<Promise>,
+    /// Files they've sent, and whether there are more than that.
+    pub files: usize,
+    pub files_capped: bool,
+}
+
+/// Something the person said they would do, in mail they sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Promise {
+    /// The conversation it was made in, and the message.
+    pub key: Key,
+    pub message: String,
+    /// Whom it was made to (a clean name), and their address.
+    pub who: String,
+    pub address: Option<String>,
+    pub subject: String,
+    /// Their own words: the sentence it was made in.
+    pub quote: String,
+    pub sent_ms: i64,
+    /// The day it names, as days since 1970-01-01 (a calendar's day, whatever zone it's shown
+    /// in); None where it names none.
+    pub due_day: Option<i64>,
+    /// Its conversation is about something hard (a death, an illness, a dispute): shown to someone
+    /// who asks for it, never brought up unasked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tender: bool,
 }
 
 /// A question's answer, with the mail it comes from.

@@ -1,13 +1,13 @@
 //! SMTP always authenticates after verified TLS; no opportunistic downgrade.
 use crate::{Error, Result};
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Tokio1Executor,
+    AsyncSmtpTransport, Tokio1Executor,
     address::Envelope,
     transport::smtp::{
         authentication::{Credentials, Mechanism},
         client::{AsyncSmtpConnection, Certificate, CertificateStore, Tls, TlsParameters},
-        commands::Ehlo,
-        extension::ClientId,
+        commands::{Data, Ehlo, Mail, Rcpt},
+        extension::{ClientId, Extension, MailBodyParameter, MailParameter},
     },
 };
 use std::{path::Path, time::Duration};
@@ -18,6 +18,8 @@ struct Probe {
     port: u16,
     starttls: bool,
     tls: TlsParameters,
+    credentials: Credentials,
+    mechanisms: Vec<Mechanism>,
 }
 impl Smtp {
     #[allow(clippy::too_many_arguments, reason = "the server, the sign-in and how it is checked, as given")]
@@ -58,7 +60,10 @@ impl Smtp {
         let tls = params.build_rustls().map_err(|_| Error::Tls)?;
         // The certificate is checked against the host either way.
         let server = at.map_or_else(|| host.to_owned(), |ip| ip.to_string());
-        let probe = Probe { server: server.clone(), port, starttls, tls: tls.clone() };
+        let credentials = Credentials::new(user.into(), pw.into());
+        // Round 12: an OAuth account (Microsoft) authenticates with its access token.
+        let mechanisms = if xoauth2 { vec![Mechanism::Xoauth2] } else { vec![Mechanism::Plain, Mechanism::Login] };
+        let probe = Probe { server: server.clone(), port, starttls, tls: tls.clone(), credentials: credentials.clone(), mechanisms: mechanisms.clone() };
         Ok(Self(
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(server)
                 .port(port)
@@ -67,9 +72,8 @@ impl Smtp {
                 } else {
                     Tls::Wrapper(tls)
                 })
-                .credentials(Credentials::new(user.into(), pw.into()))
-                // Round 12: an OAuth account (Microsoft) authenticates with its access token.
-                .authentication(if xoauth2 { vec![Mechanism::Xoauth2] } else { vec![Mechanism::Plain, Mechanism::Login] })
+                .credentials(credentials)
+                .authentication(mechanisms)
                 .allow_partial_recipients(false)
                 .timeout(Some(Duration::from_secs(20)))
                 .build(),
@@ -157,11 +161,45 @@ impl Smtp {
         )
         .map_err(|_| Error::Protocol)?;
         let delivery = inbox_mail::smtp_bytes(raw).ok_or(Error::Protocol)?;
-        self.0
-            .send_raw(&env, &delivery)
-            .await
-            .map_err(submission_error)?;
-        Ok(())
+        // Step by step, so that a connection that goes before the message is handed over is known
+        // to have sent nothing: only what fails after that leaves the person wondering.
+        let mut c = match self.offer(&env, &delivery).await {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(match submission_error(e) {
+                    Error::Uncertain | Error::Offline => Error::NotSent,
+                    e => e,
+                });
+            }
+        };
+        let taken = c.message(&delivery).await;
+        let _ended = c.quit().await; // the message is accepted or refused already
+        taken.map(|_| ()).map_err(submission_error)
+    }
+    /// A signed-in connection whose server has said it is ready for the message itself.
+    async fn offer(&self, env: &Envelope, message: &[u8]) -> std::result::Result<AsyncSmtpConnection, lettre::transport::smtp::Error> {
+        let p = &self.1;
+        let hello = ClientId::default();
+        let mut c = AsyncSmtpConnection::connect_tokio1((p.server.as_str(), p.port), Some(Duration::from_secs(20)), &hello, (!p.starttls).then(|| p.tls.clone()), None).await?;
+        if p.starttls {
+            c.starttls(p.tls.clone(), &hello).await?;
+        }
+        c.auth(&p.mechanisms, &p.credentials).await?;
+        // As lettre's own send does: said where the server knows the word; a server that doesn't
+        // gets the message as it is, and answers for itself.
+        let mut options = vec![];
+        if env.from().into_iter().chain(env.to()).any(|a| !AsRef::<str>::as_ref(a).is_ascii()) {
+            options.push(MailParameter::SmtpUtfEight);
+        }
+        if !message.is_ascii() && c.server_info().supports_feature(Extension::EightBitMime) {
+            options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+        }
+        c.command(Mail::new(env.from().cloned(), options)).await?;
+        for to in env.to() {
+            c.command(Rcpt::new(to.clone(), vec![])).await?;
+        }
+        c.command(Data).await?;
+        Ok(c)
     }
 }
 fn classify(e: lettre::transport::smtp::Error) -> Error {
@@ -207,7 +245,12 @@ fn submission_error(e: lettre::transport::smtp::Error) -> Error {
     }
     // Round 12: Exchange Online with SMTP AUTH turned off for the tenant or the mailbox (5.7.139):
     // signing in again won't help; an administrator has to allow it.
-    let f = if code == 535 && (enhanced == "5.7.139" || lower.contains("smtpclientauthentication is disabled")) {
+    // A full mailbox, the recipient's or the sender's: neither the message's size nor an address
+    // that is wrong. The server's words tell which, when they do.
+    let full = matches!(enhanced, "5.2.2") || lower.contains("quota") || lower.contains("mailbox full") || lower.contains("mailbox is full") || lower.contains("out of storage");
+    let f = if code >= 500 && full {
+        F::server(Some(code), &text)
+    } else if code == 535 && (enhanced == "5.7.139" || lower.contains("smtpclientauthentication is disabled")) {
         F::SubmissionDisabled
     } else if matches!(code, 530 | 534 | 535 | 538) {
         F::SignInNeeded

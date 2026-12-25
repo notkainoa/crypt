@@ -31,11 +31,13 @@ pub fn why(k: &Kit, v: &View) -> El {
 pub fn make(k: &Kit, v: &View) -> El {
     let trailing = match v.check {
         Check::Empty => None,
+        Check::Partial(n) if n > 16 => Some(kit::field_end(k, "onboard-code-count", &format!("{n} characters"))),
         Check::Partial(n) => Some(kit::field_end(k, "onboard-code-count", &words::of_sixteen(n))),
         Check::Ready | Check::Checking | Check::Accepted | Check::Refused => Some(kit::field_end(k, "onboard-code-count", words::SIXTEEN)),
     };
     let under = match v.check {
         Check::Refused => Some((words::REFUSED_LINE.to_owned(), true)),
+        Check::Partial(n) if n > 16 => Some((words::TOO_LONG.to_owned(), true)),
         _ => Some(match &v.problem {
             Some(problem) => (problem.clone(), true),
             None => (words::PASTE_HINT.to_owned(), false),

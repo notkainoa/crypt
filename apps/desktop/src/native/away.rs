@@ -7,7 +7,8 @@
 //! words each notification the same way, and takes it back once the conversation is read. Nothing
 //! posts while a copy of the app runs: that copy notifies. A notification has no buttons, since
 //! pressing one would launch the app just to act; a click on it opens the app at the conversation,
-//! and the app's own click handler does the rest.
+//! and the app's own click handler does the rest. Quiet hours hold here as in the app, in the one
+//! place both keep (`quiet`).
 //!
 //! The app is known to run by its instance socket (`instance`), which it holds for as long as it
 //! runs; this module connects to it and lets go at once, since the app's side reads nothing of it.
@@ -36,13 +37,17 @@ mod mac {
     use inbox_core::{MailScope, PresetId, Route};
 
     use crate::native::instance;
+    use crate::native::quiet::{self, Keeper, Kind, Place};
     use crate::native::watch::{
-        AT_ONCE, FEED, PAGE, PageRow, SUMMARY, SignInNotice, extract_signin_notice, should_notify_arrival, wall_now_ms,
+        AT_ONCE, FEED, PAGE, PageRow, QUIET_SUMMARY, SUMMARY, SignInNotice, extract_signin_notice, should_notify_arrival, wall_now_ms,
     };
     use crate::native::{Notify, Prefs};
 
-    /// How often a look is made.
-    const LOOK: Duration = Duration::from_secs(5);
+    /// How long until the next look when nothing is heard: the service says when mail comes, is
+    /// read or moves (`new_page`), and each of those is looked at as it's heard.
+    const LOOK: Duration = Duration::from_secs(60);
+    /// How long until a look that got no answer is made again.
+    const AGAIN: Duration = Duration::from_secs(5);
     /// How often the service's registration is looked for while there is none.
     const SETTLE: Duration = Duration::from_millis(500);
     /// How long an answer is waited for; a missed one is given up and the next look asks again.
@@ -52,8 +57,14 @@ mod mac {
     /// found again.
     struct Away {
         profile: PathBuf,
-        /// The feed's newest seq, once learnt (the first look only learns it).
-        last: Option<i64>,
+        /// How far through the feed it has got.
+        place: Place,
+        /// Quiet hours as last read, and when the ones it is in end.
+        quiet: inbox_core::QuietHours,
+        quiet_until: Option<i64>,
+        keeper: Option<Keeper>,
+        /// The app ran at the last look: when it no longer does, this goes on from where it was.
+        app_ran: bool,
         // A change received while awaiting an answer needs another look immediately.
         changed: bool,
         /// Each conversation on the page last look: its bundle, unread state, and sign-in facts.
@@ -64,10 +75,11 @@ mod mac {
         log: Log,
     }
 
-    /// The thread: the service's registration waited for, a link to it, and a look every `LOOK`.
+    /// The thread: the service's registration waited for, a link to it, and a look at each
+    /// change it tells of, or after `LOOK`.
     pub(super) fn run(profile: PathBuf) {
         inbox_mac::refresh_permission();
-        let mut away = Away { profile, last: None, changed: false, seen: HashMap::new(), posted: HashMap::new(), log: Log::open() };
+        let mut away = Away { profile, place: Place::default(), quiet: inbox_core::QuietHours::default(), quiet_until: None, keeper: None, app_ran: false, changed: false, seen: HashMap::new(), posted: HashMap::new(), log: Log::open() };
         loop {
             // The service writes its registration once it listens. A thread started before the
             // service runs waits here; one whose link has stopped waits for the next service.
@@ -85,15 +97,15 @@ mod mac {
             // The link runs until the client stops; the next registration is waited for then.
             while wait_until(due, &mut client, &woken) {
                 away.changed = false;
-                away.look(&mut client, &woken);
+                let answered = away.look(&mut client, &woken);
                 // A look that gave up on an answer doesn't hurry the next one.
-                due = if away.changed { Instant::now() } else { Instant::now() + LOOK };
+                due = Instant::now() + if away.changed { Duration::ZERO } else if answered { away.next_look() } else { AGAIN };
             }
         }
     }
 
     fn new_page(event: &Event) -> bool {
-        matches!(event, Event::Notice(inbox_api::Notice::Changed { directory: true, list: true, .. }) | Event::RefreshRequired { .. })
+        matches!(event, Event::Notice(inbox_api::Notice::Changed { list: true, .. }) | Event::RefreshRequired { .. })
     }
 
     /// Waits for `due`, draining what the client sends meanwhile; false once the link has stopped.
@@ -137,21 +149,59 @@ mod mac {
     }
 
     impl Away {
+        /// Whether a copy of the app runs: it holds this socket for as long as it does. Its side
+        /// reads nothing of a connect, so nothing is sent.
+        fn app_runs(&self) -> bool {
+            UnixStream::connect(instance::socket_path(&self.profile)).is_ok()
+        }
+
+        /// How long until the next look with nothing heard: sooner where quiet hours end before it.
+        fn next_look(&self) -> Duration {
+            let end = self.quiet_until.map(|end| Duration::from_millis(u64::try_from(end - wall_now_ms()).unwrap_or(0) + 250));
+            end.map_or(LOOK, |end| end.min(LOOK))
+        }
+
         /// One look: whether the app runs, where the feed is, and, with it not running, what is
-        /// new; what's been read comes back off the screen either way.
-        fn look(&mut self, client: &mut Client, woken: &mpsc::Receiver<()>) {
+        /// new; what's been read comes back off the screen either way. False when the service
+        /// didn't answer.
+        fn look(&mut self, client: &mut Client, woken: &mpsc::Receiver<()>) -> bool {
             // The system's answer, read again each look: it may have been changed since the last.
             inbox_mac::refresh_permission();
             let permission = if self.log.on() { inbox_mac::Permission::Allowed } else { inbox_mac::permission() };
-            // The app holds this socket for as long as it runs; its side reads nothing of a
-            // connect, so nothing is sent.
-            let running = UnixStream::connect(instance::socket_path(&self.profile)).is_ok();
-            // The app's choices, read fresh: Settings may have changed since the last look.
-            let prefs = rune::prefs::Prefs::open(crate::app::APP_ID).get::<Prefs>("mac").unwrap_or_default();
+            let running = self.app_runs();
+            // The choices, read fresh: they may have changed since the last look, in Settings or, with
+            // the app closed, by an agent, whose changes the service keeps.
+            let kept = rune::prefs::Prefs::open(crate::app::APP_ID);
+            let mut prefs = kept.get::<Prefs>("mac").unwrap_or_default();
+            let (notify, quiet) = crate::native::prefs::kept_by_service(&self.profile);
+            prefs.notify = notify.unwrap_or(prefs.notify);
+            self.quiet = quiet.or_else(|| crate::store::quiet_hours(&kept)).unwrap_or(self.quiet);
+            let schedule = self.quiet;
+            let tz = crate::clock::zone_now();
+            let keeper = self.keeper.get_or_insert_with(|| Keeper::beside(&kept)).clone();
+            // Off is off, for followed conversations and quiet hours' summary too.
+            let off = prefs.notify == Notify::Off;
+            let mut hold = if running { inbox_core::QuietHold::default() } else { keeper.read() };
+            if !running && quiet::tidy(&schedule, &mut hold, None, off, wall_now_ms(), &tz) {
+                hold = keeper.with(|hold| {
+                    if !self.app_runs() {
+                        let _changed = quiet::tidy(&schedule, hold, None, off, wall_now_ms(), &tz);
+                    }
+                    hold.clone()
+                });
+            }
+            if !running && (self.app_ran || self.place.last.is_none()) {
+                self.place.take_over(&schedule, &hold);
+            }
+            self.app_ran = running;
+            self.quiet_until = if running { None } else { schedule.current_window_end(wall_now_ms(), &tz) };
+            // Quiet hours are over and what they held is still to be said.
+            let over = hold.should_flush(&schedule, wall_now_ms(), &tz);
             let metrics = std::env::var_os("INBOX_METRICS").is_some();
             // The feed is asked first: the page is only needed for what it brings, and to take
             // back. Before the feed is known, one item is enough to learn where it goes on from.
-            let feed = match self.last {
+            let place = self.place;
+            let feed = match place.last {
                 Some(after) => Command::NewMail { after, limit: FEED, for_notification: true },
                 None => Command::NewMail { after: 0, limit: 1, for_notification: false },
             };
@@ -159,12 +209,12 @@ mod mac {
                 Some(Answer::Arrivals(a)) => Some((a.items, a.last)),
                 _ => None,
             };
-            let primed = self.last.is_some();
+            let primed = place.last.is_some();
             let fresh = feed.as_ref().is_some_and(|(arrivals, _)| primed && !arrivals.is_empty());
             // The newest page of All Inboxes, as the app asks it: each conversation's bundle,
             // unread state, and sign-in facts, for which mail notifies and what's been read since.
             // A look with nothing posted and nothing new asks only the feed.
-            let page = if !self.posted.is_empty() || fresh {
+            let page = if !self.posted.is_empty() || fresh || over {
                 let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, passive: true, ..ViewQuery::new(PresetId::Column) };
                 match ask(client, woken, Command::View(query), &mut self.changed) {
                     Some(Answer::View(view)) => {
@@ -175,11 +225,19 @@ mod mac {
                                 page.insert(t.key.clone(), PageRow::from_summary(t));
                             }
                         }
+                        let keys = quiet::asked_for(over.then_some(&hold), self.posted.keys());
+                        if !keys.is_empty() {
+                            match ask(client, woken, Command::Summaries { scope: "@inboxes".into(), keys }, &mut self.changed) {
+                                Some(Answer::Summaries(rows)) => page.extend(rows.iter().map(|t| (t.key.clone(), PageRow::from_summary(t)))),
+                                // As with no page.
+                                _ => return false,
+                            }
+                        }
                         Some((page, now_ms))
                     }
                     // With no page there is nothing to go by: nothing is taken back or posted,
                     // and the feed's place stands, so the next look asks for the same arrivals.
-                    _ => return,
+                    _ => return false,
                 }
             } else {
                 None
@@ -200,32 +258,37 @@ mod mac {
                     }
                 }
             }
-            let Some((arrivals, last)) = feed else { return };
-            if !primed {
-                self.last = Some(last);
-                if metrics {
-                    eprintln!("inbox: away: watching new mail from arrival {last} (permission {permission:?})");
-                }
-                return;
+            let Some((arrivals, last)) = feed else { return false };
+            if !primed && metrics {
+                eprintln!("inbox: away: watching new mail from arrival {last} (permission {permission:?})");
             }
-            if arrivals.is_empty() {
-                self.last = Some(last);
+            let (fed, _) = self.place.fed(arrivals, last);
+            // Nothing new, nothing to say, and nothing for quiet hours to keep: as they begin they
+            // keep how far they've got, and turned off they keep nothing.
+            let unkept = if schedule.enabled { self.quiet_until.is_some() && hold.after.is_none() } else { hold != inbox_core::QuietHold::default() };
+            if fed.arrivals.is_empty() && !over && !unkept {
                 if let Some((page, _)) = page {
                     self.seen = page;
                 }
-                return;
+                return true;
             }
-            // The page is read for every look that has arrivals: without it nothing is decided,
-            // and the feed's place stands so the next look asks the same arrivals again.
-            let Some((page, now_ms)) = page else { return };
-            self.last = Some(last);
+            // The page is read for every look that has arrivals or something to sum up: without it
+            // nothing is decided, and the place stands so the next look asks the same again.
+            let (page, now_ms) = match page {
+                Some(page) => page,
+                None if fed.arrivals.is_empty() && !over => (std::mem::take(&mut self.seen), wall_now_ms()),
+                None => {
+                    self.place = place;
+                    return false;
+                }
+            };
             // While the app runs it notifies; the service only learns where the feed is and takes
             // back what's been read. Nor does it post with notifications off, unasked for, or not
             // allowed: the app's own asking is the only question the system gets. `logged` is the
             // test log's word for it, `why` the one INBOX_METRICS prints.
             let (why, logged) = if running {
                 ("the app runs", "app running")
-            } else if prefs.notify == Notify::Off && !arrivals.iter().any(|a| a.watched) {
+            } else if off {
                 ("notifications off", "off")
             } else if !prefs.asked {
                 ("notifications not asked for yet", "not asked")
@@ -234,13 +297,16 @@ mod mac {
             } else {
                 ("", "")
             };
-            if !why.is_empty() {
+            if !why.is_empty() && !fed.arrivals.is_empty() {
                 self.log.write(serde_json::json!({ "op": "skip", "why": logged }));
                 if metrics {
-                    eprintln!("inbox: away: {} new arrivals: {why}", arrivals.len());
+                    eprintln!("inbox: away: {} new arrivals: {why}", fed.arrivals.len());
                 }
+            }
+            // Quiet hours go on holding with nothing allowed to post, as in the app.
+            if running || (!why.is_empty() && !schedule.enabled) {
                 self.seen = page;
-                return;
+                return true;
             }
             // Whose mail it is, and which account it came to: the accounts the engine has.
             let accounts = match ask(client, woken, Command::Directory, &mut self.changed) {
@@ -251,18 +317,54 @@ mod mac {
                 if metrics {
                     eprintln!("inbox: away: the accounts could not be read: nothing posted");
                 }
+                // Asked again from the same place: quiet hours would have held some of it.
+                if schedule.enabled {
+                    self.place = place;
+                    return false;
+                }
                 self.seen = page;
-                return;
+                return true;
             };
-            // One per conversation, its newest arrival; the page's bundle where it has the
-            // conversation (the seen page for one that dropped off since).
-            let mut newest: HashMap<Key, Arrival> = HashMap::new();
-            for a in arrivals {
-                if newest.get(&a.key).is_none_or(|b| a.arrived_ms >= b.arrived_ms) {
-                    newest.insert(a.key.clone(), a);
+            let notify = prefs.notify;
+            // The page's bundle where it has the conversation (the seen page for one that dropped
+            // off since).
+            let seen = &self.seen;
+            let kind = |key: &Key, a: &Arrival| {
+                let own = accounts.iter().find(|acc| acc.info.id == key.account).is_some_and(|acc| acc.info.kind != "synthetic");
+                if !own || !page.get(key).is_none_or(|r| r.unread) {
+                    return Kind::Nothing;
+                }
+                let row = page.get(key).or_else(|| seen.get(key));
+                let signin = extract_signin_notice(a, row, now_ms).is_some();
+                match (should_notify_arrival(notify, row.map_or("", |r| r.category.as_str()), a.watched, signin), signin) {
+                    (false, _) => Kind::Nothing,
+                    (true, true) => Kind::SignIn,
+                    (true, false) => Kind::Mail,
+                }
+            };
+            // With quiet hours off and nothing held, no file is touched.
+            let keeper = if schedule.enabled || hold != inbox_core::QuietHold::default() { keeper } else { Keeper::default() };
+            let sorted = keeper.with(|hold| {
+                // Opened since this look began: the app goes on from where the last look got to.
+                (!schedule.enabled || !self.app_runs()).then(|| quiet::sort(&schedule, hold, now_ms, &tz, Some(&page), Some(fed), kind))
+            });
+            let Some(sorted) = sorted else {
+                self.log.write(serde_json::json!({ "op": "skip", "why": "app running" }));
+                self.app_ran = true;
+                self.seen = page;
+                return true;
+            };
+            for (key, _) in &sorted.held {
+                self.log.write(serde_json::json!({ "op": "hold", "id": format!("inbox:{}:{}", key.account, key.id) }));
+                if metrics {
+                    eprintln!("inbox: away: quiet hours held {}:{}", key.account, key.id);
                 }
             }
-            let notify = prefs.notify;
+            if !why.is_empty() {
+                self.seen = page;
+                return true;
+            }
+            let newest = sorted.post;
             let mut posts = Vec::new();
             for (key, a) in newest {
                 let own = accounts.iter().find(|acc| acc.info.id == key.account).is_some_and(|acc| acc.info.kind != "synthetic");
@@ -299,6 +401,9 @@ mod mac {
             if more > 0 {
                 let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
                 out.push((None, SUMMARY.to_owned(), "Aplos Mail".to_owned(), words, None));
+            }
+            if let Some(summary) = sorted.ended.flatten() {
+                out.push((None, QUIET_SUMMARY.to_owned(), summary.title, summary.body, None));
             }
             for (key, id, title, body, signin) in out {
                 let posted = if self.log.on() {
@@ -341,6 +446,7 @@ mod mac {
                 }
             }
             self.seen = page;
+            true
         }
     }
 

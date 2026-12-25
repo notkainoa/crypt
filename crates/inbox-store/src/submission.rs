@@ -9,6 +9,8 @@ pub struct Payload {
     pub envelope: Vec<String>,
     pub from: String,
     pub name: String,
+    /// When the provider took it, once it has.
+    pub sent_ms: Option<i64>,
 }
 /// Stored in the existing integer append_copy column: old false means unobserved,
 /// old true means this client files a copy.
@@ -282,6 +284,29 @@ impl Store {
             .optional()?
             .ok_or(Error::Invalid("account address required"))
     }
+    /// The message a reply or forward of `entry` is about: `entry`, or when that is the person's own
+    /// unsent draft (it stands in the conversation once the server has it), the newest real message
+    /// beside it. None when there is none: what they haven't sent never goes out as somebody's mail.
+    pub fn answerable(&self, a: &str, entry: &str) -> Result<Option<String>> {
+        let is_draft = crate::projection::draft("e");
+        let draft: bool = self.db.query_row(&format!("SELECT {is_draft} FROM entries e WHERE e.a=?1 AND e.id=?2"), params![a, entry], |r| r.get(0)).optional()?.unwrap_or(false);
+        if !draft {
+            return Ok(Some(entry.to_owned()));
+        }
+        Ok(self
+            .db
+            .query_row(
+                &format!("SELECT e.id FROM entries e WHERE e.a=?1 AND e.conversation=(SELECT conversation FROM entries WHERE a=?1 AND id=?2) AND NOT {is_draft} ORDER BY e.date_ms DESC,e.id DESC LIMIT 1"),
+                params![a, entry],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    /// Whether what a reply or forward needs of a message's header is here. A message can come without a
+    /// Message-ID of its own; it's answered all the same, only not threaded.
+    pub fn knows_headers(&self, a: &str, e: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM compose_headers WHERE a=?1 AND entry=?2)", params![a, e], |r| r.get(0))?)
+    }
     pub fn has_compose_headers(&self, a: &str, e: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM compose_headers WHERE a=?1 AND entry=?2 AND mid!='')",
@@ -309,8 +334,30 @@ impl Store {
             to: addr("to")?,
             cc: addr("cc")?,
             subject,
-            text: text.ok_or(Error::Invalid("hydrate original first"))?,
+            text: {
+                let mut text: String = match text {
+                    Some(t) => t,
+                    // Nothing but files (a scanner's): it has no text to fetch.
+                    None if self.only_files(a, entry)? => String::new(),
+                    None => return Err(Error::Invalid("hydrate original first")),
+                };
+                // A text kept only in part (over 8 MB) is never passed on as all of it.
+                if self.has_table("part_cut")? && self.text_cut(a, entry)?.is_some() {
+                    text.push_str("\n\n");
+                    text.push_str(inbox_mail::TOO_LONG);
+                }
+                text
+            },
         }))
+    }
+    /// Whether a message's parts are known and none of them is text to read. (Gmail's placeholder, a
+    /// message/rfc822 without a name, stands for parts not known yet.)
+    fn only_files(&self, a: &str, entry: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT count(*)>0 AND sum(filename IS NULL AND mime IN ('text/plain','text/html','message/rfc822'))=0 FROM parts WHERE a=?1 AND entry=?2",
+            params![a, entry],
+            |r| Ok(r.get::<_, Option<bool>>(0)?.unwrap_or(false)),
+        )?)
     }
     pub fn remember_headers(&self, a: &str, e: &str, h: &inbox_source::MailHeaders) -> Result<()> {
         headers(&self.db, a, e, h)
@@ -352,6 +399,10 @@ impl Store {
                 && !looks.contains(&l)
             {
                 looks.push(l);
+            }
+            // The one saved from here, which may not have been seen there yet.
+            if let Some((at, mid)) = tx.query_row("SELECT saved_ms,mid FROM draft_remote WHERE id=?1 AND saved_ms IS NOT NULL", [&d.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).optional()? {
+                looks.push((d.fields.subject.clone(), d.fields.to.iter().filter_map(|t| inbox_mail::email_of(t)).collect(), at, mid));
             }
             if !looks.is_empty() {
                 tx.execute("UPDATE submission SET copies=?2 WHERE id=?1", params![id, json(&looks)?])?;
@@ -398,10 +449,10 @@ impl Store {
     }
     pub fn payload(&self, id: i64) -> Result<Payload> {
         let status = self.outgoing(id)?;
-        let (d, raw, e, from, name) = self.db.query_row(
-            "SELECT draft,raw,envelope,sender,name FROM submission WHERE id=?1",
+        let (d, raw, e, from, name, sent_ms) = self.db.query_row(
+            "SELECT draft,raw,envelope,sender,name,(SELECT date_ms FROM entries e WHERE (e.a,e.id)=(s.a,s.local_entry)) FROM submission s WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?;
         Ok(Payload {
             status,
@@ -410,6 +461,7 @@ impl Store {
             envelope: parse(e)?,
             from,
             name,
+            sent_ms,
         })
     }
     /// Keep the result of a real send, scoped to the current SMTP configuration.
@@ -772,16 +824,29 @@ impl Store {
     /// reason (and the sent message's entry); the draft isn't put back (it was sent: its local
     /// copy goes, as a draft found sent elsewhere does); its copy on the account is marked sent.
     /// Round 12: a sent message resembles it (no Message-ID to prove it): refused for the
-    /// person to decide, the copies' cleanup kept for a send anyway.
+    /// person to decide, the copies' cleanup kept for a send anyway. Also once a first look found
+    /// nothing ("unconfirmed"): Sent can lag behind the send.
     pub fn refuse_maybe_sent(&mut self, id: i64, entry: Option<&str>) -> Result<()> {
         let reason = inbox_source::SendFailure::MaybeSentElsewhere { entry: entry.map(str::to_owned) };
         let tx = self.db.transaction()?;
-        if tx.execute("UPDATE submission SET state='rejected',failure=?2 WHERE id=?1 AND state IN ('held','submitting','uncertain')", params![id, json(&reason)?])? != 1 {
+        if tx.execute("UPDATE submission SET state='rejected',failure=?2 WHERE id=?1 AND state IN ('held','submitting','uncertain','unconfirmed')", params![id, json(&reason)?])? != 1 {
             return Err(Error::Invalid("stale submission"));
         }
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
+    }
+    /// How a Gmail message whose outcome is unknown looks in Sent, for when its Message-ID can't be
+    /// found there: Gmail can file it under an ID of its own. None when nothing can be told by it:
+    /// no one in To (every message sent to Bcc alone would match), a send check's own message, or
+    /// one the person already chose to send anyway. Five minutes early, for a clock that is fast:
+    /// one question too many is better than a second copy.
+    pub fn unclear_look(&self, id: i64) -> Result<Option<inbox_source::SentLook>> {
+        let row: Option<(String, i64)> = self.db.query_row("SELECT s.draft,s.due FROM submission s JOIN accounts a ON a.id=s.a WHERE s.id=?1 AND s.state IN ('uncertain','unconfirmed') AND s.check_to IS NULL AND NOT s.anyway AND a.kind='google'", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((draft, due)) = row else { return Ok(None) };
+        let d: Draft = parse(draft)?;
+        let to: Vec<String> = d.fields.to.iter().filter_map(|t| inbox_mail::email_of(t)).collect();
+        Ok((!to.is_empty()).then_some(inbox_source::SentLook { subject: d.fields.subject, to, after_ms: due - 300_000 }))
     }
     /// Round 12: the person sends it anyway: held again, due now, its resemblance check off (its
     /// exact checks stay: a copy still a draft, a sent message with its Message-ID).
@@ -794,11 +859,19 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn refuse_sent_elsewhere(&mut self, id: i64, entry: Option<&str>) -> Result<()> {
-        let tx = self.db.transaction()?;
-        let data: String = tx.query_row("SELECT draft FROM submission WHERE id=?1 AND state IN ('held','submitting','uncertain')", [id], |r| r.get(0))?;
+    /// Answers the draft that keeps what was written here and never sent, if anything was. `whole`: the
+    /// message was read, and says just the same.
+    pub fn refuse_sent_elsewhere(&mut self, id: i64, entry: Option<&str>, whole: bool) -> Result<Option<String>> {
+        let data: String = self.db.query_row("SELECT draft FROM submission WHERE id=?1 AND state IN ('held','submitting','uncertain')", [id], |r| r.get(0))?;
         let d: Draft = parse(data)?;
-        let reason = inbox_source::SendFailure::SentElsewhere { entry: entry.map(str::to_owned) };
+        let kept = if whole { None } else { self.own_words(&d, entry)? };
+        let old = self.sent_draft(&d.id, entry)?;
+        let tx = self.db.transaction()?;
+        if let Some(k) = &kept {
+            put_kept(&tx, k)?;
+        }
+        let kept = kept.map(|k| k.id);
+        let reason = inbox_source::SendFailure::SentElsewhere { entry: entry.map(str::to_owned), kept: kept.clone() };
         tx.execute("UPDATE submission SET state='rejected',failure=?2 WHERE id=?1", params![id, json(&reason)?])?;
         tx.execute("DELETE FROM draft_cleanup WHERE after_op=?1", [id])?;
         tx.execute("DELETE FROM compose_draft WHERE id=?1", [&d.id])?;
@@ -806,12 +879,15 @@ impl Store {
         tx.execute("UPDATE draft_remote SET state='sent' WHERE id=?1", [&d.id])?;
         Self::publish(&tx, true)?;
         tx.commit()?;
-        Ok(())
+        if let Some((a, old)) = old {
+            self.ingest_target(&a, vec![inbox_source::Change::RemoveEntry(old)])?;
+        }
+        Ok(kept)
     }
     /// A submission's copies on the account as this app last knew them (the drafts it continues:
     /// its own saved copy, a provider draft begun elsewhere) and the Message-IDs they carried:
     /// what is checked before it is sent (round 11).
-    pub fn submission_copies(&self, id: i64) -> Result<(Vec<String>, Vec<String>, Vec<inbox_source::SentLook>)> {
+    pub fn submission_copies(&self, id: i64) -> Result<Copies> {
         let entries: Vec<String> = self.db.prepare("SELECT entry FROM draft_cleanup WHERE after_op=?1")?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         let (draft, kept, anyway): (Option<String>, Option<String>, bool) = self.db.query_row("SELECT draft,copies,anyway FROM submission WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?.unwrap_or((None, None, false));
         let mut looks: Vec<CopyLook> = kept.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
@@ -819,19 +895,23 @@ impl Store {
             looks = copy_looks(&self.db, id)?;
         }
         let mids_of_looks: Vec<String> = looks.iter().filter_map(|l| l.3.clone()).collect();
-        // Round 12: resemblance only for copies with no Message-ID (every copy this engine saves
-        // has one), and never after the person chose to send anyway.
-        looks.retain(|l| l.3.as_deref().is_none_or(|m| m.trim().is_empty()) && !anyway);
+        // Round 12: never by resemblance after the person chose to send anyway. (A copy's Message-ID
+        // doesn't rule it out: many programs send a draft under a new one.)
+        looks.retain(|l| !anyway && !l.0.trim().is_empty() && !l.1.is_empty());
         let mut mids: Vec<String> = mids_of_looks;
-        if let Some(d) = draft.and_then(|v| parse::<Draft>(v).ok())
-            && let Some(m) = self.db.query_row("SELECT mid FROM draft_remote WHERE id=?1", [&d.id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten()
+        let mut other = false;
+        let draft = draft.and_then(|v| parse::<Draft>(v).ok());
+        let went = draft.as_ref().and_then(|d| d.went.clone());
+        if let Some(d) = draft
+            && let Some((mid, seen)) = self.db.query_row("SELECT mid,other IS NOT NULL FROM draft_remote WHERE id=?1", [&d.id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?))).optional()?
         {
-            mids.push(m);
+            mids.extend(mid);
+            other = seen;
         }
         mids.retain(|m| !m.trim().is_empty());
         mids.sort();
         mids.dedup();
-        Ok((entries, mids, looks.into_iter().map(|l| inbox_source::SentLook { subject: l.0, to: l.1, after_ms: l.2 }).collect()))
+        Ok(Copies { entries, mids, looks: looks.into_iter().map(|l| inbox_source::SentLook { subject: l.0, to: l.1, after_ms: l.2 }).collect(), anyway, other, went })
     }
     /// The thread a draft may name when saved or sent (round 11): its own only when the
     /// conversation holds a message that isn't a draft (a reply). A draft begun elsewhere as a
@@ -855,7 +935,8 @@ impl Store {
         let relayed = tx
             .prepare("SELECT 1 FROM relay_origin r JOIN submission s ON s.mid=r.mid AND s.a=r.a WHERE s.id=?1")?
             .exists([id])?;
-        if !relayed {
+        // Nor an invitation's answer, whose choices are offered again where it was given.
+        if !relayed && !d.is_invitation_answer() {
             tx.execute(
                 "INSERT OR IGNORE INTO compose_draft VALUES(?1,?2,?3,?4)",
                 params![d.id, d.account, d.revision, data],
@@ -865,6 +946,7 @@ impl Store {
             "UPDATE submission SET state='rejected',failure=?2 WHERE id=?1",
             params![id, json(reason)?],
         )?;
+        crate::identity::forget_answer(&tx, id)?;
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
@@ -922,6 +1004,17 @@ pub fn mailbox_display(v: &str) -> String {
     }
     v.trim_matches('"').to_string()
 }
+const VISIBLE: &str = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
+/// Provider drafts, from the Drafts folders instead of every message (CROSS JOIN keeps the order).
+/// DISTINCT: one in two Drafts folders is one row. Equal dates by account and ID, so a limit always
+/// keeps the same ones.
+pub(crate) fn server_drafts_sql() -> String {
+    format!("SELECT DISTINCT e.a,e.id,e.conversation,c.title,e.preview,e.date_ms FROM collections b CROSS JOIN memberships m ON (m.box,m.a)=(b.id,b.a)
+            CROSS JOIN entries e ON (e.a,e.id)=(m.a,m.entry) JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
+            WHERE b.role='drafts' AND (?1 IS NULL OR b.a=?1) AND b.a IN({VISIBLE})
+            AND NOT EXISTS(SELECT 1 FROM draft_continues k WHERE k.a=e.a AND k.entry=e.id)
+            ORDER BY e.date_ms DESC,e.a,e.id LIMIT ?2")
+}
 impl Store {
     /// Drafts kept here that no mailbox's own count has: one saved on its server is counted there.
     pub fn local_draft_counts(&self) -> Result<std::collections::HashMap<String, usize>> {
@@ -938,11 +1031,10 @@ impl Store {
     /// Local drafts and provider drafts, newest first, for one account or every visible one.
     pub fn draft_rows(&self, account: Option<&str>, limit: usize) -> Result<Vec<DraftRow>> {
         let mut out = vec![];
-        let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
         if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='compose_draft')", [], |r| r.get::<_, bool>(0))? {
             let saved = self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='draft_saved')", [], |r| r.get::<_, bool>(0))?;
             let sql = format!(
-                "SELECT d.data,{} FROM compose_draft d WHERE (?1 IS NULL OR d.a=?1) AND d.a IN({visible})",
+                "SELECT d.data,{} FROM compose_draft d WHERE (?1 IS NULL OR d.a=?1) AND d.a IN({VISIBLE})",
                 if saved { "coalesce((SELECT saved_ms FROM draft_saved s WHERE s.id=d.id),0)" } else { "0" }
             );
             for row in self.db.prepare(&sql)?.query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
@@ -952,6 +1044,7 @@ impl Store {
                 let on_server = self.db.query_row("SELECT EXISTS(SELECT 1 FROM draft_remote WHERE id=?1 AND state='saved' AND saved_rev=?2)", params![d.id, d.revision], |r| r.get::<_, bool>(0)).unwrap_or(false);
                 out.push(DraftRow {
                     on_server,
+                    went: d.went.is_some(),
                     account: d.account.clone(),
                     preview: crate::text::preview(d.authored_body(), 200),
                     id: d.id,
@@ -964,10 +1057,7 @@ impl Store {
                 });
             }
         }
-        let sql = format!("SELECT e.a,e.id,e.conversation,c.title,e.preview,e.date_ms FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-            WHERE (?1 IS NULL OR e.a=?1) AND e.a IN({visible}) AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts')
-            AND NOT EXISTS(SELECT 1 FROM draft_continues k WHERE k.a=e.a AND k.entry=e.id)
-            ORDER BY e.date_ms DESC LIMIT ?2");
+        let sql = server_drafts_sql();
         let rows = self
             .db
             .prepare(&sql)?
@@ -981,7 +1071,7 @@ impl Store {
                 .prepare("SELECT name,endpoint FROM recipients WHERE a=?1 AND entry=?2 ORDER BY role DESC,ordinal LIMIT 32")?
                 .query_map([&a, &id], |r| Ok(crate::text::best_name(&r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.as_deref())))?
                 .collect::<rusqlite::Result<_>>()?;
-            out.push(DraftRow { on_server: false, account: a, id, local: false, revision: 0, conversation: Some(conversation), to, subject, preview: crate::text::preview(&preview, 200), date });
+            out.push(DraftRow { on_server: false, went: false, account: a, id, local: false, revision: 0, conversation: Some(conversation), to, subject, preview: crate::text::preview(&preview, 200), date });
         }
         out.sort_by(|x, y| y.date.cmp(&x.date).then_with(|| x.id.cmp(&y.id)));
         out.truncate(limit);
@@ -989,16 +1079,37 @@ impl Store {
     }
 }
 
+/// How many messages have no header evidence, from the kept tally, without the copies of sent mail
+/// that REPAIR_ALL leaves out: those a send here names. (Another device's come without their send, and
+/// are looked up like any message.) They are counted among the messages, not the sends: a send can
+/// still name a copy that has gone, and each of those would hide one message. A copy's name ends in
+/// its send's number, which finds the send.
+const REPAIR_LEFT: &str = "SELECT coalesce((SELECT entries-signals FROM entry_tally WHERE a=?1),0)
+    -(SELECT count(*) FROM entries e WHERE e.a=?1 AND e.id>=?1||':out:' AND e.id<?1||':out;'
+      AND NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
+      AND EXISTS(SELECT 1 FROM submission u WHERE u.id=CAST(substr(e.id,length(?1)+6) AS INTEGER) AND u.a=e.a AND u.local_entry=e.id))";
+const REPAIR_ALL: &str = "SELECT e.id FROM entries e WHERE e.a=?1 AND (NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
+                  OR EXISTS(SELECT 1 FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id) AND h.bcc IS NULL)
+                     AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts'))
+                AND NOT EXISTS(SELECT 1 FROM submission u WHERE u.a=e.a AND u.local_entry=e.id) ORDER BY e.date_ms DESC,e.id LIMIT ?2";
+/// REPAIR_ALL when every message has its evidence: only drafts read before Bcc was kept are left.
+/// CROSS JOIN keeps the order, from the Drafts folders on.
+const REPAIR_DRAFTS: &str = "SELECT DISTINCT e.id FROM collections b CROSS JOIN memberships m ON (m.box,m.a)=(b.id,b.a)
+    CROSS JOIN compose_headers h ON (h.a,h.entry)=(m.a,m.entry) CROSS JOIN entries e ON (e.a,e.id)=(m.a,m.entry)
+    WHERE b.a=?1 AND b.role='drafts' AND h.bcc IS NULL
+      AND NOT EXISTS(SELECT 1 FROM submission u WHERE u.a=e.a AND u.local_entry=e.id) ORDER BY e.date_ms DESC,e.id LIMIT ?2";
 impl Store {
     /// Already-synced provider messages with no header evidence yet (synced before signals
     /// were read), newest first. Local copies of sent mail are left out.
     pub fn repair_targets(&self, a: &str, limit: usize) -> Result<Vec<String>> {
+        // Asked after every sync round: messages are gone through only while one lacks evidence.
+        let left: i64 = self
+            .db
+            .prepare_cached(REPAIR_LEFT)?
+            .query_row([a], |r| r.get(0))?;
         Ok(self
             .db
-            .prepare("SELECT e.id FROM entries e WHERE e.a=?1 AND (NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
-                  OR EXISTS(SELECT 1 FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id) AND h.bcc IS NULL)
-                     AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts'))
-                AND NOT EXISTS(SELECT 1 FROM submission u WHERE u.a=e.a AND u.local_entry=e.id) ORDER BY e.date_ms DESC,e.id LIMIT ?2")?
+            .prepare_cached(if left > 0 { REPAIR_ALL } else { REPAIR_DRAFTS })?
             .query_map(params![a, limit as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -1030,6 +1141,23 @@ impl Store {
     }
 }
 
+/// The words of a draft that was sent from elsewhere, kept as a draft of their own.
+pub(crate) fn put_kept(tx: &rusqlite::Transaction<'_>, d: &Draft) -> Result<()> {
+    tx.execute("INSERT INTO compose_draft VALUES(?1,?2,?3,?4)", params![d.id, d.account, d.revision, json(d)?])?;
+    Ok(())
+}
+/// A message's copies on the account, by which it is found out whether it was sent from elsewhere.
+pub struct Copies {
+    pub entries: Vec<String>,
+    pub mids: Vec<String>,
+    pub looks: Vec<inbox_source::SentLook>,
+    /// The person was asked, and wants it sent.
+    pub anyway: bool,
+    /// There is, or was, another version of the draft than the one saved from here.
+    pub other: bool,
+    /// The draft says that it may have gone from elsewhere (`Draft::went`).
+    pub went: Option<String>,
+}
 /// A copy's subject, To (lowercased), date and Message-ID (round 11).
 pub(crate) type CopyLook = (String, Vec<String>, i64, Option<String>);
 /// One message's look, from what the store has of it.
@@ -1119,5 +1247,545 @@ impl Store {
             .filter(|r| check_token(&r.4).is_some())
             .map(|(id, a, mid, remote_entry, subject)| CheckSent { id, a, mid, remote_entry, subject })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_source as s;
+    use rusqlite::{Connection, StatementStatus::VmStep};
+
+    /// The repair search as it was, which went through every message each time.
+    const BEFORE: &str = "SELECT e.id FROM entries e WHERE e.a=?1 AND (NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id))
+                  OR EXISTS(SELECT 1 FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id) AND h.bcc IS NULL)
+                     AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts'))
+                AND NOT EXISTS(SELECT 1 FROM submission u WHERE u.a=e.a AND u.local_entry=e.id) ORDER BY e.date_ms DESC,e.id LIMIT ?2";
+
+    struct Profile(std::path::PathBuf);
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn store(name: &str) -> Result<(Profile, Store)> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = Profile(std::env::temp_dir().join(format!(
+            "inbox-repair-{name}-{}-{stamp}",
+            std::process::id()
+        )));
+        let store = Store::create(&dir.0, None, true)?;
+        store.init_credentials()?;
+        store.init_google()?;
+        store.init_outbox()?;
+        store.init_submissions()?;
+        store.init_attachments()?;
+        store.init_search()?;
+        Ok((dir, store))
+    }
+    /// An account with an inbox, a Sent folder and two Drafts folders.
+    fn account(db: &Connection, a: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO accounts VALUES(?1,?1,'imap',?1,?1,0,'labels',0)",
+            [a],
+        )?;
+        for (id, role) in [
+            ("i", "inbox"),
+            ("s", "sent"),
+            ("d", "drafts"),
+            ("d2", "drafts"),
+        ] {
+            db.execute(
+                "INSERT INTO collections VALUES(?1,?1||':'||?2,?2,?3)",
+                params![a, id, role],
+            )?;
+        }
+        Ok(())
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Bcc {
+        /// Its headers were never kept.
+        NoHeaders,
+        /// Kept before Bcc was.
+        Unread,
+        Read,
+    }
+    fn message(
+        db: &Connection,
+        a: &str,
+        id: &str,
+        date: i64,
+        boxes: &[&str],
+        evidence: bool,
+        bcc: Bcc,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO conversations VALUES(?1,?2,'t',?3,'People',0)",
+            params![a, id, date],
+        )?;
+        db.execute("INSERT INTO entries(a,id,conversation,author,date_ms,preview,unread,starred) VALUES(?1,?2,?2,'x',?3,'',0,0)", params![a, id, date])?;
+        if evidence {
+            db.execute("INSERT INTO mail_signals VALUES(?1,?2,1)", [a, id])?;
+        }
+        if bcc != Bcc::NoHeaders {
+            db.execute("INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,bcc) VALUES(?1,?2,'','[]','[]','',?3)", params![a, id, (bcc == Bcc::Read).then_some("[]")])?;
+        }
+        for b in boxes {
+            db.execute(
+                "INSERT INTO memberships VALUES(?1,?2,?1||':'||?3)",
+                [a, id, b],
+            )?;
+        }
+        Ok(())
+    }
+    /// An accepted send, 20 KB of it, and the copy of it kept here (or gone, the send still naming it).
+    fn sent(
+        db: &Connection,
+        a: &str,
+        date: i64,
+        boxes: &[&str],
+        bcc: Bcc,
+        gone: bool,
+    ) -> Result<()> {
+        db.execute("INSERT INTO submission(a,state,due,mid,draft,raw,envelope,sender,name,reply) VALUES(?1,'accepted',?2,hex(randomblob(16)),'{}',zeroblob(20000),'[]','','',0)", params![a, date])?;
+        let n = db.last_insert_rowid();
+        let id = format!("{a}:out:{n}");
+        db.execute(
+            "UPDATE submission SET local_entry=?2 WHERE id=?1",
+            params![n, id],
+        )?;
+        if !gone {
+            message(db, a, &id, date, boxes, false, bcc)?;
+        }
+        Ok(())
+    }
+    fn before(store: &Store, a: &str, limit: usize) -> Result<(Vec<String>, i32)> {
+        let mut q = store.db.prepare(BEFORE)?;
+        let ids = q
+            .query_map(params![a, limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((ids, q.get_status(VmStep)))
+    }
+    /// repair_targets, and SQLite's own count of the steps its statements took.
+    fn counted(store: &Store, a: &str, limit: usize) -> Result<(Vec<String>, i32)> {
+        let all = [REPAIR_LEFT, REPAIR_ALL, REPAIR_DRAFTS];
+        for sql in all {
+            store.db.prepare_cached(sql)?.reset_status(VmStep);
+        }
+        let ids = store.repair_targets(a, limit)?;
+        let mut steps = 0;
+        for sql in all {
+            steps += store.db.prepare_cached(sql)?.get_status(VmStep);
+        }
+        assert!(steps > 0, "its statements are not the ones counted");
+        Ok((ids, steps))
+    }
+
+    /// A draft that went out from another device: its words are said to be in the sent message only if
+    /// every one of them is.
+    #[test]
+    fn words_went_only_if_the_sent_message_has_them_all() -> Result<()> {
+        let (_dir, mut st) = store("went-whole")?;
+        account(&st.db, "a")?;
+        message(&st.db, "a", "m1", 1, &["s"], true, Bcc::Read)?;
+        st.db.execute_batch("UPDATE compose_headers SET subject='Lease' WHERE entry='m1'; DELETE FROM recipients WHERE entry='m1'; DELETE FROM parts WHERE entry='m1';
+            INSERT INTO recipients(a,entry,role,ordinal,name,endpoint) VALUES('a','m1','to',0,'Kim','kim@example.com');
+            INSERT INTO parts(a,entry,id,mime,size,downloadable,readable) VALUES('a','m1','1','text/plain',7,1,'Signed, and more.');")?;
+        let mut d = inbox_mail::make_draft_at("a", &[], inbox_mail::Mode::New, None, 0).expect("a draft");
+        d.fields = Fields { to: vec!["Kim <kim@example.com>".into()], subject: "Lease".into(), body: "Signed, and more.".into(), ..Fields::default() };
+        st.save_new_draft(&d)?;
+        st.draft_save_begin(&d.id, "a", "copy@example.com", None)?;
+        assert!(st.went_whole(&d.id, &d)?.is_none(), "not sent yet");
+        st.draft_sent_elsewhere(&d.id, Some("m1"), None)?;
+        let went = |st: &Store, d: &Draft| st.went_whole(&d.id, d).map(|w| w.map(|(sent, files)| (sent, files.into_iter().map(|f| f.name).collect::<Vec<_>>())));
+        assert_eq!(went(&st, &d)?, Some(("m1".to_owned(), vec![])));
+        st.db.execute("INSERT INTO parts(a,entry,id,mime,filename,size,downloadable) VALUES('a','m1','2','application/pdf','lease.pdf',9,1)", [])?;
+        assert_eq!(went(&st, &d)?, Some(("m1".to_owned(), vec!["lease.pdf".to_owned()])), "and which files it has");
+        d.fields.body = "Signed, and more. And this, written later.".into();
+        assert!(st.went_whole(&d.id, &d)?.is_none());
+        // A reply carries what it quotes: that was sent too, and is no reason to doubt it.
+        st.db.execute("UPDATE parts SET readable='Yes.\n\nOn Monday, Kim wrote:\n> Is it signed?' WHERE entry='m1'", [])?;
+        let yes = |d: &mut Draft, body: &str| d.set_parts(Fields { to: vec!["Kim <kim@example.com>".into()], subject: "Lease".into(), body: body.into(), ..Fields::default() }, "On Monday, Kim wrote:\n> Is it signed?".into());
+        yes(&mut d, "Yes.");
+        assert_eq!(went(&st, &d)?.map(|w| w.0).as_deref(), Some("m1"));
+        yes(&mut d, "Yes. And no.");
+        assert!(st.went_whole(&d.id, &d)?.is_none());
+        Ok(())
+    }
+
+    /// Sent from elsewhere, and the message there was read and has all of it: no second draft, and whoever
+    /// still has those words is told that they went. Written on since it was compared, they stay.
+    #[test]
+    fn a_draft_that_went_whole_leaves_no_second_one() -> Result<()> {
+        for typed_since in [false, true] {
+            let (_dir, mut st) = store(if typed_since { "went-typed" } else { "went" })?;
+            account(&st.db, "a")?;
+            message(&st.db, "a", "m1", 1, &["s"], true, Bcc::Read)?;
+            let mut d = inbox_mail::make_draft_at("a", &[], inbox_mail::Mode::New, None, 0).expect("a draft");
+            d.set_parts(Fields { to: vec!["Kim <kim@example.com>".into()], subject: "Lease".into(), body: "Yes.".into(), ..Fields::default() }, "On Monday, Kim wrote:\n> Is it?".into());
+            st.save_new_draft(&d)?;
+            st.draft_save_begin(&d.id, "a", "copy@example.com", None)?;
+            let compared = d.revision;
+            if typed_since {
+                let mut f = d.fields.clone();
+                f.body = "Yes. And one more.".into();
+                st.save_draft(&d.id, d.revision, f, None)?;
+            }
+            // (Its text isn't here, as with every message just sent from elsewhere.)
+            let kept = st.draft_sent_elsewhere(&d.id, Some("m1"), Some(compared))?;
+            assert_eq!(kept.is_some(), typed_since);
+            assert_eq!(st.went_whole(&d.id, &d)?.is_some(), !typed_since, "as it was compared");
+            d.fields.body.push_str(" Not that.");
+            assert!(st.went_whole(&d.id, &d)?.is_none());
+        }
+        Ok(())
+    }
+
+    /// A scanner's mail is a file and no text: it's answered and forwarded as it is. One whose text isn't
+    /// here yet, or whose parts aren't known, still has to be fetched.
+    #[test]
+    fn a_mail_that_is_only_a_file_can_be_forwarded() -> Result<()> {
+        let (_dir, st) = store("only-file")?;
+        account(&st.db, "a")?;
+        let part = |entry: &str, id: &str, mime: &str, name: Option<&str>| {
+            st.db.execute("INSERT INTO parts(a,entry,id,mime,filename,size,downloadable) VALUES('a',?1,?2,?3,?4,9,1)", params![entry, id, mime, name])
+        };
+        for id in ["scan", "text", "named", "gmail", "none"] {
+            message(&st.db, "a", id, 1, &["i"], true, Bcc::Read)?;
+        }
+        part("scan", "1", "application/pdf", Some("scan.pdf"))?;
+        part("text", "1", "text/plain", None)?;
+        part("text", "2", "application/pdf", Some("scan.pdf"))?;
+        part("named", "1", "text/plain", Some("notes.txt"))?;
+        part("gmail", "1", "message/rfc822", None)?;
+        let text = |id: &str| st.origin("a", id).map(|o| o.map(|o| o.text));
+        assert_eq!(text("scan")?.as_deref(), Some(""));
+        assert_eq!(text("named")?.as_deref(), Some(""));
+        for id in ["text", "gmail", "none"] {
+            assert!(matches!(text(id), Err(Error::Invalid("hydrate original first"))), "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repair_search_finds_what_it_found_before() -> Result<()> {
+        use Bcc::{NoHeaders, Read, Unread};
+        let (_dir, store) = store("same")?;
+        let db = &store.db;
+        for a in ["empty", "whole", "one", "gone", "drafts", "lead", "whole:out"] {
+            account(db, a)?;
+        }
+        // Everything read. Its own copies never have evidence, wherever they are.
+        message(db, "whole", "whole:m1", 1, &["i"], true, Read)?;
+        message(db, "whole", "whole:m2", 2, &["d"], true, Read)?;
+        message(db, "whole", "whole:m3", 3, &["i"], true, Unread)?;
+        message(db, "whole", "whole:m4", 4, &["d"], true, NoHeaders)?;
+        sent(db, "whole", 5, &["s"], Read, false)?;
+        sent(db, "whole", 6, &["d"], Unread, false)?;
+        message(db, "one", "one:m1", 1, &["i"], true, Read)?;
+        message(db, "one", "one:m2", 2, &["i"], false, Read)?;
+        sent(db, "one", 3, &["s"], Read, false)?;
+        // Two sends name copies that have gone: neither may hide the message without evidence.
+        message(db, "gone", "gone:m1", 1, &["i"], false, NoHeaders)?;
+        message(db, "gone", "gone:m2", 2, &["i"], true, Read)?;
+        sent(db, "gone", 3, &["s"], Read, true)?;
+        sent(db, "gone", 4, &["s"], Read, true)?;
+        // In both Drafts folders: once. Same date: by ID.
+        message(db, "drafts", "drafts:m1", 1, &["d", "d2"], true, Unread)?;
+        message(db, "drafts", "drafts:m3", 2, &["d2"], true, Unread)?;
+        message(db, "drafts", "drafts:m2", 2, &["d", "i"], true, Unread)?;
+        message(db, "drafts", "drafts:m4", 3, &["d"], true, Read)?;
+        // Copies another device sent, without their sends: they are asked about, also where a send here
+        // has the same number and names no copy.
+        message(db, "lead", "lead:m1", 1, &["i"], true, Read)?;
+        message(db, "lead", "lead:out:9000", 5, &["s"], false, Read)?;
+        sent(db, "lead", 6, &["s"], Read, false)?;
+        db.execute("INSERT INTO submission(id,a,state,due,mid,draft,raw,envelope,sender,name,reply) VALUES(9001,'lead','held',1,'<x@x.test>','{}',x'00','[]','','',0)", [])?;
+        message(db, "lead", "lead:out:9001", 4, &["s"], false, Read)?;
+        // Its name begins as another account's copies do.
+        message(db, "whole:out", "whole:out:m1", 1, &["i"], false, Read)?;
+        for (a, want) in [
+            ("empty", vec![]),
+            ("nobody", vec![]),
+            ("whole", vec![]),
+            ("one", vec!["one:m2"]),
+            ("gone", vec!["gone:m1"]),
+            ("drafts", vec!["drafts:m2", "drafts:m3", "drafts:m1"]),
+            ("lead", vec!["lead:out:9000", "lead:out:9001"]),
+            ("whole:out", vec!["whole:out:m1"]),
+        ] {
+            assert_eq!(store.repair_targets(a, 12)?, want, "{a}");
+            assert_eq!(before(&store, a, 12)?.0, want, "{a}, as it was");
+        }
+        // The provider has neither: they are marked, and nothing is pending any more.
+        assert_eq!(store.repair_pending("lead")?, 2);
+        for copy in store.repair_targets("lead", 12)? {
+            store.signals_unavailable("lead", &copy)?;
+        }
+        assert_eq!(store.repair_targets("lead", 12)?, [""; 0]);
+        assert_eq!(store.repair_pending("lead")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_search_agrees_on_mixed_mailboxes() -> Result<()> {
+        let (_dir, store) = store("mixed")?;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut roll = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let accounts: Vec<String> = (0..300)
+            .map(|i| format!("a{i}{}", ["", ":out", "%"][i % 3]))
+            .collect();
+        store.db.execute_batch("BEGIN")?;
+        for a in &accounts {
+            account(&store.db, a)?;
+            // Two in three are read through, one in ten is empty.
+            let (whole, empty) = (roll(3) > 0, roll(10) == 0);
+            for m in 0..if empty { 0 } else { 1 + roll(25) } {
+                let boxes: Vec<&str> = ["i", "s", "d", "d2"]
+                    .into_iter()
+                    .filter(|_| roll(3) == 0)
+                    .collect();
+                let bcc = [Bcc::NoHeaders, Bcc::Unread, Bcc::Read, Bcc::Read][roll(4) as usize];
+                let evidence = whole || roll(3) > 0;
+                message(
+                    &store.db,
+                    a,
+                    &format!("{a}:m{m}"),
+                    roll(8) as i64,
+                    &boxes,
+                    evidence,
+                    bcc,
+                )?;
+            }
+            for _ in 0..roll(5) {
+                let bcc = if roll(4) == 0 { Bcc::Unread } else { Bcc::Read };
+                sent(
+                    &store.db,
+                    a,
+                    roll(8) as i64,
+                    &[["s", "d"][roll(2) as usize]],
+                    bcc,
+                    roll(4) == 0,
+                )?;
+                if roll(6) == 0 {
+                    // A copy that has evidence all the same.
+                    store.db.execute("INSERT INTO mail_signals SELECT a,id,1 FROM entries WHERE a=?1 AND id>=?1||':out:' AND id<?1||':out;' ORDER BY id DESC LIMIT 1 ON CONFLICT DO NOTHING", [a])?;
+                }
+            }
+            // One in eight has copies without their sends.
+            for n in 0..if roll(8) == 0 { 1 + roll(3) } else { 0 } {
+                message(&store.db, a, &format!("{a}:out:{}", 1_000_000 + n), roll(8) as i64, &["s"], roll(4) == 0, Bcc::Read)?;
+            }
+        }
+        store.db.execute_batch("COMMIT")?;
+        let (mut messages, mut drafts, mut nothing) = (0, 0, 0);
+        for a in &accounts {
+            for limit in [1, 12, 48] {
+                assert_eq!(
+                    store.repair_targets(a, limit)?,
+                    before(&store, a, limit)?.0,
+                    "{a}, at most {limit}"
+                );
+            }
+            let left: i64 = store.db.query_row(REPAIR_LEFT, [a], |r| r.get(0))?;
+            match store.repair_targets(a, 1)?.len() {
+                0 => nothing += 1,
+                _ if left > 0 => messages += 1,
+                _ => drafts += 1,
+            }
+        }
+        assert!(
+            messages > 30 && drafts > 30 && nothing > 30,
+            "each kind was asked about: {messages}, {drafts}, {nothing}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repair_search_uses_its_indexes() -> Result<()> {
+        let (_dir, store) = store("plan")?;
+        for (sql, uses) in [
+            (
+                REPAIR_LEFT,
+                &[
+                    "SEARCH entry_tally USING PRIMARY KEY (a=?)",
+                    "SEARCH e USING COVERING INDEX sqlite_autoindex_entries_1 (a=? AND id>? AND id<?)",
+                    "SEARCH u EXISTS USING INTEGER PRIMARY KEY (rowid=?)",
+                ][..],
+            ),
+            (
+                REPAIR_DRAFTS,
+                &[
+                    "SEARCH b USING INDEX by_role (a=? AND role=?)",
+                    "SEARCH m USING COVERING INDEX in_scope (box=? AND a=?)",
+                    "SEARCH h USING INDEX sqlite_autoindex_compose_headers_1 (a=? AND entry=?)",
+                    "SEARCH e USING INDEX sqlite_autoindex_entries_1 (a=? AND id=?)",
+                ][..],
+            ),
+        ] {
+            let mut q = store.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let n = q.parameter_count();
+            let plan = q
+                .query_map(
+                    rusqlite::params_from_iter(["a", "1"].into_iter().take(n)),
+                    |r| r.get::<_, String>(3),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for part in uses {
+                assert!(plan.iter().any(|p| p == part), "{part}: {plan:#?}");
+            }
+            assert!(
+                !plan
+                    .iter()
+                    .any(|p| p.starts_with("SCAN") && p != "SCAN CONSTANT ROW"),
+                "{plan:#?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Steps on a repaired mailbox of so many messages, with 20 drafts and 40 copies of sent
+    /// mail: as it was, and now.
+    fn repaired(messages: i64) -> Result<(i32, i32)> {
+        let (_dir, store) = store(&format!("steps-{messages}"))?;
+        let a = "me@x.test";
+        store.db.execute_batch("BEGIN")?;
+        account(&store.db, a)?;
+        for sql in [
+            "INSERT INTO conversations SELECT ?1,?1||':m'||i,'t',i,'People',0 FROM k",
+            "INSERT INTO entries(a,id,conversation,author,date_ms,preview,unread,starred) SELECT ?1,?1||':m'||i,?1||':m'||i,'x',i,'',0,0 FROM k",
+            "INSERT INTO mail_signals SELECT ?1,?1||':m'||i,1 FROM k",
+            "INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,bcc) SELECT ?1,?1||':m'||i,'','[]','[]','','[]' FROM k",
+            "INSERT INTO memberships SELECT ?1,?1||':m'||i,?1||':i' FROM k",
+        ] {
+            store.db.execute(&format!("WITH RECURSIVE k(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM k WHERE i<?2) {sql}"), params![a, messages])?;
+        }
+        for i in 0..20 {
+            message(
+                &store.db,
+                a,
+                &format!("{a}:d{i}"),
+                i,
+                &["d"],
+                true,
+                Bcc::Read,
+            )?;
+        }
+        for i in 0..40 {
+            sent(&store.db, a, i, &["s"], Bcc::Read, false)?;
+        }
+        store.db.execute_batch("COMMIT")?;
+        let clock = std::time::Instant::now();
+        let (old, old_steps) = before(&store, a, 12)?;
+        let old_time = clock.elapsed();
+        let clock = std::time::Instant::now();
+        let (new, new_steps) = counted(&store, a, 12)?;
+        println!(
+            "{messages} messages: {old_steps} steps in {old_time:?} before, {new_steps} in {:?} now",
+            clock.elapsed()
+        );
+        assert!(old.is_empty() && new.is_empty());
+        Ok((old_steps, new_steps))
+    }
+
+    #[test]
+    fn repair_search_costs_the_same_in_a_large_mailbox() -> Result<()> {
+        let (old_small, small) = repaired(1_000)?;
+        let (old_large, large) = repaired(4_000)?;
+        assert!(small < 2_000 && large < 2_000, "{small}, {large}");
+        assert!(
+            old_small > 10_000 && old_large > 3 * old_small,
+            "it grew with the mailbox: {old_small}, {old_large}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "a measurement: run with --ignored --nocapture"]
+    fn repair_search_at_100_000_messages() -> Result<()> {
+        assert!(repaired(100_000)?.1 < 2_000);
+        Ok(())
+    }
+
+    #[test]
+    fn first_repair_runs_to_its_end() -> Result<()> {
+        let (_dir, mut store) = store("first")?;
+        let a = "a";
+        account(&store.db, a)?;
+        // The drafts are the oldest: they are left when every message has its evidence.
+        for i in 0..5 {
+            message(
+                &store.db,
+                a,
+                &format!("a:d{i}"),
+                i,
+                &["d", "d2"],
+                true,
+                Bcc::Unread,
+            )?;
+        }
+        for i in 0..96 {
+            message(
+                &store.db,
+                a,
+                &format!("a:m{i}"),
+                100 + i,
+                &["i"],
+                false,
+                if i % 3 == 0 {
+                    Bcc::Unread
+                } else {
+                    Bcc::NoHeaders
+                },
+            )?;
+        }
+        for i in 0..3 {
+            sent(&store.db, a, 300 + i, &["s"], Bcc::Read, i == 0)?;
+        }
+        let mut batches = vec![];
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let ids = store.repair_targets(a, 12)?;
+            assert_eq!(ids, before(&store, a, 12)?.0);
+            if ids.is_empty() {
+                break;
+            }
+            batches.push(ids.len());
+            for id in ids {
+                assert!(seen.insert(id.clone()), "{id} was asked for twice");
+                // The provider no longer has this one.
+                if id == "a:m50" {
+                    store.signals_unavailable(a, &id)?;
+                    continue;
+                }
+                let headers = s::MailHeaders {
+                    unsubscribe: None,
+                    unsubscribe_post: false,
+                    bcc: vec![],
+                    delivery_addresses: Default::default(),
+                    mid: format!("<{id}@x.test>"),
+                    refs: vec![],
+                    reply_to: vec![],
+                    subject: String::new(),
+                    signals: s::Signals {
+                        known: true,
+                        ..Default::default()
+                    },
+                    authenticated: None,
+                };
+                store.ingest_target(a, vec![s::Change::MailHeaders { entry: id, headers }])?;
+            }
+        }
+        assert_eq!(batches, [12, 12, 12, 12, 12, 12, 12, 12, 5]);
+        assert_eq!(seen.len(), 101);
+        assert_eq!(store.repair_pending(a)?, 0);
+        Ok(())
     }
 }

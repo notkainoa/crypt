@@ -5,17 +5,17 @@
 // The welcome.
 
 pub const NAME: &str = "Aplos Mail";
-/// What Crypt is, in one line.
-pub const WHAT: &str = "A mail app that keeps your mail on this Mac.";
+/// What it is, in one line.
+pub const WHAT: &str = concat!("A mail app that keeps your mail on ", mac!(), ".");
 /// Local-first: the engine on this Mac talks to the provider's own servers (IMAP, SMTP, Gmail's
-/// API, Microsoft's sign-in); there's no Crypt account (crate::words::FIRST_WORDS).
+/// API, Microsoft's sign-in); there's no account of ours (crate::words::FIRST_WORDS). It has to be
+/// true by itself: there is no privacy page of Aplos Mail's own to link to.
 pub const HOW: &str = "It connects to your mail provider directly. There's no Aplos Mail account, and no Aplos Mail server in between.";
 pub const ADDRESS: &str = "Email address";
 pub const CONTINUE: &str = "Continue";
 /// Offered only where the demo can be started (scenes: a release build can't open the demo from
 /// the first run; see onboard::Onboard::demo_offered).
 pub const DEMO: &str = "Try with demo mail";
-pub const PRIVACY: &str = "Privacy";
 
 /// The welcome's line once Crypt knows whose mail the address is (one line, 64 characters at
 /// most, as the address step's line is).
@@ -53,12 +53,13 @@ pub const WORKSPACE_NEEDS: &str = "You'll need 2‑Step Verification turned on, 
 pub const WHY_LEAD: &str = "An app password is a secure, long-term way to connect: a 16‑character code Google makes for Aplos Mail.";
 /// Gmail by an app password is IMAP and SMTP from this Mac to Google's servers (accounts.rs
 /// from_engine, the "gmail" record); IMAP is the Internet's standard mail access protocol (RFC 9051).
-pub const WHY_BODY: &str = "Aplos Mail uses it to connect this Mac straight to Gmail over IMAP, the standard mail protocol, with no server in between. It stays in this Mac's keychain, and you can remove it at Google any time.";
+pub const WHY_BODY: &str = concat!("Aplos Mail uses it to connect ", mac!(), " straight to Gmail over IMAP, the standard mail protocol, with no server in between. It stays in ", mac!(keychain), ", and you can remove it at Google any time.");
 /// The why step's button: on to making one.
 pub const MAKE_ONE: &str = "Make an app password";
 /// Its other choice (round 3, Ryan): a Google OAuth client of the person's own, as Settings'
-/// "Use your own Google client" has it (crate::clients).
-pub const OWN_CHOICE: &str = "Bring your own client and secret";
+/// "Use your own Google client" has it (crate::clients). Named as the page it opens is, and as
+/// advanced: most people have no client, and this stands beside the step they do need.
+pub const OWN_CHOICE: &str = "Advanced: use your own Google client";
 
 // Gmail with the person's own Google client (round 3): the steps in Google Cloud, the file.
 
@@ -112,6 +113,8 @@ pub fn of_sixteen(n: usize) -> String {
     format!("{n} of 16")
 }
 pub const SIXTEEN: &str = "16 characters";
+/// More than an app password has: the usual password, most likely.
+pub const TOO_LONG: &str = "An app password has 16 characters. Your usual Google password doesn't work here.";
 pub const CONNECT: &str = "Connect";
 
 // Google says app passwords aren't available.
@@ -173,8 +176,13 @@ pub const TRY_AGAIN: &str = "Try again";
 // later".
 
 pub const WORK_LATER_TITLE: &str = "Work and school accounts are coming later";
-pub const WORK_LATER: &str = "Aplos Mail can add personal Outlook.com, Hotmail and Live addresses now. Microsoft 365 accounts from work or school aren't supported yet.";
-pub const WORK_LATER_OTHER: &str = "You can add another address, like a personal Gmail or Outlook.com one.";
+/// Why no password would do either ("Basic authentication is now disabled in all tenants",
+/// Microsoft Learn), so nobody goes looking for one.
+pub const WORK_LATER: &str = "Microsoft 365 lets mail apps in only through Microsoft's own sign-in, not with a password or an app password. Aplos Mail can't use that sign-in for work and school accounts yet.";
+/// `ready`: this build signs personal Microsoft addresses in.
+pub fn work_later_other(ready: bool) -> &'static str {
+    if ready { "You can add another address, like a personal Gmail or Outlook.com one." } else { "You can add another address, like a personal Gmail, iCloud or Fastmail one." }
+}
 
 // A browser that can't hand the sign-in back (the form's Paste): crate::words::PASTE_LINE.
 

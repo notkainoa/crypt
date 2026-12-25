@@ -72,12 +72,14 @@ pub mod preview;
 mod print;
 pub mod remote;
 mod scenes;
+pub mod send_check;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod serve;
 mod servers;
 mod shell;
 mod store;
 pub mod theme;
+pub mod to_choice;
 pub mod themes;
 #[cfg(target_arch = "wasm32")]
 mod web;

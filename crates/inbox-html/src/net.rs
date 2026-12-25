@@ -55,9 +55,9 @@ pub const MAX_IMAGE_SIDE: u32 = 16_384;
 /// The most pixels all of one message's pictures may decode to (128 MB as RGBA).
 pub const MAX_MESSAGE_PIXELS: u64 = 2 * MAX_IMAGE_PIXELS;
 
-/// A raster picture's size from its header, without decoding it: PNG, GIF, JPEG, WebP and TIFF
-/// (what the decoder reads). `None` for anything else (an SVG, which is drawn at its laid-out
-/// size, or bytes no decoder takes).
+/// A raster picture's size from its header, without decoding it: PNG, GIF, JPEG, WebP, BMP, ICO
+/// and TIFF (what the decoder reads). `None` for anything else (an SVG, which is drawn at its
+/// laid-out size, or bytes no decoder takes).
 pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     let be16 = |i: usize| b.get(i..i + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as u32);
     let le16 = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as u32);
@@ -69,6 +69,38 @@ pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     }
     if b.starts_with(b"GIF8") {
         return Some((le16(6)?, le16(8)?));
+    }
+    if b.starts_with(b"BM") {
+        let dib = le32(14)?;
+        if dib == 12 {
+            // BITMAPCOREHEADER (OS/2 1.x): 16-bit unsigned width & height.
+            return Some((le16(18)?, le16(20)?));
+        }
+        if dib >= 40 {
+            // BITMAPINFOHEADER and newer: 32-bit signed width & height (negative height = top-down).
+            let w = (le32(18)? as i32).unsigned_abs();
+            let h = (le32(22)? as i32).unsigned_abs();
+            return Some((w, h));
+        }
+        return None;
+    }
+    if b.starts_with(&[0, 0, 1, 0]) {
+        // ICO directory: pick the largest image entry (0 means 256 px).
+        let count = le16(4)? as usize;
+        if count == 0 {
+            return None;
+        }
+        let mut best: Option<(u32, u32)> = None;
+        for idx in 0..count.min(256) {
+            let at = 6usize.checked_add(idx.checked_mul(16)?)?;
+            let entry = b.get(at..at + 16)?;
+            let w = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
+            let h = if entry[1] == 0 { 256 } else { u32::from(entry[1]) };
+            if best.is_none_or(|(bw, bh)| u64::from(w) * u64::from(h) > u64::from(bw) * u64::from(bh)) {
+                best = Some((w, h));
+            }
+        }
+        return best;
     }
     if b.starts_with(&[0xff, 0xd8]) {
         let mut i = 2;
@@ -114,7 +146,7 @@ pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     let ifd = rd32(4)? as usize;
     let (mut w, mut h) = (None, None);
     for e in 0..rd16(ifd)? as usize {
-        let at = ifd + 2 + e * 12;
+        let at = ifd.checked_add(2)?.checked_add(e.checked_mul(12)?)?;
         let value = match rd16(at + 2)? {
             3 => rd16(at + 8)?,
             4 => rd32(at + 8)?,
@@ -166,7 +198,14 @@ pub fn is_picture(b: &[u8]) -> bool {
 }
 
 pub fn image_too_large(b: &[u8]) -> bool {
-    let raster = b.starts_with(b"\x89PNG") || b.starts_with(b"GIF8") || b.starts_with(&[0xff, 0xd8]) || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP")) || b.starts_with(b"II*\0") || b.starts_with(b"MM\0*");
+    let raster = b.starts_with(b"\x89PNG")
+        || b.starts_with(b"GIF8")
+        || b.starts_with(&[0xff, 0xd8])
+        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"))
+        || b.starts_with(b"BM")
+        || b.starts_with(&[0, 0, 1, 0])
+        || b.starts_with(b"II*\0")
+        || b.starts_with(b"MM\0*");
     match image_size(b) {
         Some((w, h)) => w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE || w as u64 * h as u64 > MAX_IMAGE_PIXELS,
         None => raster,

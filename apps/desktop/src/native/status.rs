@@ -1,5 +1,5 @@
 //! Inbox outside its window: an item in the macOS menu bar (Windows' and Linux's notification
-//! area through Rune's tray) with how many unread conversations Important has, the latest few of
+//! area through Rune's tray) with how many conversations need the person, the latest few unread of
 //! them, New Message (also from anywhere with a global shortcut, ⌃⌥⌘N) and Open Inbox. Fed by the
 //! engine through the app's own connection to it, so it stays right while the window is closed
 //! (the app keeps running); it goes when the app quits.
@@ -24,9 +24,11 @@ pub(super) const LATEST: usize = 5;
 pub struct Status {
     /// The directory revision and inbox unread count the last ask was made at.
     asked_at: Option<(u64, usize)>,
+    /// When that was.
+    asked: Option<std::time::Instant>,
     /// The ask in flight (an engine request id).
     request: Option<u64>,
-    /// Important's unread conversations, once known.
+    /// Needs you's conversations, read or not, once known.
     count: Option<usize>,
     /// The engine has answered once (`count` stays None for an inbox with no Important).
     answered: bool,
@@ -62,32 +64,39 @@ pub(super) fn install(handle: AppHandle<App>) {
     }
 }
 
+/// The least time between two asks: while mail syncs or is sorted its counts move several times a
+/// second, and each ask reads a page of the inbox and gives AppKit a new menu. The first is at once.
+const GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// After any change: asks the engine again when the mail moved on, and gives the item what it
-/// says when that changed.
-pub(super) fn tend(s: &mut App) {
+/// says when that changed. How long until it's to be called again, when an ask waits its turn.
+pub(super) fn tend(s: &mut App) -> Option<std::time::Duration> {
     // A headless run has no item; INBOX_METRICS still asks, and says what it would show.
     // Wait until `on_ready` (after frame 1 paints) before touching `NSStatusBar` over XPC so
     // the initial `poll` never stalls the first frame.
     let metrics = std::env::var_os("INBOX_METRICS").is_some();
     if (s.native.headless && !metrics) || (!s.native.headless && !s.native.ready) {
-        return;
+        return None;
     }
     // A new directory, or the unread count moving (mail read here or elsewhere).
     let revision = (s.mail.directory().revision, s.mail.directory().inbox.unread);
     let st = &s.native.status;
     // Asked once the mail is ready: before then a count would be the empty store's.
-    if s.mail.ready() && st.request.is_none() && st.asked_at != Some(revision) {
+    let due = s.mail.ready() && st.request.is_none() && st.asked_at != Some(revision);
+    let wait = st.asked.filter(|_| due).and_then(|at| GAP.checked_sub(at.elapsed())).filter(|left| !left.is_zero());
+    if due && wait.is_none() {
         let query = ViewQuery { route: Route { scope: MailScope::Inboxes, tab: Some("needs_you"), ..Route::default() }, limit: 40, passive: true, ..ViewQuery::new(PresetId::Splits) };
         let request = s.submit_native(Command::View(query));
         let st = &mut s.native.status;
         st.request = request;
         if request.is_some() {
             st.asked_at = Some(revision);
+            st.asked = Some(std::time::Instant::now());
         }
     }
-    let model = model(&s.native.status);
+    let model = model(&s.native.status, s.mail.settings().ai_home_sorting);
     if s.native.status.shown.as_ref() == Some(&model) {
-        return;
+        return wait;
     }
     if s.native.headless {
         eprintln!("inbox: menu bar {} | {}", model.1, one_line(&model.2));
@@ -99,6 +108,7 @@ pub(super) fn tend(s: &mut App) {
     }
     s.native.status.shown = Some(model);
     test(s);
+    wait
 }
 
 /// A debug build's test run, on a Mac whose screen can't be watched: INBOX_TEST_STATUS=1 says
@@ -133,10 +143,10 @@ pub(super) fn answer(s: &mut App, id: u64, result: &Result<Answer, Fault>) -> bo
     if let Ok(Answer::View(page)) = result {
         st.answered = true;
         st.count = page
-            .tabs
+            .sections
             .iter()
-            .find(|tab| tab.id == "needs_you" || tab.id == "important")
-            .map(|tab| tab.unread);
+            .find(|s| s.id == inbox_core::views::HOME_NEEDS_YOU)
+            .map(|s| s.count.total);
         st.latest = page.rows.iter().filter_map(|row| match row {
             Row::Thread(t) if t.facts.unread => {
                 let (who, _) = crate::parts::rows::who(t);
@@ -148,11 +158,11 @@ pub(super) fn answer(s: &mut App, id: u64, result: &Result<Answer, Fault>) -> bo
     true
 }
 
-/// The Dock badge's count: Important's unread once the engine has said it, the inboxes' where
-/// the inbox has no Important; None before its first answer (no badge flashing a second number).
+/// The Dock badge's count: all of Needs you once the engine has said it, the inboxes' unread where
+/// the inbox isn't sorted; None before its first answer (no badge flashing a second number).
 pub(super) fn badge_count(s: &App) -> Option<usize> {
     let st = &s.native.status;
-    st.answered.then(|| st.count.unwrap_or(s.mail.directory().inbox.unread))
+    st.answered.then(|| st.count.filter(|_| s.mail.settings().ai_home_sorting).unwrap_or(s.mail.directory().inbox.unread))
 }
 
 /// A line of the item's menu was picked: "new" New Message, "open" Open Inbox, "c<n>" the
@@ -190,18 +200,20 @@ pub(super) fn quick_compose(s: &mut App, tx: &mut Tx) {
     }
 }
 
-/// What the item says: the count beside its glyph, its tooltip and its menu, in that order.
-fn model(st: &Status) -> (Option<u32>, String, Vec<inbox_mac::StatusLine>) {
-    let count = st.count.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+/// What the item says: the count beside its glyph, its tooltip and its menu, in that order. With the
+/// inbox not `sorted` into tabs the window has no Needs you, so nothing here counts it (as in
+/// `badge_count`).
+fn model(st: &Status, sorted: bool) -> (Option<u32>, String, Vec<inbox_mac::StatusLine>) {
+    let count = st.count.filter(|_| sorted).map(|n| u32::try_from(n).unwrap_or(u32::MAX));
     let tip = match count {
         None => "Aplos Mail".to_owned(),
-        Some(0) => "Aplos Mail · nothing unread in Important".to_owned(),
-        Some(n) => format!("Aplos Mail · {n} unread in Important"),
+        Some(0) => "Aplos Mail · nothing needs you".to_owned(),
+        Some(n) => format!("Aplos Mail · {}", crate::words::need_you(n as usize)),
     };
     let mut menu = Vec::new();
     match count {
-        Some(0) => menu.push(inbox_mac::StatusLine::Note("Nothing unread in Important".to_owned())),
-        Some(n) => menu.push(inbox_mac::StatusLine::Note(format!("{n} unread in Important"))),
+        Some(0) => menu.push(inbox_mac::StatusLine::Note(crate::words::NOTHING_NEEDS_YOU.to_owned())),
+        Some(n) => menu.push(inbox_mac::StatusLine::Note(crate::words::need_you(n as usize))),
         None => {}
     }
     if !st.latest.is_empty() {
@@ -222,7 +234,7 @@ fn model(st: &Status) -> (Option<u32>, String, Vec<inbox_mac::StatusLine>) {
     (count, tip, menu)
 }
 
-/// The menu's lines in one, for INBOX_METRICS: "3 unread in Important | — | Ana — Lunch".
+/// The menu's lines in one, for INBOX_METRICS: "3 need you | — | Ana — Lunch".
 fn one_line(menu: &[inbox_mac::StatusLine]) -> String {
     menu.iter().map(|line| match line {
         inbox_mac::StatusLine::Note(text) | inbox_mac::StatusLine::Pick { title: text, .. } => text.clone(),
@@ -298,4 +310,20 @@ fn icon() -> rune::TrayIcon {
         }
     }
     rune::TrayIcon::rgba(SIDE, SIDE, pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_the_inbox_not_sorted_nothing_is_said_to_need_you() {
+        let st = Status { count: Some(5), answered: true, ..Status::default() };
+        let (count, tip, menu) = model(&st, true);
+        assert_eq!((count, tip.contains("5")), (Some(5), true));
+        assert!(one_line(&menu).contains(&crate::words::need_you(5)));
+        let (count, tip, menu) = model(&st, false);
+        assert_eq!((count, tip.as_str()), (None, "Aplos Mail"));
+        assert!(!one_line(&menu).contains("need"), "{}", one_line(&menu));
+    }
 }

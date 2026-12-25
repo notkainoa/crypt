@@ -69,7 +69,7 @@ pub fn work_later(k: &Kit, v: &View) -> El {
         kit::address_line(k, v, true),
         kit::title(k, "onboard-later-title", words::WORK_LATER_TITLE),
         kit::lead(k, "onboard-later", words::WORK_LATER),
-        kit::para(k, "onboard-later-other", words::WORK_LATER_OTHER),
+        kit::para(k, "onboard-later-other", words::work_later_other(v.ms_ready)),
     ];
     let foot = vec![kit::primary(k, "onboard-use-another", words::USE_ANOTHER, None, true, Act::UseAnother)];
     kit::card(k, v, "work-later", body, foot)

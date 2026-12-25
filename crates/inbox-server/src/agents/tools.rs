@@ -465,6 +465,19 @@ pub(super) async fn search(served: &Served, agents: &Agents, args: &Value, messa
     Ok(local)
 }
 
+/// The words a query, or the saved tab it names, means to leave out and can't ("-acme").
+pub(super) async fn lost_words(agents: &Agents, query: &str, split: Option<&str>) -> Vec<String> {
+    let mut lost: Vec<String> = inbox_core::search_text::left_out_words(query).into_iter().map(str::to_owned).collect();
+    let named = splits::extract(query).ok().flatten().map(|(id, _)| id);
+    let ids: Vec<&str> = split.into_iter().chain(named.as_deref()).collect();
+    if !ids.is_empty()
+        && let Ok(saved) = agents.preferences.splits().await
+    {
+        lost.extend(saved.iter().filter(|s| ids.contains(&s.id.as_str())).flat_map(|s| inbox_core::search_text::left_out_words(&s.query)).map(str::to_owned));
+    }
+    lost
+}
+
 async fn search_conversations(served: &Served, agents: &Agents, args: &Value, mailbox: String, query: String) -> Result<Value, CallError> {
     let limit = number(args, "limit", 1, 200, 30)?;
     let after = text(args, "cursor")?;

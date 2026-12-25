@@ -8,6 +8,8 @@ use inbox_mail::invite;
 
 /// An invitation message read: its invitations, and its Message-ID and References.
 pub(super) type Read = (Vec<invite::Invitation>, (Option<String>, Vec<String>));
+/// What RespondInvitation asks: the uid, the instance when it says one, and the answer.
+pub(super) type Asked = (String, Option<String>, invite::Partstat);
 /// The REPLY's PRODID.
 const PRODID: &str = "-//Anomaly//Inbox//EN";
 
@@ -29,7 +31,7 @@ fn facts(i: invite::Invitation, kept: Option<inbox_store::identity::InviteAnswer
         }
         KeptAnswer { stands: changed.is_empty(), changed, answer: partstat(&k.answer), at_ms: k.at_ms, sequence: k.sequence, held: k.held }
     });
-    InvitationFacts { local_start: i.start.as_ref().map(local), local_end: i.end.as_ref().map(local), invitation: i, answer }
+    InvitationFacts { instance: instance(&i), local_start: i.start.as_ref().map(local), local_end: i.end.as_ref().map(local), invitation: i, answer }
 }
 fn partstat(v: &str) -> invite::Partstat {
     match v {
@@ -42,6 +44,15 @@ fn partstat(v: &str) -> invite::Partstat {
 /// The key an answer is kept under: the event's UID, and the instance (RECURRENCE-ID) or "".
 fn instance(i: &invite::Invitation) -> String {
     i.recurrence_id.as_ref().map(|w| w.utc_ms.to_string()).unwrap_or_default()
+}
+/// The one of a message's invitations an answer is for. A series and a moved date of it share a
+/// uid, so `at` (`InvitationFacts.instance`) picks between them; None is the first with that uid.
+/// An empty uid is the first that asks for an answer: the person pressed before the file was read.
+fn answered<'a>(list: &'a [invite::Invitation], uid: &str, at: Option<&str>) -> Option<&'a invite::Invitation> {
+    if uid.is_empty() {
+        return list.iter().find(|i| i.method == Some(invite::Method::Request) && !i.uid.is_empty());
+    }
+    list.iter().find(|i| i.uid == uid && at.is_none_or(|at| instance(i) == at))
 }
 /// The invitation message's own Message-ID and References, from its original bytes (an
 /// invitation's headers often aren't kept), for the REPLY's threading.
@@ -56,43 +67,75 @@ fn thread_ids(raw: &[u8]) -> (Option<String>, Vec<String>) {
     (mid, refs)
 }
 impl Worker {
+    /// A send the server refused. An invitation's answer among them never reached the organiser, so
+    /// the invitation is to be answered again, or the answer it replaced stands.
+    pub(super) fn refuse_submission(&mut self, op: i64, why: &s::SendFailure) -> inbox_store::Result<()> {
+        let invitation = self.store.answers_message(op)?;
+        self.store.reject_submission(op, why)?;
+        if let Some((a, message)) = invitation {
+            self.aplos_invite_answered(&a, &message);
+        }
+        Ok(())
+    }
     /// Invitation (answer None) or RespondInvitation (answer Some): the message's original bytes
     /// first, from the provider.
-    pub(super) fn invitation(&mut self, id: u64, key: Key, message: String, answer: Option<(String, invite::Partstat)>) -> Result<()> {
+    pub(super) fn invitation(&mut self, id: u64, key: Key, message: String, answer: Option<Asked>) -> Result<()> {
         self.store.entry_conversation(&key.account, &message)?.ok_or(Fault::Stale)?;
         let remote = self.remote(&key.account)?;
         let dir = self.dir.clone();
         self.jobs.spawn(async move {
-            let result = async {
-                let (src, _, _) = remote.open_source(&dir, false).await?;
-                let raw = src.raw_message(&message, 4 << 20).await?;
-                let mut list = vec![];
-                for part in source_imap::calendar_parts(&raw) {
-                    if let Ok(v) = invite::parse(&part) {
-                        list.extend(v);
+            // An answer isn't given up the first time the server is too slow to sign in to. One that
+            // can't be reached at all fails at once, and is said at once.
+            let mut tries = 0;
+            let result = loop {
+                let began = Instant::now();
+                let r = async {
+                    let (src, _, _) = remote.clone().open_source(&dir, false).await?;
+                    let raw = src.raw_message(&message, 4 << 20).await?;
+                    let mut list = vec![];
+                    for part in source_imap::calendar_parts(&raw) {
+                        if let Ok(v) = invite::parse(&part) {
+                            list.extend(v);
+                        }
                     }
+                    Ok::<_, Fault>((list, thread_ids(&raw)))
                 }
-                Ok::<_, Fault>((list, thread_ids(&raw)))
-            }
-            .await;
-            Done::Invitations { id, key, answer, result }
+                .await;
+                tries += 1;
+                // Too slow is "unavailable" once the server has taken the connection.
+                let slow = match &r {
+                    Err(Fault::Offline) => true,
+                    Err(Fault::Provider(p)) => p.kind == s::FailureKind::Unavailable,
+                    _ => false,
+                };
+                if answer.is_none() || tries == 3 || !slow || began.elapsed() < Duration::from_secs(10) {
+                    break r;
+                }
+            };
+            Done::Invitations { id, key, message, answer, result }
         });
         Ok(())
     }
-    pub(super) fn finish_invitations(&mut self, id: u64, key: Key, answer: Option<(String, invite::Partstat)>, result: Result<Read>) {
+    pub(super) fn finish_invitations(&mut self, id: u64, key: Key, message: &str, answer: Option<Asked>, result: Result<Read>) {
+        let answering = answer.is_some();
         let r = result.and_then(|(list, ids)| match answer {
             None => list.into_iter().map(|i| { let kept = self.store.invite_answer(&key.account, &i.uid, &instance(&i))?; Ok(facts(i, kept)) }).collect::<Result<Vec<_>>>().map(Answer::Invitations),
-            Some((uid, part)) => self.answer_invitation(&key, &list, ids, &uid, part),
+            Some((uid, at, part)) => self.answer_invitation(&key, &list, ids, (&uid, at.as_deref()), part, message),
         });
+        let answered = answering && r.is_ok();
         self.reply(id, r);
+        if answered {
+            self.aplos_invite_answered(&key.account, message);
+        }
     }
     /// The REPLY, to the organiser from the address the invitation names (one of the account's),
     /// with a line of text and the REPLY as text/calendar; method=REPLY, threaded with the
     /// invitation (round 13: In-Reply-To and References, and on Gmail its thread), then the
     /// normal send (hold, undo, the send gate, the outbox). A reply of an earlier answer still
     /// held is taken back first (round 13: one reply goes, the last).
-    fn answer_invitation(&mut self, key: &Key, list: &[invite::Invitation], ids: (Option<String>, Vec<String>), uid: &str, part: invite::Partstat) -> Result<Answer> {
-        let inv = list.iter().find(|i| i.uid == uid).ok_or(Fault::Stale)?;
+    fn answer_invitation(&mut self, key: &Key, list: &[invite::Invitation], ids: (Option<String>, Vec<String>), (uid, at): (&str, Option<&str>), part: invite::Partstat, message: &str) -> Result<Answer> {
+        let inv = answered(list, uid, at).ok_or(if uid.is_empty() { Fault::Invalid } else { Fault::Stale })?;
+        let uid = inv.uid.as_str();
         let own = self.store.own_addresses(&key.account)?;
         let me = inv
             .attendees
@@ -136,7 +179,7 @@ impl Worker {
         att.sha256 = t.sha256;
         let d = self.store.add_attachment(&d.id, att)?;
         let o = self.freeze_submission(&d, None)?;
-        self.store.set_invite_answer(&key.account, uid, &rid, &inbox_store::identity::InviteAnswer {
+        let kept = inbox_store::identity::InviteAnswer {
             answer: kept.into(),
             at_ms: submission::now(),
             sequence: inv.sequence,
@@ -144,8 +187,37 @@ impl Worker {
             end_ms: inv.end.as_ref().map(|w| w.utc_ms),
             location: inv.location.clone(),
             held: Some(o.id),
-        })?;
+        };
+        self.store.set_invite_answer(&key.account, uid, &rid, &kept)?;
+        self.store.set_message_answer(&key.account, message, &kept)?;
         self.changed(vec![key.account.clone()], vec![], true, false, false, false)?;
         Ok(Answer::Submission(self.explained(o)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A weekly series and one moved date of it in one file, as calendars send them.
+    #[test]
+    fn an_answer_goes_to_the_date_it_was_given_for() {
+        let event = |rid: &str, start: &str| format!("BEGIN:VEVENT\r\nUID:choir@example.org\r\nDTSTAMP:20261224T100000Z\r\nDTSTART:{start}\r\n{rid}SUMMARY:Choir\r\nORGANIZER:mailto:beta@example.org\r\nATTENDEE:mailto:alpha@example.org\r\nEND:VEVENT\r\n");
+        let moved = "RECURRENCE-ID:20270103T150000Z\r\n";
+        let file = |events: [String; 2]| invite::parse(format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n{}END:VCALENDAR\r\n", events.concat()).as_bytes()).unwrap();
+        for list in [
+            file([event("RRULE:FREQ=WEEKLY\r\n", "20261227T150000Z"), event(moved, "20270103T180000Z")]),
+            file([event(moved, "20270103T180000Z"), event("RRULE:FREQ=WEEKLY\r\n", "20261227T150000Z")]),
+        ] {
+            for i in &list {
+                let at = facts(i.clone(), None).instance;
+                assert_eq!(answered(&list, &i.uid, Some(&at)).unwrap().recurrence_id, i.recurrence_id);
+            }
+            assert_eq!(answered(&list, "choir@example.org", None), list.first());
+            assert_eq!(answered(&list, "choir@example.org", Some("1")), None);
+            assert_eq!(answered(&list, "", Some("")), list.first(), "answered before the file was read");
+            let called_off: Vec<_> = list.iter().cloned().map(|i| invite::Invitation { method: Some(invite::Method::Cancel), ..i }).collect();
+            assert_eq!(answered(&called_off, "", None), None);
+        }
     }
 }

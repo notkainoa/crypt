@@ -6,7 +6,7 @@ use rune_kit::Kit;
 
 use crate::app::App;
 use crate::host::Host;
-use crate::mail::suggest::Act;
+use crate::mail::suggest::{Act, TO_FEED, TO_IMPORTANT, TO_OTHER};
 use crate::mail::{Event, Mail};
 use crate::theme::{self, frame as f, ty, weight};
 
@@ -45,7 +45,7 @@ fn suggest_row(k: &Kit, mail: &Mail, n: usize, r: &Recommendation) -> El {
     let reason = text(r.reason.clone())
         .font(ROW_TEXT)
         .color(i.muted)
-        .truncate_fade()
+        .truncate()
         .grow(1.0)
         .shrink()
         .min_w(0.0);
@@ -53,9 +53,9 @@ fn suggest_row(k: &Kit, mail: &Mail, n: usize, r: &Recommendation) -> El {
     let mut acts = Vec::new();
     for &action in &r.actions {
         let label = match action {
-            RecommendationAction::MoveToFeed => "Feed",
-            RecommendationAction::MoveToOther => "Other",
-            RecommendationAction::MoveToImportant => "Important",
+            RecommendationAction::MoveToFeed => TO_FEED,
+            RecommendationAction::MoveToOther => TO_OTHER,
+            RecommendationAction::MoveToImportant => TO_IMPORTANT,
             RecommendationAction::Unsubscribe => {
                 if mail.suggest_way(r).is_none() {
                     continue;
@@ -66,7 +66,11 @@ fn suggest_row(k: &Kit, mail: &Mail, n: usize, r: &Recommendation) -> El {
         };
         acts.push(act(
             k,
-            format!("suggest-act-{n}-{label}"),
+            // Its question opens here, as the reader's opens at its own Unsubscribe.
+            match &r.unsubscribe {
+                Some((message, _, _)) if action == RecommendationAction::Unsubscribe => format!("unsubscribe-{message}"),
+                _ => format!("suggest-act-{n}-{label}"),
+            },
             label,
             Event::Suggest(Act::ApplyAt(n, action)),
         ));
@@ -186,15 +190,22 @@ pub fn layer(s: &App, k: &Kit) -> El {
 pub fn band_line(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
     let (named, compact) = s.mail.suggestions_line().filter(|_| !f::phone())?;
     let i = theme::ink(k.dark);
-    let font = weight(ty::CONTROL, 520.0);
+    // As quiet as the words beside it: it can wait, and the tabs are what the bar is for.
+    let font = weight(ty::META, 520.0);
     let (pad, gap, end) = (10.0, 6.0, 10.0);
     let review = rune::text::measure("Review", &[], font, None).0.ceil() + 2.0 * pad;
     let avail = (room() - review - gap - end).min(LINE_MAX);
     let words = named
         .into_iter()
         .find(|w| rune::text::measure(w, &[], ty::META, None).0.ceil() <= avail);
+    // With no room even for the count it waits for a wider window (the command menu still has it):
+    // a suggestion never costs the tabs their names.
+    let count = rune::text::measure(&compact, &[], font, None).0.ceil() + 2.0 * pad + end;
+    if words.is_none() && count > room() {
+        return None;
+    }
     let (said, label) = match &words {
-        Some(_) => ("Review".to_owned(), "Review triage suggestions".to_owned()),
+        Some(_) => ("Review".to_owned(), "Review suggestions".to_owned()),
         None => (compact.clone(), format!("Review {compact}")),
     };
     let button = row()
@@ -211,7 +222,8 @@ pub fn band_line(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
         .press(i.pressed)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(Cursor::Pointer)
-        .child(text(said).font(font).color(i.text).a11y_hidden())
+        .hover_group()
+        .child(text(said).font(font).color(i.muted).group_color(i.text).a11y_hidden())
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Suggest(Act::Open), tx));
     Some(
         row()

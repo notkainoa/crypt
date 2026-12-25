@@ -36,7 +36,7 @@ impl Worker {
         account: String,
         conversation: String,
     ) -> Result<()> {
-        if !self.open.link.on {
+        if !self.open.link.on || self.ai_off_for(&account) {
             self.reply(id, Ok(no_replies(String::new())));
             return Ok(());
         }

@@ -126,6 +126,11 @@ pub(super) fn write_unsaved() -> bool {
     false
 }
 
+/// What was being written is saved: a copy beside the profile would only be older.
+pub(super) fn forget_unsaved(s: &App) {
+    let _removed = std::fs::remove_file(s.profile_path().join(UNSAVED));
+}
+
 /// At launch, before the first list: the mailbox the person left, and a draft a crash kept. A
 /// place kept a night ago or more opens the inbox at its top instead (only its draft comes back),
 /// as Superhuman opens on Important.
@@ -133,7 +138,11 @@ pub(crate) fn begin(s: &mut App, saved: Option<super::Session>) {
     let unsaved = s.profile_path().join(UNSAVED);
     if let Ok(bytes) = std::fs::read(&unsaved) {
         let _removed = std::fs::remove_file(&unsaved);
-        s.native.unsaved = serde_json::from_slice::<Draft>(&bytes).ok();
+        match serde_json::from_slice::<Draft>(&bytes).ok() {
+            Some(d) if d.engine => s.composer.outbox.crash_left(d),
+            // (The demo's are in a file of its own.)
+            d => s.native.unsaved = d,
+        }
     }
     let Some(super::Session { place: saved, at_ms }) = saved else { return };
     let stale = at_ms.is_some_and(|at| crate::compose::now_ms().saturating_sub(at) > STALE_MS);
@@ -152,9 +161,28 @@ pub(crate) fn begin(s: &mut App, saved: Option<super::Session>) {
     s.native.restore = Restore::Waiting(Box::new(saved));
 }
 
+/// What the last run wrote down because the mail service hadn't taken it (`compose::Outbox::keep_words`):
+/// its drafts again. What waits (its account, or the list of its drafts, isn't here yet) is looked at
+/// again with the answer that brings it, which draws a frame.
+fn take_up(s: &mut App, tx: &mut Tx) {
+    if s.native.took_up {
+        return;
+    }
+    let dir = s.mail.directory();
+    let (some, waits) = s.composer.outbox.take_up(|account| dir.account(account).is_some());
+    if some {
+        s.composer.revision += 1;
+        s.sync_drafts();
+        // What it asks of the engine, and what there is to say, go with the next look, which is now.
+        tx.wake_at(tx.clock());
+    }
+    s.native.took_up = !waits;
+}
+
 /// Once the list has landed: the place (`App::restore_place`), then its draft once the outbox
 /// knows it, with the crash-kept text put back in.
 pub(super) fn finish(s: &mut App, tx: &mut Tx) {
+    take_up(s, tx);
     match std::mem::take(&mut s.native.restore) {
         Restore::Done => {}
         Restore::Waiting(mut place) => {
@@ -165,7 +193,8 @@ pub(super) fn finish(s: &mut App, tx: &mut Tx) {
             tx.instant();
             let draft = place.draft.take();
             s.restore_place(*place, tx);
-            if let Some(id) = draft {
+            // (One without the mail service's id is among a crash's last words, if anywhere.)
+            if let Some(id) = draft.filter(|id| !crate::compose::pending(id)) {
                 s.native.restore = Restore::Draft { id, until: Instant::now() + DRAFT_WAIT };
             }
         }
@@ -179,9 +208,16 @@ pub(super) fn finish(s: &mut App, tx: &mut Tx) {
             }
         }
     }
+    // The message being written as the app crashed is open again, wherever its words are now.
+    if let Some(id) = s.composer.outbox.take_crashed()
+        && s.composer.draft.is_none()
+        && s.composer.outbox.draft(&id).is_some_and(|d| !d.is_empty())
+    {
+        s.send(Event::OpenDraft(id), tx);
+    }
     // A crash's last words go back into their draft once it's open.
     if let Some(open) = s.composer.draft.as_ref().map(|d| d.id.clone())
-        && s.native.unsaved.as_ref().is_some_and(|u| u.id == open)
+        && s.native.unsaved.as_ref().is_some_and(|u| u.id == open && !u.pending())
         && let Some(mut d) = s.native.unsaved.take()
     {
         if let Some(current) = s.composer.draft.as_ref() {

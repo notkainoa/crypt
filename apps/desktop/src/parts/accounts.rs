@@ -7,7 +7,7 @@
 //! the account is added; any other way is a link under the one button, and a way that fails lists
 //! the rest. Each step has one sentence at most, and what went wrong is one sentence.
 
-use inbox_api::{Account, BackfillState, Fault, SyncState};
+use inbox_api::{Account, BackfillState, FailureKind, Fault, SyncState};
 use rune::{Color, El, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
@@ -80,7 +80,7 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, danger: bool, 
 }
 
 /// A quiet text button that isn't one of the form's actions.
-fn quiet<S: Host>(k: &Kit, key: &str, label: &str, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+pub fn quiet<S: Host>(k: &Kit, key: &str, label: &str, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let i = theme::ink(k.dark);
     let b = row()
         .key(key.to_owned())
@@ -96,6 +96,16 @@ fn quiet<S: Host>(k: &Kit, key: &str, label: &str, press: impl Fn(&mut S, &mut T
         .cursor(rune::Cursor::Pointer)
         .child(text(label.to_owned()).font(ty::UI).color(i.muted).a11y_hidden());
     k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| press(s, tx))
+}
+
+/// The one button beside what is wrong with an account, where that is said outside Settings.
+pub fn put_right<S: Host>(k: &Kit, act: crate::mail::UndoRef) -> Option<El> {
+    let (label, action) = match act {
+        crate::mail::UndoRef::Retry(id) => ("Try again", Action::Sync(id)),
+        crate::mail::UndoRef::SignIn(id) => ("Sign in again", Action::SignInAgain(id)),
+        _ => return None,
+    };
+    Some(quiet::<S>(k, "put-right", label, move |s, tx| s.account(action.clone(), tx)))
 }
 
 /// Where an account's mail stands, in a few words, and whether that's a problem: with the Mac it
@@ -122,7 +132,7 @@ fn sync_trouble(mail: &Mail, a: &Account, t: &inbox_api::Trouble) -> String {
 
 fn failed_sync(f: Fault) -> String {
     if f == Fault::Invalid {
-        "Couldn't sync. Check this account's server settings.".to_owned()
+        "Couldn't sync this account.".to_owned()
     } else {
         format!("Couldn't sync. {}", sync_sentence(f))
     }
@@ -167,6 +177,10 @@ fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
         && matches!(a.sync, SyncState::Idle | SyncState::Syncing { .. })
     {
         return (crate::words::backfill_paused(reason).to_owned(), false);
+    }
+    let refused = mail.directory().refused(id);
+    if a.sync == SyncState::Idle && !offline && !refused.is_empty() {
+        return (crate::words::folders_refused(&refused), false);
     }
     match &a.sync {
         // The newest mail is in; the rest of the mailbox is still on its way.
@@ -217,14 +231,15 @@ fn shown_as(a: &Account) -> String {
 /// The list takes the first issue; the account page shows them all in the same order.
 enum AccountIssue {
     SignIn(String),
-    Sync(String),
+    /// What stops its mail, and whether only the person can put it right.
+    Sync(String, bool),
     ReadOnly,
 }
 
 impl AccountIssue {
     fn words(&self) -> String {
         match self {
-            Self::SignIn(words) | Self::Sync(words) => words.clone(),
+            Self::SignIn(words) | Self::Sync(words, _) => words.clone(),
             Self::ReadOnly => crate::words::READ_ONLY.to_owned(),
         }
     }
@@ -232,8 +247,8 @@ impl AccountIssue {
     fn button<S: Host>(&self, k: &Kit, key: &str, a: &Account, accounts: &Accounts) -> El {
         let id = &a.info.id;
         match self {
-            Self::SignIn(_) => button::<S>(k, key, "Sign in again", true, false, !accounts.form.busy(), Action::SignInAgain(a.info.name.clone())),
-            Self::Sync(_) => {
+            Self::SignIn(_) if !crate::words::password_is_fine(a.trouble.as_ref()) => button::<S>(k, key, "Sign in again", true, false, !accounts.form.busy(), Action::SignInAgain(a.info.name.clone())),
+            Self::SignIn(_) | Self::Sync(..) => {
                 let busy = accounts.busy.contains(id);
                 button::<S>(k, key, if busy { "Trying…" } else { "Try again" }, false, false, !busy, Action::Sync(id.clone()))
             }
@@ -258,7 +273,7 @@ fn account_issues(mail: &Mail, a: &Account, accounts: &Accounts) -> Vec<AccountI
         issues.push(AccountIssue::SignIn(words));
     }
     if let Some(t) = a.trouble.filter(|t| t.kind != inbox_api::TroubleKind::SignIn) {
-        issues.push(AccountIssue::Sync(sync_trouble(mail, a, &t)));
+        issues.push(AccountIssue::Sync(sync_trouble(mail, a, &t), crate::words::trouble_acts(&t)));
     } else if let SyncState::Retry { cause, .. } = a.sync && !auth_fault(cause) {
         let words = match cause {
             Fault::Certificate => "The server's certificate isn't trusted",
@@ -266,9 +281,14 @@ fn account_issues(mail: &Mail, a: &Account, accounts: &Accounts) -> Vec<AccountI
             Fault::RateLimited(_) => "The server asked Aplos Mail to slow down",
             other => sync_sentence(other),
         };
-        issues.push(AccountIssue::Sync(words.to_owned()));
+        issues.push(AccountIssue::Sync(words.to_owned(), cause == Fault::Certificate));
     } else if let Some(f) = failed.filter(|f| !auth_fault(*f)) {
-        issues.push(AccountIssue::Sync(failed_sync(f)));
+        issues.push(AccountIssue::Sync(failed_sync(f), f == Fault::Certificate));
+    }
+    // Before what the account may do: its mail doesn't all come in.
+    let refused = mail.directory().refused(&a.info.id);
+    if issues.is_empty() && !refused.is_empty() {
+        issues.push(AccountIssue::Sync(crate::words::folders_refused(&refused), false));
     }
     let rights = Rights::of(a);
     if rights.upgrade || (rights.read_only() && a.info.kind != "google" && a.info.kind != "synthetic") {
@@ -289,7 +309,7 @@ fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts) 
         ("Removing in a moment".to_owned(), false, Some(button::<S>(k, &key, "Undo", true, false, true, Action::UndoRemove)))
     } else if let Some(issue) = account_issues(mail, a, accounts).first() {
         let action = Some(issue.button::<S>(k, &key, a, accounts));
-        (issue.words(), !matches!(issue, AccountIssue::ReadOnly), action)
+        (issue.words(), matches!(issue, AccountIssue::SignIn(_) | AccountIssue::Sync(_, true)), action)
     } else {
         let (words, problem) = state_words(mail, a, accounts);
         (words, problem, None)
@@ -382,6 +402,9 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
     if dir.disk_full {
         body = body.child(row().key("disk-full").w_full().px(24.0).pt(10.0).pb(4.0).child(text(crate::parts::sidebar::DISK_FULL).font(ty::UI).color(i.muted).wrap().w_full()).role("status"));
     }
+    if let Some((_, line)) = &accounts.not_done {
+        body = body.child(row().key("not-done").w_full().px(24.0).pt(10.0).pb(4.0).child(text(line.clone()).font(ty::UI).color(k.c.danger.fg).wrap().w_full()).role("status"));
+    }
     let mut list = col().key("account-list").w_full().px(12.0).pr(8.0).gap(2.0);
     for a in &dir.accounts {
         list = list.child(account_row::<S>(k, mail, a, accounts));
@@ -471,7 +494,7 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
     for issue in &issues {
         let (key, ink) = match issue {
             AccountIssue::SignIn(_) => ("sign-in-again", k.c.danger.fg),
-            AccountIssue::Sync(_) => ("retry-sync", k.c.danger.fg),
+            AccountIssue::Sync(_, acts) => ("retry-sync", if *acts { k.c.danger.fg } else { i.muted }),
             AccountIssue::ReadOnly => ("allow-changes", i.muted),
         };
         status = status.child(row().key(format!("{key}-line")).w_full().gap(8.0).center_y().flex_wrap()
@@ -484,6 +507,10 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
     body = body.child(super::settings::setting(k, "account-name-row", "Name", name));
     let mut notes = col().key("account-notes").w_full().px(24.0).gap(4.0);
     let mut any = false;
+    if let Some((_, line)) = accounts.not_done.as_ref().filter(|(x, _)| *x == id) {
+        any = true;
+        notes = notes.child(text(line.clone()).key("not-done").role("status").font(ty::UI).color(k.c.danger.fg).wrap().w_full());
+    }
     if let Some(mac) = accounts.sign_in_too.get(&id) {
         any = true;
         let (x, y) = (id.clone(), id.clone());
@@ -500,7 +527,7 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
         body = body.child(notes.pb(6.0));
     }
     // What it signs in with: Google's client, Microsoft's registration.
-    let with = if a.info.kind == "google" { accounts.clients.client_of(a).map(|c| c.name.clone()).or_else(|| a.google_client.clone()).or_else(|| a.google_built_in.then(|| "Crypt".to_owned())) } else { a.microsoft_registration.clone() };
+    let with = if a.info.kind == "google" { accounts.clients.client_of(a).map(|c| c.name.clone()).or_else(|| a.google_client.clone()).or_else(|| a.google_built_in.then(|| "Aplos Mail".to_owned())) } else { a.microsoft_registration.clone().map(|r| if r == "Crypt" { "Aplos Mail".to_owned() } else { r }) };
     if let Some(with) = with {
         body = body.child(super::settings::setting(k, "signs-in-with", "Signs in with", text(with).font(ty::UI).color(i.muted).truncate()));
     }
@@ -580,7 +607,7 @@ pub fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w
         let used = crate::words::fill("Used by {accounts}", &[("accounts", &using.join(", "))]);
         let short = format!("{}…", app.chars().take(8).collect::<String>());
         // Inbox's own registration (personal accounts) has no ID of the person's to show.
-        let title = if app.is_empty() { "Crypt's Microsoft app registration".to_owned() } else { crate::words::fill("Microsoft app registration {id}", &[("id", &short)]) };
+        let title = if app.is_empty() { "Aplos Mail's Microsoft app registration".to_owned() } else { crate::words::fill("Microsoft app registration {id}", &[("id", &short)]) };
         let words = col().key("client-words").grow(1.0).min_w(0.0).gap(2.0).child(text(title).key("client-name").font(weight(ty::CONTROL, 520.0)).color(i.text).truncate()).child(text(used).key("client-facts").font(ty::META).color(i.muted).wrap().w_full());
         let copied = accounts.copied.as_deref() == Some(app.as_str());
         block = block.child(
@@ -679,7 +706,7 @@ fn label_row(k: &Kit, key: &str, label: &str, control: El) -> El {
 fn names(status: Status) -> Option<Field> {
     match status {
         Status::Incomplete(field, _) => Some(field),
-        Status::Failed(Fault::AuthRequired) => Some(Field::Password),
+        Status::Failed(f) if crate::accounts::password_refused(f) => Some(Field::Password),
         Status::Failed(f) if crate::accounts::outgoing(f).is_some() => Some(Field::OutServer),
         _ => None,
     }
@@ -692,8 +719,10 @@ fn field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, edit: &TextEdit,
     let problem = match form.status {
         Status::Incomplete(f, why) if f == which => Some(why),
         // Where an app password is the only kind it takes, the usual one is the likely mistake.
-        Status::Failed(Fault::AuthRequired) if which == Field::Password && form.app_password().is_some() && !form.two_step() => Some(crate::words::PASSWORD_REFUSED_APP),
+        Status::Failed(Fault::AuthRequired) if which == Field::Password && (form.app_password().is_some() && !form.two_step() || form.reauth.is_some() && app_password_of(form).is_some()) => Some(crate::words::PASSWORD_REFUSED_APP),
         Status::Failed(Fault::AuthRequired) if which == Field::Password => Some(crate::words::PASSWORD_REFUSED),
+        // The server said what is wrong.
+        Status::Failed(Fault::Provider(p)) if which == Field::Password && p.needs_person() => crate::words::sign_in_problem(p.reason),
         _ => typed.filter(|_| !edit.text.trim().is_empty()),
     };
     let mut input = TextInput::new(edit)
@@ -871,7 +900,9 @@ pub(crate) fn problem(form: &Form, ready: bool) -> Option<String> {
     match (form.step, f) {
         (Step::Address, Fault::Offline) => Some(crate::words::YOURE_OFFLINE.to_owned()),
         // Said under the field it names.
-        (Step::Password, f) if f == Fault::AuthRequired || crate::accounts::outgoing(f).is_some() => None,
+        (Step::Password, f) if crate::accounts::password_refused(f) || crate::accounts::outgoing(f).is_some() => None,
+        // (The engine told a server that can't be reached apart from having no network.)
+        (Step::Password, Fault::Offline) => Some(crate::words::YOURE_OFFLINE.to_owned()),
         (Step::Password, f) => Some(form_sentence(f, &form.host())),
         (Step::Google | Step::Client, f) if form.kind == Kind::Microsoft => Some(match f {
             Fault::Provider(p) if let Some((words, _)) = crate::words::ms_problem(p.reason) => words.to_owned(),
@@ -916,10 +947,17 @@ pub(crate) fn form_sentence(f: Fault, host: &str) -> String {
     match f {
         Fault::Offline => format!("Couldn't reach {host}."),
         Fault::Certificate => format!("{host}'s certificate isn't trusted, so nothing was sent to it."),
-        // The engine's noAnswer (round 4): it took the connection and then said nothing (2R3).
-        Fault::Provider(p) if p.reason == "noAnswer" => format!("{host} didn't answer."),
+        // Why, where the engine worked it out ("noAnswer": it took the connection and then said
+        // nothing, 2R3).
+        Fault::Provider(p) if let Some(words) = crate::words::server_problem(p.reason, host) => words,
+        Fault::Provider(p) if p.reason == "accountAlreadyHere" => crate::words::ALREADY_HERE.to_owned(),
+        Fault::Provider(p) if let Some(words) = crate::words::sign_in_problem(p.reason) => words.to_owned(),
+        // Nothing tries again by itself while someone is adding an account.
+        Fault::RateLimited(_) => format!("{host} asked to wait a little. Try again in a few minutes."),
+        Fault::Provider(p) if p.kind == FailureKind::RateLimited => format!("{host} asked to wait a little. Try again in a few minutes."),
+        Fault::Provider(p) if p.kind == FailureKind::Unavailable => format!("{host} is unavailable for now. Try again in a few minutes."),
         Fault::ServerRefused => format!("{host} refused the connection."),
-        Fault::Invalid => "This account is already here, or a setting isn't valid.".to_owned(),
+        Fault::Invalid => "One of these settings isn't valid.".to_owned(),
         other => sentence(other).to_owned(),
     }
 }
@@ -953,6 +991,10 @@ pub fn trouble_words(mail: &Mail, a: &inbox_api::Account) -> Option<(String, boo
         && let Some(reason) = t.reason
         && let Some((words, _)) = crate::words::client_problem(reason).or_else(|| crate::words::ms_problem(reason).map(|(w, _)| (w, &[][..])))
     {
+        return Some((words.to_owned(), true));
+    }
+    // The mail server said what is wrong with the sign-in.
+    if let Some(words) = a.trouble.and_then(|t| t.reason).and_then(crate::words::sign_in_problem) {
         return Some((words.to_owned(), true));
     }
     // Google ended the account's access (the engine's grantEnded): said, with Sign in again.
@@ -1241,7 +1283,7 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let f = &accounts.form;
     let look = f.look.as_ref();
     let provider = look.and_then(|l| inbox_api::providers::by_id(&l.id));
-    // The first-run page's line and privacy link: for someone with no account of their own.
+    // The first-run page's line: for someone with no account of their own.
     let first = PAGE_ROOM.get().is_some() && accounts.first && f.reauth.is_none();
     // Its room kept at the field's end: the provider's logo grows in there once Crypt knows whose
     // mail the address is (nothing moves for it). It doesn't fly to the next step's address line:
@@ -1343,13 +1385,9 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     if offline || no_imap.is_some() {
         list.push(button::<S>(k, "server-settings", crate::words::SERVER_SETTINGS, false, false, true, Action::UsePassword));
     }
-    // A new person's page says where their mail stays, with the page that says more.
-    if first {
-        list.push(link::<S>(k, "privacy", crate::words::PRIVACY, Action::OpenConsole(crate::words::PRIVACY_URL.to_owned())));
-    }
     // Keyed by how many there are, and gone in the frame it's replaced: a link that comes (Other
     // ways to connect, once the address is Google's) brings the row in whole rather than sliding
-    // Privacy across the new words.
+    // what's there across the new words.
     let links_key = format!("address-links-{}", list.len());
     foot.extend(links(&links_key, list).map(|r| r.transition(rune::Transition::none())));
     step(accounts, body, foot)
@@ -1555,6 +1593,19 @@ fn address_line<S: Host>(k: &Kit, f: &Form) -> El {
         .children((!f.busy()).then(|| button::<S>(k, "change-address", "Change", false, false, true, Action::Back)))
 }
 
+/// The provider that takes only an app password, for an account being signed in again: known by
+/// its address or, on a domain of one's own, by its server. Its name, and where one is made.
+fn app_password_of(form: &Form) -> Option<(&'static str, Option<&'static str>)> {
+    use inbox_api::providers::{Host as At, Kind as Is, PROVIDERS, Password, of_address};
+    let server = form.server.text.trim();
+    let by_server = || PROVIDERS.iter().find(|p| p.imap.is_some_and(|s| matches!(s.host, At::Fixed(h) if h.eq_ignore_ascii_case(server))));
+    let p = form.reauth_address.as_deref().and_then(of_address).or_else(by_server)?;
+    if p.kind == Is::Google {
+        return Some(("Google", Some(inbox_api::GOOGLE_APP_PASSWORDS)));
+    }
+    (p.password == Password::AppPassword).then_some((p.name, p.app_password_url))
+}
+
 /// An IMAP account's server turned its password down: the new one, and nothing else.
 fn password_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let i = theme::ink(k.dark);
@@ -1563,7 +1614,16 @@ fn password_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     if let Some(address) = f.reauth_address.as_ref().filter(|a| f.reauth.as_ref() != Some(*a)) {
         body = body.child(row().key("password-address").w_full().px(24.0).pt(8.0).pb(8.0).child(text(address.clone()).font(ty::CONTROL).color(i.muted).truncate()));
     }
-    let body = body.child(field::<S>(k, f, "password", "Password", &f.password, Field::Password, true, Action::SetPassword, None));
+    // The provider takes an app password: said, with its page, as when the account was added.
+    let app = app_password_of(f);
+    if let Some((name, page)) = app {
+        body = body.child(sentence_row(k, "app-password", crate::words::app_password_from(name, false), false));
+        if let Some(url) = page {
+            body = body.children(links("app-links", vec![link::<S>(k, "app-password-page", crate::words::MAKE_APP_PASSWORD, Action::OpenConsole(url.to_owned()))])).child(el().h(6.0).a11y_hidden());
+        }
+    }
+    let label = if app.is_some() { "App password" } else { "Password" };
+    let body = body.child(field::<S>(k, f, "password", label, &f.password, Field::Password, true, Action::SetPassword, None));
     let mut foot = Vec::new();
     if let Some(words) = problem(f, true) {
         foot.push(sentence_row(k, "form-status", words, true));
@@ -1580,8 +1640,8 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let known = f.known();
     let server_problem = matches!(f.status, Status::Incomplete(Field::Server | Field::Port | Field::Username | Field::OutServer | Field::OutPort | Field::Name, _))
         || names(f.status) == Some(Field::OutServer)
-        || (!known && matches!(f.status, Status::Failed(Fault::Offline | Fault::ServerRefused | Fault::Certificate)));
-    let silent = !known && matches!(f.status, Status::Failed(Fault::Provider(ref p)) if p.reason == "noAnswer");
+        || (!known && matches!(f.status, Status::Failed(Fault::ServerRefused | Fault::Certificate)));
+    let silent = !known && matches!(f.status, Status::Failed(Fault::Provider(ref p)) if crate::words::server_problem(p.reason, "").is_some());
     let open = f.show_server || server_problem || silent;
     let mut body = body.child(address_line::<S>(k, f));
     // IMAP turned on first where the provider keeps it off: the one thing to do before the password.
@@ -1685,7 +1745,7 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let waiting = |words: &str| {
         // It has the keys while it waits (the button that had them is gone): a second Return does
         // no harm.
-        row().key("sign-in-waiting").w_full().px(24.0).pb(4.0).focusable(true).no_focus_ring().child(text(words.to_owned()).font(ty::UI).color(i.muted).wrap().w_full()).role("status").label(words.to_owned())
+        row().key("sign-in-waiting").w_full().px(24.0).pb(4.0).focusable(true).tab_index(-1).no_focus_ring().child(text(words.to_owned()).font(ty::UI).color(i.muted).wrap().w_full()).role("status").label(words.to_owned())
     };
     let cancel = || button::<S>(k, "cancel-sign-in", "Cancel", false, false, true, Action::CancelSignIn);
     match f.status {
@@ -1763,4 +1823,25 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
 
 fn now_ms() -> i64 {
     inbox_core::time::since_epoch().as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parts::sidebar::tests::{full_directory, mail_with};
+
+    /// An account that may only be read, with a folder its server won't open: its line in Settings
+    /// says the folder's trouble first, and offers to try again.
+    #[test]
+    fn a_folder_that_isnt_updating_comes_before_what_the_account_may_do() {
+        let mut page = full_directory();
+        // (It has no write rights as it is.)
+        page.accounts[0].info.kind = "imap".into();
+        page.boxes[3].refused = true;
+        let mail = mail_with(page);
+        let issues = account_issues(&mail, &mail.directory().accounts[0], &Accounts::default());
+        let said: Vec<String> = issues.iter().map(AccountIssue::words).collect();
+        assert_eq!(said, ["The server won't open “Archive”, so it isn't updating", crate::words::READ_ONLY]);
+        assert!(matches!(issues[0], AccountIssue::Sync(_, false)), "it can be tried again");
+    }
 }

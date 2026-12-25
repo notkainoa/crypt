@@ -25,7 +25,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                         "maxItems": 200,
                         "description": "Conversation ids from list_conversations or search_mail; 1 to 200."
                     },
-                    "query": {"type":"string","minLength":1,"maxLength":500,"description":"A local search_mail query. All selectors are resolved before any mail changes."},
+                    "query": {"type":"string","minLength":1,"maxLength":500,"description":"A local search_mail query. All selectors are resolved before any mail changes. Words can't be left out with a minus: such a query changes nothing."},
                     "split": {"type":"string","minLength":1,"description":"Optional inbox split id, with query."},
                     "account": {"type":"string","minLength":1,"description":"Scope query to one account instead of mailbox."},
                     "mailbox": {"type":"string","minLength":1,"description":"Scope query to one mailbox instead of account."},
@@ -167,6 +167,15 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
         return Err(CallError::Invalid("Specify either conversations or query.".into()));
     }
     let dry_run = super::tools::flag(arguments, "dry_run")?;
+    // A word that was to be left out isn't, neither here nor in a tab's own search: what's found has the
+    // mail that was to be spared.
+    if let Some(query) = &query {
+        let named = text(args, "split")?;
+        let lost = super::tools::lost_words(agents, query, named.as_deref()).await;
+        if !lost.is_empty() {
+            return Ok(refusal(format!("Aplos Mail can't leave words out of a search yet, so {} would be found too. No mail was changed. Search without it and pass the ids you mean as conversations.", lost.join(", "))));
+        }
+    }
     let conversations = if query.is_some() {
         let limit = super::tools::number(arguments, "limit", 1, 500, 500)?;
         let mut search_args = json!({"query":query, "remote":false});
@@ -185,7 +194,8 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
             let page = &result["structuredContent"];
             let Some(rows) = page["conversations"].as_array() else { return Ok(result); };
             if page["rejected"].as_array().is_some_and(|r| !r.is_empty()) {
-                return Ok(refusal("The query contains a rejected filter. No mail was changed."));
+                let what = page["rejected"].as_array().into_iter().flatten().filter_map(|r| r["token"].as_str()).collect::<Vec<_>>().join(", ");
+                return Ok(refusal(format!("The query has a filter that can't be used ({what}). No mail was changed.")));
             }
             if dry_run {
                 let preview = rows.iter().map(|row| json!({
@@ -388,7 +398,7 @@ pub(super) async fn write_draft(served: &Served, arguments: &Value) -> Result<Va
                     account.info.id.clone()
                 }
             };
-            let begun = match ask(served, Command::BeginDraft { from: from.map(str::to_owned), account, mode: compose, parent: reply_to.map(str::to_owned), id: None }).await {
+            let begun = match ask(served, Command::BeginDraft { from: from.map(str::to_owned), account, mode: compose, parent: reply_to.map(str::to_owned), id: None, went: false }).await {
                 Ok(Answer::Draft(draft)) => draft,
                 Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
                 Err(fault) => return Ok(refusal(fault_words(&fault))),

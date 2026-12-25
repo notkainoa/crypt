@@ -20,9 +20,9 @@ pub struct Prompt {
 
 /// The prompts, in the order Settings lists them.
 pub const PROMPTS: [Prompt; 3] = [
-    Prompt { id: "configure", title: "Configure Aplos Mail and workflows", about: "Your agent looks at your rules, splits, hooks and preferences, then sets up the workflow you describe.", text: CONFIGURE, tools: CONFIGURE_TOOLS },
+    Prompt { id: "configure", title: "Configure Aplos Mail and workflows", about: "Your agent looks at your rules, tabs, hooks and preferences, then sets up the workflow you describe.", text: CONFIGURE, tools: CONFIGURE_TOOLS },
     Prompt { id: "hooks", title: "Set up event hooks and triggers", about: "Run a script or wake an OpenCode session when mail arrives, is marked done, starred and more.", text: HOOKS, tools: HOOKS_TOOLS },
-    Prompt { id: "scope", title: "Scope agent access", about: "Check what each agent may do, and limit one to certain accounts or splits.", text: SCOPE, tools: SCOPE_TOOLS },
+    Prompt { id: "scope", title: "Scope agent access", about: "Check what each agent may do, and limit one to certain accounts or tabs.", text: SCOPE, tools: SCOPE_TOOLS },
 ];
 
 /// The prompt with this id.

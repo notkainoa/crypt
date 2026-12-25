@@ -22,7 +22,7 @@ impl Notify {
 
     pub fn name(self) -> &'static str {
         match self {
-            Notify::All => "Everything",
+            Notify::All => "All but bulk",
             Notify::People => "People",
             Notify::Watched => "Watched",
             Notify::Off => "Off",
@@ -56,7 +56,13 @@ fn yes() -> bool {
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { badge: true, badge_all: false, notify: Notify::default(), keep_running: true, asked: false }
+        Prefs {
+            badge: true,
+            badge_all: false,
+            notify: Notify::default(),
+            keep_running: true,
+            asked: false,
+        }
     }
 }
 
@@ -107,4 +113,45 @@ pub enum MacChange {
     UseForMailLinks,
     /// Settings' Report an issue: a new GitHub issue in the browser (`report_issue`).
     ReportIssue,
+}
+
+/// Notices and quiet hours as the service keeps them, for its own watching while the app is closed.
+/// What an agent changes then is there at once, and in the app's file only once the app has been
+/// open. None for one it doesn't keep; and both where the app's choices have never arrived there,
+/// as its own are the newer ones then (`desktop_newer` in the service).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only the Mac's service tells of mail while the app is closed"))]
+pub(super) fn kept_by_service(profile: &std::path::Path) -> (Option<Notify>, Option<inbox_core::QuietHours>) {
+    let values = std::fs::read(profile.join("desktop-preferences.json")).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()).map(|mut kept| kept["values"].take());
+    let Some(values) = values.filter(|v| v.get("fold_senders").is_some()) else { return (None, None) };
+    let notify = values.get("notify").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let quiet = values.get("quiet_hours").and_then(|v| serde_json::from_value(v.clone()).ok());
+    (notify, quiet)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_agent_chose_while_the_app_was_closed_counts() {
+        let dir = std::env::temp_dir().join(format!("aplos-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("desktop-preferences.json");
+        let says = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            kept_by_service(&dir)
+        };
+        let quiet = inbox_core::QuietHours::new(true, 22 * 60, 7 * 60, inbox_core::QuietDays::EveryDay);
+        let hours = serde_json::to_string(&quiet).unwrap();
+        assert_eq!(says(&format!(r#"{{"revision":4,"values":{{"fold_senders":true,"notify":"Off","quiet_hours":{hours}}}}}"#)), (Some(Notify::Off), Some(quiet)));
+        assert_eq!(says(r#"{"revision":4,"values":{"fold_senders":true}}"#), (None, None));
+        // One word it can't read costs that one alone.
+        assert_eq!(says(&format!(r#"{{"revision":4,"values":{{"fold_senders":true,"notify":"Later","quiet_hours":{hours}}}}}"#)), (None, Some(quiet)));
+        // The app's choices never arrived: its own file is newer than this.
+        assert_eq!(says(r#"{"revision":4,"values":{"notify":"Off"}}"#), (None, None));
+        assert_eq!(says("not json"), (None, None));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept_by_service(&dir), (None, None));
+    }
 }

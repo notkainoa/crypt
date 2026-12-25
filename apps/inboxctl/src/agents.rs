@@ -76,7 +76,7 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
         ["agents", "forget", id] => return Err(format!("forgetting {id} removes it and what it was allowed: run \"inboxctl agents forget {id} --confirm\" if that is what you mean. Nothing was changed.").into()),
         ["agents", "forget", id, "--confirm"] => {
             call(profile, "DELETE", &format!("/api/agents/clients/{id}"), None)?;
-            println!("forgot client={id}");
+            println!("forgot client={id} (a limit on which mail it may see stays for when it comes back)");
         }
         _ => return Err("agents | agents allow|stop CLIENT send|manage | agents scope CLIENT [JSON|all|-] | agents forget CLIENT --confirm | help [GROUP] | control NAME [JSON|-] | tool NAME [JSON|-] | mcp".into()),
     }

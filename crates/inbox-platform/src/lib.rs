@@ -31,11 +31,10 @@ mod linux_notify;
 #[cfg(target_os = "linux")]
 mod linux_sys;
 
-/// Version of a Crypt executable, using the release stamp or the development checkout.
-pub fn build_version(package_version: &str) -> String {
+/// Version of a Crypt executable, using the release stamp or the development checkout. The executable passes its own
+/// stamp (scripts/build-stamp.rs): kept here, it would compile every crate above this one again at each commit.
+pub fn build_version(package_version: &str, build: &str, commit: &str) -> String {
     let version = option_env!("CRYPT_RELEASE_VERSION").unwrap_or(package_version);
-    let build = env!("CRYPT_BUILD_NUMBER");
-    let commit = env!("CRYPT_RELEASE_COMMIT");
     let (sha, suffix) = commit.split_once('-').unwrap_or((commit, ""));
     let short: String = sha.chars().take(7).collect();
     let suffix = if suffix.is_empty() { String::new() } else { format!("-{suffix}") };

@@ -9,7 +9,11 @@ use std::time::Instant;
 use inbox_html::{ExportOptions, HtmlEngine, PrepareOptions, check_link, export_message, fetch_allowed, refused_address};
 
 fn cases() -> Vec<(String, String)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus/hostile");
+    cases_of("corpus/hostile")
+}
+
+fn cases_of(dir: &str) -> Vec<(String, String)> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir);
     let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -50,6 +54,151 @@ fn requests() {
         }
     }
     report(failures);
+}
+
+/// Two ways past a cleaner that judges a style by how it starts, or by its separate properties, and
+/// more by how it is spelled. Here the gate is behind the
+/// cleaner (`MailNetProvider`: blocked, there is no fetcher to ask). The export is read by a web
+/// engine: its policy refuses them, and no address may be left for it to refuse.
+#[test]
+fn a_tracker_behind_a_harmless_picture_or_in_a_fallback_asks_for_nothing() {
+    const PIXEL: &str = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+    const TRACKER: &str = "https://tracker.example.com/opened.png";
+    let styles = [
+        ("after a harmless picture", format!("background-image:url('{PIXEL}'), url('{TRACKER}')")),
+        ("after a harmless picture, in the shorthand", format!("background:url('{PIXEL}') no-repeat, url({TRACKER})")),
+        ("in a variable's fallback", format!("background:var(--nope, url('{TRACKER}'))")),
+        ("in a variable", format!("--there:url('{TRACKER}');background-image:var(--there)")),
+        ("a list marker's fallback", format!("display:list-item;list-style:var(--nope, url('{TRACKER}'))")),
+        ("a border's fallback", format!("border:8px solid;border-image:var(--nope, url('{TRACKER}') 8)")),
+        ("spelled with an escape", format!("background-image:u\\72l('{TRACKER}')")),
+        ("spelled with an escape a line break ends", format!("background-image:u\\72\r\nl('{TRACKER}')")),
+        ("its address spelled with escapes", "background-image:url('https\\3a //tracker.example\\2e com/opened.png')".to_owned()),
+        ("never closed", format!("background-image:url({TRACKER}")),
+        ("without a url()", format!("background-image:image-set('{TRACKER}' 1x)")),
+    ];
+    let mut failures = Vec::new();
+    for (name, style) in &styles {
+        let attribute = format!("<html><body><p>Hello there.</p><div style=\"width:80px;height:80px;{}\">x</div></body></html>", style.replace('"', "&quot;"));
+        let sheet = format!("<html><head><style>.a{{width:80px;height:80px;{style}}}</style></head><body><p>Hello there.</p><div class=a>x</div></body></html>");
+        for (place, html) in [("attribute", attribute), ("style sheet", sheet)] {
+            match engine().prepare(html.as_bytes(), &[], &PrepareOptions::default()) {
+                Ok(doc) if doc.remote_fetch_count() == 0 => {}
+                Ok(doc) => failures.push(format!("{name} ({place}): {} requests with pictures blocked", doc.remote_fetch_count())),
+                Err(e) => failures.push(format!("{name} ({place}): didn't prepare: {e:?}")),
+            }
+            // Opened in a browser or printed, a web engine reads it: no address left, and a policy
+            // that would refuse one.
+            let page = export_message(html.as_bytes(), &[], &ExportOptions { header: None, remote_images: false, width_pt: Some(720.0) });
+            if page.contains("tracker.example") {
+                failures.push(format!("{name} ({place}): the export still names the tracker"));
+            }
+            if !page.contains("default-src 'none'") || !page.contains("img-src data:") {
+                failures.push(format!("{name} ({place}): the export has no policy against it"));
+            }
+        }
+    }
+    // Written with character references, as only an attribute can be; and the old attribute.
+    for (name, tag) in [
+        ("a letter as a reference", r#"<div style="background-image:&#117;rl('https://tracker.example.com/a.png')">x</div>"#),
+        ("an escape as a reference", r#"<div style="background-image:u&#92;72 l('https://tracker.example.com/a.png')">x</div>"#),
+        ("the background attribute, as references", r#"<table background="&#104;ttps://tracker.example.com/a.png"><tr><td>x</td></tr></table>"#),
+    ] {
+        let page = export_message(format!("<html><body>{tag}</body></html>").as_bytes(), &[], &ExportOptions { header: None, remote_images: false, width_pt: Some(720.0) });
+        if page.contains("tracker.example") {
+            failures.push(format!("{name}: the export still names the tracker"));
+        }
+    }
+    // And what is the message's own stays.
+    let page = export_message(format!("<html><body><div style=\"color:#123;background:url('{PIXEL}') no-repeat\">x</div></body></html>").as_bytes(), &[], &ExportOptions { header: None, remote_images: false, width_pt: Some(720.0) });
+    if !page.contains(PIXEL) || !page.contains("no-repeat") {
+        failures.push("a picture written in was taken out of the export".to_owned());
+    }
+    report(failures);
+}
+
+fn exported(html: &str) -> String {
+    export_message(html.as_bytes(), &[], &ExportOptions { header: None, remote_images: false, width_pt: Some(720.0) })
+}
+
+/// Trackers written so that the pass over the text takes them for something else, or so that one
+/// reading of a style makes the next see a new address in it.
+/// (`INBOX_EXPORTS=folder` writes the pages there, and the corpus's, to open in a browser beside a
+/// server that logs what is asked of it.)
+#[test]
+fn an_export_names_no_tracker_whichever_pass_would_have_missed_it() {
+    const T: &str = "https://tracker.example.com/a.png";
+    let mut tricks: Vec<(String, String)> = [
+        ("a picture's address as references", format!("<img src=\"&#104;ttps{}\" width=80 height=80 alt=Hello>", &T[5..])),
+        ("a picture's address across a line", format!("<img src=\"ht\ntps{}\" width=80 height=80 alt=Hello>", &T[5..])),
+        ("a style in what looks like a title", format!("<title><style></title><div style=\"background:&#117;rl({T})\">x</div>")),
+        ("a picture in what looks like a style", format!("<title><style></title><img src=\"{T}\" width=80 height=80></style>")),
+        ("an SVG shape's fill", format!("<svg width=80 height=80><rect width=80 height=80 fill=\"url({T}#a)\"/></svg>")),
+        ("an SVG shape's fill, escaped", format!("<svg width=80 height=80><rect width=80 height=80 fill=\"u\\72l({T}#a)\"/></svg>")),
+        ("an SVG shape's filter", format!("<svg width=80 height=80><rect width=80 height=80 filter=\"url('{T}#a')\"/></svg>")),
+    ]
+    .map(|(name, html)| (name.to_owned(), html))
+    .into();
+    for (name, style) in [
+        // Each reading writes the digit out, which then belongs to the escape before it.
+        ("an escape inside an escape", format!("background-image:u\\7\\32 l('{T}')")),
+        ("an escape inside that", format!("background-image:u\\7\\3\\32  l('{T}')")),
+        ("and one more", format!("background-image:u\\7\\3\\3\\32   l('{T}')")),
+        ("a set with a parenthesis in a string", format!("background-image:image-set('\\')' 5x, '{T}' 1x)")),
+        ("a set with a parenthesis in a comment", format!("background-image:image-set(/*)*/ '{T}' 1x)")),
+    ] {
+        tricks.push((format!("{name} (attribute)"), format!("<div style=\"width:80px;height:80px;{style}\">x</div>")));
+        tricks.push((format!("{name} (style sheet)"), format!("<style>.a{{width:80px;height:80px;{style}}}</style><div class=a>x</div>")));
+    }
+    if let Some(dir) = std::env::var_os("INBOX_EXPORTS") {
+        for (i, (_, html)) in tricks.iter().enumerate() {
+            std::fs::write(PathBuf::from(&dir).join(format!("trick-{i:02}.html")), exported(html)).unwrap();
+            std::fs::write(PathBuf::from(&dir).join(format!("trick-{i:02}.raw.html")), html).unwrap();
+        }
+        for (name, html) in cases_of("corpus").into_iter().chain(cases()) {
+            std::fs::write(PathBuf::from(&dir).join(&name), exported(&html)).unwrap();
+        }
+    }
+    let mut failures = Vec::new();
+    for (name, html) in &tricks {
+        let page = exported(html);
+        // A string left over from a style that went leads nowhere; an address in one would.
+        if live(&page) {
+            failures.push(format!("{name}: {}", page.split("</style>").last().unwrap_or(&page)));
+        }
+    }
+    report(failures);
+}
+
+/// Whether a page still has the tracker where a browser would fetch it from. (An escape left in a
+/// function's name, `u\000007 2l(…)`, makes it one no browser knows; a short one could be read as
+/// the letter it was meant to spell.)
+fn live(page: &str) -> bool {
+    page.contains("tracker.example") && ["src=\"http", "url(", "image-set(", "\\7", "\\3"].iter().any(|k| page.contains(k))
+}
+
+/// Letters of several bytes and escapes cut short, everywhere the export looks for something.
+#[test]
+fn an_export_reads_a_style_in_any_letters() {
+    const PARTS: &[&str] = &[
+        "url(", "URL('", "u\\72l(", "image-set(", "@import ", "@media ", "expression(", "content:", "微软雅黑", "é", "👩‍👩‍👧", "\u{200d}", "\u{feff}", "\\", "\\5FAE", "\\1F600 ", "\\110000", "\\d800", "\\7\\32 ", "\r\n", "\n",
+        "'", "&quot;", ")", "(", ";", ":", "{", "}", "/*", "*/", "data:image/png,", "#", "https://tracker.example.com/a", "background:", "color:red", " ", "&#117;", "&", "&amp;",
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..4_000 {
+        let css: String = (0..12).map(|_| PARTS[next(PARTS.len())]).collect();
+        let html = format!("<style>.a{{{css}}}</style><p>before</p><div class=a style=\"{css}\">x</div><p>after</p>");
+        let page = exported(&html);
+        assert!(!page.contains("url(https://tracker") && !page.contains("url('https://tracker"), "{css:?}\n{page}");
+    }
+    let kept = exported("<p style=\"font-family:'微软雅黑','\\5B8B\\4F53',Arial;background:linear-gradient(90deg,rgba(1,2,3,.5) 10%,#fff);color:#123\">你好 👋</p>");
+    assert!(kept.contains("'微软雅黑','\\005B8B \\004F53 ',Arial") && kept.contains("linear-gradient(90deg,rgba(1,2,3,.5) 10%,#fff)") && kept.contains("你好 👋"), "{kept}");
 }
 
 /// The export for a browser or a printer carries nothing that runs, navigates, submits or

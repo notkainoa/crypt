@@ -136,7 +136,18 @@ impl Worker {
             let ids = self.store.scoped_targets("@live", a, conversation)?;
             let ids = self.store.messages_from(a, ids, sender)?;
             if !ids.is_empty() {
-                self.store.queue_mail(a, conversation, &ids, &MailAction::Label { collection: inbox, apply: true }, now)?;
+                // A folder account has no labels: there the mail is moved. (Gmail over IMAP has them.)
+                let back = match self.store.queue_mail(a, conversation, &ids, &MailAction::Label { collection: inbox.clone(), apply: true }, now) {
+                    Err(inbox_store::Error::Invalid("action not available")) => self.store.queue_mail(a, conversation, &ids, &MailAction::Move { collection: inbox }, now),
+                    done => done,
+                };
+                // One that can't go back holds up none of the others, and stays listed: out of the
+                // inbox and out of the list, nobody would find it.
+                if let Err(e) = back {
+                    crate::log::note("screener: mail can't be put back", e.to_string());
+                    self.store.screen(&Held { account: a.clone(), conversation: conversation.clone(), entry: String::new(), sender: sender.clone(), no: false }, now)?;
+                    continue;
+                }
             }
             keys.push(Key::new(a, conversation));
         }

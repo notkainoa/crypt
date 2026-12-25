@@ -79,6 +79,24 @@ pub static RETRY: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M13 8.25A5 5 0 1 1 11.35 4.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M11.75 1.75V4.75H8.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+/// Undo: Try again's circle the other way round. (Reply's own arrow means Reply, nowhere else.)
+pub static UNDO: Icon = Icon {
+    name: "inbox-undo",
+    view: 16.0,
+    body: r#"<path d="M3 8.25A5 5 0 1 0 4.65 4.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M4.25 1.75V4.75H7.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// Something went wrong or needs the person. (The cross closes things.)
+pub static ALERT: Icon = Icon {
+    name: "inbox-alert",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M8 4.9V8.4" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><circle cx="8" cy="10.9" r="0.8" fill="currentColor"/>"#,
+};
+/// Something worth knowing.
+pub static INFO: Icon = Icon {
+    name: "inbox-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.25" fill="none"/><circle cx="8" cy="5.1" r="0.8" fill="currentColor"/><path d="M8 7.6V11.1" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
 pub static PLUS: Icon = Icon {
     name: "inbox-plus",
     view: 16.0,
