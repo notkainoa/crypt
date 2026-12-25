@@ -835,6 +835,357 @@ fn a_copy_filed_under_another_sender_is_not_sent_again() {
 }
 
 impl App {
+    /// A send comes to this state, and how long it took. It is asked about it all the while.
+    fn comes_to(&mut self, op: i64, state: &str, limit: Duration) {
+        let until = Instant::now() + limit;
+        loop {
+            let now = self.sending(op).0;
+            if now == state {
+                return;
+            }
+            assert!(Instant::now() < until, "still {now}, not {state}: {:?}", self.state());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    /// "Send again", pressed until the account has a hand free for it.
+    fn send_again(&mut self, op: i64) -> Result<Answer, Fault> {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            match self.ask(Command::RetrySend(op)) {
+                Err(Fault::Full) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                said => return said,
+            }
+        }
+    }
+    /// Rounds asked for, until the mailbox here says so.
+    fn round_until(&mut self, what: &str, so: impl Fn(&Store, &str) -> bool) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !so(&self.store(), &self.account) {
+            let said = self.ask(Command::Sync(self.account.clone()));
+            assert!(Instant::now() < until, "{what}: never; {said:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    fn comes_to_by_asking(&mut self, op: i64, state: &str, limit: Duration) {
+        let until = Instant::now() + limit;
+        while self.sending(op).0 != state {
+            let said = self.ask(Command::DriveOutgoing(op));
+            assert!(Instant::now() < until, "not {state}: {said:?}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    fn check_again(&mut self, op: i64) -> String {
+        match self.ask(Command::DriveOutgoing(op)) {
+            Ok(Answer::Submission(o)) => o.state,
+            other => panic!("check again: {other:?}"),
+        }
+    }
+}
+
+/// The server takes a message, is gone before it answers, and gives the copy in Sent a Message-ID of its
+/// own. All the rest of it is the same, so it went: nobody is asked, and nothing goes twice.
+#[test]
+fn a_sent_copy_under_another_id_is_known_again() {
+    let folder = Folder::new("renamed");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(200), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "new_id": true}));
+    let op = app.send("Renamed");
+    app.comes_to(op, "accepted", Duration::from_secs(60));
+    assert!(server.made("filed under another id") > 0);
+    assert_eq!(server.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").len(), 1);
+}
+
+/// The copy comes late: the question stands until then, whoever asks. As it comes, it is answered by
+/// itself, and by "Check again" too.
+#[test]
+fn a_sent_copy_that_comes_late_answers_the_question() {
+    for pressed in [false, true] {
+        let folder = Folder::new("late-copy");
+        let Some(mut server) = Server::start(&folder, 1, None) else { return };
+        // Pressed: it doesn't look for mail by itself, so what answers is the press.
+        let mut app = App::add(&folder, &server, if pressed { Duration::from_secs(3_600) } else { Duration::from_millis(200) }, true);
+        app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+        server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+        let op = app.send("Late");
+        app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+        assert_eq!(app.check_again(op), "unconfirmed", "there is no copy anywhere");
+        server.ask(json!({"do": "file"}));
+        if pressed {
+            assert_eq!(app.check_again(op), "accepted", "it is in Sent");
+        }
+        app.comes_to(op, "accepted", Duration::from_secs(12));
+        assert_eq!(server.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").len(), 1);
+    }
+}
+
+/// A question an earlier build left open ("this may already have been sent") is answered too: by itself,
+/// or as the person says "Send anyway", which looks first. Only with no copy there does that send it.
+#[test]
+fn a_question_left_open_is_answered_before_anything_is_sent_again() {
+    for (name, copy, anyway, went) in [("by-itself", true, false, 1), ("anyway", true, true, 1), ("anyway-gone", false, true, 2)] {
+        let folder = Folder::new(name);
+        let Some(mut server) = Server::start(&folder, 1, None) else { return };
+        let mut app = App::add(&folder, &server, Duration::from_millis(200), true);
+        app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+        server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+        let op = app.send("Left open");
+        app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+        app.engine.take().expect("running").join();
+        {
+            let mut st = Store::open(&app.profile, true).expect("open");
+            st.enable_projection(0).expect("projection");
+            st.refuse_maybe_sent(op, None).expect("as an earlier build left it");
+        }
+        if copy {
+            server.ask(json!({"do": "file"}));
+        }
+        app.start();
+        if anyway {
+            app.ask(Command::SendAnyway(op)).unwrap_or_else(|f| panic!("{name}: {f:?}"));
+        }
+        app.comes_to(op, "accepted", Duration::from_secs(40));
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(server.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").len(), went, "{name}");
+    }
+}
+
+impl Server {
+    /// NO to reading any whole message, or the one with this number; nothing else.
+    fn deny_whole(&mut self, uid: Option<u64>) {
+        let uid = uid.map_or_else(|| r"\S+".to_owned(), |n| n.to_string());
+        self.ask(json!({"do": "deny", "asked": format!(r"^UID FETCH {uid} .*BODY(?!.*HEADER)(?!STRUCTURE)")}));
+    }
+    fn deny_nothing(&mut self) {
+        self.ask(json!({"do": "deny", "asked": null}));
+    }
+    fn went(&mut self) -> usize {
+        self.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").len()
+    }
+}
+
+/// Two questions are open, and the first one's copy can't be read: the second is answered all the same.
+#[test]
+fn one_sent_copy_that_cannot_be_read_holds_up_no_other() {
+    let folder = Folder::new("two-open");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    let ops = ["First", "Second"].map(|subject| {
+        server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+        let op = app.send(subject);
+        app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+        op
+    });
+    app.engine.take().expect("running").join();
+    server.ask(json!({"do": "file"}));
+    let dump = server.ask(json!({"do": "dump", "user": USER}));
+    let first = dump["folders"]["Sent"]["messages"].as_array().expect("messages").iter().filter(|m| m[3].as_str().is_some_and(|m| m.contains("own-"))).map(|m| m[0].as_u64().expect("uid")).min().expect("the first copy");
+    server.deny_whole(Some(first));
+    app.start();
+    app.comes_to(ops[1], "accepted", Duration::from_secs(40));
+    assert!(server.made("denied") > 0, "the first was never asked for");
+    assert_eq!(app.sending(ops[0]).0, "unconfirmed");
+    server.deny_nothing();
+    assert_eq!(app.check_again(ops[0]), "accepted");
+    assert_eq!(server.went(), 2);
+}
+
+/// Much was sent since: an old question is answered all the same.
+#[test]
+fn an_old_sent_copy_is_found_behind_all_that_was_sent_since() {
+    let folder = Folder::new("old-question");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+    let op = app.send("Long ago");
+    app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+    app.engine.take().expect("running").join();
+    server.ask(json!({"do": "file"}));
+    // (Every second one is deleted again: a line of numbers that aren't in a row is a long one.)
+    for n in 0..420 {
+        server.ask(json!({"do": "put", "user": USER, "in": "Sent", "raw": format!("From: Bea <bea@mail.test>\r\nTo: Cid <cid@mail.test>\r\nSubject: Since {n}\r\nMessage-ID: <since-{n}@mail.test>\r\nDate: Fri, 25 Dec 2026 12:00:00 +0000\r\n\r\nHello\r\n")}));
+    }
+    for n in (0..420).step_by(2) {
+        server.ask(json!({"do": "take", "user": USER, "in": "Sent", "mid": format!("since-{n}@mail.test")}));
+    }
+    // (A server that refuses a long line.)
+    server.ask(json!({"do": "deny", "asked": r"^UID FETCH \S{450,}(?!.*(FLAGS|INTERNALDATE)).*DATE"}));
+    app.start();
+    app.comes_to(op, "accepted", Duration::from_secs(60));
+    assert_eq!(server.made("denied"), 0, "all asked for in one line");
+    assert_eq!(server.went(), 1);
+}
+
+/// "Send again", and the copy that is there can't be read just now: nothing was found out, so nothing is
+/// sent. Once it can be read, it was sent.
+#[test]
+fn send_again_sends_nothing_when_the_look_fails() {
+    let folder = Folder::new("again-unread");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+    let op = app.send("Once");
+    app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+    server.deny_whole(None);
+    server.ask(json!({"do": "file"}));
+    let said = app.send_again(op);
+    // (What is sent again waits ten seconds.)
+    std::thread::sleep(Duration::from_secs(13));
+    assert_eq!((app.sending(op).0.as_str(), server.went()), ("unconfirmed", 1), "{said:?}");
+    assert!(!matches!(said, Ok(_) | Err(Fault::Full | Fault::Invalid)), "it did look, and says that it couldn't: {said:?}");
+    assert!(server.made("denied") > 0, "it was never asked for");
+    server.deny_nothing();
+    assert_eq!(app.check_again(op), "accepted");
+    assert_eq!(server.went(), 1);
+}
+
+/// "Send again" finds nothing, and in the ten seconds before it goes the copy comes: it isn't sent.
+/// Also where the app is closed and opened again in them.
+#[test]
+fn a_copy_that_comes_after_send_again_stops_it() {
+    for closed in [false, true] {
+        let folder = Folder::new("just-in-time");
+        let Some(mut server) = Server::start(&folder, 1, None) else { return };
+        // It doesn't look for mail by itself, so what finds the copy is the send.
+        let mut app = App::add(&folder, &server, Duration::from_secs(3_600), true);
+        app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+        server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+        let op = app.send("Just in time");
+        app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+        app.send_again(op).expect("looked, and not there");
+        assert_eq!(app.sending(op).0, "held");
+        server.ask(json!({"do": "file"}));
+        if closed {
+            app.restart();
+        }
+        app.comes_to(op, "accepted", Duration::from_secs(40));
+        assert_eq!(server.went(), 1, "closed: {closed}");
+    }
+}
+
+/// While "Send again" still waits for the server, another look finds the copy. That it is in Sent is
+/// proven, and the older answer, "nothing there", doesn't take it back.
+#[test]
+fn what_is_proven_is_not_taken_back() {
+    let folder = Folder::new("proven");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_secs(3_600), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+    let op = app.send("Proven");
+    app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+    server.ask(json!({"do": "hold", "asked": r"^UID SEARCH .*SINCE", "in": "Sent", "user": USER}));
+    let until = Instant::now() + Duration::from_secs(20);
+    while server.made("held") == 0 {
+        assert!(Instant::now() < until, "it never looked");
+        // (Not waited for: its answer comes when the server's does.)
+        let _pressed = app.engine.as_mut().expect("running").submit(Command::RetrySend(op));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    server.ask(json!({"do": "file"}));
+    app.comes_to(op, "accepted", Duration::from_secs(30));
+    let filing = |app: &App| app.store().outgoing(op).expect("the send").filing;
+    assert_eq!(filing(&app), "confirmed");
+    server.ask(json!({"do": "let_go"}));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!((app.sending(op).0.as_str(), filing(&app).as_str(), server.went()), ("accepted", "confirmed", 1));
+}
+
+/// "Send again" where the Sent folder has another name now: not there is something else than not
+/// found, so nothing is sent and the person is asked. Also for an account that had none when it was
+/// added, got one later and has none again now: there was one when the mail went. If the folder never
+/// comes back, "Send anyway" sends.
+#[test]
+fn send_again_sends_nothing_when_the_sent_folder_is_gone() {
+    let known = |st: &Store, a: &str| st.imap_sent_box(a).is_ok_and(|sent| !sent.is_empty());
+    for (later, comes_back) in [(false, true), (true, true), (true, false)] {
+        let folder = Folder::new("sent-renamed");
+        let Some(mut server) = Server::start(&folder, 1, None) else { return };
+        let (gone, back) = if later { (json!({"drop": "Sent"}), json!({"make": "Sent", "use": ["\\Sent"]})) } else { (json!({"rename": ["Sent", "Elsewhere"]}), json!({"rename": ["Elsewhere", "Sent"]})) };
+        let change = |server: &mut Server, how: &Value| {
+            let mut c = how.clone();
+            (c["do"], c["user"]) = (json!("folder"), json!(USER));
+            server.ask(c);
+        };
+        if later {
+            change(&mut server, &gone);
+        }
+        let mut app = App::add(&folder, &server, Duration::from_secs(3_600), true);
+        app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+        if later {
+            assert_eq!(app.store().sent_box(&app.account).expect("asked"), "", "it has none");
+            change(&mut server, &back);
+            app.round_until("the Sent folder is known", known);
+        }
+        server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+        let op = app.send("Renamed folder");
+        app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+        server.ask(json!({"do": "file"}));
+        change(&mut server, &gone);
+        if later {
+            app.round_until("no Sent folder is known", |st, a| !known(st, a));
+            assert_eq!(app.store().sent_box(&app.account).expect("asked"), "", "it has none again");
+        }
+        let said = app.send_again(op);
+        std::thread::sleep(Duration::from_secs(13));
+        let asked = app.store().outgoing(op).expect("the send").failure;
+        assert_eq!((app.sending(op).0.as_str(), server.went()), ("rejected", 1), "later {later}: {said:?}");
+        assert!(matches!(asked, Some(inbox_api::SendFailure::MaybeSentElsewhere { entry: None })), "the person is asked: {asked:?}");
+        if !comes_back {
+            app.ask(Command::SendAnyway(op)).expect("sent anyway");
+            app.comes_to(op, "accepted", Duration::from_secs(30));
+            assert_eq!(server.went(), 2, "it goes when the person says so");
+            continue;
+        }
+        change(&mut server, &back);
+        if later {
+            server.ask(json!({"do": "file"}));
+        }
+        app.ask(Command::Sync(app.account.clone())).expect("a round");
+        app.round_until("the Sent folder is back", known);
+        app.comes_to_by_asking(op, "accepted", Duration::from_secs(20));
+        assert_eq!(server.went(), 1, "later {later}");
+    }
+}
+
+/// Two copies with the Message-ID it was sent with (the server filed one, and another program too):
+/// it went, and that isn't left unclear for ever.
+#[test]
+fn two_sent_copies_are_proof_too() {
+    let folder = Folder::new("two-copies");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "twice": true}));
+    let op = app.send("Twice there");
+    app.comes_to(op, "accepted", Duration::from_secs(40));
+    assert_eq!(server.went(), 1);
+}
+
+/// One word is different: that is another message, and the question stays the person's.
+#[test]
+fn a_sent_message_that_only_looks_like_it_answers_nothing() {
+    let folder = Folder::new("look-alike");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(200), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+    let op = app.send("Alike");
+    app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+    server.ask(json!({"do": "file", "words": ["Hello", "Hullo"]}));
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(app.check_again(op), "unconfirmed");
+    // The right one beside it is found all the same.
+    server.ask(json!({"do": "file"}));
+    app.comes_to(op, "accepted", Duration::from_secs(12));
+    assert_eq!(server.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").len(), 1);
+}
+
+impl App {
     /// The newest message of the inbox: its place, its key and its conversation.
     fn newest(&self) -> (String, String, String) {
         let (place, entry, ..) = self.store().known(&self.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").max_by_key(|k| k.1.rsplit(':').next().and_then(|n| n.parse::<u32>().ok())).expect("a message");

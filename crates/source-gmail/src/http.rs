@@ -374,6 +374,15 @@ pub trait Vault: Send + Sync {
     fn load(&self) -> Result<Zeroizing<String>>;
     fn replace(&self, token: &str) -> Result<()>;
 }
+/// What a sent copy is looked for by: its Date (a Unix time), when it came there (ms), its subject and
+/// whom it is to, sorted.
+#[derive(Clone)]
+pub(crate) struct SentMail {
+    pub date: Option<i64>,
+    pub at_ms: i64,
+    pub subject: String,
+    pub to: Vec<String>,
+}
 pub struct Api {
     pub diagnostics: bool,
     modify_grant: bool,
@@ -398,6 +407,9 @@ pub struct Api {
     answered: std::sync::Mutex<Option<Instant>>,
     /// The first count of every label, as far as it got (held while it goes on).
     pub(crate) counting: Mutex<crate::counts::Counting>,
+    /// Messages in Sent, once read: what is kept of them never changes, and a look for a sent copy
+    /// would read a hundred of them each time (Gmail::sent_mail).
+    pub(crate) sent_mails: std::sync::Mutex<std::collections::HashMap<String, SentMail>>,
     /// Round 12: why the last refresh was refused ("grantEnded", "clientInvalid"…), if it was.
     refusal: std::sync::Mutex<Option<&'static str>>,
     /// Test only: divide every request's quota cost by this, so a backfill of tens of
@@ -461,6 +473,7 @@ impl Api {
             counted: std::sync::Mutex::new(None),
             answered: std::sync::Mutex::new(None),
             counting: Default::default(),
+            sent_mails: Default::default(),
             refusal: std::sync::Mutex::new(None),
         })
     }

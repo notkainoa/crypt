@@ -867,7 +867,7 @@ impl Worker {
                 {
                     crate::log::ok_or_note(
                         "store: send_state failed",
-                        self.store.send_state(o.id, "unconfirmed"),
+                        self.store.doubt(o.id, "unconfirmed"),
                     );
                 }
             }

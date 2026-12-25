@@ -1730,6 +1730,35 @@ impl Gmail {
             end: more(Cursor::Relist { generation, base, labels, at: next_at, page: next_page, fetch: found })?,
         })
     }
+    /// What a sent copy is looked for by, of a message in Sent: read once. None: it is gone.
+    async fn sent_mail(&self, id: &str) -> Result<Option<http::SentMail>> {
+        let known = || self.api.sent_mails.lock().unwrap_or_else(|p| p.into_inner());
+        let read = known().get(id).cloned();
+        if read.is_some() {
+            return Ok(read);
+        }
+        let asked = query(&[("format", "metadata"), ("metadataHeaders", "Date"), ("metadataHeaders", "Subject"), ("metadataHeaders", "To"), ("fields", "id,internalDate,payload/headers")]);
+        let v: serde_json::Value = match self.api.get(&format!("messages/{}", valid(id)?), &asked, 20, 64 * 1024).await {
+            Err(e) if e.not_found() => return Ok(None),
+            v => v?,
+        };
+        let header = |name: &str| v["payload"]["headers"].as_array().into_iter().flatten().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))).and_then(|x| x["value"].as_str()).unwrap_or("").replace(['\r', '\n'], " ");
+        let parse = |line: String| mail_parser::MessageParser::new().parse_headers(line.as_bytes()).map(|m| (m.date().map(|d| d.to_timestamp()), parts::to_addresses(&m)));
+        let mut to = parse(format!("To: {}\r\n\r\n", header("To"))).map(|m| m.1).unwrap_or_default();
+        to.sort();
+        let mail = http::SentMail {
+            date: parse(format!("Date: {}\r\n\r\n", header("Date"))).and_then(|m| m.0),
+            at_ms: v["internalDate"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0),
+            subject: header("Subject"),
+            to,
+        };
+        let mut known = known();
+        if known.len() >= 2_000 {
+            known.clear();
+        }
+        known.insert(id.to_owned(), mail.clone());
+        Ok(Some(mail))
+    }
     async fn verify_identity(&self) -> Result<()> {
         let mut identity = self.api.identity.lock().await;
         if identity.is_none() {
@@ -2426,6 +2455,28 @@ impl s::Source for Gmail {
             Ok(s::domain::one_click_signed(&sigs, &results, |id| id == s::domain::GOOGLE))
         })
     }
+    fn sent_at<'a>(&'a self, date: i64, _sent: &'a str, near: bool) -> s::Call<'a, Vec<String>> {
+        Box::pin(async move {
+            self.verify_identity().await?;
+            // About when it was sent, so that an old one isn't lost behind all that was sent since; and the
+            // newest, for one filed later.
+            let near_it = format!("after:{} before:{}", date - 300, date + 300);
+            let then = format!("after:{} before:{}", date - 86_400, date + 2 * 86_400);
+            let since = format!("after:{}", date + 2 * 86_400);
+            let mut ids: Vec<String> = vec![];
+            for (q, most) in if near { vec![(&near_it, "100")] } else { vec![(&then, "100"), (&since, "25")] } {
+                let l: serde_json::Value = self.api.get("messages", &query(&[("labelIds", "SENT"), ("q", q.as_str()), ("maxResults", most), ("fields", "messages(id)")]), 5, 64 * 1024).await?;
+                ids.extend(l["messages"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).map(str::to_owned));
+            }
+            let mut out = vec![];
+            for m in ids.iter().map(String::as_str) {
+                if self.sent_mail(m).await?.is_some_and(|mail| mail.date == Some(date)) {
+                    out.push(self.mid(valid(m)?));
+                }
+            }
+            Ok(out)
+        })
+    }
     fn sent_elsewhere<'a>(&'a self, entries: &'a [String], mids: &'a [String], looks: &'a [s::SentLook], _sent: &'a str) -> s::Call<'a, Option<(String, bool)>> {
         Box::pin(async move {
             self.verify_identity().await?;
@@ -2466,15 +2517,10 @@ impl s::Source for Gmail {
             let after = looks.iter().map(|l| l.after_ms).min().unwrap_or(0);
             let l: serde_json::Value = self.api.get("messages", &query(&[("labelIds", "SENT"), ("maxResults", "25"), ("fields", "messages(id)")]), 5, 64 * 1024).await?;
             for m in l["messages"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()) {
-                let v: serde_json::Value = self.api.get(&format!("messages/{}", valid(m)?), &query(&[("format", "metadata"), ("metadataHeaders", "Subject"), ("metadataHeaders", "To"), ("fields", "id,internalDate,payload/headers")]), 5, 64 * 1024).await?;
-                let at: i64 = v["internalDate"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0);
+                let Some(http::SentMail { at_ms: at, subject, to, .. }) = self.sent_mail(m).await? else { continue };
                 if at + 60_000 < after {
                     continue;
                 }
-                let h = |name: &str| v["payload"]["headers"].as_array().into_iter().flatten().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))).and_then(|x| x["value"].as_str()).unwrap_or("").to_owned();
-                let subject = h("Subject");
-                let mut to: Vec<String> = mail_parser::MessageParser::new().parse_headers(format!("To: {}\r\n\r\n", h("To").replace(['\r', '\n'], " ")).as_bytes()).map(|p| parts::to_addresses(&p)).unwrap_or_default();
-                to.sort();
                 if looks.iter().any(|l| l.subject.trim() == subject.trim() && { let mut w = l.to.clone(); w.sort(); w == to } && at + 60_000 >= l.after_ms) {
                     return Ok(Some((self.mid(valid(m)?), true)));
                 }

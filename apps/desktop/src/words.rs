@@ -485,9 +485,10 @@ pub const ANSWER_SENDING: &str = "Sending your answer…";
 pub const MAY_HAVE_GONE: &str = "This may already have been sent.";
 /// The same at the end of its row in Drafts.
 pub const DRAFT_ROW_WENT: &str = "May have been sent";
-/// Round 17. A sent message looks like this one but nothing proves it is (the engine's
-/// MaybeSentElsewhere): the person decides, with Send anyway and Edit beside it.
-pub const MAYBE_SENT: &str = "This may already have been sent: a sent message has the same subject and recipients.";
+/// Round 17. A sent message looks like this one but nothing proves it is, or there is no Sent folder
+/// any more to look in (the engine's MaybeSentElsewhere): the person decides, with Send anyway and
+/// Edit beside it.
+pub const MAYBE_SENT: &str = "This may already have been sent. Look in Sent, or ask the recipient, before you send it again.";
 
 /// It can't go yet, and goes by itself when it can: where it is meanwhile (Sent leads with it).
 pub const NOT_SENT_YET: &str = "Not sent yet. It's waiting in Sent, under On its way.";

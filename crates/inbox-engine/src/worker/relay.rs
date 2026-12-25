@@ -42,7 +42,7 @@ impl Worker {
         match o.state.as_str() {
             // Given before a restart, and to whom isn't known: it may have gone.
             "uncertain" if !self.mesh.relays.contains_key(&op) => {
-                self.store.send_state(op, "unconfirmed")?;
+                self.store.doubt(op, "unconfirmed")?;
                 self.changed(vec![o.account.clone()], vec![], true, false, false, false)?;
             }
             // It may have gone from elsewhere already: asked here, before it's given to another.
@@ -175,7 +175,7 @@ impl Worker {
                         "a message relayed to {to} may have been sent ({e:?} after no answer): unconfirmed"
                     ),
                 );
-                self.store.send_state(op, "unconfirmed")
+                self.store.doubt(op, "unconfirmed")
             }
             // It may be there: that server alone, again.
             Err(PeerError::Unreachable) => {

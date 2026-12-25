@@ -919,6 +919,12 @@ pub trait Source: Send + Sync {
     fn fetch_part<'a>(&'a self, _request: PartRequest, _sink: &'a mut dyn PartSink) -> Call<'a, PartReceipt> {
         Box::pin(async { Err(SourceError::Unsupported) })
     }
+    /// The messages in `sent` whose Date is this second (a Unix time): of those that came there
+    /// about then, and of the newest, for a copy filed much later. Gone where there is no such folder.
+    /// `near`: only those of the minutes around it, where that spares the server work, else none.
+    fn sent_at<'a>(&'a self, _date: i64, _sent: &'a str, _near: bool) -> Call<'a, Vec<String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
     /// The whole message as the provider keeps it (RFC 5322 bytes), read without marking it
     /// read; Limit past `cap` bytes.
     fn raw_message<'a>(&'a self, _entry: &'a str, _cap: usize) -> Call<'a, Vec<u8>> {

@@ -35,6 +35,7 @@ mod microsoft;
 mod invites;
 pub(crate) mod opencode;
 mod sending;
+mod sure;
 mod followup;
 mod quiet;
 mod know;
@@ -340,6 +341,12 @@ enum Done {
         candidate: google_clients::Candidate,
         host: String,
         result: Result<Option<source_gmail::oauth::ClientProblem>>,
+    },
+    /// Sent copies looked for once more.
+    Sure {
+        a: String,
+        after: sure::After,
+        result: Result<Vec<(i64, Result<sure::Seen>)>>,
     },
     /// A draft's save to the account, done or failed.
     DraftSaved {
@@ -700,6 +707,8 @@ struct Worker {
     repaired_in_session: bool,
     /// Drafts saved to the account: what waits, what runs (worker/draft_sync.rs).
     drafts: draft_sync::DraftSync,
+    /// Sends nobody knows the end of, looked for in Sent again.
+    sure: sure::Sure,
     draft_tx: broadcast::Sender<DraftChange>,
     /// Repairs of the store as they go (Engine::subscribe_repair).
     repair_tx: crate::RepairSignal,
@@ -860,7 +869,7 @@ attach::clean_partial(&o.profile);
     store.init_local_journal()?;
     let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),clean_held:Default::default(),snooze_held:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
-      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,triage:Default::default(),chat_runs:Default::default()};
+      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,triage:Default::default(),chat_runs:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
     crate::log::ok_or_note("store: collect_blobs failed", w.store.collect_blobs(&w.dir));
@@ -936,6 +945,7 @@ attach::clean_partial(&o.profile);
     w.launch_check();
     w.resume_drafts();
     w.compare_folders_once();
+    w.sure_open();
     crate::log::ok_or_note("check messages", w.tidy_checks());
     // Set up any outstanding outgoing transport.
     w.send_setup_soon();
@@ -983,6 +993,7 @@ attach::clean_partial(&o.profile);
       let expiry=w.prepared.values().map(|p|p.expires).min();
       // A draft's quiet ended (or FlushDraft): saved to the account.
       let draft_due=w.next_draft_due();
+      let sure_due=w.sure_due();
       // A snooze's return or a scheduled send (round 11): the app only (automatic sync).
       // An unreadable message's next read (round 12): the app only (automatic sync), online.
       let problem_due=if w.auto&&w.path!=NetworkPath::Offline{w.next_problem_due().map(|t|Instant::now()+Duration::from_millis((t-submission::now()).clamp(0,3_600_000) as u64))}else{None};
@@ -1005,6 +1016,7 @@ attach::clean_partial(&o.profile);
         _=tokio::time::sleep_until(send_due.as_ref().map(|v|v.0).unwrap_or_else(Instant::now).into()),if send_due.is_some()=>{if let Some((_,a))=send_due{w.schedule_mail(&a)?;}}
         _=tokio::time::sleep_until(clean_due.as_ref().map(|v|v.0).unwrap_or_else(Instant::now).into()),if clean_due.is_some()=>{if let Some((_,a))=clean_due&& !w.clean_drafts_for(&a,None).unwrap_or(false){crate::log::ok_or_note("store: draft_cleanup_defer failed",w.store.draft_cleanup_defer(&a));}}
         _=tokio::time::sleep_until(draft_due.unwrap_or_else(Instant::now).into()),if draft_due.is_some()=>w.drafts_tick(),
+        _=tokio::time::sleep_until(sure_due.unwrap_or_else(Instant::now).into()),if sure_due.is_some()=>w.sure_tick(),
         _=tokio::time::sleep_until(problem_due.unwrap_or_else(Instant::now).into()),if problem_due.is_some()=>{crate::log::ok_or_note("unreadable tick failed",w.problems_tick().map(|_|()));},
         _=tokio::time::sleep_until(later_due.unwrap_or_else(Instant::now).into()),if later_due.is_some()=>{crate::log::ok_or_note("later tick failed",w.later_tick());},
         _=tokio::time::sleep_until(open_due.unwrap_or_else(Instant::now).into()),if open_due.is_some()=>w.open_turn(None,false).await,
@@ -1657,6 +1669,10 @@ impl Worker {
             Command::DriveOutgoing(op) | Command::RetrySend(op) => {
                 let retry = matches!(c, Command::RetrySend(_));
                 let s = self.store.outgoing(op)?;
+                // "Check again" looks as "Send again" does.
+                if !retry && self.sure_can(&s) {
+                    return self.sure_look(&s.account, vec![op], sure::After::Say(id, op));
+                }
                 if !retry && (s.state == "submitting" || s.filing == "filing") {
                     return Err(Fault::Full);
                 }
@@ -2611,11 +2627,12 @@ impl Worker {
                 Answer::Configured
             }
             Command::SendAnyway(op) => {
-                self.store.send_anyway(op, submission::now())?;
+                // It may have come to Sent since the question was asked.
                 let o = self.store.outgoing(op)?;
-                self.schedule_mail(&o.account)?;
-                self.changed(vec![o.account.clone()], vec![], true, false, false, false)?;
-                Answer::Submission(self.explained(o))
+                if o.state == "rejected" && self.sure_can(&o) && self.sure_look(&o.account, vec![op], sure::After::Send(id, op)).is_ok() {
+                    return Ok(());
+                }
+                self.sure_send(op)?
             }
             Command::Unreadable(account) => {
                 let a = account.map(|n| self.account_id(&n)).transpose()?;
@@ -4449,6 +4466,7 @@ impl Worker {
         }
         if r.as_ref().is_ok_and(|complete| *complete) {
             self.scan_attachments(a);
+            self.sure_round(a);
             if self.peers.is_some() {
                 self.read_to_its_end(a);
             }
@@ -5002,6 +5020,7 @@ impl Worker {
                 let result = if self.fetches(&a) { result } else { Err(Fault::Stale) };
                 self.finish_auth_fill(a, result)
             }
+            Done::Sure { a, after, result } => self.finish_sure(&a, after, result),
             Done::DraftSaved { id, a, rev, result } => self.finish_draft_save(id, a, rev, result),
             Done::ClientChecked { id, add, candidate, host, result } => self.finish_client(id, add, candidate, host, result),
             Done::AttachScan { a, result } => {
