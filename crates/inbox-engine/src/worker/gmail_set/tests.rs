@@ -158,6 +158,8 @@ struct World {
     _dir: Profile,
     server: Server,
     sets: Sets,
+    /// One change at a time, as before.
+    singly: bool,
     /// Connections made for changes.
     sign_ins: usize,
 }
@@ -233,7 +235,7 @@ fn world(name: &str, n: u32, sets: bool) -> World {
     }
     store.ingest_target(A, changes).unwrap();
     let server = Server(Lock::new(Gmail { mail, trouble: Trouble::None, stubborn: None }));
-    World { store, _dir: Profile(dir), server, sets: Sets { off: !sets, ..Sets::default() }, sign_ins: 0 }
+    World { store, _dir: Profile(dir), server, sets: Sets::default(), singly: !sets, sign_ins: 0 }
 }
 fn entry(i: u32) -> String {
     format!("{A}:gm:{i}")
@@ -250,7 +252,7 @@ impl World {
     fn step(&mut self) -> bool {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let found = self.store.next_set(A, MOST, &self.sets.alone).unwrap().unwrap();
-        if !self.sets.off && found.len() > 1 {
+        if !self.singly && self.sets.takes(&found) {
             self.sign_ins += 1;
             let (op, jobs, members) = take(&mut self.store, found).unwrap();
             let result = rt.block_on(self.server.apply_alike(op, members)).map_err(Fault::from);
@@ -441,6 +443,137 @@ fn undo_while_a_set_is_under_way_or_in_doubt_ends_where_it_began() {
         w.work();
         assert_eq!((w.there(), w.here()), (start.there(), start.here()), "{trouble:?}");
     }
+}
+/// A set claimed, undone before its answer, and settled with this answer.
+fn undone_under_way(w: &mut World, op: i64, answer: impl FnOnce(&World, s::BoundOperation, Vec<s::SetMember>) -> Result<s::SetReport>) -> i64 {
+    let found = w.store.next_set(A, MOST, &w.sets.alone).unwrap().unwrap();
+    assert!(w.sets.takes(&found));
+    let (change, jobs, members) = take(&mut w.store, found).unwrap();
+    let undo = w.undo(op);
+    let result = answer(w, change, members);
+    settle(&mut w.store, &mut w.sets, jobs, result).unwrap();
+    assert!(w.store.sending_jobs(A).unwrap().is_empty());
+    undo
+}
+fn states(w: &World, op: i64) -> BTreeSet<String> {
+    w.ends(op).into_iter().map(|e| e.1).collect()
+}
+#[test]
+fn what_was_undone_before_anything_was_sent_never_is() {
+    let start = world("unsent-start", 6, true);
+    let untouched = |n: usize, failed| Ok(s::SetReport { members: vec![SetOutcome::Untouched; n], refused: false, failed });
+    // No connection; one that went before the first command; a refusal; a server that says to wait.
+    for case in 0..5 {
+        let mut w = world("unsent", 6, true);
+        let op = w.queue(1..=6, &MailAction::Archive);
+        let undo = undone_under_way(&mut w, op, |_, _, members| match case {
+            0 => Err(Fault::Offline),
+            1 => Err(Fault::ServerRefused),
+            2 => Err(Fault::Invalid),
+            3 => untouched(members.len(), Some(s::SourceError::Offline)),
+            _ => untouched(members.len(), None),
+        });
+        assert_eq!((states(&w, op), states(&w, undo)), (["canceled".to_owned()].into(), ["canceled".to_owned()].into()), "case {case}");
+        assert_eq!(w.work(), 0, "case {case}: nothing is sent, not even to be taken back");
+        assert_eq!((w.there(), w.here()), (start.there(), start.here()), "case {case}");
+    }
+}
+/// One that was sent, one that may have been, and the rest that wasn't: each ends as it began, and only
+/// the first two are asked about again.
+#[test]
+fn a_set_cut_in_the_middle_and_undone_ends_where_it_began() {
+    let start = world("cut-start", 6, true);
+    for made in [false, true] {
+        let mut w = world("cut", 6, true);
+        let op = w.queue(1..=6, &MailAction::Archive);
+        undone_under_way(&mut w, op, |w, change, members| {
+            let mut g = w.server();
+            for m in &members[..if made { 2 } else { 1 }] {
+                g.mail.get_mut(&m.key).unwrap().change(&change);
+            }
+            let mut out = vec![SetOutcome::Untouched; members.len()];
+            (out[0], out[1]) = (SetOutcome::Changed, SetOutcome::Unsure);
+            Ok(s::SetReport { members: out, refused: false, failed: Some(s::SourceError::Offline) })
+        });
+        let open: Vec<_> = w.ends(op).into_iter().filter(|e| e.1 != "canceled").map(|e| (e.0, e.1)).collect();
+        assert_eq!(open, [(entry(1), "applied".to_owned()), (entry(2), "uncertain".to_owned())]);
+        w.work();
+        assert_eq!((w.there(), w.here()), (start.there(), start.here()), "{made}");
+    }
+}
+/// The person moved mail to a label and took it back while another device put that label on, or moved the
+/// mail. What the other device did stays, and nothing is sent.
+#[test]
+fn an_undo_leaves_what_another_device_did() {
+    let mut w = world("device", 8, true);
+    // (The odd ones have no label yet.)
+    let op = {
+        let targets: Vec<(String, Vec<String>)> = [1, 3, 5, 7].iter().map(|i| (format!("t{i}"), vec![entry(*i)])).collect();
+        w.store.queue_mail_many(A, &targets, &MailAction::Move { collection: folder("work") }, NOW).unwrap().unwrap()
+    };
+    {
+        let mut g = w.server();
+        g.mail.get_mut(&entry(1)).unwrap().labels.insert("work".into());
+        g.mail.get_mut(&entry(3)).unwrap().labels.insert("work".into());
+        g.mail.get_mut(&entry(5)).unwrap().uid = 91;
+        let m = g.mail.get_mut(&entry(7)).unwrap();
+        (m.home, m.uid) = ("trash", 92);
+    }
+    let as_the_other_left_it = w.there();
+    let undo = undone_under_way(&mut w, op, |w, change, members| {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let report = rt.block_on(w.server.apply_alike(change, members)).map_err(Fault::from)?;
+        assert_eq!(report.members, [SetOutcome::Partly, SetOutcome::Partly, SetOutcome::Elsewhere, SetOutcome::Elsewhere]);
+        Ok(report)
+    });
+    assert_eq!(states(&w, op), ["canceled".to_owned()].into());
+    assert_eq!(states(&w, undo), ["canceled".to_owned()].into());
+    assert_eq!(w.work(), 0);
+    assert_eq!(w.there(), as_the_other_left_it);
+}
+/// Mail goes by itself only after sets that got nowhere, and never because the server wants less.
+#[test]
+fn only_sets_that_get_nowhere_are_given_up() {
+    let round = |w: &mut World, sent: usize, failed: s::SourceError| {
+        let found = w.store.next_set(A, MOST, &w.sets.alone).unwrap().unwrap();
+        let (_, jobs, members) = take(&mut w.store, found).unwrap();
+        let mut out = vec![SetOutcome::Untouched; members.len()];
+        out[..sent].fill(SetOutcome::Changed);
+        settle(&mut w.store, &mut w.sets, jobs, Ok(s::SetReport { members: out, refused: false, failed: Some(failed) })).unwrap();
+    };
+    let slow = || s::SourceError::Provider(s::ProviderFailure { retry_after: Some(60), ..s::ProviderFailure::local(s::FailureKind::RateLimited, "rateLimited") });
+    let mut w = world("nowhere", 20, true);
+    w.queue(1..=20, &MailAction::Archive);
+    for _ in 0..5 {
+        round(&mut w, 0, slow());
+        round(&mut w, 2, s::SourceError::Offline);
+    }
+    assert!(w.sets.alone.is_empty(), "ten are done, and the server only asked for a pause");
+    for n in 0..TRIES {
+        assert!(w.sets.alone.is_empty(), "{n}");
+        round(&mut w, 0, s::SourceError::Offline);
+    }
+    assert_eq!(w.sets.alone.len(), 10);
+}
+/// A folder that keeps no stars says nothing about All Mail.
+#[test]
+fn one_mailbox_that_takes_no_sets_leaves_the_others_theirs() {
+    let mut w = world("one-folder", 4, true);
+    w.queue(1..=4, &MailAction::Star(true));
+    let mut found = w.store.next_set(A, MOST, &w.sets.alone).unwrap().unwrap();
+    for (_, at) in &mut found {
+        *at = at.replace(":all:", ":work:");
+    }
+    assert!(w.sets.takes(&found));
+    let (_, jobs, _) = take(&mut w.store, found.clone()).unwrap();
+    settle(&mut w.store, &mut w.sets, jobs, Err(Fault::Invalid)).unwrap();
+    assert!(!w.sets.takes(&found), "stars in that folder");
+    w.sets.alone.clear();
+    let here = w.store.next_set(A, MOST, &w.sets.alone).unwrap().unwrap();
+    assert!(w.sets.takes(&here), "stars in All Mail");
+    w.work();
+    w.queue(1..=4, &MailAction::Archive);
+    assert_eq!(w.work(), 1);
 }
 #[test]
 fn an_app_that_stops_in_the_middle_goes_on_from_there() {

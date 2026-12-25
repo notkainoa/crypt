@@ -458,14 +458,23 @@ impl Store {
             .optional()?;
         Ok(found.filter(|(_, _, role)| j.verb == "flag" || role == "archive").map(|(folder, location, _)| (folder, location)))
     }
-    /// Jobs claimed and not settled go back into the outbox, each in the state given.
-    pub fn put_back(&mut self, jobs: &[(i64, &str)]) -> Result<()> {
+    /// Jobs claimed and not settled go back into the outbox, each in the state given ("queued":
+    /// nothing of it was sent). One the person has undone meanwhile must not be queued again: it would
+    /// be sent first and only then taken back. Those stay claimed and are returned, to be settled as
+    /// "canceled" with their undo. (Stopped before that, they are in doubt at the next start, and are
+    /// looked at before anything is sent.)
+    pub fn put_back(&mut self, jobs: &[(i64, &str)]) -> Result<std::collections::BTreeSet<i64>> {
         let tx = self.db.transaction()?;
+        let mut undone = std::collections::BTreeSet::new();
         for (j, state) in jobs {
+            if *state == "queued" && tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job WHERE wait_for=?1 AND state='waiting')", [j], |r| r.get(0))? {
+                undone.insert(*j);
+                continue;
+            }
             tx.execute("UPDATE write_job SET state=?2 WHERE j=?1 AND state='sending'", params![j, state])?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(undone)
     }
     /// Witnesses for a batch's moves, kept before anything moves (recover_move reads them).
     pub fn set_witnesses(&mut self, w: &[(i64, String)]) -> Result<()> {

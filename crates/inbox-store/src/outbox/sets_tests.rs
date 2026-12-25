@@ -165,11 +165,32 @@ fn read_and_star_are_sets_and_one_change_at_a_time_for_a_mail() {
     let claimed = st.claim_batch(&st.receipt(done).unwrap()).unwrap();
     assert_eq!(claimed.len(), 5);
     assert!(next(&st, "ana").is_empty());
-    st.put_back(&[(claimed[0].id, "queued"), (claimed[1].id, "uncertain")]).unwrap();
+    assert!(st.put_back(&[(claimed[0].id, "queued"), (claimed[1].id, "uncertain")]).unwrap().is_empty());
     assert_eq!(next(&st, "ana").len(), 2);
     st.finish_batch(&claimed, "applied", None).unwrap();
     assert_eq!(next(&st, "ana").len(), 3);
     finish(&mut st, again);
+}
+/// Undone while it was being sent: never queued again, and back in doubt only as before.
+#[test]
+fn what_was_undone_meanwhile_is_not_queued_again() {
+    let (_dir, mut st) = store("undone");
+    account(&mut st, "ana", GMAIL, 3);
+    let done = queue(&mut st, "ana", true, &[1, 2, 3], &MailAction::Archive);
+    let claimed = st.claim_batch(&st.receipt(done).unwrap()).unwrap();
+    let undo = st.undo_mail(done, NOW).unwrap().unwrap();
+    let kept = st.put_back(&[(claimed[0].id, "queued"), (claimed[1].id, "queued"), (claimed[2].id, "uncertain")]).unwrap();
+    assert_eq!(kept, [claimed[0].id, claimed[1].id].into());
+    let states = |st: &Store, op| st.receipt(op).unwrap().into_iter().map(|j| (j.entry, j.state)).collect::<std::collections::BTreeMap<_, _>>();
+    let of = |st: &Store, op, j: &Job| states(st, op)[&j.entry].clone();
+    assert_eq!(of(&st, done, &claimed[0]), "sending", "until it is settled");
+    st.finish_batch(&claimed[..2], "canceled", None).unwrap();
+    for j in &claimed[..2] {
+        assert_eq!((of(&st, done, j), of(&st, undo, j)), ("canceled".into(), "canceled".into()));
+    }
+    // This one may have been made: it is looked at first.
+    assert_eq!((of(&st, done, &claimed[2]), of(&st, undo, &claimed[2])), ("uncertain".into(), "waiting".into()));
+    assert!(st.next_write("ana", 0).unwrap().is_some_and(|j| j.id == claimed[2].id && j.undo_requested));
 }
 #[test]
 fn trash_spam_and_mail_nobody_has_seen_in_all_mail_go_by_themselves() {

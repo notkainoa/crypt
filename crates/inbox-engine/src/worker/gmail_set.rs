@@ -16,10 +16,22 @@ const TRIES: u8 = 3;
 pub(super) struct Sets {
     /// Jobs that go by themselves.
     alone: BTreeSet<i64>,
-    /// Sets cut short since the last that wasn't.
+    /// Sets cut short since the last that wasn't, or that got somewhere.
     cut: u8,
-    /// The server has no sets to offer (All Mail can't be written to, say).
-    off: bool,
+    /// Mailboxes that don't take a change from a set, and which change (All Mail can't be written to,
+    /// or a folder keeps no stars). The others go on having theirs.
+    off: BTreeSet<(String, String)>,
+    /// The mailbox and the change of the set under way.
+    now: (String, String),
+}
+impl Sets {
+    /// Whether what next_set found goes as a set.
+    fn takes(&mut self, found: &[(Job, String)]) -> bool {
+        let Some((j, at)) = found.first() else { return false };
+        let what = if j.verb == "flag" { j.patches.first().map_or("", |p| p.0.as_str()) } else { j.verb.as_str() };
+        self.now = (at.rsplitn(3, ':').nth(2).unwrap_or_default().to_owned(), what.to_owned());
+        found.len() > 1 && !self.off.contains(&self.now)
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Next {
@@ -70,7 +82,9 @@ fn settle(store: &mut Store, sets: &mut Sets, jobs: Vec<Job>, result: Result<s::
     let (mut outcomes, refused, failed, began) = match result {
         Ok(r) => (r.members, r.refused, r.failed.map(Fault::from), true),
         Err(f) if for_good(&f) => {
-            sets.off |= f == Fault::Invalid;
+            if f == Fault::Invalid {
+                sets.off.insert(sets.now.clone());
+            }
             (vec![s::SetOutcome::Untouched; jobs.len()], true, None, false)
         }
         Err(f) => (vec![s::SetOutcome::Untouched; jobs.len()], false, Some(f), false),
@@ -78,30 +92,37 @@ fn settle(store: &mut Store, sets: &mut Sets, jobs: Vec<Job>, result: Result<s::
     outcomes.resize(jobs.len(), s::SetOutcome::Unsure);
     let mut settled: BTreeMap<&'static str, Vec<Job>> = BTreeMap::new();
     let mut back = vec![];
-    let mut left = vec![];
     for (j, outcome) in jobs.into_iter().zip(outcomes) {
         match next(&j, outcome, refused, failed.is_some()) {
             Next::Settled(state) => settled.entry(state).or_default().push(j),
-            Next::Again { state, alone } => {
-                back.push((j.id, state));
-                if alone {
-                    sets.alone.insert(j.id);
-                } else {
-                    left.push(j.id);
-                }
-            }
+            Next::Again { state, alone } => back.push((j, state, alone)),
         }
     }
-    if failed.is_none() {
+    // As the store has them now, not as they were when the set began: undone meanwhile and nothing
+    // sent, neither the change nor its undo ever is.
+    let undone = store.put_back(&back.iter().map(|(j, state, _)| (j.id, *state)).collect::<Vec<_>>())?;
+    let mut left = vec![];
+    for (j, _, alone) in back {
+        if undone.contains(&j.id) {
+            settled.entry("canceled").or_default().push(j);
+        } else if alone {
+            sets.alone.insert(j.id);
+        } else {
+            left.push(j.id);
+        }
+    }
+    // One at a time takes a sign-in each: not for a server that asks for fewer, nor while sets, though
+    // cut short, still get somewhere.
+    let slow_down = failed.as_ref().is_some_and(|f| matches!(f.trouble_kind(), TroubleKind::RateLimited));
+    if failed.is_none() || !settled.is_empty() {
         sets.cut = 0;
-    } else if began {
+    } else if began && !slow_down {
         sets.cut += 1;
         if sets.cut >= TRIES {
             sets.cut = 0;
             sets.alone.extend(left.into_iter().take(s::SET_PART));
         }
     }
-    store.put_back(&back)?;
     let mut threads = BTreeSet::new();
     for (state, jobs) in settled {
         store.finish_batch(&jobs, state, None)?;
@@ -113,9 +134,9 @@ fn settle(store: &mut Store, sets: &mut Sets, jobs: Vec<Job>, result: Result<s::
 impl Worker {
     /// Some(false): the account's next change goes by itself. None: not a Gmail account over IMAP.
     pub(super) fn start_gmail_set(&mut self, a: &str, req: Option<u64>, limit: Option<usize>) -> Result<Option<bool>> {
-        let sets = &self.accounts.get(a).ok_or(Fault::Invalid)?.sets;
+        let sets = &mut self.accounts.get_mut(a).ok_or(Fault::Invalid)?.sets;
         let Some(found) = self.store.next_set(a, MOST, &sets.alone)? else { return Ok(None) };
-        if sets.off || found.len() < 2 {
+        if !sets.takes(&found) {
             return Ok(Some(false));
         }
         let remote = self.remote(a)?;
