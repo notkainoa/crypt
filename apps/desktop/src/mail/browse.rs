@@ -489,6 +489,7 @@ impl Mail {
     }
     /// The browser closes where it is: nothing to go back to, and nothing reopened.
     fn browse_closed(&mut self) {
+        self.files.leave_page();
         self.browse.place = None;
         self.browse.saving = None;
         self.browse.asked.clear();

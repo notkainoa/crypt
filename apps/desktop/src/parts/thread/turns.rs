@@ -114,10 +114,10 @@ pub fn photos(m: &ReaderMessage) -> Vec<&FileInfo> {
     out
 }
 
-/// A photo's pixels, once it's here and decoded at a size for the column.
-fn pixels(mail: &Mail, message: &str, a: &FileInfo) -> Option<(rune::Pixels, [f32; 2])> {
+/// A photo's pixels, once it's here and decoded, large enough to fill `room` (points).
+fn pixels(mail: &Mail, message: &str, a: &FileInfo, room: [f32; 2]) -> Option<(rune::Pixels, [f32; 2])> {
     match mail.files().picture(message, &a.id) {
-        Some(files::State::Ready { path, detected, bytes, .. }) => mail.files().photo(path, detected.as_deref().unwrap_or(&a.mime), *bytes),
+        Some(files::State::Ready { path, detected, bytes, .. }) => mail.files().photo(path, detected.as_deref().unwrap_or(&a.mime), *bytes, room),
         _ => None,
     }
 }
@@ -156,7 +156,7 @@ fn tile<S: Host>(k: &Kit, mail: &Mail, message: &str, a: &FileInfo, nth: usize, 
             }
             false
         });
-    match pixels(mail, message, a) {
+    match pixels(mail, message, a, [w, h]) {
         Some((px, [pw, ph])) => {
             let s = if contain { (w / pw).min(h / ph) } else { (w / pw).max(h / ph) };
             t = t.child(el().size((pw * s).round(), (ph * s).round()).pixels(&px).a11y_hidden());
@@ -179,7 +179,7 @@ fn grid<S: Host>(k: &Kit, mail: &Mail, message: &str, list: &[&FileInfo], width:
     let body = match n {
         0 => col(),
         1 => {
-            let shape = pixels(mail, message, list[0]).map(|(_, [w, h])| h / w).unwrap_or(0.75);
+            let shape = pixels(mail, message, list[0], [width, 160.0]).map(|(_, [w, h])| h / w).unwrap_or(0.75);
             col().child(t(list[0], 1, width, (width * shape).clamp(160.0, 460.0), None))
         }
         2 => row().gap(GAP).child(t(list[0], 1, half, half, None)).child(t(list[1], 2, half, half, None)),
@@ -491,7 +491,7 @@ fn turn<S: Host>(k: &Kit, mail: &Mail, c: &Ctx, run: &[&ReaderMessage]) -> El {
             // A second message in the run: its own time, a little air above it.
             w = w.pt(sp.para / 2.0).child(text(when(mail, m.header.date)).font(sp.time).color(i.faint).role("note").label(mail.clock().full_date(m.header.date)));
         }
-        let inline_ctx = InlineCtx::new(mail, m);
+        let inline_ctx = InlineCtx::new(mail, m, c.text_w);
         if !shown.is_empty() {
             w = w.child(turn_words::<S>(k, &shown, &refs, sp, c.text_w, &inline_ctx));
         }

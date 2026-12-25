@@ -17,6 +17,7 @@ pub mod commands;
 pub mod dir;
 pub mod machine;
 pub mod files;
+mod pictures;
 pub mod invite;
 pub mod quote;
 pub mod shield;
@@ -10761,6 +10762,7 @@ impl Mail {
             // The page left keeps a while (going back shows it at once), with its bodies: not one
             // that's being read again, or was and waits for a text or failed, since it lacks what
             // changed.
+            self.files.leave_page();
             let left = std::mem::take(&mut self.reader);
             let again = left.held.is_some() || left.failed.is_some() || left.key.as_ref().is_some_and(|k| self.want_reader.as_ref().is_some_and(|(w, ..)| w == k) || self.reader_busy && self.reader_asked.as_ref() == Some(k));
             // Stepped is true only when moving directly between two open conversations, never
@@ -14171,6 +14173,7 @@ impl Mail {
             }
             self.reader.was_open = false;
             self.reader.hold_open_until = None;
+            self.files.leave_page();
             let item = Item::Thread(thread);
             let item = match self.opened_from.take() {
                 Some((from, opened)) if self.finder.is_none() && item == Item::Thread(opened.clone()) && self.list.position(&from).is_some() => from,

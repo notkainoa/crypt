@@ -161,6 +161,12 @@ fn window_toggle_shown(mail: &crate::mail::Mail, fault_blocking: bool) -> bool {
     (docked || drawer_no_band) && !mail.directory().none() && !fault_blocking
 }
 
+/// The screen's pixels to a point of this frame, which photos are kept for. The text size is in it
+/// already: Rune measures again with it.
+pub(crate) fn photo_scale<S>(cx: &Cx<S>) -> f32 {
+    cx.env().scale
+}
+
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mail = &s.mail;
     // Drops land on the drawer only where this frame's layout shows it.
@@ -186,6 +192,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     inbox_html_rune::set_touch(cx.touch_controls());
     // Sender HTML is painted at the pixels the frame will show it at.
     s.html.set_scale(cx.env().scale * zoom);
+    mail.files().set_scale(photo_scale(cx));
     let (width, height) = cx.layout_with(ROOT, |r| (r[2].round(), r[3].round())).unwrap_or((1280.0, 820.0));
     let safe = cx.safe_area().map(|n| n / zoom);
     // With the keyboard up there's no home indicator under the page.

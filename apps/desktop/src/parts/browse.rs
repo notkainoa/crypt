@@ -279,7 +279,7 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
     // The picture's box: the tile's inner width, three quarters as tall.
     let bw = (w - 2.0 * PAD).max(0.0);
     let bh = (bw * 0.75).round();
-    let thumb = ready.as_ref().and_then(|(path, detected, bytes)| state.thumb(path, detected.as_deref().unwrap_or(&hit.mime), *bytes));
+    let thumb = ready.as_ref().and_then(|(path, detected, bytes)| state.photo(path, detected.as_deref().unwrap_or(&hit.mime), *bytes, [bw, bh]));
     let inside = match thumb {
         // Cropped to cover the box, centred.
         Some((px, [pw, ph])) => {

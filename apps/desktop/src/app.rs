@@ -8790,7 +8790,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // The preview's picture finished decoding (or another file is shown): ask for the frame
     // that draws it in its place.
     let ready = s.preview.as_ref().and_then(crate::preview::Preview::pictures_ready);
-    let picture_landed = std::mem::replace(&mut s.preview_ready, ready) != ready;
+    // So does a file's picture in the reader, the attachment browser or the composer.
+    let picture_landed = (std::mem::replace(&mut s.preview_ready, ready) != ready) | s.mail.files().picture_landed();
     s.leave_composer(tx);
     s.tend_typed(now);
     keys_settle(s, tx);
@@ -9211,7 +9212,7 @@ pub(crate) fn setup(s: &mut App, waker: Waker) {
         *slot = Some(waker.clone());
     }
     // Pictures of fetched image attachments decode off the main thread and wake it when done.
-    s.mail.files_mut().set_images(rune::ImageCache::new(waker.clone()));
+    s.mail.files_mut().set_images(waker.clone());
     // Inbox's own Quick Look decodes its pictures the same way (preview.rs).
     crate::preview::set_images(rune::ImageCache::new(waker.clone()));
     // People's pictures beside their names in a conversation's turns (mail/faces.rs).

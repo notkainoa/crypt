@@ -465,7 +465,7 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
     // A downloaded picture's preview, decoded (the file's own pixels and size).
     let preview = |part: &str, mime: &str| -> Option<(rune::Pixels, [f32; 2])> {
         match state.picture(&id, part) {
-            Some(files::State::Ready { path, detected, bytes, .. }) => state.thumb(path, detected.as_deref().unwrap_or(mime), *bytes),
+            Some(files::State::Ready { path, detected, bytes, .. }) => state.photo(path, detected.as_deref().unwrap_or(mime), *bytes, [TILE_W, TILE_H]),
             _ => None,
         }
     };
@@ -600,7 +600,7 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
         // The picture of a fetched image, large enough to recognise (the row taller for it),
         // cropped to fill its square.
         let thumb = match state.picture(&id, &a.id) {
-            Some(files::State::Ready { path, .. }) => state.thumb(path, mime, n),
+            Some(files::State::Ready { path, .. }) => state.photo(path, mime, n, [PREVIEW, PREVIEW]),
             _ => None,
         };
         let pictured = thumb.is_some();
@@ -2041,6 +2041,8 @@ fn apply_html_dims([nw, nh]: [f32; 2], w: Option<f32>, h: Option<f32>) -> [f32; 
 pub(super) struct InlineCtx<'a> {
     mail: &'a Mail,
     m: &'a ReaderMessage,
+    /// The width of the text its images sit in.
+    measure: f32,
     html_imgs: std::cell::OnceCell<Vec<HtmlImg>>,
     used_cids: std::cell::RefCell<std::collections::HashSet<String>>,
     used_files: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -2048,10 +2050,11 @@ pub(super) struct InlineCtx<'a> {
 }
 
 impl<'a> InlineCtx<'a> {
-    pub(super) fn new(mail: &'a Mail, m: &'a ReaderMessage) -> Self {
+    pub(super) fn new(mail: &'a Mail, m: &'a ReaderMessage, measure: f32) -> Self {
         Self {
             mail,
             m,
+            measure,
             html_imgs: std::cell::OnceCell::new(),
             used_cids: std::cell::RefCell::new(std::collections::HashSet::new()),
             used_files: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -2061,6 +2064,15 @@ impl<'a> InlineCtx<'a> {
 
     pub(super) fn used_file(&self, part_id: &str) -> bool {
         self.used_files.borrow().contains(part_id)
+    }
+
+    /// The place an image is drawn in (`apply_html_dims`, then `inline_image_el`).
+    fn room(&self, w: Option<f32>, h: Option<f32>) -> [f32; 2] {
+        let measure = self.measure.max(32.0);
+        match (w, h) {
+            (None, Some(h)) => [0.0, h],
+            (w, h) => [w.map_or(measure, |w| w.min(measure)), h.unwrap_or(0.0)],
+        }
     }
 
     fn imgs(&self) -> &[HtmlImg] {
@@ -2079,7 +2091,7 @@ impl<'a> InlineCtx<'a> {
             if let Some(part) = found {
                 self.used_cids.borrow_mut().insert(part.content_id.to_ascii_lowercase());
                 let key = format!("{}/cid/{}", self.m.header.id, part.content_id);
-                return self.mail.files().inline_image(&key, &part.mime, &part.bytes).map(|(px, sz)| (px, apply_html_dims(sz, w, h)));
+                return self.mail.files().inline_image(&key, &part.mime, &part.bytes, self.room(w, h)).map(|(px, sz)| (px, apply_html_dims(sz, w, h)));
             }
         }
         self.match_attachment(stem, w, h)
@@ -2102,7 +2114,7 @@ impl<'a> InlineCtx<'a> {
         self.used_files.borrow_mut().insert(found.id.clone());
         match self.mail.files().picture(&self.m.header.id, &found.id) {
             Some(files::State::Ready { path, detected, bytes, .. }) => {
-                self.mail.files().photo(path, detected.as_deref().unwrap_or(&found.mime), *bytes).map(|(px, sz)| (px, apply_html_dims(sz, w, h)))
+                self.mail.files().photo(path, detected.as_deref().unwrap_or(&found.mime), *bytes, self.room(w, h)).map(|(px, sz)| (px, apply_html_dims(sz, w, h)))
             }
             _ => None,
         }
@@ -2153,7 +2165,7 @@ impl<'a> InlineCtx<'a> {
                         .unwrap_or((None, None));
                     self.used_cids.borrow_mut().insert(part.content_id.to_ascii_lowercase());
                     let key = format!("{}/cid/{}", self.m.header.id, part.content_id);
-                    if let Some((px, sz)) = self.mail.files().inline_image(&key, &part.mime, &part.bytes) {
+                    if let Some((px, sz)) = self.mail.files().inline_image(&key, &part.mime, &part.bytes, self.room(w, h)) {
                         return Some((px, apply_html_dims(sz, w, h), if alt.is_empty() { "Inline image".to_owned() } else { alt.to_owned() }));
                     }
                 }
@@ -2163,7 +2175,7 @@ impl<'a> InlineCtx<'a> {
                 {
                     self.used_files.borrow_mut().insert(a.id.clone());
                     if let Some(files::State::Ready { path, detected, bytes, .. }) = self.mail.files().picture(&self.m.header.id, &a.id)
-                        && let Some((px, sz)) = self.mail.files().photo(path, detected.as_deref().unwrap_or(&a.mime), *bytes)
+                        && let Some((px, sz)) = self.mail.files().photo(path, detected.as_deref().unwrap_or(&a.mime), *bytes, self.room(None, None))
                     {
                         return Some((px, sz, if alt.is_empty() { file_name(&a.name, a.original_name.as_deref()) } else { alt.to_owned() }));
                     }
@@ -3381,7 +3393,7 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
         }
         (content, _) => match content {
             ContentState::Loaded => {
-                let inline_ctx = InlineCtx::new(mail, m);
+                let inline_ctx = InlineCtx::new(mail, m, card_inner_width(look, pane()));
                 let split = split.as_ref();
                 let mut b = match split.filter(|s| !s.shown.is_empty()) {
                     Some(s) => body.child(prose::<S>(k, &s.shown, &s.refs, look.body, quote_font, 0, card_inner_width(look, pane()), Some(&inline_ctx)).key("body")),
@@ -3443,7 +3455,7 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
             && let Some(s) = split.as_ref()
         {
             let base = s.folded.iter().map(|b| b.level).min().unwrap_or(0);
-            let inline_ctx = InlineCtx::new(mail, m);
+            let inline_ctx = InlineCtx::new(mail, m, card_inner_width(look, pane()));
             body = body.child(prose::<S>(k, &s.folded, &s.refs, quote_font, quote_font, base, card_inner_width(look, pane()), Some(&inline_ctx)).key("quoted"));
         }
     }
@@ -4550,7 +4562,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         shield::revision(),
         mail.directory().revision,
         html.revision,
-        (mail.files().photos_ready(), crate::mail::faces::revision()),
+        (mail.files().pictures_ready(), crate::mail::faces::revision()),
         (in_summary, can_toggle_summary, has_eligible_summary, triage_rev, mail.ai.triage_rev, retriage_busy, summary::mode_rev()),
     );
     let to = mail
