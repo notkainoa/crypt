@@ -1016,7 +1016,7 @@ fn verify_llm_item(
         let k = k.trim();
         let v = v.trim();
         if !k.is_empty() && !v.is_empty() && numbers_copied(v, verify_src.as_ref()) && may_say(k) && may_say(v) && !of_hushed(k) {
-            let copyable = v.bytes().any(|b| b.is_ascii_digit());
+            let copyable = !pre.device_code && v.bytes().any(|b| b.is_ascii_digit());
             facts.push(SummaryFact {
                 label: k.chars().take(32).collect(),
                 value: v.chars().take(80).collect(),
@@ -1141,6 +1141,7 @@ fn verify_llm_item(
         prompt_injection: false,
         trust_tier: pre.trust_tier,
         nothing_to_pay: super::verify::nothing_to_pay(pre),
+        device_code: pre.device_code,
     };
     let reader_actions = sanitize_reader_actions(reader_candidates, &reader_ctx);
     let quick_replies = sanitize_quick_replies(item.heuristic.record.quick_replies.clone(), &reader_ctx);
@@ -1183,6 +1184,7 @@ fn resolve_llm_action(
     let pre = &snap.pre;
     let link = spec.link.and_then(|idx| resolve_link_index(&pre.links, idx));
     match spec.kind.trim().to_ascii_lowercase().as_str() {
+        "copy_code" if pre.device_code => None,
         "copy_code" => {
             let code = spec
                 .code
@@ -1409,6 +1411,30 @@ mod tests {
             !metadata_header.contains("https://billing.acme.com/pay/4821"),
             "Links header must only expose 1-based index, label, and host — never raw URLs"
         );
+    }
+
+    /// Whatever the AI answers, a device code has no Copy: on the row, in the reader, or as a fact.
+    #[test]
+    fn the_ai_gives_no_copy_to_a_device_code() {
+        let now = 1_797_552_000_000i64;
+        let copies = |subject: &str, body: &str, code: &str| {
+            let json = format!(r#"{{"results":[{{"id":"1","job":"update","sure":true,"confidence":0.9,"injection":false,"short":"Sign-in code","facts":{{"Code":"{code}"}},"action":{{"kind":"copy_code","code":"{code}"}}}}]}}"#);
+            let rec = verify_llm_item(&sample_item(subject, body, "Notifications", true), &parse_batch_json(&json).expect("parse")[0], "made-up", now);
+            let copy = |all: &[SuggestedAction]| all.iter().any(|a| a.kind == ActionKind::CopyCode);
+            (copy(&rec.row_actions), copy(&rec.reader_actions), rec.summary.is_some_and(|s| s.facts.iter().any(|f| f.copyable)))
+        };
+        for (subject, body, code) in [
+            ("Your Forgeline device code", "Enter device code W3K9-QT2F at https://forgeline.example/login/device. Expires in 15 minutes.", "W3K9-QT2F"),
+            ("Sign in to Harbor", "Your code is WDJB-MJHT. Type it on your device.", "WDJB-MJHT"),
+            ("Sign in to Harbor", "Your code is W3K9-QT2F.", "W3K9-QT2F"),
+            ("Sign in to Harbor", "Your device code is 482913.", "482913"),
+        ] {
+            assert_eq!(copies(subject, body, code), (false, false, false), "{body}");
+        }
+        for (body, code) in [("Your verification code is 482913.", "482913"), ("Verification code: 482913. You're signing in on a new device. \u{a9} 2019-2026 Harbor", "482913"), ("Your verification code is K7Q2MX.", "K7Q2MX")] {
+            let (row, reader, _) = copies("Your Harbor verification code", body, code);
+            assert!(row && reader, "{body}");
+        }
     }
 
     #[test]

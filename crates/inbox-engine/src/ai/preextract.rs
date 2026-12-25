@@ -119,6 +119,8 @@ pub struct PreExtracted {
     pub due_date_only: bool,
     /// Verbatim OTP / verification code when sign-in intent is present.
     pub otp_code: Option<String>,
+    /// It asks for a device code (`signin::asks_for_device_code`): nothing in it is offered to copy as one.
+    pub device_code: bool,
     /// Package tracking references.
     pub tracking: Vec<TrackingRef>,
     /// Flight numbers / booking locator references.
@@ -200,6 +202,7 @@ pub fn preextract(input: &PreExtractInput<'_>) -> PreExtracted {
     let due_date_ms = extract_due_date_ms(&format!("{}\n{own_text}", input.subject), input.message_date_ms);
     let near_due_ms = if due_date_ms.is_none() { near_deadline_ms(&format!("{}\n{own_text}", input.subject), input.message_date_ms) } else { None };
     let otp_code = extract_otp(input.subject, &visible_text);
+    let device_code = inbox_core::signin::asks_for_device_code(input.subject, &visible_text);
     let tracking = extract_tracking(&combined);
     let flight_refs = extract_flights(&combined);
 
@@ -251,6 +254,7 @@ pub fn preextract(input: &PreExtractInput<'_>) -> PreExtracted {
         own_text,
         hush: crate::ai::glance::Hush::default(),
         otp_code,
+        device_code,
         tracking,
         flight_refs,
         links,
@@ -1440,9 +1444,9 @@ fn civil_to_ms(year: i16, month: i8, day: i8) -> Option<i64> {
     Some(zoned.timestamp().as_millisecond())
 }
 
-/// Extract a verbatim OTP / sign-in code when sign-in intent words are present.
+/// Extract a verbatim OTP / sign-in code when sign-in intent words are present, never a device code.
 pub fn extract_otp(subject: &str, visible_text: &str) -> Option<String> {
-    if !inbox_core::signin::intent(subject, visible_text) {
+    if !inbox_core::signin::intent(subject, visible_text) || inbox_core::signin::asks_for_device_code(subject, visible_text) {
         return None;
     }
     for source in [subject, visible_text] {

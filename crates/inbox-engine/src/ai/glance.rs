@@ -256,7 +256,7 @@ pub fn read_for_triage(s: &Source<'_>) -> Option<(Glance, bool)> {
     if let Some(booking) = ld.booking {
         return Some((Glance::Booking(booking), true));
     }
-    if let Some(code) = code(s.subject, s.text) {
+    if let Some(code) = code_of(s) {
         return Some((Glance::Code(Code { code }), false));
     }
     // A parcel whose state nothing says isn't told as one: a row could only guess "Shipped".
@@ -348,7 +348,7 @@ pub fn read(s: &Source<'_>) -> Option<Glance> {
     if let Some(booking) = ld.booking {
         return Some(Glance::Booking(booking));
     }
-    if let Some(code) = code(s.subject, s.text) {
+    if let Some(code) = code_of(s) {
         return Some(Glance::Code(Code { code }));
     }
     if let Some(package) = ld.package {
@@ -363,10 +363,21 @@ pub fn read(s: &Source<'_>) -> Option<Glance> {
     text_total(s).map(Glance::Total)
 }
 
+/// The code of a whole mail. The sender writes both its parts: what only the HTML calls a device code is one.
+fn code_of(s: &Source<'_>) -> Option<String> {
+    let for_a_device = || s.html.is_some_and(|h| inbox_core::signin::asks_for_device_code(s.subject, &inbox_core::html_to_text(cut(h, HTML_MAX))));
+    code(s.subject, s.text).filter(|_| !for_a_device())
+}
+
 /// A sign-in code alone, from a subject and a text (or a list row's preview): the same rule
 /// `read` uses for `Glance::Code`. Only one the mail itself calls a code, and only where nothing else
-/// in it could be the one: a wrong code with Copy beside it is worse than none.
+/// in it could be the one: a wrong code with Copy beside it is worse than none. Never a device code.
 pub fn code(subject: &str, text: &str) -> Option<String> {
+    if inbox_core::signin::asks_for_device_code(subject, text) { None } else { written_code(subject, text) }
+}
+
+/// The same, of whatever kind the code is: for saying what a mail was, not for offering it.
+pub(crate) fn written_code(subject: &str, text: &str) -> Option<String> {
     let subj = subject.to_ascii_lowercase();
     if VETO.iter().any(|word| has_word(&subj, word)) {
         return None;
@@ -736,6 +747,20 @@ fn code_ok(s: &str, low: &str, start: usize, end: usize) -> bool {
     }
     if s[end..].trim_start_matches(' ').starts_with('%') {
         return false;
+    }
+    // Half of "4829-KTXW" or of "W3K9-4829". One to three capitals before digits are none ("G-482913").
+    let dash = inbox_core::signin::is_dash;
+    let part = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
+    // (After a long dash four and no more: "482913—Harbor will never ask for it" goes on in words.)
+    let four = |rest: &str| rest.find(|c: char| !part(c)).unwrap_or(rest.len()) == 4 && !rest[4..].starts_with(char::is_alphanumeric);
+    if s[end..].strip_prefix(dash).is_some_and(|rest| if s[end..].starts_with('-') { rest.starts_with(part) } else { four(rest) }) {
+        return false;
+    }
+    if let Some(before) = s[..start].strip_suffix(dash) {
+        let run = &before[before.trim_end_matches(part).len()..];
+        if run.len() > 3 || run.contains(|c: char| c.is_ascii_digit()) || !run.is_empty() && !s[start..end].bytes().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
     }
     let word = s[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
     if low[word..start].contains("http") {
@@ -2196,6 +2221,23 @@ mod tests {
         assert_eq!(code("Your access code for case FC-2026-7180", "A document has been served on you.\n\nCase: FC-2026-7180\n\nTo view it enter:\n\nAccess code: 7714-0926").as_deref(), Some("77140926"));
         assert_eq!(code("Ready in locker 27", "OPEN IT  582 914\n\nThe code works once. If you close the door with something inside, call 555-0171."), None);
         assert_eq!(code("New door code from Monday", "Old code: 9135 - stops working Sunday\nNew code: 2748 - from Monday"), None);
+        for half in ["4829-KTXW", "W3K9-4829", "KTXW-4829", "4829\u{2013}1175", "KTXW\u{2013}4829", "KTX-K7Q2MX", "4829-KTX"] {
+            assert_eq!(code("Sign in to Harbor", &format!("Your code is {half}.")), None, "{half}: half a code is none");
+        }
+        for (whole, copied) in [("482913", "482913"), ("482-913", "482913"), ("G-482913", "482913"), ("OTP-482913", "482913"), ("K7Q2MX", "K7Q2MX")] {
+            let text = format!("Your code is {whole}. You're signing in on a new device.\n\n\u{a9} 2019-2026 Harbor");
+            assert_eq!(code("Sign in to Harbor", &text).as_deref(), Some(copied), "{whole}");
+        }
+        assert_eq!(code("Sign in to Harbor", "Your device code is 482913."), None);
+        for (text, copied) in [("Your code is 482913\u{2014}Harbor will never ask for it.", Some("482913")), ("Your code is 482913\u{2014}K7Q2MX.", Some("482913")), ("Your code is 4829\u{2014}HARB.", None)] {
+            assert_eq!(code("Sign in to Harbor", text).as_deref(), copied, "{text}");
+        }
+        // What only the HTML calls a device code is one, whatever stands in the plain part.
+        let plain = "Your code is 482913. Sign in to Harbor.";
+        for (html, shown) in [("<p>Your device code is <b>482913</b>.</p>", false), ("<p>Your code is <b>482913</b>, for your new device.</p>", true)] {
+            let s = source("Sign in to Harbor", None, plain, Some(html));
+            assert_eq!([read(&s), read_for_triage(&s).map(|(g, _)| g)].map(|g| matches!(g, Some(Glance::Code(_)))), [shown; 2], "{html}");
+        }
         assert_eq!(code("A gift card", "Card code: CKGF-88TL-QM20-4VXE\nPIN: 3106"), None);
         assert_eq!(code("Your code is inside", "YOUR CODE: WOOLLY25\n\n25% off one full-price knit."), None);
         // A meeting's and a locker's, for another day; one to sign in from a shop with lockers isn't.
