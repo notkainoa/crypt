@@ -10,8 +10,8 @@
 //!   mail is read);
 //! - else nothing, and the turn draws the person's initials on their colour.
 //!
-//! Lookups that leave the app run on a thread of their own, wake the window when they land, and
-//! happen once per address or domain a run. They run only in a window on the person's own
+//! Lookups that leave the app run on a thread of their own, wake the window when they find a picture,
+//! and happen once per address or domain a run. They run only in a window on the person's own
 //! profile: never in tests or tooling runs (which name a profile or a folder of their own). The
 //! demo's people have their own book (`DEMO_*`), so the demo never reads Contacts or the network.
 
@@ -157,6 +157,18 @@ fn slot(key: &str, start: impl FnOnce() -> Slot) -> Option<(rune::Pixels, [f32; 
     })
 }
 
+/// A lookup ended with `got`. Only a picture wakes the window: initials stand while it's looked
+/// for and when there is none, so an empty answer waits for the next draw.
+fn landed(key: String, got: Option<(Vec<u8>, bool)>) {
+    let found = got.is_some();
+    if let Ok(mut d) = DONE.lock() {
+        d.push((key, got));
+    }
+    if found {
+        wake();
+    }
+}
+
 fn ask(job: Job) -> Slot {
     let jobs = JOBS.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
@@ -167,10 +179,7 @@ fn ask(job: Job) -> Slot {
                     Job::Bimi(d) => (format!("b:{d}"), net::bimi(&d).map(|b| (b, true))),
                     Job::Gravatar(a) => (format!("g:{a}"), net::gravatar(&a).map(|b| (b, false))),
                 };
-                if let Ok(mut d) = DONE.lock() {
-                    d.push((key, got));
-                }
-                wake();
+                landed(key, got);
             }
         });
         Mutex::new(tx)
@@ -336,5 +345,37 @@ mod net {
     }
     pub fn gravatar(_address: &str) -> Option<Vec<u8>> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How often each kind of answer has the rows and the open mail built again, and what an
+    /// empty one leaves behind. One test, since the count is the whole program's.
+    #[test]
+    fn only_a_found_picture_draws_the_mail_again() {
+        let keys: Vec<String> = (0..20).map(|n| format!("b:no-logo-{n}.example")).collect();
+        let draw = |key: &str| slot(key, || unreachable!("asked for once a run")).is_some();
+        for key in &keys {
+            assert!(slot(key, || Slot::Looking).is_none());
+        }
+
+        let before = revision();
+        for key in &keys {
+            landed(key.clone(), None);
+        }
+        assert_eq!(revision() - before, 0, "20 answers that found nothing");
+
+        // Initials stood while it was looked for, and stand once the next draw takes the answer in.
+        assert!(!keys.iter().any(|key| draw(key)));
+        drain();
+        assert!(!keys.iter().any(|key| draw(key)));
+        assert!(!DONE.lock().unwrap().iter().any(|(key, _)| keys.contains(key)), "taken in, not piled up");
+        assert_eq!(revision() - before, 0);
+
+        landed("b:logo.example".into(), Some((b"<svg/>".to_vec(), true)));
+        assert_eq!(revision() - before, 1, "a found picture");
     }
 }
