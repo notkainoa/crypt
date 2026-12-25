@@ -9,6 +9,7 @@
 
 use blitz_dom::{BaseDocument, NodeId};
 use blitz_html::HtmlDocument;
+use std::collections::HashMap;
 
 /// What an accessible piece of a message is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,22 +57,26 @@ struct Ctx {
 
 struct Out<'a> {
     base: &'a BaseDocument,
+    rects: crate::Rects<'a>,
     zoom: f32,
     nodes: Vec<A11yNode>,
     /// The data table's row or cell the walk is in.
     parent: Option<usize>,
     /// An ordered list item's number, said before the item's first words.
     marker: Option<String>,
+    /// Cached item numbers per `<ol>` so long ordered lists stay O(N).
+    ol_cache: HashMap<NodeId, HashMap<NodeId, i64>>,
 }
 
 impl Out<'_> {
     fn rect(&self, id: NodeId) -> Option<[f32; 4]> {
         let z = f64::from(self.zoom);
-        let own = self.base.get_client_bounding_rect(id).filter(|r| r.width > 0.5 && r.height > 0.5);
+        let drawn = |id| self.rects.get(id).filter(|[_, _, w, h]| *w > 0.5 && *h > 0.5).map(|[x, y, w, h]| [x, y, x + w, y + h]);
+        let own = drawn(id);
         // An inline box holding blocks (a link around a table or a picture's stand-in) has no
         // rectangle of its own in Blitz: it covers what it holds. Without one its piece was dropped,
         // drawn and silent.
-        let r = own.map(|r| [r.x, r.y, r.x + r.width, r.y + r.height]).or_else(|| {
+        let r = own.or_else(|| {
             let mut acc: Option<[f64; 4]> = None;
             let mut stack: Vec<NodeId> = self.base.get_node(id)?.children.to_vec();
             let mut seen = 0;
@@ -84,9 +89,8 @@ impl Out<'_> {
                 if !node.is_element() {
                     continue;
                 }
-                match self.base.get_client_bounding_rect(n).filter(|r| r.width > 0.5 && r.height > 0.5) {
-                    Some(c) => {
-                        let b = [c.x, c.y, c.x + c.width, c.y + c.height];
+                match drawn(n) {
+                    Some(b) => {
                         acc = Some(acc.map_or(b, |a| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]));
                     }
                     None => stack.extend(node.children.iter().copied()),
@@ -138,7 +142,7 @@ fn collapse(s: &str) -> String {
 pub(crate) fn collect(doc: &HtmlDocument, zoom: f32) -> Vec<A11yNode> {
     let base: &BaseDocument = doc;
     let Some(root) = base.try_root_element() else { return Vec::new() };
-    let mut out = Out { base, zoom, nodes: Vec::new(), parent: None, marker: None };
+    let mut out = Out { base, rects: crate::Rects::of(base), zoom, nodes: Vec::new(), parent: None, marker: None, ol_cache: HashMap::new() };
     block(&mut out, root.id, Ctx::default());
     // The message as the reader paints it: as wide as its root, as tall as it measures.
     within_message(out.nodes, root.final_layout().size.width * zoom, crate::measure_content_height(doc) * zoom)
@@ -189,30 +193,66 @@ fn hidden(out: &Out<'_>, id: NodeId) -> bool {
         || (node.is_element() && out.base.resolved_style_value(id, "overflow-y") == "hidden" && node.final_layout().size.height < 1.0)
 }
 
-/// The number an ordered list's item is drawn with: its own `value`, else counted from the
-/// list's `start` (down when `reversed`). None when it draws no number (an unordered list, a
-/// marker of `none`, an item not shown as a list item).
-pub(crate) fn list_number(base: &BaseDocument, li: NodeId) -> Option<i64> {
-    let list = base.get_node(li)?.parent?;
-    let el = base.get_node(list)?.element_data()?;
-    if &*el.name.local != "ol" || base.resolved_style_value(li, "display") != "list-item" || base.resolved_style_value(li, "list-style-type") == "none" {
-        return None;
+/// Drawn number of every `<li>` child of an `<ol>` in a single O(N) pass (`start`, `value`,
+/// `reversed`). Only items shown as `list-item` with a visible marker are included.
+pub(crate) fn ol_numbers(base: &BaseDocument, list: NodeId) -> HashMap<NodeId, i64> {
+    let mut out = HashMap::new();
+    let Some(el) = base.get_node(list).and_then(|n| n.element_data()) else { return out };
+    if &*el.name.local != "ol" {
+        return out;
     }
     let num = |e: &blitz_dom::node::ElementData, k: &str| e.attr(markup5ever::LocalName::from(k)).and_then(|v| v.trim().parse::<i64>().ok());
-    let items: Vec<NodeId> = base.get_node(list)?.children.iter().copied().filter(|&c| tag(base, c) == Some("li")).collect();
+    let Some(list_node) = base.get_node(list) else { return out };
+    let items: Vec<NodeId> = list_node.children.iter().copied().filter(|&c| tag(base, c) == Some("li")).collect();
     let reversed = el.attr(markup5ever::LocalName::from("reversed")).is_some();
     let step = if reversed { -1 } else { 1 };
     let mut n = num(el, "start").unwrap_or(if reversed { items.len() as i64 } else { 1 });
+    out.reserve(items.len());
     for c in items {
         if let Some(v) = base.get_node(c).and_then(|x| x.element_data()).and_then(|e| num(e, "value")) {
             n = v;
         }
-        if c == li {
-            return Some(n);
+        if base.resolved_style_value(c, "display") == "list-item" && base.resolved_style_value(c, "list-style-type") != "none" {
+            out.insert(c, n);
         }
         n = n.saturating_add(step);
     }
-    None
+    out
+}
+
+/// Widest drawn number (in decimal digits, including `-`) among an `<ol>`'s `<li>` children, in
+/// one linear pass.
+pub(crate) fn ol_max_digits(base: &BaseDocument, list: NodeId) -> usize {
+    let Some(el) = base.get_node(list).and_then(|n| n.element_data()) else { return 0 };
+    if &*el.name.local != "ol" {
+        return 0;
+    }
+    let num = |e: &blitz_dom::node::ElementData, k: &str| e.attr(markup5ever::LocalName::from(k)).and_then(|v| v.trim().parse::<i64>().ok());
+    let Some(list_node) = base.get_node(list) else { return 0 };
+    let items: Vec<NodeId> = list_node.children.iter().copied().filter(|&c| tag(base, c) == Some("li")).collect();
+    let reversed = el.attr(markup5ever::LocalName::from("reversed")).is_some();
+    let step = if reversed { -1 } else { 1 };
+    let mut n = num(el, "start").unwrap_or(if reversed { items.len() as i64 } else { 1 });
+    let mut max_digits = 0usize;
+    for c in items {
+        if let Some(v) = base.get_node(c).and_then(|x| x.element_data()).and_then(|e| num(e, "value")) {
+            n = v;
+        }
+        if base.resolved_style_value(c, "display") == "list-item" && base.resolved_style_value(c, "list-style-type") != "none" {
+            max_digits = max_digits.max(n.to_string().len());
+        }
+        n = n.saturating_add(step);
+    }
+    max_digits
+}
+
+fn cached_list_number(out: &mut Out<'_>, li: NodeId) -> Option<i64> {
+    let list = out.base.get_node(li)?.parent?;
+    if tag(out.base, list) != Some("ol") {
+        return None;
+    }
+    let map = out.ol_cache.entry(list).or_insert_with(|| ol_numbers(out.base, list));
+    map.get(&li).copied()
 }
 
 /// The first title attribute on the link or inside it.
@@ -263,11 +303,10 @@ fn block(out: &mut Out<'_>, id: NodeId, ctx: Ctx) {
 }
 
 fn block_inner(out: &mut Out<'_>, id: NodeId, ctx: Ctx) {
-    if hidden(out, id) {
+    if out.nodes.len() >= MAX_NODES || hidden(out, id) {
         return;
     }
     let ctx = ctx_for(out, id, ctx);
-    let Some(node) = out.base.get_node(id) else { return };
     if leaf(out, id) {
         return;
     }
@@ -278,10 +317,11 @@ fn block_inner(out: &mut Out<'_>, id: NodeId, ctx: Ctx) {
     // An ordered list's item says its number, as drawn (`start`, `value`, `reversed`): a
     // sender's `<ol start="4471009">` drew a number nothing read (round 8's attacker).
     if tag(out.base, id) == Some("li")
-        && let Some(n) = list_number(out.base, id)
+        && let Some(n) = cached_list_number(out, id)
     {
         out.marker = Some(format!("{n}. "));
     }
+    let Some(node) = out.base.get_node(id) else { return };
     if node.flags.is_inline_root() {
         let rect = out.rect(id);
         let mut buf = String::new();
