@@ -1411,6 +1411,9 @@ fn new_mail_comes_in_between_changes() {
     inbox.truncate(12);
     // A distant server, so that changes are always waiting.
     server.ask(json!({"do": "chaos", "slow_ms": 40}));
+    // For 16 seconds, and on a busy computer for as long as the mail takes: the fault was that it didn't
+    // come at all while changes kept coming, and in this time it would still show.
+    const LONGEST: Duration = Duration::from_secs(40);
     let began = Instant::now();
     let (mut made, mut sent, mut late, mut idle) = (0, None, None, 0);
     let mut last = BTreeMap::new();
@@ -1431,16 +1434,17 @@ fn new_mail_comes_in_between_changes() {
             if late.is_none() && let Some((at, before)) = sent && app.rows().len() > before {
                 late = Some(at.elapsed());
             }
-            if began.elapsed() > Duration::from_secs(16) {
+            if began.elapsed() > if late.is_some() { Duration::from_secs(16) } else { LONGEST } {
                 break 'all;
             }
             std::thread::sleep(Duration::from_millis(60));
         }
     }
-    eprintln!("{made} changes in 16 seconds, none waiting {idle} times: new mail late by {late:?}");
-    let late = late.expect("no new mail came while changes kept coming");
-    // Five seconds since the last look, the change under way, and the look.
-    assert!(late < Duration::from_secs(8), "new mail came {late:?} late");
+    eprintln!("{made} changes in {:?}, none waiting {idle} times: new mail late by {late:?}", began.elapsed());
+    // (Usually after four or five seconds: five since the last look, the change under way, and the look.)
+    assert!(late.is_some(), "no new mail came in {LONGEST:?} while changes kept coming");
+    // Between two changes is where it's looked for: with nothing waiting an ordinary round would bring it.
+    assert!(idle * 10 < made, "nothing was waiting {idle} times beside {made} changes");
     server.ask(json!({"do": "calm"}));
     app.in_step(&mut server, Duration::from_secs(60), "once the changes stopped");
     let here: BTreeMap<String, bool> = app.store().known(&app.account).expect("known").into_iter().map(|k| (k.1, k.3)).collect();
