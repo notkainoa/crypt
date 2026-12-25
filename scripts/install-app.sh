@@ -85,11 +85,19 @@ export APLOS_TEAM_ID
 started=$SECONDS
 # No `lab` feature: this build has no test mode, and it opens your own mail and nothing else.
 log="${TMPDIR:-/tmp}/aplos-install-build.log"
-echo 'Building (about 3 minutes the first time, much less after)...'
+echo 'Building. The first time this can take 10 minutes, later ones are much quicker.'
+# A dot every ten seconds: nothing else is written until it's done.
+(while sleep 10; do printf .; done) & dots=$!
+# (Waited for, or bash says "Terminated" in the middle of the good news.)
+stop_dots() { kill "$dots" 2>/dev/null || true; wait "$dots" 2>/dev/null || true; }
+trap 'stop_dots; rm -rf "$stage"' EXIT
 if ! cargo build --locked --profile daily --no-default-features -p inbox-desktop -p inboxctl >"$log" 2>&1; then
+    echo
     grep -E -A12 '^error' "$log" | head -60 || tail -40 "$log"
     die "The build failed, so nothing was changed. Full log: $log"
 fi
+stop_dots
+echo
 echo "Built in $((SECONDS - started))s"
 
 bundle="$stage/$name.app"
