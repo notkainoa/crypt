@@ -1254,12 +1254,28 @@ pub const CAME_IN_ALL: &str = "New mail has just come in these, so they stay";
 /// What was said of `all` conversations ("Marked done: 3"), when mail came to some meanwhile: "Marked done:
 /// 2 of 3 · 1 has new mail, so it stays".
 pub fn some_came(said: &str, all: usize, done: usize) -> String {
+    let stay = |n: usize| plural_grouped(n, "{n} has new mail, so it stays", "{n} have new mail, so they stay");
+    // Some of them stayed before, and that was said: now it's of them all, once.
+    let had = format!(" {} of ", crate::mail::dir::grouped(all));
+    if let Some((before, rest)) = said.split_once(&had) {
+        let total: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == ',').collect();
+        if let Some(n) = total.replace(',', "").parse::<usize>().ok().filter(|n| *n > all) {
+            let rest = rest[total.len()..].replacen(&format!(" · {}", stay(n - all)), "", 1).replacen(&format!(" {}.", stay(n - all)), "", 1);
+            return some_came(&format!("{before} {total}{rest}"), n, done);
+        }
+    }
     let (n, of) = (crate::mail::dir::grouped(all), fill("{done} of {all}", &[("done", &crate::mail::dir::grouped(done)), ("all", &crate::mail::dir::grouped(all))]));
     // (Some notices write it without its comma.)
     let counted = [format!(": {n}"), format!(": {all}"), format!(" {n}"), format!(" {all}")].into_iter().find(|c| said.contains(c.as_str())).map_or_else(|| said.to_owned(), |c| said.replacen(&c, &format!("{}{of}", c.trim_end_matches(|x: char| x.is_ascii_digit() || x == ',')), 1));
-    let came = plural_grouped(all - done, "{n} has new mail, so it stays", "{n} have new mail, so they stay");
+    and_some_came(&counted, all - done)
+}
+
+/// The same after words that don't say how many as others do ("Reminder set for 2:00 PM today"): only that `left`
+/// of them stay.
+pub fn and_some_came(said: &str, left: usize) -> String {
+    let came = plural_grouped(left, "{n} has new mail, so it stays", "{n} have new mail, so they stay");
     // (After "Kept: “Tickets”." it's a sentence of its own.)
-    if counted.ends_with('.') { format!("{counted} {came}.") } else { format!("{counted} · {came}") }
+    if said.ends_with('.') { format!("{said} {came}.") } else { format!("{said} · {came}") }
 }
 
 /// The question before many of a sender's mails go to Trash at once, and what of theirs stays.

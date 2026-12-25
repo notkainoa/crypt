@@ -1313,6 +1313,37 @@ fn a_picked_one_that_is_open_stays_with_a_reply_nobody_has_seen() {
     }
 }
 
+/// Some of those picked stay for mail that came to them: the notice says so, also with one of two, and counts
+/// those in that the service leaves behind after that.
+#[test]
+fn the_notice_says_what_stayed_of_those_picked() {
+    let keys = ["done", "second", "third"].map(|id| Key::new("acct-1", id));
+    // (Its time has a number in it as well.)
+    let clock = listed("b-inbox", "folders").clock;
+    let at = clock.now_ms + 7_200_000;
+    let reminder = format!("{} \u{b7} 1 has new mail, so it stays", crate::words::reminder_set(&clock.when(at)));
+    for (n, what, says) in [
+        (2, pick::Bulk::Archive, "Marked done: 1 of 2 \u{b7} 1 has new mail, so it stays"),
+        (2, pick::Bulk::Delete, "Deleted 1 of 2 \u{b7} 1 has new mail, so it stays"),
+        (2, pick::Bulk::Remind(at), &reminder[..]),
+        (3, pick::Bulk::Archive, "Marked done: 2 of 3 \u{b7} 1 has new mail, so it stays"),
+    ] {
+        let mut mail = listed("b-inbox", "folders");
+        let rows = ["done", "second", "third"].map(|id| inbox_api::Row::Thread(hit(id, &["b-inbox"]).row)).to_vec();
+        let page = inbox_api::ListPage { first_ordinal: 0, first_conversation: 0, revision: 1, epoch: 1, clock: mail.clock, title: String::new(), rows_total: 3, count: inbox_api::Count { total: 3, unread: 3 }, rows, next: None, sections: vec![], tabs: vec![], active_tab: None };
+        mail.land(List::from_page(page), true, &mut Effects::new());
+        mail.landed_in.insert(keys[0].clone(), 0.0);
+        mail.last_now = 1.0;
+        mail.bulk_keys(what, keys[..n].to_vec(), 1.0, &mut Effects::new());
+        assert!(matches!(mail.notice(), Notice::Shown { text, subject: None, .. } if text == says), "{:?}", mail.notice());
+        if n == 3 {
+            let (req, ..) = sends(&mut mail).expect("sent");
+            let _ = mail.answer(req, Ok(Answer::Bulk { op: 41, conversations: 1, left: vec![keys[2].clone()] }), 1.0);
+            assert!(matches!(mail.notice(), Notice::Shown { text, .. } if text == "Marked done: 1 of 3 \u{b7} 2 have new mail, so they stay"), "{:?}", mail.notice());
+        }
+    }
+}
+
 /// What isn't news in the open conversation holds nothing up: one's own, a draft, one read elsewhere, and what is
 /// further up and only read in late.
 #[test]
