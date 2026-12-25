@@ -280,3 +280,20 @@ fn a_late_answer_doesnt_take_a_text_away() {
     assert_eq!(opens(&mut m, &key(0)).as_deref(), Some("with its text"));
     assert!(m.html_body("m1").is_some(), "the text is still here");
 }
+
+/// The same where that second read failed: what it was for is still missing.
+#[test]
+fn a_page_whose_second_read_failed_isnt_shown() {
+    let mut m = resting(3);
+    assert_eq!(read(&mut m, "old").len(), 3);
+    assert_eq!(opens(&mut m, &key(0)).as_deref(), Some("old"));
+    let page = m.reader.from_ahead.take().expect("read ahead");
+    m.land_reader(page, true, &mut Effects::new());
+
+    new_mail(&mut m, &key(0));
+    assert!(m.pump().iter().any(|r| matches!(r, Req::Reader { key: k, .. } if *k == key(0))));
+    let _ = m.answer(Req::Reader { key: key(0), after: None }, Err(Fault::Storage), 0.0);
+    assert!(m.reader.failed.is_some() && m.reader.page.is_some());
+    m.open_reader(key(1), true);
+    assert_eq!(opens(&mut m, &key(0)), None);
+}
