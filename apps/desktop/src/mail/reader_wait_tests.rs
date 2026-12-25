@@ -216,3 +216,32 @@ fn back_on_the_one_that_waited_it_is_asked_for_at_once() {
     m.unsent(req);
     assert!(!matches!(asks(&mut m), Some(Req::Reader { key: k, .. }) if k == key("t1")));
 }
+
+/// t1 is shown, changes, and its new read finds no room. The person steps to t2 (read ahead) and back.
+#[test]
+fn back_on_a_page_that_waited_reads_it_again() {
+    let (t1, t2) = (key("t1"), key("t2"));
+    let mut m = mail();
+    m.ahead.keep(titled(&t2, "t2"));
+    m.open_reader(t1.clone(), true);
+    let req = asks(&mut m).expect("asked for");
+    let _ = m.answer(req, Ok(Answer::ReaderWithBodies { page: titled(&t1, "old"), bodies: Vec::new() }), 0.0);
+    assert_eq!(m.reader.page.as_ref().map(|p| p.title.as_str()), Some("old"));
+
+    m.changed(Changed { revision: 2, accounts: vec!["a".into()], threads: vec![t1.clone()], directory: true, list: true, reader: true, whole_account: false });
+    let req = asks(&mut m).expect("read again for the change");
+    full(&mut m, req);
+
+    m.open_reader(t2, true);
+    let shown = m.reader.from_ahead.take().expect("read ahead");
+    m.land_reader(shown, true, &mut Effects::new());
+    m.open_reader(t1.clone(), true);
+
+    m.step(Event::Tick, 1.0);
+    let asked = asks(&mut m);
+    assert!(
+        matches!(&asked, Some(Req::Reader { key: k, .. }) if *k == t1),
+        "the reader shows {:?} and never asks for the change",
+        m.reader.page.as_ref().map(|p| p.title.clone())
+    );
+}
