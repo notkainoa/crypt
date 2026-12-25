@@ -3,7 +3,7 @@
 //! one with none.
 use crate::http::{self, Api, Lane, Priority};
 use crate::{Error, Labels, Result, mailbox, query, s, valid};
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -15,8 +15,8 @@ const AT_ONCE: usize = 3;
 /// The most labels counted.
 const MOST: usize = 500;
 /// So many times in a row nothing but refusals, and the labels left get no count: each time can hold up
-/// the mail too.
-const TRIES: usize = 3;
+/// the mail too. (A refusal isn't tried again before the next page, so a short burst takes several.)
+const TRIES: usize = 6;
 
 /// The first count of every label, as far as it got: a round that ends early leaves the rest to
 /// the next one.
@@ -99,6 +99,12 @@ async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn
     let Counting { left, got, refused } = &mut *counting;
     if left.is_none() {
         *left = labels(api).await;
+        if left.is_none() {
+            *refused += 1;
+            if *refused >= TRIES {
+                *left = Some(vec![]);
+            }
+        }
     }
     let Some(left) = left else { return };
     // Read before this was stopped the last time: the Inbox's may have been read and kept again since
@@ -107,6 +113,10 @@ async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn
         got.retain(|(id, ..)| id != INBOX);
         left.insert(0, INBOX.to_owned());
     }
+    // The others are kept now: where every call is cut off, the end below isn't reached.
+    if !hand_over(account, left, got, &keep).await {
+        return;
+    }
     if left.first().is_some_and(|l| l == INBOX) {
         *api.counted.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     }
@@ -114,21 +124,24 @@ async fn count<F: Future<Output = bool>>(api: &Api, account: &str, keep: impl Fn
         // The Inbox's by itself, which waits for no other. The rest a few at a time, and all of those are
         // waited for: a quick refusal says nothing of the others.
         let few = if left[0] == INBOX { 1 } else { AT_ONCE.min(left.len()) };
-        let answers = join_all(left[..few].to_vec().into_iter().map(|id| async move {
-            let n = read(api, &id).await;
-            (id, n)
-        }))
-        .await;
+        let group = left[..few].to_vec();
+        // Behind the others until they are answered, also when this is cut off meanwhile.
+        left.rotate_left(few);
+        let mut answers: FuturesUnordered<_> = group
+            .into_iter()
+            .map(|id| async move {
+                let n = read(api, &id).await;
+                (id, n)
+            })
+            .collect();
         let (mut answered, mut declined, mut stopped) = (false, false, false);
-        for (id, n) in answers {
+        // (Each is kept as it comes: cut off, only those without an answer are asked for again.)
+        while let Some((id, n)) = answers.next().await {
             match n {
                 Ok(n) => got.push((id.clone(), n.threads_total, n.threads_unread)),
-                // Too many requests, even after waiting, trouble at Google, or no right to ask: no answer
-                // about this label. It goes behind the others, which may well be answered.
+                // Too many requests, trouble at Google, or no right to ask: no answer about this label.
                 Err(Error::Provider(p)) if p.retry_after.is_some() || matches!(p.kind, s::FailureKind::RateLimited | s::FailureKind::Unavailable | s::FailureKind::Permission) => {
                     declined = true;
-                    left.retain(|l| *l != id);
-                    left.push(id);
                     continue;
                 }
                 // Nor here: it waits for the next call.
@@ -200,6 +213,9 @@ mod tests {
 
     /// Answers a path (below users/me/, without its query): status, extra header lines, body.
     type Answers = Arc<dyn Fn(&str) -> (u16, &'static str, String) + Send + Sync>;
+    /// The status of an answer that never comes.
+    const NEVER: u16 = 0;
+    const LATER: &str = "Retry-After: 60\r\n";
     /// A made-up Gmail on a loopback port. Label counts wait for `gate`, all but the Inbox's;
     /// everything else is answered at once.
     struct Server {
@@ -243,6 +259,9 @@ mod tests {
                                 now.fetch_sub(1, Ordering::SeqCst);
                             }
                             let (status, more, body) = answers(&path);
+                            if status == NEVER {
+                                std::future::pending::<()>().await;
+                            }
                             // A count takes longer than a refusal.
                             if status == 200 && path.starts_with("labels/") {
                                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -481,8 +500,8 @@ mod tests {
         let plain = Server::new(Arc::new(mailbox_of_three)).await;
         plain.gate.add_permits(1000);
         let all = one_by_one(&plain.api(), "a").await;
-        for (refused, status) in [(INBOX, 429), ("Label_1", 429), ("Label_1", 503)] {
-            let server = Server::new(Arc::new(move |path: &str| if path.strip_prefix("labels/") == Some(refused) { (status, "Retry-After: 60\r\n", "{}".into()) } else { mailbox_of_three(path) })).await;
+        for (refused, status, after) in [(INBOX, 429, LATER), ("Label_1", 429, LATER), ("Label_1", 503, LATER), (INBOX, 429, ""), ("Label_1", 429, ""), ("Label_1", 503, "")] {
+            let server = Server::new(Arc::new(move |path: &str| if path.strip_prefix("labels/") == Some(refused) { (status, after, "{}".into()) } else { mailbox_of_three(path) })).await;
             server.gate.add_permits(1000);
             let api = server.api();
             Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
@@ -533,11 +552,96 @@ mod tests {
         }
     }
 
-    /// Where every count is refused, three pages are held up at most, not one for each label.
+    /// Every count is refused for the first few pages, then none is.
+    #[tokio::test]
+    async fn a_short_burst_of_refusals_costs_no_count() {
+        let plain = Server::new(Arc::new(mailbox_of_three)).await;
+        plain.gate.add_permits(1000);
+        let want = one_by_one(&plain.api(), "a").await;
+        for status in [429, 503] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let now = calls.clone();
+            let server = Server::new(Arc::new(move |path: &str| if path.starts_with("labels/") && now.load(Ordering::SeqCst) < TRIES - 1 { (status, "", "{}".into()) } else { mailbox_of_three(path) })).await;
+            server.gate.add_permits(1000);
+            let api = server.api();
+            Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+            let kept = Mutex::new(Rows::new());
+            for _ in 0..TRIES {
+                count_labels(&api, "a", |c| {
+                    kept.lock().unwrap().extend(rows(&c));
+                    std::future::ready(true)
+                }).await;
+                api.pause_over();
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+            assert_eq!(kept.into_inner().unwrap(), want, "{status}");
+            assert!(!counts_due(&api, &s::Progress { checkpoint: None, continuation: Some("x".into()) }));
+        }
+    }
+
+    /// Every round is cut off, as on a metered path. A label that never answers, the Inbox too, or that is
+    /// refused each time without a word of when to come back, doesn't keep the others from their counts.
+    #[tokio::test]
+    async fn rounds_that_are_cut_off_get_past_a_label() {
+        let plain = Server::new(Arc::new(mailbox_of_three)).await;
+        plain.gate.add_permits(1000);
+        let all = one_by_one(&plain.api(), "a").await;
+        for (label, status) in [(INBOX, NEVER), ("Label_1", NEVER), ("Label_1", 429), ("Label_1", 503)] {
+            let server = Server::new(Arc::new(move |path: &str| if path.strip_prefix("labels/") == Some(label) { (status, "", "{}".into()) } else { mailbox_of_three(path) })).await;
+            server.gate.add_permits(1000);
+            let api = server.api();
+            Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();
+            let kept = Mutex::new(Rows::new());
+            for _ in 0..4 {
+                let _cut = tokio::time::timeout(Duration::from_millis(700), count_labels(&api, "a", |c| {
+                    kept.lock().unwrap().extend(rows(&c));
+                    std::future::ready(true)
+                })).await;
+                api.pause_over();
+            }
+            let mut want = all.clone();
+            want.remove(&mailbox("a", label));
+            assert_eq!(kept.into_inner().unwrap(), want, "{label} {status}");
+        }
+    }
+
+    /// A count is asked for once a call, whatever comes back; the mail's own reads are tried again as ever,
+    /// also while counts are under way.
+    #[tokio::test]
+    async fn only_the_counts_are_not_tried_again() {
+        for status in [429, 503] {
+            let lists = Arc::new(AtomicUsize::new(0));
+            let now = lists.clone();
+            let server = Server::new(Arc::new(move |path: &str| match path {
+                "messages" if now.fetch_add(1, Ordering::SeqCst) == 0 => (status, "", "{}".into()),
+                "labels/INBOX" => (status, "", "{}".into()),
+                p => mailbox_of_three(p),
+            })).await;
+            let api = server.api();
+            let gmail = Gmail::new(api.clone(), "a".into(), None, vec![]);
+            let (page, ()) = tokio::join!(gmail.pull(asking(None)), count_labels(&api, "a", |_| std::future::ready(true)));
+            assert_eq!(page.unwrap().changes.iter().filter(|c| matches!(c, s::Change::Entry(_))).count(), 3, "{status}");
+            assert!(lists.load(Ordering::SeqCst) > 1, "the list of mails was asked for again");
+            assert_eq!(server.counted(), [INBOX], "{status}");
+        }
+    }
+
+    /// The list of labels can't be read: that isn't asked for at every page either.
+    #[tokio::test]
+    async fn a_list_of_labels_that_is_refused_is_given_up() {
+        let server = Server::new(Arc::new(|path: &str| if path == "labels" { (503, "", "{}".into()) } else { mailbox_of_three(path) })).await;
+        let api = server.api();
+        for _ in 0..TRIES + 2 {
+            count_labels(&api, "a", |_| std::future::ready(true)).await;
+        }
+        assert_eq!(server.asked(), vec!["labels"; TRIES]);
+    }
+
+    /// Where every count is refused, a few pages are held up at most, not one for each label.
     #[tokio::test]
     async fn an_outage_ends_the_counts() {
-        for status in [429, 503, 403] {
-            let server = Server::new(Arc::new(move |path: &str| if path.starts_with("labels/") { (status, "Retry-After: 60\r\n", "{}".into()) } else { mailbox_of_three(path) })).await;
+        for (status, after) in [(429, LATER), (503, LATER), (403, ""), (429, ""), (503, "")] {
+            let server = Server::new(Arc::new(move |path: &str| if path.starts_with("labels/") { (status, after, "{}".into()) } else { mailbox_of_three(path) })).await;
             server.gate.add_permits(1000);
             let api = server.api();
             Gmail::new(api.clone(), "a".into(), None, vec![]).discover().await.unwrap();

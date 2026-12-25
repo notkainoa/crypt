@@ -50,7 +50,7 @@ pub(crate) async fn demand_read<T>(demand: bool, f: impl std::future::Future<Out
 tokio::task_local! {static ASIDE: ();}
 /// Small reads beside the mail (a label's count, 1 unit): they wait for quota like any other, but
 /// take none of the places for requests under way, which mail reads need. The caller limits how
-/// many run at once.
+/// many run at once, and asks again itself: a refusal or a lost connection comes back at once.
 pub(crate) async fn aside<T>(f: impl std::future::Future<Output = T>) -> T {
     ASIDE.scope((), f).await
 }
@@ -1093,7 +1093,8 @@ impl Api {
         let mut tries = 0;
         // Reads are idempotent: a dropped connection, a cut-off body or a 5xx is asked again a
         // few times with a short backoff before the whole page fails. Writes never are.
-        let idempotent = !delete && body.is_none();
+        // (Nor are the small reads beside the mail, which can wait for the next page: `aside`.)
+        let idempotent = !delete && body.is_none() && ASIDE.try_with(|()| ()).is_err();
         let mut transient = 0u32;
         loop {
             if transient > 0 {
