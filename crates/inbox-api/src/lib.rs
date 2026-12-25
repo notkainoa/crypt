@@ -17,6 +17,7 @@ pub mod followup;
 pub mod quiet;
 pub mod know;
 mod files;
+pub mod fold;
 mod list;
 pub mod mail;
 pub mod mesh;
@@ -27,6 +28,7 @@ mod reader;
 pub mod state;
 pub mod triage;
 pub mod wire;
+pub mod reading;
 pub mod rules;
 pub use accounts::*;
 pub use adaptive::*;
@@ -34,13 +36,15 @@ pub use answer::*;
 pub use command::*;
 pub use fault::*;
 pub use files::*;
+pub use fold::*;
 pub use inbox_core::model::MailboxId;
+pub use inbox_core::program;
 pub use inbox_core::{LocalClock, MailScope, PresetId, Route, Tab};
 pub use inbox_mail::{links, trackers};
 /// Round 12: an answer to an invitation (Accepted, Tentative, Declined).
 pub use inbox_mail::invite::Partstat as InvitationAnswer;
-pub use inbox_mail::{AttachState, Draft, DraftAttachment, DraftServer, Fields as DraftFields, Mode as ComposeMode};
-pub use inbox_source::{FailureKind, ProviderFailure, SendFailure};
+pub use inbox_mail::{AttachState, Draft, DraftAttachment, DraftServer, Fields as DraftFields, Mode as ComposeMode, TOO_LONG};
+pub use inbox_source::{FailureKind, PASSWORD_IS_FINE, ProviderFailure, SendFailure};
 pub use inbox_source::{lab_var, lab_var_os};
 pub use list::*;
 /// The largest attachment the engine fetches, in decoded bytes (64 MiB). `FileInfo.too_large`
@@ -53,6 +57,7 @@ pub use mail::{
 pub use profile::*;
 pub use provider::{AppPassword, ClientProblem as GoogleClientProblem, Discovery, DiscoverySource, GOOGLE_APP_PASSWORDS, GOOGLE_SIGN_IN_VAR, ProviderKind, Security, ServerSetting, SignIn, Tls, UsernameForm, google_sign_in_offered};
 pub use reader::*;
+pub use reading::*;
 /// Aplos: triage, summaries, suggested actions, AI chat and AI settings.
 pub use triage::*;
 /// Requests one client may have waiting: one more is refused (Fault::Full).

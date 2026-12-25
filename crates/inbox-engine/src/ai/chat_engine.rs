@@ -220,7 +220,12 @@ pub async fn run_chat(mut params: ChatRunParams) -> ChatRunSettlement {
 
     let step_label = match &params.scope {
         AiChatScope::PinnedThread(_) | AiChatScope::FollowOpen(Some(_)) => {
-            "Reading this conversation".to_owned()
+            // Said before anything is sent: what it says is all that goes.
+            if only_conversation(&params.query, &params.scope).is_some() {
+                "Reading this conversation".to_owned()
+            } else {
+                "Reading this conversation and searching the rest of your mail".to_owned()
+            }
         }
         AiChatScope::Bucket(b) => format!("Searching {}", b.label()),
         _ => "Searching your mail".to_owned(),
@@ -232,9 +237,10 @@ pub async fn run_chat(mut params: ChatRunParams) -> ChatRunSettlement {
     let query_clone = params.query.clone();
     let scope_clone = params.scope.clone();
     let clock = params.clock;
-    let retrieval = tokio::task::spawn_blocking(move || -> Result<RetrievedContext, String> {
+    let retrieval = tokio::task::spawn_blocking(move || -> Result<(RetrievedContext, BTreeSet<String>), String> {
         let store = Store::open(&dir, false).map_err(|e| e.to_string())?;
-        retrieve_context(&store, &query_clone, &scope_clone, &clock).map_err(|e| e.to_string())
+        let ctx = retrieve_context(&store, &query_clone, &scope_clone, &clock).map_err(|e| e.to_string())?;
+        Ok((ctx, store.ai_config().map_err(|e| e.to_string())?.disabled_accounts))
     })
     .await;
 
@@ -252,7 +258,7 @@ pub async fn run_chat(mut params: ChatRunParams) -> ChatRunSettlement {
         );
     }
 
-    let ctx = match retrieval {
+    let (ctx, accounts_off) = match retrieval {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
             emit.error("provider", format!("Could not read local mailbox: {e}"));
@@ -289,6 +295,14 @@ pub async fn run_chat(mut params: ChatRunParams) -> ChatRunSettlement {
         .any(|m| !m.citations.is_empty() || m.proposals.iter().any(|p| p.tainted));
     let session_tainted = prior_tainted || ctx.read_mail;
 
+    // The one conversation asked about is in an account the AI leaves alone: nothing is sent.
+    let only = only_conversation(&params.query, &params.scope).cloned();
+    if only.as_ref().is_some_and(|k| accounts_off.contains(&k.account)) {
+        emit.error(ACCOUNT_OFF, ACCOUNT_OFF_SAID);
+        return settled_msg(&params, String::new(), vec![], vec![], AiChatMessageStatus::Failed, None, TokenUsage::default(), None);
+    }
+    params.history.retain(|m| may_go_again(m, only.as_ref(), &accounts_off));
+
     match params.target.clone() {
         Some(target) => run_live_chat(&mut params, &mut emit, &ctx, session_tainted, &target).await,
         None => run_demo_chat(&mut params, &mut emit, &ctx, session_tainted).await,
@@ -299,7 +313,45 @@ pub async fn run_chat(mut params: ChatRunParams) -> ChatRunSettlement {
 // Local SQLite Retrieval (`mail_fts` + `triage_fts` + Scoped Reads)
 // =================================================================================================
 
-/// Retrieve grounded sources from local SQLite respecting `AiChatScope`.
+/// The conversation asked about is in an account where the person switched the AI off.
+pub const ACCOUNT_OFF: &str = "accountOff";
+const ACCOUNT_OFF_SAID: &str = "AI is off for this account, so nothing was sent. You can turn it on in Settings › AI.";
+
+/// The one conversation a question is about, when the box says it reads this one: then no other
+/// goes to a model. None when the question is about all mail, or asks for more of it in words.
+pub fn only_conversation<'a>(query: &str, scope: &'a AiChatScope) -> Option<&'a Key> {
+    match scope {
+        AiChatScope::PinnedThread(k) | AiChatScope::FollowOpen(Some(k)) if !asks_for_more_mail(query) => Some(k),
+        _ => None,
+    }
+}
+
+/// The question names the rest of the mail itself. Only what says so plainly: anything else is about
+/// the conversation it was asked beside.
+fn asks_for_more_mail(query: &str) -> bool {
+    let q = query.to_lowercase();
+    let q = q.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    [
+        "my inbox", "all my mail", "all my email", "all my emails", "all mail", "in my mail", "in my emails", "my other mail", "my other email", "my other emails",
+        "other conversations", "other emails", "rest of my mail", "rest of my email", "rest of my emails", "search my mail", "search my email", "search my emails",
+    ]
+    .iter()
+    .any(|p| format!(" {q} ").contains(&format!(" {p} ")))
+}
+
+/// Whether an earlier turn may go to a model again with this question: no words about mail of an
+/// account the AI is switched off for, and beside one conversation none about another. What the
+/// person wrote themselves always may. An answer that names no mail can't be told, so it stays here
+/// where that matters.
+fn may_go_again(m: &AiChatMessage, only: Option<&Key>, accounts_off: &BTreeSet<String>) -> bool {
+    if m.role == AiChatRole::User || only.is_none() && accounts_off.is_empty() {
+        return true;
+    }
+    !m.citations.is_empty() && m.citations.iter().all(|c| !accounts_off.contains(&c.thread_key.account) && only.is_none_or(|k| *k == c.thread_key))
+}
+
+/// Retrieve grounded sources from local SQLite respecting `AiChatScope`: from no account the person
+/// switched the AI off for, and beside one conversation (`only_conversation`) from that one alone.
 pub fn retrieve_context(
     store: &Store,
     query: &str,
@@ -309,6 +361,8 @@ pub fn retrieve_context(
     let mut ordered_keys: Vec<(String, String)> = Vec::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut passages_by_key: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let accounts_off = store.ai_config()?.disabled_accounts;
+    let only = only_conversation(query, scope);
 
     fn push_key(
         ordered_keys: &mut Vec<(String, String)>,
@@ -334,6 +388,10 @@ pub fn retrieve_context(
     // 2. Real local `mail_fts` BM25 search via `store.ask_passages`.
     if let Ok(passages) = store.ask_passages(query, clock.now_ms, MAX_SOURCES) {
         for p in passages {
+            // (Of the one conversation asked about, still the passage that answers best.)
+            if only.is_some_and(|k| (&k.account, &k.id) != (&p.account, &p.conversation)) {
+                continue;
+            }
             if let Some(bs) = bucket_scope
                 && !in_scope(store, bs, &p.account, &p.conversation, clock.now_ms)
             {
@@ -348,7 +406,9 @@ pub fn retrieve_context(
     }
 
     // 3. Real local `triage_fts` search over AI summaries, facts, and `why`.
-    if let Ok(triage_hits) = store.triage_search(query, MAX_SOURCES) {
+    if only.is_none()
+        && let Ok(triage_hits) = store.triage_search(query, MAX_SOURCES)
+    {
         for (a, c, _rank) in triage_hits {
             if let Some(bs) = bucket_scope
                 && !in_scope(store, bs, &a, &c, clock.now_ms)
@@ -360,7 +420,7 @@ pub fn retrieve_context(
     }
 
     // 4. Operator / structured search fallback via `store.search_all`.
-    if ordered_keys.len() < 4 {
+    if only.is_none() && ordered_keys.len() < 4 {
         let parsed = inbox_store::search::parse(query, clock.now_ms, i64::from(clock.offset_s) * 1000);
         let search_scope = bucket_scope.unwrap_or("@live");
         if let Ok(res) = store.search_all(&parsed, search_scope, clock.now_ms) {
@@ -374,7 +434,7 @@ pub fn retrieve_context(
     // sample recent threads from the relevant scope when FTS found nothing, or when the user
     // explicitly asked for an inbox/bucket overview (never pad targeted entity queries or pinned threads!).
     let pad_overview = match scope {
-        AiChatScope::PinnedThread(_) | AiChatScope::FollowOpen(Some(_)) => false,
+        AiChatScope::PinnedThread(_) | AiChatScope::FollowOpen(Some(_)) => only.is_none() && ordered_keys.len() < 3 && is_inbox_overview_query(query),
         AiChatScope::Bucket(_) => ordered_keys.len() < 3,
         AiChatScope::AllMail | AiChatScope::FollowOpen(None) => {
             (ordered_keys.is_empty() && is_broad_overview_query(query))
@@ -398,9 +458,16 @@ pub fn retrieve_context(
         if sources.len() >= MAX_SOURCES {
             break;
         }
-        let Ok((subject, _total, headers, _more)) = store.message_page_tail(&a, &c, None, 6) else {
+        if accounts_off.contains(&a) {
+            continue;
+        }
+        // What was sent and received: the person's own unsent words are no mail, and none of a model's
+        // business. A conversation of nothing else is no source.
+        let Ok(unsent) = store.unsent_ids(&a, &c) else { continue };
+        let Ok((subject, _total, mut headers, _more)) = store.message_page_tail(&a, &c, None, 6 + unsent.len()) else {
             continue;
         };
+        headers.retain(|h| !unsent.contains(&h.id));
         let Some(newest) = headers.last() else {
             continue;
         };
@@ -441,7 +508,12 @@ pub fn retrieve_context(
             message_date_ms: newest.date,
         });
 
-        let triage = store.thread_triage(&a, &c).ok().flatten();
+        let mut triage = store.thread_triage(&a, &c).ok().flatten();
+        // Nothing is proposed here that the mail itself doesn't offer.
+        if let Some(t) = &mut triage {
+            crate::impostor::pay_in_mail(store, &a, &c, &mut t.reader_actions);
+            crate::impostor::pay_on_row(store, &a, &c, &mut t.row.row_actions);
+        }
         let injection_suspected = !pre.injection_signals.is_empty()
             || triage
                 .as_ref()
@@ -1292,7 +1364,7 @@ pub fn parse_and_gate_proposals(
             .unwrap_or_else(|| format!("{} — {}", src.sender, src.subject));
 
         let payload = format!("{}:{}", src.thread_key.account, src.thread_key.id);
-        let id = action_id(kind, &payload);
+        let mut id = action_id(kind, &payload);
         let mut act = SuggestedAction::new(id.clone(), kind, ActionSlot::ReaderAction, label.clone());
         act.detail = Some(detail.clone());
         // Ground URL from existing verified triage action on that source if URL-bearing.
@@ -1302,12 +1374,15 @@ pub fn parse_and_gate_proposals(
                     .row_actions
                     .iter()
                     .chain(&t.reader_actions)
-                    .find(|a| a.kind == kind)
-                    .and_then(|a| a.url.clone())
+                    .filter(|a| a.kind == kind)
+                    .find_map(|a| Some((a.id.clone(), a.url.clone()?)))
             });
-            let Some(u) = verified_url else {
+            let Some((of_mail, u)) = verified_url else {
                 continue;
             };
+            // The mail's own action, so its row says when the page was opened from here, too.
+            id = of_mail;
+            act.id.clone_from(&id);
             act.url = Some(u);
         }
         candidates.push(AiProposedAction {
@@ -1786,11 +1861,14 @@ mod tests {
     struct TempStoreDir(PathBuf);
     impl TempStoreDir {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             Self(std::env::temp_dir().join(format!(
-                "inbox-ai-chat-{name}-{}-{stamp}",
+                "inbox-ai-chat-{name}-{}-{stamp}-{n}",
                 std::process::id()
             )))
         }

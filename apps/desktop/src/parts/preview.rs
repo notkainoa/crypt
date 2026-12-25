@@ -46,7 +46,7 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
                 (picture, w)
             }
             // Decoded with no size: it couldn't be read as a picture, so it's told as any file.
-            _ if img.is_ready() => other(k, file),
+            _ if img.is_ready() => other(k, file, Some("This picture can't be shown here. The file may be damaged.")),
             // Still decoding: its place held, still.
             _ => {
                 let [w, h] = fit(WAITING, room);
@@ -63,7 +63,7 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
             let scroll = col().key(TEXT_KEY).w(w).max_h(tall).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(20.0).child(content);
             (scroll, w)
         }
-        Some(Shows::Other) | None => other(k, file),
+        Some(Shows::Other) | None => other(k, file, None),
     };
     let width = (body_w + 2.0 * PAD).max(NARROWEST).min((win_w - MARGIN).max(NARROWEST));
     let mut head = row()
@@ -111,8 +111,9 @@ fn fit([w, h]: [f32; 2], [rw, rh]: [f32; 2]) -> [f32; 2] {
 }
 
 /// A file that shows as neither picture nor text: its kind's glyph, its name, its kind and size,
-/// and what Return does. Its width beside it.
-fn other(k: &Kit, file: &File) -> (El, f32) {
+/// and what Return does; `why` says what's wrong with one that should have shown. Its width
+/// beside it.
+fn other(k: &Kit, file: &File, why: Option<&'static str>) -> (El, f32) {
     let i = theme::ink(k.dark);
     let (word, glyph) = crate::parts::thread::kind(file.mime.as_deref().unwrap_or(""), &file.name);
     let size = crate::parts::thread::file_size(file.bytes);
@@ -124,6 +125,7 @@ fn other(k: &Kit, file: &File) -> (El, f32) {
         .child(icon(glyph, 32.0).key("preview-glyph").color(i.faint).a11y_hidden())
         .child(text(file.name.clone()).key("preview-other-name").font(ty::UI_MEDIUM).color(i.text).align(Align::Center).wrap().max_lines(3).w_full().pt(16.0))
         .child(text(format!("{word} · {size}")).key("preview-kind").font(ty::META).color(i.faint).align(Align::Center).wrap().w_full().pt(4.0))
+        .children(why.map(|w| text(w).key("preview-why").font(ty::META).color(i.muted).align(Align::Center).wrap().w_full().pt(12.0)))
         .child(text("Return opens it.").key("preview-return").font(ty::META).color(i.faint).align(Align::Center).w_full().pt(12.0));
     (card, 360.0)
 }

@@ -25,6 +25,42 @@ pub(crate) fn read(st: &Store, k: Know) -> Result<KnowAnswer, Fault> {
         Know::Morning { since_ms } => Ok(KnowAnswer::Morning(morning(st, since_ms)?)),
         // The worker's (a model reads it); a read has no reading to give.
         Know::Interpret { text } => Ok(KnowAnswer::Interpreted { text, query: None, read: false }),
+        // Saying one is done is the worker's; a read gives them as they stand.
+        Know::Promises | Know::PromiseDone { .. } => Ok(KnowAnswer::Promises(promises(st)?)),
+        Know::Between { address } => Ok(KnowAnswer::Between(between(st, &address)?)),
+    }
+}
+
+/// What heads someone's page: what the person wrote to them that they'd do, their name and files.
+fn between(st: &Store, address: &str) -> Result<inbox_api::know::Between, Fault> {
+    let address = address.trim().to_lowercase();
+    if !address.contains('@') || address.len() > 254 || address.chars().any(|c| c.is_whitespace() || c == '"') {
+        return Err(Fault::Invalid);
+    }
+    let clock = LocalClock::now();
+    let wrote = st.wrote_to(&address, &clock)?.into_iter().map(promise).collect();
+    let from = inbox_store::search::parse(&format!("from:{address}"), clock.now_ms, 0);
+    let files = st.files_page(&from, "@live", None, None, 1, true)?;
+    let name = st.person_name(&address)?;
+    Ok(inbox_api::know::Between { name: inbox_store::text::best_name(&name, Some(&address)), address, wrote, files: files.total, files_capped: files.capped })
+}
+
+/// What the person said they would do and hasn't seen to, names cleaned.
+fn promises(st: &Store) -> Result<Vec<inbox_api::know::Promise>, Fault> {
+    Ok(st.promises(&LocalClock::now())?.into_iter().map(promise).collect())
+}
+
+fn promise(p: inbox_store::promises::Standing) -> inbox_api::know::Promise {
+    inbox_api::know::Promise {
+        key: Key::new(p.account, p.conversation),
+        message: p.entry,
+        who: inbox_store::text::best_name(&p.name, p.address.as_deref()),
+        address: p.address,
+        subject: p.subject,
+        quote: p.quote,
+        sent_ms: p.sent_ms,
+        due_day: p.due_day,
+        tender: p.tender,
     }
 }
 

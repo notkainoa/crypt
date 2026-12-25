@@ -8,6 +8,9 @@ const AT_ONCE: usize = 200;
 /// How long the lead's answer is waited for.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// How long a folder or label that jobs handed here name is looked for.
+const LOOKED: Duration = Duration::from_secs(30);
+
 /// The lead's answer to jobs handed.
 pub(super) struct Came {
     a: String,
@@ -163,6 +166,31 @@ impl Worker {
         })();
         crate::log::ok_or_note("a change the lead refused", r);
     }
+    /// Whether these jobs wait for a folder or label this server hasn't seen: one just made on the
+    /// other (the first reminder there makes "Later"). The account is looked at, and they are asked
+    /// again meanwhile; refused at once, the mail stayed where it was and its reminder was gone.
+    /// Not found within `LOOKED`, it isn't there.
+    fn look_for_box(&mut self, a: &str, jobs: &[HandedJob]) -> bool {
+        let Some(Some(b)) = crate::log::ok_or_note("store: unknown_box failed", self.store.unknown_box(a, jobs)) else {
+            return false;
+        };
+        let since = *self.mesh.looked_for.entry((a.to_owned(), b)).or_insert_with(Instant::now);
+        if since.elapsed() >= LOOKED {
+            return false;
+        }
+        let resting = self.accounts.get(a).is_none_or(|w| !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero());
+        // (Gmail's labels are kept for ten minutes: those are the ones without it.)
+        if !resting && let Ok(google::Remote::Google(_, api)) = self.remote(a) {
+            api.forget_catalog();
+        }
+        if !resting
+            && let Err(f) = self.start_sync(a, None, None)
+            && f != Fault::Full
+        {
+            self.sync_end(a, Err(f));
+        }
+        true
+    }
     pub(super) fn take_jobs(
         &mut self,
         origin: &str,
@@ -179,6 +207,10 @@ impl Worker {
             .iter()
             .all(|j| Part::Lead { term: j.term } == self.mesh.sides[a].part)
         {
+            let _unheard = answer.send(Err(Fault::Stale));
+            return;
+        }
+        if self.look_for_box(a, &jobs) {
             let _unheard = answer.send(Err(Fault::Stale));
             return;
         }

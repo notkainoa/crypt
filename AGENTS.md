@@ -6,6 +6,7 @@
 - **Remotes:** `fork` is ours (`notkainoa/crypt`, default branch `main`). `origin` is upstream (`anomalyco/crypt`): read-only, never push there. Upstream's `dev` was rewritten from scratch, so its fixes are ported by hand, not merged.
 - **Not this project:** `~/Github/aplos-mail` is a separate, earlier TypeScript app, and `/Applications/Crypt.app` is upstream's app, kept as the user's fallback. Leave both alone.
 - **Design:** this is our own product, not a Crypt lookalike. Treat upstream UI comments and layout rules as historical context when redesigning, and build on the design tokens (`theme::ink`, `theme::depth`, `theme::craft`) so the UI stays cohesive.
+- **Later:** [`docs/vision.md`](docs/vision.md) holds ideas for the future. Don't build them unasked, but don't make them harder.
 
 ## Making a Change
 

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use fixture::*;
-use inbox_engine::MailAction;
+use inbox_engine::{Answer, Command, Key, MailAction};
 use inbox_engine::mesh::Page;
 use inbox_mesh::Identity;
 use reqwest::{Method, StatusCode};
@@ -206,6 +206,34 @@ async fn s03_a_write_handed_from_the_follower_settles_with_its_undo() {
     eprintln!("suite: handed archive applied in {t:?}, undo in {u:?}");
     finish(vec![b, a]).await;
     passed("3 hand", began);
+}
+
+/// 3b. A reminder set on the follower stands while its move out of the Inbox is with the lead, however
+/// often the follower looks at its reminders meanwhile, and the mail comes back at its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s03b_a_reminder_set_on_the_follower_stands_and_comes_back() {
+    let began = Instant::now();
+    let w = World::new("remind").await;
+    w.gmail.seed("remind", 4).await;
+    let (a, b) = pair(&w, true, 4).await;
+    let (c, e) = conversation(b.dir(), "remind 3").unwrap();
+    let key = Key { account: ACCOUNT.into(), id: c.clone() };
+    let until_ms = i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap() + 12_000;
+    b.command(Command::Snooze { key, until_ms }).await.expect("a reminder");
+    let (mut looks, mut gone, asked) = (0, false, Instant::now());
+    while !gone && asked.elapsed() < s(9) {
+        b.command(Command::LaterNow).await.expect("looked");
+        looks += 1;
+        let Ok(Answer::Snoozes(z)) = b.command(Command::Snoozes(None)).await else { panic!("reminders") };
+        assert!(z.iter().any(|z| z.conversation == c), "forgotten after {looks} looks, before its time");
+        gone = !in_inbox(a.dir(), &e) && !in_inbox(b.dir(), &e);
+    }
+    assert!(gone, "out of the Inbox on both");
+    assert!(until(s(25), || in_inbox(b.dir(), &e)).await.is_some(), "never came back");
+    eprintln!("suite: the reminder stood through {looks} looks");
+    finish(vec![b, a]).await;
+    passed("3b remind", began);
 }
 
 /// 4. The lead stops as the service stops: the other leads at once, from where the lead was, and
@@ -438,7 +466,8 @@ async fn s07_a_join_leaves_the_account_with_the_inviter_and_the_joiner_pulls_at_
 
 /// 8. Contract A1: a send whose answer is lost may have gone, and is never sent again by itself,
 /// by the server that froze it or by another, across a takeover and a restart. Gmail gives each
-/// send a Message-ID of its own, so the Sent copy can't be found by the one sent. With the
+/// send a Message-ID of its own, so the Sent copy can't be found by the one sent: one like it is
+/// there, and the message waits for the person, said to have gone already, maybe. With the
 /// Message-ID kept, the copy is found and the send is done, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs bun; run with --ignored"]
@@ -457,11 +486,11 @@ async fn lost_with_message_id_rewritten() {
     let (a, b) = pair(&w, true, 2).await;
     a.provider().lose_answers(SEND, true);
     let on_a = a.send("lost on the lead").await;
-    let t = a.outgoing_until(on_a, "unconfirmed", s(60)).await;
+    let t = a.outgoing_until(on_a, "maybe sent", s(60)).await;
     assert!(t.is_some(), "the lead's: {}", a.outgoing(on_a).await);
     b.provider().lose_answers(SEND, true);
     let on_b = b.send("lost on the follower").await;
-    let t = b.outgoing_until(on_b, "unconfirmed", s(60)).await;
+    let t = b.outgoing_until(on_b, "maybe sent", s(60)).await;
     assert!(t.is_some(), "the follower's: {}", b.outgoing(on_b).await);
     let sends = |x: &Server| x.provider().count(SEND);
     assert_eq!((sends(&a), sends(&b)), (1, 1), "each sent its own, once");
@@ -474,7 +503,7 @@ async fn lost_with_message_id_rewritten() {
         b.claim()
     );
     tokio::time::sleep(s(10)).await;
-    assert_eq!(b.outgoing(on_b).await, "unconfirmed");
+    assert_eq!(b.outgoing(on_b).await, "maybe sent");
     let a = spec.start().await;
     assert!(
         until(s(40), || a.follows()).await.is_some(),
@@ -484,7 +513,7 @@ async fn lost_with_message_id_rewritten() {
     tokio::time::sleep(s(5)).await;
     assert_eq!(
         (a.outgoing(on_a).await, b.outgoing(on_b).await),
-        ("unconfirmed".to_owned(), "unconfirmed".to_owned())
+        ("maybe sent".to_owned(), "maybe sent".to_owned())
     );
     assert_eq!(
         (sends(&a), sends(&b)),
@@ -838,4 +867,83 @@ async fn s11_a_lone_server_opens_no_listener_and_writes_no_marks() {
     );
     finish(vec![a]).await;
     passed("11 alone", began);
+}
+
+/// A draft begun on another device and open here, which is sent from there meanwhile, or only
+/// deleted; then a line is written here, saved and sent. Never does it go twice by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s20_a_draft_sent_from_another_device_is_not_sent_again() {
+    let began = Instant::now();
+    let w = World::with("drafts", true).await;
+    let raw = |n: usize, mid: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("From: Alpha <{ME}>\r\nTo: Cat <cat@example.org>\r\nSubject: The lease {n}\r\nMessage-ID: <{mid}{n}@example.org>\r\nDate: Thu, 24 Dec 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHere it is.\r\n"))
+    };
+    let cases = ["sent", "sent under another id", "sent after it was saved here", "deleted"];
+    let mut there = vec![];
+    for n in 0..cases.len() {
+        let v = w.gmail.api(Method::POST, "drafts", Some(json!({"message": {"raw": raw(n, "begun")}}))).await;
+        there.push(v["id"].as_str().unwrap().to_owned());
+    }
+    let a = w.server("a", true).await;
+    let mut ends = vec![];
+    for (n, how) in cases.into_iter().enumerate() {
+        let title = format!("The lease {n}");
+        assert!(until(s(40), || conversation(a.dir(), &title).is_some()).await.is_some(), "{how}: the draft never came");
+        let (conversation, entry) = conversation(a.dir(), &title).unwrap();
+        let key = Key { account: ACCOUNT.into(), id: conversation };
+        let _text = a.command(Command::Hydrate { key, message: entry.clone() }).await;
+        let Ok(Answer::Draft(mut d)) = a.command(Command::ContinueDraft { account: ACCOUNT.into(), entry }).await else { panic!("{how}: not opened") };
+        let last = how == "sent after it was saved here";
+        for elsewhere_first in if last { vec![false, true] } else { vec![true] } {
+            if elsewhere_first {
+                let sent = |mid: &str| Some(json!({"raw": raw(n, mid), "labelIds": ["SENT"]}));
+                match how {
+                    "sent" => drop(w.gmail.api(Method::POST, "drafts/send", Some(json!({"id": there[n]}))).await),
+                    "sent under another id" => {
+                        w.gmail.api(Method::DELETE, &format!("drafts/{}", there[n]), None).await;
+                        w.gmail.api(Method::POST, "messages", sent("other")).await;
+                    }
+                    "deleted" => drop(w.gmail.api(Method::DELETE, &format!("drafts/{}", there[n]), None).await),
+                    _ => drop(w.gmail.api(Method::POST, "messages", sent("begun")).await),
+                }
+                if last {
+                    break;
+                }
+            }
+            let mut fields = d.fields.clone();
+            fields.body.push_str("\nAnd the keys.");
+            let Ok(Answer::Draft(written)) = a.command(Command::SaveDraft { from: None, id: d.id.clone(), revision: d.revision, fields }).await else { panic!("{how}: not kept") };
+            d = written;
+            a.command(Command::FlushDraft { id: d.id.clone() }).await.unwrap();
+            let began = Instant::now();
+            loop {
+                let said = match a.command(Command::GetDraft(d.id.clone())).await {
+                    Ok(Answer::Draft(d)) => format!("{:?}", d.server),
+                    _ => "gone".into(),
+                };
+                if !["Pending", "Saving", "Local"].iter().any(|x| said.starts_with(x)) {
+                    eprintln!("suite: {how}: {said}");
+                    break;
+                }
+                assert!(began.elapsed() < s(40), "{how}: never saved: {said}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let before = a.provider().count(SEND);
+        let end = match a.command(Command::SendDraft { id: d.id.clone(), revision: d.revision }).await {
+            Ok(Answer::Submission(o)) => {
+                let began = Instant::now();
+                while matches!(a.outgoing(o.id).await.as_str(), "held" | "submitting") && began.elapsed() < s(60) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                a.outgoing(o.id).await
+            }
+            _ => "no draft".into(),
+        };
+        ends.push(format!("{how}: {end}, went {}", a.provider().count(SEND) - before));
+    }
+    assert_eq!(ends, ["sent: no draft, went 0", "sent under another id: maybe sent, went 0", "sent after it was saved here: maybe sent, went 0", "deleted: accepted, went 1"]);
+    finish(vec![a]).await;
+    passed("20 drafts", began);
 }

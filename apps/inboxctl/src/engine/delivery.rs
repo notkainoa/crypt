@@ -50,7 +50,7 @@ fn send(cl: &mut Client, label: &str, from: &str, to_addr: &str, to_name: Option
         }
         None => (e::ComposeMode::New, None),
     };
-    let mut d = draft(cl.ask(e::Command::BeginDraft { from: None, account: from.to_owned(), mode, parent: parent_id, id: None })?)?;
+    let mut d = draft(cl.ask(e::Command::BeginDraft { from: None, account: from.to_owned(), mode, parent: parent_id, id: None, went: false })?)?;
     let mut f = d.fields.clone();
     if parent.is_none() {
         f.to = vec![match to_name { Some(n) => format!("\"{n}\" <{to_addr}>"), None => to_addr.to_owned() }];

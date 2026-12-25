@@ -576,7 +576,7 @@ The operation's real outcome arrives as a `notice` and later as mail receipts; `
       "thread":null,"parent_id":null,"refs":[],"attachments":[]
     }}}
 
-`fields` replaces all of them. A save with an old `revision` is `Stale`. Files are added separately with `AttachBytes` (base64 in the command), `AttachPart` (a message's own file) and taken off with `RemoveAttachment`.
+`fields` replaces all of them. A save with an old `revision` is `Stale`. Files are added separately with `AttachBytes` (base64 in the command), `AttachPart` (a message's own file) or `AttachCopy` (a file another draft holds, by its `id`: when a message's words go on in a new draft, its files don't follow by themselves) and taken off with `RemoveAttachment`.
 
 ### 8. Send it
 
@@ -676,7 +676,7 @@ The owner binds a stable ID in the bridge launch command (`mcp --client opencode
 
 No tool changes a tier, reads the service's password, or confirms another Mac's pairing code (the person compares it on both Macs). No answer carries a secret: keys named like a password, secret or token are hidden. A send goes through the hold and the engine's never-twice rule, as the app's does. The tiers shape what an agent's tools will do; a program that already runs as the person can read the registration secret itself.
 
-`GET /api/agents` (local) lists the clients that have connected, `{"clients":[{"id","name","send","manage","scope","first_ms","seen_ms"}],"hooks":{…}}` (the hooks as `list_hooks` answers them); `PUT /api/agents/clients/{id}` with `{"send":bool}`, `{"manage":bool}` or `{"scope":{…}}` (the whole scope, wider or narrower) changes one; `DELETE` forgets it. These routes are never tools.
+`GET /api/agents` (local) lists the clients that have connected, `{"clients":[{"id","name","send","manage","scope","first_ms","seen_ms"}],"hooks":{…}}` (the hooks as `list_hooks` answers them); `PUT /api/agents/clients/{id}` with `{"send":bool}`, `{"manage":bool}` or `{"scope":{…}}` (the whole scope, wider or narrower) changes one; `DELETE` forgets it and what it was allowed; a limit stays, for when the client comes back and for the hooks it wrote. These routes are never tools.
 
 #### Data scopes: which mail an agent may see
 

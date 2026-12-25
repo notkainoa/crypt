@@ -7,8 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn scratch(tag: &str) -> PathBuf {
+    // Counted: a Mac's clock can give two threads the same number.
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let d = std::env::temp_dir().join(format!("inboxctl-cred-{tag}-{}-{stamp}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("inboxctl-cred-{tag}-{}-{stamp}-{n}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }

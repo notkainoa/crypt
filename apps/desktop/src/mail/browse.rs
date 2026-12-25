@@ -8,7 +8,7 @@
 //! copy of the mail (every server has the files' names and sizes); a file's bytes come as the
 //! reader's do (Attachment).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 
 use inbox_api::{FileHit, FilePage};
@@ -80,13 +80,11 @@ pub struct Place {
 /// A Files request as the app asked it (`Req::Files`; backend.rs makes it `Command::Files`).
 #[derive(Clone, Debug)]
 pub struct Ask {
-    /// The place's round; 0 for the right column's count.
+    /// The place's round.
     pub round: u64,
     pub source: Source,
     pub after: Option<String>,
     pub limit: usize,
-    /// The right column's count of files from this (lowercased) address.
-    pub count_for: Option<String>,
 }
 
 /// The browser's state, kept in `Mail`.
@@ -96,11 +94,6 @@ pub struct Browse {
     pub(super) round: u64,
     /// Changes whenever what the place shows changes (the view's version).
     pub(super) rev: u64,
-    /// The right column's count of files from someone, by lowercased address: (total, capped,
-    /// the mail's revision it was counted at).
-    pub(super) counts: HashMap<String, (usize, bool, u64)>,
-    /// The address whose count is on its way.
-    pub(super) counting: Option<String>,
     /// Files whose picture was asked for this run, by (message, part): never asked twice (demo
     /// mail has none to give).
     pub(super) tried: HashSet<(String, String)>,
@@ -200,14 +193,6 @@ impl Mail {
         }
         let name = if h.from.trim().is_empty() { h.address.clone().unwrap_or_default() } else { crate::parts::rows::without_relay(&h.from).to_owned() };
         (!name.trim().is_empty()).then(|| (name, h.address.clone()))
-    }
-    /// How many files the right column's person (`person()`'s address) has sent, as last counted
-    /// (kept while mail that came since is counted): (total, capped). None until it's known.
-    pub fn browse_count(&self) -> Option<(usize, bool)> {
-        let (_, address) = self.person()?;
-        let address = address?.to_lowercase();
-        let &(total, capped, _) = self.browse.counts.get(&address)?;
-        Some((total, capped))
     }
     /// Tiles in view (indexes into the place's files): pictures for them, and the next page
     /// near the end.
@@ -364,38 +349,12 @@ impl Mail {
             && let Some(after) = place.want.take()
         {
             place.busy = true;
-            out.push(Req::Files(Ask { round: place.round, source: place.source.clone(), after, limit: PAGE, count_for: None }));
-        }
-        // The right column's count of the person's files, with their conversations: the column
-        // shows neither until both are here (shell/aside.rs).
-        if self.browse.counting.is_none()
-            && let Some((_, Some(address))) = self.person_coming()
-        {
-            let address = address.to_lowercase();
-            let counted = self.browse.counts.get(&address).is_some_and(|count| count.2 == self.latest);
-            if !counted && (self.person_asked(&address) || self.person_recent().is_some()) {
-                self.browse.counting = Some(address.clone());
-                out.push(Req::Files(Ask { round: 0, source: Source::Search { text: format!("from:{address}"), scope: "@live".to_owned() }, after: None, limit: 1, count_for: Some(address) }));
-            }
-        }
-        // Then the people either side's, once their conversations are here (mail/person.rs asks
-        // them ahead): the next key's column then lands whole, files line and all.
-        let settled = self.person_coming().and_then(|p| p.1).is_none_or(|a| self.person_complete(&a.to_lowercase()));
-        if self.browse.counting.is_none() && settled {
-            let next = self.person_ahead().into_iter().find(|a| self.person_missing(a).is_none() && !self.browse.counts.get(a).is_some_and(|count| count.2 == self.latest));
-            if let Some(address) = next {
-                self.browse.counting = Some(address.clone());
-                out.push(Req::Files(Ask { round: 0, source: Source::Search { text: format!("from:{address}"), scope: "@live".to_owned() }, after: None, limit: 1, count_for: Some(address) }));
-            }
+            out.push(Req::Files(Ask { round: place.round, source: place.source.clone(), after, limit: PAGE }));
         }
         out
     }
     /// The engine couldn't take this asking now (at capacity): ask again on the next pump.
     pub(super) fn browse_unsent(&mut self, ask: Ask) {
-        if ask.count_for.is_some() {
-            self.browse.counting = None;
-            return;
-        }
         if let Some(place) = &mut self.browse.place
             && place.round == ask.round
         {
@@ -405,17 +364,6 @@ impl Mail {
     }
     /// The engine's answer to a Files asking.
     pub(super) fn browse_answer(&mut self, ask: Ask, result: Result<Answer, Fault>) {
-        // The right column's count.
-        if let Some(address) = ask.count_for {
-            self.browse.counting = None;
-            let (total, capped) = match result {
-                Ok(Answer::FilePage(page)) => (page.total, page.capped),
-                _ => (0, false),
-            };
-            self.browse.counts.insert(address, (total, capped, self.latest));
-            self.revs.list += 1;
-            return;
-        }
         let Some(place) = self.browse.place.as_mut().filter(|place| place.round == ask.round) else { return };
         place.busy = false;
         match result {

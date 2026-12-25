@@ -14,9 +14,9 @@ source-gmail = { path = "../source-gmail", default-features = false }
 inbox-core.workspace = true
 inbox-source = { path = "../inbox-source" }
 inbox-store = { path = "../inbox-store", default-features = false }
-source-synthetic = { path = "../source-synthetic" }
+source-synthetic = { path = "../source-synthetic", default-features = false }
 source-imap = { path = "../source-imap", default-features = false }
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 thiserror = "=2.0.21"
 zeroize = "=1.9.2"
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -32,12 +32,19 @@ url = "=2.5.9"
 jiff = "=0.2.46"
 uuid = { version = "=1.29.3", features = ["v4"] }
 
+# The stand-in mail servers of tests/sign_in_again.rs and tests/hostile.rs.
+[dev-dependencies]
+base64 = "=0.22.1"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
+tokio = { version = "=1.54.1", features = ["net", "io-util"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+
 [features]
 # Test mode: test profiles and what they relax, loopback servers, file credentials, INBOX_TEST_*
 # and INBOX_FIXTURE_*. On in every development build; scripts/bundle-mac.sh builds the release
 # without it (--no-default-features).
 default = ["lab"]
-lab = ["inbox-store/lab", "source-imap/lab", "source-gmail/lab"]
+lab = ["inbox-store/lab", "source-imap/lab", "source-gmail/lab", "source-synthetic/lab"]
 
 [lints]
 workspace = true

@@ -36,13 +36,13 @@ fn fold(c: char) -> char {
     }
 }
 /// A word of a text: its byte range and its letters, lowercased.
-struct Word {
-    start: usize,
-    end: usize,
-    text: String,
+pub(crate) struct Word {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) text: String,
 }
 /// The words of a text in order: runs of letters and digits, lowercased, with their place in it.
-fn words_of(s: &str) -> Vec<Word> {
+pub(crate) fn words_of(s: &str) -> Vec<Word> {
     let mut out = Vec::new();
     let mut it = s.char_indices().peekable();
     while let Some((start, c)) = it.next() {
@@ -65,7 +65,7 @@ fn words_of(s: &str) -> Vec<Word> {
     out
 }
 /// A span as it was written, its whitespace runs as one space.
-fn written(s: &str, a: usize, b: usize) -> String {
+pub(crate) fn written(s: &str, a: usize, b: usize) -> String {
     let mut out = String::new();
     let mut space = false;
     for c in s.get(a..b).unwrap_or_default().chars() {
@@ -82,7 +82,7 @@ fn written(s: &str, a: usize, b: usize) -> String {
     out
 }
 /// A span cut to max characters at a word, with "…" where it was cut.
-fn cut(s: &str, max: usize) -> String {
+pub(crate) fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }

@@ -3,6 +3,12 @@ pub(super) fn now() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 impl Worker {
+    /// The message a draft answers, whatever the app asked for: never the person's own unsent draft
+    /// (`Store::answerable`).
+    pub(super) fn answerable(&self, a: &str, parent: Option<String>) -> Result<Option<String>> {
+        let Some(asked) = parent else { return Ok(None) };
+        self.store.answerable(a, &asked)?.map(Some).ok_or(Fault::Invalid)
+    }
     pub(super) fn begin_draft(
         &mut self,
         a: &str,
@@ -30,9 +36,9 @@ impl Worker {
             })
             .unwrap_or_default();
         let selected = self.store.select_from(a, from, &addressed)?;
-        // The quote's date in the person's zone at the time it was sent.
-        let offset = origin.as_ref().and_then(|o| o.date_ms).map_or(0, |t| inbox_core::LocalClock::system(t).offset_s);
-        let mut d = inbox_mail::make_draft_at(a, &owners, mode, origin, offset).ok_or(Fault::Invalid)?;
+        // The quote's date in the person's zone at the time it was sent, in the app's own words.
+        let clock = inbox_core::LocalClock::now();
+        let mut d = inbox_mail::make_draft_dated(a, &owners, mode, origin, |t| clock.mail_date(t)).ok_or(Fault::Invalid)?;
         d.from = Some(selected.address);
         self.store.save_new_draft(&d)?;
         // A forward carries the original's files.
@@ -115,8 +121,9 @@ pub(super) enum Delivery {
     /// Cancelled while uploading: nothing was sent.
     Canceled,
     Rejected(s::SendFailure),
-    /// Already sent from another device (round 11): the sent message's entry.
-    SentElsewhere(Option<String>),
+    /// Already sent from another device (round 11): the sent message's entry, and whether it says
+    /// just the same.
+    SentElsewhere(Option<String>, bool),
     /// Round 12: a sent message only resembles it: "may already have been sent".
     MaybeSentElsewhere(Option<String>),
     /// Nothing was sent and nothing the person must fix (refused, not found, timed out before
@@ -369,6 +376,7 @@ impl Worker {
         p.draft.thread = self.store.usable_thread(&a, p.draft.thread.as_deref())?;
         // Round 11: the draft's copies on the account, checked before anything is sent.
         let copies = self.store.submission_copies(op)?;
+        let look = self.store.unclear_look(op)?;
         let sent = self.store.sent_box(&a)?;
         let settings = self.store.smtp(&a)?;
         let fixture = self.fixture;
@@ -401,7 +409,7 @@ impl Worker {
                         }
                         _ => s::SendFailure::server(None, "Account or recipient no longer allowed"),
                     };
-                    self.store.reject_submission(op, &why)?;
+                    self.refuse_submission(op, &why)?;
                     self.changed(vec![a.clone()], vec![], true, false, false, false)?;
                 }
                 return Err(f);
@@ -432,7 +440,7 @@ impl Worker {
         w.state = SyncState::Syncing { pages: 0 };
         w.job = Some(self.jobs.spawn(async move {
             let result = Lane::new(Priority::Interactive)
-                .run(deliver(remote, settings, p, &sent, dir, fixture, &*progress, &cancel, copies, &sendoff))
+                .run(deliver(remote, settings, p, &sent, dir, fixture, &*progress, &cancel, copies, look, &sendoff))
                 .await;
             Done::Delivery {
                 a,
@@ -471,11 +479,16 @@ impl Worker {
                     self.store
                         .accepted(op, remote.as_deref(), &thread, &sent, filing, now())?;
                     crate::log::ok_or_note("clean_drafts failed", self.clean_drafts(a));
+                    self.aplos_answered(a, &thread);
                 }
                 Delivery::Rejected(reason) => {
-                    self.store.reject_submission(op, &reason)?
+                    self.refuse_submission(op, &reason)?;
                 }
-                Delivery::SentElsewhere(entry) => self.store.refuse_sent_elsewhere(op, entry.as_deref())?,
+                Delivery::SentElsewhere(entry, whole) => {
+                    if let Some(kept) = self.store.refuse_sent_elsewhere(op, entry.as_deref(), whole)? {
+                        self.draft_touched(&self.store.draft(&kept)?);
+                    }
+                }
                 Delivery::MaybeSentElsewhere(entry) => self.store.refuse_maybe_sent(op, entry.as_deref())?,
                 // Back to waiting; the round fails with why, so the account's backoff (and a
                 // returning network path) decides when it goes again.
@@ -531,6 +544,7 @@ impl Worker {
         let Some(w) = self.accounts.get_mut(a) else { crate::log::note("account removed while its job ran", "finish"); return; };
         w.job = None;
         w.writing = false;
+        w.after_change = true;
         let req = w.request;
         let limit = w.limit;
         if let Err(f) = result {
@@ -538,12 +552,24 @@ impl Worker {
             let unsent = sendoff.is_some_and(|(_, s)| s.withdraw());
             let kept = if unsent { self.store.requeue_send(op, now()) } else { Ok(()) };
             if kept.and_then(|()| self.store.interrupt_submission(a)).is_err() {
-                self.sync_end(a, Err(Fault::Storage))
-            } else {
-                self.sync_end(a, Err(f))
+                self.sync_end(a, Err(Fault::Storage));
+                return;
+            }
+            if single || !self.auto || outgoing::of_the_account(&f) {
+                self.sync_end(a, Err(f));
+                return;
+            }
+            // It goes again in its own time; the mail is looked at meanwhile.
+            let poll = self.poll;
+            if let Some(w) = self.accounts.get_mut(a) {
+                w.sends.failed(poll, f);
+            }
+            if let Err(f) = self.start_sync(a, req, limit) {
+                self.sync_end(a, Err(f));
             }
             return;
         }
+        w.sends.clear();
         if single {
             w.request = None;
             w.state = SyncState::Idle;
@@ -607,7 +633,8 @@ async fn deliver(
     fixture: bool,
     progress: &(dyn Fn(u64, u64) + Send + Sync),
     cancel: &std::sync::atomic::AtomicBool,
-    copies: (Vec<String>, Vec<String>, Vec<s::SentLook>),
+    copies: inbox_store::submission::Copies,
+    look: Option<s::SentLook>,
     sendoff: &Sendoff,
 ) -> Result<Delivery> {
     // Round 11: never twice. A draft that has (or had) a copy on the account is checked right
@@ -615,22 +642,48 @@ async fn deliver(
     // Sent and put it back to held): if every copy is gone and a sent message carries its
     // Message-ID, it was sent from another device and nothing is sent from here. The check is
     // part of the send, so it holds when no save of the draft was ever tried.
-    if p.status.state == "held" && !(copies.0.is_empty() && copies.1.is_empty()) {
-        let found = match &remote {
-            google::Remote::Google(c, api) => Gmail::new(api.clone(), c.id.clone(), Some(c.email.clone()), vec![]).sent_elsewhere(&copies.0, &copies.1, &copies.2, sent).await,
-            google::Remote::Imap(c, _) => connect(c.clone(), dir.clone(), fixture, vec![], false).await?.sent_elsewhere(&copies.0, &copies.1, &copies.2, sent).await,
+    // (Asked about it, the person said to send it anyway: that isn't asked again.)
+    let asks = p.status.state == "held" && !copies.anyway;
+    if asks && !(copies.entries.is_empty() && copies.mids.is_empty()) {
+        let src: Box<dyn Source> = match &remote {
+            google::Remote::Google(c, api) => Box::new(Gmail::new(api.clone(), c.id.clone(), Some(c.email.clone()), vec![])),
+            google::Remote::Imap(c, _) => Box::new(connect(c.clone(), dir.clone(), fixture, vec![], false).await?),
         };
-        match found? {
-            Some((entry, false)) => return Ok(Delivery::SentElsewhere(Some(entry))),
+        match src.sent_elsewhere(&copies.entries, &copies.mids, &copies.looks, sent).await? {
+            Some((entry, false)) => {
+                // (Where it can't be read nobody knows whether these words went: the person is asked.)
+                return Ok(match draft_sync::went_whole(&*src, &p.raw, &entry).await {
+                    // (The draft says that already, and stands with what was changed since.)
+                    Ok(Some(false)) if copies.went.is_some() => Delivery::MaybeSentElsewhere(Some(entry)),
+                    Ok(Some(whole)) => Delivery::SentElsewhere(Some(entry), whole),
+                    Ok(None) | Err(_) => Delivery::MaybeSentElsewhere(Some(entry)),
+                });
+            }
             // Round 12: by resemblance only: the person decides (open it, or send anyway).
             Some((entry, true)) => return Ok(Delivery::MaybeSentElsewhere(Some(entry))),
             None => {}
+        }
+        // A copy that stands in Drafts says only that this copy wasn't sent: another program may have
+        // had the draft open while it was saved from here, and have sent it since. Then two versions
+        // are there, and the person decides.
+        match src.sent_elsewhere(&[], &copies.mids, if copies.other { &copies.looks } else { &[] }, sent).await {
+            Ok(None) => {}
+            Ok(Some((entry, _))) => return Ok(Delivery::MaybeSentElsewhere(Some(entry))),
+            // More than one in Sent has its Message-ID.
+            Err(s::SourceError::Uncertain) => return Ok(Delivery::MaybeSentElsewhere(None)),
+            // A server that can't be asked this never keeps a message from going.
+            Err(e @ (s::SourceError::Unsupported | s::SourceError::Protocol | s::SourceError::Refused | s::SourceError::Limit)) => crate::log::note("looking in Sent before a send failed", format!("{e:?}")),
+            Err(e) => return Err(e.into()),
         }
         // Debug builds only: a test kills the process here, between the check and the send.
         #[cfg(debug_assertions)]
         if let Some(ms) = inbox_source::lab_var!("INBOX_TEST_PAUSE_AFTER_SENT_CHECK").ok().and_then(|v| v.parse::<u64>().ok()) {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
+    }
+    // Its words come from a draft that went from elsewhere. However it was changed since: the person is asked.
+    if asks && let Some(entry) = copies.went {
+        return Ok(Delivery::MaybeSentElsewhere(Some(entry).filter(|e| !e.is_empty())));
     }
     if p.status.state == "held" {
         let res = match remote {
@@ -714,9 +767,13 @@ async fn deliver(
             if *delay_ms != 0 {
                 tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
             }
-            if let Some(hit) = src.find_mail(&p.status.mid, sent).await? {
-                if !matched_author(&hit, &p.from, None) { return Err(Fault::Stale); }
-                return Ok(Delivery::Located(Some(hit)));
+            match src.find_mail(&p.status.mid, sent).await {
+                Ok(Some(hit)) if matched_author(&hit, &p.from, None) => return Ok(Delivery::Located(Some(hit))),
+                // A copy there under another sender (a server that rewrites it), or no such folder
+                // any more: nobody can say, and nothing here waits for it.
+                Ok(Some(_)) | Err(s::SourceError::Gone) => return Ok(Delivery::Filed("unconfirmed")),
+                Ok(None) => {}
+                Err(e) => return Err(e.into()),
             }
         }
         if deciding {
@@ -724,21 +781,36 @@ async fn deliver(
             // made by an interrupted APPEND was filed by the provider.
             return Ok(Delivery::Filed("pending"));
         }
-        return Ok(Delivery::Filed(match src.append_sent(sent, &p.raw).await {
+        return Ok(Delivery::Filed(match src.append_sent(sent, &p.raw, p.sent_ms).await {
             Ok(()) => "filed",
             Err(s::SourceError::Refused) => "failed",
+            Err(s::SourceError::Provider(p)) if p.reason == "mailboxFull" => "mailboxFull",
             Err(s::SourceError::Provider(p)) if p.kind == s::FailureKind::Limit => "failed",
             Err(_) if p.status.filing == "uncertain" => "unconfirmed",
             Err(_) => "uncertain",
         }));
     }
     let (src, _, _) = remote.open_source(&dir, false).await?;
-    let hit = src.find_mail(&p.status.mid, sent).await?;
-    if hit
-        .as_ref()
-        .is_some_and(|h| !matched_author(h, &p.from, None))
+    // Not found is said, never waited for: the person decides (Located(None)). So is an account
+    // with no Sent folder, or one deleted since.
+    let hit = match src.find_mail(&p.status.mid, sent).await {
+        Err(s::SourceError::Gone) => None,
+        // The Message-ID is made for each send, so a copy that carries it went, whoever the server
+        // says it is from (some write their own): never offered to be sent again.
+        Ok(Some(h)) if !matched_author(&h, &p.from, None) => return Ok(Delivery::MaybeSentElsewhere(Some(h.entry))),
+        hit => hit?,
+    };
+    // Not under its Message-ID, which Gmail can replace with its own: a sent message that looks
+    // the same may be it, so the person decides, and is never told it isn't in Sent. This look
+    // is extra: when it fails, the message is unconfirmed as before, never stuck behind it.
+    if hit.is_none()
+        && let Some(look) = look
     {
-        return Err(Fault::Stale);
+        match src.sent_elsewhere(&[], &[], &[look], sent).await {
+            Ok(Some((entry, _))) => return Ok(Delivery::MaybeSentElsewhere(Some(entry))),
+            Ok(None) => {}
+            Err(e) => crate::log::note("looking for a sent look-alike failed", format!("{e:?}")),
+        }
     }
     Ok(Delivery::Located(hit))
 }

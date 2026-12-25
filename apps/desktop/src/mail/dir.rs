@@ -1,7 +1,7 @@
 //! The directory as the engine projects it: accounts with their rights and sync state, their
 //! mailboxes and the unread counts every navigator, switcher and badge reads.
 
-use inbox_core::MailScope;
+use inbox_core::{LocalClock, MailScope};
 use inbox_core::model::MailboxId;
 use inbox_core::views::{BUCKET_EVERYTHING_ELSE, BUCKET_NEWSLETTERS, BUCKET_RECORDS};
 use inbox_api::{Account, Authority, BoxInfo, Count, Delta, DirectoryPage, FailureKind, Fault, SidebarBucket, SyncState};
@@ -250,6 +250,29 @@ pub fn line_name(a: &Account) -> &str {
     if google || local { address } else { name }
 }
 
+/// How long an account may fail to sync before an empty list says so: a try or two that fails is
+/// put right by the next one, and nobody needs to hear of it.
+const BEHIND_MS: i64 = 5 * 60_000;
+
+/// What an empty list says of an account that synced before and doesn't now: what is wrong, and
+/// that new mail may be waiting for it.
+fn behind(name: &str, sign_in: bool, trouble: Option<&inbox_api::Trouble>, synced_ms: Option<i64>, clock: &LocalClock) -> Option<String> {
+    use inbox_api::TroubleKind;
+    if sign_in {
+        return Some(format!("{name} needs to be signed in again before new mail comes in."));
+    }
+    let t = trouble?;
+    if !matches!(t.kind, TroubleKind::Certificate | TroubleKind::Offline) && clock.now_ms - t.since_ms < BEHIND_MS {
+        return None;
+    }
+    Some(match (t.kind, synced_ms) {
+        (TroubleKind::Offline, _) => crate::words::OFFLINE_LINE.to_owned(),
+        (TroubleKind::Certificate, _) => format!("{name}'s server isn't trusted, so new mail isn't coming in."),
+        (_, Some(ms)) => format!("Nothing here as of {}. {name} hasn't synced since then.", clock.list_date(ms)),
+        _ => format!("{name} isn't syncing, so new mail may be missing here."),
+    })
+}
+
 /// How much of an account's mailbox is here while its older mail downloads, in the engine's
 /// own numbers: "3,200 of about 41,000 downloaded" (Gmail says how many it holds), "3,200
 /// downloaded so far" (IMAP doesn't). None once it's whole, or before anything has come.
@@ -289,6 +312,8 @@ pub enum Backfill {
     Complete,
     Pending,
     Unknown,
+    /// The server won't open it.
+    Refused,
 }
 
 /// The roles an account's folders have (server-named or assigned), by the step's names, and
@@ -305,6 +330,9 @@ pub fn role_name(r: Role) -> Option<&'static str> {
 }
 
 pub fn backfill(b: &BoxInfo) -> Backfill {
+    if b.refused {
+        return Backfill::Refused;
+    }
     match format!("{:?}", b.backfill).as_str() {
         "Complete" => Backfill::Complete,
         "Pending" => Backfill::Pending,
@@ -319,6 +347,14 @@ pub struct Dir {
     /// changes, so list rows and virtual-row memos don't rebuild on count/sync/revision churn.
     pub row_meta_rev: u64,
     pub accounts: Vec<Account>,
+    /// `show_trouble`'s.
+    scene_trouble: Option<inbox_api::Trouble>,
+    /// `show_refused`'s.
+    scene_refused: bool,
+    /// `show_one`'s.
+    scene_one: bool,
+    /// `show_offline`'s.
+    scene_offline: Option<i64>,
     pub boxes: Vec<BoxInfo>,
     /// The cross-account scopes (@inboxes, @starred, @drafts, @sent, @live, @junk, @trash) for
     /// the roles some account has, in sidebar order.
@@ -327,6 +363,8 @@ pub struct Dir {
     pub starred: Count,
     /// The provider's own Inbox and Starred figures while an account's first pass runs.
     pub provider_inbox: Option<Count>,
+    /// Needs you's count for every inbox, by its scope's id (DirectoryPage.needs_you).
+    pub needs_you: Vec<(String, Count)>,
     pub provider_starred: Option<Count>,
     /// Per account, what the app saw of its syncs.
     pub progress: Vec<(String, Progress)>,
@@ -368,14 +406,69 @@ pub enum RepairSay {
 }
 
 impl Dir {
+    /// A headless scene's: the first account is a person's own, and this is its trouble.
+    pub fn show_trouble(&mut self, t: inbox_api::Trouble) {
+        self.scene_trouble = Some(t);
+        self.troubled();
+    }
+    /// A headless scene's: the first account alone, whatever the engine's next page has.
+    pub fn show_one(&mut self) {
+        self.scene_one = true;
+        self.troubled();
+    }
+    /// A headless scene's: every account a person's own, last in step at `synced_ms`, and no network.
+    pub fn show_offline(&mut self, synced_ms: i64) {
+        self.scene_offline = Some(synced_ms);
+        self.troubled();
+    }
+    /// A headless scene's: the server won't open the first of that account's own folders.
+    pub fn show_refused(&mut self) {
+        self.scene_refused = true;
+        self.troubled();
+    }
+    fn troubled(&mut self) {
+        if self.scene_one {
+            self.accounts.truncate(1);
+        }
+        if let Some(ms) = self.scene_offline {
+            self.network = inbox_api::NetworkPath::Offline;
+            for a in &mut self.accounts {
+                a.info.kind = "imap".into();
+                a.prefetch.path = inbox_api::NetworkPath::Offline;
+                a.last_synced_ms = Some(ms);
+                a.trouble = Some(inbox_api::Trouble { kind: inbox_api::TroubleKind::Offline, since_ms: ms, attempts: 1, next_attempt_ms: None, reason: Some("networkGone") });
+            }
+        }
+        if self.scene_refused && let Some(a) = self.accounts.first_mut() {
+            a.info.kind = "imap".into();
+            let id = a.info.id.clone();
+            if let Some(b) = self.boxes.iter_mut().find(|b| b.account == id && !b.hidden && Role::of(&b.role) == Role::Other && b.name != inbox_api::SNOOZE_LABEL) {
+                b.refused = true;
+            }
+        }
+        let Some(t) = self.scene_trouble else { return };
+        // (The rest are the person's too, and well: the one that stopped is named.)
+        for a in self.accounts.iter_mut().skip(1) {
+            a.info.kind = "google".into();
+        }
+        if let Some(a) = self.accounts.first_mut() {
+            a.info.kind = "imap".into();
+            a.sync = if t.kind == inbox_api::TroubleKind::SignIn { SyncState::SignInNeeded } else { SyncState::Retry { cause: Fault::Offline, delay: std::time::Duration::from_secs(300) } };
+            a.trouble = Some(t);
+            a.last_synced_ms = Some(t.since_ms);
+        }
+    }
+
     /// An empty directory that already knows when accounts last finished syncing.
     pub fn seeded(synced: &std::collections::HashMap<String, i64>) -> Dir {
         let progress = synced.iter().map(|(a, ms)| (a.clone(), Progress { synced_ms: Some(*ms), ..Progress::default() })).collect();
         Dir { progress, ..Dir::default() }
     }
 
-    /// Takes a new page, keeping what the app saw of each account's syncs.
-    pub fn replace(&mut self, page: DirectoryPage) {
+    /// Takes a new page, keeping what the app saw of each account's syncs. Whether it says
+    /// anything the last one didn't, but for its revision: one is read after most changes to the
+    /// mail, and most change nothing here.
+    pub fn replace(&mut self, page: DirectoryPage) -> bool {
         let meta_same = self.ready
             && self.accounts.len() == page.accounts.len()
             && self.accounts.iter().zip(&page.accounts).all(|(a, b)| {
@@ -388,12 +481,25 @@ impl Dir {
             });
         let row_meta_rev = if meta_same { self.row_meta_rev } else { self.row_meta_rev + 1 };
         let progress = std::mem::take(&mut self.progress);
-        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), repair: match &page.repaired {
+        let repair = match &page.repaired {
             None => RepairSay::None,
             Some(r) if let Some(words) = r.precious_lost.then(|| crate::words::repair_lost(r.tables.iter().map(|(name, _, _)| name.as_str()), r.resync)).flatten() => RepairSay::Lost(words),
             Some(r) if r.resync => RepairSay::Downloading,
             Some(_) => RepairSay::Quiet,
-        } };
+        };
+        // Every field by name, so a new one can't be left out of what counts as news.
+        let DirectoryPage { repairing, network, download_anyway, disk_full, damaged, repaired: _, failed_sign_in, revision: _, accounts, boxes, unified, inbox, provider_inbox, needs_you, provider_starred, starred } = &page;
+        let news = !self.ready
+            || self.unreadable
+            || self.repair != repair
+            || self.accounts != *accounts
+            || self.boxes != *boxes
+            || self.unified != *unified
+            || self.needs_you != *needs_you
+            || (&self.inbox, &self.starred, &self.provider_inbox, &self.provider_starred) != (inbox, starred, provider_inbox, provider_starred)
+            || (&self.disk_full, &self.damaged, &self.download_anyway, &self.network, &self.repairing) != (disk_full, damaged, download_anyway, network, repairing)
+            || self.failed_sign_in != *failed_sign_in;
+        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_offline: self.scene_offline, scene_one: self.scene_one, repair };
         self.progress.retain(|(a, _)| self.accounts.iter().any(|x| x.info.id == *a));
         crate::parts::mark::set_marks(&self.accounts);
         let now = inbox_core::time::since_epoch().as_millis() as i64;
@@ -422,6 +528,8 @@ impl Dir {
                 p.repair_seen = Some(now);
             }
         }
+        self.troubled();
+        news
     }
 
     /// Where this account stands with its server (Reach).
@@ -480,8 +588,18 @@ impl Dir {
         self.boxes.iter().chain(&self.unified).find(|b| b.id == id.as_str())
     }
 
+    /// The names of an account's folders that its server won't open.
+    pub fn refused(&self, account: &str) -> Vec<&str> {
+        self.boxes.iter().filter(|b| b.account == account && backfill(b) == Backfill::Refused).map(|b| b.name.as_str()).collect()
+    }
+
     pub fn inbox_of(&self, account: &str) -> Option<&BoxInfo> {
         self.boxes.iter().find(|b| b.account == account && Role::of(&b.role) == Role::Inbox)
+    }
+
+    /// This computer has no network, as the system says it.
+    pub fn offline(&self) -> bool {
+        self.network == inbox_api::NetworkPath::Offline
     }
 
     /// The scope a mailbox belongs to's account, if it's one account's mailbox.
@@ -550,6 +668,11 @@ impl Dir {
         }
     }
 
+    /// How many conversations an inbox's Needs you has; None from an engine that doesn't say.
+    pub fn needs_you(&self, inbox: &MailScope) -> Option<usize> {
+        self.needs_you.iter().find(|(id, _)| id == inbox.mailbox_id()).map(|(_, c)| c.total)
+    }
+
     /// The unread count for a scope.
     pub fn unread(&self, scope: &MailScope) -> usize {
         match scope {
@@ -590,8 +713,9 @@ impl Dir {
 
     /// What an empty list says instead of "nothing here" while it may only be empty for now: an
     /// account in it is still on its first sync, or that sync is waiting on its server or a
-    /// sign-in. None once every account in it has synced (or for the demo mail).
-    pub fn empty_note(&self, scope: &MailScope) -> Option<String> {
+    /// sign-in; or it synced before and new mail hasn't been coming in for a while. None once every
+    /// account in it is in step (or for the demo mail).
+    pub fn empty_note(&self, scope: &MailScope, clock: &LocalClock) -> Option<String> {
         if self.demo() {
             return None;
         }
@@ -599,6 +723,10 @@ impl Dir {
             MailScope::Mailbox(id) => self.mailbox(id).and_then(|b| self.account(&b.account)).into_iter().collect(),
             _ => self.accounts.iter().collect(),
         };
+        // (A place over every account, as All mail and the sidebar's buckets are, names none.)
+        let covers: Vec<&Account> = if accounts.is_empty() { self.accounts.iter().collect() } else { accounts.clone() };
+        // An empty place over a connection that doesn't work isn't "Inbox zero".
+        let behind = covers.iter().find_map(|a| behind(line_name(a), crate::parts::accounts::sign_in_refused(a), a.trouble.as_ref(), a.last_synced_ms, clock));
         // First syncs only: an account that synced before, on any run, isn't one.
         let first: Vec<&Account> = accounts.into_iter().filter(|a| self.never_synced(a)).collect();
         let named = |list: &[&Account]| match list {
@@ -638,7 +766,9 @@ impl Dir {
             let a = self.account(&b.account);
             let syncing = a.is_some_and(|a| matches!(a.sync, SyncState::Syncing { .. }));
             return match backfill(b) {
-                Backfill::Complete => None,
+                Backfill::Complete => behind,
+                // (What is wrong with the whole account comes first.)
+                Backfill::Refused => behind.or_else(|| Some(crate::words::FOLDER_REFUSED.to_owned())),
                 Backfill::Pending if syncing => Some(match a.and_then(downloaded) {
                     Some(words) => format!("Nothing here yet: {words}."),
                     None => "Nothing here yet. Older mail is still downloading.".to_owned(),
@@ -652,7 +782,7 @@ impl Dir {
                 Backfill::Unknown => Some("Not checked yet.".to_owned()),
             };
         }
-        None
+        behind
     }
 
     /// The account hasn't finished a sync on any run: its first download is all it has. (A check
@@ -684,6 +814,7 @@ impl Dir {
         if let Some(a) = self.accounts.iter_mut().find(|a| a.info.id == account) {
             a.sync = state.clone();
         }
+        self.troubled();
         let at = match self.progress.iter().position(|(a, _)| a == account) {
             Some(i) => i,
             None => {
@@ -748,6 +879,21 @@ pub fn sync_sentence(f: Fault) -> &'static str {
     }
 }
 
+/// Why an invitation's answer didn't go. Nothing sends it later, so it never says it's tried again.
+pub fn answer_unsent(f: Fault) -> String {
+    let why = match f {
+        Fault::Offline => "The server can't be reached.",
+        Fault::RateLimited(_) => "The server is busy.",
+        Fault::Invalid => return "This invitation can't be answered from here.".to_owned(),
+        Fault::Provider(p) if p.reason == "notInvited" => return "Your answer wasn't sent. The invitation is for an address this account doesn't have.".to_owned(),
+        Fault::Provider(p) if p.kind == FailureKind::RateLimited => "The server is busy.",
+        Fault::Provider(p) if p.kind == FailureKind::Unavailable => "The server is unavailable for now.",
+        // What to do about the rest is in their own words.
+        f => return format!("Your answer wasn't sent. {}", sentence(f)),
+    };
+    format!("Your answer wasn't sent. {why} Answer again later.")
+}
+
 pub fn sentence(f: Fault) -> &'static str {
     match f {
         Fault::Offline => "The server can't be reached. Aplos Mail tries again when it can.",
@@ -755,10 +901,18 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Certificate => "The server's certificate isn't trusted.",
         Fault::ServerRefused => "The server refused. Try again in a moment.",
         Fault::Provider(p) if p.reason == "noSecretService" => p.sentence(),
+        // The mailbox's own reasons (inbox-store's `Fault::from`), each after what didn't happen.
+        Fault::Provider(p) if p.reason == "changedSince" => "It was changed again since.",
+        Fault::Provider(p) if p.reason == "undoTooLate" => "It's too late for that, or already undone.",
+        Fault::Provider(p) if p.reason == "noTrashFolder" => "This account has no Trash folder.",
+        Fault::Provider(p) if p.reason == "noArchiveFolder" => "This account has no Archive folder.",
+        Fault::Provider(p) if p.reason == "noSpamFolder" => "This account has no Spam folder.",
+        Fault::Provider(p) if p.reason == "noInboxFolder" => "This account has no Inbox folder.",
+        Fault::Provider(p) if p.reason == "actionUnavailable" => "This account doesn't allow changes in that folder.",
         Fault::Provider(p) => provider_sentence(p.kind),
         Fault::Credentials => concat!("Aplos Mail couldn't open ", mac!(keychain), ". Unlock it, then try again."),
         Fault::ReadOnly => crate::words::READ_ONLY,
-        Fault::Stale => "The mailbox changed. Try again.",
+        Fault::Stale => "Your mail changed just then. Try again.",
         Fault::Invalid => "Aplos Mail can't do that here.",
         Fault::Storage => concat!("The mail on ", mac!(), " couldn't be updated. Quit and reopen Aplos Mail", mac!(there), "."),
         Fault::Busy => "Another copy of Aplos Mail has this mail open. Quit it, then try again.",
@@ -767,9 +921,67 @@ pub fn sentence(f: Fault) -> &'static str {
     }
 }
 
+/// An answer this build can't read, from a service that is newer (`inbox_client::UNREADABLE`).
+pub fn unread(f: &Fault) -> bool {
+    matches!(f, Fault::Provider(p) if p.reason == "unreadableAnswer")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_place_never_hides_an_account_that_stopped_syncing() {
+        use inbox_api::{Trouble, TroubleKind};
+        let clock = LocalClock::now();
+        let ago = |minutes: i64, kind| Trouble { kind, since_ms: clock.now_ms - minutes * 60_000, attempts: 1, next_attempt_ms: None, reason: None };
+        let says = |sign_in, t: Option<&Trouble>| behind("Work", sign_in, t, Some(clock.now_ms - 3_600_000), &clock);
+        assert_eq!(says(false, None), None);
+        // A try that failed a moment ago leaves Inbox zero alone.
+        assert_eq!(says(false, Some(&ago(1, TroubleKind::Unavailable))), None);
+        assert_eq!(says(false, Some(&ago(1, TroubleKind::Offline))).as_deref(), Some(crate::words::OFFLINE_LINE));
+        assert!(says(false, Some(&ago(30, TroubleKind::Unavailable))).is_some_and(|w| w.contains("Work hasn't synced since")));
+        // What only the person can put right is said at once.
+        assert!(says(true, None).is_some_and(|w| w.contains("Work needs to be signed in again")));
+        assert!(says(false, Some(&ago(0, TroubleKind::Certificate))).is_some_and(|w| w.contains("isn't trusted")));
+    }
+
+    #[test]
+    fn an_undo_that_fails_says_why() {
+        let said = |reason: &'static str| sentence(Fault::Provider(inbox_api::ProviderFailure::local(FailureKind::InvalidRequest, reason)));
+        assert_eq!(said("changedSince"), "It was changed again since.");
+        assert_eq!(said("undoTooLate"), "It's too late for that, or already undone.");
+        assert_eq!(said("noTrashFolder"), "This account has no Trash folder.");
+    }
+
+    #[test]
+    fn an_answer_that_didnt_go_never_says_it_will() {
+        for f in [Fault::Offline, Fault::RateLimited(1), Fault::AuthRequired, Fault::Certificate, Fault::ServerRefused, Fault::Stale, Fault::Invalid, Fault::Full, Fault::Closed] {
+            let said = answer_unsent(f.clone());
+            assert!(!said.contains("tries again") && !said.contains("Trying again"), "{f:?}: {said}");
+        }
+        assert_eq!(answer_unsent(Fault::Offline), "Your answer wasn't sent. The server can't be reached. Answer again later.");
+    }
+
+    #[test]
+    fn the_same_directory_again_is_no_news() {
+        let page = || DirectoryPage {
+            repairing: false, network: inbox_api::NetworkPath::Unknown, download_anyway: false, disk_full: false, damaged: false,
+            repaired: None, failed_sign_in: None, revision: 1, accounts: vec![], boxes: vec![], unified: vec![],
+            inbox: inbox_api::Count { total: 3, unread: 1 }, provider_inbox: None, needs_you: Default::default(), provider_starred: None, starred: Default::default(),
+        };
+        let mut dir = Dir::default();
+        assert!(dir.replace(page()), "the first is");
+        assert!(!dir.replace(DirectoryPage { revision: 2, ..page() }), "a later revision alone isn't");
+        assert_eq!(dir.revision, 2);
+        assert!(dir.replace(DirectoryPage { inbox: inbox_api::Count { total: 3, unread: 0 }, ..page() }));
+        assert!(dir.replace(DirectoryPage { needs_you: vec![("@inboxes".into(), inbox_api::Count { total: 2, unread: 2 })], ..page() }), "Needs you's count alone is");
+        assert!(dir.replace(DirectoryPage { network: inbox_api::NetworkPath::Offline, ..page() }));
+        // What the app itself put there since goes with the next one, so that one is news.
+        assert!(!dir.replace(DirectoryPage { network: inbox_api::NetworkPath::Offline, ..page() }));
+        dir.unreadable = true;
+        assert!(dir.replace(DirectoryPage { network: inbox_api::NetworkPath::Offline, ..page() }));
+    }
 
     #[test]
     fn bucket_helpers_match_aplos_scopes() {

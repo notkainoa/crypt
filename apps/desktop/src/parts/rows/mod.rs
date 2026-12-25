@@ -3,6 +3,8 @@
 
 pub mod action_pill;
 pub mod column;
+pub mod needs_row;
+pub mod sender_row;
 pub mod split_row;
 
 use inbox_core::{Density, RowTemplate};
@@ -28,6 +30,8 @@ pub struct RowLook {
     pub narrow: bool,
     /// The list is Split view's column: its rows are `split_row`'s.
     pub split: bool,
+    /// Needs you's own list: its rows are `needs_row`'s.
+    pub needs: bool,
     /// Show circular sender avatars on rows (disabled in Receipts & Records for clean ledger rows).
     pub avatars: bool,
 }
@@ -44,7 +48,8 @@ pub enum RowState {
 
 /// Subtle opacity softening applied to circular sender avatars on read rows so unread rows pop
 /// cleanly while read rows recede gently (Avec-inspired, never applied to picked check circles).
-pub const READ_AVATAR_OPACITY: f32 = 0.75;
+/// No lower than this: at 0.8 the initials on the palest discs drop under 4.5:1 on a light page.
+pub const READ_AVATAR_OPACITY: f32 = 0.82;
 
 /// Visual tone for a conversation row's unread vs read hierarchy (Avec-inspired):
 /// - **Unread:** crisp full-brightness primary text (`i.text`), semibold sender weight, legible
@@ -234,6 +239,14 @@ pub(super) fn avatar_target(mail: &crate::mail::Mail, s: &Summary, sent: bool) -
 ///   falling back to a crisp deterministic tinted initials circle (`theme::face`), softened to
 ///   `READ_AVATAR_OPACITY` on read rows so unread rows stand out at a glance.
 pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: bool, picked: bool, unread: bool, size: f32) -> El {
+    let (name, address) = if picked { (String::new(), None) } else { avatar_target(mail, s, sent) };
+    avatar_of(k, mail, &s.key.account, &name, address.as_deref(), picked, unread, size)
+}
+
+/// The same circle for a name and address of `account`'s mail (a sender's row has no conversation
+/// of its own to take them from).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn avatar_of(k: &Kit, mail: &crate::mail::Mail, account: &str, sender_name: &str, sender_address: Option<&str>, picked: bool, unread: bool, size: f32) -> El {
     use crate::mail::faces::Face;
     let i = theme::ink(k.dark);
     let r = size / 2.0;
@@ -248,11 +261,10 @@ pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: b
             .center()
             .fill(i.accent)
             .a11y_hidden()
-            .child(icon(&glyphs::CHECK_SMALL, check).key("pick-check").color(rune::Color::WHITE).transition(rune::Transition::none()));
+            // The accent is pale on a dark page: the tick takes the page's own dark there.
+            .child(icon(&glyphs::CHECK_SMALL, check).key("pick-check").color(if k.dark { i.page } else { rune::Color::WHITE }).transition(rune::Transition::none()));
     }
-    let (sender_name, sender_address) = avatar_target(mail, s, sent);
     let addr = sender_address
-        .as_deref()
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .unwrap_or_else(|| if sender_name.contains('@') { sender_name.trim() } else { "" });
@@ -267,7 +279,7 @@ pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: b
             .a11y_hidden()
     };
 
-    let avatar = match crate::mail::faces::face(mail, &s.key.account, addr) {
+    let avatar = match crate::mail::faces::face(mail, account, addr) {
         Face::Picture(px, [w, h]) if w > 0.0 && h > 0.0 => {
             let scale = (size / w).max(size / h);
             round_clip(el()).child(el().size((w * scale).round(), (h * scale).round()).pixels(&px))
@@ -289,7 +301,7 @@ pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: b
                 sender_name.trim().to_ascii_lowercase()
             };
             let (bg, fg) = theme::face(k.dark, sender_hue(&seed));
-            let letters = sender_initials(&sender_name, sender_address.as_deref());
+            let letters = sender_initials(sender_name, sender_address);
             let two_chars = letters.chars().count() > 1;
             let font_size = if size >= 30.0 {
                 if two_chars { 11.5 } else { 13.0 }
@@ -331,6 +343,12 @@ pub fn arrived_at(mail: &crate::mail::Mail, s: &Summary) -> Option<String> {
     (several && !default).then(|| address.to_ascii_lowercase())
 }
 
+/// A row's date as it's said: the row shows yesterday's by its time, under a heading that names the day.
+fn spoken_date(clock: &inbox_core::time::LocalClock, date: i64) -> String {
+    let (shown, whole) = (column::row_date(clock, date), clock.list_date(date));
+    if shown == whole { whole } else { format!("Yesterday, {shown}") }
+}
+
 /// "Unread, starred, Marcus, Q3 plan, 09:14": what a screen reader says for a conversation's row.
 /// `marks`: several accounts are in view, so its label names the account too ("…, unread, in beta").
 pub fn thread_label(mail: &crate::mail::Mail, s: &Summary, marks: bool) -> String {
@@ -341,7 +359,7 @@ pub fn thread_label(mail: &crate::mail::Mail, s: &Summary, marks: bool) -> Strin
     let n = s.facts.messages;
     // Who, in the row's own words (the sender's name, not a relay's: appearance 84).
     let who = if mail.in_sent() { sent_to(s).0 } else { who(s).0 };
-    let mut parts: Vec<String> = vec![if n > 1 { format!("{who}, {n} messages") } else { who }, crate::words::subject(&s.facts.subject), clock.list_date(s.facts.date)];
+    let mut parts: Vec<String> = vec![if n > 1 { format!("{who}, {n} messages") } else { who }, crate::words::subject(&s.facts.subject), spoken_date(clock, s.facts.date)];
     if s.facts.unread {
         parts.push("unread".into());
     }
@@ -373,6 +391,10 @@ pub fn thread_label(mail: &crate::mail::Mail, s: &Summary, marks: bool) -> Strin
     }
     if marks && let Some(name) = account_named(mail, s) {
         parts.push(crate::words::in_account(&name));
+    }
+    // The warning first: it changes how the rest is heard.
+    if let Some(warning) = &s.warning {
+        parts.insert(0, format!("Warning: {warning}"));
     }
     parts.join(", ")
 }
@@ -423,7 +445,203 @@ pub fn summary_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, _searching: bool
     if s.impostor.is_some() || mail.in_sent() || !mail.settings().ai_row_summaries || !action_pill::says(s) {
         return None;
     }
-    s.triage.as_ref()?.short_summary.as_deref().map(str::trim).filter(|w| !w.is_empty())
+    let row = s.triage.as_ref()?;
+    let words = row.short_summary.as_deref().map(str::trim).filter(|w| !w.is_empty())?;
+    // The message's own first words, cut short, aren't a summary of it: the subject leads instead,
+    // with more of the message after it.
+    if copies(without_sender(words, &s.facts.sender), &s.facts.preview) {
+        return None;
+    }
+    // With AI off the only lines are this computer's guesses: it says a fact it read, or nothing.
+    if !mail.ai.sorts_new_mail() && guessed_here(row) && !states_a_fact(words, s) {
+        return None;
+    }
+    // Nothing but the name in it, or the name and an ellipsis: the subject says more.
+    Some(without_masthead(without_sender(words, &s.facts.sender), &s.facts.sender)).filter(|w| w.chars().any(char::is_alphanumeric))
+}
+
+/// Whether no model had a part in a row's line: this computer wrote it from the message.
+pub(crate) fn guessed_here(row: &inbox_api::ThreadTriageRow) -> bool {
+    use inbox_api::DecidedBy;
+    matches!(row.decided_by, DecidedBy::Facts | DecidedBy::Heuristic | DecidedBy::KindMemory)
+}
+
+/// Whether a line this computer wrote says something it read as a fact: a code, a parcel, a trip or
+/// a booking, what a receipt was paid, or an invoice with its date. Any other is a sentence lifted
+/// from the message ("Perfect") or an amount that may mean something else ("$2,820 payment due" on a
+/// budget being discussed), and the subject says more.
+fn states_a_fact(words: &str, s: &Summary) -> bool {
+    use crate::mail::glance::Glance;
+    match crate::mail::smart::of_row(s) {
+        Some(Glance::Code(_)) => words.starts_with("Code "),
+        Some(Glance::Package(_) | Glance::Flight(_) | Glance::Booking(_)) => true,
+        Some(Glance::Total(_)) => words.contains(" paid") || words.contains("invoice due "),
+        None => false,
+    }
+}
+
+/// Whether `words` are only the start of the message (`preview`), word for word, whether or not they
+/// were cut short.
+fn copies(words: &str, preview: &str) -> bool {
+    let words: Vec<&str> = words.trim_end_matches(['…', '.', ' ']).split_whitespace().collect();
+    let mut from = preview.split_whitespace();
+    // The last word may have lost its end or its comma.
+    !words.is_empty() && words.iter().enumerate().all(|(n, w)| from.next().is_some_and(|p| p == *w || n + 1 == words.len() && p.starts_with(w.trim_end_matches([',', ';', ':']))))
+}
+
+/// A preview without the subject at its start, which the row has just said ("On leaving things
+/// unfinished  On leaving things unfinished There is a drawer…"); empty when it says no more. Whole
+/// where the subject only begins a sentence ("Lunch on Friday" under "Lunch").
+fn without_subject<'a>(words: &'a str, subject: &str) -> &'a str {
+    let subject = subject.trim();
+    if subject.is_empty() || !words.get(..subject.len()).is_some_and(|w| w.eq_ignore_ascii_case(subject)) {
+        return words;
+    }
+    let rest = &words[subject.len()..];
+    let left = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '?' | ':' | '·' | '|' | '-' | '–' | '—'));
+    let marked = subject.ends_with(['.', '!', '?', ':', '…']);
+    let goes_on = rest.starts_with(char::is_alphanumeric) || left.starts_with(char::is_lowercase) || (!marked && !left.is_empty() && !subject.contains(char::is_whitespace));
+    if goes_on { words } else { left }
+}
+
+/// What a message's first words (`preview`) add to a row that shows its sender and subject already:
+/// the words without a newsletter's masthead, and without the sender's name and the subject where the
+/// message's own heading says them again. Nothing, when that's all they are.
+pub(super) fn own_words<'a>(preview: &'a str, sender: &str, subject: &str) -> &'a str {
+    let words = without_masthead(without_letterhead(without_tail(preview.trim(), sender), sender), sender);
+    let told = without_subject(words, subject);
+    if told.len() < words.len() {
+        return told;
+    }
+    // A shop's mail starts with its name over the subject: "Kiln Hardware New in: hand tools…".
+    let sender = without_relay(sender).trim();
+    let after = words.get(..sender.len()).filter(|w| !sender.is_empty() && w.eq_ignore_ascii_case(sender)).map(|_| words[sender.len()..].trim_start());
+    after.map(|a| (a, without_subject(a, subject))).filter(|(a, told)| told.len() < a.len()).map_or(words, |(_, told)| told)
+}
+
+/// A mail's first words without what isn't its own: from a signature on, a quoted answer or a mail
+/// passed on, and a line drawn or "View in browser" before it all begins.
+fn without_tail<'a>(words: &'a str, sender: &str) -> &'a str {
+    // Where the mail's own words end. (Each a mark of its own, never one inside a word.)
+    const ENDS: [&str; 7] = ["Sent from my ", "Get Outlook for ", "Begin forwarded message", "---------- Forwarded message", "-----Original Message-----", "Forwarded message From:", "________________"];
+    let starts = |at: usize| at == 0 || words[..at].ends_with(char::is_whitespace);
+    // "-- " and "> " are also written in a sentence: a signature's or a quote's when one has ended
+    // before it, or the sender's own name follows.
+    let over = |at: usize| words[..at].trim_end().is_empty() || words[..at].trim_end().ends_with(['.', '!', '?', ':', '>']);
+    let name = sender.split_whitespace().next().unwrap_or_default();
+    let signed = |at: usize| over(at) || !name.is_empty() && words[at + 2..].trim_start().starts_with(name);
+    let marks = ENDS.iter().flat_map(|e| words.match_indices(e)).map(|(at, _)| at).filter(|at| *at > 0 || !words.starts_with('_'));
+    let quotes = words.match_indices("> ").map(|(at, _)| at).filter(|at| over(*at));
+    let signatures = words.match_indices("-- ").map(|(at, _)| at).filter(|at| signed(*at));
+    let mut end = marks.chain(quotes).chain(signatures).filter(|at| starts(*at)).min().unwrap_or(words.len());
+    // "On Wed, Dec 9, 2026 at 5:02 PM Ana Ruiz <ana@…> wrote:"
+    if let Some(wrote) = words[..end].find(" wrote:") {
+        let on = words[..wrote].rfind("On ").filter(|at| starts(*at) && wrote - at < 160 && words[*at..wrote].contains(|c: char| c.is_ascii_digit()));
+        end = on.unwrap_or(end);
+    }
+    let drawn = |c: char| c.is_whitespace() || matches!(c, '=' | '_' | '-' | '*' | '~' | '#' | '|' | '\u{2014}' | '\u{2013}' | '\u{2500}'..='\u{257f}');
+    let mut own = words[..end].trim();
+    loop {
+        // A line of them, not the dash or the number sign before a word.
+        let ruled = own.chars().take_while(|c| drawn(*c)).filter(|c| !c.is_whitespace()).count() >= 3;
+        let mut rest = if ruled { own.trim_start_matches(drawn) } else { own };
+        for say in ["View this email in your browser", "View in your browser", "View in browser", "View online"] {
+            if rest.get(..say.len()).is_some_and(|w| w.eq_ignore_ascii_case(say)) {
+                rest = rest[say.len()..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '|' | '.' | '\u{b7}'));
+            }
+        }
+        if rest.len() == own.len() {
+            return own;
+        }
+        own = rest;
+    }
+}
+
+/// Without a letterhead in capitals over the mail ("HARBOR TRUST CARD SERVICES \u{2014} PAYMENT CONFIRMATION
+/// Thank you\u{2026}"): only one that begins as the sender's name does, so a notice that shouts keeps its
+/// words. Whole where nothing else follows.
+fn without_letterhead<'a>(words: &'a str, sender: &str) -> &'a str {
+    let letters = |w: &str| w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let name = without_relay(sender).split_whitespace().next().map(letters).unwrap_or_default();
+    if name.chars().count() < 4 || !words.split_whitespace().next().is_some_and(|w| letters(w) == name) {
+        return words;
+    }
+    let shouts = |w: &str| !w.chars().any(char::is_lowercase);
+    let said: Vec<&str> = words.split_whitespace().take_while(|w| shouts(w)).collect();
+    // The first word of what follows can be one letter ("A payment\u{2026}"), or a number.
+    let head = said.iter().rposition(|w| w.chars().filter(|c| c.is_alphabetic()).count() > 1).map_or(0, |at| at + 1);
+    if head < 2 {
+        return words;
+    }
+    let last = said[head - 1];
+    let end = last.as_ptr() as usize - words.as_ptr() as usize + last.len();
+    let rest = words[end..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '|' | ':' | '\u{b7}' | '\u{2014}' | '\u{2013}'));
+    if rest.is_empty() { words } else { rest }
+}
+
+/// A summary without the sender's name and colon at its start ("Pagewell: Your site…"): the row
+/// says who it's from right above. Whole when the name isn't the sender's, or no colon follows it.
+fn without_sender<'a>(words: &'a str, sender: &str) -> &'a str {
+    let sender = without_relay(sender).trim();
+    let n = sender.len();
+    if n == 0 || !words.get(..n).is_some_and(|w| w.eq_ignore_ascii_case(sender)) {
+        return words;
+    }
+    let rest = &words[n..];
+    match rest.strip_prefix(':') {
+        Some(rest) => rest.trim_start(),
+        // The name alone says nothing; the name in a sentence is the sentence's.
+        None if rest.trim().is_empty() => "",
+        None => words,
+    }
+}
+
+/// A newsletter's summary without its masthead ("Morning Tide Issue 140 · November 24, 2026 Good
+/// morning…"): the row has the name above and the date at its end, so it starts with what the issue
+/// is about. Whole unless the sender's name, an issue's number and a mark or a date all stand there,
+/// so a sentence about an issue ("Fieldnotes Issue 48 covers…") stays one. Empty when it's all there is.
+fn without_masthead<'a>(words: &'a str, sender: &str) -> &'a str {
+    const MARKS: [char; 6] = ['·', '|', ':', '-', '–', '—'];
+    let sender = without_relay(sender).trim();
+    let Some(rest) = words.get(..sender.len()).filter(|w| !sender.is_empty() && w.eq_ignore_ascii_case(sender)).map(|_| &words[sender.len()..]) else { return words };
+    let after_marks = |s: &'a str| s.trim_start_matches(|c: char| c.is_whitespace() || MARKS.contains(&c));
+    // The next word, and what follows it.
+    let word = |s: &'a str| {
+        let s = s.trim_start();
+        s.split_at(s.find(char::is_whitespace).unwrap_or(s.len()))
+    };
+    let number = |w: &str, most: usize| {
+        let w = w.trim_start_matches('#').trim_end_matches([',', '.', ':']);
+        !w.is_empty() && w.len() <= most && w.bytes().all(|b| b.is_ascii_digit())
+    };
+    let (first, tail) = word(after_marks(rest));
+    let tail = match first.trim_end_matches('.').to_ascii_lowercase().as_str() {
+        "issue" | "no" | "vol" | "edition" => {
+            let (n, tail) = word(tail);
+            // The mark may stand against the number: "Issue 140: …".
+            if !number(n, 5) {
+                return words;
+            }
+            if n.ends_with(':') { &words[words.len() - tail.len() - 1..] } else { tail }
+        }
+        _ if first.starts_with('#') && number(first, 6) => tail,
+        _ => return words,
+    };
+    let marked = tail.trim_start().starts_with(MARKS);
+    let tail = after_marks(tail);
+    // Its date, in either order: "November 24, 2026", "24 November 2026".
+    let month = |w: &str| w.len() >= 3 && w.get(..3).is_some_and(|m| ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].contains(&m.to_ascii_lowercase().as_str()));
+    let (a, after_a) = word(tail);
+    let (b, after_b) = word(after_a);
+    let dated = (month(a) && number(b, 2)) || (number(a, 2) && month(b));
+    let tail = if dated {
+        let (year, after) = word(after_b);
+        if year.len() >= 4 && number(year, 4) { after } else { after_b }
+    } else {
+        tail
+    };
+    let left = after_marks(tail);
+    if marked || dated { left } else { words }
 }
 
 /// A row's lead (`summary_of`): whenever `ai_row_summaries` is enabled and a triaged row has a
@@ -437,8 +655,8 @@ pub fn lead_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, searching: bool) ->
     }
 }
 
-/// Bounds text to at most `max_bytes` on a UTF-8 character boundary so single-line rows never
-/// shape hundreds of clipped characters per frame.
+/// Bounds text to at most `max_bytes`, after a whole word where there is one, so single-line rows
+/// never shape hundreds of clipped characters per frame, nor stop inside a word with room left.
 pub fn cap_chars(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -447,7 +665,10 @@ pub fn cap_chars(s: &str, max_bytes: usize) -> &str {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    // (Inside a word: back to the space before it. Text written without spaces is cut where it is.)
+    let inside = s[end..].starts_with(char::is_alphanumeric) && s[..end].ends_with(char::is_alphanumeric);
+    let word = s[..end].rfind(char::is_whitespace).filter(|at| inside && end - at <= 32);
+    s[..word.unwrap_or(end)].trim_end()
 }
 
 /// Returns `true` only when `subject` adds non-redundant context after `summary` (for the muted
@@ -491,17 +712,15 @@ pub fn subject_adds_context(subject: &str, summary: &str) -> bool {
     matched * 10 < subj_words.len() * 7
 }
 
-fn strip_re_fwd(mut s: &str) -> &str {
+/// A subject without the "Re:", "Fwd:" and "Fw:" it starts with. A subject can start with any
+/// character, so it is only cut where the prefix is known to be.
+pub(crate) fn strip_re_fwd(mut s: &str) -> &str {
     loop {
-        let trimmed = s.trim_start();
-        if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
-            s = &trimmed[3..];
-        } else if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("fwd:") {
-            s = &trimmed[4..];
-        } else if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("fw:") {
-            s = &trimmed[3..];
-        } else {
-            return trimmed;
+        s = s.trim_start();
+        let prefix = ["re:", "fwd:", "fw:"].into_iter().find(|p| s.get(..p.len()).is_some_and(|start| start.eq_ignore_ascii_case(p)));
+        match prefix {
+            Some(p) => s = &s[p.len()..],
+            None => return s,
         }
     }
 }
@@ -510,10 +729,10 @@ fn is_stop_word(w: &str) -> bool {
     matches!(w, "the" | "and" | "for" | "with" | "from" | "your" | "you" | "this" | "that" | "has" | "have" | "are" | "was" | "will" | "about" | "into")
 }
 
-/// The text a row shows after the subject: the newest message's start, or nothing while the
-/// engine hasn't read it (an IMAP message before its text arrives).
+/// The text a row shows after the subject: what the newest message's start adds to it (`own_words`),
+/// or nothing while the engine hasn't read it (an IMAP message before its text arrives).
 pub fn snippet(s: &Summary) -> &str {
-    s.facts.preview.trim()
+    own_words(&s.facts.preview, &s.facts.sender, &s.facts.subject)
 }
 
 /// A row that hasn't arrived yet: an empty slot at the row's height, so nothing moves when it
@@ -613,6 +832,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_subject_may_start_with_any_character() {
+        for subject in ["Café on Friday", "Idées pour Noël", "Très bien", "It’s here", "You’re in", "Für dich", "Año nuevo", "会議 Friday", "회의 일정", "👍 thanks", "r\u{212a}: x"] {
+            assert_eq!(strip_re_fwd(subject), subject);
+            assert_eq!(strip_re_fwd(&format!("Re: {subject}")), subject);
+            assert_eq!(strip_re_fwd(&format!("FWD:fw:  {subject}")), subject);
+            // As a row with a one-line summary asks.
+            let _shown = subject_adds_context(subject, "Invoice $42.10 due Friday");
+        }
+        for short in ["", "é", "éé", "日", "Re:", "R", "Regarding lunch"] {
+            assert_eq!(strip_re_fwd(short), if short == "Re:" { "" } else { short });
+        }
+    }
+
+    #[test]
     fn subject_adds_context_skips_redundant_or_generic_subjects() {
         assert!(!subject_adds_context("Re: Update", "Q4 roadmap moved to Friday"));
         assert!(!subject_adds_context("Fwd: Invoice due Friday", "Invoice due Friday ($42.10)"));
@@ -621,11 +854,36 @@ mod tests {
     }
 
     #[test]
+    fn first_words_are_the_mails_own() {
+        let own = |sender: &str, preview: &str| own_words(preview, sender, "Subject").to_owned();
+        for (sender, preview, said) in [
+            ("Harbor Trust Card", "HARBOR TRUST CARD SERVICES \u{2014} PAYMENT CONFIRMATION Thank you for your payment.", "Thank you for your payment."),
+            ("Harbor Trust Card", "HARBOR TRUST CARD SERVICES A payment came in.", "A payment came in."),
+            // One that shouts, and a letterhead that is all there is, stay.
+            ("Cascade Power", "FINAL NOTICE BEFORE DISCONNECTION Account 4410", "FINAL NOTICE BEFORE DISCONNECTION Account 4410"),
+            ("Harbor Trust Card", "HARBOR TRUST CARD SERVICES", "HARBOR TRUST CARD SERVICES"),
+            ("ACME", "ACME is closed on Monday", "ACME is closed on Monday"),
+            ("Ben Hart", "See you at eight. -- Ben Hart Hart & Co", "See you at eight."),
+            ("Ben Hart", "Yes, that works. On Wed, Dec 9, 2026 at 5:02 PM Ana Ruiz wrote: > Does it?", "Yes, that works."),
+            ("Ben Hart", "On Wednesday I wrote: nobody answered.", "On Wednesday I wrote: nobody answered."),
+            ("Ben Hart", "Sounds good Sent from my phone On Wed, Dec 9", "Sounds good"),
+            ("Ben Hart", "Have a look. ---------- Forwarded message --------- From: Ana Date: Monday", "Have a look."),
+            ("Loom", "View in browser | ===== Three new patterns", "Three new patterns"),
+            ("Ben Hart", "See you at eight -- maybe nine", "See you at eight -- maybe nine"),
+            ("Ben Hart", "#4410 is done - at last, 3 > 2", "#4410 is done - at last, 3 > 2"),
+        ] {
+            assert_eq!(own(sender, preview), said, "{preview}");
+        }
+    }
+
+    #[test]
     fn cap_chars_respects_utf8_boundaries() {
         let s = "Hello — world — café";
         let capped = cap_chars(s, 8);
         assert!(capped.len() <= 8);
         assert!(s.starts_with(capped));
+        assert_eq!([14, 17, 21].map(|n| cap_chars("Head torch and You're getting this", n)), ["Head torch and", "Head torch and", "Head torch and You're"]);
+        assert_eq!(cap_chars(&"あ".repeat(20), 10), "あああ");
     }
 
     #[test]
@@ -639,7 +897,7 @@ mod tests {
         assert_eq!(split_row::row_height(Density::Default), 56.0);
     }
 
-    fn summary_with_treatment(treatment: inbox_api::Treatment, short_summary: Option<&str>) -> Summary {
+    pub(super) fn summary_with_treatment(treatment: inbox_api::Treatment, short_summary: Option<&str>) -> Summary {
         Summary {
             key: inbox_api::Key::new("acct", "c1"),
             facts: inbox_api::Card {
@@ -673,6 +931,7 @@ mod tests {
             mailboxes: vec!["inbox".into()],
             fresh: false,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,
@@ -727,6 +986,78 @@ mod tests {
         off_settings.ai_row_summaries = false;
         let mail_off = crate::mail::Mail::new(off_settings, inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
         assert_eq!(lead_of(&mail_off, &s, false), Lead::Subject { summary: None });
+    }
+
+    #[test]
+    fn a_newsletter_starts_with_what_the_issue_is_about() {
+        let row = |words: &'static str, sender: &str| without_masthead(without_sender(words, sender), sender);
+        assert_eq!(row("Morning Tide: Morning Tide Issue 140 · November 24, 2026 Good morning. A calmer news day…", "Morning Tide"), "Good morning. A calmer news day…");
+        assert_eq!(row("Typeset: Typeset Issue 143 · 23 October 2026 Three typefaces, one question", "Typeset"), "Three typefaces, one question");
+        assert_eq!(row("Typeset #143 | Three typefaces, one question", "Typeset"), "Three typefaces, one question");
+        assert_eq!(row("Typeset Issue 143: Three typefaces, one question", "Typeset"), "Three typefaces, one question");
+        assert_eq!(row("Morning Tide Issue 140 · November 24, 2026", "Morning Tide"), "");
+        // Sentences and other names stay as they are.
+        for (words, sender) in [
+            ("Issue 48 covers decade-long notebooks and card-sized instructions.", "Fieldnotes Weekly"),
+            ("Fieldnotes Issue 48 covers decade-long notebooks.", "Fieldnotes"),
+            ("Morning Tide wants to know what you think", "Morning Tide"),
+            ("Another Letter Issue 9 · May 2, 2026 Hello there", "Morning Tide"),
+            ("Örnsköldsvik Nytt", "Ö"),
+            ("", "Morning Tide"),
+        ] {
+            assert_eq!(without_masthead(words, sender), words);
+        }
+    }
+
+    #[test]
+    fn a_row_says_a_message_once() {
+        // The message's own start, cut short, is no summary of it; a sentence about it is.
+        let preview = "On leaving things unfinished There is a drawer in my kitchen that has been broken for two years.";
+        assert!(copies("On leaving things unfinished There is a drawer in my kitchen that has been…", preview));
+        assert!(copies("On leaving things unfinished There is a drawer in my kitch…", preview));
+        assert!(!copies("Quiet Hours on a drawer broken for two years, and leaving it so.", preview));
+        // One word of it says no more than many.
+        assert!(copies("Perfect", "Perfect. See you there at six, then."));
+        assert!(!copies("", preview));
+
+        assert_eq!(without_subject(preview, "On leaving things unfinished"), "There is a drawer in my kitchen that has been broken for two years.");
+        assert_eq!(without_subject("LUNCH? Thai place or ramen", "Lunch?"), "Thai place or ramen");
+        assert_eq!(without_subject("Saturday? Yes", "Saturday?"), "Yes");
+        // The sender and the subject from the message's own heading, then what it adds, or nothing.
+        let shop = "Kiln Hardware New in: hand tools that last Forged steel, lifetime guarantee.";
+        assert_eq!(own_words(shop, "Kiln Hardware", "New in: hand tools that last"), "Forged steel, lifetime guarantee.");
+        assert_eq!(own_words("Kiln Hardware New in: hand tools that last", "Kiln Hardware", "New in: hand tools that last"), "");
+        assert_eq!(own_words("Kiln Hardware is closed on Monday", "Kiln Hardware", "Opening hours"), "Kiln Hardware is closed on Monday");
+        for (words, subject) in [("Lunches are on Friday this week", "Lunch"), ("Lunch on Friday", "Lunch"), ("Hi Jordan, are you around?", "Hi"), ("Q1 planning doc is ready", "Q1 planning doc"), ("Thai place or ramen", "Lunch?"), ("Hello there", "")] {
+            assert_eq!(without_subject(words, subject), words);
+        }
+    }
+
+    #[test]
+    fn with_ai_off_a_guess_never_replaces_the_subject() {
+        let mut mail = crate::mail::Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(1_700_000_060_000, 0), &std::collections::HashMap::new());
+        let line = |subject: &str, preview: &str, words: &str, decided_by| {
+            let mut s = summary_with_treatment(inbox_api::Treatment::Full, Some(words));
+            s.facts.subject = subject.into();
+            s.facts.preview = preview.into();
+            s.triage.as_mut().expect("sorted").decided_by = decided_by;
+            s
+        };
+        use inbox_api::DecidedBy::{Decisions, Heuristic};
+        let budget = |by| line("Q3 budget: Option B sign-off", "Agreed. Attached the budget with the $2,820 credit.", "$2,820 payment due", by);
+        let said = line("Re: Pip's party", "I'll be there. Perfect", "Perfect", Heuristic);
+        assert_eq!(lead_of(&mail, &budget(Heuristic), false), Lead::Subject { summary: None });
+        assert_eq!(lead_of(&mail, &said, false), Lead::Subject { summary: None });
+        // A model's line stays, and so does this computer's where the person has AI sort their mail.
+        assert_eq!(lead_of(&mail, &budget(Decisions), false), Lead::Summary("$2,820 payment due"));
+        mail.ai.config = Some(inbox_api::AiConfigView { auto_triage: true, ..Default::default() });
+        assert_eq!(lead_of(&mail, &budget(Heuristic), false), Lead::Summary("$2,820 payment due"));
+
+        // A shop's name and the subject again aren't said a third time.
+        let mut shop = line("New in: hand tools that last", "Alex New in: hand tools that last Forged steel, lifetime guarantee.", "", Heuristic);
+        assert_eq!(snippet(&shop), "Forged steel, lifetime guarantee.");
+        shop.facts.preview = "Alex is away until Monday".into();
+        assert_eq!(snippet(&shop), "Alex is away until Monday");
     }
 
     #[test]
@@ -797,6 +1128,74 @@ mod tests {
     }
 
     #[test]
+    fn a_subject_that_fits_stays_whole_beside_a_long_preview() {
+        use rune::{Cx, Env, Runtime};
+
+        struct Row {
+            subject: &'static str,
+            preview: &'static str,
+            warning: Option<&'static str>,
+            split: bool,
+            width: f32,
+        }
+        fn view(r: &Row, _: &mut Cx<Row>) -> El {
+            theme::frame::set_width(r.width);
+            split_row::set_pane_width(r.width);
+            let mail = crate::mail::Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(1_700_000_060_000, 0), &std::collections::HashMap::new());
+            let mut s = summary_with_treatment(inbox_api::Treatment::Full, None);
+            s.facts.subject = r.subject.into();
+            s.facts.preview = r.preview.into();
+            s.warning = r.warning.map(str::to_owned);
+            let look = RowLook { layout: crate::layout::Layout::Column, density: Density::Default, template: RowTemplate::OneLine, marks: false, headings: true, narrow: !r.split, split: r.split, needs: false, avatars: true };
+            let k = Kit::neutral(false);
+            let row = if r.split { split_row::thread_row::<crate::app::App>(&k, &mail, &s, look, RowState::Rest, false) } else { column::thread_row::<crate::app::App>(&k, &mail, &s, look, RowState::Rest) };
+            rune::col().w_full().child(row)
+        }
+        let long = "Actually the forecast says rain until ten, so maybe ten instead? I'll text you on Saturday morning either way, once I've looked at it again, and bring the good thermos and the map, the one with the short cut past the reservoir on it, in case the path by the farm is under water.";
+        let arabic = "صباح الخير، أرفقت لك جدول الرحلة وأسماء المشاركين، أخبرني إن كان الموعد يناسبك";
+        // The list in a window 1180 wide with the sidebar, and in one 520 wide.
+        for width in [900.0, 488.0] {
+            for split in [false, true] {
+                for warning in [None, Some("Not Ana's usual address, asks for money")] {
+                    for preview in [long, arabic] {
+                        let at = format!("width {width}, split {split}, warned {}, {}", warning.is_some(), &preview[..8]);
+                        let mut rt = Runtime::new(Row { subject: "Saturday?", preview, warning, split, width }, view, (width, 80.0), Env::new(true, 1.0));
+                        rt.frame(0.0);
+                        let els = rt.elements();
+                        let rect = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect);
+                        let subject = rect("subject").unwrap_or_else(|| panic!("no subject at {at}"));
+                        let whole = rune::text::measure("Saturday?", &[], column::ROW_TEXT, None).0;
+                        assert!(subject[2] + 0.5 >= whole, "the subject is {} of {whole} wide at {at}", subject[2]);
+                        // What follows starts right after it, whichever way it reads.
+                        if let Some(p) = rect("snippet") {
+                            assert!(p[0] >= subject[0] + subject[2] && p[0] <= subject[0] + subject[2] + 16.0, "the preview starts at {} after {:?} at {at}", p[0], subject);
+                        }
+                    }
+                }
+            }
+        }
+
+        // One too long for the line is cut at two thirds of it, and the message keeps the rest.
+        for split in [false, true] {
+            let subject = "Minutes, actions and open questions from Tuesday's planning meeting about the winter timetable, the boathouse roof and the new launch, with thanks to everyone who came";
+            let mut rt = Runtime::new(Row { subject, preview: long, warning: None, split, width: 900.0 }, view, (900.0, 80.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let els = rt.elements();
+            let wide = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).expect("drawn").rect[2];
+            assert!(wide("snippet") > 200.0 && wide("subject") > 1.8 * wide("snippet"), "{} then {}", wide("subject"), wide("snippet"));
+
+            // In a narrow list it isn't cut for a word or two of the message: one that just fits
+            // stands alone.
+            let mut rt = Runtime::new(Row { subject: "Q1 planning doc, your section", preview: long, warning: None, split, width: 310.0 }, view, (310.0, 80.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let els = rt.elements();
+            let whole = rune::text::measure("Q1 planning doc, your section", &[], column::ROW_TEXT, None).0;
+            let shown = els.iter().find(|e| e.key.as_deref() == Some("subject")).expect("drawn").rect[2];
+            assert!(shown + 0.5 >= whole, "{shown} of {whole}");
+        }
+    }
+
+    #[test]
     fn rows_render_without_unread_dot_and_preserve_a11y_and_pick_check() {
         use rune::{Cx, Env, Runtime};
 
@@ -829,6 +1228,7 @@ mod tests {
                 marks: false,
                 headings: true,
                 narrow: m.narrow,
+                needs: false,
                 split: m.split,
                 avatars: m.avatars,
             };

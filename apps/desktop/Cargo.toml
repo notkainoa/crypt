@@ -9,12 +9,16 @@ publish.workspace = true
 [[bin]]
 name = "inbox"
 path = "src/main.rs"
+# It has no tests of its own, and an empty test program would need the whole library compiled a second time.
+test = false
 
 [dependencies]
 inbox-core.workspace = true
 inbox-engine.workspace = true
 # The engine's types, and its interface over the background service.
 inbox-api = { path = "../../crates/inbox-api" }
+# The rule for who gets a reply (`to_choice`): the engine's own.
+inbox-mail = { path = "../../crates/inbox-mail" }
 inbox-client = { path = "../../crates/inbox-client" }
 inbox-server = { path = "../../crates/inbox-server", default-features = false }
 # The person's Macs: the app's own key to them.

@@ -764,7 +764,7 @@ impl<S: Host> SummaryToggle<S> {
             status: SummaryStatus::Ready,
             compact: true,
             width: TOGGLE_COMPACT_W,
-            shortcut: "⇧O".to_owned(),
+            shortcut: crate::keys::here("⇧O"),
             disabled: false,
             on_change: None,
         }
@@ -1687,14 +1687,14 @@ pub fn settled_triage_badge<S: Host>(
 
     if let Some(handler) = on_inspect_why {
         let tip = match why_hint {
-            Some(w) if !w.is_empty() => tooltip::with_keys(w, ["⇧W"]),
-            _ => tooltip::with_keys("Why it’s here or move", ["⇧W"]),
+            Some(w) if !w.is_empty() => tooltip::with_keys(w, [crate::keys::here("⇧W")]),
+            _ => tooltip::with_keys("Why it’s here or move", [crate::keys::here("⇧W")]),
         };
         k.interactive(craft::press(
             base.role("button")
                 .label(spoken)
                 .help(tooltip::unless_touch(tip))
-                .shortcut_hint("⇧W")
+                .shortcut_hint(crate::keys::here("⇧W"))
                 .focusable(true)
                 .focus_ring(2.0, 1.0, i.accent)
                 .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
@@ -1757,15 +1757,15 @@ impl Default for AskScope {
 impl AskScope {
     fn subtitle(&self) -> String {
         match self {
-            Self::AllMail { matching_threads: 0 } => "Ask across all synced mail with thread citations".to_owned(),
-            Self::AllMail { matching_threads: 1 } => "1 matching thread · Grounds answer with citations".to_owned(),
-            Self::AllMail { matching_threads } => format!("{matching_threads} matching threads · Grounds answer with citations"),
-            Self::Mailbox { name, matching_threads: 0 } => format!("Scoped to {name} · Ask with grounded citations"),
-            Self::Mailbox { name, matching_threads: 1 } => format!("1 match in {name} · Grounds answer with citations"),
-            Self::Mailbox { name, matching_threads } => format!("{matching_threads} matches in {name} · Grounds answer with citations"),
+            Self::AllMail { matching_threads: 0 } => "Asks all your mail, and shows where each answer is from".to_owned(),
+            Self::AllMail { matching_threads: 1 } => "1 conversation matches. The answer shows where it's from.".to_owned(),
+            Self::AllMail { matching_threads } => format!("{matching_threads} conversations match. The answer shows where it's from."),
+            Self::Mailbox { name, matching_threads: 0 } => format!("Asks only {name}, and shows where each answer is from"),
+            Self::Mailbox { name, matching_threads: 1 } => format!("1 conversation in {name} matches. The answer shows where it's from."),
+            Self::Mailbox { name, matching_threads } => format!("{matching_threads} conversations in {name} match. The answer shows where it's from."),
             Self::OpenThread { subject } => {
                 let clean = subject.trim();
-                if clean.is_empty() { "Grounded in open conversation".to_owned() } else { format!("Open thread · {clean}") }
+                if clean.is_empty() { "Asks only the open conversation".to_owned() } else { format!("Asks only “{clean}”") }
             }
         }
     }

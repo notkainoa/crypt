@@ -85,6 +85,25 @@ fn stage_words(s: Option<Stage>) -> &'static str {
     }
 }
 
+/// A code that has surely stopped working says so.
+fn code_words(gone: bool) -> &'static str {
+    if gone { "Sign-in code · expired" } else { "Sign-in code" }
+}
+
+/// Whether the code message `m` brought has surely stopped working: by the time its mail gives it, in
+/// its text or its design (the row's), else an hour, and never while not all of it is here. The
+/// summary's own rule, so both cards say the same. It's grey then, and there is nothing to copy.
+pub(crate) fn code_over(mail: &Mail, key: &Key, m: &ReaderMessage) -> bool {
+    use crate::parts::thread::summary::{code_life, code_status};
+    let h = &m.header;
+    // The row speaks for the newest mail alone.
+    let newest = mail.reader().page.as_ref().and_then(|p| p.messages.last()).is_none_or(|n| n.header.id == h.id);
+    let row = mail.summary(key).filter(|_| newest).and_then(|s| s.signin.as_ref()?.expires).map(|at| at - h.date);
+    let life = code_life(h.text.as_deref().filter(|_| !h.clipped), &h.preview, row);
+    let now = mail.clock().now_ms;
+    now >= h.date && !code_status(now, h.date, life).fresh
+}
+
 /// What the card says: its fact, what's spoken for it, and its lines of detail.
 struct Said {
     title: String,
@@ -95,15 +114,16 @@ struct Said {
     buttons: Vec<(&'static str, String, String, Act)>,
 }
 
-fn said(mail: &Mail, key: &Key, sender: &str, g: &Glance) -> Said {
+/// `gone`: its code has stopped working (`code_over`).
+fn said(mail: &Mail, key: &Key, sender: &str, g: &Glance, gone: bool) -> Said {
     let clock = mail.clock();
     match g {
         Glance::Code(c) => Said {
             title: c.code.clone(),
-            label: format!("Sign-in code {}", spaced(&c.code)),
+            label: format!("{} {}", code_words(gone), spaced(&c.code)),
             lines: vec![],
-            quiet: vec!["Sign-in code".to_owned()],
-            buttons: vec![("glance-copy", COPY_CODE.to_owned(), format!("Copy the code {}", spaced(&c.code)), Act::CopyCode(key.clone(), c.code.clone()))],
+            quiet: vec![code_words(gone).to_owned()],
+            buttons: if gone { vec![] } else { vec![("glance-copy", COPY_CODE.to_owned(), format!("Copy the code {}", spaced(&c.code)), Act::CopyCode(key.clone(), c.code.clone()))] },
         },
         Glance::Package(p) => {
             let stage = stage_words(p.stage);
@@ -225,8 +245,9 @@ pub fn card<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, sender:
     }
     let g = smart::of_message(mail, m)?;
     let i = theme::ink(k.dark);
-    let s = said(mail, key, sender, &g);
+    let s = said(mail, key, sender, &g, matches!(g, Glance::Code(_)) && code_over(mail, key, m));
     let code = matches!(g, Glance::Code(_));
+    let gone = code && s.buttons.is_empty();
     let title_font = weight(look.body, 600.0);
     let title_font = if code { title_font.features("'tnum' 1") } else { title_font };
     let buttons = (!s.buttons.is_empty()).then(|| row().key("glance-buttons").gap(4.0).ml(-8.0).pt(4.0).center_y().children(s.buttons.into_iter().map(|(bk, words, label, act)| button::<S>(k, bk, words, label, act))));
@@ -245,7 +266,7 @@ pub fn card<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, sender:
                     .gap(3.0)
                     .grow(1.0)
                     .shrink()
-                    .child(text(s.title).key("glance-title").font(title_font).color(i.text).wrap().w_full().selectable(true).selection_color(k.selection()))
+                    .child(text(s.title).key("glance-title").font(title_font).color(if gone { i.faint } else { i.text }).wrap().w_full().selectable(true).selection_color(k.selection()))
                     .children(s.lines.into_iter().enumerate().map(|(n, l)| text(l).key(format!("glance-line-{n}")).font(look.body).color(i.body).wrap().w_full()))
                     .children(s.quiet.into_iter().enumerate().map(|(n, l)| text(l).key(format!("glance-quiet-{n}")).font(ty::UI).color(i.muted).wrap().w_full()))
                     .children(buttons),
@@ -265,7 +286,11 @@ pub fn row_mark(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     if matches!(g, Glance::Code(_)) {
         return None;
     }
-    let s = said(mail, &t.key, &t.facts.sender, &g);
+    // Nor the receipt's glyph where every row is one: Receipts & Records.
+    if matches!(g, Glance::Total(_)) && crate::mail::receipts_view::is_records_scope(mail.band_scope()) {
+        return None;
+    }
+    let s = said(mail, &t.key, &t.facts.sender, &g, false);
     Some(icon(glyph_of(&g), 14.0).key("glance-mark").color(i.faint).help(s.label))
 }
 
@@ -350,4 +375,13 @@ pub fn trackers_mark(k: &Kit, mail: &Mail, id: &str, prepared: Option<Vec<String
     let i = theme::ink(k.dark);
     let said = if n == 1 { "1 tracker blocked".to_owned() } else { format!("{n} trackers blocked") };
     Some(text(said.clone()).key("trackers").font(ty::META).color(i.faint).label(said).help("What tells a sender you opened their mail isn't loaded."))
+}
+
+#[cfg(test)]
+mod code_tests {
+    /// (When it is: `chips::tests::a_code_isnt_over_while_what_its_mail_says_isnt_read`.)
+    #[test]
+    fn a_code_past_its_time_says_it_expired() {
+        assert_eq!((super::code_words(false), super::code_words(true)), ("Sign-in code", "Sign-in code · expired"));
+    }
 }

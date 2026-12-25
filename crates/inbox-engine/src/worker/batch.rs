@@ -12,6 +12,8 @@ use inbox_store::outbox::Job;
 
 /// Fewer jobs than this go one at a time (each checked against the server first).
 const BATCH_MIN: usize = 4;
+/// The most changes in one batch.
+pub(super) const MOST: usize = 1000;
 /// A batch whose action is older than this is checked against the server before it is sent.
 const WAITED_MS: i64 = 120_000;
 pub(super) struct Sorted {
@@ -20,6 +22,16 @@ pub(super) struct Sorted {
     pub done: Vec<Job>,
     pub already: Vec<Job>,
     pub elsewhere: Vec<Job>,
+}
+/// The server's own answer about the change, which asking again won't alter.
+pub(super) fn for_good(f: &Fault) -> bool {
+    matches!(f, Fault::Stale | Fault::Invalid | Fault::ServerRefused)
+        || matches!(f, Fault::Provider(p) if matches!(p.kind, s::FailureKind::Permission | s::FailureKind::InvalidRequest | s::FailureKind::Refused))
+}
+/// The folder was numbered anew (its UIDVALIDITY changed): the messages these changes name are
+/// under other numbers now, and none of the changes can be made as asked.
+fn numbered_anew(jobs: Vec<Job>) -> Vec<(Job, &'static str, Option<String>)> {
+    jobs.into_iter().map(|j| { let state = if j.verb == "move" { "conflict" } else { "gone" }; (j, state, None) }).collect()
 }
 fn label_of(a: &str, field: &str) -> Result<String> {
     Ok(match field {
@@ -145,7 +157,8 @@ impl Worker {
     /// witnesses (Message-ID, size, date, and the destination's UIDNEXT) are kept first, so a
     /// move cut short is found again rather than guessed.
     fn start_imap_batch(&mut self, a: &str, req: Option<u64>, limit: Option<usize>) -> Result<bool> {
-        let jobs = self.store.next_batch(a, 1000)?;
+        let most = self.accounts.get(a).map_or(MOST, |w| w.batch_max);
+        let jobs = self.store.next_batch(a, most)?;
         if jobs.len() < BATCH_MIN {
             return Ok(false);
         }
@@ -178,16 +191,24 @@ impl Worker {
                     let (src, _, _) = remote.open_source(&dir, false).await?;
                     if jobs[0].verb == "move" {
                         let keys: Vec<String> = jobs.iter().map(|j| j.entry.clone()).collect();
-                        let w = src.move_witnesses(&keys, &jobs[0].dest).await?;
+                        let w = match src.move_witnesses(&keys, &jobs[0].dest).await {
+                            Err(s::SourceError::InvalidCheckpoint) => return Ok(numbered_anew(jobs)),
+                            w => w?,
+                        };
                         let (tx, rx) = oneshot::channel();
                         push.send(Push::Witnesses { pairs: jobs.iter().map(|j| j.id).zip(w).collect(), ack: tx }).await.map_err(|_| Fault::Closed)?;
                         rx.await.map_err(|_| Fault::Closed)??;
                     }
-                    let report = src.apply(op).await.map_err(Fault::from)?;
+                    let report = match src.apply(op).await {
+                        Err(s::SourceError::InvalidCheckpoint) => return Ok(numbered_anew(jobs)),
+                        report => report.map_err(Fault::from)?,
+                    };
                     let mut settled = vec![];
                     for (j, t) in jobs.into_iter().zip(report.targets) {
                         let state = match t.outcome {
                             s::Outcome::Changed => "applied",
+                            // Tried before and the answer lost: as wanted is this change made.
+                            s::Outcome::Unchanged if j.state == "uncertain" => "applied",
                             s::Outcome::Unchanged if undo => "conflict",
                             s::Outcome::Unchanged => "satisfied",
                             s::Outcome::Gone => "gone",
@@ -213,11 +234,24 @@ impl Worker {
         let r = (|| -> Result<()> {
             let settled = match result {
                 Ok(v) => v,
+                // One change the server won't make fails them all: they go again in smaller
+                // batches, until it is alone and settles as itself (finish_mail).
                 Err(f) => {
+                    let n = self.store.sending_jobs(&a)?.len();
                     self.store.interrupt_writes(&a)?;
-                    return Err(f);
+                    let poll = self.poll;
+                    let Some(w) = self.accounts.get_mut(&a).filter(|_| !outgoing::of_the_account(&f)) else { return Err(f) };
+                    w.batch_max = (n / 4).max(1);
+                    if !for_good(&f) {
+                        w.changes.failed(poll, f);
+                    }
+                    return Ok(());
                 }
             };
+            if let Some(w) = self.accounts.get_mut(&a) {
+                w.batch_max = w.batch_max.saturating_mul(4).min(MOST);
+                w.changes.clear();
+            }
             let threads: Vec<Key> = settled.iter().map(|(j, _, _)| Key::new(&a, &j.thread)).collect::<BTreeSet<_>>().into_iter().collect();
             // Uncertain: back to the outbox, found again one at a time by its witness.
             let (sure, unsure): (Vec<_>, Vec<_>) = settled.into_iter().partition(|(_, s, _)| *s != "uncertain");
@@ -230,6 +264,7 @@ impl Worker {
         let Some(w) = self.accounts.get_mut(&a) else { crate::log::note("account removed while its job ran", "finish"); return; };
         w.writing = false;
         w.job = None;
+        w.after_change = true;
         if let Err(f) = r {
             self.sync_end(&a, Err(f));
             return;
@@ -277,6 +312,7 @@ impl Worker {
         let Some(w) = self.accounts.get_mut(&a) else { crate::log::note("account removed while its job ran", "finish"); return; };
         w.writing = false;
         w.job = None;
+        w.after_change = true;
         if let Err(f) = r {
             self.sync_end(&a, Err(f));
             return;

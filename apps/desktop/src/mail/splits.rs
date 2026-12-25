@@ -27,8 +27,8 @@ pub enum Act {
     Rename(String, String),
 }
 
-/// The verb "Rename this split" puts before the command field.
-pub const RENAME_VERB: &str = "Rename this split ";
+/// The verb "Rename this tab" puts before the command field.
+pub const RENAME_VERB: &str = "Rename this tab ";
 /// How long a split's name is at most, cut at a word.
 const NAME_MAX: usize = 24;
 /// The least time between two counts of one split.
@@ -165,7 +165,7 @@ impl Mail {
                 continue;
             }
             let unread = if counts { tally.map_or(0, |t| t.unread) } else { 0 };
-            out.push(Tabbed { key: format!("own-{}", s.id), name: s.name.clone(), active: here, unread, event: Event::Split(Act::Open(s.id.clone())) });
+            out.push(Tabbed { key: format!("own-{}", s.id), name: s.name.clone(), active: here, count: unread, all: false, event: Event::Split(Act::Open(s.id.clone())) });
         }
     }
 
@@ -271,7 +271,7 @@ impl Mail {
                 self.own.removed.push((undo, at, saved));
                 self.revs.list += 1;
                 fx.push(Effect::SavePanes);
-                self.show_notice(NoticeKind::Deleted, "Split removed".to_owned(), None, UndoRef::Split(undo), now, fx);
+                self.show_notice(NoticeKind::Deleted, "Tab removed".to_owned(), None, UndoRef::Split(undo), now, fx);
             }
             Act::RenameAsk => {
                 if self.split_shown().is_some() {
@@ -292,7 +292,7 @@ impl Mail {
         }
     }
 
-    /// Undo of "Split removed": the split is back where it was.
+    /// Undo of "Tab removed": the split is back where it was.
     pub(super) fn split_back(&mut self, undo: u64, fx: &mut Effects) {
         let Some(i) = self.own.removed.iter().position(|r| r.0 == undo) else { return };
         let (_, at, saved) = self.own.removed.remove(i);
@@ -482,10 +482,10 @@ impl Mail {
         let row = |label: &str, event: Event| Command { group: Group::Layout, label: label.to_owned(), event, keys: Vec::new(), chord: None, checked: None };
         let mut out = Vec::new();
         if let Some(s) = self.split_shown() {
-            out.push(row("Remove this split", Event::Split(Act::Remove(s.id.clone()))));
-            out.push(row("Rename this split", Event::Split(Act::RenameAsk)));
+            out.push(row("Remove this tab", Event::Split(Act::Remove(s.id.clone()))));
+            out.push(row("Rename this tab", Event::Split(Act::RenameAsk)));
         } else if let Some(q) = self.finder.as_ref().map(|f| f.query.trim()).filter(|q| !q.is_empty()) {
-            out.push(row("Make this search a split", Event::Split(Act::New(q.to_owned()))));
+            out.push(row("Make this search a tab", Event::Split(Act::New(q.to_owned()))));
         }
         out
     }
@@ -497,10 +497,10 @@ impl Mail {
             return Vec::new();
         }
         let q = query.trim();
-        vec![Command { group: Group::Mail, label: format!("New split: “{q}”"), event: Event::Split(Act::New(q.to_owned())), keys: Vec::new(), chord: None, checked: None }]
+        vec![Command { group: Group::Mail, label: format!("New tab: “{q}”"), event: Event::Split(Act::New(q.to_owned())), keys: Vec::new(), chord: None, checked: None }]
     }
 
-    /// "Rename this split": the words typed after the verb as the one command, or nothing yet.
+    /// "Rename this tab": the words typed after the verb as the one command, or nothing yet.
     pub(super) fn split_rename_matches(&self, query: &str) -> Option<Vec<Command>> {
         if self.command_verb != RENAME_VERB {
             return None;
@@ -510,6 +510,6 @@ impl Mail {
         if name.is_empty() {
             return Some(Vec::new());
         }
-        Some(vec![Command { group: Group::Layout, label: format!("Rename this split “{name}”"), event: Event::Split(Act::Rename(s.id.clone(), name.to_owned())), keys: Vec::new(), chord: None, checked: None }])
+        Some(vec![Command { group: Group::Layout, label: format!("Rename this tab “{name}”"), event: Event::Split(Act::Rename(s.id.clone(), name.to_owned())), keys: Vec::new(), chord: None, checked: None }])
     }
 }

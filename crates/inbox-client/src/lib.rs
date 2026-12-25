@@ -351,6 +351,18 @@ pub(crate) enum Step {
     End,
 }
 
+/// The reason given for an answer with words this build doesn't know: the service is newer.
+pub const UNREADABLE: &str = "unreadableAnswer";
+
+/// What can be told of a frame this build can't read as a whole.
+#[derive(serde::Deserialize)]
+struct Unread {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<u64>,
+}
+
 /// State both the interface thread and the transport reach: the link, the event queue, the
 /// requests written and awaiting answers, and the progress broadcasts.
 struct Shared {
@@ -420,15 +432,36 @@ impl Shared {
         }
     }
 
+    /// What to say for an answer that can't be read. Whether a mail went, or was held back, isn't known
+    /// then: Closed, as when the service went away with it, and the app looks where it is.
+    fn unread(&self, id: u64) -> Fault {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.written.lock().unwrap_or_else(|p| p.into_inner()).get(&id).is_some_and(|m| matches!(m.command, Command::SendDraft { .. } | Command::SendLater { .. } | Command::UndoSend(_))) {
+            return Fault::Closed;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = id;
+        Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::InvalidResponse, UNREADABLE))
+    }
+
     /// One frame from the service. Progress goes to its broadcast (the app subscribed before it
     /// asked); everything else is an event, and the reply kinds say what the link does next.
     fn receive(&self, text: &str) -> Step {
         if text.len() > FRAME_LIMIT {
             return Step::Lost;
         }
-        let Ok(message) = serde_json::from_str::<ServerMessage>(text) else {
-            // Not a frame of this protocol; a reconnect is the only way past it.
-            return Step::Lost;
+        let message = match serde_json::from_str::<ServerMessage>(text) {
+            Ok(message) => message,
+            // Words a later service has: one answer or one notice this build can't read, never a
+            // reason to connect again, which would bring the same words back for ever.
+            Err(_) => match serde_json::from_str::<Unread>(text) {
+                Ok(Unread { kind, id: Some(id) }) if kind == "reply" => ServerMessage::Reply { id, result: Err(self.unread(id)) },
+                // What it told of may be on the screen.
+                Ok(Unread { kind, .. }) if kind == "notice" => ServerMessage::RefreshRequired { missed: 1 },
+                Ok(Unread { kind, .. }) if !matches!(kind.as_str(), "hello" | "ready" | "startup_failed" | "reply") => return Step::Next,
+                // Not a frame of this protocol; a reconnect is the only way past it.
+                _ => return Step::Lost,
+            },
         };
         match message {
             ServerMessage::Hello { protocol, version, server, .. } => {
@@ -663,5 +696,34 @@ impl Shared {
 
     fn is_open(&self) -> bool {
         self.link() == Link::Open
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A later service has words this build doesn't: what carried them is passed over, and the link
+    /// stays up. (It used to connect again, get the same answer and go on so for ever.)
+    #[test]
+    fn what_a_later_service_says_is_passed_over() {
+        let shared = Shared::new(|| {});
+        shared.written.lock().unwrap().insert(7, ClientMessage::new(7, Command::Directory));
+        assert!(matches!(shared.receive(r#"{"type":"reply","id":7,"result":{"ok":{"AnswerOfALaterBuild":{"x":1}}}}"#), Step::Next));
+        assert!(matches!(shared.take(), Some(Event::Reply { id: 7, result: Err(Fault::Provider(p)) }) if p.reason == UNREADABLE));
+        // Whether a mail went isn't known then: never that it didn't.
+        shared.written.lock().unwrap().insert(8, ClientMessage::new(8, Command::UndoSend(3)));
+        assert!(matches!(shared.receive(r#"{"type":"reply","id":8,"result":{"ok":{"AnswerOfALaterBuild":1}}}"#), Step::Next));
+        assert!(matches!(shared.take(), Some(Event::Reply { id: 8, result: Err(Fault::Closed) })));
+        assert!(shared.written.lock().unwrap().is_empty(), "asked again on the next link");
+        assert!(matches!(shared.receive(r#"{"type":"notice","notice":{"NewKind":3}}"#), Step::Next));
+        assert!(matches!(shared.take(), Some(Event::RefreshRequired { missed: 1 })));
+        assert!(matches!(shared.receive(r#"{"type":"frame_of_a_later_build","much":[1,2]}"#), Step::Next));
+        assert!(shared.take().is_none());
+        // What isn't a frame at all, or a greeting that can't be read, still ends the link.
+        for broken in ["", "{", "[]", r#"{"id":7}"#, r#"{"type":"hello"}"#, r#"{"type":"reply"}"#] {
+            assert!(matches!(shared.receive(broken), Step::Lost), "{broken}");
+        }
     }
 }

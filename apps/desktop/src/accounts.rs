@@ -742,6 +742,11 @@ impl Form {
     }
 }
 
+/// The server turned the password down, with a reason of its own or without.
+pub fn password_refused(f: Fault) -> bool {
+    f == Fault::AuthRequired || matches!(f, Fault::Provider(p) if p.needs_person())
+}
+
 /// The password as the server takes it: Google shows an app password as four groups of four
 /// letters, and IMAP takes the sixteen letters alone, so a Gmail or Workspace one (`google`) loses
 /// its spaces; any other is kept as typed (a password may have spaces of its own). Copied once, into
@@ -1165,6 +1170,9 @@ pub struct Accounts {
     pub fits: Option<Vec<String>>,
     /// The client whose ID was just copied ("Copied" on its button until the next action).
     pub copied: Option<String>,
+    /// The last change to an account that didn't work (its id, and the sentence), said in Settings
+    /// where it was asked for, until the next thing done there.
+    pub not_done: Option<(String, String)>,
     /// The client whose More is open in Settings (Copy ID, Rename, Remove).
     pub client_more: Option<String>,
     /// The last sign-in's failure (the engine's) has been looked at, once a run.

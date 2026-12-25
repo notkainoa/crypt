@@ -241,8 +241,7 @@ pub(super) fn face(k: &Kit, mail: &Mail, account: &str, address: &str, initials:
 
 /// "10:13 AM" today, "Mon 2:04 PM" before.
 fn when(mail: &Mail, ms: i64) -> String {
-    let (day, time) = (mail.clock().list_date(ms), mail.clock().time(ms));
-    if day == time { time } else { format!("{day} {time}") }
+    mail.clock().message_date(ms)
 }
 
 fn greet_word(line: &str) -> bool {
@@ -403,6 +402,7 @@ fn show_original<S: Host>(k: &Kit, id: &str, open: bool) -> El {
             .key("show-original")
             .role("button")
             .label(said)
+            .expanded(open)
             .help(tooltip::unless_touch(tooltip::with_keys(said, ["O"])))
             .h(28.0)
             .w(40.0)
@@ -462,6 +462,7 @@ fn turn<S: Host>(k: &Kit, mail: &Mail, c: &Ctx, run: &[&ReaderMessage]) -> El {
             .center_y()
             .role("button")
             .label(format!("{name}, {}", mail.clock().full_date(first.header.date)))
+            .expanded(false)
             .help(tooltip::unless_touch(tooltip::with_keys("Show original", ["O"])))
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)

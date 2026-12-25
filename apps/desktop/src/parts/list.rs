@@ -16,7 +16,7 @@ use crate::host::Host;
 use crate::layout::Layout;
 use crate::mail::{Event, Item, Mail, Overlay, row_item};
 use crate::parts::notice;
-use crate::parts::rows::{RowLook, RowState, column, placeholder, split_row};
+use crate::parts::rows::{RowLook, RowState, column, needs_row, placeholder, sender_row, split_row};
 use crate::theme::{self, frame};
 
 /// The list element's key.
@@ -30,11 +30,18 @@ pub const ROWS_KEY: &str = "message-rows";
 /// starts the heights afresh.
 pub fn rows_key(mail: &Mail) -> String {
     // Two-line mailbox lists have a distinct row height from single-line lists (e.g. Search).
-    let two_line = if mail.two_line_list() { "-split" } else { "" };
+    let two_line = if needs_you(mail) { "-needs" } else if mail.two_line_list() { "-split" } else { "" };
     format!("{ROWS_KEY}-{:?}-{:?}{two_line}", mail.view().density, mail.settings().text_size)
 }
 /// The row that stands in for an emptied list.
 const EMPTY_KEY: &str = "empty";
+
+/// The list on screen is Needs you, with the engine sorting Home (without it the tab is only a
+/// name, and its rows are any inbox's). A search's results aren't. Left for a place still on its
+/// way it still is: its rows keep their height and buttons until the new ones take their place.
+pub fn needs_you(mail: &Mail) -> bool {
+    mail.settings().ai_home_sorting && mail.splits_on_screen() && mail.finder().is_none() && mail.list().active_tab == Some(inbox_core::views::HOME_NEEDS_YOU)
+}
 
 /// How the list's rows look.
 pub fn look(mail: &Mail) -> RowLook {
@@ -54,7 +61,7 @@ pub fn look(mail: &Mail) -> RowLook {
     // Read `band_scope()` (the list currently on screen) so switching places never flips avatars
     // onto stale outgoing rows before the incoming place's page lands.
     let avatars = !(crate::mail::receipts_view::is_records_scope(mail.band_scope()) && mail.finder().is_none());
-    RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow, split: mail.two_line_list(), avatars }
+    RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow, split: mail.two_line_list(), needs: needs_you(mail), avatars }
 }
 
 pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
@@ -66,7 +73,11 @@ pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
     // While the search field has the keys, the results' cursor shows where Down will go, not
     // that the keys are on it.
     // A picked row has the calm fill (and a check where its dot was); the cursor's keeps its own.
-    let picked = matches!(item, Some(Item::Thread(k)) if mail.is_picked(k));
+    let picked = match item {
+        Some(Item::Thread(k)) => mail.is_picked(k),
+        Some(Item::Sender(id)) => mail.sender_picked(id),
+        _ => false,
+    };
     match (under, mail.list_focused() && *mail.overlay() == Overlay::None && (!mail.typing_search() || mail.pointed())) {
         (false, _) if picked => RowState::Selected,
         (false, _) => RowState::Rest,
@@ -75,38 +86,23 @@ pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
     }
 }
 
-/// Pinned top-right `Manage subscriptions` button for `@bucket:newsletters`, anchored to the
-/// `HELD_HEIGHT` (`34pt`) sticky header band inside `list-frame` so it stays flush with
-/// timestamps even when scrolled far back through older issues.
-fn newsletters_sticky_action<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
-    if inbox_api::SidebarBucket::from_scope(mail.band_scope().mailbox_id())
-        != Some(inbox_api::SidebarBucket::Newsletters)
-        || mail.finder().is_some()
-        || mail.directory().none()
-    {
+/// From Newsletters to what the person reads of them, at the end of the list's first heading's line
+/// and held there with it.
+fn newsletters_read<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
+    if mail.finder().is_some() || mail.directory().none() || mail.list().is_empty() {
         return None;
     }
-    let summaries = crate::mail::receipts_view::summaries_from_mail(mail);
-    let groups = mail.newsletters.groups(&summaries, mail.clock().now_ms);
-    let suggested = crate::mail::newsletters::suggested_unsubscribe_count(&groups);
+    if !mail.at_newsletters() {
+        return None;
+    }
+    let count = mail.reading_unopened();
+    let words = if count > 0 { format!("{} you don't open", crate::mail::dir::grouped(count)) } else { "What you read".to_owned() };
     let i = theme::ink(k.dark);
-    let (a11y, tip) = if suggested > 0 {
-        (
-            format!("Manage subscriptions, {suggested} suggested to unsubscribe"),
-            format!("Manage newsletter subscriptions ({suggested} suggested to unsubscribe)"),
-        )
-    } else {
-        (
-            "Manage subscriptions".to_owned(),
-            "Manage newsletter subscriptions and unsubscribe".to_owned(),
-        )
-    };
     let btn = k.interactive(theme::craft::press(
         rune::row()
-            .key("newsletters-sticky-manage-btn")
+            .key("newsletters-read")
             .role("button")
-            .label(a11y)
-            .help(crate::parts::tooltip::unless_touch(tip))
+            .label(words.clone())
             .h(22.0)
             .px(7.0)
             .mr(-7.0)
@@ -119,37 +115,14 @@ fn newsletters_sticky_action<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(
-                rune::text("Manage subscriptions")
-                    .font(theme::ty::META)
-                    .color(i.muted)
-                    .group_color(i.text)
-                    .a11y_hidden(),
-            )
-            .children((suggested > 0).then(|| {
-                rune::row()
-                    .key("newsletters-sticky-manage-count")
-                    .h(16.0)
-                    .px(5.0)
-                    .center()
-                    .radius(8.0)
-                    .fill(i.chip)
-                    .child(
-                        rune::text(crate::mail::dir::grouped(suggested))
-                            .font(theme::ty::META)
-                            .color(i.muted)
-                            .group_color(i.text)
-                            .a11y_hidden(),
-                    )
-            }))
-            .on_press_tx(|s: &mut S, tx: &mut rune::Tx| {
-                s.send(Event::OpenNewslettersCleanup, tx);
-            }),
+            .child(rune::text(words).font(theme::ty::META).color(i.muted).group_color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx: &mut rune::Tx| s.send(Event::Reading(crate::mail::reading::Act::Open), tx)),
     ));
-    let trail_pad = (frame::end() - frame::inset() - 10.0).max(6.0);
+    // Its last letter over the rows' times.
+    let trail_pad = (frame::end() - 10.0).max(6.0);
     Some(
         rune::row()
-            .key("newsletters-sticky-manage-bar")
+            .key("newsletters-read-bar")
             .pin(None, Some(0.0), Some(10.0), None)
             .h(HELD_HEIGHT)
             .pt(HELD_CROWN)
@@ -186,7 +159,8 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     } else {
         (frame::text_x().to_bits(), column::sender_width().to_bits())
     };
-    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1);
+    // How rows leave, and what loops in them, follows Reduce Motion: switching it draws them again.
+    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1, crate::shell::turn::reduced());
     let row = match entry {
         Row::Heading { .. } if list.bare_heading(i) => return col().h(0.0).a11y_hidden(),
         Row::Heading { label, count, .. } => {
@@ -198,17 +172,12 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             if inbox_html_rune::touch() {
                 return heading;
             }
-            return heading.on_pointer_move_local(|s: &mut S, _p: rune::PointerEvent, tx: &mut rune::Tx| {
-                if s.mail().pointed() && !s.mail().keys_driving() {
-                    s.send(Event::Unhover, tx);
-                } else {
-                    tx.live_only();
-                }
-            });
+            return heading.on_pointer_move_local(leave_rows::<S>);
         }
         Row::Thread(t) | Row::Member { row: t, .. } => {
             let facts = (t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh, t.facts.preview.len(), mail.has_draft(&t.key), (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)), (mail.sending_in(&t.key), mail.back_at(&t.key), column::hold_words(mail, &t.key)));
-            let draft = mail.has_draft(&t.key);
+            // (With the warning: it goes once the person has written back.)
+            let draft = (mail.has_draft(&t.key), t.warning.is_some(), mail.came_when_sorted(&t.key));
             // An open bundle's conversations sit a step in under its row (Newsletters isn't
             // bundled: its rows are the list's own).
             let inside = matches!(entry, Row::Member { stack, .. } if *stack != "newsletters");
@@ -231,6 +200,9 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                 (false, false)
             };
             column::set_joined(joined.0, joined.1);
+            // Under its sender for a day still to come: the row says which.
+            let ahead = inside.then(|| mail.list().under_sender(&t.key)).flatten().and_then(|s| s.members.iter().take_while(|m| m.ahead.is_some()).find(|m| m.key == t.key)?.ahead.as_ref()).map(|c| sender_row::day_words(c.when, mail.clock()));
+            split_row::set_ahead(ahead.clone());
             // A fresh sign-in's action on the row, and its spoken words (parts/signin.rs).
             let signin = mail.signin_row_state(&t.key);
             // Per-row AI triage fingerprint & pill tier so only updated rows rebuild when triage
@@ -238,16 +210,32 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             // hover/keyboard-selection (`J`/`K`) pill reveal never serves stale hidden/visible UI.
             let triage = (crate::parts::rows::action_pill::stamp(t), crate::parts::rows::action_pill::gate(mail, t), crate::parts::rows::action_pill::tier(look));
             let faces_rev = crate::mail::faces::revision();
-            let r = if look.split {
+            let r = if look.needs {
+                // The day a deadline is read on, and whether its conversation reads beside the list.
+                let beside = mail.split_key() == Some(&t.key);
+                let state = if beside && state == RowState::Rest { RowState::Selected } else { state };
+                let step = (split_row::pane_width() / 24.0).round() as i32;
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, (room, step), mail.picking(), signin, triage, (faces_rev, mail.clock().today())), || needs_row::thread_row::<S>(k, mail, t, look, state))
+            } else if look.split {
                 // Split view's row, and whether its conversation is the one beside the list.
                 let beside = mail.split_key() == Some(&t.key);
                 let split_step = (split_row::pane_width() / 24.0).round() as i32;
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step, faces_rev), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step, (faces_rev, ahead.clone())), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
             } else {
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage, faces_rev), || column::thread_row::<S>(k, mail, t, look, state))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage, (faces_rev, ahead.clone())), || column::thread_row::<S>(k, mail, t, look, state))
             };
             column::set_joined(false, false);
-            if inside { col().w_full().pl(24.0).child(r) } else { r }
+            split_row::set_ahead(None);
+            // The step in is the row: it is what's pressed and what the cursor is on, so it is what a
+            // screen reader hears, and the row inside it is only how it looks.
+            if inside {
+                use crate::parts::rows::{action_pill, description_of, thread_label};
+                let day = ahead.map(|d| format!("{d}: ")).unwrap_or_default();
+                let label = day + &action_pill::spoken_label(thread_label(mail, t, look.marks), &action_pill::plan(mail, t, look, false));
+                col().w_full().pl(24.0).role("option").label(label).description(description_of(mail, t, false)).child(r.role("presentation"))
+            } else {
+                r
+            }
         }
         // Newsletters isn't bundled in the default layout (see Mail::bundle_route_open): its
         // bundle row stays out and its conversations show as the list's own.
@@ -256,6 +244,11 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             let open = mail.route().open.contains(&st.id);
             let memo_key = (st.count.total, st.count.unread, st.newest, st.senders.len(), state, look, style, open);
             memo(key, memo_key, || column::stack_row(k, st, look.density, state))
+        }
+        Row::Sender(st) => {
+            let split_step = (split_row::pane_width() / 24.0).round() as i32;
+            let memo_key = (st.count.total, st.count.unread, st.newest, st.open, (st.name.clone(), st.subject.clone(), st.preview.len(), st.next_ahead().map(|c| (c.when, c.subject.clone())), st.rest().len(), mail.clock().today()), state, look, style, (mail.sender_picked(&st.id), split_step, crate::mail::faces::revision()));
+            memo(key, memo_key, || sender_row::sender_row::<S>(k, mail, st, look, state))
         }
         Row::More { hidden, .. } => {
             let (n, unread) = (hidden.total, hidden.unread);
@@ -301,6 +294,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                     (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
                 };
                 s.send(Event::Hover(under.clone(), at), tx);
+                HOVERED_AT.set(SCROLL.with(|s| s.get().y));
                 let after = {
                     let m = s.mail();
                     (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
@@ -315,24 +309,14 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     match pressed {
         Some(Item::Thread(key)) => {
             let item = Item::Thread(key.clone());
-            let pick = key.clone();
             let dragged = key.clone();
             // Shift-click picks a run of rows, Cmd-click one more; a plain click opens. While
             // rows are picked a plain click picks or lets go of its row, so a pick can be undone
             // where it was made (Escape lets them all go).
             let row = row.on_press_tx(move |s: &mut S, tx| {
                 let m = tx.mods();
-                let event = if m.shift {
-                    Event::PickTo(pick.clone())
-                } else if m.cmd || s.mail().picking() {
-                    Event::TogglePickOf(pick.clone())
-                } else if s.mail().split_on() {
-                    // Split view: its conversation beside the list, the keys still the list's.
-                    Event::SplitShow(pick.clone())
-                } else {
-                    Event::Activate(item.clone())
-                };
-                s.send(event, tx);
+                let Some(item) = meant(s.mail(), &item, tx.clock()) else { return };
+                s.send(pressed_event(s.mail(), &item, m.shift, m.cmd), tx);
             })
             .on_secondary_press(move |s: &mut S, p, tx| {
                 // The rule (as Finder and Mail): with several picked, a right-click on one of
@@ -390,6 +374,18 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                         }
                     }
                 }
+            })
+        }
+        Some(Item::Sender(id)) => {
+            let (here, pressed) = (Item::Sender(id.clone()), id.clone());
+            row.on_press_tx(move |s: &mut S, tx| {
+                let m = tx.mods();
+                let Some(item) = meant(s.mail(), &here, tx.clock()) else { return };
+                s.send(pressed_event(s.mail(), &item, m.shift, m.cmd), tx);
+            })
+            .on_secondary_press(move |s: &mut S, p, tx| {
+                s.send(Event::Point(Item::Sender(pressed.clone())), tx);
+                open_sender_menu::<S>(s.mail(), &pressed, p.into(), tx);
             })
         }
         Some(item) => row.on_press_tx(move |s: &mut S, tx| s.send(Event::Activate(item.clone()), tx)),
@@ -477,6 +473,9 @@ pub fn conversation_menu(mail: &Mail, key: &inbox_api::Key) -> rune::PopupMenu {
         let cur_bucket = t.triage.as_ref().map(|tr| tr.bucket);
         let cur_section = t.triage.as_ref().and_then(|tr| tr.section);
         menu = menu.separator();
+        if mail.in_needs_you(key) {
+            menu = menu.item(keyed(PopupItem::new("triage:not_needed", w::title(w::NOT_NEEDED, false)), "-"));
+        }
         if cur_bucket != Some(SidebarBucket::Home) || cur_section != Some(HomeSection::NeedsYou) {
             menu = menu.item(PopupItem::new("triage:needs_you", "Move to Needs you"));
         }
@@ -525,6 +524,7 @@ fn contributed_items(mut menu: rune::PopupMenu, entries: Vec<crate::contributed:
 fn triage_menu_event(id: &str, key: inbox_api::Key) -> Option<Event> {
     use inbox_api::{HomeSection, SidebarBucket};
     match id {
+        "triage:not_needed" => Some(Event::NotNeeded(key)),
         "triage:needs_you" => Some(Event::MoveTriage {
             key,
             bucket: Some(SidebarBucket::Home),
@@ -621,8 +621,8 @@ pub fn picks_menu(mail: &Mail) -> rune::PopupMenu {
     let n = crate::mail::dir::grouped(mail.picked_count());
     let picked = mail.picked();
     let summaries: Vec<_> = picked.iter().filter_map(|k| mail.summary(k)).collect();
-    let all_starred = !summaries.is_empty() && summaries.iter().all(|s| s.facts.starred);
-    let all_read = summaries.iter().all(|s| !s.facts.unread);
+    let all_starred = summaries.len() == picked.len() && summaries.iter().all(|s| s.facts.starred);
+    let all_read = !mail.picks_unread();
     let can = |f: fn(&crate::mail::dir::Rights) -> bool| picked.iter().any(|k| f(&mail.rights(k)));
     let mut menu = PopupMenu::new();
     if can(|r| r.archive) {
@@ -710,6 +710,46 @@ pub fn open_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune::Popup
     });
 }
 
+/// What a sender's row's menu offers: what is still to come of theirs stays (mail/fold.rs), so Done
+/// and Delete count the rest, and where that is all there is they aren't offered.
+fn sender_acts(s: &inbox_api::SenderFold) -> Vec<(String, crate::mail::fold::Act)> {
+    use crate::mail::fold::{ASKS_OVER, Act};
+    let mut acts = vec![(if s.open { "Close" } else { "Open" }.to_owned(), Act::Toggle)];
+    let rest = s.rest().len();
+    let which = if rest == s.count.total { format!("All {}", crate::mail::dir::grouped(rest)) } else { "the Rest".to_owned() };
+    if rest > 0 {
+        acts.push((format!("Mark {which} Done"), Act::Done));
+    }
+    if s.count.unread > 0 {
+        acts.push((format!("Mark {} as Read", crate::mail::dir::grouped(s.count.unread)), Act::Read));
+    }
+    if rest > 0 {
+        acts.push((format!("Delete {which}{}", if rest > ASKS_OVER { "…" } else { "" }), Act::Delete));
+    }
+    acts.push((format!("Don't Fold {}", s.name), Act::Unfold));
+    acts
+}
+
+/// A sender's row's actions as a native menu.
+fn open_sender_menu<S: Host>(mail: &Mail, id: &str, anchor: rune::PopupAnchor, tx: &mut rune::Tx) {
+    use crate::mail::fold::Act;
+    let Some(s) = mail.list().sender(id) else { return };
+    let acts = sender_acts(s);
+    let mut menu = rune::PopupMenu::new();
+    for (at, (words, act)) in acts.iter().enumerate() {
+        if matches!(act, Act::Done | Act::Unfold) {
+            menu = menu.separator();
+        }
+        menu = menu.item(rune::PopupItem::new(at.to_string(), words.clone()));
+    }
+    let id = id.to_owned();
+    tx.popup_menu(menu, anchor, move |s: &mut S, picked, tx| {
+        if let Some((_, act)) = picked.and_then(|p| p.parse::<usize>().ok()).and_then(|at| acts.get(at)) {
+            s.send(Event::Sender(id.clone(), *act), tx);
+        }
+    });
+}
+
 /// An emptied list says so, or, while its accounts are still on their first sync, where that
 /// stands, so an empty list never looks broken.
 fn empty_row(k: &Kit, layout: Layout, note: Option<&str>, avatars: bool) -> El {
@@ -726,7 +766,7 @@ pub fn margin(look: RowLook, key: &str) -> f32 {
 }
 
 pub fn estimate(look: RowLook) -> f32 {
-    if look.split { split_row::row_height(look.density) } else { column::row_height(look.density, look.narrow) }
+    if look.needs { needs_row::row_height(look.density) } else if look.split { split_row::row_height(look.density) } else { column::row_height(look.density, look.narrow) }
 }
 
 /// How long the macOS display link stays warm after a trackpad/wheel scroll move so CoreVideo
@@ -790,6 +830,30 @@ pub fn pacing_scroll() -> bool {
         }
         active
     })
+}
+
+thread_local! {
+    /// How far the list was scrolled when the pointer last moved onto a row.
+    static HOVERED_AT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// What a press on a row does, whichever kind of row the press turned out to be for (`meant`).
+fn pressed_event(mail: &Mail, item: &Item, shift: bool, cmd: bool) -> Event {
+    use crate::mail::fold::Act;
+    match item {
+        Item::Thread(k) if shift => Event::PickTo(k.clone()),
+        Item::Thread(k) if cmd || mail.picking() => Event::TogglePickOf(k.clone()),
+        // Split view: its conversation beside the list, the keys still the list's.
+        Item::Thread(k) if mail.split_on() => Event::SplitShow(k.clone()),
+        Item::Sender(id) => Event::Sender(id.clone(), if shift || cmd || mail.picking() { Act::Pick } else { Act::Toggle }),
+        item => Event::Activate(item.clone()),
+    }
+}
+
+/// The conversation a press on `row` is for (`Mail::meant`): the row itself once the list has
+/// been scrolled under the pointer, which the person sees happen.
+pub fn meant(mail: &Mail, row: &Item, now: f64) -> Option<Item> {
+    if (SCROLL.with(|s| s.get().y) - HOVERED_AT.get()).abs() > 0.5 { Some(row.clone()) } else { mail.meant(row, now) }
 }
 
 fn note_scroll_offset(at: rune::ScrollPos) {
@@ -884,6 +948,9 @@ fn wheel_list<S: Host>(look: RowLook, _s: &mut S, ev: rune::WheelEvent, tx: &mut
 }
 
 fn step_tabs<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if crate::parts::notice::reach(s.mail(), ev, tx) {
+        return true;
+    }
     let m = ev.mods;
     if ev.key != rune::Key::Tab || m.cmd || m.alt || m.ctrl || !s.mail().has_tabs() || !s.mail().list_shown() {
         return false;
@@ -909,29 +976,37 @@ fn inbox_zero(mail: &Mail) -> bool {
 
 /// The list shows Inbox zero now (the frame gives it the right column's room too: shell/zen.rs).
 pub fn at_zero(mail: &Mail) -> bool {
-    mail.ready() && mail.list().is_empty() && !(mail.in_drafts() && !mail.draft_rows().is_empty()) && mail.directory().empty_note(mail.band_scope()).is_none() && inbox_zero(mail)
+    mail.ready() && mail.list().is_empty() && !(mail.in_drafts() && !mail.draft_rows().is_empty()) && mail.directory().empty_note(mail.band_scope(), &mail.clock()).is_none() && inbox_zero(mail)
 }
 
-/// "Inbox zero" and the day under it, on the pane's optical centre: the empty inbox as a moment,
-/// in the app's own type (no picture), read as one status. Centred on the window: the frame has
-/// no right column at zero (shell/zen.rs).
-fn zero(k: &Kit, mail: &Mail) -> El {
+/// "Nothing needs you" (or "Inbox zero" where Home isn't sorted) and the day under it, on the
+/// pane's optical centre: the empty inbox as a moment, in the app's own type (no picture), read as
+/// one status. Under Needs you's, the new mail that went elsewhere (parts/remainder.rs), so an
+/// empty list is never mistaken for an empty inbox. Centred on the window: the frame has no right
+/// column at zero (shell/zen.rs).
+fn zero<S: Host>(k: &Kit, mail: &Mail) -> El {
     let i = theme::ink(k.dark);
     let clock = mail.clock();
     let day = clock.render(&inbox_core::time::formats().long_weekday, clock.now_ms);
-    col()
+    let needs = needs_you(mail);
+    let said = if needs { w::NOTHING_NEEDS_YOU } else { w::INBOX_ZERO };
+    let status = col()
         .key("inbox-zero")
         .items_center()
         .gap(6.0)
         .role("status")
-        .label(format!("{}. {day}", w::INBOX_ZERO))
-        .transition(rune::Transition::none())
-        .child(rune::text(w::INBOX_ZERO).font(ZERO_TYPE).color(i.text).a11y_hidden())
-        .child(rune::text(day).font(crate::theme::ty::UI).color(i.muted).a11y_hidden())
+        .label(format!("{said}. {day}"))
+        .child(rune::text(said).font(ZERO_TYPE).color(i.text).a11y_hidden())
+        .child(rune::text(day).font(crate::theme::ty::UI).color(i.muted).a11y_hidden());
+    let elsewhere = if needs { crate::parts::remainder::links::<S>(k, mail).map(|l| l.justify_center().max_w(ELSEWHERE_MAX)) } else { None };
+    col().key("zero").w_full().px(24.0).items_center().gap(22.0).transition(rune::Transition::none()).child(status).children(elsewhere)
 }
 
 /// How long a first inbox's syncing line waits before it shows (seconds).
 const FIRST_LINE_WAIT: f32 = 0.12;
+
+/// The widest its links to other places run: all six stand three over three, never five over one.
+const ELSEWHERE_MAX: f32 = 430.0;
 
 /// Inbox zero's words: the reader's title size, a touch lighter.
 const ZERO_TYPE: rune::TextStyle = rune::TextStyle::new(24.0, 600.0).lh(30.0).tracking(-0.3);
@@ -963,6 +1038,17 @@ fn held_days(mail: &Mail) -> Vec<usize> {
     let past = seen.end + 3 * seen.len().max(8);
     days.extend((seen.start + 1..past.min(end)).filter(|&i| day(i)));
     days
+}
+
+/// The pointer moved onto a day heading: no row is under it. As for a row (`Mail::hover`), only a
+/// move's new point counts: a heading that scrolls under a still pointer changes nothing.
+fn leave_rows<S: Host>(s: &mut S, p: rune::PointerEvent, tx: &mut rune::Tx) {
+    let still = s.mail().hover_at() == Some([p.window_x, p.window_y]);
+    if !still && s.mail().pointed() && !s.mail().keys_driving() {
+        s.send(Event::Unhover, tx);
+    } else {
+        tx.live_only();
+    }
 }
 
 /// Top padding on `list-column`, in points.
@@ -1044,13 +1130,7 @@ fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool) -> El {
         // A held heading takes the pointer as its row's does: a click on it never opens the
         // conversation scrolling under it.
         .on_press(|_: &mut S| {})
-        .on_pointer_move_local(|s: &mut S, _p: rune::PointerEvent, tx: &mut rune::Tx| {
-            if s.mail().pointed() && !s.mail().keys_driving() {
-                s.send(Event::Unhover, tx);
-            } else {
-                tx.live_only();
-            }
-        })
+        .on_pointer_move_local(leave_rows::<S>)
 }
 
 /// Day headings held at the list's top, iOS and macOS style: the day of the first row in sight
@@ -1139,6 +1219,7 @@ fn receipts_sticky_month_band<S: 'static>(
         // Swallow presses on the 6pt crown or trailing padding so clicks never open a receipt row
         // scrolling underneath the sticky header.
         .on_press(|_: &mut S| {})
+        .role("group")
         .on_pointer_move_local(on_hover_clear)
 }
 
@@ -1226,7 +1307,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
                 };
                 let picked = mail.is_picked(&t.key);
                 let cursor = mail.cursor().as_ref() == Some(&item);
-                r = r.key(format!("rec-{}", t.key.row_key())).focus_selected(picked || (cursor && !mail.picking()));
+                r = r.key(crate::mail::receipts_view::receipt_row_key(&t.key)).focus_selected(picked || (cursor && !mail.picking()));
                 if !inbox_html_rune::touch() {
                     let under = item.clone();
                     r = r.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut rune::Tx| {
@@ -1236,24 +1317,23 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
                             return;
                         }
                         s.send(Event::Hover(under.clone(), at), tx);
+                        HOVERED_AT.set(SCROLL.with(|s| s.get().y));
                     });
                 }
                 let key = t.key.clone();
-                let pick = key.clone();
+                let lit = key.clone();
                 let activate = item.clone();
                 r = r
+                    .on_visible(move |s: &mut S, on, tx: &mut rune::Tx| {
+                        s.receipt_seen(&lit, on);
+                        tx.live_only();
+                    })
                     .on_press_tx(move |s: &mut S, tx| {
                         let m = tx.mods();
-                        let event = if m.shift {
-                            Event::PickTo(pick.clone())
-                        } else if m.cmd || s.mail().picking() {
-                            Event::TogglePickOf(pick.clone())
-                        } else if s.mail().split_on() {
-                            Event::SplitShow(pick.clone())
-                        } else {
-                            Event::Activate(activate.clone())
-                        };
-                        s.send(event, tx);
+                        // (As in the other lists: for the row that was pointed at, when the list
+                        // has just moved under the pointer.)
+                        let Some(item) = meant(s.mail(), &activate, tx.clock()) else { return };
+                        s.send(pressed_event(s.mail(), &item, m.shift, m.cmd), tx);
                     })
                     .on_secondary_press(move |s: &mut S, p, tx| {
                         let mail = s.mail();
@@ -1355,9 +1435,11 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     let count = mail.list().total() + usize::from(empty);
     let kit = k.clone();
     // A first inbox on its way says so first (its count never steps back between rounds).
-    let coming = if empty { mail.first_coming_note() } else { None };
+    // Or it isn't on its way: what is wrong, and what to do.
+    let stopped = if empty { mail.stopped_note() } else { None };
+    let coming = if empty && stopped.is_none() { mail.first_coming_note() } else { None };
     let first_line = coming.is_some();
-    let note = if empty { coming.or_else(|| mail.directory().empty_note(mail.band_scope())) } else { None };
+    let note = if let Some((words, _)) = &stopped { Some(words.clone()) } else if empty { coming.or_else(|| mail.directory().empty_note(mail.band_scope(), &mail.clock())) } else { None };
     // An emptied place: one calm line on the pane's optical centre, not a row at its top left
     // (appearance 59).
     if empty {
@@ -1366,10 +1448,13 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         // The inbox's first split emptied (or the whole inbox): Inbox zero gets a moment of its
         // own, where every other emptied place keeps its one quiet line.
         let said = if note.is_none() && inbox_zero(mail) {
-            zero(k, mail)
+            zero::<S>(k, mail)
         } else {
-            let line = rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words);
-            if first_line {
+            let line = rune::text(words.clone()).font(crate::theme::ty::UI).color(if stopped.is_some() { i.muted } else { i.faint }).wrap().role("status").label(words);
+            if let Some((_, act)) = stopped {
+                let line = line.align(rune::Align::Center).max_w(360.0).transition(rune::Transition::none());
+                col().key("list-stopped").items_center().gap(10.0).px(20.0).transition(rune::Transition::none()).child(line).children(crate::parts::accounts::put_right::<S>(k, act))
+            } else if first_line {
                 // A first inbox's "Syncing …" line waits a moment before it fades in, so one the
                 // rows replace a frame later is never seen (O24); its count changes in place.
                 line.animated_changes().transition(rune::Transition::opacity().springs(rune::SpringPair::new(crate::parts::reveal::SWAP, rune::Spring::NONE))).enter_delay(FIRST_LINE_WAIT)
@@ -1431,7 +1516,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             mail.pick_rev(),
             mail.snooze_rev(),
             mail.signins_rev(),
-            (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions, mail.newsletters.unsubscribed_senders.len(), mail.newsletters.pending_unsub.len()),
+            (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions, mail.reading_rev()),
             crate::mail::faces::revision(),
             crate::shell::turn::rows_version(),
         ))
@@ -1458,7 +1543,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // Room for a notice under the last row, always, not on the list's frame and not only while one
     // is up: a notice floats over the list and nothing it does moves or resizes it, and the last
     // row still scrolls clear of it.
-    let content = col().key("list-column").w_full().pt(LIST_TOP_PAD).pb(notice::LIST_ROOM).child_exit(rune::Transition::none()).child(rows).children(held);
+    let content = col().key("list-column").w_full().pt(LIST_TOP_PAD).pb(notice::LIST_ROOM).child_exit(rune::Transition::none()).child(rows).children(crate::parts::remainder::line::<S>(k, mail)).children(held);
     let viewport = col()
         .key(KEY)
         .transition(rune::Transition::none())
@@ -1514,7 +1599,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .a11y_hidden()
             .transition(rune::Transition::none())
     });
-    let nl_sticky = newsletters_sticky_action::<S>(k, mail);
+    let nl_sticky = newsletters_read::<S>(k, mail);
     col()
         .key("list-frame")
         .transition(rune::Transition::none())
@@ -1547,6 +1632,23 @@ mod tests {
         let box_bottom = section_bottom - scroll_y;
         let shift = (0.0 - natural_top).min(box_bottom - natural_bottom).max(0.0);
         natural_top + shift
+    }
+
+    /// The menu counts what would go: a parcel still on its way stays, so it isn't in "All".
+    #[test]
+    fn a_senders_menu_counts_only_what_goes() {
+        use inbox_api::{Ahead, Coming, Count, FoldMember, Key, SenderFold};
+        let words = |n: usize, coming: usize| {
+            let ahead = |i: usize| (i < coming).then(|| Box::new(Coming { when: Ahead::Coming, subject: "Your parcel has shipped".into(), preview: String::new() }));
+            let members = (0..n).map(|i| FoldMember { key: Key::new("a", &i.to_string()), unread: false, ahead: ahead(i) }).collect();
+            let mut f = SenderFold { id: "co:p.example".into(), name: "Parcelpath".into(), addresses: vec![], count: Count::default(), newest: 1, subject: String::new(), preview: String::new(), members, open: false };
+            f.recount();
+            sender_acts(&f).into_iter().map(|a| a.0).collect::<Vec<_>>()
+        };
+        assert_eq!(words(4, 0), ["Open", "Mark All 4 Done", "Delete All 4", "Don't Fold Parcelpath"]);
+        assert_eq!(words(4, 1), ["Open", "Mark the Rest Done", "Delete the Rest", "Don't Fold Parcelpath"]);
+        assert_eq!(words(12, 0)[2], "Delete All 12\u{2026}", "it asks first");
+        assert_eq!(words(2, 2), ["Open", "Don't Fold Parcelpath"]);
     }
 
     #[test]

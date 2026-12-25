@@ -153,14 +153,6 @@ pub fn bundle_to_split(bundle: &str) -> &'static str {
     }
 }
 
-fn split_label(split: &str) -> &'static str {
-    match split {
-        "important" => "Important",
-        "feed" => "Feed",
-        _ => "Other",
-    }
-}
-
 /// Stored row in `sender_signal`.
 #[derive(Clone, Debug)]
 struct SignalRow {
@@ -1151,7 +1143,7 @@ impl Store {
                 }
                 Turn::Promote if !important => {
                     let kind = RecommendationKind::PromoteToImportant;
-                    let reason = promote_reason(&placed.name, placed.split, r);
+                    let reason = promote_reason(&placed.name, r);
                     out.push(Recommendation {
                         id: recommendation_id(kind, &r.account, &r.sender),
                         account: r.account.clone(),
@@ -1227,35 +1219,34 @@ fn demote_reason(name: &str, r: &SignalRow, kind: RecommendationKind) -> String 
         ),
     };
     let ask = match kind {
-        RecommendationKind::DemoteToFeed => "Move future mail to Feed?",
-        RecommendationKind::DemoteToOther => "Move future mail to Other?",
-        RecommendationKind::UnsubscribeCandidate => "Unsubscribe or move future mail to Other?",
-        RecommendationKind::PromoteToImportant => "Move future mail to Important?",
+        RecommendationKind::DemoteToFeed => "Move future mail to Newsletters?",
+        RecommendationKind::DemoteToOther => "Move future mail to Updates?",
+        RecommendationKind::UnsubscribeCandidate => "Unsubscribe or move future mail to Updates?",
+        RecommendationKind::PromoteToImportant => "Move future mail to Needs you?",
     };
     format!("{behavior} {ask}")
 }
 
-fn promote_reason(name: &str, current_split: &str, r: &SignalRow) -> String {
-    let place = split_label(current_split);
+fn promote_reason(name: &str, r: &SignalRow) -> String {
     let behavior = if r.replied >= 1 && r.opened >= 1 {
         format!(
-            "You opened {} and replied to {name} in {place}.",
+            "You opened {} and replied to {name}.",
             plural(r.opened, "email")
         )
     } else if r.replied >= 1 {
-        format!("You replied to {name} in {place}.")
+        format!("You replied to {name}.")
     } else if r.starred_or_pinned >= 1 && r.opened >= 1 {
         format!(
-            "You opened {} and starred mail from {name} in {place}.",
+            "You opened {} and starred mail from {name}.",
             plural(r.opened, "email")
         )
     } else {
         format!(
-            "You opened {} from {name} in {place}.",
+            "You opened {} from {name}.",
             plural(r.opened, "email")
         )
     };
-    format!("{behavior} Move future mail to Important?")
+    format!("{behavior} Move future mail to Needs you?")
 }
 
 fn explain_insight(r: &SignalRow, p_engage: f64, domain_fallback: bool) -> String {
@@ -1302,11 +1293,14 @@ mod tests {
     struct Profile(PathBuf);
     impl Profile {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             Self(std::env::temp_dir().join(format!(
-                "inbox-adaptive-{name}-{}-{stamp}",
+                "inbox-adaptive-{name}-{}-{stamp}-{n}",
                 std::process::id()
             )))
         }
@@ -1586,7 +1580,7 @@ mod tests {
         assert_eq!(rec.replied, 1);
         assert!(
             rec.reason
-                .contains("You opened 4 emails and replied to Founder Updates in Other.")
+                .contains("You opened 4 emails and replied to Founder Updates.")
         );
 
         // Accepting MoveToImportant routes future mail to Important (People).
@@ -1758,7 +1752,7 @@ mod tests {
                     RecommendationKind::PromoteToImportant,
                     "important",
                     vec![RecommendationAction::MoveToImportant],
-                    promote_reason(&name, &current_split, r),
+                    promote_reason(&name, r),
                 )
             };
             if st.is_dismissed(&r.account, &r.sender, kind, r.total_events(), now).expect("dismissed") {

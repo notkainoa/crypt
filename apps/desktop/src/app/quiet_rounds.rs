@@ -78,7 +78,7 @@ impl Ran {
         let mail = &self.app.mail;
         let mut words: Vec<String> = mail.directory().accounts.iter().map(|a| crate::parts::accounts::state_words(mail, a, &self.app.accounts).0).collect();
         words.extend(mail.first_coming_note());
-        words.extend(mail.directory().empty_note(&inbox_core::MailScope::Inboxes));
+        words.extend(mail.directory().empty_note(&inbox_core::MailScope::Inboxes, mail.clock()));
         words
     }
 
@@ -248,13 +248,14 @@ fn a_first_download_draws_every_page() {
 
 #[test]
 fn what_the_person_must_do_shows_at_once_and_goes_again() {
+    // The first line is the account's own; an empty list may say more below it.
     let mut ran = Ran::new("quiet-needs", &[("a", "imap")]);
     ran.round("a", 1);
     ran.hears("a", SyncState::Syncing { pages: 0 }, Delta::default());
     assert!(ran.hears("a", SyncState::SignInNeeded, Delta::default()));
-    assert_eq!(ran.drawn, ["Needs to be signed in again"]);
+    assert_eq!(ran.drawn[0], "Needs to be signed in again");
     assert!(ran.hears("a", SyncState::Syncing { pages: 0 }, Delta::default()));
-    assert_ne!(ran.drawn, ["Needs to be signed in again"]);
+    assert_ne!(ran.drawn[0], "Needs to be signed in again");
     assert!(ran.hears("a", SyncState::Idle, Delta::default()));
 
     // The disk fills up: drawn, and the directory is asked, which says it.
@@ -263,14 +264,14 @@ fn what_the_person_must_do_shows_at_once_and_goes_again() {
     assert!(ran.asks_directory(), "asked why");
     ran.accounts[0].sync = full;
     ran.directory(true);
-    assert_eq!(ran.drawn, ["Paused: the disk is full"]);
+    assert_eq!(ran.drawn[0], "Paused: the disk is full");
     // Room again: the next clean round draws and asks again, which takes it back.
     assert!(ran.hears("a", SyncState::Syncing { pages: 0 }, Delta::default()));
     assert!(ran.hears("a", SyncState::Idle, Delta::default()));
     assert!(ran.asks_directory(), "asked whether it's over");
     ran.accounts[0].sync = SyncState::Idle;
     ran.directory(false);
-    assert_ne!(ran.drawn, ["Paused: the disk is full"]);
+    assert_ne!(ran.drawn[0], "Paused: the disk is full");
     // Said by a look alone, with no round: asked just the same.
     ran.directory(true);
     assert!(ran.hears("a", SyncState::Idle, Delta::default()));

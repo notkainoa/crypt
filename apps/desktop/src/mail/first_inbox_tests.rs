@@ -10,6 +10,7 @@ fn directory(backfill: BackfillState, sync: SyncState) -> Answer {
     let over = backfill == BackfillState::Complete;
     Answer::Directory(inbox_api::DirectoryPage {
         repairing: false,
+        needs_you: Vec::new(),
         network: inbox_api::NetworkPath::default(),
         download_anyway: false,
         disk_full: false,
@@ -87,7 +88,44 @@ fn read_settled(m: &mut Mail) {
 
 /// What the empty list goes by (parts/list.rs): with no line of its own it's Inbox zero.
 fn syncing(m: &Mail) -> bool {
-    m.first_coming_note().or_else(|| m.directory().empty_note(m.band_scope())).is_some()
+    m.first_coming_note().or_else(|| m.directory().empty_note(m.band_scope(), m.clock())).is_some()
+}
+
+/// The server won't open the inbox: a try every little while, and no first download that ends. The
+/// list says so, with a way to try again, and goes on saying it while a try runs.
+#[test]
+fn a_closed_inbox_isnt_syncing() {
+    let mut m = downloading();
+    assert_eq!(m.stopped_note(), None, "it is on its way");
+    let since = m.clock().now_ms;
+    for sync in [SyncState::Retry { cause: Fault::Invalid, delay: std::time::Duration::from_secs(60) }, SyncState::Syncing { pages: 3 }] {
+        let Answer::Directory(mut page) = directory(BackfillState::Partial, sync.clone()) else { unreachable!() };
+        page.boxes = vec![inbox_api::BoxInfo {
+            account: "a".into(), id: "a:box:INBOX".into(), name: "INBOX".into(), role: "inbox".into(), count: inbox_api::Count { total: 0, unread: 0 },
+            parent: None, leaf: "INBOX".into(), depth: 0, hidden: false, backfill: inbox_api::BoxBackfill::Unknown, refused: true, assigned: false, suggested_role: None,
+            color: None, provider: None, provider_unit: None,
+        }];
+        let failing = matches!(sync, SyncState::Retry { .. });
+        page.accounts[0].trouble = failing.then_some(inbox_api::Trouble { kind: inbox_api::TroubleKind::ServerRefusing, since_ms: since, attempts: 1, next_attempt_ms: None, reason: None });
+        let _ = m.answer(Req::Directory, Ok(Answer::Directory(page)), 0.0);
+        assert_eq!(m.stopped_note(), Some((crate::words::inbox_refused("a"), UndoRef::Retry("a".into()))), "{sync:?}");
+    }
+    // It opens: on its way again.
+    says(&mut m, BackfillState::Partial, SyncState::Syncing { pages: 1 });
+    assert_eq!(m.stopped_note(), None);
+    assert!(syncing(&m));
+}
+
+/// A first download that fails: a try or two says nothing, a lasting failure says what is wrong.
+#[test]
+fn a_first_download_that_keeps_failing_says_why() {
+    let mut m = downloading();
+    for (minutes, told) in [(0, false), (1, false), (3, true)] {
+        let Answer::Directory(mut page) = directory(BackfillState::Partial, SyncState::Retry { cause: Fault::Offline, delay: std::time::Duration::from_secs(60) }) else { unreachable!() };
+        page.accounts[0].trouble = Some(inbox_api::Trouble { kind: inbox_api::TroubleKind::Unavailable, since_ms: m.clock().now_ms - minutes * 60_000, attempts: 1, next_attempt_ms: None, reason: Some("serverUnreachable") });
+        let _ = m.answer(Req::Directory, Ok(Answer::Directory(page)), 0.0);
+        assert_eq!(m.stopped_note().is_some_and(|(words, act)| words.starts_with("Can't reach ") && act == UndoRef::Retry("a".into())), told, "after {minutes} minutes: {:?}", m.stopped_note());
+    }
 }
 
 #[test]
@@ -187,4 +225,53 @@ fn mail_a_later_sync_files_elsewhere_leaves_inbox_zero() {
     m.sync("a", SyncState::Idle, &Delta { added: 1, ..Delta::default() });
     read(&mut m);
     assert!(!syncing(&m), "read once: a newsletter came, and Inbox zero still holds");
+}
+
+/// The read that ends the wait finds the same empty list as the one before it, and a read that
+/// changes nothing isn't drawn (`Mail::sight`): the window would say it's syncing for good.
+#[test]
+fn the_end_of_the_wait_is_drawn() {
+    let mut m = downloading();
+    says(&mut m, BackfillState::Complete, SyncState::Idle);
+    read(&mut m);
+    m.last_now = m.reload_due.expect("it's read again once it has been quiet");
+    let before = m.sight();
+    read(&mut m);
+    assert!(!syncing(&m));
+    assert!(m.sight() != before, "Inbox zero is on screen");
+}
+
+/// So is one that lands late (a busy engine, a Mac that slept), when the clock has already called
+/// the wait over but nothing has been drawn since.
+#[test]
+fn a_last_read_that_lands_late_is_drawn() {
+    let mut m = downloading();
+    says(&mut m, BackfillState::Complete, SyncState::Idle);
+    read(&mut m);
+    m.last_now += FIRST_SETTLE + FIRST_QUIET + 1.0;
+    let before = m.sight();
+    read(&mut m);
+    assert!(!syncing(&m));
+    assert!(m.sight() != before, "Inbox zero is on screen");
+}
+
+/// A read that fails says nothing of the inbox: it's read again until one lands, and that one ends
+/// the wait, however late.
+#[test]
+fn a_read_that_fails_is_made_again() {
+    let mut m = downloading();
+    says(&mut m, BackfillState::Complete, SyncState::Idle);
+    read(&mut m);
+    for _ in 0..5 {
+        m.last_now = m.reload_due.expect("it's read again") + 0.1;
+        let ask = m.pump().into_iter().find(|r| matches!(r, Req::View { .. })).expect("the list is asked for");
+        let now = m.last_now;
+        let _ = m.answer(ask, Err(Fault::Storage), now);
+        assert!(m.reload_wake().is_some_and(|t| t > now), "and not at once, over and over");
+    }
+    m.last_now = m.reload_due.expect("it's read again");
+    let before = m.sight();
+    read(&mut m);
+    assert!(!syncing(&m));
+    assert!(m.sight() != before, "Inbox zero is on screen");
 }

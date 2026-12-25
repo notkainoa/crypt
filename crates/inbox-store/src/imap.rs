@@ -119,6 +119,15 @@ impl Store {
     pub fn imap_host(&self, a: &str) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT host FROM imap_accounts WHERE a=?1", [a], |r| r.get(0)).optional()?)
     }
+    /// Each folder is compared whole at its next round, once: by count and change number alone a mail
+    /// that is missing here is never noticed when another is here too many. Not where the server names
+    /// what was deleted (QRESYNC), nor Gmail, whose mail has an ID of its own.
+    pub fn compare_folders_whole(&self) -> Result<usize> {
+        Ok(self.db.execute(
+            "UPDATE checkpoints SET checkpoint=rtrim(rtrim(checkpoint,'0123456789'),':') WHERE checkpoint GLOB '[0-9]*:[0-9]*:[0-9]*' AND continuation IS NULL AND a IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ',' QRESYNC ')=0 AND instr(' '||upper(server_caps)||' ',' X-GM-EXT-1 ')=0)",
+            [],
+        )?)
+    }
     pub fn imap_signin_needed(&self, a: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM imap_signin_needed WHERE a=?1)",

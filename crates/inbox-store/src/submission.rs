@@ -9,6 +9,8 @@ pub struct Payload {
     pub envelope: Vec<String>,
     pub from: String,
     pub name: String,
+    /// When the provider took it, once it has.
+    pub sent_ms: Option<i64>,
 }
 /// Stored in the existing integer append_copy column: old false means unobserved,
 /// old true means this client files a copy.
@@ -282,6 +284,29 @@ impl Store {
             .optional()?
             .ok_or(Error::Invalid("account address required"))
     }
+    /// The message a reply or forward of `entry` is about: `entry`, or when that is the person's own
+    /// unsent draft (it stands in the conversation once the server has it), the newest real message
+    /// beside it. None when there is none: what they haven't sent never goes out as somebody's mail.
+    pub fn answerable(&self, a: &str, entry: &str) -> Result<Option<String>> {
+        let is_draft = crate::projection::draft("e");
+        let draft: bool = self.db.query_row(&format!("SELECT {is_draft} FROM entries e WHERE e.a=?1 AND e.id=?2"), params![a, entry], |r| r.get(0)).optional()?.unwrap_or(false);
+        if !draft {
+            return Ok(Some(entry.to_owned()));
+        }
+        Ok(self
+            .db
+            .query_row(
+                &format!("SELECT e.id FROM entries e WHERE e.a=?1 AND e.conversation=(SELECT conversation FROM entries WHERE a=?1 AND id=?2) AND NOT {is_draft} ORDER BY e.date_ms DESC,e.id DESC LIMIT 1"),
+                params![a, entry],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    /// Whether what a reply or forward needs of a message's header is here. A message can come without a
+    /// Message-ID of its own; it's answered all the same, only not threaded.
+    pub fn knows_headers(&self, a: &str, e: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM compose_headers WHERE a=?1 AND entry=?2)", params![a, e], |r| r.get(0))?)
+    }
     pub fn has_compose_headers(&self, a: &str, e: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM compose_headers WHERE a=?1 AND entry=?2 AND mid!='')",
@@ -309,8 +334,30 @@ impl Store {
             to: addr("to")?,
             cc: addr("cc")?,
             subject,
-            text: text.ok_or(Error::Invalid("hydrate original first"))?,
+            text: {
+                let mut text: String = match text {
+                    Some(t) => t,
+                    // Nothing but files (a scanner's): it has no text to fetch.
+                    None if self.only_files(a, entry)? => String::new(),
+                    None => return Err(Error::Invalid("hydrate original first")),
+                };
+                // A text kept only in part (over 8 MB) is never passed on as all of it.
+                if self.has_table("part_cut")? && self.text_cut(a, entry)?.is_some() {
+                    text.push_str("\n\n");
+                    text.push_str(inbox_mail::TOO_LONG);
+                }
+                text
+            },
         }))
+    }
+    /// Whether a message's parts are known and none of them is text to read. (Gmail's placeholder, a
+    /// message/rfc822 without a name, stands for parts not known yet.)
+    fn only_files(&self, a: &str, entry: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT count(*)>0 AND sum(filename IS NULL AND mime IN ('text/plain','text/html','message/rfc822'))=0 FROM parts WHERE a=?1 AND entry=?2",
+            params![a, entry],
+            |r| Ok(r.get::<_, Option<bool>>(0)?.unwrap_or(false)),
+        )?)
     }
     pub fn remember_headers(&self, a: &str, e: &str, h: &inbox_source::MailHeaders) -> Result<()> {
         headers(&self.db, a, e, h)
@@ -352,6 +399,10 @@ impl Store {
                 && !looks.contains(&l)
             {
                 looks.push(l);
+            }
+            // The one saved from here, which may not have been seen there yet.
+            if let Some((at, mid)) = tx.query_row("SELECT saved_ms,mid FROM draft_remote WHERE id=?1 AND saved_ms IS NOT NULL", [&d.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).optional()? {
+                looks.push((d.fields.subject.clone(), d.fields.to.iter().filter_map(|t| inbox_mail::email_of(t)).collect(), at, mid));
             }
             if !looks.is_empty() {
                 tx.execute("UPDATE submission SET copies=?2 WHERE id=?1", params![id, json(&looks)?])?;
@@ -398,10 +449,10 @@ impl Store {
     }
     pub fn payload(&self, id: i64) -> Result<Payload> {
         let status = self.outgoing(id)?;
-        let (d, raw, e, from, name) = self.db.query_row(
-            "SELECT draft,raw,envelope,sender,name FROM submission WHERE id=?1",
+        let (d, raw, e, from, name, sent_ms) = self.db.query_row(
+            "SELECT draft,raw,envelope,sender,name,(SELECT date_ms FROM entries e WHERE (e.a,e.id)=(s.a,s.local_entry)) FROM submission s WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?;
         Ok(Payload {
             status,
@@ -410,6 +461,7 @@ impl Store {
             envelope: parse(e)?,
             from,
             name,
+            sent_ms,
         })
     }
     /// Keep the result of a real send, scoped to the current SMTP configuration.
@@ -772,16 +824,29 @@ impl Store {
     /// reason (and the sent message's entry); the draft isn't put back (it was sent: its local
     /// copy goes, as a draft found sent elsewhere does); its copy on the account is marked sent.
     /// Round 12: a sent message resembles it (no Message-ID to prove it): refused for the
-    /// person to decide, the copies' cleanup kept for a send anyway.
+    /// person to decide, the copies' cleanup kept for a send anyway. Also once a first look found
+    /// nothing ("unconfirmed"): Sent can lag behind the send.
     pub fn refuse_maybe_sent(&mut self, id: i64, entry: Option<&str>) -> Result<()> {
         let reason = inbox_source::SendFailure::MaybeSentElsewhere { entry: entry.map(str::to_owned) };
         let tx = self.db.transaction()?;
-        if tx.execute("UPDATE submission SET state='rejected',failure=?2 WHERE id=?1 AND state IN ('held','submitting','uncertain')", params![id, json(&reason)?])? != 1 {
+        if tx.execute("UPDATE submission SET state='rejected',failure=?2 WHERE id=?1 AND state IN ('held','submitting','uncertain','unconfirmed')", params![id, json(&reason)?])? != 1 {
             return Err(Error::Invalid("stale submission"));
         }
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
+    }
+    /// How a Gmail message whose outcome is unknown looks in Sent, for when its Message-ID can't be
+    /// found there: Gmail can file it under an ID of its own. None when nothing can be told by it:
+    /// no one in To (every message sent to Bcc alone would match), a send check's own message, or
+    /// one the person already chose to send anyway. Five minutes early, for a clock that is fast:
+    /// one question too many is better than a second copy.
+    pub fn unclear_look(&self, id: i64) -> Result<Option<inbox_source::SentLook>> {
+        let row: Option<(String, i64)> = self.db.query_row("SELECT s.draft,s.due FROM submission s JOIN accounts a ON a.id=s.a WHERE s.id=?1 AND s.state IN ('uncertain','unconfirmed') AND s.check_to IS NULL AND NOT s.anyway AND a.kind='google'", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((draft, due)) = row else { return Ok(None) };
+        let d: Draft = parse(draft)?;
+        let to: Vec<String> = d.fields.to.iter().filter_map(|t| inbox_mail::email_of(t)).collect();
+        Ok((!to.is_empty()).then_some(inbox_source::SentLook { subject: d.fields.subject, to, after_ms: due - 300_000 }))
     }
     /// Round 12: the person sends it anyway: held again, due now, its resemblance check off (its
     /// exact checks stay: a copy still a draft, a sent message with its Message-ID).
@@ -794,11 +859,19 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn refuse_sent_elsewhere(&mut self, id: i64, entry: Option<&str>) -> Result<()> {
-        let tx = self.db.transaction()?;
-        let data: String = tx.query_row("SELECT draft FROM submission WHERE id=?1 AND state IN ('held','submitting','uncertain')", [id], |r| r.get(0))?;
+    /// Answers the draft that keeps what was written here and never sent, if anything was. `whole`: the
+    /// message was read, and says just the same.
+    pub fn refuse_sent_elsewhere(&mut self, id: i64, entry: Option<&str>, whole: bool) -> Result<Option<String>> {
+        let data: String = self.db.query_row("SELECT draft FROM submission WHERE id=?1 AND state IN ('held','submitting','uncertain')", [id], |r| r.get(0))?;
         let d: Draft = parse(data)?;
-        let reason = inbox_source::SendFailure::SentElsewhere { entry: entry.map(str::to_owned) };
+        let kept = if whole { None } else { self.own_words(&d, entry)? };
+        let old = self.sent_draft(&d.id, entry)?;
+        let tx = self.db.transaction()?;
+        if let Some(k) = &kept {
+            put_kept(&tx, k)?;
+        }
+        let kept = kept.map(|k| k.id);
+        let reason = inbox_source::SendFailure::SentElsewhere { entry: entry.map(str::to_owned), kept: kept.clone() };
         tx.execute("UPDATE submission SET state='rejected',failure=?2 WHERE id=?1", params![id, json(&reason)?])?;
         tx.execute("DELETE FROM draft_cleanup WHERE after_op=?1", [id])?;
         tx.execute("DELETE FROM compose_draft WHERE id=?1", [&d.id])?;
@@ -806,12 +879,15 @@ impl Store {
         tx.execute("UPDATE draft_remote SET state='sent' WHERE id=?1", [&d.id])?;
         Self::publish(&tx, true)?;
         tx.commit()?;
-        Ok(())
+        if let Some((a, old)) = old {
+            self.ingest_target(&a, vec![inbox_source::Change::RemoveEntry(old)])?;
+        }
+        Ok(kept)
     }
     /// A submission's copies on the account as this app last knew them (the drafts it continues:
     /// its own saved copy, a provider draft begun elsewhere) and the Message-IDs they carried:
     /// what is checked before it is sent (round 11).
-    pub fn submission_copies(&self, id: i64) -> Result<(Vec<String>, Vec<String>, Vec<inbox_source::SentLook>)> {
+    pub fn submission_copies(&self, id: i64) -> Result<Copies> {
         let entries: Vec<String> = self.db.prepare("SELECT entry FROM draft_cleanup WHERE after_op=?1")?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         let (draft, kept, anyway): (Option<String>, Option<String>, bool) = self.db.query_row("SELECT draft,copies,anyway FROM submission WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?.unwrap_or((None, None, false));
         let mut looks: Vec<CopyLook> = kept.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
@@ -819,19 +895,23 @@ impl Store {
             looks = copy_looks(&self.db, id)?;
         }
         let mids_of_looks: Vec<String> = looks.iter().filter_map(|l| l.3.clone()).collect();
-        // Round 12: resemblance only for copies with no Message-ID (every copy this engine saves
-        // has one), and never after the person chose to send anyway.
-        looks.retain(|l| l.3.as_deref().is_none_or(|m| m.trim().is_empty()) && !anyway);
+        // Round 12: never by resemblance after the person chose to send anyway. (A copy's Message-ID
+        // doesn't rule it out: many programs send a draft under a new one.)
+        looks.retain(|l| !anyway && !l.0.trim().is_empty() && !l.1.is_empty());
         let mut mids: Vec<String> = mids_of_looks;
-        if let Some(d) = draft.and_then(|v| parse::<Draft>(v).ok())
-            && let Some(m) = self.db.query_row("SELECT mid FROM draft_remote WHERE id=?1", [&d.id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten()
+        let mut other = false;
+        let draft = draft.and_then(|v| parse::<Draft>(v).ok());
+        let went = draft.as_ref().and_then(|d| d.went.clone());
+        if let Some(d) = draft
+            && let Some((mid, seen)) = self.db.query_row("SELECT mid,other IS NOT NULL FROM draft_remote WHERE id=?1", [&d.id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?))).optional()?
         {
-            mids.push(m);
+            mids.extend(mid);
+            other = seen;
         }
         mids.retain(|m| !m.trim().is_empty());
         mids.sort();
         mids.dedup();
-        Ok((entries, mids, looks.into_iter().map(|l| inbox_source::SentLook { subject: l.0, to: l.1, after_ms: l.2 }).collect()))
+        Ok(Copies { entries, mids, looks: looks.into_iter().map(|l| inbox_source::SentLook { subject: l.0, to: l.1, after_ms: l.2 }).collect(), anyway, other, went })
     }
     /// The thread a draft may name when saved or sent (round 11): its own only when the
     /// conversation holds a message that isn't a draft (a reply). A draft begun elsewhere as a
@@ -855,7 +935,8 @@ impl Store {
         let relayed = tx
             .prepare("SELECT 1 FROM relay_origin r JOIN submission s ON s.mid=r.mid AND s.a=r.a WHERE s.id=?1")?
             .exists([id])?;
-        if !relayed {
+        // Nor an invitation's answer, whose choices are offered again where it was given.
+        if !relayed && !d.is_invitation_answer() {
             tx.execute(
                 "INSERT OR IGNORE INTO compose_draft VALUES(?1,?2,?3,?4)",
                 params![d.id, d.account, d.revision, data],
@@ -865,6 +946,7 @@ impl Store {
             "UPDATE submission SET state='rejected',failure=?2 WHERE id=?1",
             params![id, json(reason)?],
         )?;
+        crate::identity::forget_answer(&tx, id)?;
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
@@ -962,6 +1044,7 @@ impl Store {
                 let on_server = self.db.query_row("SELECT EXISTS(SELECT 1 FROM draft_remote WHERE id=?1 AND state='saved' AND saved_rev=?2)", params![d.id, d.revision], |r| r.get::<_, bool>(0)).unwrap_or(false);
                 out.push(DraftRow {
                     on_server,
+                    went: d.went.is_some(),
                     account: d.account.clone(),
                     preview: crate::text::preview(d.authored_body(), 200),
                     id: d.id,
@@ -988,7 +1071,7 @@ impl Store {
                 .prepare("SELECT name,endpoint FROM recipients WHERE a=?1 AND entry=?2 ORDER BY role DESC,ordinal LIMIT 32")?
                 .query_map([&a, &id], |r| Ok(crate::text::best_name(&r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.as_deref())))?
                 .collect::<rusqlite::Result<_>>()?;
-            out.push(DraftRow { on_server: false, account: a, id, local: false, revision: 0, conversation: Some(conversation), to, subject, preview: crate::text::preview(&preview, 200), date });
+            out.push(DraftRow { on_server: false, went: false, account: a, id, local: false, revision: 0, conversation: Some(conversation), to, subject, preview: crate::text::preview(&preview, 200), date });
         }
         out.sort_by(|x, y| y.date.cmp(&x.date).then_with(|| x.id.cmp(&y.id)));
         out.truncate(limit);
@@ -1058,6 +1141,23 @@ impl Store {
     }
 }
 
+/// The words of a draft that was sent from elsewhere, kept as a draft of their own.
+pub(crate) fn put_kept(tx: &rusqlite::Transaction<'_>, d: &Draft) -> Result<()> {
+    tx.execute("INSERT INTO compose_draft VALUES(?1,?2,?3,?4)", params![d.id, d.account, d.revision, json(d)?])?;
+    Ok(())
+}
+/// A message's copies on the account, by which it is found out whether it was sent from elsewhere.
+pub struct Copies {
+    pub entries: Vec<String>,
+    pub mids: Vec<String>,
+    pub looks: Vec<inbox_source::SentLook>,
+    /// The person was asked, and wants it sent.
+    pub anyway: bool,
+    /// There is, or was, another version of the draft than the one saved from here.
+    pub other: bool,
+    /// The draft says that it may have gone from elsewhere (`Draft::went`).
+    pub went: Option<String>,
+}
 /// A copy's subject, To (lowercased), date and Message-ID (round 11).
 pub(crate) type CopyLook = (String, Vec<String>, i64, Option<String>);
 /// One message's look, from what the store has of it.
@@ -1281,6 +1381,92 @@ mod tests {
         }
         assert!(steps > 0, "its statements are not the ones counted");
         Ok((ids, steps))
+    }
+
+    /// A draft that went out from another device: its words are said to be in the sent message only if
+    /// every one of them is.
+    #[test]
+    fn words_went_only_if_the_sent_message_has_them_all() -> Result<()> {
+        let (_dir, mut st) = store("went-whole")?;
+        account(&st.db, "a")?;
+        message(&st.db, "a", "m1", 1, &["s"], true, Bcc::Read)?;
+        st.db.execute_batch("UPDATE compose_headers SET subject='Lease' WHERE entry='m1'; DELETE FROM recipients WHERE entry='m1'; DELETE FROM parts WHERE entry='m1';
+            INSERT INTO recipients(a,entry,role,ordinal,name,endpoint) VALUES('a','m1','to',0,'Kim','kim@example.com');
+            INSERT INTO parts(a,entry,id,mime,size,downloadable,readable) VALUES('a','m1','1','text/plain',7,1,'Signed, and more.');")?;
+        let mut d = inbox_mail::make_draft_at("a", &[], inbox_mail::Mode::New, None, 0).expect("a draft");
+        d.fields = Fields { to: vec!["Kim <kim@example.com>".into()], subject: "Lease".into(), body: "Signed, and more.".into(), ..Fields::default() };
+        st.save_new_draft(&d)?;
+        st.draft_save_begin(&d.id, "a", "copy@example.com", None)?;
+        assert!(st.went_whole(&d.id, &d)?.is_none(), "not sent yet");
+        st.draft_sent_elsewhere(&d.id, Some("m1"), None)?;
+        let went = |st: &Store, d: &Draft| st.went_whole(&d.id, d).map(|w| w.map(|(sent, files)| (sent, files.into_iter().map(|f| f.name).collect::<Vec<_>>())));
+        assert_eq!(went(&st, &d)?, Some(("m1".to_owned(), vec![])));
+        st.db.execute("INSERT INTO parts(a,entry,id,mime,filename,size,downloadable) VALUES('a','m1','2','application/pdf','lease.pdf',9,1)", [])?;
+        assert_eq!(went(&st, &d)?, Some(("m1".to_owned(), vec!["lease.pdf".to_owned()])), "and which files it has");
+        d.fields.body = "Signed, and more. And this, written later.".into();
+        assert!(st.went_whole(&d.id, &d)?.is_none());
+        // A reply carries what it quotes: that was sent too, and is no reason to doubt it.
+        st.db.execute("UPDATE parts SET readable='Yes.\n\nOn Monday, Kim wrote:\n> Is it signed?' WHERE entry='m1'", [])?;
+        let yes = |d: &mut Draft, body: &str| d.set_parts(Fields { to: vec!["Kim <kim@example.com>".into()], subject: "Lease".into(), body: body.into(), ..Fields::default() }, "On Monday, Kim wrote:\n> Is it signed?".into());
+        yes(&mut d, "Yes.");
+        assert_eq!(went(&st, &d)?.map(|w| w.0).as_deref(), Some("m1"));
+        yes(&mut d, "Yes. And no.");
+        assert!(st.went_whole(&d.id, &d)?.is_none());
+        Ok(())
+    }
+
+    /// Sent from elsewhere, and the message there was read and has all of it: no second draft, and whoever
+    /// still has those words is told that they went. Written on since it was compared, they stay.
+    #[test]
+    fn a_draft_that_went_whole_leaves_no_second_one() -> Result<()> {
+        for typed_since in [false, true] {
+            let (_dir, mut st) = store(if typed_since { "went-typed" } else { "went" })?;
+            account(&st.db, "a")?;
+            message(&st.db, "a", "m1", 1, &["s"], true, Bcc::Read)?;
+            let mut d = inbox_mail::make_draft_at("a", &[], inbox_mail::Mode::New, None, 0).expect("a draft");
+            d.set_parts(Fields { to: vec!["Kim <kim@example.com>".into()], subject: "Lease".into(), body: "Yes.".into(), ..Fields::default() }, "On Monday, Kim wrote:\n> Is it?".into());
+            st.save_new_draft(&d)?;
+            st.draft_save_begin(&d.id, "a", "copy@example.com", None)?;
+            let compared = d.revision;
+            if typed_since {
+                let mut f = d.fields.clone();
+                f.body = "Yes. And one more.".into();
+                st.save_draft(&d.id, d.revision, f, None)?;
+            }
+            // (Its text isn't here, as with every message just sent from elsewhere.)
+            let kept = st.draft_sent_elsewhere(&d.id, Some("m1"), Some(compared))?;
+            assert_eq!(kept.is_some(), typed_since);
+            assert_eq!(st.went_whole(&d.id, &d)?.is_some(), !typed_since, "as it was compared");
+            d.fields.body.push_str(" Not that.");
+            assert!(st.went_whole(&d.id, &d)?.is_none());
+        }
+        Ok(())
+    }
+
+    /// A scanner's mail is a file and no text: it's answered and forwarded as it is. One whose text isn't
+    /// here yet, or whose parts aren't known, still has to be fetched.
+    #[test]
+    fn a_mail_that_is_only_a_file_can_be_forwarded() -> Result<()> {
+        let (_dir, st) = store("only-file")?;
+        account(&st.db, "a")?;
+        let part = |entry: &str, id: &str, mime: &str, name: Option<&str>| {
+            st.db.execute("INSERT INTO parts(a,entry,id,mime,filename,size,downloadable) VALUES('a',?1,?2,?3,?4,9,1)", params![entry, id, mime, name])
+        };
+        for id in ["scan", "text", "named", "gmail", "none"] {
+            message(&st.db, "a", id, 1, &["i"], true, Bcc::Read)?;
+        }
+        part("scan", "1", "application/pdf", Some("scan.pdf"))?;
+        part("text", "1", "text/plain", None)?;
+        part("text", "2", "application/pdf", Some("scan.pdf"))?;
+        part("named", "1", "text/plain", Some("notes.txt"))?;
+        part("gmail", "1", "message/rfc822", None)?;
+        let text = |id: &str| st.origin("a", id).map(|o| o.map(|o| o.text));
+        assert_eq!(text("scan")?.as_deref(), Some(""));
+        assert_eq!(text("named")?.as_deref(), Some(""));
+        for id in ["text", "gmail", "none"] {
+            assert!(matches!(text(id), Err(Error::Invalid("hydrate original first"))), "{id}");
+        }
+        Ok(())
     }
 
     #[test]

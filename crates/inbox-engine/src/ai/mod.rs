@@ -2,8 +2,11 @@
 //! pre-extractor, anti-hallucination & security verifiers, offline heuristic classifier,
 //! single-pass batched triage prompts, and streaming AI chat backend.
 
+mod ask_action;
+pub mod asks;
 pub mod chat_engine;
 pub mod glance;
+mod owed;
 pub mod heuristic;
 pub mod kind_memory;
 pub mod preextract;
@@ -28,11 +31,14 @@ mod tests {
     struct TempEngineProfile(PathBuf);
     impl TempEngineProfile {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             Self(std::env::temp_dir().join(format!(
-                "aplos-ai-engine-{name}-{}-{stamp}",
+                "aplos-ai-engine-{name}-{}-{stamp}-{n}",
                 std::process::id()
             )))
         }
@@ -530,6 +536,34 @@ mod tests {
         let triage = page.triage.expect("triage present");
         assert_eq!(triage.row.section, Some(HomeSection::WaitingOn));
         assert_eq!(triage.row.decided_by, inbox_api::DecidedBy::User);
+
+        // The directory counts Needs you as the inbox's own list does, so the number beside Inbox
+        // is the same from any folder: with it empty, and with one conversation moved in.
+        for section in [HomeSection::Updates, HomeSection::NeedsYou] {
+            for id in ["c1", "c2"] {
+                let to = if id == "c1" { section } else { HomeSection::Updates };
+                let _ = ask(
+                    &mut engine,
+                    Command::TriageFeedback(TriageFeedback {
+                        thread_key: Key::new("demo1", id),
+                        bucket: Some(SidebarBucket::Home),
+                        section: Some(to),
+                        treatment: None,
+                        remember_sender: false,
+                    }),
+                );
+            }
+            let Answer::View(list) = ask(&mut engine, Command::View(inbox_api::ViewQuery::new(inbox_api::PresetId::Splits))) else {
+                panic!("expected View");
+            };
+            let Answer::Directory(dir) = ask(&mut engine, Command::Directory) else {
+                panic!("expected Directory");
+            };
+            let listed = &list.sections.iter().find(|s| s.id == "needs_you").expect("a Needs you section").count;
+            let told = &dir.needs_you.iter().find(|(id, _)| id == "@inboxes").expect("every inbox's count").1;
+            assert_eq!(told, listed);
+            assert_eq!(told.total, usize::from(section == HomeSection::NeedsYou));
+        }
     }
 
     #[test]
@@ -556,9 +590,28 @@ mod tests {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
                         let _ = sock.set_nonblocking(false);
+                        // All of the request first: closing with some of it unread drops the
+                        // connection, and the app rightly puts a failed request off for longer
+                        // than this test waits.
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut req = Vec::new();
                         let mut buf = [0u8; 8192];
-                        let n = sock.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        loop {
+                            let n = sock.read(&mut buf).unwrap_or(0);
+                            req.extend_from_slice(&buf[..n]);
+                            let head = req.windows(4).position(|w| w == b"\r\n\r\n");
+                            let whole = head.is_some_and(|end| {
+                                let length = String::from_utf8_lossy(&req[..end])
+                                    .lines()
+                                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                    .unwrap_or(0);
+                                req.len() >= end + 4 + length
+                            });
+                            if n == 0 || whole {
+                                break;
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&req);
                         let first = req.lines().next().unwrap_or("");
                         if first.contains("/api/tags") {
                             tag_hits_srv.fetch_add(1, Ordering::Relaxed);
@@ -1141,12 +1194,14 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].thread_key, item.thread_key);
 
-        // 5. Inline AI compose from rough notes across Concise/Warm/Direct tones (offline deterministic fallback).
+        // 5. Inline AI compose from rough notes across Concise/Warm/Direct tones: offline, on a
+        // real account, it says so and writes nothing (tests/stock_drafts.rs).
         for tone in [DraftTone::Concise, DraftTone::Warm, DraftTone::Direct] {
             let Answer::AiDraft(draft) = ask(
                 &mut engine,
                 Command::AiComposeFromNotes {
                     thread_key: Some(Key::new("acct_a", "c_recent")),
+                    account: None,
                     notes: "- confirm Dec 22 ship date\n- budget capped at $4,800".into(),
                     tone,
                     subject: None,
@@ -1155,9 +1210,7 @@ mod tests {
             ) else {
                 panic!("expected AiDraft");
             };
-            assert!(draft.problem.is_none());
-            assert!(draft.text.contains("Dec 22"));
-            assert!(draft.text.contains("$4,800"));
+            assert_eq!((draft.text.as_str(), draft.problem.as_deref()), ("", Some("offline")));
         }
     }
 }

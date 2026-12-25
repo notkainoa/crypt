@@ -242,9 +242,22 @@ impl Imap {
             let cmd = CommandBody::append(f.name.clone(), vec![Flag::Seen, Flag::Draft], None, raw.to_vec()).map_err(|_| Error::Protocol)?;
             st.wire.command(cmd).await?
         };
-        let (uv, uid) = reply.codes.iter().find_map(|c| if let Code::AppendUid { uid_validity, uid } = c { Some((uid_validity.get(), uid.get())) } else { None }).ok_or(Error::Uncertain)?;
-        let copy = self.copy_identity(&mut self.state.lock().await.wire,key,uv,uid).await?;
+        let copy = match reply.codes.iter().find_map(|c| if let Code::AppendUid { uid_validity, uid } = c { Some((uid_validity.get(), uid.get())) } else { None }) {
+            Some((uv, uid)) => self.copy_identity(&mut self.state.lock().await.wire,key,uv,uid).await?,
+            // Saved, its number not said: found by the marker it carries, or each save would leave
+            // another copy behind.
+            None => {
+                let marker = s::header_fields(raw).into_iter().find(|(n, _)| n.eq_ignore_ascii_case(inbox_mail::DRAFT_REVISION)).map(|(_, v)| v.trim().to_owned());
+                self.find_draft_copy("", Some(marker.as_deref().ok_or(Error::Uncertain)?)).await?.ok_or(Error::Uncertain)?
+            }
+        };
         if let Some(p) = previous.filter(|p| p.entry != copy.entry) {
+            // Sent (or deleted) elsewhere in this very moment: what was just saved isn't its next
+            // version. It goes, and the caller finds out what became of the draft.
+            if !self.draft_stands(&mut self.state.lock().await.wire, &p.entry).await? {
+                self.remove_draft(&copy.entry).await?;
+                return Err(Error::Gone);
+            }
             match self.remove_draft(&p.entry).await {
                 Ok(()) | Err(Error::Gone) => {}
                 Err(e) => return Err(e),
@@ -252,17 +265,21 @@ impl Imap {
         }
         Ok(copy)
     }
+    /// Whether a draft still stands in its folder: not sent, moved or deleted from elsewhere (some
+    /// programs only mark it deleted).
+    pub(super) async fn draft_stands(&self, wire: &mut wire::Wire, key: &str) -> Result<bool> {
+        match self.draft_address(wire, key).await {
+            Ok((folder, g, uid)) => Ok(wire.examine(&folder.name).await?.0 == g && !wire.search_uids(&format!("UID SEARCH UID {uid} UNDELETED")).await?.is_empty()),
+            Err(Error::Gone) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
     /// The copy last written: still in Drafts (Same), else in Sent by its Message-ID (Sent),
     /// else Gone. (Another client's edit replaces the message, so it reads as Gone here.)
     pub(super) async fn check_draft_copy(&self, copy: &s::DraftCopy, mid: &str) -> Result<s::DraftCheck> {
         let mut st = self.state.lock().await;
-        match self.draft_address(&mut st.wire,&copy.entry).await {
-            Ok((folder,g,uid)) if st.wire.examine(&folder.name).await?.0 == g
-                && !st.wire.search_uids(&format!("UID SEARCH UID {uid}")).await?.is_empty() => {
-                return Ok(s::DraftCheck::Same { entry: copy.entry.clone() });
-            }
-            Ok(_) | Err(Error::Gone) => {}
-            Err(e) => return Err(e),
+        if self.draft_stands(&mut st.wire, &copy.entry).await? {
+            return Ok(s::DraftCheck::Same { entry: copy.entry.clone() });
         }
         let id = mid.trim_matches(['<', '>']);
         if !id.is_empty() && !id.contains(['"', '\\', '\r', '\n'])
@@ -428,6 +445,10 @@ impl Imap {
                             UidElement::Range(a, b) => a.get().min(b.get())..=a.get().max(b.get()),
                         }).collect()
                     };
+                    // The source must be able to go before a copy is made.
+                    if !stays && !has("MOVE") && !permanent(&r, &Flag::Deleted) {
+                        return Err(Error::Unsupported);
+                    }
                     let reply = if stays {
                         st.wire.command(CommandBody::Copy { sequence_set: set.clone(), mailbox: mailbox()?, uid: true }).await?
                     } else if has("MOVE") {
@@ -475,6 +496,20 @@ impl Imap {
             }).collect(),
         })
     }
+    /// A message's folder, opened for changes, and its number there. Numbered anew between the look
+    /// and the opening, it is looked for again: it has an ID of its own, and is there as before. That
+    /// passed for "its number is gone", and a whole group of marks took its mail out of the app.
+    async fn gmail_open(&self, wire: &mut wire::Wire, id: u64) -> Result<(wire::Reply, u32)> {
+        for _ in 0..3 {
+            let (_, folder, g, uid) = self.gmail_address(wire, id, None).await?;
+            let reply = select(wire, folder).await?;
+            if generation(&reply)? == g {
+                return Ok((reply, uid));
+            }
+        }
+        // Still at it: the change goes again later.
+        Err(Error::Offline)
+    }
     // A stable message can change physical UIDs between the two halves (e.g. leaving
     // Trash). Resolve it afresh for each STORE. Add/remove only the journal's labels:
     // replacing the complete label list would overwrite concurrent work on other labels.
@@ -499,9 +534,7 @@ impl Imap {
             for add in [true, false] {
                 let labels = &patches[usize::from(add)];
                 if labels.is_empty() && (flag.is_none() || !add) { continue }
-                let (_,f,g,u) = self.gmail_address(&mut st.wire,id,None).await?;
-                let reply = select(&mut st.wire,f).await?;
-                if generation(&reply)? != g { return Err(Error::InvalidCheckpoint) }
+                let (reply, u) = self.gmail_open(&mut st.wire, id).await?;
                 if !writable(&reply) { return Err(Error::Unsupported) }
                 if let Some((ref flag, on)) = flag {
                     if !permanent(&reply,flag) { return Err(Error::Unsupported) }
@@ -586,11 +619,13 @@ impl Imap {
                 )
                 .map_err(|_| Error::Protocol)?;
                 if self.caps.iter().any(|s| s == "CONDSTORE") {
-                    let seq = st
-                        .wire
-                        .query(&format!("UID FETCH {uid} (UID MODSEQ)"))
-                        .await?
-                        .data
+                    // A folder may have none (NOMODSEQ), whatever the server says of itself: the
+                    // flag alone is set then, as on a server without CONDSTORE.
+                    let reply = match st.wire.query(&format!("UID FETCH {uid} (UID MODSEQ)")).await {
+                        Err(Error::Refused) => vec![],
+                        reply => reply?.data,
+                    };
+                    let seq = reply
                         .into_iter()
                         .find_map(|d| match d {
                             Data::Fetch { items, .. }
@@ -608,9 +643,8 @@ impl Imap {
                                 })
                             }
                             _ => None,
-                        })
-                        .ok_or(Error::Unsupported)?;
-                    if let CommandBody::Store { modifiers, .. } = &mut cmd {
+                        });
+                    if let (Some(seq), CommandBody::Store { modifiers, .. }) = (seq, &mut cmd) {
                         modifiers.push(StoreModifier::UnchangedSince(seq));
                     }
                 }

@@ -364,6 +364,9 @@ pub(super) struct Mesh {
     pub(super) held_at: u64,
     /// Servers whose jobs are here, by account.
     pub(super) origins: BTreeSet<(String, String)>,
+    /// Folders and labels that jobs handed here name and this server hasn't seen, by account: looked
+    /// for since.
+    pub(super) looked_for: BTreeMap<(String, String), Instant>,
     pub(super) opening: BTreeMap<(Key, String), follow::Opening>,
     /// Bodies the lead couldn't give: read from the provider.
     pub(super) direct: BTreeSet<(Key, String)>,
@@ -429,6 +432,7 @@ impl Default for Mesh {
             held: vec![],
             held_at: 0,
             origins: BTreeSet::new(),
+            looked_for: BTreeMap::new(),
             opening: BTreeMap::new(),
             direct: BTreeSet::new(),
             relays: BTreeMap::new(),
@@ -729,6 +733,8 @@ impl Worker {
             self.stop_idlers(None);
             if self.auto && self.path != NetworkPath::Offline {
                 for w in self.accounts.values_mut() {
+                    w.sends.clear();
+                    w.changes.clear();
                     if matches!(&w.state, SyncState::Retry { cause, .. } if cause.unavailable()) {
                         w.attempt = 0;
                         w.due = Instant::now();
@@ -1484,6 +1490,7 @@ impl Worker {
     pub(super) fn give_back(&mut self, a: &str) {
         crate::log::ok_or_note("store: return_jobs failed", self.store.return_jobs(a, None));
         self.mesh.origins.retain(|(x, _)| x != a);
+        self.mesh.looked_for.retain(|(x, _), _| x != a);
     }
     /// A job of a server not heard any more isn't begun: it goes back.
     fn return_stale(

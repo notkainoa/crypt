@@ -82,6 +82,11 @@ fn is_local_rsvp_done(key: &Key) -> bool {
     LOCAL_RSVP_DONE.with_borrow(|set| set.contains(&ks))
 }
 
+/// The answer pressed in this conversation didn't go, or was taken back: its choices are open.
+fn asks_again(mail: &Mail, key: &Key) -> bool {
+    mail.reader().page.as_ref().is_some_and(|p| p.key == *key && p.messages.iter().any(|m| mail.invitation_taken_back(&m.header.id)))
+}
+
 fn is_rsvp_kind(kind: ActionKind) -> bool {
     matches!(
         kind,
@@ -90,9 +95,9 @@ fn is_rsvp_kind(kind: ActionKind) -> bool {
 }
 
 /// Whether clicking `a` should immediately hide it locally to guard against double-clicks before
-/// `Notice::Triage` lands. Actions that open a confirmation popover (`PayInvoice` or
-/// `ConfirmPopover`) or a dismissible UI sheet (`Snooze`, `ViewAttachment`) stay visible if
-/// cancelled; their execution is marked once confirmed in `app/triage_actions.rs`.
+/// `Notice::Triage` lands. What opens a page, asks first or opens a sheet that can be put away stays
+/// until that has happened: a question opens at its button, and a no leaves the button there. Those are
+/// marked in `app/triage_actions.rs` once done.
 fn should_mark_local_done(a: &SuggestedAction) -> bool {
     if a.confirm == ConfirmationPolicy::ConfirmPopover || a.kind == ActionKind::PayInvoice {
         return false;
@@ -100,7 +105,6 @@ fn should_mark_local_done(a: &SuggestedAction) -> bool {
     matches!(
         a.kind,
         ActionKind::CopyCode
-            | ActionKind::Unsubscribe
             | ActionKind::Archive
             | ActionKind::RsvpAccept
             | ActionKind::RsvpDecline
@@ -108,10 +112,6 @@ fn should_mark_local_done(a: &SuggestedAction) -> bool {
             | ActionKind::AllowSender
             | ActionKind::BlockSender
             | ActionKind::MoveBucket
-            | ActionKind::OpenLink
-            | ActionKind::TrackPackage
-            | ActionKind::ReviewDoc
-            | ActionKind::AddToCalendar
     )
 }
 
@@ -121,6 +121,34 @@ pub struct RailItem {
     pub action: SuggestedAction,
     /// When `Some(idx)`, this item mirrors `mail.chips()[idx]` and dispatches `Event::Chip(idx)`.
     pub legacy_chip_idx: Option<usize>,
+}
+
+/// Whether an action is a push for an answer ("Follow up", "Send polite nudge"). None is offered: the
+/// engine can't tell a question left open from a letter of condolence or a thank-you, to which nobody
+/// owes anything. Its records keep them, and so do those made before.
+fn nudges(a: &SuggestedAction) -> bool {
+    a.kind == ActionKind::FollowUp || a.label.trim().replace('-', " ").eq_ignore_ascii_case("follow up")
+}
+
+/// Whether an action is offered: it isn't a push for an answer, and pressing it can do something (one
+/// that opens a page needs an address it may open, a package without one its number to copy). One rule
+/// for a row and the open mail, so no button is ever shown that does nothing.
+pub fn leads_somewhere(a: &SuggestedAction) -> bool {
+    if nudges(a) {
+        return false;
+    }
+    let address = || a.url.as_deref().is_some_and(is_safe_https_url);
+    let said = |words: &Option<String>| words.as_deref().is_some_and(|w| !w.trim().is_empty());
+    match a.kind {
+        ActionKind::OpenLink | ActionKind::PayInvoice | ActionKind::ReviewDoc => address(),
+        ActionKind::TrackPackage => address() || said(&a.code),
+        // The event's page, or its words to copy.
+        ActionKind::AddToCalendar => address() || said(&a.detail),
+        ActionKind::CopyCode => said(&a.code),
+        ActionKind::MoveBucket => a.target_bucket.is_some() || a.target_section.is_some(),
+        ActionKind::Unknown => false,
+        _ => true,
+    }
 }
 
 /// Validates that `url` is a safe `https://` web target (no credentials, no IP literal, no
@@ -247,6 +275,7 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
         }
     }
 
+    let answered = is_answered(mail, key);
     let mine = |addr: &str| mail.is_mine(addr) || mail.own_account(addr).is_some();
     let invite_answered_or_pending = page.is_some_and(|p| {
         p.messages.iter().any(|m| {
@@ -270,12 +299,14 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
         && let Some(triage) = page.and_then(|p| p.triage.as_ref())
         && !triage.prompt_injection_suspected
     {
-        let rsvp_suppressed = is_local_rsvp_done(key)
+        let open = asks_again(mail, key);
+        let rsvp_suppressed = (is_local_rsvp_done(key) && !open)
             || invite_answered_or_pending
+            || page.is_some_and(|p| mail.invitation_wants_answer(p) == Some(false))
             || triage.reader_actions.iter().any(|a| {
                 is_rsvp_kind(a.kind)
                     && (a.executed
-                        || is_local_done(key, &a.id)
+                        || (is_local_done(key, &a.id) && !open)
                         || mail.ai.in_flight_ai_actions.contains(&(key.clone(), a.id.clone())))
             });
         let reader_actions = filter_reader_actions_with_hero(
@@ -288,8 +319,18 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
             rsvp_suppressed,
             unsub_suppressed,
         );
-        for a in reader_actions {
-            if !is_local_done(key, &a.id)
+        for mut a in reader_actions {
+            // With no AI to draft it, or nothing to answer but the person's own words, it's a reply
+            // (triage_actions.rs opens one, empty).
+            if a.kind == ActionKind::AiDraftReply && a.label == "Draft reply" && (answered || !mail.writes_with_ai()) {
+                // The bar's own Reply does the same, and stands first.
+                if replies_here(mail, key) {
+                    continue;
+                }
+                a.label = "Reply".to_owned();
+                a.detail = None;
+            }
+            if (!is_local_done(key, &a.id) || (open && is_rsvp_kind(a.kind)))
                 && !mail.ai.in_flight_ai_actions.contains(&(key.clone(), a.id.clone()))
             {
                 out.push(RailItem {
@@ -299,7 +340,7 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
             }
         }
 
-        if can_reply {
+        if can_reply && !answered {
             let mut q_count = 0usize;
             for a in triage.quick_replies.iter().filter(|a| a.live()) {
                 if q_count >= MAX_QUICK_REPLIES {
@@ -323,7 +364,7 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
     let has_triage_replies = out
         .iter()
         .any(|item| item.action.kind == ActionKind::QuickReply);
-    if can_reply && !has_triage_replies {
+    if can_reply && !answered && !has_triage_replies {
         for (n, reply) in mail.chips().iter().enumerate().take(MAX_QUICK_REPLIES) {
             let mut action = SuggestedAction::new(
                 format!("chip-{n}"),
@@ -340,6 +381,25 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
     }
 
     out
+}
+
+/// Whether the bar under an open mail has its own Reply, first and always in the same place: wherever
+/// the account can reply and the newest message from someone else has an address somebody reads.
+pub fn replies_here(mail: &Mail, key: &Key) -> bool {
+    let Some(page) = mail.reader().page.as_ref().filter(|p| p.key == *key) else { return false };
+    let read = |m: &inbox_api::ReaderMessage| match (m.headers.reply_to.first(), m.header.from.address.as_deref()) {
+        (Some(to), _) => !crate::mail::machine::unread_address(crate::compose::address_of(to)),
+        (None, Some(from)) => !crate::mail::machine::unread_address(from),
+        (None, None) => false,
+    };
+    // A conversation of the person's own messages alone: a reply goes to whoever they went to.
+    mail.directory().rights(&key.account).reply && page.messages.iter().rev().find(|m| !m.from_me).or(page.messages.last()).is_some_and(read)
+}
+
+/// Whether the last word in a conversation is the person's own, sent or on its way (or waiting for
+/// its time): what was offered as an answer to the message before it would answer themselves.
+pub fn is_answered(mail: &Mail, key: &Key) -> bool {
+    mail.sending_in(key).is_some() || mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| p.messages.last()).is_some_and(|m| m.from_me)
 }
 
 /// Pure filter/deduplication helper for `reader_actions` (`<= 4`).
@@ -393,7 +453,7 @@ pub fn filter_reader_actions_with_hero(
         if out.len() >= MAX_READER_ACTIONS {
             break;
         }
-        if !a.live() || a.confirm == ConfirmationPolicy::Blocked {
+        if !a.live() || a.confirm == ConfirmationPolicy::Blocked || !leads_somewhere(a) {
             continue;
         }
         if suppress_rsvp && is_rsvp_kind(a.kind) {
@@ -407,17 +467,7 @@ pub fn filter_reader_actions_with_hero(
             ActionKind::Archive | ActionKind::ReplyAll => continue,
             ActionKind::Snooze if a.detail.is_none() => continue,
             ActionKind::QuickReply => continue,
-            ActionKind::OpenLink | ActionKind::PayInvoice | ActionKind::ReviewDoc => {
-                if a.url.as_deref().is_none_or(|u| !is_safe_https_url(u)) {
-                    continue;
-                }
-            }
             ActionKind::TrackPackage => {
-                let has_safe_url = a.url.as_deref().is_some_and(is_safe_https_url);
-                let has_code = a.code.as_deref().is_some_and(|c| !c.trim().is_empty());
-                if !has_safe_url && !has_code {
-                    continue;
-                }
                 let active_links = if in_summary { hero_links } else { glance_links };
                 if a.url
                     .as_deref()
@@ -445,7 +495,7 @@ pub fn filter_reader_actions_with_hero(
 fn action_icon(kind: ActionKind) -> Option<&'static rune::Icon> {
     Some(match kind {
         ActionKind::TrackPackage => &glance::PACKAGE,
-        ActionKind::PayInvoice => &glance::RECEIPT,
+        ActionKind::PayInvoice => &icons::CREDIT_CARD,
         ActionKind::CopyCode => &glance::COPY,
         ActionKind::AddToCalendar
         | ActionKind::RsvpAccept
@@ -539,13 +589,14 @@ fn dispatch_rail_item<S: Host>(s: &mut S, key: &Key, item: &RailItem, tx: &mut T
     }
     let a = &item.action;
     // Optimistic double-click guard keyed by `(key_str, action_id)` + engine in-flight set.
-    if is_local_done(key, &a.id)
+    let open = is_rsvp_kind(a.kind) && asks_again(s.mail(), key);
+    if (is_local_done(key, &a.id) && !open)
         || s.mail().ai.in_flight_ai_actions.contains(&(key.clone(), a.id.clone()))
     {
         return;
     }
     if is_rsvp_kind(a.kind) {
-        if is_local_rsvp_done(key) {
+        if is_local_rsvp_done(key) && !open {
             return;
         }
         mark_local_rsvp_done(key);
@@ -592,6 +643,14 @@ pub fn visible_items(mail: &Mail) -> Option<(Key, Vec<RailItem>)> {
         return None;
     }
     Some((key, items))
+}
+
+/// The element that offers `action` in the open mail, where a question about it opens: its own
+/// button, or the one that holds the rest.
+pub fn element_key(mail: &Mail, key: &Key, action: &str) -> Option<String> {
+    let (shown, items) = visible_items(mail)?;
+    let at = items.iter().position(|i| i.action.id == action).filter(|_| shown == *key)?;
+    Some(if at < MAX_INLINE_PILLS { format!("reply-chip-{at}") } else { MORE_BUTTON_KEY.to_owned() })
 }
 
 /// Triggers the `idx`-th (`0..KEYS.len()`) visible bottom AI suggestion or quick-reply pill using
@@ -1133,7 +1192,7 @@ mod tests {
             boxes: Vec::new(),
             unified: Vec::new(),
             inbox: inbox_api::Count { total: 1, unread: 1 },
-            provider_inbox: None,
+            provider_inbox: None, needs_you: vec![],
             provider_starred: None,
             starred: inbox_api::Count::default(),
         };
@@ -1168,6 +1227,7 @@ mod tests {
             mailboxes: vec!["inbox".into()],
             fresh: true,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,
@@ -1272,6 +1332,76 @@ mod tests {
             1.0,
         );
         mail
+    }
+
+    /// Pressed on a row the moment its mail opens, before the invitation's file has been read.
+    #[test]
+    fn an_answer_goes_before_the_invitation_is_read_and_says_so_when_it_didnt() {
+        use crate::mail::{Req, invite::Partstat};
+        let key = Key::new("acct", "invite-1");
+        let mut mail = make_test_mail(&key, inbox_api::ThreadTriage::default());
+        let mut page = mail.reader().page.clone().expect("an open mail");
+        let file = serde_json::json!({ "id": "2", "name": "invite.ics", "size": 900, "mime": "text/calendar", "downloadable": true, "inline": false, "cached": false, "detected": null, "size_estimated": false, "too_large": false, "calendar": null, "message": null });
+        page.revision += 1;
+        page.messages[0].header.attachments = vec![serde_json::from_value(file).expect("a file")];
+        let _ = mail.answer(Req::Reader { key: key.clone(), after: None }, Ok(inbox_api::Answer::Reader(page)), 2.0);
+        let answers = |mail: &mut Mail| mail.pump().into_iter().filter(|r| matches!(r, Req::RespondInvitation { .. })).collect::<Vec<_>>();
+        let _ = mail.step(Event::AnswerInvitationAt(Partstat::Accepted), 3.0);
+        let _ = mail.step(Event::AnswerInvitationAt(Partstat::Accepted), 3.1);
+        let mut sent = answers(&mut mail);
+        assert_eq!(sent.len(), 1, "one answer, at once");
+        let Some(Req::RespondInvitation { message, uid, .. }) = sent.first() else { panic!("an answer") };
+        assert_eq!((message.as_str(), uid.as_str()), ("msg-1", ""));
+        assert_eq!(mail.invitation_answer("msg-1"), Some(&Partstat::Accepted));
+        // The connection was gone: it's said, nothing promises it goes later, and it can be answered again.
+        let _ = mail.answer(sent.remove(0), Err(inbox_api::Fault::Offline), 4.0);
+        assert_eq!(mail.invitation_answer("msg-1"), None);
+        assert!(!mail.ai.is_action_in_flight(&key, crate::mail::ai_state::INVITE_ANSWER));
+        let _ = mail.step(Event::AnswerInvitationAt(Partstat::Accepted), 5.0);
+        assert_eq!(answers(&mut mail).len(), 1);
+    }
+
+    /// Without AI's summary the mail's own card shows the code: it knows no less of when it stops.
+    #[test]
+    fn a_code_isnt_over_while_what_its_mail_says_isnt_read() {
+        const MIN: i64 = 60_000;
+        let key = Key::new("acct", "code-1");
+        let mail = make_test_mail(&key, inbox_api::ThreadTriage::default());
+        let over = |text: Option<&str>, clipped: bool, age: i64| {
+            let mut m = mail.reader().page.as_ref().expect("an open mail").messages[0].clone();
+            (m.header.text, m.header.clipped, m.header.date) = (text.map(str::to_owned), clipped, 1_700_000_000_000 - age);
+            crate::parts::glance::code_over(&mail, &key, &m)
+        };
+        // Its words are only in its design, or only their start is here: "Valid for 24 hours" can be in the rest.
+        assert!(!over(None, false, 16 * MIN) && !over(Some("Your code is 482913."), true, 16 * MIN));
+        // All of it is here: the time it says, else an hour, as in the summary.
+        assert!(!over(Some("Your code is 482913. Valid for 24 hours."), false, 5 * 60 * MIN));
+        assert!(!over(Some("Your code is 482913."), false, 30 * MIN) && over(Some("Your code is 482913."), false, 61 * MIN));
+        assert!(over(Some("Your code is 482913. It expires in 10 minutes."), false, 11 * MIN));
+    }
+
+    /// The opened mail says "This event is over." and has no buttons; the command menu and the answer
+    /// itself go by the same.
+    #[test]
+    fn an_event_that_is_over_is_answered_from_nowhere() {
+        use crate::mail::{Req, invite::Partstat};
+        let key = Key::new("acct", "invite-2");
+        let offered = |end_ms: i64| {
+            let mut mail = make_test_mail(&key, inbox_api::ThreadTriage::default());
+            let when = |ms: i64| serde_json::json!({ "utc_ms": ms, "zone": "UTC", "wall": "2023-11-14T20:00", "floating": false, "date_only": false });
+            let facts = serde_json::json!({ "local_start": null, "local_end": null, "answer": null, "invitation": {
+                "method": "Request", "uid": "kick@x", "sequence": 0, "kind": "New", "summary": "Kick-off", "location": "", "description": "", "start": when(end_ms - 3_600_000), "end": when(end_ms), "all_day": false,
+                "organizer": { "name": "Ben", "address": "ben@example.com" }, "attendees": [{ "name": "Me", "address": "me@example.com", "role": "REQ-PARTICIPANT", "partstat": "NeedsAction", "rsvp": true }],
+                "recurrence": null, "recurrence_id": null, "status": null, "url": null, "vtimezones": [] } });
+            let facts: inbox_api::InvitationFacts = serde_json::from_value(facts).expect("an invitation");
+            let _ = mail.answer(Req::Invitation { key: key.clone(), message: "msg-1".into() }, Ok(inbox_api::Answer::Invitations(vec![facts])), 2.0);
+            let target = mail.invitation_target().is_some();
+            let _ = mail.step(Event::AnswerInvitationAt(Partstat::Accepted), 3.0);
+            (target, mail.pump().iter().any(|r| matches!(r, Req::RespondInvitation { .. })))
+        };
+        let now = 1_700_000_000_000;
+        assert_eq!(offered(now + 3_600_000), (true, true));
+        assert_eq!(offered(now - 3_600_000), (false, false));
     }
 
     #[test]
@@ -1522,6 +1652,54 @@ mod tests {
     }
 
     #[test]
+    fn a_button_with_nothing_behind_it_is_not_offered() {
+        let bare = |kind| SuggestedAction::new("a", kind, ActionSlot::ReaderAction, "Go on");
+        for kind in [ActionKind::OpenLink, ActionKind::PayInvoice, ActionKind::ReviewDoc, ActionKind::TrackPackage, ActionKind::AddToCalendar, ActionKind::CopyCode, ActionKind::MoveBucket, ActionKind::Unknown] {
+            assert!(!leads_somewhere(&bare(kind)), "{kind:?}");
+        }
+        let mut event = bare(ActionKind::AddToCalendar);
+        event.detail = Some("Saturday, 4 PM, 12 Mill Road".into());
+        assert!(leads_somewhere(&event));
+        // Known only once the whole text is here: it's there from then on, by itself.
+        let key = Key::new("acct-late", "thread-late");
+        let mut triage = inbox_api::ThreadTriage::default();
+        triage.reader_actions = vec![bare(ActionKind::CopyCode)];
+        let offered = |mail: &Mail| visible_items(mail).is_some_and(|(_, items)| items.iter().any(|i| i.action.kind == ActionKind::CopyCode));
+        assert!(!offered(&make_test_mail(&key, triage.clone())));
+        triage.reader_actions[0].code = Some("705218".into());
+        assert!(offered(&make_test_mail(&key, triage)));
+        assert!(leads_somewhere(&bare(ActionKind::RsvpAccept)));
+    }
+
+    #[test]
+    fn nothing_canned_is_offered_after_the_persons_own_answer() {
+        let key = Key::new("acct-own", "thread-own-1");
+        let mut triage = inbox_api::ThreadTriage::default();
+        let mut open = SuggestedAction::new("act-open", ActionKind::OpenLink, ActionSlot::ReaderAction, "Open doc");
+        open.url = Some("https://docs.example.com/spec".into());
+        triage.reader_actions = vec![SuggestedAction::new("act-draft", ActionKind::AiDraftReply, ActionSlot::ReaderAction, "Draft reply"), open];
+        let mut quick = SuggestedAction::new("qr", ActionKind::QuickReply, ActionSlot::QuickReply, "Sounds good");
+        quick.draft_body = Some("Sounds good, works for me!".into());
+        triage.quick_replies = vec![quick];
+        let labels = |mail: &Mail| visible_items(mail).map(|(_, items)| items.into_iter().map(|i| i.action.label).collect::<Vec<_>>()).unwrap_or_default();
+
+        let mut mail = make_test_mail(&key, triage);
+        assert!(labels(&mail).contains(&"Sounds good".to_owned()));
+        // The model's own replies, written with AI on, are held to the same.
+        assert_eq!(mail.chips_to_ask(), Some(key.clone()));
+        mail.chips_asked(Some(7));
+        mail.chips_answer(7, "msg-1", vec!["Works for me!".into()]);
+        // Its answer is on its way, whatever still holds it: what's left is about the mail itself.
+        for state in [crate::mail::SendingState::Holding, crate::mail::SendingState::Waiting, crate::mail::SendingState::Scheduled] {
+            mail.set_sending(vec![crate::mail::Sending { id: 1, thread: Some(key.clone()), to: "Ana".into(), subject: "Re: Saturday?".into(), state, waiting: None, at_ms: None }]);
+            assert_eq!(labels(&mail), ["Open doc"], "{state:?}: the bar's own Reply is there");
+        }
+        // Undone, they're back.
+        mail.set_sending(Vec::new());
+        assert!(labels(&mail).contains(&"Sounds good".to_owned()));
+    }
+
+    #[test]
     fn trigger_shortcut_dispatches_legacy_chips_and_guards_local_done_and_open_reply() {
         let key = Key::new("acct-legacy-shortcuts", "thread-legacy-1");
         let mut triage = inbox_api::ThreadTriage::default();
@@ -1544,13 +1722,15 @@ mod tests {
         let mut host = ChipTestHost { mail, sent: Vec::new() };
         let mut tx = rune::Tx::default();
 
-        // Triggering pill 0 (`OpenLink`) dispatches `RunAiAction` and marks it locally done.
+        // Triggering pill 0 (`OpenLink`) dispatches `RunAiAction`; it stays until its page is open.
         assert!(trigger_shortcut(&mut host, 0, &mut tx));
         assert_eq!(
             host.sent,
             vec![Event::RunAiAction { key: key.clone(), action: open_link }]
         );
         host.sent.clear();
+        assert_eq!(visible_items(&host.mail).map(|(_, items)| items.len()), Some(3));
+        host.mail.ai.mark_action_in_flight(key.clone(), "act-open".to_owned());
 
         // Now legacy chips shift into slots 0 and 1, and slot 2 is empty.
         assert!(trigger_shortcut(&mut host, 0, &mut tx));

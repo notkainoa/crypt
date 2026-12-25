@@ -29,8 +29,6 @@ pub const ROWS_KEY: &str = "files-rows";
 const TILE_MIN: f32 = 176.0;
 const GAP: f32 = 8.0;
 const PAD: f32 = 8.0;
-/// What the right column's rows' fills reach past its text (as aside.rs).
-const REACH: f32 = 10.0;
 
 /// One of the grid's virtual rows: a month's heading, or a row of tiles (indexes into the
 /// place's files).
@@ -151,7 +149,7 @@ pub fn layer(s: &App, k: &Kit) -> El {
     let (cols, tile_w) = measure();
     COLUMNS.with(|c| c.set(cols));
     // Month headings for thousands of files are worth building once, not every frame.
-    let made = (mail.browse_rev(), cols, mail.clock().now_ms / 86_400_000);
+    let made = (mail.browse_rev(), cols, mail.clock().today());
     let kept = MODEL.with_borrow(|m| m.clone()).filter(|_| BUILT.with(Cell::get) == Some(made));
     let model = kept.unwrap_or_else(|| {
         let m = Rc::new(Model::build(mail, place, cols));
@@ -247,7 +245,8 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
         _ => None,
     };
     let mime = ready.as_ref().and_then(|(_, d, _)| d.clone()).or(hit.detected.clone()).unwrap_or_else(|| hit.mime.clone());
-    let (word, glyph) = kind(&mime, &hit.name);
+    let detected = ready.as_ref().and_then(|(_, d, _)| d.as_deref()).or(hit.detected.as_deref());
+    let (word, glyph) = crate::parts::thread::program_kind(&hit.mime, &hit.name, detected).unwrap_or_else(|| kind(&mime, &hit.name));
     let size = if hit.size == 0 { file_size(0) } else if hit.size_estimated && ready.is_none() { format!("about {}", file_size(hit.size)) } else { file_size(hit.size) };
     let from = who(hit);
     let subject = crate::words::subject(&hit.subject);
@@ -265,7 +264,17 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
             (words, false)
         }
         Some(files::State::Failed { why, .. }) => (why.sentence().to_owned(), *why != files::Why::Offline),
-        _ => (format!("{from} · {} · {size}", mail.clock().list_date(hit.date_ms)), false),
+        _ => (String::new(), false),
+    };
+    // Who, then when and how big: a long name gives way, the date and the size never do.
+    let under = if meta.is_empty() {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .child(text(from.clone()).font(ty::META).color(i.faint).truncate().shrink().min_w(0.0))
+            .child(text(format!(" · {} · {size}", mail.clock().list_date(hit.date_ms))).font(ty::META).color(i.faint).max_lines(1))
+    } else {
+        row().w_full().min_w(0.0).child(text(meta).font(ty::META).color(if danger { k.c.danger.fg } else { i.faint }).truncate().w_full())
     };
     // The picture's box: the tile's inner width, three quarters as tall.
     let bw = (w - 2.0 * PAD).max(0.0);
@@ -284,7 +293,7 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
         .w_full()
         .pt(8.0)
         .child(text(name.clone()).font(ty::UI).color(i.text).truncate().w_full())
-        .child(text(meta).font(ty::META).color(if danger { k.c.danger.fg } else { i.faint }).truncate().w_full())
+        .child(under)
         .a11y_hidden();
     let label = format!("{name}, {word}, {size}, from {from}, {}, in {subject}", mail.clock().full_date(hit.date_ms));
     let rect = format!("{}/{}", hit.message, hit.part);
@@ -379,36 +388,6 @@ pub fn title(k: &Kit, mail: &Mail) -> El {
         .shrink()
         .child(text(name.clone()).key("files-title").font(ty::TAB_ON).color(i.text).truncate().shrink().role("heading").label(name))
         .children(count)
-}
-
-/// The right column's line for the person's files ("Files" and how many), under their address;
-/// None until counted, or when they've sent none.
-pub fn aside_line(k: &Kit, mail: &Mail) -> Option<El> {
-    let (n, capped) = mail.browse_count().filter(|(n, _)| *n > 0)?;
-    let (name, address) = mail.person()?;
-    let address = address?;
-    let i = theme::ink(k.dark);
-    let words = count_words(n, capped);
-    let line = row()
-        .key("person-files")
-        .role("button")
-        .label(format!("Files from {name}, {words}"))
-        .w_full()
-        .h(32.0)
-        .px(REACH)
-        .gap(12.0)
-        .center_y()
-        .radius(8.0)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, i.accent)
-        .hover(i.hover)
-        .press(i.pressed)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(text("Files").font(ty::UI).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-        .child(text(words).font(ty::META).color(i.faint).a11y_hidden())
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::Files(Act::FromPerson { name: name.clone(), address: address.clone() }), tx));
-    Some(col().key("person-files-line").w_full().px(f::SIDE_PAD - REACH).pt(14.0).child(line))
 }
 
 thread_local! {

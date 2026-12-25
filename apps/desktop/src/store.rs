@@ -82,6 +82,9 @@ pub struct Frame {
     /// The first minutes' coach was finished or skipped: it doesn't show again.
     #[serde(default)]
     pub coached: bool,
+    /// The last change of the sorting rules the person has read of (`SortedAgain::at_ms`).
+    #[serde(default)]
+    pub sorted_again_read: i64,
 }
 
 impl Default for Frame {
@@ -99,6 +102,7 @@ impl Default for Frame {
             microsoft: Vec::new(),
             agent_unsubscribe: false,
             coached: false,
+            sorted_again_read: 0,
         }
     }
 }
@@ -113,6 +117,14 @@ fn settings(kept: Option<serde_json::Value>) -> Settings {
         settings.adopt_themes();
     }
     settings
+}
+
+/// Quiet hours as kept, for the service, which has no window's settings: read again at each look,
+/// so a change made in Settings counts from the next one. None where the file has no settings or
+/// can't be read, which isn't the same as quiet hours being off.
+#[cfg(target_os = "macos")]
+pub(crate) fn quiet_hours(prefs: &Prefs) -> Option<inbox_core::QuietHours> {
+    prefs.get::<serde_json::Value>(KEY).map(|kept| settings(Some(kept)).quiet_hours)
 }
 
 enum Write {

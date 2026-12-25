@@ -34,8 +34,10 @@ const UNIFIED_MAX_SHARE: f32 = 0.45;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrailingSidebarLayout {
     /// True whenever the trailing Ask sidebar is open/visible (always docked beside the mail
-    /// tray, never rendered as a floating drawer/overlay); false only when closed.
+    /// tray, or in its place where there isn't room for both); false only when closed.
     pub docked: bool,
+    /// No room for both: Ask has the whole width, and the mail keeps its own under it.
+    pub covers: bool,
     /// Width reserved for the docked trailing sidebar panel itself (0 when closed).
     pub sidebar_w: f32,
     /// Remaining width available to the mail tray (Split view auto-folds to Zen when `< SPLIT_FROM`).
@@ -45,24 +47,26 @@ pub struct TrailingSidebarLayout {
 /// Computes always-docked side-by-side geometry for the trailing `unified-ai-sidebar`.
 ///
 /// Wide windows preserve at least `MIN_MAIL_TRAY` (560pt) for the mail pane while clamping Ask in
-/// `UNIFIED_MIN_W..=UNIFIED_MAX_W` (`320..=520pt`). Narrow windows (`< ~1018pt` available width,
-/// down to `MIN_SIZE = 520×520pt` where progressive narrow-window auto-tuck hides the docked left
-/// sidebar below `LEFT_SIDEBAR_MIN_W = 700pt` and below `BOTH_SIDEBARS_MIN_W = 980pt` when Ask is
-/// open) smoothly clamp Ask to at most `floor(avail_w * 0.45)` so both panes stay strictly
-/// positive, balanced, and non-overlapping with `mail_w >= 55%` of `avail_w`.
+/// `UNIFIED_MIN_W..=UNIFIED_MAX_W` (`320..=520pt`). Narrower windows (`< ~1018pt` available width)
+/// clamp Ask to at most `floor(avail_w * 0.45)`, so the mail keeps 55%. Where that is less than
+/// `UNIFIED_MIN_W` (under 712pt), Ask covers the mail instead.
 pub fn trailing_sidebar_layout(avail_w: f32, open: bool, requested_w: f32) -> TrailingSidebarLayout {
     let avail = avail_w.max(0.0);
     if !open || avail <= 0.0 {
-        return TrailingSidebarLayout { docked: false, sidebar_w: 0.0, mail_w: avail };
+        return TrailingSidebarLayout { docked: false, covers: false, sidebar_w: 0.0, mail_w: avail };
     }
     let max_w = (avail - MIN_MAIL_TRAY)
         .max((avail * UNIFIED_MAX_SHARE).floor())
         .min(UNIFIED_MAX_W)
         .max(0.0);
-    let min_w = UNIFIED_MIN_W.min(max_w);
-    let sidebar_w = requested_w.clamp(min_w, max_w).round().min(avail);
+    // Side by side in less than this, a line of Ask held three words and the mail's rows lost their
+    // subjects: Ask takes the place of the mail until it closes.
+    if max_w < UNIFIED_MIN_W {
+        return TrailingSidebarLayout { docked: true, covers: true, sidebar_w: avail, mail_w: avail };
+    }
+    let sidebar_w = requested_w.clamp(UNIFIED_MIN_W, max_w).round().min(avail);
     let mail_w = (avail - sidebar_w).max(0.0);
-    TrailingSidebarLayout { docked: true, sidebar_w, mail_w }
+    TrailingSidebarLayout { docked: true, covers: false, sidebar_w, mail_w }
 }
 
 /// Mounts the trailing `unified-ai-sidebar` flush to the top of the window as a docked sibling
@@ -86,6 +90,7 @@ pub fn mount_trailing_sidebar(
     // Flush to window top/right/bottom (`pt(0)` = zero dead top gap above Ask sidebar).
     // Clips to `docked_w` while holding the full-width `panel` so text never squishes during
     // the slide-over open/close glide.
+    let covers = layout.covers && docked_panel.is_some();
     let mut slot = col()
         .key("unified-ai-slot")
         .w(docked_w)
@@ -96,14 +101,22 @@ pub fn mount_trailing_sidebar(
     if docked_panel.is_some() && t < 1.0 {
         slot = slot.clip_rounded(0.0);
     }
-    let slot = slot.children(docked_panel);
+    let mut slot = slot.children(docked_panel);
+    let mut beside = col().key("beside-unified").grow(1.0).min_w(0.0).h_full().transition(rune::Transition::none()).child(body);
+    if covers {
+        slot = slot.pin(None, Some(0.0), Some(0.0), Some(0.0)).paint_order(4);
+        // Out of sight, so out of the keys' and a screen reader's reach too.
+        if t >= 1.0 {
+            beside = beside.inert().a11y_hidden();
+        }
+    }
     rune::row()
         .key("with-unified-sidebar")
         .w_full()
         .h_full()
         .min_w(0.0)
         .transition(rune::Transition::none())
-        .child(col().key("beside-unified").grow(1.0).min_w(0.0).h_full().transition(rune::Transition::none()).child(body))
+        .child(beside)
         .child(slot)
 }
 
@@ -158,7 +171,13 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mail = &s.mail;
     // Drops land on the drawer only where this frame's layout shows it.
     crate::parts::sidebar::begin_frame();
+    if s.take_font_warming() {
+        crate::app::warm_fallback_fonts();
+    }
     let settings = mail.settings();
+    // Here, not in a poll: a sheet opened by a key is drawn in its own frame, and nothing may poll
+    // again for half a minute.
+    crate::themes::watch(crate::themes::in_sight(mail));
     let dark = settings.appearance.dark(cx.system_dark());
     let look = theme::begin(cx, dark, &settings.theme, settings.accent, mail.clock());
     theme::apply_reduce_motion(cx, settings.reduce_motion);
@@ -199,7 +218,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let unified_slide_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
     let unified_visible = !alone && (s.mail.unified_chat.open || unified_slide_t > 0.001);
     let trailing_layout = trailing_sidebar_layout(avail_width, unified_visible, s.mail.unified_chat.width_pt);
-    let unified_shown_w = if trailing_layout.docked { (trailing_layout.sidebar_w * unified_slide_t).round() } else { 0.0 };
+    let unified_shown_w = if trailing_layout.docked && !trailing_layout.covers { (trailing_layout.sidebar_w * unified_slide_t).round() } else { 0.0 };
+    let covered = trailing_layout.covers && unified_visible;
     let width = if trailing_layout.docked { (avail_width - unified_shown_w).max(0.0) } else { avail_width };
     theme::frame::set_touch(cx.hover_none());
     // Split view where it's chosen and the mail area has its room (auto-folds Split → Zen when
@@ -233,7 +253,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let lights = if test_full_screen() { 0.0 } else { cx.titlebar_inset() };
     // Pass real window `lights` and live animated `side` into `Chrome` so top-bar leading inset
     // tracks `side` continuously across `0 <-> 260` with zero discrete frame-1 or final-frame jump.
-    let chrome = Chrome { lights, trailing: cx.chrome_insets().trailing, width, height, side };
+    // Windows' caption buttons stand over Ask while it's open: the mail's band gets that room back
+    // as Ask slides in, and Ask starts below them (`caption_h`).
+    let caption = cx.chrome_insets();
+    let caption_h = if caption.trailing > 0.0 { caption.height } else { 0.0 };
+    let chrome = Chrome { lights, trailing: (caption.trailing - unified_shown_w).max(0.0), width, height, side };
+    dock::set_caption(chrome.trailing, zen::lights_lead(chrome));
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
     s.window_height.set((height - head - theme::depth::outer_gutter()).max(1.0));
@@ -251,7 +276,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
     let body = if docked {
         // What the band said of the mail, in the sidebar while the band is gone.
-        let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b))).collect() } else { Vec::new() };
+        let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b, crate::parts::sidebar::PINNED - 40.0))).collect() } else { Vec::new() };
         // The sidebar rides the slot's end, so it comes in from the window's edge as the slot opens.
         let slot = col().key("sidebar-slot").w(side).h_full().min_w(0.0).clip_rounded(0.0).transition(rune::Transition::none()).instant_changes().children((side > 0.0).then(|| crate::parts::sidebar::pinned::<App>(&k, mail, &s.accounts, crate::native::update_state(s) == crate::native::Update::Ready, head, lead, extras).ml(side - crate::parts::sidebar::PINNED)));
         rune::row()
@@ -277,7 +302,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // It stands over the tray only where the band has gone; with the band it's in the band.
     zen::set_top_row(zen::top_row_h(height), if button_shown && side == 0.0 && zen::band_shown() == 0.0 { lead - theme::depth::outer_gutter() + theme::frame::target() } else { 0.0 });
     let toggle_x = if crate::parts::sidebar::docked(mail) { zen::docked_toggle_x(side, lead) } else { lead };
-    let toggle = button_shown.then(|| {
+    // (Not over Ask, where Ask covers the mail.)
+    let toggle = (button_shown && !covered).then(|| {
         zen::sidebar_button(&k, mail)
             .transition(rune::Transition::none())
             .instant_changes()
@@ -296,6 +322,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             &s.unified_chat,
             trailing_layout.sidebar_w,
             head,
+            caption_h,
         )
     });
     let body = mount_trailing_sidebar(body, trailing_panel, trailing_layout, unified_slide_t);
@@ -315,25 +342,24 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
         settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, s.settings_section, &s.settings_search, chrome.width, chrome.height, &mut layer, &s.agents);
     }
-    settings::delete_label_dialog::<App>(&k, mail, chrome.height, &mut layer);
+    settings::delete_dialog::<App>(&k, mail, chrome.height, &mut layer);
     // Quick Look where the system has no panel (preview.rs).
     layer.extend(crate::parts::preview::layer(s, &k));
     crate::parts::shortcuts::sheet::<App>(&k, mail, chrome.height, &mut layer);
     crate::mail::receipts_view::export_dialog(s, &k, chrome.height, &mut layer);
-    crate::mail::newsletters::cleanup_dialog(s, &k, chrome.height, &mut layer);
     // A notice centres in the pane it's about, not across the rule between them (appearance
     // 62): a draft's or a sent message's over the conversation, the rest over the list.
     // The floating bar at the list's foot (⌘K rises out of it), under the notice.
     let region = notice_region(s, chrome.width);
-    layer.extend(dock::layer(s, region));
+    layer.extend(dock::layer(s, region).filter(|_| !covered));
     // Rows being dragged: their badge follows the pointer, over everything.
     layer.extend(crate::parts::list::drag_badge(&k, mail));
     layer.extend(notice::notice::<App>(&k, mail, s.notice_timer.as_ref().map(|(_, t)| t), region, s.notice_entering()));
     // The first minutes' coach and the floating sign-in toast stack cleanly over any notice and
     // over the floating bar, so the foot is one calm stack and nothing overlaps.
-    let notice_room = if matches!(mail.notice(), crate::mail::Notice::Shown { .. }) && !mail.notice_covered() && !s.notice_entering() { notice::HEIGHT + 8.0 } else { 0.0 };
+    let notice_room = if matches!(mail.notice(), crate::mail::Notice::Shown { .. }) && !mail.notice_covered() && !s.notice_entering() { notice::height_for(mail, region) + 8.0 } else { 0.0 };
     let lift = notice_room + dock::reach(mail);
-    let signin_room = if crate::parts::signin::toast_visible(mail) { notice::HEIGHT + 8.0 } else { 0.0 };
+    let signin_room = crate::parts::signin::toast_room(mail, lift);
     layer.extend(crate::parts::signin::toast(s, &k, region, lift));
     let coach = s.coach.as_ref().filter(|c| *mail.overlay() == crate::mail::Overlay::None && c.shows_at(s.coach_place()));
     layer.extend(crate::parts::coach::bar(&k, coach, region, lift + signin_room));
@@ -391,7 +417,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             let slide_t = crate::parts::unified_sidebar::slide_progress(s.mail.unified_chat.open);
             let visible = s.mail.unified_chat.open || slide_t > 0.001;
             let layout = trailing_sidebar_layout(avail_w, visible, s.mail.unified_chat.width_pt);
-            let ask_w = if layout.docked { (layout.sidebar_w * slide_t).round() } else { 0.0 };
+            let ask_w = if layout.docked && !layout.covers { (layout.sidebar_w * slide_t).round() } else { 0.0 };
             let split_changed = split::resized(s, (avail_w - ask_w).max(0.0), tx);
             if !narrow_changed && !split_changed {
                 tx.live_only();
@@ -482,6 +508,7 @@ fn fault_view(dark: bool, f: inbox_api::Fault, path: &std::path::Path, test_run:
         .center()
         .child(
             col()
+                .role("alert")
                 .w_full()
                 .max_w(460.0)
                 .px(24.0)
@@ -504,7 +531,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trailing_sidebar_layout_always_docks_clamps_narrow_and_folds_split() {
+    fn ask_docks_beside_the_mail_or_covers_it_and_folds_split() {
         // Closed: zero width reserved, full mail width kept.
         let closed = trailing_sidebar_layout(1280.0, false, UNIFIED_DEFAULT_W);
         assert!(!closed.docked);
@@ -533,11 +560,10 @@ mod tests {
         assert_eq!(med.mail_w, 580.0);
         assert!(!split::fits(med.mail_w));
 
-        // Compact (520pt MIN_SIZE, 620pt), narrow (700pt, 760pt), and wider widths (980pt, 1020pt, 1440pt):
-        // always docked side-by-side, strictly positive non-overlapping widths, mail >= 55% of avail.
+        // Narrow (760pt) and wider widths (980pt, 1020pt, 1440pt): docked side-by-side, strictly positive non-overlapping widths, mail >= 55% of avail.
         // Below BOTH_SIDEBARS_MIN_W (980pt), narrow-window auto-tuck hides the docked left sidebar
         // so Ask gets the full viewport width; at >= 980pt both may be open together.
-        for win_w in [1440.0_f32, 1020.0, BOTH_SIDEBARS_MIN_W, 960.0, 760.0, LEFT_SIDEBAR_MIN_W, 620.0, crate::native::MIN_SIZE.0] {
+        for win_w in [1440.0_f32, 1020.0, BOTH_SIDEBARS_MIN_W, 960.0, 760.0] {
             let side_widths: &[f32] = if win_w >= BOTH_SIDEBARS_MIN_W {
                 &[0.0, crate::parts::sidebar::PINNED]
             } else {
@@ -579,8 +605,12 @@ mod tests {
         assert_eq!((n760.sidebar_w, n760.mail_w), (342.0, 418.0));
         let n720 = trailing_sidebar_layout(720.0, true, UNIFIED_DEFAULT_W);
         assert_eq!((n720.sidebar_w, n720.mail_w), (324.0, 396.0));
-        let n520 = trailing_sidebar_layout(crate::native::MIN_SIZE.0, true, UNIFIED_DEFAULT_W);
-        assert_eq!((n520.sidebar_w, n520.mail_w), (234.0, 286.0));
+        // Narrower, there's no room for two: Ask covers the mail, which keeps its width under it.
+        for w in [LEFT_SIDEBAR_MIN_W, 620.0, crate::native::MIN_SIZE.0] {
+            let l = trailing_sidebar_layout(w, true, UNIFIED_DEFAULT_W);
+            assert!(l.covers && l.docked);
+            assert_eq!((l.sidebar_w, l.mail_w), (w, w));
+        }
         // At 980pt with docked left sidebar (260pt), remaining 720pt cleanly splits 396pt Mail + 324pt Ask.
         let both_980 = trailing_sidebar_layout(BOTH_SIDEBARS_MIN_W - crate::parts::sidebar::PINNED, true, UNIFIED_DEFAULT_W);
         assert_eq!((both_980.sidebar_w, both_980.mail_w), (324.0, 396.0));
@@ -588,10 +618,10 @@ mod tests {
         let both_1020 = trailing_sidebar_layout(1020.0 - crate::parts::sidebar::PINNED, true, UNIFIED_DEFAULT_W);
         assert_eq!((both_1020.sidebar_w, both_1020.mail_w), (342.0, 418.0));
 
-        // Monotonic scaling across every width from MIN_SIZE (520pt) to ultra-wide.
+        // Monotonic scaling across every width with room for both.
         let mut prev_sidebar = 0.0_f32;
         let mut prev_mail = 0.0_f32;
-        for w in (520..=1920).step_by(20) {
+        for w in (720..=1920).step_by(20) {
             let l = trailing_sidebar_layout(w as f32, true, UNIFIED_DEFAULT_W);
             assert!(l.docked);
             assert!(l.sidebar_w >= prev_sidebar, "sidebar_w regressed at w={w}: {} < {prev_sidebar}", l.sidebar_w);
@@ -624,7 +654,7 @@ mod tests {
             rune_kit::root(col().key("window").w(s.win_w).h(760.0).child(root), Vec::new())
         }
 
-        for win_w in [1440.0_f32, 1020.0, BOTH_SIDEBARS_MIN_W, 960.0, 760.0, LEFT_SIDEBAR_MIN_W, 620.0, crate::native::MIN_SIZE.0] {
+        for win_w in [1440.0_f32, 1020.0, BOTH_SIDEBARS_MIN_W, 960.0, 760.0] {
             let side_widths: &[f32] = if win_w >= BOTH_SIDEBARS_MIN_W {
                 &[0.0, crate::parts::sidebar::PINNED]
             } else {
@@ -1005,7 +1035,7 @@ mod tests {
         assert!(mail.sidebar_docked());
         assert!(mail.sidebar_pinned());
 
-        // Re-opening transient drawer and then opening Ask dismisses the drawer and docks Ask side-by-side.
+        // Re-opening transient drawer and then opening Ask dismisses the drawer.
         let _ = mail.step(Event::ToggleSidebar, 3.0);
         assert!(matches!(mail.overlay(), Overlay::Switcher { .. }));
         let _ = mail.step(Event::OpenUnifiedSearch, 4.0);
@@ -1013,7 +1043,7 @@ mod tests {
         assert!(mail.unified_chat.open);
         let ask_520 = trailing_sidebar_layout(520.0, true, UNIFIED_DEFAULT_W);
         assert!(ask_520.docked);
-        assert_eq!((ask_520.sidebar_w, ask_520.mail_w), (234.0, 286.0));
+        assert!(ask_520.covers, "no room for both at 520: Ask covers the mail");
 
         // Closing Ask, reopening compact drawer, and widening >= 700pt restores docked left and dismisses drawer.
         mail.unified_chat.open = false;
