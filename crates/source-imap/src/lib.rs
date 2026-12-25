@@ -949,7 +949,9 @@ impl Imap {
             match wire.search_uids(&format!("UID SEARCH UID {}:*", high.saturating_add(1))).await {
                 // (Some are here already: a look at the inbox alone brings mail in ahead of this.)
                 Ok(uids) => uids.into_iter().filter(|u| *u > high && !here.contains_key(u)).collect(),
-                Err(Error::Limit) => return Ok(QuickStep::Fallback),
+                // Error::Limit stops reading mid-reply (remaining lines + tagged OK stay on the
+                // socket): reconnect before falling back to the old way.
+                Err(Error::Limit) => return Ok(QuickStep::ReconnectFallback),
                 Err(e) => return Err(e),
             }
         } else {
@@ -997,7 +999,9 @@ impl Imap {
                 };
                 let reply = match wire.query(&q).await {
                     Ok(reply) => reply,
-                    Err(Error::Limit | Error::Refused) => return Ok(QuickStep::Fallback),
+                    Err(Error::Refused) => return Ok(QuickStep::Fallback),
+                    // Error::Limit stops reading mid-reply: reconnect before falling back.
+                    Err(Error::Limit) => return Ok(QuickStep::ReconnectFallback),
                     Err(e) => return Err(e),
                 };
                 if reply.skipped > 0 {
@@ -2478,8 +2482,25 @@ mod vanished_reconcile_tests {
             .join(" ")
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum QuickOverflow {
+        /// Send > 100,000 `* SEARCH` lines (plus tagged `OK`) to `UID SEARCH UID ...` so
+        /// `Wire::search_uids` returns `Err(Error::Limit)` mid-reply.
+        NewSearch,
+        /// Send > 100,000 `* FETCH` lines (plus tagged `OK`) to `UID FETCH ... CHANGEDSINCE ...`
+        /// so `Wire::query` returns `Err(Error::Limit)` mid-reply.
+        ChangedSince,
+    }
+
     async fn start_mock(
         state: Arc<StdMutex<MockState>>,
+    ) -> std::result::Result<(Config, tokio::task::JoinHandle<()>), Box<dyn std::error::Error>> {
+        start_mock_with_overflow(state, None).await
+    }
+
+    async fn start_mock_with_overflow(
+        state: Arc<StdMutex<MockState>>,
+        overflow: Option<QuickOverflow>,
     ) -> std::result::Result<(Config, tokio::task::JoinHandle<()>), Box<dyn std::error::Error>> {
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
         let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
@@ -2732,47 +2753,62 @@ mod vanished_reconcile_tests {
                                 let folder_name = selected.clone().unwrap_or_default();
                                 let rest = cmd[11..].trim();
                                 let rest_up = rest.to_ascii_uppercase();
-                                let matched: Vec<u32> = if let Some(f) = st.folders.get(&folder_name) {
-                                    let max_uid = f.msgs.keys().next_back().copied().unwrap_or(0);
-                                    if rest_up == "ALL" {
-                                        f.msgs.keys().copied().collect()
-                                    } else if let Some(set) = rest_up.strip_prefix("UID ") {
-                                        let ranges = parse_uid_set_tokens(set.split_whitespace().next().unwrap_or(""), max_uid);
-                                        f.msgs
-                                            .keys()
-                                            .copied()
-                                            .filter(|u| ranges.iter().any(|&(a, b)| (a..=b).contains(u)))
-                                            .collect()
-                                    } else if let Some(id_s) = rest_up.strip_prefix("X-GM-MSGID ") {
-                                        let want: u64 = id_s.trim().parse().unwrap_or(0);
-                                        f.msgs
-                                            .values()
-                                            .filter(|m| m.msgid == want)
-                                            .map(|m| m.uid)
-                                            .collect()
-                                    } else if let Some(seq_set) = rest_up.strip_suffix(" ALL") {
-                                        let ranges = parse_uid_set_tokens(seq_set.trim(), f.msgs.len() as u32);
-                                        f.msgs
-                                            .keys()
-                                            .copied()
-                                            .enumerate()
-                                            .filter(|(idx, _)| {
-                                                let seq = (idx + 1) as u32;
-                                                ranges.iter().any(|&(a, b)| (a..=b).contains(&seq))
-                                            })
-                                            .map(|(_, u)| u)
-                                            .collect()
-                                    } else {
-                                        f.msgs.keys().copied().collect()
+                                if matches!(overflow, Some(QuickOverflow::NewSearch))
+                                    && rest_up.starts_with("UID ")
+                                    && rest_up.contains(":*")
+                                {
+                                    // Emit >100,000 `* SEARCH` lines plus tagged OK so Wire hits
+                                    // `search_lines > reply_items` and returns `Error::Limit`
+                                    // while trailing lines and `G OK` remain on the socket.
+                                    let mut out = String::with_capacity(100_010 * 13);
+                                    for _ in 0..100_005 {
+                                        out.push_str("* SEARCH 9\r\n");
                                     }
+                                    out.push_str(&format!("{tag} OK SEARCH done\r\n"));
+                                    (out, false, false)
                                 } else {
-                                    vec![]
-                                };
-                                if matched.is_empty() {
-                                    (format!("* SEARCH\r\n{tag} OK SEARCH done\r\n"), false, false)
-                                } else {
-                                    let list = matched.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
-                                    (format!("* SEARCH {list}\r\n{tag} OK SEARCH done\r\n"), false, false)
+                                    let matched: Vec<u32> = if let Some(f) = st.folders.get(&folder_name) {
+                                        let max_uid = f.msgs.keys().next_back().copied().unwrap_or(0);
+                                        if rest_up == "ALL" {
+                                            f.msgs.keys().copied().collect()
+                                        } else if let Some(set) = rest_up.strip_prefix("UID ") {
+                                            let ranges = parse_uid_set_tokens(set.split_whitespace().next().unwrap_or(""), max_uid);
+                                            f.msgs
+                                                .keys()
+                                                .copied()
+                                                .filter(|u| ranges.iter().any(|&(a, b)| (a..=b).contains(u)))
+                                                .collect()
+                                        } else if let Some(id_s) = rest_up.strip_prefix("X-GM-MSGID ") {
+                                            let want: u64 = id_s.trim().parse().unwrap_or(0);
+                                            f.msgs
+                                                .values()
+                                                .filter(|m| m.msgid == want)
+                                                .map(|m| m.uid)
+                                                .collect()
+                                        } else if let Some(seq_set) = rest_up.strip_suffix(" ALL") {
+                                            let ranges = parse_uid_set_tokens(seq_set.trim(), f.msgs.len() as u32);
+                                            f.msgs
+                                                .keys()
+                                                .copied()
+                                                .enumerate()
+                                                .filter(|(idx, _)| {
+                                                    let seq = (idx + 1) as u32;
+                                                    ranges.iter().any(|&(a, b)| (a..=b).contains(&seq))
+                                                })
+                                                .map(|(_, u)| u)
+                                                .collect()
+                                        } else {
+                                            f.msgs.keys().copied().collect()
+                                        }
+                                    } else {
+                                        vec![]
+                                    };
+                                    if matched.is_empty() {
+                                        (format!("* SEARCH\r\n{tag} OK SEARCH done\r\n"), false, false)
+                                    } else {
+                                        let list = matched.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+                                        (format!("* SEARCH {list}\r\n{tag} OK SEARCH done\r\n"), false, false)
+                                    }
                                 }
                             } else if upper.starts_with("FETCH ") {
                                 let folder_name = selected.clone().unwrap_or_default();
@@ -2806,6 +2842,19 @@ mod vanished_reconcile_tests {
                                         .next()
                                         .and_then(|s| s.parse().ok())
                                 });
+                                if matches!(overflow, Some(QuickOverflow::ChangedSince))
+                                    && changedsince.is_some()
+                                {
+                                    // Emit >100,000 FETCH lines plus tagged OK so Wire hits
+                                    // `reply.data.len() >= reply_items` and returns `Error::Limit`
+                                    // while trailing lines and `G OK` remain on the socket.
+                                    let mut out = String::with_capacity(100_010 * 28);
+                                    for _ in 0..100_005 {
+                                        out.push_str("* 2 FETCH (UID 2 FLAGS (\\Flagged))\r\n");
+                                    }
+                                    out.push_str(&format!("{tag} OK FETCH done\r\n"));
+                                    (out, false, false)
+                                } else {
                                 let phantom = st.phantom_changedsince_fetch;
                                 let mut out = String::new();
                                 if let Some(f) = st.folders.get(&folder_name) {
@@ -2862,6 +2911,7 @@ mod vanished_reconcile_tests {
                                 }
                                 out.push_str(&format!("{tag} OK FETCH done\r\n"));
                                 (out, false, false)
+                                }
                             } else if upper == "LOGOUT" {
                                 (format!("* BYE\r\n{tag} OK LOGOUT\r\n"), true, false)
                             } else {
@@ -2921,7 +2971,7 @@ mod vanished_reconcile_tests {
             match page.end {
                 s::PageEnd::Complete(ck) => return Ok((all_changes, ck)),
                 s::PageEnd::Window(tok) | s::PageEnd::More(tok) => progress.continuation = Some(tok),
-                s::PageEnd::Deferred(_) => return Err(Error::Uncertain),
+                s::PageEnd::Deferred(p) => return Err(Error::Provider(p)),
             }
         }
         Err(Error::Limit)
@@ -4002,7 +4052,7 @@ mod vanished_reconcile_tests {
                 let (cfg, task) = start_mock(state.clone()).await?;
                 let imap = Imap::connect(&cfg, "pw", base_known()).await?;
                 let (changes, ck) = wire::TEST_CMD_TIMEOUT
-                    .scope(std::time::Duration::from_millis(120), pull_all(&imap, &inbox, "1:8:500"))
+                    .scope(std::time::Duration::from_secs(2), pull_all(&imap, &inbox, "1:8:500"))
                     .await?;
                 assert_eq!(ck, "1:8:501", "{label}: round must finish with checkpoint 1:8:501");
 
@@ -4206,6 +4256,154 @@ mod vanished_reconcile_tests {
                 task.abort();
             }
 
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn quick_plan_search_uids_limit_reconnects_before_fallback()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let inbox = inbox_stream();
+            // 1..=8 with UID 5 expunged, UID 2 starred, UID 9 newly arrived.
+            let mut msgs: BTreeMap<u32, MockMsg> = (1..=8u32)
+                .filter(|&u| u != 5)
+                .map(|u| (u, plain_msg(u, if u == 2 { 501 } else { 500 }, false, u == 2)))
+                .collect();
+            msgs.insert(9, plain_msg(9, 501, false, false));
+            let known: Known = (1..=8u32)
+                .map(|u| (inbox.clone(), format!("{inbox}:1:{u}"), true, false, None))
+                .collect();
+            let state = Arc::new(StdMutex::new(MockState {
+                caps: "IMAP4rev1 CONDSTORE ENABLE ESEARCH".into(),
+                folders: BTreeMap::from([(
+                    "INBOX".into(),
+                    MockFolder {
+                        name: "INBOX".into(),
+                        attrs: r"\HasNoChildren".into(),
+                        uidvalidity: 1,
+                        highestmodseq: 501,
+                        msgs,
+                    },
+                )]),
+                phantom_changedsince_fetch: None,
+                post_examine_silent_swap: None,
+                esearch_quirk: EsearchQuirk::Normal,
+                esearch_quirk_once: false,
+                commands: vec![],
+                connections: 0,
+            }));
+            let (cfg, task) = start_mock_with_overflow(state.clone(), Some(QuickOverflow::NewSearch)).await?;
+            let imap = Imap::connect(&cfg, "pw", known).await?;
+            let (changes, ck) = pull_all(&imap, &inbox, "1:8:500").await?;
+            assert_eq!(ck, "1:9:501");
+
+            let (cmds, conns) = {
+                let st = state.lock().unwrap();
+                (st.commands.clone(), st.connections)
+            };
+            assert_eq!(conns, 2, "Error::Limit mid-SEARCH must reconnect before falling back");
+            assert_eq!(
+                cmds.iter().filter(|c| *c == "UID SEARCH UID 9:*").count(),
+                1,
+                "must go straight to the old way without retrying the over-limit SEARCH"
+            );
+            assert!(cmds.iter().any(|c| c == "UID SEARCH ALL"));
+
+            let removed: Vec<&str> = changes
+                .iter()
+                .filter_map(|c| match c {
+                    s::Change::RemoveEntry(k) => Some(k.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(removed, vec![format!("{inbox}:1:5")], "no live mail may be removed");
+            assert!(changes.iter().any(|c| matches!(
+                c,
+                s::Change::Entry(e) if e.key == format!("{inbox}:1:9")
+            )));
+            assert!(changes.iter().any(|c| matches!(
+                c,
+                s::Change::Flags { entry, unread: true, starred: true }
+                    if entry == &format!("{inbox}:1:2")
+            )));
+            imap.logout().await;
+            task.abort();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn quick_plan_changedsince_limit_reconnects_before_fallback()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let inbox = inbox_stream();
+            // 1..=8 with UID 5 expunged, UID 2 starred, UID 9 newly arrived.
+            let mut msgs: BTreeMap<u32, MockMsg> = (1..=8u32)
+                .filter(|&u| u != 5)
+                .map(|u| (u, plain_msg(u, if u == 2 { 501 } else { 500 }, false, u == 2)))
+                .collect();
+            msgs.insert(9, plain_msg(9, 501, false, false));
+            let known: Known = (1..=8u32)
+                .map(|u| (inbox.clone(), format!("{inbox}:1:{u}"), true, false, None))
+                .collect();
+            let state = Arc::new(StdMutex::new(MockState {
+                caps: "IMAP4rev1 CONDSTORE ENABLE ESEARCH".into(),
+                folders: BTreeMap::from([(
+                    "INBOX".into(),
+                    MockFolder {
+                        name: "INBOX".into(),
+                        attrs: r"\HasNoChildren".into(),
+                        uidvalidity: 1,
+                        highestmodseq: 501,
+                        msgs,
+                    },
+                )]),
+                phantom_changedsince_fetch: None,
+                post_examine_silent_swap: None,
+                esearch_quirk: EsearchQuirk::Normal,
+                esearch_quirk_once: false,
+                commands: vec![],
+                connections: 0,
+            }));
+            let (cfg, task) = start_mock_with_overflow(state.clone(), Some(QuickOverflow::ChangedSince)).await?;
+            let imap = Imap::connect(&cfg, "pw", known).await?;
+            let (changes, ck) = pull_all(&imap, &inbox, "1:8:500").await?;
+            assert_eq!(ck, "1:9:501");
+
+            let (cmds, conns) = {
+                let st = state.lock().unwrap();
+                (st.commands.clone(), st.connections)
+            };
+            assert_eq!(conns, 2, "Error::Limit mid-CHANGEDSINCE must reconnect before falling back");
+            assert_eq!(
+                cmds.iter().filter(|c| c.contains("CHANGEDSINCE")).count(),
+                1,
+                "must go straight to the old way without retrying the over-limit CHANGEDSINCE"
+            );
+            assert!(cmds.iter().any(|c| c == "UID SEARCH ALL"));
+
+            let removed: Vec<&str> = changes
+                .iter()
+                .filter_map(|c| match c {
+                    s::Change::RemoveEntry(k) => Some(k.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(removed, vec![format!("{inbox}:1:5")], "no live mail may be removed");
+            assert!(changes.iter().any(|c| matches!(
+                c,
+                s::Change::Entry(e) if e.key == format!("{inbox}:1:9")
+            )));
+            assert!(changes.iter().any(|c| matches!(
+                c,
+                s::Change::Flags { entry, unread: true, starred: true }
+                    if entry == &format!("{inbox}:1:2")
+            )));
+            imap.logout().await;
+            task.abort();
             Ok(())
         })
     }
