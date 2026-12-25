@@ -25,7 +25,7 @@ pub fn words(k: &Kit, label: &str) -> El {
 }
 
 pub fn words_for(k: &Kit, key: &Hotkey) -> El {
-    words(k, &keys::keycaps(key).join(if keys::mac() { "" } else { " " }))
+    words(k, &keys::keycaps(key).join(if keys::mac() { "" } else { "+" }))
 }
 
 /// A keycap and a word: "E Archive". Quiet, for the row under the cursor.

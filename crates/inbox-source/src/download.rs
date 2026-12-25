@@ -102,6 +102,10 @@ pub const BYTES_PER_SECOND: usize = 128 * 1024;
 // https://learn.microsoft.com/entra/identity-platform/reference-error-codes recommends
 // obeying Retry-After on 429 and backing off on transient server errors, including 503.
 pub const GMAIL_IMAP_RATE: usize = 20 * 1024;
+/// What an account reads from Gmail by IMAP before that rate applies, each time the engine runs:
+/// a new account's newest few thousand messages in a minute rather than an hour. It comes out of
+/// the 700 MB a day the rate leaves unused.
+pub const GMAIL_IMAP_HEAD_START: usize = 32 * 1024 * 1024;
 // https://developers.google.com/workspace/gmail/api/reference/quota (2026-11-30):
 // 6,000 units/user/project/minute; 1,200,000/project/minute. Metadata messages.get: 20,
 // full: 60, messages.list: 5, history.list: 2. Use less to leave interactive headroom.

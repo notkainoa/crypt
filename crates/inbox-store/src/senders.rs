@@ -9,7 +9,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 struct Group {
     account: String,
     sender: String,
-    name: String,
+    /// The names on their mail, newest first.
+    names: Vec<String>,
     subject: String,
     latest_ms: i64,
     unread: u32,
@@ -23,8 +24,9 @@ impl Store {
         Ok(())
     }
     /// Cleanup's groups: every sender's inbox conversations, the most conversations first, at
-    /// most `limit`, with the newest message of theirs that can be unsubscribed from.
-    pub fn sender_groups(&self, limit: usize) -> Result<Vec<SenderGroup>> {
+    /// most `limit`, with the newest message of theirs that can be unsubscribed from. The
+    /// conversations in `keep` are left out: nothing done to all of a sender's mail is done to them.
+    pub fn sender_groups(&self, limit: usize, keep: &HashSet<(String, String)>) -> Result<Vec<SenderGroup>> {
         let accounts: Vec<String> = self
             .db
             .prepare("SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic') ORDER BY rowid")?
@@ -83,16 +85,14 @@ impl Store {
             )?;
             for row in rows {
                 let (conversation, unread, date, message, sender, author, title): (String, i64, i64, String, String, String, String) = row?;
-                if sender.is_empty() || skip.is_some_and(|s| s.contains(&sender)) {
+                if sender.is_empty() || skip.is_some_and(|s| s.contains(&sender)) || (!keep.is_empty() && keep.contains(&(a.clone(), conversation.clone()))) {
                     continue;
                 }
                 let at = *found.entry(sender.clone()).or_insert_with(|| {
-                    let name = author.trim();
-                    let name = if name.is_empty() { sender.clone() } else { name.to_owned() };
                     groups.push(Group {
                         account: a.clone(),
                         sender,
-                        name,
+                        names: vec![],
                         subject: title,
                         latest_ms: date,
                         unread: 0,
@@ -101,6 +101,8 @@ impl Store {
                     groups.len() - 1
                 });
                 let g = &mut groups[at];
+                let name = crate::text::best_name(&author, Some(&g.sender));
+                g.names.push(name);
                 g.unread += u32::from(unread > 0);
                 g.conversations.push((conversation, message));
             }
@@ -125,8 +127,8 @@ impl Store {
             }
             out.push(SenderGroup {
                 account: g.account,
+                name: crate::fold::called_at(&g.sender, &g.names.iter().map(String::as_str).collect::<Vec<_>>()),
                 sender: g.sender,
-                name: g.name,
                 conversations: g.conversations.into_iter().map(|(conversation, _)| conversation).collect(),
                 unread: g.unread,
                 latest_ms: g.latest_ms,

@@ -76,7 +76,7 @@ fn push_text(out: &mut String, raw: &str) {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let end = rest.find(';').filter(|&e| e <= 10);
+        let end = rest[..rest.floor_char_boundary(11)].find(';');
         let decoded = end.and_then(|e| entity(&rest[1..e]));
         match (end, decoded) {
             (Some(e), Some(c)) => {
@@ -138,4 +138,65 @@ fn tidy(text: &str) -> String {
         out.push_str(&collapsed);
     }
     out
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn run_within<F>(name: &str, limit: Duration, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            f();
+            let _ = tx.send(t0.elapsed());
+        });
+        match rx.recv_timeout(limit) {
+            Ok(elapsed) => eprintln!("html_text probe {name}: {:.3}s", elapsed.as_secs_f64()),
+            Err(_) => panic!("html_text probe {name} hung past {:.1}s", limit.as_secs_f64()),
+        }
+    }
+
+    #[test]
+    fn many_unclosed_ampersands_does_not_hang() {
+        run_within("800k unclosed ampersands", Duration::from_secs(4), || {
+            let input = "&".repeat(800_000);
+            let out = html_to_text(&input);
+            assert_eq!(out.len(), 800_000);
+        });
+    }
+
+    #[test]
+    fn seeded_mutation_fuzz() {
+        let seeds: &[&str] = &[
+            "<p>Hello &amp; welcome</p><div><br><li>item</li></div>",
+            "<style>.a{color:red}</style><script>x</script><p>body &#x2019; &#128512;</p>",
+            "<table><tr><td>\u{0130}stanbul</td><td>\u{212a}elvin</td></tr></table>",
+            "<!-- comment --><p>&nbsp;&lt;&gt;&quot;&apos;</p>",
+        ];
+        let mut state: u64 = 0x51a7_9c3d_e8f0_1234;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let tokens = ["<", ">", "</style>", "<script>", "&", ";", "&#xD800;", "\0", "\u{0130}", "\u{212a}", "\u{202e}", "\u{0301}", "\r\n", "/"];
+        let t0 = Instant::now();
+        for i in 0..1000 {
+            let mut s = seeds[i % seeds.len()].to_owned();
+            for _ in 0..(next() % 8 + 1) {
+                let tok = tokens[(next() as usize) % tokens.len()];
+                let pos = s.floor_char_boundary((next() as usize) % (s.len() + 1));
+                s.insert_str(pos, tok);
+            }
+            let _ = html_to_text(&s);
+        }
+        eprintln!("html_text 1000 seeded mutations: {:.3}s", t0.elapsed().as_secs_f64());
+    }
 }

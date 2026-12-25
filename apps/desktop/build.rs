@@ -1,8 +1,11 @@
+#[path = "../../scripts/build-stamp.rs"]
+mod build_stamp;
 #[path = "../../scripts/windows-resource.rs"]
 mod windows_resource;
 
 // Only the release workflow stamps a channel. Local, lab and debug binaries never start a checker.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    build_stamp::emit();
     windows_resource::embed("inbox", "Aplos Mail")?;
     for var in ["CRYPT_RELEASE_CHANNEL", "CRYPT_RELEASE_VERSION", "CRYPT_BUILD_NUMBER", "CRYPT_UPDATE_PUBLIC_KEY"] {
         println!("cargo:rerun-if-env-changed={var}");

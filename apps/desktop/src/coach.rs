@@ -38,7 +38,7 @@ impl Press {
             Press::Back => "Esc",
             Press::Done => "E",
             Press::Undo => "Z",
-            Press::Commands => "⌘K",
+            Press::Commands => if crate::keys::mac() { "⌘K" } else { "Ctrl+K" },
         }
     }
 
@@ -123,12 +123,24 @@ impl Coach {
     /// ones between: the coach goes on to that lesson with its first key done, never staying on
     /// a lesson they've gone beyond (fresh-install recording, 2026-12-02: "J moves down" stayed
     /// in the open conversation and the reply). A lesson's last press fills all its keys and holds
-    /// it HOLD_SECS, the next lesson coming from `tick`. Any other event, and any while it holds,
-    /// changes nothing. Returns whether anything changed.
+    /// it HOLD_SECS, the next lesson coming from `tick`, or from the next lesson's own press if
+    /// that comes first. Any other event changes nothing. Returns whether anything changed.
     pub fn saw(&mut self, e: &Event, at: Place, now: f64) -> bool {
-        if self.done_at.is_some() {
+        // A finished lesson only waits to be seen: a press for the next one is quicker than that,
+        // so it moves on now and the press counts.
+        let was = self.clone();
+        if self.done_at.is_some() && !self.advance(now) {
             return false;
         }
+        if self.press(e, at, now) {
+            return true;
+        }
+        *self = was;
+        false
+    }
+
+    /// [`Coach::saw`]'s press against the lesson up now.
+    fn press(&mut self, e: &Event, at: Place, now: f64) -> bool {
         let Some(lesson) = self.current() else { return false };
         if !lesson.presses.get(self.pressed).is_some_and(|p| p.is(e, at)) {
             let Some(later) = (self.lesson + 1..LESSONS.len()).find(|&n| LESSONS[n].presses[0].is(e, at)) else { return false };
@@ -155,9 +167,11 @@ impl Coach {
     /// Moves on once a finished lesson has stayed HOLD_SECS: the next lesson, or the closing
     /// line, whose time starts now. Returns whether it moved.
     pub fn tick(&mut self, now: f64) -> bool {
-        if !self.done_at.is_some_and(|at| now - at >= HOLD_SECS) {
-            return false;
-        }
+        self.done_at.is_some_and(|at| now - at >= HOLD_SECS) && self.advance(now)
+    }
+
+    /// On to the next lesson, or the closing line.
+    fn advance(&mut self, now: f64) -> bool {
         self.lesson += 1;
         self.pressed = 0;
         self.done_at = None;

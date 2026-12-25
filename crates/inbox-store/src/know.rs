@@ -34,7 +34,8 @@ impl Store {
     /// `limit`: any of its words in the mail index (bm25, the subject and the sender above the
     /// body, a year's age halving the weight), then each message's own text read for the passage
     /// that holds most of the question's words (and the kind of thing it asks for: a time, a
-    /// place, an amount). Outside Spam and Trash; the demo's mail only while there's no other.
+    /// place, an amount). Outside Spam and Trash, and never the person's own unsent drafts: they are no
+    /// mail, and what is found here can go to a model. The demo's mail only while there's no other.
     pub fn ask_passages(&self, question: &str, now_ms: i64, limit: usize) -> Result<Vec<Passage>> {
         let words = know_text::content_words(question);
         let want = know_text::want(question);
@@ -59,8 +60,9 @@ impl Store {
                m.r/(1.0+max(0,?2-e.date_ms)/31536000000.0) s,
                coalesce((SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category)='People'
              FROM m CROSS JOIN entries e ON e.row_id=m.id CROSS JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-             WHERE e.a IN({visible}) AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',e.a,e.conversation))
-             ORDER BY s LIMIT {READ}"
+             WHERE e.a IN({visible}) AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',e.a,e.conversation)) AND NOT {}
+             ORDER BY s LIMIT {READ}",
+            crate::projection::draft("e")
         );
         type Found = (String, String, String, String, Option<String>, i64, String, String, Option<String>, f64, bool);
         let rows: Vec<Found> = self
@@ -103,6 +105,8 @@ pub enum Waiting {
     OnYou,
     /// The person asked something, and no one has answered (is:waiting).
     OnThem,
+    /// The person said they would do something, and hasn't yet (is:promised; promises.rs).
+    Promised,
 }
 
 /// How far back a conversation can still be waiting: on the person, two weeks; on someone
@@ -130,6 +134,9 @@ impl Store {
     /// more than twelve hours ago. Drafts don't count as a newest message; Spam and Trash are left
     /// out; the demo's mail only while there's no other.
     pub fn waiting(&self, kind: Waiting, now_ms: i64) -> Result<Vec<(String, String, i64)>> {
+        if kind == Waiting::Promised {
+            return Ok(self.promises(&inbox_api::LocalClock::system(now_ms))?.into_iter().map(|p| (p.account, p.conversation, p.sent_ms)).collect());
+        }
         let version: i64 = self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         let key = (self.db.path().unwrap_or_default().to_owned(), version, kind == Waiting::OnYou, now_ms / 60_000);
         if let Some(hit) = WAITING.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
@@ -140,7 +147,7 @@ impl Store {
         // Whose the newest message is, decided here before the limit: the person's own for them,
         // someone else's (from a person, not bulk) for the person.
         let author = match kind {
-            Waiting::OnThem => "lower(trim(coalesce(e.endpoint,''))) IN (SELECT value FROM json_each(?3))",
+            Waiting::OnThem | Waiting::Promised => "lower(trim(coalesce(e.endpoint,''))) IN (SELECT value FROM json_each(?3))",
             Waiting::OnYou => "lower(trim(coalesce(e.endpoint,''))) NOT IN (SELECT value FROM json_each(?3)) AND coalesce((SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category)='People'",
         };
         let since = now_ms - if kind == Waiting::OnYou { ON_YOU } else { ON_THEM };
@@ -168,7 +175,7 @@ impl Store {
             let mine = endpoint.as_deref().is_some_and(|e| own.contains(&e.trim().to_lowercase()));
             let fits = match kind {
                 Waiting::OnYou => !mine && bundle == "People" && to_me.query_map([&a, &entry], |r| r.get::<_, String>(0))?.filter_map(|v| v.ok()).any(|v| own.contains(&v)),
-                Waiting::OnThem => mine && date_ms <= now_ms - ASKED_AGO,
+                Waiting::OnThem | Waiting::Promised => mine && date_ms <= now_ms - ASKED_AGO,
             };
             if fits && know_text::asks(readable.as_deref().unwrap_or(&preview)) {
                 out.push((a, conversation, date_ms));

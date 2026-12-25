@@ -22,6 +22,8 @@ pub enum Act {
     Yes,
     No,
     Show,
+    /// A row's own button: this account's sender, whatever row the cursor is on.
+    On(String, String, Box<Act>),
     /// On or off (the command menu).
     Turn(bool),
 }
@@ -35,7 +37,7 @@ pub struct Screen {
     asking: bool,
     again: bool,
     /// Its place is on screen, opened on this route.
-    route: Option<Route>,
+    pub(super) route: Option<Route>,
     at: usize,
     /// Answered since it opened (account, sender): their rows leave at once.
     gone: Vec<(String, String)>,
@@ -109,6 +111,11 @@ impl Mail {
                     self.screen.at = (self.screen.at as i64 + i64::from(d)).clamp(0, n as i64 - 1) as usize;
                 }
             }
+            Act::On(account, sender, act) => {
+                let Some(at) = self.screened().iter().position(|g| g.account == account && g.sender == sender) else { return fx };
+                self.screen.at = at;
+                return self.screen_step(*act, now);
+            }
             Act::At(n) => self.screen.at = n,
             Act::Point(n, at) => {
                 if self.screen.point != Some(at) {
@@ -141,7 +148,7 @@ impl Mail {
             Act::Turn(on) => {
                 self.unsub_asks.push(Req::Screener { on });
                 self.screen.on = on;
-                let said = if on { "New senders' first mail now waits at the top of your inbox." } else { "The screener is off. What it held is back in your inbox." };
+                let said = if on { "New senders' first mail now waits at the top of your inbox." } else { "New senders' mail comes straight to your inbox again. What was held is there now." };
                 self.show_notice_for(NoticeKind::Info, said.to_owned(), None, UndoRef::None, 5.0, now, &mut fx);
             }
         }

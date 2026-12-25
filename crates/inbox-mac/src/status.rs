@@ -17,7 +17,7 @@ pub struct StatusKey {
 /// One line of the status item's menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatusLine {
-    /// A line that says something and does nothing (greyed): "3 unread in Important".
+    /// A line that says something and does nothing (greyed): "3 unread in Needs you".
     Note(String),
     /// A line that does something: `id` comes back to the pick callback.
     Pick { id: String, title: String, key: Option<StatusKey> },

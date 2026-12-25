@@ -3,10 +3,10 @@
 //!
 //! All categories are registered together in a single `setNotificationCategories:` call so posting
 //! one category never clobbers another across GCD threads. Action buttons use
-//! `UNNotificationActionOptions = 0` (background — never yanking app focus):
+//! `UNNotificationActionOptions = 0` (background — never yanking app focus), but for the sign-in link:
 //! - `signin_code`: **Copy code** (copies directly to `NSPasteboard`) + **Mark Done**
-//! - `signin_link`: **Open sign-in link** (validates strict `https://` URL and opens via
-//!   `NSWorkspace`) + **Mark Done**
+//! - `signin_link`: **Open sign-in link** (the app comes forward and asks, naming the site) +
+//!   **Mark Done**
 //! - `mail`: **Mark Done** + **Mark as Read**
 //!
 //! macOS only permits `UNUserNotificationCenter` inside a bundled `.app` with a bundle identifier;
@@ -136,8 +136,6 @@ pub struct Click {
     pub info: Vec<(String, String)>,
     /// True when the macOS notification delegate already copied `signin_code` to `NSPasteboard`.
     pub copied_in_delegate: bool,
-    /// True when the macOS notification delegate already opened the verified `signin_link` URL.
-    pub opened_in_delegate: bool,
 }
 
 impl Click {
@@ -215,20 +213,15 @@ pub fn is_safe_signin_url(url: &str) -> bool {
     ascii_tld || punycode_tld
 }
 
-/// Executes immediate background side effects for sign-in notification dropdown actions
-/// (`copy_code` and `open_signin_link`) while enforcing [`is_safe_signin_url`].
-pub(crate) fn apply_delegate_action(click: &mut Click, copy_fn: impl FnOnce(&str) -> bool, open_fn: impl FnOnce(&str) -> bool) {
+/// Executes the immediate background side effect of a sign-in notification's `copy_code`.
+pub(crate) fn apply_delegate_action(click: &mut Click, copy_fn: impl FnOnce(&str) -> bool) {
     match click.action.as_deref() {
         Some(ACTION_COPY_CODE) => {
             if let Some(code) = click.get(INFO_SIGNIN_CODE).filter(|c| !c.is_empty()) {
                 click.copied_in_delegate = copy_fn(code);
             }
         }
-        Some(ACTION_OPEN_SIGNIN_LINK) => {
-            if let Some(url) = click.get(INFO_SIGNIN_LINK).filter(|u| is_safe_signin_url(u)) {
-                click.opened_in_delegate = open_fn(url);
-            }
-        }
+        // (`open_signin_link` isn't done here: its page is asked about in the app first.)
         _ => {}
     }
 }
@@ -354,7 +347,7 @@ mod mac {
     use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
     use objc2::{class, msg_send, msg_send_id, sel};
 
-    use super::{CATEGORY_DEFS, Click, Notification, apply_delegate_action};
+    use super::{ACTION_OPEN_SIGNIN_LINK, CATEGORY_DEFS, Click, Notification, apply_delegate_action};
 
     type Id = *mut AnyObject;
 
@@ -407,7 +400,7 @@ mod mac {
         REGISTERED.call_once(|| {
             objc2::rc::autoreleasepool(|_| {
                 // SAFETY: `bundled()` was checked by callers; builds UNNotificationAction and
-                // UNNotificationCategory objects with options = 0 (background) and registers them.
+                // UNNotificationCategory objects and registers them.
                 unsafe {
                     let empty: Id = msg_send![class!(NSArray), array];
                     let mut categories: Vec<Id> = Vec::with_capacity(CATEGORY_DEFS.len());
@@ -415,12 +408,14 @@ mod mac {
                         let made: Vec<Id> = actions
                             .iter()
                             .map(|(act_id, title)| {
-                                // Options 0: background action — never brings app to foreground.
+                                // 0: done in the background, the app stays where it is. The sign-in link's
+                                // (UNNotificationActionOptionForeground, 1 << 2) is asked about in the app.
+                                let options: usize = if *act_id == ACTION_OPEN_SIGNIN_LINK { 1 << 2 } else { 0 };
                                 msg_send![
                                     class!(UNNotificationAction),
                                     actionWithIdentifier: ns(act_id),
                                     title: ns(title),
-                                    options: 0usize
+                                    options: options
                                 ]
                             })
                             .collect();
@@ -593,7 +588,6 @@ mod mac {
                 action,
                 info: pairs,
                 copied_in_delegate: false,
-                opened_in_delegate: false,
             })
         }
     }
@@ -602,7 +596,7 @@ mod mac {
         // SAFETY: response is a live UNNotificationResponse from the system delegate callback.
         let click = objc2::rc::autoreleasepool(|_| unsafe { parse_response(response) });
         if let Some(mut click) = click {
-            apply_delegate_action(&mut click, copy_to_clipboard, open_url);
+            apply_delegate_action(&mut click, copy_to_clipboard);
             super::deliver(click);
         }
         done.call(());
@@ -745,92 +739,21 @@ mod tests {
     }
 
     #[test]
-    fn delegate_action_copies_code_and_opens_only_safe_https_links() {
+    fn delegate_action_copies_a_code_and_opens_nothing() {
         // Copy code invokes clipboard writer with exact code
-        let mut copied = None;
-        let mut opened = None;
-        let mut click = Click {
-            id: "inbox:acc:t1".to_owned(),
-            category: Some(CATEGORY_SIGNIN_CODE.to_owned()),
-            action: Some(ACTION_COPY_CODE.to_owned()),
-            info: vec![
-                (INFO_ACCOUNT.to_owned(), "acc".to_owned()),
-                (INFO_THREAD.to_owned(), "t1".to_owned()),
-                (INFO_SIGNIN_CODE.to_owned(), "482910".to_owned()),
-            ],
-            copied_in_delegate: false,
-            opened_in_delegate: false,
-        };
-        apply_delegate_action(
-            &mut click,
-            |c| {
+        for (action, info, copies) in [
+            (ACTION_COPY_CODE, (INFO_SIGNIN_CODE, "482910"), Some("482910")),
+            // Its page is asked about in the app.
+            (ACTION_OPEN_SIGNIN_LINK, (INFO_SIGNIN_LINK, "https://harbor.example/auth?t=xyz"), None),
+        ] {
+            let mut copied = None;
+            let mut click = Click { id: "inbox:acc:t1".to_owned(), category: None, action: Some(action.to_owned()), info: vec![(info.0.to_owned(), info.1.to_owned())], copied_in_delegate: false };
+            apply_delegate_action(&mut click, |c| {
                 copied = Some(c.to_owned());
                 true
-            },
-            |u| {
-                opened = Some(u.to_owned());
-                true
-            },
-        );
-        assert_eq!(copied.as_deref(), Some("482910"));
-        assert!(opened.is_none());
-        assert!(click.copied_in_delegate);
-        assert!(!click.opened_in_delegate);
-
-        // Open verified https sign-in link invokes opener
-        let mut copied = None;
-        let mut opened = None;
-        let mut click = Click {
-            id: "inbox:acc:t2".to_owned(),
-            category: Some(CATEGORY_SIGNIN_LINK.to_owned()),
-            action: Some(ACTION_OPEN_SIGNIN_LINK.to_owned()),
-            info: vec![
-                (INFO_ACCOUNT.to_owned(), "acc".to_owned()),
-                (INFO_THREAD.to_owned(), "t2".to_owned()),
-                (INFO_SIGNIN_LINK.to_owned(), "https://harbor.example/auth?t=xyz".to_owned()),
-            ],
-            copied_in_delegate: false,
-            opened_in_delegate: false,
-        };
-        apply_delegate_action(
-            &mut click,
-            |c| {
-                copied = Some(c.to_owned());
-                true
-            },
-            |u| {
-                opened = Some(u.to_owned());
-                true
-            },
-        );
-        assert!(copied.is_none());
-        assert_eq!(opened.as_deref(), Some("https://harbor.example/auth?t=xyz"));
-        assert!(!click.copied_in_delegate);
-        assert!(click.opened_in_delegate);
-
-        // Unsafe URL is NEVER opened
-        let mut opened = None;
-        let mut bad_click = Click {
-            id: "inbox:acc:t3".to_owned(),
-            category: Some(CATEGORY_SIGNIN_LINK.to_owned()),
-            action: Some(ACTION_OPEN_SIGNIN_LINK.to_owned()),
-            info: vec![
-                (INFO_ACCOUNT.to_owned(), "acc".to_owned()),
-                (INFO_THREAD.to_owned(), "t3".to_owned()),
-                (INFO_SIGNIN_LINK.to_owned(), "https://harbor.example@evil.com/phish".to_owned()),
-            ],
-            copied_in_delegate: false,
-            opened_in_delegate: false,
-        };
-        apply_delegate_action(
-            &mut bad_click,
-            |_| true,
-            |u| {
-                opened = Some(u.to_owned());
-                true
-            },
-        );
-        assert!(opened.is_none(), "unsafe URL with embedded @ must never be opened");
-        assert!(!bad_click.opened_in_delegate);
+            });
+            assert_eq!(copied.as_deref(), copies);
+            assert_eq!(click.copied_in_delegate, copies.is_some());
+        }
     }
 }

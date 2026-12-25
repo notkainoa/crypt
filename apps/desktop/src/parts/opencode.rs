@@ -132,7 +132,7 @@ fn note(k: &Kit, key: &str, words: String, problem: bool) -> El {
         .key(key.to_owned())
         .w_full()
         .min_h(22.0)
-        .px(20.0)
+        .px(24.0)
         .pb(6.0)
         .child(line)
 }
@@ -142,14 +142,14 @@ fn capabilities(k: &Kit, connected: bool) -> El {
     let i = theme::ink(k.dark);
     let icon_color = if connected { i.accent } else { i.muted };
     let items: [(&rune::Icon, &str, &str); 3] = [
-        (&icons::TRAY, "Smart sorting", "Important vs Other"),
-        (&icons::COMPOSE, "Draft replies", "Write in composer"),
-        (&icons::SLIDERS, "Natural rules", "Plain-English filters"),
+        (&icons::TRAY, "Sorting", "What needs you"),
+        (&icons::COMPOSE, "Drafts", "Replies to edit"),
+        (&icons::SLIDERS, "Rules", "In your own words"),
     ];
     let mut strip = row()
         .key("opencode-capabilities")
         .w_full()
-        .px(20.0)
+        .px(24.0)
         .pt(2.0)
         .pb(10.0)
         .gap(8.0)
@@ -224,15 +224,15 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
         .a11y_hidden();
     let status_line = match (status.on, status.address.as_deref()) {
         (true, Some(a)) => w::fill("Connected to {server}", &[("server", a)]),
-        (true, None) => "Optional AI engine · Connected".to_owned(),
-        (false, _) => "Optional AI engine · Not connected".to_owned(),
+        (true, None) => "Optional · Connected".to_owned(),
+        (false, _) => "Optional · Not connected".to_owned(),
     };
     let mut c = col().key("opencode-section").w_full().gap(2.0).child(
         row()
             .key("opencode-row")
             .w_full()
             .min_h(56.0)
-            .px(20.0)
+            .px(24.0)
             .py(10.0)
             .gap(12.0)
             .center_y()
@@ -300,7 +300,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
     }
     if !state.remote {
         return c.child(
-            row().key("opencode-other").w_full().px(20.0).pb(8.0).child(
+            row().key("opencode-other").w_full().px(24.0).pb(8.0).child(
                 button::<S>(
                     k,
                     "opencode-other-button",

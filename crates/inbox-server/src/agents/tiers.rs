@@ -6,18 +6,19 @@ use serde_json::Value;
 
 use super::Tier;
 
-/// Commands that only read.
+/// Commands that only read. (Not `NewsletterReading`: what the person opens is theirs, so an agent
+/// needs Manage to ask.)
 const READ: &[&str] = &[
     "Files", "FollowUps", "Quiet", "Rules", "DryRunRule", "ScreenedSenders", "SenderGroups", "Recommendations", "SenderInsights", "ProviderFacts", "People", "Mesh", "OpenCodeStatus", "LabelImpact", "Discover", "DiscoverAccount", "ListGoogleClients", "SignInClients", "CheckGoogleClient", "Invitation", "CheckStep", "Unreadable", "Snoozes", "ImageSenders", "GetDraft",
     "ListDrafts", "Attachment", "DraftRows", "Outgoing", "ListOutgoing", "MailReceipt", "MailSummary", "BulkParts", "SentCounts", "Directory", "View", "InboxSplits", "StackPreview", "Search", "SearchMail", "SearchMessages", "WatchEvents", "SearchServer", "Locate", "Reader", "ListChanges",
-    "FindInConversation", "Summaries", "ConversationTriage", "MonthCounts", "ReaderTail", "ReaderEarlier", "ReaderWithBodies", "Hydrate", "RichBody", "Body", "NewMail", "Probe", "Open",
+    "FindInConversation", "Summaries", "FoundAmong", "ConversationTriage", "MonthCounts", "ReaderTail", "ReaderEarlier", "ReaderWithBodies", "Hydrate", "RichBody", "Body", "NewMail", "Probe", "Open",
     // Aplos reads (the settings' view never holds a key).
     "AiConfigGet", "TriageStatus", "TriageListRules", "AiChatSessions", "AiChatLoad", "AiUnifiedSearch", "AiRecentSearches",
 ];
 
 /// Changes undo takes back, drafts, and what only steers this Mac's own work.
 const ORGANIZE: &[&str] = &[
-    "FollowUp", "Unfollow", "Mute", "ApplyRecommendation", "DismissRecommendation", "BeginDraft", "PutDraft", "ContinueDraft", "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments", "DismissRepair", "RefreshIdentities",
+    "FollowUp", "Unfollow", "Mute", "ApplyRecommendation", "DismissRecommendation", "BeginDraft", "PutDraft", "ContinueDraft", "AttachBytes", "AttachPart", "AttachCopy", "RemoveAttachment", "ReorderAttachments", "DismissRepair", "RefreshIdentities",
     "RetryUnreadable", "Snooze", "Unsnooze", "CancelSend", "SaveDraftParts", "UndoDiscardDraft", "SaveDraft", "CancelAttachment", "DiscardDraft", "UndoSend", "DiscardHeldSend", "SubmitMail",
     "UndoMail", "SubmitMailAll", "SubmitMailKeys", "SubmitMailBatch", "Sync", "CheckNow", "CheckNew", "FlushDraft", "ResolveDraft", "Act", "Undo", "CloseReader", "CloseReaderFor", "VisibleScope", "RowsInView", "SetForeground", "SyncPages",
     // Aplos: moving a conversation, the suggested actions' state, re-triage (capped per call).

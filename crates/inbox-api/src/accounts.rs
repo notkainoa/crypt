@@ -259,7 +259,7 @@ pub enum Authority {
     LocalOnly,
     Refused,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub can_send: bool,
     pub open: bool,
@@ -380,7 +380,7 @@ pub struct Trouble {
     #[serde(default, with = "inbox_domain::statics::opt")]
     pub reason: Option<inbox_domain::statics::Text>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     /// Round 13: the last check of this account against the provider's own counts (after a
     /// first pass, and at most every six hours once caught up): in step, or what differs. None
@@ -503,6 +503,10 @@ pub struct DirectoryPage {
     /// `starred`, which are only what has been downloaded so far. None when every account's
     /// count is its own.
     pub provider_inbox: Option<Count>,
+    /// Needs you's count for every inbox (`@inboxes`, and each account's inbox by its mailbox id),
+    /// by the rule that inbox's own list has: the number beside Inbox wherever the person is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs_you: Vec<(String, Count)>,
     pub provider_starred: Option<Count>,
     pub starred: Count,
 }

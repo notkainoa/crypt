@@ -30,6 +30,7 @@ pub fn search(k: &Kit, mail: &Mail) -> Option<El> {
     let mut list = col().key("search-tips").role("list").label("Search tips").w_full().px(f::SIDE_PAD).pt(4.0).pb(24.0).gap(14.0).transition(rune::Transition::none()).instant_changes();
     list = list.child(text("Tips").key("tips-heading").font(weight(ty::ROW, 600.0)).color(i.text).role("heading").level(2).label("Tips"));
     for (n, (typed, finds)) in TIPS.iter().enumerate() {
+        let finds = crate::keys::here(finds);
         list = list.child(
             col()
                 .key(format!("tip-{n}"))
@@ -38,7 +39,7 @@ pub fn search(k: &Kit, mail: &Mail) -> Option<El> {
                 .w_full()
                 .gap(1.0)
                 .child(text((*typed).to_owned()).font(weight(ty::UI, 560.0)).color(i.text).truncate().a11y_hidden())
-                .child(text((*finds).to_owned()).font(ty::UI).color(i.muted).truncate().a11y_hidden()),
+                .child(text(finds).font(ty::UI).color(i.muted).truncate().a11y_hidden()),
         );
     }
     Some(list)

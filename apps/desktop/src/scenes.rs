@@ -41,6 +41,18 @@ fn open_longest(s: &mut App) {
     }
 }
 
+/// The list's `n`th sender's row (from 0).
+fn nth_sender(s: &App, n: usize) -> Option<String> {
+    s.mail.list().held().iter().filter_map(|r| if let Row::Sender(f) = r { Some(f.id.clone()) } else { None }).nth(n)
+}
+
+/// Opens the list's `n`th sender's row, the cursor on it.
+fn open_sender(s: &mut App, n: usize) {
+    if let Some(id) = nth_sender(s, n) {
+        s.step(Event::Sender(id, crate::mail::fold::Act::Toggle));
+    }
+}
+
 /// The add account form on Google, saying `status`.
 fn google(s: &mut App, status: Status) {
     s.step(Event::OpenSettings);
@@ -144,6 +156,22 @@ fn join(s: &mut App, preview: Option<inbox_api::mesh::JoinPreview>) {
     j.preview = preview;
     s.servers.joining = Some(j);
 }
+
+/// A message being written to `to`, new or a forward.
+fn written_to(s: &mut App, mode: crate::compose::Mode, to: &str) {
+    preset(s, PresetId::Column);
+    if mode == crate::compose::Mode::Forward
+        && let Some(id) = longest(s)
+    {
+        s.step(Event::Activate(Item::Thread(id)));
+    }
+    s.step(Event::Compose(mode));
+    s.composer.paste_recipients(crate::compose::Field::To, to);
+}
+
+const ONE: &str = "Priya Shah <priya.shah@fieldnote.example>, ";
+const FIVE: &str = "Priya Shah <priya.shah@fieldnote.example>, Aleksandra Wiśniewska-Kowalczyk <a.wk@fieldnote.example>, Jo <jo@fieldnote.example>, Tomás Ortega <tomas@fieldnote.example>, Hana Sato <hana@fieldnote.example>, ";
+const LONG: &str = "the.whole.accounts.receivable.team.for.northern.europe@subsidiaries.fieldnote.example, ";
 
 fn mid_reply(s: &mut App) {
     preset(s, PresetId::Column);
@@ -320,6 +348,54 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         open_longest(s);
     }),
+    // Everything with someone (parts/between.rs): someone the person wrote they'd do something for,
+    // someone they didn't, and someone there's no mail with.
+    ("person", |s| with(s, "ines@fieldnote.example")),
+    ("person-plain", |s| with(s, "lucy.brennan@postbox.example")),
+    ("person-none", |s| with(s, "nobody.yet@postbox.example")),
+    // Needs you as a usual day has it (nothing, one, three): made by marking the demo's others done.
+    ("needs-0", |s| needs(s, &[])),
+    ("needs-1", |s| needs(s, &["INV-2026-0941"])),
+    ("needs-3", |s| needs(s, USUAL)),
+    ("needs-3-keys", |s| {
+        needs(s, USUAL);
+        moves(s, 1);
+    }),
+    // The first start after the sorting changed.
+    ("needs-sorted-again", |s| {
+        needs(s, USUAL);
+        let at_ms = s.mail.clock().now_ms;
+        let moved = inbox_api::SortedAgain { at_ms, came: 2, left: 18, came_keys: s.mail.list().held().iter().filter_map(|r| if let Row::Thread(t) = r { Some(t.key.clone()) } else { None }).skip(1).collect(), to_updates: 16, done: true };
+        s.mail.ai.status = Some(inbox_api::TriageStatus { sorted_again: Some(moved), ..Default::default() });
+    }),
+    // Its worst case: names, summaries and reasons far too long, and one with none of them.
+    ("needs-long", |s| {
+        needs(s, USUAL);
+        s.mail.sample_rows(|n, t| {
+            let (name, summary) = match n {
+                0 => ("Wolfeschlegelsteinhausenbergerdorff-Featherstonehaugh Partnership (Accounts Receivable, Northern Region)", Some("Unpaid ".to_owned() + &"consolidated intercompany reconciliation adjustment ".repeat(5))),
+                1 => ("\u{4f50}\u{85e4}\u{3000}\u{5065}\u{592a}\u{90ce}", Some("\u{62ff}".repeat(80))),
+                _ => ("averyveryverylongaddresswithnobreaksanywhereinit@subdomain.of.a.subdomain.example", None),
+            };
+            t.participants = name.to_owned();
+            t.facts.sender = name.to_owned();
+            t.lead = name.to_owned();
+            for p in &mut t.people {
+                p.name = name.to_owned();
+            }
+            if summary.is_none() {
+                t.facts.subject = String::new();
+            }
+            if let Some(r) = &mut t.triage {
+                r.short_summary = summary;
+                r.triage_rev += 1000;
+            }
+        });
+    }),
+    // A likely scam on its row in Updates.
+    ("needs-warning", |s| {
+        tab_with(s, "Quick favour");
+    }),
     // Split view (shell/split.rs), as Settings › Appearance › View chooses it: the keys on the
     // third conversation, which reads beside the list. A window narrower than Split's width
     // draws the same state as Zen (split-view-narrow is for capturing at such a size).
@@ -378,6 +454,19 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         s.step(Event::Compose(crate::compose::Mode::New));
     }),
+    // Pre-send ask: a file spoken of and not there, and no subject, caught once on Send.
+    ("zen-compose-ask", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::Compose(crate::compose::Mode::New));
+        s.composer.pick(crate::compose::Field::To, "Priya Shah <priya.shah@gmail.com>".to_owned());
+        s.composer.edit(crate::compose::Field::Body).replace_text("Hi Priya,\n\nThanks for sending over the draft. I've attached the new timeline and will share final numbers before Friday.\n\nBest,\nJordan".to_owned());
+        s.composer.edited(crate::compose::Field::Body);
+        s.step(Event::SendMessage);
+    }),
+    ("compose-one", |s| written_to(s, crate::compose::Mode::New, ONE)),
+    ("compose-five", |s| written_to(s, crate::compose::Mode::New, FIVE)),
+    ("compose-long", |s| written_to(s, crate::compose::Mode::New, LONG)),
+    ("forward-one", |s| written_to(s, crate::compose::Mode::Forward, ONE)),
     ("zen-find", |s| {
         preset(s, PresetId::Column);
         s.step(Event::FindWith("planning".into()));
@@ -565,7 +654,7 @@ pub const SCENES: &[Scene] = &[
     ("add-account-offline", |s| form(s, Status::Failed(Fault::Offline))),
     ("add-account-password", |s| form(s, Status::Failed(Fault::AuthRequired))),
     ("add-account-certificate", |s| form(s, Status::Failed(Fault::Certificate))),
-    ("add-account-taken", |s| form(s, Status::Failed(Fault::Invalid))),
+    ("add-account-taken", |s| form(s, Status::Failed(Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::InvalidRequest, "accountAlreadyHere"))))),
     // Google: one button, the quiet wait, and the paste field only where the browser can't
     // hand the sign-in back.
     ("add-google", |s| google(s, Status::Editing)),
@@ -904,10 +993,80 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         scope(s, inbox_core::views::BUCKET_NEWSLETTERS);
     }),
-    ("newsletters-cleanup", |s| {
+    ("newsletters-reading", |s| {
         preset(s, PresetId::Column);
         scope(s, inbox_core::views::BUCKET_NEWSLETTERS);
-        s.step(Event::OpenNewslettersCleanup);
+        s.step(Event::Reading(crate::mail::reading::Act::Open));
+    }),
+    ("newsletters-issue", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_NEWSLETTERS);
+        s.step(Event::Activate(match s.mail.list().items().into_iter().find(|i| matches!(i, Item::Thread(_))) {
+            Some(i) => i,
+            None => return,
+        }));
+    }),
+    // The worst realistic mail (inbox-core data/worst.rs; run with INBOX_DEMO_WORST=1): the list
+    // as it opens is `zen`; these open its hardest conversations.
+    ("worst-long", |s| open_subject(s, "Benachrichtigungseinstellungen")),
+    ("worst-crowd", |s| open_subject(s, "All hands: forty people")),
+    ("worst-chain", |s| open_subject(s, "the thread that never ends")),
+    ("worst-rtl", |s| open_subject(s, "موعد الاجتماع")),
+    ("worst-nobody", |s| open_subject(s, "?")),
+    ("worst-reply", |s| {
+        open_subject(s, "All hands: forty people");
+        s.step(Event::Compose(crate::compose::Mode::ReplyAll));
+    }),
+    // Low-priority mail by sender (INBOX_DEMO_LOUD=3000 for a mailbox's worth of it).
+    ("updates", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetTab(inbox_core::views::HOME_UPDATES));
+    }),
+    // `#` on a sender with many: it asks first.
+    ("updates-delete", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetTab(inbox_core::views::HOME_UPDATES));
+        let most = s.mail.list().held().iter().filter_map(|r| if let Row::Sender(f) = r { Some((f.rest().len(), f.id.clone())) } else { None }).max();
+        if let Some((_, id)) = most {
+            s.step(Event::Point(crate::mail::Item::Sender(id.clone())));
+            s.step(Event::Sender(id, crate::mail::fold::Act::Delete));
+        }
+    }),
+    ("updates-open", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetTab(inbox_core::views::HOME_UPDATES));
+        open_sender(s, 1);
+    }),
+    ("everything-else", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_EVERYTHING_ELSE);
+    }),
+    ("everything-else-done", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_EVERYTHING_ELSE);
+        if let Some(id) = nth_sender(s, 0) {
+            s.step(Event::Sender(id, crate::mail::fold::Act::Done));
+        }
+    }),
+    // The same, taken back: every one of them is there again.
+    ("everything-else-undone", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_EVERYTHING_ELSE);
+        if let Some(id) = nth_sender(s, 0) {
+            s.step(Event::Sender(id, crate::mail::fold::Act::Done));
+            s.step(Event::Undo);
+        }
+    }),
+    // Done in Receipts: the row stays, and the notice says so.
+    ("records-done", |s| {
+        preset(s, PresetId::Column);
+        scope(s, inbox_core::views::BUCKET_RECORDS);
+        moves(s, 1);
+        s.step(Event::Archive);
+    }),
+    ("settings-inbox", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettingsAt("fold-senders"));
     }),
     // T3 Code built-in theme (elevated sidebar + flush mail canvas with crisp square seam).
     ("t3code-inbox", |s| {
@@ -925,6 +1084,77 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
         s.step(Event::ToggleSidebar);
     }),
+    // The sidebar hidden, and mail that has stopped: the folders' glyph says so.
+    ("sidebar-hidden-sign-in", |s| {
+        preset(s, PresetId::Column);
+        trouble(s, inbox_api::TroubleKind::SignIn, None);
+        s.step(Event::ToggleSidebar);
+    }),
+    ("sidebar-hidden-not-syncing", |s| {
+        preset(s, PresetId::Column);
+        trouble(s, inbox_api::TroubleKind::Unavailable, Some("serverUnreachable"));
+        s.step(Event::ToggleSidebar);
+    }),
+    // The list has mail, and its account has stopped: the line above it (at 520 wide too).
+    ("list-stopped", |s| {
+        preset(s, PresetId::Column);
+        trouble(s, inbox_api::TroubleKind::Unavailable, Some("serverUnreachable"));
+    }),
+    // (One account: its own line at the sidebar's foot.)
+    ("list-stopped-one", |s| {
+        preset(s, PresetId::Column);
+        s.mail.show_one();
+        trouble(s, inbox_api::TroubleKind::Unavailable, Some("serverUnreachable"));
+    }),
+    ("list-stopped-sign-in", |s| {
+        preset(s, PresetId::Column);
+        trouble(s, inbox_api::TroubleKind::SignIn, None);
+        s.step(Event::DismissNotice);
+    }),
+    ("list-stopped-locked", |s| {
+        preset(s, PresetId::Column);
+        trouble(s, inbox_api::TroubleKind::SignIn, Some("accountLocked"));
+        s.step(Event::DismissNotice);
+    }),
+    ("list-stopped-offline", |s| {
+        preset(s, PresetId::Column);
+        let now = s.mail.clock().now_ms;
+        s.mail.show_offline(now - 3 * 3_600_000);
+    }),
+    // (One account: its own line at the sidebar's foot.)
+    ("list-stopped-offline-one", |s| {
+        preset(s, PresetId::Column);
+        s.mail.show_one();
+        let now = s.mail.clock().now_ms;
+        s.mail.show_offline(now - 3 * 3_600_000);
+    }),
+    ("list-stopped-split", |s| {
+        split_view(s, 0);
+        open_longest(s);
+        trouble(s, inbox_api::TroubleKind::Unavailable, Some("serverUnreachable"));
+    }),
+    // A folder the server won't open: at its row, and in its account's line in Settings.
+    ("folder-refused", |s| {
+        preset(s, PresetId::Column);
+        s.mail.show_refused();
+        s.step(Event::ToggleLabelSection);
+    }),
+    // (In a narrow window, where the folders are in the drawer.)
+    ("folder-refused-drawer", |s| {
+        preset(s, PresetId::Column);
+        s.mail.show_refused();
+        s.step(Event::ToggleLabelSection);
+        s.step(Event::ToggleSwitcher);
+    }),
+    ("folder-refused-settings", |s| {
+        preset(s, PresetId::Column);
+        s.mail.show_refused();
+        s.step(Event::OpenSettingsAt("accounts-heading"));
+    }),
+    ("sidebar-locked", |s| {
+        preset(s, PresetId::Column);
+        trouble(s, inbox_api::TroubleKind::SignIn, Some("accountLocked"));
+    }),
     ("t3code-thread", |s| {
         preset(s, PresetId::Column);
         s.step(Event::SetViewLayout(inbox_core::settings::ViewLayout::Zen));
@@ -941,13 +1171,56 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
         s.step(Event::OpenSettingsAt("theme"));
     }),
+    // Settings › General with Quiet hours enabled (10:00 PM – 7:00 AM, Every day).
+    ("settings-quiet-hours", |s| {
+        preset(s, PresetId::Column);
+        let qh = inbox_core::QuietHours { enabled: true, ..inbox_core::QuietHours::default() };
+        s.step(Event::SetQuietHours(qh));
+        s.step(Event::OpenSettingsAt("quiet-hours"));
+        s.step(Event::DismissNotice);
+    }),
 ];
+
+/// A usual day's three: a bill, an approval and an invitation.
+const USUAL: &[&str] = &["INV-2026-0941", "Q3 ", "Conflict viewer design review"];
+
+/// Needs you with only the conversations whose subject has one of `keep`.
+fn needs(s: &mut App, keep: &[&str]) {
+    preset(s, PresetId::Column);
+    for _ in 0..80 {
+        let next = s.mail.list().held().iter().find_map(|r| match r {
+            Row::Thread(t) if !keep.iter().any(|w| t.facts.subject.contains(w)) => Some(t.key.clone()),
+            _ => None,
+        });
+        let Some(key) = next else { break };
+        s.step(Event::ArchiveItem(Item::Thread(key)));
+        s.step(Event::DismissNotice);
+    }
+    s.step(Event::DismissNotice);
+}
+
+/// Everything with an address.
+fn with(s: &mut App, address: &str) {
+    preset(s, PresetId::Column);
+    s.step(Event::FindWith(format!("with:{address} ")));
+}
+
+/// The first account's mail stopped three hours ago.
+fn trouble(s: &mut App, kind: inbox_api::TroubleKind, reason: Option<&'static str>) {
+    let now = s.mail.clock().now_ms;
+    s.mail.show_trouble(inbox_api::Trouble { kind, since_ms: now - 3 * 3_600_000, attempts: 9, next_attempt_ms: None, reason });
+}
 
 /// The inbox's tab that lists a conversation whose subject has `words` (Important, then Other),
 /// with the cursor on it.
 fn tab_with(s: &mut App, words: &str) -> Option<Key> {
     preset(s, PresetId::Column);
-    for _ in 0..3 {
+    let tabs = s.mail.tabs().len().max(1);
+    for n in 0..=tabs {
+        // On none of the inbox's tabs: All mail has it, whatever it was filed as.
+        if n == tabs {
+            scope(s, "@live");
+        }
         let found = s.mail.list().held().iter().position(|r| matches!(r, Row::Thread(t) | Row::Member { row: t, .. } if t.facts.subject.contains(words)));
         if let Some(at) = found {
             let key = match &s.mail.list().held()[at] {

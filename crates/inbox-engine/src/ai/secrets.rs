@@ -273,6 +273,13 @@ pub fn is_demo_env() -> bool {
     std::env::var_os("INBOX_DEMO").is_some_and(|v| v == "1")
 }
 
+/// Whether the demo's mail is sorted on this device, as a real mailbox's is with AI off, instead of
+/// coming with written summaries. Only in a development build, with `INBOX_DEMO_UNSORTED=1`: what
+/// the app looks like before any AI has run.
+pub fn demo_unsorted() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("INBOX_DEMO_UNSORTED").is_some_and(|v| v == "1")
+}
+
 /// Whether live external LLM calls are allowed while in demo mode (`INBOX_DEMO_LIVE_AI=1`).
 pub fn demo_live_ai_allowed() -> bool {
     std::env::var_os("INBOX_DEMO_LIVE_AI").is_some_and(|v| v == "1")
@@ -288,11 +295,14 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             let dir = std::env::temp_dir().join(format!(
-                "inbox-ai-secrets-{name}-{}-{stamp}",
+                "inbox-ai-secrets-{name}-{}-{stamp}-{n}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).expect("mkdir");

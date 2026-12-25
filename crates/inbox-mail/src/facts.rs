@@ -140,7 +140,7 @@ pub fn decode_words(s: &str) -> String {
         let parsed = (|| {
             let (charset, t) = tail.split_once('?')?;
             let (enc, t) = t.split_once('?')?;
-            let end = t.find("?=")?;
+            let end = crate::encoded_end(t)?;
             let payload = &t[..end];
             let bytes = match enc {
                 "B" | "b" => base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload.trim_end_matches('=')).ok()?,
@@ -193,13 +193,18 @@ pub fn rfc5322_date(v: &str) -> Option<i64> {
     let v = v.split_once(',').map_or(v, |(_, r)| r);
     let t: Vec<&str> = v.split_whitespace().collect();
     let (d, m, y, time) = (t.first()?.parse::<i64>().ok()?, month(t.get(1)?)?, t.get(2)?.parse::<i64>().ok()?, t.get(3)?);
-    let y = if y < 50 { y + 2000 } else if y < 100 { y + 1900 } else { y };
     let hms: Vec<i64> = time.split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
     let (h, mi, s) = (*hms.first()?, *hms.get(1)?, hms.get(2).copied().unwrap_or(0));
+    // Numbers no clock or calendar has (their sums overflow): no date.
+    if !(0..=9999).contains(&y) || !(1..=31).contains(&d) || !(0..=24).contains(&h) || !(0..=60).contains(&mi) || !(0..=60).contains(&s) {
+        return None;
+    }
+    let y = if y < 50 { y + 2000 } else if y < 100 { y + 1900 } else { y };
     let zone = t.get(4).copied().unwrap_or("+0000");
     let off = match zone.as_bytes().first() {
+        // Four digits after the sign. Fewer ("+01"), or none there ("+é"), is as good as no zone.
         Some(b'+' | b'-') if zone.len() >= 5 => {
-            let n: i64 = zone[1..5].parse().ok()?;
+            let n: i64 = zone.get(1..5).map_or(Some(0), |n| n.parse().ok())?;
             let m = (n / 100) * 60 + n % 100;
             if zone.starts_with('-') { -m } else { m }
         }
@@ -229,4 +234,57 @@ pub fn message(bytes: &[u8]) -> Option<MessageFacts> {
         }
     }
     any.then_some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_date_with_a_broken_zone_is_still_read() {
+        let noon = Some(1_796_119_200_000);
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00 +0000"), noon);
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00 +0100"), Some(1_796_115_600_000));
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00 -0500"), Some(1_796_137_200_000));
+        // Cut inside a character, this closed the reader of an attached message.
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00 +123\u{00e9}"), noon);
+        // As before: a short zone, or none, is UTC.
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00 +01"), noon);
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00 GMT"), noon);
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00"), noon);
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00 +abcd"), None);
+        assert_eq!(rfc5322_date("Mon, 1 Dec 2026 10:00:00 -\u{00e9}\u{00e9}"), None);
+    }
+
+    #[test]
+    fn a_date_no_calendar_has_is_no_date() {
+        for bad in [
+            "1 Jan 99999 00:00:00 +0000",
+            "1 Jan 99999999999999999 00:00:00 +0000",
+            "1 Jan -9223372036854775808 00:00:00 +0000",
+            "9223372036854775807 Jan 2026 00:00:00 +0000",
+            "1 Jan 2026 9999999999999999:00:00 +0000",
+        ] {
+            assert_eq!(rfc5322_date(bad), None, "{bad}");
+        }
+        assert_eq!(rfc5322_date("31 Dec 1969 23:59:59 +0000"), Some(-1_000));
+        assert_eq!(rfc5322_date("19 Jan 2038 03:14:07 +0000"), Some(2_147_483_647_000));
+        assert_eq!(rfc5322_date("1 Jan 26 00:00:00 +0000"), Some(1_767_225_600_000));
+        assert_eq!(rfc5322_date("1 Jan 1999 00:00:00 +0000"), rfc5322_date("1 Jan 99 00:00:00 +0000"));
+    }
+
+    #[test]
+    fn a_header_of_unfinished_words_is_read_once() {
+        // Not by the book, but written: spaces and question marks left as they are.
+        assert_eq!(decode_words("=?utf-8?Q?Hello world?="), "Hello world");
+        assert_eq!(decode_words("=?utf-8?Q?How are you??="), "How are you?");
+        assert_eq!(decode_words("=?utf-8?Q?caf=C3=A9?= at =?utf-8?Q?no=6Fn?="), "caf\u{e9} at noon");
+        assert_eq!(decode_words("=?utf-8?B?4oI=?= =?utf-8?B?rA==?="), "\u{20ac}");
+        assert_eq!(decode_words("=?utf-8?Q?cut off"), "=?utf-8?Q?cut off");
+        for bomb in [format!("{}?=", "=?a?B?x".repeat(60_000)), "=?a?Q?x".repeat(60_000)] {
+            let t = std::time::Instant::now();
+            assert!(decode_words(&bomb).starts_with("=?a?"));
+            assert!(t.elapsed() < std::time::Duration::from_secs(1), "took {:?}", t.elapsed());
+        }
+    }
 }

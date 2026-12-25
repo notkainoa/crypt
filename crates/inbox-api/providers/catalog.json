@@ -18828,7 +18828,7 @@
    "required": false,
    "url": null
   },
-  "note": "POP3 only (mailhost.zen.co.uk:995); no IMAP, so Crypt cannot sync.",
+  "note": "POP3 only (mailhost.zen.co.uk:995); no IMAP, so Aplos Mail can't sync.",
   "brand_color": "#51abaa",
   "logo_url": "https://www.zen.co.uk/resources/images/default-source/image-library/icons/logo.svg",
   "sources": [

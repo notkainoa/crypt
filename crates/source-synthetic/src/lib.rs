@@ -2,6 +2,7 @@
 //! enriched with realistic mail headers (`List-Unsubscribe`, `Signals`, DKIM auth), downloadable
 //! PDF/CSV/ICS/JPEG attachments, and cohesive Aplos RAG showcase clusters.
 mod attachments;
+mod loud;
 mod showcase;
 
 use inbox_core::{LocalClock, data, model as m};
@@ -17,11 +18,14 @@ pub struct Synthetic {
 pub fn accounts(seed: u32, epoch_ms: i64, offset_seconds: i32, scale: usize) -> Vec<Synthetic> {
     let clock = LocalClock::new(epoch_ms, offset_seconds);
     let data = data::generate(clock, seed, scale);
-    let extra = if scale == 1 {
+    let mut extra = if scale == 1 {
         showcase::threads(&clock, &data.accounts)
     } else {
         Vec::new()
     };
+    if let Some(n) = s::lab_var!("INBOX_DEMO_LOUD").ok().and_then(|v| v.parse::<usize>().ok()) {
+        extra.extend(loud::threads(&clock, &data.accounts, n.min(50_000)));
+    }
     let mut sources: Vec<_> = data
         .accounts
         .into_iter()

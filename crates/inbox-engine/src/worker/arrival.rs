@@ -106,7 +106,9 @@ impl Worker {
                 Some(seq),
             ) {
                 Ok(()) if !self.hydrating.contains_key(&(key.clone(), msg.clone())) => {
-                    self.arrival_body_stored(seq, &key, &msg)
+                    self.arrival_body_stored(seq, &key, &msg);
+                    // Read ahead before its turn came: sorted with its text all the same.
+                    self.aplos_enqueue_arrivals(&key.account, &std::collections::BTreeSet::from([key.clone()]));
                 }
                 Ok(()) => {}
                 Err(f) => crate::log::note("arrival body unavailable", f),

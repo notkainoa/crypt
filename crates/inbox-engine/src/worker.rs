@@ -1,6 +1,7 @@
 mod carry;
 mod check;
 mod damage;
+mod diagnose;
 mod google_clients;
 mod draft_sync;
 mod server_search;
@@ -23,6 +24,7 @@ mod pacing;
 mod scheduling;
 mod submission;
 mod outfiles;
+mod outgoing;
 mod labels;
 mod batch;
 mod scrub;
@@ -85,6 +87,14 @@ pub(super) enum Push {
         pairs: Vec<(i64, String)>,
         ack: oneshot::Sender<Result<()>>,
     },
+    /// Which folders may be written to, asked at the end of a round.
+    Rights {
+        a: String,
+        epoch: u64,
+        writable: Vec<s::WritableFolder>,
+        asked: BTreeSet<String>,
+        ack: oneshot::Sender<Result<()>>,
+    },
     CheckStep {
         command: Command,
         reply: oneshot::Sender<Result<Answer>>,
@@ -119,6 +129,13 @@ pub(super) enum Push {
         ends_page: bool,
         ack: oneshot::Sender<Result<()>>,
     },
+    /// Gmail's own counts of labels, read beside the pages of a pass.
+    Counts {
+        a: String,
+        epoch: u64,
+        counts: Vec<s::Change>,
+        ack: oneshot::Sender<Result<()>>,
+    },
     /// Off-actor async LLM triage batch completed: settle tokens + CAS-fenced records on actor.
     TriageSettle {
         epoch: u64,
@@ -145,6 +162,8 @@ pub(super) enum Push {
 }
 struct Watch {
     cooldown: Arc<std::sync::Mutex<pacing::Cooldown>>,
+    /// What it may still read from Gmail at full speed (pacing.rs).
+    head_start: Arc<std::sync::atomic::AtomicUsize>,
     writing: bool,
     run: u64,
     limit: Option<usize>,
@@ -157,6 +176,14 @@ struct Watch {
     fail_since: Option<i64>,
     /// Sign-in needed because the person's own Google client refused ("clientInvalid"…).
     sign_in_reason: Option<&'static str>,
+    /// The folders its server won't open, as last told.
+    refused: BTreeSet<String>,
+    /// A send that failed, and changes that did: each goes again in its own time, and mail comes
+    /// in meanwhile (outgoing.rs).
+    sends: outgoing::Held,
+    changes: outgoing::Held,
+    /// The most changes a batch takes: fewer after one fails, until what fails is alone.
+    batch_max: usize,
     state: SyncState,
     job: Option<AbortHandle>,
     request: Option<u64>,
@@ -169,8 +196,23 @@ struct Watch {
     /// When a round or a look for new mail last ended well (UTC ms, 0: none yet): the window
     /// coming forward within live::FRESH_FOR of it looks no further.
     fresh_ms: i64,
+    /// The same by the clock that only goes forward, or when a look between two changes began: how
+    /// old the last one is, for the next such look (`look_between`).
+    checked: Option<Instant>,
+    /// A change has just finished, and no look or round has begun since.
+    after_change: bool,
+    /// The server said there is new mail while a change was being made.
+    news: bool,
+    /// Where the inbox stood when listening last found something newer than the last round had seen
+    /// (`Imap::idle_inbox`): the same again is no news.
+    stood: Option<source_imap::Stand>,
+    /// The look between two changes under way, by its `run`. It has the account's one job and
+    /// counts as a change being made (`writing`), so that nothing else begins meanwhile.
+    between: Option<u64>,
     /// When IMAP writable-folder rights were last refreshed (avoid SELECTing every folder on every poll).
     rights_checked: Option<Instant>,
+    /// The folders whose rights were asked for then, with those that may not be written to.
+    rights_asked: BTreeSet<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DialMode {
@@ -217,7 +259,8 @@ enum Done {
     Invitations {
         id: u64,
         key: Key,
-        answer: Option<(String, inbox_mail::invite::Partstat)>,
+        message: String,
+        answer: Option<invites::Asked>,
         result: Result<invites::Read>,
     },
     /// A Microsoft sign-in ended (round 12).
@@ -496,7 +539,7 @@ enum Done {
     },
     Idle {
         a: String,
-        result: Result<bool>,
+        result: Result<Option<source_imap::Stand>>,
     },
     Unsubscribed {
         a: String,
@@ -543,6 +586,8 @@ enum Done {
         draft: AiDraft,
     },
 }
+/// The largest part read whole; a longer text shows its beginning (`Store::mark_cut`).
+const TEXT_WHOLE: usize = 8 * 1024 * 1024;
 enum Bodies {
     PrefetchLimit,
     /// Metadata, parts, and the parts only begun (over the reader's limit).
@@ -621,6 +666,10 @@ struct Worker {
     repairs: BTreeMap<String, (u64, AbortHandle)>,
     /// Accounts deleting provider copies of drafts sent or discarded here.
     cleaning: BTreeSet<String>,
+    /// Those whose last removal failed: when the next is tried.
+    clean_held: BTreeMap<String, outgoing::Held>,
+    /// A snooze that was due and couldn't come back.
+    snooze_held: outgoing::Held,
     /// IMAP accounts waiting in IDLE on their inbox.
     idlers: BTreeMap<String, AbortHandle>,
     /// A window of the app is active: check new mail every FOREGROUND_POLL.
@@ -704,6 +753,19 @@ struct Worker {
     /// Active streaming AI chat runs keyed by `run_id` -> `(session_id, cancel_token)` (worker/ai_chat.rs).
     chat_runs: BTreeMap<String, (String, crate::ai::provider::CancelToken)>,
 }
+/// The engine's own runtime: one thread for the work itself, and up to eight for jobs that
+/// block. Passwords, server names, attachments, the daily check and picture lookups all share
+/// those, so a slow few must not hold them all.
+fn io_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(8)
+        .thread_keep_alive(Duration::from_secs(2))
+        .thread_name("inbox-io")
+        .enable_all()
+        .build()
+        .map_err(|_| Fault::Closed)
+}
 #[allow(clippy::too_many_arguments, reason = "the worker's start: one call, each channel the engine hands it")]
 pub(super) fn run(
     o: Options,
@@ -723,14 +785,7 @@ pub(super) fn run(
     told: Arc<crate::mesh::Told>,
     read_flags: Arc<read::ReadFlags>,
 ) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .max_blocking_threads(2)
-        .thread_keep_alive(Duration::from_secs(2))
-        .thread_name("inbox-io")
-        .enable_all()
-        .build()
-        .map_err(|_| Fault::Closed)?;
+    let runtime = io_runtime()?;
     runtime.block_on(async move{
     let clock=LocalClock::now();
     inbox_api::state::on_damage(crate::api::write_check_marker);
@@ -798,7 +853,7 @@ attach::clean_partial(&o.profile);
     if o.automatic_sync&&!fixture&&let Ok((named,_))=inbox_store::plan::credential_handles(&o.profile){for h in named{secrets::tag(&h,true);}}
     }
     store.init_local_journal()?;
-    let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
+    let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),clean_held:Default::default(),snooze_held:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
       jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,triage:Default::default(),chat_runs:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
@@ -808,7 +863,7 @@ attach::clean_partial(&o.profile);
     crate::log::ok_or_note("space_ok failed", w.space_ok());
     for c in w.store.imap_accounts()?{w.track(c.name.clone());if w.store.imap_signin_needed(&c.name)?{
         w.accounts.get_mut(&c.name).ok_or(Fault::Invalid)?.state=SyncState::SignInNeeded;
-        w.meta.states.write().unwrap_or_else(|p|p.into_inner()).insert(c.name,SyncState::SignInNeeded);
+        w.publish_account(&c.name);
     }}
     // Accounts on a configuration file get a named client made from it (round 9), by the app
     // only (round 10: inboxctl runs it with `account adopt`).
@@ -831,12 +886,20 @@ attach::clean_partial(&o.profile);
     w.arrivals.cursor=w.store.newest_arrival()?;
     w.prefetch_images(true);
     w.store.enable_projection(clock.offset_s)?;
-    if (w.demo || w.store.demo_complete().unwrap_or(false))
+    if !crate::ai::secrets::demo_unsorted()
+        && (w.demo || w.store.demo_complete().unwrap_or(false))
         && w.store.triage_counts().ok().is_some_and(|(_, done)| done == 0)
     {
         let _ = w.store.seed_demo_triage(clock.now_ms);
     }
+    if w.demo {
+        w.demo_by_rules();
+        if inbox_source::lab_var_os!("INBOX_DEMO_LOUD").is_some() {
+            crate::log::ok_or_note("seed what the demo opened", w.store.seed_demo_reading(clock.now_ms));
+        }
+    }
     crate::log::ok_or_note("settle stale chat messages", w.store.settle_stale_chat_messages());
+    w.aplos_sort_with_new_rules();
     w.aplos_auto_catchup();
     if w.store.triage_counts().ok().is_some_and(|(q, _)| q > 0) {
         w.triage_kick();
@@ -867,6 +930,7 @@ attach::clean_partial(&o.profile);
     if w.peers.is_some(){w.roles_tick();}else{asks.close();}
     w.launch_check();
     w.resume_drafts();
+    w.compare_folders_once();
     crate::log::ok_or_note("check messages", w.tidy_checks());
     // Set up any outstanding outgoing transport.
     w.send_setup_soon();
@@ -893,10 +957,12 @@ attach::clean_partial(&o.profile);
       let hd=if w.auto&&w.path!=NetworkPath::Offline{w.accounts.iter().filter(|(a,s)|s.job.is_some()&&s.deep&&!w.heads.contains_key(*a)).map(|(_,s)|s.next_head).min()}else{None};
       let mut send_due=None;
       if w.auto && w.path!=NetworkPath::Offline{
-          for(a,s) in &w.accounts{if !s.writing && s.state!=SyncState::SignInNeeded
+          // (A look between two changes counts as writing, and gives way to a mail: schedule_mail.)
+          for(a,s) in &w.accounts{if (!s.writing || s.between.is_some()) && s.state!=SyncState::SignInNeeded
               && let Some(t)=w.store.next_hold(a)?{
                   let at=Instant::now()+Duration::from_millis((t-submission::now()).clamp(0,10_000) as u64);
                   let at=if matches!(s.state,SyncState::Retry{..}) {at.max(s.due)}else{at};
+                  let at=s.sends.until().map_or(at,|t|at.max(t));
                   if send_due.as_ref().is_none_or(|(prev,_):&(Instant,String)|at<*prev){send_due=Some((at,a.clone()));}
               }}
       }
@@ -905,6 +971,7 @@ attach::clean_partial(&o.profile);
       if w.auto && w.path!=NetworkPath::Offline{
           for a in w.accounts.keys(){if !w.cleaning.contains(a)&&(w.peers.is_none()||w.fetches(a))&& let Ok(Some(t))=w.store.draft_cleanup_next(a){
               let at=Instant::now()+Duration::from_millis((t-submission::now()).clamp(0,10_000) as u64);
+              let at=w.clean_held.get(a).and_then(outgoing::Held::until).map_or(at,|t|at.max(t));
               if clean_due.as_ref().is_none_or(|(prev,_):&(Instant,String)|at<*prev){clean_due=Some((at,a.clone()));}
           }}
       }
@@ -1077,6 +1144,7 @@ impl Worker {
             a,
             Watch {
                 cooldown: Default::default(),
+                head_start: Arc::new(s::download::GMAIL_IMAP_HEAD_START.into()),
                 writing: false,
                 epoch: self.epoch,
                 run: self.epoch,
@@ -1091,18 +1159,30 @@ impl Worker {
                 request: None,
                 delta: Delta::default(),
                 sign_in_reason: None,
+                sends: outgoing::Held::default(),
+                changes: outgoing::Held::default(),
+                batch_max: batch::MOST,
+                refused: BTreeSet::new(),
                 front_due: true,
                 head_ms: 0,
                 fresh_ms: 0,
+                checked: None,
+                after_change: false,
+                news: false,
+                stood: None,
+                between: None,
                 rights_checked: None,
+                rights_asked: BTreeSet::new(),
             },
         );
     }
     async fn seed(&mut self) -> Result<()> {
         if self.store.demo_complete()? {
-            let _ = self
-                .store
-                .seed_demo_triage(jiff::Timestamp::now().as_millisecond());
+            if !crate::ai::secrets::demo_unsorted() {
+                let _ = self
+                    .store
+                    .seed_demo_triage(jiff::Timestamp::now().as_millisecond());
+            }
             return Ok(());
         }
         let cfg = self.store.demo()?;
@@ -1129,9 +1209,11 @@ impl Worker {
             self.store
                 .record_sync_time(&d.account, jiff::Timestamp::now().as_millisecond())?;
         }
-        let _ = self
-            .store
-            .seed_demo_triage(jiff::Timestamp::now().as_millisecond());
+        if !crate::ai::secrets::demo_unsorted() {
+            let _ = self
+                .store
+                .seed_demo_triage(jiff::Timestamp::now().as_millisecond());
+        }
         Ok(())
     }
     fn flush_pending_fresh(&mut self) -> Result<()> {
@@ -1221,7 +1303,8 @@ impl Worker {
         let kind = |t: Trouble| match t.kind {
             TroubleKind::Offline => "offline",
             TroubleKind::SignIn => "signIn",
-            TroubleKind::ServerRefusing | TroubleKind::Certificate => "serverRefusing",
+            TroubleKind::ServerRefusing => "serverRefusing",
+            TroubleKind::Certificate => "certificate",
             TroubleKind::RateLimited => "rateLimited",
             TroubleKind::Unavailable => "unavailable",
             TroubleKind::Storage => "storage",
@@ -1236,6 +1319,10 @@ impl Worker {
             ("held", _) if o.due_ms > now => Some(Waiting { reason: "held", next_try_ms: Some(o.due_ms) }),
             ("held" | "uncertain" | "unconfirmed", _) if self.path == NetworkPath::Offline => Some(Waiting { reason: "offline", next_try_ms: None }),
             ("held" | "uncertain" | "unconfirmed", Some(t)) => Some(Waiting { reason: kind(t), next_try_ms: t.next_attempt_ms }),
+            // The account is fine and this send isn't: why, and when it goes again.
+            ("held" | "uncertain", None) if let Some((why, at)) = self.accounts.get(&o.account).and_then(|w| w.sends.told()) => {
+                Some(Waiting { reason: kind(Trouble { kind: why.trouble_kind(), since_ms: now, attempts: 0, next_attempt_ms: None, reason: None }), next_try_ms: Some(now + at.as_millis() as i64) })
+            }
             ("uncertain" | "unconfirmed", None) => Some(Waiting { reason: "checking", next_try_ms: None }),
             // Due and the account is fine: it goes on the next turn of the worker, where automatic
             // sync runs (the app); elsewhere only DriveOutgoing sends it.
@@ -1254,6 +1341,16 @@ impl Worker {
                 delta: s.delta.clone(),
             });
         }
+    }
+    /// Labels' counts read beside a pass. Once it has ended the local ones are true, and nothing
+    /// would forget these.
+    fn keep_counts(&mut self, a: &str, epoch: u64, counts: Vec<s::Change>) -> Result<()> {
+        let p = self.store.progress(a, source_gmail::STREAM)?;
+        if !self.accounts.get(a).is_some_and(|w| w.run == epoch) || p.checkpoint.is_some() && p.continuation.is_none() {
+            return Err(Fault::Stale);
+        }
+        self.store.ingest_counts(a, counts)?;
+        self.changed(vec![a.to_owned()], vec![], true, false, false, false)
     }
     /// Round 12: a place whose pass has ended: the provider's count it was shown with is
     /// compared once with the local one (a difference logged with both: sync lost or kept
@@ -1301,7 +1398,9 @@ impl Worker {
         if self.store.pending_changes(a)? > 0 {
             return Err(Fault::Stale);
         }
-        let inbox = self.store.collection_role(a, "inbox")?;
+        // Gmail's own count is its Inbox's; any other server is asked for each folder read here.
+        let gmail = self.google_config(a)?.is_some() || self.config(a).is_ok_and(|c| c.caps.split_whitespace().any(|v| v.eq_ignore_ascii_case("X-GM-EXT-1")));
+        let places = if gmail { vec![self.store.collection_role(a, "inbox")?] } else { self.store.read_folders(a)? };
         let remote = self.remote(a)?;
         let dir = self.dir.clone();
         let epoch = self.accounts.get(a).ok_or(Fault::Invalid)?.epoch;
@@ -1309,7 +1408,7 @@ impl Worker {
         self.jobs.spawn(async move {
             let result = async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
-                let counts = src.place_counts(std::slice::from_ref(&inbox)).await?;
+                let counts = src.place_counts(&places).await?;
                 let _closed = src.close().await;
                 Ok::<_, Fault>(counts)
             }
@@ -1328,6 +1427,22 @@ impl Worker {
         for (b, total, unread, conversations) in counts {
             let (lt, lu) = self.store.local_count(a, &b, conversations)?;
             rows.push((b, total as usize, unread as usize, lt, lu, conversations));
+        }
+        // IMAP: where the counts differ a mark here is wrong, or mail is, and on a server that only
+        // tells what has changed no round would find it. So the next one reads that folder's marks
+        // whole: once for each check, as any round does it, so that a change made here and still
+        // on its way wins. (Two wrong marks that cancel out leave the counts equal, and stay.)
+        if !self.google_clients.contains_key(a) && self.store.pending_changes(a)? == 0 {
+            let mut again = 0;
+            for r in rows.iter().filter(|r| (r.1, r.2) != (r.3, r.4)) {
+                again += usize::from(self.store.read_marks_again(a, &r.0)?);
+            }
+            if again > 0 {
+                crate::log::note("step check", format!("{a}: the marks of {again} folder(s) are read again"));
+                if let Some(w) = self.accounts.get_mut(a).filter(|w| w.job.is_none() && w.state != SyncState::SignInNeeded) {
+                    w.due = Instant::now();
+                }
+            }
         }
         self.record_step(a, rows)
     }
@@ -1403,16 +1518,26 @@ impl Worker {
             return Err(Fault::ReadOnly);
         }
         let scope = list::scope(&q);
+        let act = match edit {
+            Edit::Read(v) => MailAction::Read(v),
+            Edit::Star(v) => MailAction::Star(v),
+            Edit::Archive => MailAction::Archive,
+            Edit::Trash => MailAction::Trash,
+        };
         let mut entries = vec![];
         for k in &keys {
-            let ids = self.store.scoped_targets(scope, &k.account, &k.id)?;
+            let ids = self.store.action_targets(scope, &act, &k.account, &k.id)?;
             if ids.is_empty() {
+                // A receipt filed already is done: nothing to change, and still in Receipts.
+                if matches!(edit, Edit::Archive) && !self.store.scoped_targets(scope, &k.account, &k.id)?.is_empty() {
+                    continue;
+                }
                 return Err(Fault::Stale);
             }
             entries.extend(ids.into_iter().map(|i| (k.account.clone(), i)));
         }
         if entries.is_empty() {
-            return Err(Fault::Invalid);
+            return if keys.is_empty() { Err(Fault::Invalid) } else { Ok(None) };
         }
         let Some(id) = self.store.local_edit(&entries, scope, edit)? else {
             return Ok(None);
@@ -1554,9 +1679,11 @@ impl Worker {
                 mode,
                 parent,
                 id: Some(draft),
+                went,
             } => {
                 let a = self.account_id(&account)?;
-                self.begin_draft_as(id, &draft, &a, mode, parent.as_deref(), from.as_deref())?;
+                let parent = self.answerable(&a, parent)?;
+                self.begin_draft_as(id, &draft, &a, mode, parent.as_deref(), from.as_deref(), went)?;
                 return Ok(());
             }
             Command::BeginDraft {
@@ -1565,8 +1692,10 @@ impl Worker {
                 mode,
                 parent,
                 id: None,
+                went: _,
             } => {
                 let a = self.account_id(&account)?;
+                let parent = self.answerable(&a, parent)?;
                 if let Some(m) = &parent
                     && !self.store.has_compose_headers(&a, m)?
                 {
@@ -1598,9 +1727,10 @@ impl Worker {
                 self.attach_copy(id, draft, name, mime, Ok(path))?;
                 return Ok(());
             }
-            Command::PutDraft { id: draft, account, mode, parent, from, revision, fields, quote } => {
+            Command::PutDraft { id: draft, account, mode, parent, from, revision, fields, quote, went } => {
                 let a = self.account_id(&account)?;
-                Answer::Draft(self.put_draft(&draft, &a, mode, parent.as_deref(), from.as_deref(), revision, fields, quote)?)
+                let parent = self.answerable(&a, parent)?;
+                Answer::Draft(self.put_draft(&draft, &a, mode, parent.as_deref(), from.as_deref(), revision, fields, quote, went)?)
             }
             // The service's to answer: an engine alone has no servers to name.
             Command::Mesh => return Err(Fault::Invalid),
@@ -1641,6 +1771,8 @@ impl Worker {
             }
             Command::TriageRetriage { thread_keys, force } => self.aplos_retriage(thread_keys, force)?,
             Command::TriageFeedback(fb) => self.aplos_feedback(fb)?,
+            Command::TriageFile(file) => self.aplos_file(file)?,
+            Command::TriageTakeBack(back) => self.aplos_take_back(back)?,
             Command::TriageRecordSignal { thread_key, signal } => self.aplos_signal(thread_key, signal)?,
             Command::TriageDismissAction { thread_key, action_id } => self.aplos_action(thread_key, action_id, false)?,
             Command::TriageMarkActionExecuted { thread_key, action_id } => self.aplos_action(thread_key, action_id, true)?,
@@ -1655,12 +1787,13 @@ impl Worker {
             }
             Command::AiComposeFromNotes {
                 thread_key,
+                account,
                 notes,
                 tone,
                 subject,
                 recipient,
             } => {
-                self.aplos_compose_from_notes(id, thread_key, notes, tone, subject, recipient)?;
+                self.aplos_compose_from_notes(id, thread_key, account, notes, tone, subject, recipient)?;
                 return Ok(());
             }
             Command::AiRecentSearches => self.aplos_recent_searches()?,
@@ -1675,6 +1808,11 @@ impl Worker {
             }
             Command::AttachPart { draft, key, message, part } => {
                 let (attachment, draft) = self.attach_part(&draft, key, message, part)?;
+                self.changed(vec![draft.account.clone()], vec![], true, false, false, false)?;
+                Answer::Attached { attachment, draft }
+            }
+            Command::AttachCopy { draft, file } => {
+                let (attachment, draft) = self.attach_held(&draft, &file)?;
                 self.changed(vec![draft.account.clone()], vec![], true, false, false, false)?;
                 Answer::Attached { attachment, draft }
             }
@@ -1937,7 +2075,8 @@ impl Worker {
             // Cleanup's keep and the screener's yes and no (inbox_store::senders): kept here, and
             // the lists read again.
             // Answered by the read pool (read.rs); here only if asked of the worker itself.
-            Command::SenderGroups => Answer::SenderGroups(self.store.sender_groups(200)?),
+            Command::SenderGroups => Answer::SenderGroups(crate::ahead::sender_groups(&self.store, 200, &LocalClock::now())?),
+            Command::NewsletterReading => Answer::NewsletterReading(self.store.newsletter_reading(submission::now(), 400)?),
             Command::Recommendations { account, limit } => Answer::Recommendations(
                 self.store.recommendations(account.as_deref(), limit.clamp(1, 100), submission::now())?,
             ),
@@ -2138,10 +2277,14 @@ impl Worker {
             }
             Command::DiscardHeldSend(id) => {
                 let a = self.store.outgoing(id)?.account;
+                let invitation = self.store.answers_message(id)?;
                 if !self.store.discard_held_send(id)? {
                     return Err(Fault::Stale);
                 }
                 self.changed(vec![a], vec![], true, false, false, false)?;
+                if let Some((a, message)) = invitation {
+                    self.aplos_invite_answered(&a, &message);
+                }
                 Answer::Undone
             }
             Command::UndoSend(id) => {
@@ -2166,6 +2309,7 @@ impl Worker {
             | Command::ReaderEarlier { .. }
             | Command::ListChanges { .. }
             | Command::Summaries { .. }
+            | Command::FoundAmong { .. }
             | Command::ConversationTriage { .. }
             | Command::MonthCounts { .. }
             | Command::Search(_)
@@ -2434,8 +2578,8 @@ impl Worker {
                 self.invitation(id, key, message, None)?;
                 return Ok(());
             }
-            Command::RespondInvitation { key, message, uid, answer } => {
-                self.invitation(id, key, message, Some((uid, answer)))?;
+            Command::RespondInvitation { key, message, uid, instance, answer } => {
+                self.invitation(id, key, message, Some((uid, instance, answer)))?;
                 return Ok(());
             }
             Command::SearchServer { text, scope, limit } => {
@@ -2742,7 +2886,7 @@ impl Worker {
                 if revision != self.store.version()? {
                     return Err(Fault::Stale);
                 }
-                let ids = self.store.scoped_targets(&scope, &key.account, &key.id)?;
+                let ids = self.store.action_targets(&scope, &action, &key.account, &key.id)?;
                 let unopened = if matches!(action, MailAction::Archive | MailAction::Trash) {
                     self.store.unopened_unread_target(&key.account, &key.id).ok().flatten()
                 } else {
@@ -2756,6 +2900,7 @@ impl Worker {
                     &action,
                     now,
                 )?;
+                let (op, _) = self.end_waits(op, &[(key.account.clone(), key.id.clone())], &action, now)?;
                 if let Some(op) = op {
                     match action {
                         MailAction::Archive => {
@@ -2859,7 +3004,20 @@ impl Worker {
                     let results = self.store.queue_mail_batch(&scope, &valid_items, now)?;
                     let mut touched_accounts = BTreeSet::new();
                     let mut touched_keys = Vec::new();
+                    // Those that wait in Later, too, under the same Undo.
+                    let lead = results.iter().find_map(|r| r.as_ref().ok().copied().flatten());
+                    let (lead, ended) = match &action {
+                        Some(act) => {
+                            let of: Vec<(String, String)> = valid_items.iter().zip(&results).filter(|(_, r)| r.is_ok()).map(|((a, c, _), _)| (a.clone(), c.clone())).collect();
+                            self.end_waits(lead, &of, act, now)?
+                        }
+                        None => (lead, vec![]),
+                    };
                     for ((idx, (account, id, _)), res) in valid_indices.into_iter().zip(valid_items).zip(results) {
+                        let res = match res.map_err(Fault::from) {
+                            Ok(None) if ended.iter().any(|(a, c)| *a == account && *c == id) => Ok(lead),
+                            other => other,
+                        };
                         outcomes[idx] = Some(match res {
                             Ok(Some(op)) => {
                                 touched_accounts.insert(account.clone());
@@ -2867,7 +3025,7 @@ impl Worker {
                                 MailBatchOutcome::Done(op)
                             }
                             Ok(None) => MailBatchOutcome::Unchanged,
-                            Err(e) => MailBatchOutcome::Failed(Fault::from(e)),
+                            Err(f) => MailBatchOutcome::Failed(f),
                         });
                     }
                     for a in &touched_accounts {
@@ -2957,8 +3115,8 @@ impl Worker {
                 let mut failed = None;
                 for a in accounts {
                     let got = match &chosen {
-                        None => self.store.scoped_targets_all(&scope, &a),
-                        Some(ks) => ks.iter().filter(|k| k.account == a).map(|k| self.store.scoped_targets(&scope, &a, &k.id).map(|ids| (k.id.clone(), ids))).filter(|r| r.as_ref().map_or(true, |(_, ids)| !ids.is_empty())).collect::<inbox_store::Result<Vec<_>>>(),
+                        None => self.store.action_targets_all(&scope, &action, &a),
+                        Some(ks) => ks.iter().filter(|k| k.account == a).map(|k| self.store.action_targets(&scope, &action, &a, &k.id).map(|ids| (k.id.clone(), ids))).filter(|r| r.as_ref().map_or(true, |(_, ids)| !ids.is_empty())).collect::<inbox_store::Result<Vec<_>>>(),
                     };
                     let timing = self.fixture && inbox_source::lab_var_os!("INBOX_TEST_TIMING").is_some();
                     if timing {
@@ -2972,7 +3130,7 @@ impl Worker {
                         }
                     };
                     let t_queue = Instant::now();
-                    let queued = self.store.queue_mail_set(&a, &targets, &action, now);
+                    let queued = self.store.queue_mail_set(&a, &targets, &action, chosen.is_none().then_some(scope.as_str()), now);
                     if timing {
                         eprintln!("timing queue_ms={} conversations={}", t_queue.elapsed().as_millis(), targets.len());
                     }
@@ -2998,16 +3156,31 @@ impl Worker {
                     self.changed(accounts, keys, true, true, true, false)?;
                     return Err(f);
                 }
+                // Those that wait in Later, too: the picked ones, or what of the whole place was taken.
+                let of: Vec<(String, String)> = chosen.as_ref().unwrap_or(&keys).iter().map(|k| (k.account.clone(), k.id.clone())).collect();
+                let lead = ops.first().copied();
+                if !ops.is_empty() {
+                    self.store.bundle(&ops)?;
+                }
+                let (lead, ended) = self.end_waits(lead, &of, &action, now)?;
+                for (a, c) in ended {
+                    let k = Key::new(&a, &c);
+                    if !keys.contains(&k) {
+                        conversations += 1;
+                        keys.push(k);
+                    }
+                }
                 for a in keys.iter().map(|k| k.account.clone()).collect::<BTreeSet<_>>() {
                     self.schedule_mail(&a)?;
                 }
-                if ops.is_empty() {
-                    Answer::NoChange
-                } else {
-                    self.store.bundle(&ops)?;
+                let Some(lead) = lead else {
+                    self.reply(id, Ok(Answer::NoChange));
+                    return Ok(());
+                };
+                {
                     let accounts: Vec<String> = keys.iter().map(|k| k.account.clone()).collect::<BTreeSet<_>>().into_iter().collect();
                     self.changed(accounts, keys, true, true, true, false)?;
-                    Answer::Bulk { op: ops[0], conversations }
+                    Answer::Bulk { op: lead, conversations }
                 }
             }
             Command::UndoMail(op) if op >= inbox_store::pins::PIN_OP_BASE => {
@@ -3044,6 +3217,11 @@ impl Worker {
                         Ok(()) if accounts.is_empty() => Ok(self.store.undo_mail(o, now)?),
                         Ok(()) => self.store.undo_mail(o, now).map_err(|e| (Fault::from(e), "the undo was turned down")),
                     };
+                    // As one account's undo (below): what was made with it goes with it.
+                    if r.is_ok() {
+                        self.quiet_undone(o);
+                        self.snooze_undone(o);
+                    }
                     let inv = match r {
                         Ok(Some(inv)) => {
                             self.schedule_mail(&a)?;
@@ -3075,6 +3253,7 @@ impl Worker {
                 let inv = self
                     .store
                     .undo_mail(op, jiff::Timestamp::now().as_millisecond())?;
+                self.snooze_undone(op);
                 self.changed(
                     vec![jobs[0].a.clone()],
                     jobs.iter().map(|j| Key::new(&j.a, &j.thread)).collect::<BTreeSet<_>>().into_iter().collect(),
@@ -3110,6 +3289,8 @@ impl Worker {
                     for (_, j) in std::mem::take(&mut self.idlers) {
                         j.abort();
                     }
+                } else {
+                    self.fetch_failed(None);
                 }
                 Answer::Configured
             }
@@ -3137,6 +3318,7 @@ impl Worker {
                 let a = self.account_id(&account)?;
                 if self.in_view.get(&a) != Some(&conversations) {
                     self.aplos_note_in_view(&a, &conversations);
+                    crate::log::ok_or_note("release unseen triage holds", self.aplos_release_unseen(&a, &conversations));
                     self.in_view.insert(a.clone(), conversations);
                     self.warm(&a)?;
                 }
@@ -3317,7 +3499,12 @@ impl Worker {
                 if public {
                     config.at = network::public_addresses(&config.host, config.port).await?;
                 }
-                let source = Imap::connect(&config, &input.password, vec![]).await?;
+                let source = match Imap::connect(&config, &input.password, vec![]).await {
+                    Ok(source) => source,
+                    // A name another device gave is never looked into from here.
+                    Err(e) if public => return Err(e.into()),
+                    Err(e) => return Err(diagnose::explained(e.into(), &config.host, config.port).await),
+                };
                 let mut d = source.discover().await?;
                 if let Some(i) = identity {
                     d.identity = s::Actor {
@@ -3397,8 +3584,11 @@ impl Worker {
                     xoauth2: false,
                     writes: false,
                 };
-                Imap::connect(&cfg, &password, vec![]).await?;
-                Ok(())
+                match Imap::connect(&cfg, &password, vec![]).await {
+                    Ok(_) => Ok(()),
+                    Err(e) if !cfg.at.is_empty() => Err(e.into()),
+                    Err(e) => Err(diagnose::explained(e.into(), &cfg.host, cfg.port).await),
+                }
             }
             .await;
             Done::Password {
@@ -3486,7 +3676,8 @@ impl Worker {
         if self.accounts.values().filter(|w| w.job.is_some()).count() >= 4 {
             return Err(Fault::Full);
         }
-        if let Some(op) = self.store.next_submission(a, submission::now())? {
+        let (sends, changes) = self.accounts.get(a).map_or((true, true), |w| (w.sends.ready(), w.changes.ready()));
+        if sends && let Some(op) = self.store.next_submission(a, submission::now())? {
             return self.start_delivery(op, id, page_limit, false, false);
         }
         // What was frozen here is sent from here; the rest is the lead's.
@@ -3496,10 +3687,13 @@ impl Worker {
         if self.peers.is_some() {
             self.return_stale_now();
         }
-        if self.start_batch(a, id, page_limit)? {
+        if changes && id.is_none() && page_limit.is_none() && self.look_between(a)? {
             return Ok(());
         }
-        if let Some(j) = self.store.next_write(a, 0)? {
+        if changes && self.start_batch(a, id, page_limit)? {
+            return Ok(());
+        }
+        if changes && let Some(j) = self.store.next_write(a, 0)? {
             return self.start_write(j, id, page_limit);
         }
         self.store
@@ -3532,9 +3726,10 @@ impl Worker {
                     .accounts
                     .get(a)
                     .is_none_or(|w| w.rights_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(6 * 3600))));
+        let rights_asked = self.accounts[a].rights_asked.clone();
         let cooldown = self.accounts[a].cooldown.clone();
         let gmail_imap = matches!(&remote, google::Remote::Imap(c, _) if c.caps.split_whitespace().any(|v| v.eq_ignore_ascii_case("X-GM-EXT-1")) || matches!(c.host.as_str(), "imap.gmail.com" | "imap.googlemail.com"));
-        let pace = Arc::new(pacing::Backfill::new(self.link.clone(), gmail_imap));
+        let pace = Arc::new(pacing::Backfill::new(self.link.clone(), gmail_imap).head_start(self.accounts[a].head_start.clone()));
         let progress = pace.progress.clone();
         let self_visible = self.auto || self.path == NetworkPath::Unmetered;
         let front_due = self.accounts.get(a).is_some_and(|w| w.front_due);
@@ -3558,6 +3753,8 @@ impl Worker {
               }
               if recovering { pace.throttled(); }
               progress.stage("connect", None);
+              // Gmail's counts of the labels, beside the pages (they end with the round).
+              let mut counting = JoinSet::<()>::new();
               let round = async {
                 let foreground = Lane::new(if id.is_some() {
                     Priority::Interactive
@@ -3567,20 +3764,18 @@ impl Worker {
                 let deep = Lane::new(Priority::Backfill);
                 let fresh = Lane::new(Priority::Fresh);
                 let (mut src, folders, d, caps) = foreground.run(remote.clone().open(&dir, true)).await?;
+                if !gmail {
+                    meta.folders_listed(&a1, &folders);
+                }
                 let (tx, rx) = oneshot::channel();
                 let mut folder_problem = None;
-                let folders_changed = policy_on
-                    && (d
-                        .collections
-                        .iter()
-                        .filter(|c| c.role != s::Role::All)
-                        .any(|c| !rights_known.contains(&c.key))
-                        || rights_known.iter().any(|k| {
-                            !d.collections
-                                .iter()
-                                .any(|c| c.role != s::Role::All && c.key == *k)
-                        }));
-                let writable = if policy_on && (rights_force || folders_changed) {
+                // Another folder's trouble is that folder's: the round is the inbox's.
+                let inbox = d.collections.iter().find(|c| c.role == s::Role::Inbox).map(|c| c.key.clone());
+                let listed: BTreeSet<String> = d.collections.iter().filter(|c| c.role != s::Role::All).map(|c| c.key.clone()).collect();
+                // One question for each folder: with none of the answers there yet they come first,
+                // or else after the mail, which waited for all of them at every start.
+                let rights_due = policy_on && (rights_force || listed.iter().any(|k| !rights_known.contains(k) && !rights_asked.contains(k)));
+                let writable = if rights_due && rights_known.is_empty() {
                     match src.write_folders().await {
                         Ok(folders) => Some(folders),
                         // A malformed SELECT during the rights refresh must not prevent
@@ -3597,6 +3792,7 @@ impl Worker {
                 } else {
                     None
                 };
+                let rights_later = rights_due && !rights_known.is_empty();
                 let aliases = if refresh_aliases {
                     Some(src.send_as().await?)
                 } else {
@@ -3683,6 +3879,15 @@ impl Worker {
                     let mut recent = first;
                     let mut round_first = true;
                     loop {
+                        // From the first page kept on, so that no mail waits for a count.
+                        if let google::Remote::Google(_, api) = &remote
+                            && source_gmail::counts_due(api, &progress)
+                        {
+                            while counting.try_join_next().is_some() {}
+                            if counting.is_empty() {
+                                counting.spawn(count_labels(api.clone(), send.clone(), a1.clone(), epoch));
+                            }
+                        }
                         if page_limit.is_some_and(|n| pages >= n) {
                             return folder_problem.map_or(Ok(false), |p| Err(Fault::Provider(p)));
                         }
@@ -3776,9 +3981,16 @@ impl Worker {
                         if ends_page {
                             pages += 1;
                         }
+                        if !gmail {
+                            meta.folder_asked(&a1, &stream, matches!(&page.end, s::PageEnd::Deferred(p) if p.reason == "folderRefused"));
+                        }
                         let done = match &page.end {
                             s::PageEnd::Deferred(p) => {
-                                folder_problem.get_or_insert(*p);
+                                if gmail || inbox.as_ref() == Some(&stream) {
+                                    folder_problem.get_or_insert(*p);
+                                } else {
+                                    crate::log::note("a folder couldn't be read", format!("{a1}: {}", p.reason_at()));
+                                }
                                 true
                             }
                             s::PageEnd::More(next) | s::PageEnd::Window(next) => {
@@ -3806,8 +4018,31 @@ impl Worker {
                             break;
                         }
                         if done {
+                            // The pass has ended: the counts here are true now.
+                            counting.abort_all();
+                            if let google::Remote::Google(_, api) = &remote
+                                && stream == source_gmail::STREAM
+                            {
+                                while counting.join_next().await.is_some() {}
+                                source_gmail::counts_over(api).await;
+                            }
                             break;
                         }
+                    }
+                }
+                if rights_later {
+                    match src.write_folders().await {
+                        Ok(writable) => {
+                            let (tx, rx) = oneshot::channel();
+                            send.send(Push::Rights { a: a1.clone(), epoch, writable, asked: listed, ack: tx }).await.map_err(|_| Fault::Closed)?;
+                            rx.await.map_err(|_| Fault::Closed)??;
+                        }
+                        Err(e) if s::unreadable(&e).is_some() => {
+                            let Fault::Provider(mut p) = Fault::from(e) else { return Err(Fault::Invalid) };
+                            p.domain = "client at IMAP SELECT rights: unexpected response";
+                            folder_problem.get_or_insert(p);
+                        }
+                        Err(e) => return Err(e.into()),
                     }
                 }
                 let _closed = src.close().await;
@@ -3817,6 +4052,11 @@ impl Worker {
                 }
               };
               let result = source_imap::HISTORY.scope(progress.clone(), source_gmail::HISTORY.scope(progress.clone(), source_imap::INVENTORY_READ.scope(None, round))).await;
+              // A round that ends before its pass (a page limit, a paused download) gives them a moment:
+              // cut off at once each time, they would never be there on a metered path. The next goes on.
+              if result.is_ok() {
+                  let _in_time = tokio::time::timeout(Duration::from_secs(10), async { while counting.join_next().await.is_some() {} }).await;
+              }
               let Err(f) = result else {
                   *cooldown.lock().unwrap_or_else(|p| p.into_inner()) = pacing::Cooldown::default();
                   break result;
@@ -3834,8 +4074,8 @@ impl Worker {
         });
         let imap_backfilling = !gmail
             && self
-                .store
-                .imap_inventory(a, false)
+                .meta
+                .folders(&self.store, a)
                 .map(|(n, started, done)| started == 0 || done < n)
                 .unwrap_or(true);
         let gmail_backfilling = gmail
@@ -3848,6 +4088,7 @@ impl Worker {
         w.job = Some(handle);
         w.deep = imap_backfilling || gmail_backfilling;
         w.run = epoch;
+        w.after_change = false;
         w.limit = page_limit;
         // Round 12: the first look for new mail soon after a pass starts, then every few seconds.
         // (While its front is walked the newest are on their way: a little later, not twice.)
@@ -3867,6 +4108,18 @@ impl Worker {
             Push::Witnesses { pairs, ack } => {
                 // Nothing to do if the other side has gone: no one waits for this.
                 let _unheard = ack.send(self.store.set_witnesses(&pairs).map_err(Into::into));
+            }
+            Push::Rights { a, epoch, writable, asked, ack } => {
+                let result = (|| {
+                    let w = self.accounts.get_mut(&a).filter(|w| w.run == epoch).ok_or(Fault::Stale)?;
+                    w.rights_checked = Some(Instant::now());
+                    w.rights_asked = asked;
+                    if self.store.refresh_write_folders(&a, &writable)? {
+                        self.changed(vec![a.clone()], vec![], true, true, false, true)?;
+                    }
+                    Ok(())
+                })();
+                let _sent = ack.send(result);
             }
             Push::Claim {
                 job,
@@ -3919,11 +4172,17 @@ impl Worker {
                         .filter(|b| b.account == a)
                         .map(|b| (b.id, b.name, b.role))
                         .collect::<Vec<_>>();
+                    // Folders found without being listed (Role::System, source-imap): kept as they
+                    // are known, since nothing was said of them.
+                    let mut d = d;
+                    let keep: Vec<String> = d.collections.iter().map(|c| c.key.clone()).collect();
+                    if d.source_kind == "imap" {
+                        d.collections.retain(|c| c.role != s::Role::System);
+                    }
                     self.store.register(&d)?;
                     // Folders the server no longer lists (deleted, or renamed: the new name is
                     // listed and fetched as its own) go with their messages.
                     if d.source_kind == "imap" {
-                        let keep: Vec<String> = d.collections.iter().map(|c| c.key.clone()).collect();
                         self.store.forget_folders(&a, &keep)?;
                     }
                     let caps_changed = self.store.update_caps(&a, &caps)?;
@@ -4101,6 +4360,9 @@ impl Worker {
                 .await;
                 let _sent = ack.send(result);
             }
+            Push::Counts { a, epoch, counts, ack } => {
+                let _sent = ack.send(self.keep_counts(&a, epoch, counts));
+            }
             Push::TriageSettle {
                 epoch,
                 provider,
@@ -4154,6 +4416,7 @@ impl Worker {
         self.scanning.insert(a.to_owned(), job);
     }
     fn sync_end(&mut self, a: &str, r: Result<bool>) {
+        self.snoozes_settle();
         if r.is_ok() && self.peers.is_some() {
             self.provider_answered(a);
         }
@@ -4198,6 +4461,8 @@ impl Worker {
                 }
                 w.delta.complete = complete;
                 w.fresh_ms = submission::now();
+                w.checked = Some(Instant::now());
+                w.news = false;
                 w.attempt = 0;
                 w.fail_since = None;
                 w.sign_in_reason = None;
@@ -4238,7 +4503,14 @@ impl Worker {
                 if progressed {
                     w.attempt = 0;
                 }
-                w.attempt = w.attempt.saturating_add(1);
+                // A Try again that finds the server still gone costs nothing: the next try comes no
+                // later than it would have. (Only where nobody answered. A server that refuses the
+                // password or asks for less is left alone as long as ever.)
+                let nobody = f == Fault::Offline || matches!(&f, Fault::Provider(p) if p.reason == "noAnswer");
+                let pressed = (w.request.is_some() && nobody && w.attempt > 0 && !progressed).then_some(w.due);
+                if pressed.is_none() {
+                    w.attempt = w.attempt.saturating_add(1);
+                }
                 w.fail_since.get_or_insert(submission::now());
                 let delay = (self.poll * 2u32.pow(u32::from(w.attempt.min(8))))
                     .min(Duration::from_secs(300));
@@ -4272,6 +4544,8 @@ impl Worker {
                 } else {
                     delay
                 };
+                // (Its time came and went while this one waited for an answer: a wait as before.)
+                let delay = pressed.map(|at| at.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero()).map_or(delay, |d| d.min(delay));
                 w.due = Instant::now() + delay;
                 w.state = SyncState::Retry { cause: f, delay };
             }
@@ -4450,12 +4724,18 @@ impl Worker {
                                 s::PartRequest {
                                     entry: msg.clone(),
                                     part: p.clone(),
-                                    max_bytes: budget.min(8 * 1024 * 1024),
+                                    max_bytes: budget.min(TEXT_WHOLE),
                                 },
                                 &mut sink,
                             )
                             .await?;
                         if receipt.truncated {
+                            // Cut by a download ahead's small budget, not by the limit: left for
+                            // when it's opened, which reads it whole. Kept, its start would stand
+                            // for all of it from then on.
+                            if cap < TEXT_WHOLE {
+                                return Ok(Bodies::PrefetchLimit);
+                            }
                             cut.push(p.clone());
                         }
                         let text = receipt.readable_text.unwrap_or_default();
@@ -4598,6 +4878,9 @@ impl Worker {
                 states.remove(&(key.clone(), m.clone()));
             }
         }
+        for m in &here {
+            self.aplos_body_stored(&key, m);
+        }
         crate::log::ok_or_note("change not announced", self.changed(vec![key.account.clone()], vec![key.clone()], false, true, true, false));
         if !evicted.is_empty() {
             let ev_accounts: Vec<String> = evicted.iter().map(|(a, _)| a.clone()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -4633,7 +4916,7 @@ impl Worker {
                 self.finish_reread(a, entries, result)
             }
             Done::Microsoft { id, input, key, result } => self.finish_ms(id, input, key, result),
-            Done::Invitations { id, key, answer, result } => self.finish_invitations(id, key, answer, result),
+            Done::Invitations { id, key, message, answer, result } => self.finish_invitations(id, key, &message, answer, result),
             Done::ServerSearch { id, results, not_searched } => self.finish_server_search(id, results, not_searched),
             Done::StepCounts { request, a, epoch, result } => {
                 let r = result.and_then(|counts| self.finish_step(&a, epoch, counts));
@@ -4882,7 +5165,32 @@ impl Worker {
                 }
                 self.reply(id, r);
             }
-            Done::Head { a, epoch, result } => self.finish_head(a, epoch, result).await,
+            Done::Head { a, epoch, result } => {
+                // One between two changes gives the job back before its mail is taken in, and the
+                // next change follows at once.
+                let between = self.accounts.get_mut(&a).is_some_and(|w| {
+                    let its = w.between.take().is_some_and(|run| run == w.run && w.writing);
+                    if its {
+                        w.writing = false;
+                        w.job = None;
+                    }
+                    its
+                });
+                self.finish_head(a.clone(), epoch, result).await;
+                // (What it brought may have begun a change of its own: that one is next then.)
+                if between && self.accounts.get(&a).is_some_and(|w| w.job.is_none()) {
+                    match self.start_sync(&a, None, None) {
+                        Ok(()) => {}
+                        // Others are at work just now: as soon as one of them is done.
+                        Err(Fault::Full) => {
+                            if let Some(w) = self.accounts.get_mut(&a) {
+                                w.due = Instant::now();
+                            }
+                        }
+                        Err(f) => self.sync_end(&a, Err(f)),
+                    }
+                }
+            }
             Done::Repair { a, serial, result } => self.finish_repair(a, serial, result),
             Done::DraftCleanup { a, id, result } => self.finish_draft_cleanup(a, id, result),
             Done::Idle { a, result } => self.finish_idle(a, result),
@@ -4907,6 +5215,14 @@ impl Worker {
                     let paused = matches!(result, Ok(false)) && (self.mesh_rests() || self.meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(&a));
                     let caught_up = matches!(result, Ok(true));
                     self.sync_end(&a, result);
+                    // A folder the server won't open any more, or opens again: the places say so.
+                    let refused = self.meta.refused_in(&a);
+                    if let Some(w) = self.accounts.get_mut(&a)
+                        && w.refused != refused
+                    {
+                        w.refused = refused;
+                        crate::log::ok_or_note("refused folders", self.changed(vec![a.clone()], vec![], true, false, false, false));
+                    }
                     // Round 13: once caught up, the account against the provider's own counts,
                     // at most every six hours.
                     if caught_up {
@@ -5054,18 +5370,18 @@ impl Worker {
                                 )?;
                             }
                             Bodies::Parts(meta, p, cut) => {
-                                let Some(gone) = self.store.cache_message_parts(
+                                let Some(gone) = self.store.cache_message_parts_cut(
                                     &key.account,
                                     &msg,
                                     meta,
                                     p,
                                     keep,
                                     job.spec,
+                                    &cut,
                                 )? else {
                                     return Err(Fault::Storage);
                                 };
                                 evicted = gone;
-                                self.store.mark_cut(&key.account, &msg, &cut)?;
                             }
                         }
                         Ok(())
@@ -5123,6 +5439,7 @@ impl Worker {
                         one.insert(key.clone());
                         self.aplos_enqueue_arrivals(&key.account, &one);
                     } else if r.is_ok() {
+                        self.aplos_body_stored(&key, &msg);
                         self.image_prefetch.forget_message(&key.account, &msg);
                         self.prefetch_images(false);
                     }
@@ -5140,6 +5457,17 @@ impl Worker {
             }
         }
     }
+}
+/// Every label's own count, handed to the mailbox as they come (source_gmail::count_labels).
+async fn count_labels(api: Arc<source_gmail::Api>, send: mpsc::Sender<Push>, a: String, epoch: u64) {
+    source_gmail::count_labels(&api, &a, |counts| {
+        let (send, a) = (send.clone(), a.clone());
+        async move {
+            let (tx, rx) = oneshot::channel();
+            send.send(Push::Counts { a, epoch, counts, ack: tx }).await.is_ok() && matches!(rx.await, Ok(Ok(())))
+        }
+    })
+    .await;
 }
 /// A page to the owner, committed before this returns.
 async fn send_page(send: &mpsc::Sender<Push>, a: &str, epoch: u64, stream: &str, page: s::ChangePage) -> Result<()> {
@@ -5184,11 +5512,10 @@ async fn connect(
         .await
         .map_err(|_| Fault::Credentials)??,
     };
-    Ok(if preview {
-        Imap::preview_session(&config, &pw).await?
-    } else {
-        Imap::connect(&config, &pw, known).await?
-    })
+    // A kept password the server turns down is asked for at once, whatever the server says of it: any
+    // other failure is tried again by itself.
+    let refused = |e: s::SourceError| if matches!(&e, s::SourceError::Provider(p) if p.needs_person()) { Fault::AuthRequired } else { e.into() };
+    if preview { Imap::preview_session(&config, &pw).await } else { Imap::connect(&config, &pw, known).await }.map_err(refused)
 }
 
 /// What Discover knows without the network (a known provider, or nothing).

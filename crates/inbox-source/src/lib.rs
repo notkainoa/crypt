@@ -45,6 +45,13 @@ pub enum FailureKind {
     InvalidResponse,
     Limit,
 }
+/// Why a mail server turned a password down, where it says: it takes only an app password, it
+/// takes no password at all (Microsoft 365), IMAP is off for this mailbox, the person must sign
+/// in on the provider's web page first, or the provider locked the account.
+pub const SIGN_IN_REASONS: [&str; 5] = ["appPasswordRequired", "passwordsBlocked", "imapOff", "webSignInRequired", "accountLocked"];
+/// Those put right on the provider's own site: the kept password is as good as before, so it is
+/// tried again rather than asked for.
+pub const PASSWORD_IS_FINE: [&str; 3] = ["imapOff", "webSignInRequired", "accountLocked"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderFailure {
     pub kind: FailureKind,
@@ -70,6 +77,11 @@ impl ProviderFailure {
             FailureKind::InvalidResponse => "Aplos Mail could not interpret the mail response.",
             FailureKind::Limit => "The message exceeds the reader's size or nesting limit.",
         }
+    }
+    /// A sign-in the server turned down saying what is wrong, where trying again changes nothing
+    /// and only the person (or their administrator) can put it right.
+    pub fn needs_person(&self) -> bool {
+        self.kind == FailureKind::Permission && SIGN_IN_REASONS.contains(&self.reason)
     }
     /// Round 12: an answer that doesn't fit what the documented schema allows: reason
     /// invalidJsonShape, and where, in `at()`: the call and the field path with what was wrong
@@ -142,10 +154,15 @@ pub enum SendFailure {
     /// Already sent from another device (round 11): the draft's copy on the account is gone and
     /// a sent message with its Message-ID exists (`entry`: that message, to open). Nothing was
     /// sent from here.
-    SentElsewhere { entry: Option<String> },
+    /// `kept`: the draft that has what was written here past what was sent.
+    SentElsewhere {
+        entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept: Option<String>,
+    },
     /// Round 12: a sent message looks like this one (the same subject and recipients, sent
-    /// during the draft's life) but nothing proves it is it (the copy had no Message-ID: begun on
-    /// a device that writes none). "This may already have been sent from another device": the
+    /// during the draft's life) but nothing proves it is it (no Message-ID in common: many programs
+    /// send a draft under a new one), or it has another version of the draft than the one here. "This may already have been sent from another device": the
     /// person opens it (`entry`) or sends anyway (Command::SendAnyway). Nothing was sent.
     MaybeSentElsewhere { entry: Option<String> },
     /// Round 12: the server's organisation turned off sending by SMTP for this mailbox (Exchange
@@ -848,6 +865,7 @@ pub trait Source: Send + Sync {
     /// Save a draft's copy on the server (round 8): create it, or replace `previous` (Gmail:
     /// drafts.update of the same draft, so one copy ever; IMAP: APPEND to Drafts, then remove
     /// the previous UID). `raw` is the whole message as it would be sent, Bcc kept.
+    // (Gone: the draft `previous` names stands there no more; nothing was saved.)
     fn save_draft<'a>(&'a self, _raw: &'a [u8], _thread: Option<&'a str>, _previous: Option<&'a DraftCopy>) -> Call<'a, DraftCopy> {
         Box::pin(async { Err(SourceError::Unsupported) })
     }

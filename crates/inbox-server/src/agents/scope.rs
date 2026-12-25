@@ -31,9 +31,6 @@ use super::tools::{self, CallError, Caller, fault_words, ok, refusal};
 use super::{Agents, Tier, ask};
 use crate::http::Served;
 
-/// The most pages (of 200) one exclude query or blocked sender is read to: past it the limits
-/// can't be applied, and nothing is answered.
-const PAGES: usize = 100;
 /// The drafts and operations remembered as one client's own.
 const OWNED: usize = 512;
 /// What a limited client is told of a conversation it may not see, and of one that isn't there.
@@ -151,18 +148,16 @@ impl Owned {
     }
 }
 
-/// One call's view of a scope: what it has already asked the engine is asked once.
+/// One call's view of a scope.
 pub(crate) struct Guard<'a> {
     served: &'a Served,
     agents: &'a Agents,
     scope: &'a Scope,
-    /// The conversations the exclude queries and blocked senders find, once asked.
-    excluded: tokio::sync::OnceCell<Option<HashSet<(String, String)>>>,
 }
 
 impl<'a> Guard<'a> {
     pub(crate) fn new(served: &'a Served, agents: &'a Agents, scope: &'a Scope) -> Guard<'a> {
-        Guard { served, agents, scope, excluded: tokio::sync::OnceCell::new() }
+        Guard { served, agents, scope }
     }
 
     /// For each conversation, whether the client may see it. Err is the refusal when that can't be
@@ -175,7 +170,9 @@ impl<'a> Guard<'a> {
         }
         let candidates = |seen: &[bool]| keys.iter().zip(seen).filter(|(_, on)| **on).map(|(key, _)| key.clone()).collect::<Vec<_>>();
         if self.scope.allowed_splits.is_some() {
-            let saved = self.agents.preferences.splits().await.map_err(|_| unsure())?;
+            // A tab whose search means to leave a word out has that mail all the same: it lets the client
+            // see none.
+            let saved = self.agents.preferences.splits().await.map_err(|_| unsure())?.into_iter().filter(|s| inbox_core::search_text::left_out_words(&s.query).is_empty()).collect();
             let members = match ask(self.served, Command::InboxSplits { mailbox: "@inboxes".into(), saved, read: SplitRead::Members(candidates(&seen)) }).await {
                 Ok(Answer::SplitMembers(members)) => members,
                 Ok(_) | Err(_) => return Err(unsure()),
@@ -193,7 +190,7 @@ impl<'a> Guard<'a> {
             }
         }
         if (!self.scope.blocked_senders.is_empty() || !self.scope.exclude_queries.is_empty()) && seen.contains(&true) {
-            let excluded = self.excluded.get_or_init(|| self.find_excluded()).await.as_ref().ok_or_else(unsure)?;
+            let excluded = self.excluded(&candidates(&seen)).await.ok_or_else(unsure)?;
             for (key, on) in keys.iter().zip(seen.iter_mut()).filter(|(_, on)| **on) {
                 *on = !excluded.contains(&(key.account.clone(), key.id.clone()));
             }
@@ -230,33 +227,25 @@ impl<'a> Guard<'a> {
         Some(found)
     }
 
-    /// Every conversation an exclude query or a blocked sender's own search finds, in all mail,
-    /// trash and spam included; None when one couldn't be read to its end.
-    async fn find_excluded(&self) -> Option<HashSet<(String, String)>> {
+    /// Those of `keys` that an exclude query or a blocked sender's own search finds, wherever they are
+    /// filed; None when that can't be worked out. Asked of these alone: a search's own list ends at
+    /// 1,000, and what came after was shown.
+    async fn excluded(&self, keys: &[Key]) -> Option<HashSet<(String, String)>> {
         let mut queries = self.scope.exclude_queries.clone();
         // A sender past the eight a row names is still found by the index.
         queries.extend(self.scope.blocked_senders.iter().map(|sender| format!("from:{}", sender.trim_start_matches('@'))));
         let mut found = HashSet::new();
         for query in queries {
-            for scope in ["@everywhere", "@junk", "@trash"] {
-                let mut after = None;
-                let mut pages = 0;
-                loop {
-                    let page = match ask(self.served, Command::SearchMail { text: query.clone(), scope: scope.into(), limit: 200, after: after.take() }).await {
-                        Ok(Answer::SearchPage(page)) => page,
-                        // A scope this build doesn't search by that name finds nothing there.
-                        Err(Fault::Invalid) if scope != "@everywhere" => break,
-                        Ok(_) | Err(_) => return None,
-                    };
-                    found.extend(page.hits.iter().map(|hit| (hit.row.key.account.clone(), hit.row.key.id.clone())));
-                    after = page.next;
-                    pages += 1;
-                    if after.is_none() {
-                        break;
-                    }
-                    if pages >= PAGES {
-                        return None;
-                    }
+            // A word to leave out is dropped, which hides more, not less. Of nothing else there'd be
+            // nothing to search for.
+            let words = inbox_core::search_text::tokens(&query);
+            if !words.is_empty() && words.len() == inbox_core::search_text::left_out_words(&query).len() {
+                return None;
+            }
+            for chunk in keys.chunks(500) {
+                match ask(self.served, Command::FoundAmong { text: query.clone(), keys: chunk.to_vec() }).await {
+                    Ok(Answer::FoundAmong(Some(some))) => found.extend(some.into_iter().map(|key| (key.account, key.id))),
+                    Ok(_) | Err(_) => return None,
                 }
             }
         }

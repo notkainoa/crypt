@@ -17,20 +17,26 @@ pub(super) const BULLET_FONT_FAMILY: &str = "Bullet, monospace, sans-serif";
 
 pub(super) fn collect_list_item_children(
     doc: &mut BaseDocument,
-    index: &mut usize,
-    reversed: bool,
+    index: &mut i64,
+    step: i64,
     node_id: NodeId,
 ) {
-    let mut children = doc.nodes[node_id].children.clone();
-    if reversed {
-        children.reverse();
-    }
+    let children = doc.nodes[node_id].children.clone();
     for child in children.into_iter() {
+        // `<li value="5">`: this item is the fifth, and the next follows from it.
+        if let Some(value) = doc.nodes[child]
+            .element_data()
+            .filter(|el| el.name.local == local_name!("li"))
+            .and_then(|el| el.attr(local_name!("value")))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+        {
+            *index = value.saturating_sub(1);
+        }
         if let Some(layout) = node_list_item_child(doc, child, *index) {
             let node = &mut doc.nodes[child];
             node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
-            *index += 1;
-            collect_list_item_children(doc, index, reversed, child);
+            *index = index.saturating_add(step);
+            collect_list_item_children(doc, index, step, child);
         } else {
             // Unset marker in case it was previously set
             let node = &mut doc.nodes[child];
@@ -45,7 +51,7 @@ pub(super) fn collect_list_item_children(
 fn node_list_item_child(
     doc: &mut BaseDocument,
     child_id: NodeId,
-    index: usize,
+    index: i64,
 ) -> Option<ListItemLayout> {
     let node = &doc.nodes[child_id];
 
@@ -122,27 +128,40 @@ fn node_list_item_child(
 }
 
 // Determine the marker to render for a given list style type
-fn marker_for_style(list_style_type: &ListStyleType, index: usize) -> Option<Marker> {
+/// The marker of the item `index` places after the first (so number `index + 1`; before it when
+/// the list starts lower than one).
+fn marker_for_style(list_style_type: &ListStyleType, index: i64) -> Option<Marker> {
+    let number = index.saturating_add(1);
     Some(match &list_style_type.0 {
         CounterStyle::None => return None,
         CounterStyle::Name(name) => match &*name.0 {
-            "lower-alpha" => {
+            // Letters and Roman numerals have no zero: such an item is counted in digits.
+            "lower-alpha" | "lower-latin" | "upper-alpha" | "upper-latin" if index < 0 => {
+                Marker::String(format!("{number}. "))
+            }
+            "lower-alpha" | "lower-latin" => {
                 let mut marker = String::new();
-                build_alpha_marker(index, &mut marker);
+                build_alpha_marker(index as usize, &mut marker);
                 Marker::String(format!("{marker}. "))
             }
-            "upper-alpha" => {
+            "upper-alpha" | "upper-latin" => {
                 let mut marker = String::new();
-                build_alpha_marker(index, &mut marker);
+                build_alpha_marker(index as usize, &mut marker);
                 Marker::String(format!("{}. ", marker.to_ascii_uppercase()))
             }
-            "decimal" => Marker::String(format!("{}. ", index + 1)),
+            "lower-roman" | "upper-roman" if (1..4000).contains(&number) => {
+                let roman = roman(number as usize);
+                let roman = if &*name.0 == "lower-roman" { roman.to_ascii_lowercase() } else { roman };
+                Marker::String(format!("{roman}. "))
+            }
+            "decimal-leading-zero" => Marker::String(format!("{number:02}. ")),
             "disc" => Marker::Char('•'),
             "circle" => Marker::Char('◦'),
             "square" => Marker::Char('▪'),
             "disclosure-open" => Marker::Char('▾'),
             "disclosure-closed" => Marker::Char('▸'),
-            _ => Marker::Char('□'),
+            // Any other name counts in digits, as browsers do.
+            _ => Marker::String(format!("{number}. ")),
         },
         CounterStyle::String(atom_string) => Marker::String(atom_string.as_ref().to_string()),
         CounterStyle::Symbols { symbols, .. } => {
@@ -153,7 +172,7 @@ fn marker_for_style(list_style_type: &ListStyleType, index: usize) -> Option<Mar
                 Marker::Char('•')
             } else {
                 // Cycle through symbols based on index: 1st, 2nd, 1st, 2nd, etc.
-                let idx = if len > 1 { index % len } else { 0 };
+                let idx = index.rem_euclid(len as i64) as usize;
                 // Symbol is String or Ident variant, extract the string value
                 let sym = &syms[idx];
                 let marker_str = match sym {
@@ -173,6 +192,22 @@ fn font_for_bullet_style(list_style_type: &ListStyleType) -> Option<FontFamily<'
     }
 
     None
+}
+
+/// A number from 1 to 3999 in Roman numerals.
+fn roman(mut n: usize) -> String {
+    const PARTS: [(usize, &str); 13] = [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
+        (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    let mut out = String::new();
+    for (value, letters) in PARTS {
+        while n >= value {
+            out.push_str(letters);
+            n -= value;
+        }
+    }
+    out
 }
 
 const ALPHABET: [char; 26] = [
@@ -218,6 +253,18 @@ mod tests {
         let result_2 = marker_for_style(&list_style("decimal"), 1);
         assert_eq!(result_1, Some(Marker::String("1. ".to_string())));
         assert_eq!(result_2, Some(Marker::String("2. ".to_string())));
+    }
+
+    #[test]
+    fn test_marker_for_roman_and_below_one() {
+        let said = |style: &str, index: i64| marker_for_style(&list_style(style), index);
+        let text = |s: &str| Some(Marker::String(s.to_string()));
+        assert_eq!(said("lower-roman", 3), text("iv. "));
+        assert_eq!(said("upper-roman", 1993), text("MCMXCIV. "));
+        assert_eq!(said("decimal", -1), text("0. "));
+        assert_eq!(said("lower-alpha", -1), text("0. "));
+        assert_eq!(said("lower-roman", -3), text("-2. "));
+        assert_eq!(said("lower-greek", 1), text("2. "));
     }
 
     #[test]

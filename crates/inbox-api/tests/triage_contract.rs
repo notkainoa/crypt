@@ -462,6 +462,7 @@ fn thread_triage_row_and_full_normalization_limits_and_injection_scrub() {
             make("live-2", ActionKind::OpenLink, ActionSlot::RowSecondary),
             make("live-3", ActionKind::Archive, ActionSlot::RowSecondary),
         ],
+        quote: None,
         why: Some("Invoice due Friday".into()),
         triage_rev: 12,
     };
@@ -571,6 +572,7 @@ fn summary_and_reader_page_triage_fields_backward_compat() {
         mailboxes: vec!["acct1:inbox".into()],
         fresh: true,
         impostor: None,
+        warning: None,
         signin: None,
         pinned: false,
         watched: false,
@@ -769,6 +771,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
             last_90d_untriaged: 12,
             everything_untriaged: 20,
         },
+        sorted_again: Some(SortedAgain { at_ms: 9, came: 1, left: 18, came_keys: vec![inbox_api::Key::new("work", "c1")], to_updates: 16, done: true }),
     };
     assert_eq!(round_trip(&status), status);
     assert_eq!(status.scope_counts.total_for(TriageCatchupScope::ActiveAnd14Days), 25);
@@ -1223,6 +1226,34 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
             false,
         ),
         (
+            "TriageFile",
+            Command::TriageFile(TriageFile { keys: vec![key.clone()], to: TriagePlace { bucket: Some(SidebarBucket::Newsletters), section: None }, remember_sender: true }),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "TriageTakeBack",
+            Command::TriageTakeBack(TriageTakeBack {
+                from: TriagePlace { bucket: Some(SidebarBucket::Newsletters), section: None },
+                moves: vec![TriageMoveBack { key: key.clone(), to: TriagePlace::default(), treatment: None }],
+                rule: Some(TriageRuleBack {
+                    account: "acct1".into(),
+                    sender: "news@example.com".into(),
+                    was: Some(TriageRuleWas { job: None, place: TriagePlace { bucket: None, section: Some(HomeSection::Updates) }, treatment: None, source: "user".into(), hits: 3 }),
+                }),
+            }),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
             "TriageFeedback",
             Command::TriageFeedback(TriageFeedback {
                 thread_key: key.clone(),
@@ -1331,6 +1362,7 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
             "AiComposeFromNotes",
             Command::AiComposeFromNotes {
                 thread_key: Some(key.clone()),
+                account: None,
                 notes: "confirm Tuesday 2pm and ask for agenda".into(),
                 tone: DraftTone::Concise,
                 subject: Some("Tuesday sync".into()),
@@ -1382,7 +1414,7 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
         ),
     ];
 
-    assert_eq!(table.len(), 26, "all 26 Aplos commands accounted for");
+    assert_eq!(table.len(), 28, "all 28 Aplos commands accounted for");
 
     for (name, cmd, local_only, portable, server_scoped, is_read, is_ui_read, agent_forbidden) in table {
         assert_eq!(cmd.local_only(), local_only, "{name}.local_only()");

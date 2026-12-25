@@ -89,6 +89,21 @@ pub fn chord(primary: bool, shift: bool, alt: bool, key: &str) -> Vec<String> {
     caps
 }
 
+/// Keys written the Mac's way, alone or in a sentence, as this computer writes them: "press ⌘J" is
+/// "press Ctrl+J" off a Mac.
+pub fn here(words: &str) -> String {
+    if mac() { words.to_owned() } else { off_mac(words) }
+}
+
+fn off_mac(words: &str) -> String {
+    let mut s = words.to_owned();
+    // Ctrl leads, as `chord` has it; the Mac writes ⌘ last.
+    for (mac, here) in [("⌥⇧⌘", "Ctrl+Shift+Alt+"), ("⇧⌘", "Ctrl+Shift+"), ("⌥⌘", "Ctrl+Alt+"), ("⌘", "Ctrl+"), ("⇧", "Shift+"), ("⌥", "Alt+"), ("↵", "Enter"), ("↩", "Enter")] {
+        s = s.replace(mac, here);
+    }
+    s
+}
+
 /// Return's cap: "↩" on macOS, "Enter" elsewhere.
 pub fn enter() -> &'static str {
     if mac() { "↩" } else { "Enter" }
@@ -97,4 +112,15 @@ pub fn enter() -> &'static str {
 /// Keycaps as one string, as the platform writes a shortcut: "⌘K", or "Ctrl+K".
 pub fn join<K: AsRef<str>>(caps: &[K]) -> String {
     caps.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(if mac() { "" } else { "+" })
+}
+
+#[cfg(test)]
+mod tests {
+    /// No Mac key sign reaches a Windows or Linux screen.
+    #[test]
+    fn keys_in_words_are_this_computers() {
+        for (mac, here) in [("press ⌘J.", "press Ctrl+J."), ("⇧⌘O", "Ctrl+Shift+O"), ("⌥⌘1", "Ctrl+Alt+1"), ("⇧W", "Shift+W"), ("⌘↵", "Ctrl+Enter"), ("In Sent", "In Sent")] {
+            assert_eq!(super::off_mac(mac), here);
+        }
+    }
 }

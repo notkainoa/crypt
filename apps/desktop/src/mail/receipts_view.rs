@@ -410,6 +410,9 @@ impl PeriodFilter {
     }
 }
 
+/// The clock civil dates are read on.
+const UTC: LocalClock = LocalClock { now_ms: 0, offset_s: 0, zone: inbox_core::time::Zone::Fixed(0), hour12: false };
+
 fn format_iso_date(ms: i64, clock: &LocalClock) -> String {
     let c = clock.civil(ms);
     format!("{:04}-{:02}-{:02}", c.year, c.month, c.day)
@@ -1399,6 +1402,20 @@ pub fn format_currency_rollup(totals: &[CurrencyTotal]) -> String {
         .join(" · ")
 }
 
+/// The same in `room` points: as many whole amounts as fit, then how many more there are. An amount is
+/// never cut: "£46" of "£46.30" would be wrong. (`wide`: how wide words are.)
+fn currency_rollup_in(totals: &[CurrencyTotal], room: f32, wide: impl Fn(&str) -> f32) -> String {
+    let all = format_currency_rollup(totals);
+    if wide(&all) <= room {
+        return all;
+    }
+    (1..totals.len())
+        .rev()
+        .map(|n| format!("{} + {} more", format_currency_rollup(&totals[..n]), totals.len() - n))
+        .find(|words| wide(words) <= room)
+        .unwrap_or_default()
+}
+
 // -----------------------------------------------------------------------------
 // Merchant Normalization & Extraction
 // -----------------------------------------------------------------------------
@@ -2294,15 +2311,19 @@ impl ReceiptRecord {
                 None => ("Order", None),
             };
 
-        let due_date_ms = summary
+        // A date-only deadline, and a date read off the mail, are civil dates kept at UTC midnight:
+        // written as they are, never through the person's zone (which made them a day early west
+        // of Greenwich).
+        let due = summary
             .triage
             .as_ref()
-            .and_then(|t| t.due_date_ms)
+            .and_then(|t| t.due_date_ms.map(|ms| (ms, t.due_date_only)))
             .or_else(|| match detected_glance {
-                Some(Glance::Total(ref t)) => t.due.map(|w| w.ms),
+                Some(Glance::Total(ref t)) => t.due.map(|w| (w.ms, true)),
                 _ => None,
             });
-        let due_date_iso = due_date_ms.map(|ms| format_iso_date(ms, clock));
+        let due_date_ms = due.map(|(ms, _)| ms);
+        let due_date_iso = due.map(|(ms, civil)| format_iso_date(ms, if civil { &UTC } else { clock }));
 
         let sender_address = summary.facts.sender_address.clone().or_else(|| {
             summary
@@ -3230,6 +3251,7 @@ pub fn filter_chips_row<S: 'static>(
     let mut strip = row()
         .key("receipts-filter-chips")
         .role("tablist")
+        .focus_group()
         .label("Filter receipts by category")
         .gap(5.0)
         .center_y()
@@ -3308,6 +3330,81 @@ pub fn summaries_from_mail(mail: &crate::mail::Mail) -> Vec<Summary> {
         .collect()
 }
 
+/// The rows Receipts & Records shows, top to bottom: of the chosen tab, period and words, in the
+/// months that stand open. The keys, the picks and what is done go over these and no others: a tab
+/// and a folded month hide rows only as they are drawn.
+#[derive(Debug, Default)]
+pub struct Drawn {
+    pub keys: Vec<Key>,
+    set: std::collections::HashSet<Key>,
+    /// Some of the list isn't shown.
+    pub narrowed: bool,
+}
+impl Drawn {
+    pub fn has(&self, key: &Key) -> bool {
+        self.set.contains(key)
+    }
+}
+/// The element key of a receipt's row.
+pub fn receipt_row_key(key: &Key) -> String {
+    format!("rec-{}", key.row_key())
+}
+pub(super) type DrawnStamp = (u64, u64, u64, i64, ReceiptFilter, PeriodFilter);
+
+impl crate::mail::Mail {
+    /// `Drawn`, while Receipts & Records is the list on screen.
+    pub fn receipts_drawn(&self) -> Option<std::rc::Rc<Drawn>> {
+        if self.finder().is_some() || !is_records_scope(self.band_scope()) {
+            return None;
+        }
+        let stamp: DrawnStamp = (self.list().version, self.epoch(), self.receipts.rev, self.clock().today(), self.receipts.filter, self.receipts.period);
+        if let Some((at, drawn)) = self.receipts_seen.borrow().as_ref()
+            && *at == stamp
+        {
+            return Some(drawn.clone());
+        }
+        let summaries = summaries_from_mail(self);
+        let view = ReceiptsView::build(&summaries, &self.receipts, self.clock());
+        let rows = view.months.iter().filter(|m| !m.collapsed).flat_map(|m| &m.record_indices);
+        let keys: Vec<Key> = rows.filter_map(|&r| summaries.get(view.records[r].summary_index)).map(|s| s.key.clone()).collect();
+        // Also where every row loaded so far fits: those of the pages to come may not.
+        let chosen = &self.receipts;
+        let narrowed = keys.len() < summaries.len() || chosen.filter != ReceiptFilter::All || chosen.period != PeriodFilter::AllTime || !chosen.search_query.trim().is_empty() || !chosen.collapsed_months.is_empty();
+        let drawn = std::rc::Rc::new(Drawn { set: keys.iter().cloned().collect(), narrowed, keys });
+        *self.receipts_seen.borrow_mut() = Some((stamp, drawn.clone()));
+        Some(drawn)
+    }
+
+    /// A tab, a period or a month folded: what isn't shown any more isn't picked any more either.
+    pub fn receipts_show(&mut self, change: impl FnOnce(&mut ReceiptsState)) {
+        let at = (self.receipts.filter, self.receipts.period);
+        change(&mut self.receipts);
+        // Another tab or period is another list, whose rows say anew that they are on screen.
+        if at != (self.receipts.filter, self.receipts.period) {
+            self.receipts_lit.clear();
+        }
+        self.picks_as_drawn();
+    }
+
+    /// A receipt's row came on screen (`on`) or left it.
+    pub fn receipt_seen(&mut self, key: &Key, on: bool) {
+        // (A row that went with its month or its mail never said that it left.)
+        if let Some(drawn) = self.receipts_drawn() {
+            self.receipts_lit.retain(|k| drawn.has(k));
+        }
+        if on {
+            self.receipts_lit.insert(key.clone());
+        } else {
+            self.receipts_lit.remove(key);
+        }
+    }
+
+    /// The row a cursor's key (`item_key`) is drawn as in Receipts.
+    pub fn receipt_row(&self, key: &str) -> Option<String> {
+        self.receipts_drawn()?.keys.iter().find(|k| crate::mail::key_str(k) == key).map(receipt_row_key)
+    }
+}
+
 /// Renders a quiet collapsible calendar-month group heading showing month name, record count, and
 /// right-aligned tabular currency rollup, aligned to the text-only ledger edge (`avatars = false`).
 pub fn month_group_header<S: 'static>(
@@ -3356,7 +3453,7 @@ pub fn month_group_header_strip_with_export<S: 'static>(
         )
     };
     let lead_x = crate::parts::rows::heading_x(false);
-    let trail_x = (f::end() - f::inset()).max(16.0);
+    let trail_x = f::end().max(16.0);
     let has_export = on_export.is_some();
 
     let mut header = row()
@@ -3403,9 +3500,17 @@ pub fn month_group_header_strip_with_export<S: 'static>(
         .child(el().grow(1.0).min_w(8.0).a11y_hidden());
 
     if !group.totals.is_empty() {
+        let font = TextStyle::new(12.0, 520.0).lh(16.0).features("'tnum' 1");
+        let wide = |words: &str, font: TextStyle| rune::text::measure(words, &[], font, None).0.ceil();
+        // What the name, the count and Export leave of the list, as last laid out.
+        let room = rune::memo::layout_size("list-frame").map_or(f32::MAX, |[w, _]| {
+            let name = wide(&group.label, TextStyle::new(12.5, 600.0)) + wide(&group.record_count.to_string(), CHIP_COUNT_FONT);
+            let export = if has_export { 6.0 + 4.0 + 5.0 + 4.0 + 7.0 + 11.0 + 4.0 + wide("Export", CHIP_COUNT_FONT) + 7.0 } else { 0.0 };
+            w - lead_x - 10.0 - name - 8.0 - 4.0 * 6.0 - export - trail_x
+        });
         header = header.child(
-            text(totals)
-                .font(TextStyle::new(12.0, 520.0).lh(16.0).features("'tnum' 1"))
+            text(currency_rollup_in(&group.totals, room, |words| wide(words, font)))
+                .font(font)
                 .color(i.faint)
                 .group_color(i.muted)
                 .a11y_hidden(),
@@ -3472,12 +3577,12 @@ pub fn month_group_header_row_with_export<S: 'static>(
         .transition(Transition::none())
 }
 
-/// Builds the raised `Export & Spend Summary` modal panel for Receipts & Records:
-/// - Multi-currency spend rollup (overall + current-month callout when viewing all dates)
+/// Builds the raised `Export receipts` modal panel for Receipts & Records:
+/// - Multi-currency spend rollup for the dates chosen
 /// - Date-range segmented control (`All dates`, current month, previous month, current year)
 /// - Category scope filter chips (`All`, `Invoices`, `Orders`, `Travel`, `Tax/Legal`)
 /// - Per-month spend breakdown rows
-/// - Cancel + `Export CSV (N)` primary action
+/// - Cancel + `Export N records` primary action
 pub fn export_modal_panel<S: 'static>(
     k: &Kit,
     state: &ReceiptsState,
@@ -3497,15 +3602,18 @@ pub fn export_modal_panel<S: 'static>(
             .key("receipts-export-close")
             .role("button")
             .label("Close")
-            .size(26.0, 26.0)
+            .help("Close")
+            .shortcut_hint("Esc")
+            .size(30.0, 30.0)
+            .mr(-6.0)
             .center()
-            .radius(6.0)
+            .radius(8.0)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
-            .child(icon(&icons::CLOSE, 13.0).color(i.muted).group_color(i.text).a11y_hidden())
+            .child(icon(&icons::CLOSE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| close_head(s, tx)),
     );
     let head = row()
@@ -3516,7 +3624,7 @@ pub fn export_modal_panel<S: 'static>(
         .center_y()
         .justify_between()
         .child(
-            text("Export & Spend Summary")
+            text("Export receipts")
                 .key("receipts-export-title")
                 .font(weight(ty::ROW, 620.0).lh(20.0))
                 .color(i.text),
@@ -3525,13 +3633,13 @@ pub fn export_modal_panel<S: 'static>(
             row()
                 .gap(8.0)
                 .center_y()
-                .children((!theme::frame::finger()).then(|| crate::parts::keycap::chip(k, "Esc")))
                 .child(close_btn),
         );
 
     // Spend summary well
-    let mut spend_well = row()
+    let spend_well = row()
         .key("receipts-export-spend-well")
+        .role("status")
         .w_full()
         .px(14.0)
         .py(12.0)
@@ -3555,18 +3663,6 @@ pub fn export_modal_panel<S: 'static>(
                         .color(i.text),
                 ),
         );
-    if state.period == PeriodFilter::AllTime && view.current_month_count > 0 && !view.current_month_totals.is_empty() {
-        spend_well = spend_well.child(
-            text(format!(
-                "{}: {} ({})",
-                view.current_month.short_month_name(),
-                view.current_month_totals_display(),
-                view.current_month_count
-            ))
-            .font(CHIP_COUNT_FONT)
-            .color(i.muted),
-        );
-    }
 
     // Period segmented control
     let periods = [
@@ -3605,7 +3701,7 @@ pub fn export_modal_panel<S: 'static>(
             .cursor(Cursor::Pointer)
             .child(
                 text(label)
-                    .font(CHIP_COUNT_FONT)
+                    .font(if on { weight(ty::META, 600.0) } else { ty::META })
                     .color(if on { i.text } else { i.muted })
                     .group_color(i.text)
                     .a11y_hidden(),
@@ -3642,11 +3738,11 @@ pub fn export_modal_panel<S: 'static>(
                     .gap(6.0)
                     .center_y()
                     .child(text(m.label.clone()).font(ty::META).color(i.muted))
-                    .child(text(format!("({})", m.record_count)).font(CHIP_COUNT_FONT).color(i.faint)),
+                    .child(text(m.record_count.to_string()).font(ty::META).color(i.faint)),
             )
             .child(
                 text(m.totals_display())
-                    .font(TextStyle::new(12.0, 520.0).lh(16.0).features("'tnum' 1"))
+                    .font(weight(ty::META, 520.0))
                     .color(i.text),
             );
         breakdown = breakdown.child(r);
@@ -3678,7 +3774,7 @@ pub fn export_modal_panel<S: 'static>(
             col()
                 .w_full()
                 .gap(4.0)
-                .child(text("Monthly rollup").font(ty::META).color(i.faint))
+                .child(text("By month").font(ty::META).color(i.faint))
                 .child(breakdown),
         );
     }
@@ -3707,9 +3803,9 @@ pub fn export_modal_panel<S: 'static>(
     let can_export = visible_count > 0;
     let export_cb = on_action;
     let cta_label = if can_export {
-        format!("Export CSV ({visible_count})")
+        format!("Export {}", plural_records(visible_count))
     } else {
-        "Export CSV".to_owned()
+        "Export".to_owned()
     };
     let mut export_btn = row()
         .key("receipts-export-confirm")
@@ -3747,13 +3843,13 @@ pub fn export_modal_panel<S: 'static>(
         .center_y()
         .justify_between()
         .gap(10.0)
-        .child(text("UTF-8 CSV").font(CHIP_COUNT_FONT).color(i.faint))
+        .child(text(if cfg!(target_os = "macos") { "Opens in Numbers or Excel" } else { "Opens in Excel" }).font(ty::META).color(i.muted).truncate().min_w(0.0).shrink())
         .child(row().gap(8.0).center_y().child(cancel_btn).child(export_btn));
 
     col()
         .key("receipts-export-dialog")
         .role("dialog")
-        .label("Export & Spend Summary")
+        .label("Export receipts")
         .w_full()
         .max_w(460.0)
         .radius(depth::SHEET)
@@ -3769,7 +3865,7 @@ pub fn export_modal_panel<S: 'static>(
         .child(foot)
 }
 
-/// Mounts the Receipts & Records `Export & Spend Summary` modal in `layer` while
+/// Mounts the Receipts & Records `Export receipts` modal in `layer` while
 /// `Overlay::ReceiptsExport` is active.
 pub fn export_dialog(s: &crate::app::App, k: &Kit, height: f32, layer: &mut Vec<El>) {
     use crate::host::Host as _;
@@ -3791,14 +3887,18 @@ pub fn export_dialog(s: &crate::app::App, k: &Kit, height: f32, layer: &mut Vec<
                     let export = rv.export_csv(&s.mail.receipts);
                     let options = csv_save_dialog_options(&export);
                     let csv_body = export.content;
-                    tx.save_file(options, move |_s: &mut crate::app::App, result: rune::FileDialogResult, tx: &mut Tx| {
+                    // What came of it is a notice, which a screen reader says too: a disk that's full or
+                    // a file another app holds open mustn't look like it worked.
+                    tx.save_file(options, move |s: &mut crate::app::App, result: rune::FileDialogResult, tx: &mut Tx| {
                         match result {
-                            Ok(Some(path)) => {
-                                let _ = std::fs::write(&path, csv_body.as_bytes());
-                            }
+                            Ok(Some(path)) => match std::fs::write(&path, csv_body.as_bytes()) {
+                                Ok(()) => s.say(crate::mail::NoticeKind::Info, crate::words::CSV_SAVED.to_owned(), tx),
+                                Err(_) => s.say(crate::mail::NoticeKind::Failed, crate::words::CSV_NOT_SAVED.to_owned(), tx),
+                            },
                             Ok(None) => {}
                             Err(_) => {
                                 tx.copy(csv_body);
+                                s.say(crate::mail::NoticeKind::Info, crate::words::CSV_COPIED.to_owned(), tx);
                             }
                         }
                     });
@@ -4013,6 +4113,7 @@ mod tests {
             mailboxes: vec![BUCKET_RECORDS.to_owned()],
             fresh: false,
             impostor: None,
+            warning: None,
             signin: None,
             pinned: false,
             watched: false,
@@ -4030,6 +4131,7 @@ mod tests {
                 awaiting_reply: false,
                 waiting_overdue: false,
                 row_actions: Vec::new(),
+                quote: None,
                 why: None,
                 triage_rev: 1,
             }),
@@ -4037,6 +4139,108 @@ mod tests {
     }
 
     // ---- Scope & Bucket Predicates ----
+
+    /// Receipts keeps what was filed, so Done leaves its row there; the inbox's places let it go.
+    #[test]
+    fn done_keeps_a_receipts_row_and_takes_a_newsletters() {
+        let mut mail = crate::mail::Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+        let key = inbox_api::Key::new("personal", "c1");
+        for (bucket, stays) in [(SidebarBucket::ReceiptsRecords, true), (SidebarBucket::Newsletters, false), (SidebarBucket::EverythingElse, false)] {
+            mail.step(crate::mail::Event::SetScope(crate::mail::dir::bucket_scope(bucket)), 0.0);
+            assert_eq!(mail.archive_keeps_row(&key), stays, "{bucket:?}");
+        }
+    }
+
+    /// Done in Receipts moves no row, so it always says what came of it: done, with an Undo, or
+    /// that it already was.
+    #[test]
+    fn done_in_receipts_says_what_happened() {
+        use crate::mail::{Event, Item, Mail, Notice, Req, UndoRef};
+        use inbox_api::{Answer, MailAction};
+        let clock = LocalClock::new(1_765_900_800_000, 0);
+        let mut mail = Mail::new(inbox_core::Settings::default(), clock, &HashMap::new());
+        mail.engine_ready();
+        mail.step(Event::SetScope(crate::mail::dir::bucket_scope(SidebarBucket::ReceiptsRecords)), 0.0);
+        let view = mail.pump().into_iter().find(|r| matches!(r, Req::View { .. })).expect("the list is asked for");
+        let row = |id: &str| inbox_api::Row::Thread(make_summary(id, "Lumen", Some("billing@lumen.example"), "Payment received", "Amount paid: $84.20.", clock.now_ms - 60_000));
+        let page = || inbox_api::ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: 1,
+            epoch: 1,
+            clock,
+            title: "Receipts & Records".into(),
+            rows_total: 2,
+            count: inbox_api::Count { total: 2, unread: 0 },
+            rows: vec![row("r1"), row("r2")],
+            next: None,
+            sections: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+        };
+        mail.answer(view, Ok(Answer::View(page())), 0.1);
+        let said = |m: &Mail| if let Notice::Shown { text, undo, .. } = m.notice() { Some((text.clone(), undo.clone())) } else { None };
+        // The next action, with whatever the list asks for before it answered.
+        let sent = |m: &mut Mail, now: f64| {
+            for _ in 0..4 {
+                let mut act = None;
+                for r in m.pump() {
+                    match r {
+                        Req::Act { .. } => act = Some(r),
+                        Req::View { .. } => drop(m.answer(r, Ok(Answer::View(page())), now)),
+                        _ => {}
+                    }
+                }
+                if let Some(act) = act {
+                    return act;
+                }
+            }
+            panic!("the action goes to the engine")
+        };
+        let key = |id: &str| Key::new("acct-1", id);
+
+        // Still in the inbox: done, with an Undo. The row and the cursor stay.
+        mail.step(Event::Point(Item::Thread(key("r1"))), 0.2);
+        mail.step(Event::Archive, 0.3);
+        assert_eq!(said(&mail), None, "not before the engine has answered");
+        let act = sent(&mut mail, 0.35);
+        mail.answer(act, Ok(Answer::Action(41)), 0.4);
+        assert_eq!(said(&mail), Some(("Marked done · it stays here".to_owned(), UndoRef::Ready(41))));
+
+        // Filed long ago: nothing to change or undo, and it says so. By the row's button too.
+        for event in [Event::Archive, Event::ArchiveItem(Item::Thread(key("r1")))] {
+            mail.step(event, 1.0);
+            let act = sent(&mut mail, 1.05);
+            mail.answer(act, Ok(Answer::NoChange), 1.1);
+            assert_eq!(said(&mail), Some(("Already done · it stays here".to_owned(), UndoRef::None)));
+        }
+
+        // Several picked, as the demo sends them and as an account does.
+        let both = vec![key("r1"), key("r2")];
+        let mut fx = crate::mail::Effects::new();
+        mail.bulk_keys(crate::mail::pick::Bulk::Archive, both.clone(), 2.0, &mut fx);
+        assert_eq!(said(&mail).map(|s| s.0).as_deref(), Some("Marked done: 2 · they stay here"));
+        let act = sent(&mut mail, 2.05);
+        mail.answer(act, Ok(Answer::NoChange), 2.1);
+        assert_eq!(said(&mail), Some(("Already done · they stay here".to_owned(), UndoRef::None)));
+        for (answer, words) in [
+            (Answer::Bulk { op: 42, conversations: 1 }, "Marked done: 1 · they stay here"),
+            (Answer::NoChange, "Already done · they stay here"),
+        ] {
+            let id = 900;
+            mail.show_notice(crate::mail::NoticeKind::Archived, "Marked done: 2 · they stay here".to_owned(), None, UndoRef::Pending(id), 3.0, &mut fx);
+            mail.all_acts.push_back((id, "@bucket:records".to_owned(), MailAction::Archive, Vec::new(), Some(both.clone())));
+            let req = Req::ActAll { id, scope: "@bucket:records".to_owned(), revision: 1, action: MailAction::Archive, except: Vec::new(), keys: Some(both.clone()) };
+            mail.answer(req, Ok(answer), 3.1);
+            assert_eq!(said(&mail).map(|s| s.0).as_deref(), Some(words));
+        }
+        // Several deleted that had gone already: the notice doesn't go on saying they were.
+        mail.show_notice(crate::mail::NoticeKind::Deleted, "Deleted 2".to_owned(), None, UndoRef::Pending(901), 4.0, &mut fx);
+        mail.all_acts.push_back((901, "@inboxes".to_owned(), MailAction::Trash, Vec::new(), Some(both.clone())));
+        let req = Req::ActAll { id: 901, scope: "@inboxes".to_owned(), revision: 1, action: MailAction::Trash, except: Vec::new(), keys: Some(both) };
+        mail.answer(req, Ok(Answer::NoChange), 4.1);
+        assert_eq!(said(&mail), Some((crate::words::NOTHING_CHANGED.to_owned(), UndoRef::None)));
+    }
 
     #[test]
     fn scope_and_bucket_predicates_match_wave_a() {
@@ -4198,6 +4402,24 @@ mod tests {
     // ---- Currency Grouping & Rollups ----
 
     #[test]
+    fn a_months_totals_never_show_half_an_amount() {
+        let of = |words: &str| parse_amount(words).expect("an amount");
+        let totals = rollup_currencies([&of("$1,296.00"), &of("€760.00"), &of("£46.30")]);
+        let (all, letters) = (format_currency_rollup(&totals), |words: &str| words.chars().count() as f32);
+        let amounts: Vec<String> = totals.iter().map(CurrencyTotal::format_net).collect();
+        assert_eq!(currency_rollup_in(&totals, letters(&all), letters), all);
+        let mut before = usize::MAX;
+        for room in (0..letters(&all) as usize).rev() {
+            let said = currency_rollup_in(&totals, room as f32, letters);
+            assert!(letters(&said) <= room as f32, "{said:?} in {room}");
+            let shown = amounts.iter().take_while(|a| said.contains(*a)).count();
+            assert!(said.is_empty() || said == format!("{} + {} more", amounts[..shown].join(" · "), totals.len() - shown), "{said:?}");
+            assert!(shown <= before);
+            before = shown;
+        }
+    }
+
+    #[test]
     fn rollup_currencies_separates_currencies_and_nets_refunds_exactly() {
         let a1 = MoneyAmount::new("USD", 10_000, false); // $100.00
         let a2 = MoneyAmount::new("USD", 4_250, false); // $42.50
@@ -4355,6 +4577,7 @@ mod tests {
                 target_bucket: None,
                 target_section: None,
                 confirm: ConfirmationPolicy::Direct,
+                opened_ms: None,
                 executed: false,
                 dismissed: false,
             }],
@@ -4527,6 +4750,19 @@ mod tests {
         let searched = ReceiptsView::build(&rows, &state, &clock);
         assert_eq!(searched.records.len(), 1);
         assert_eq!(searched.records[0].merchant, "Linear");
+    }
+
+    #[test]
+    fn a_due_date_exports_as_the_day_the_mail_names_in_every_zone() {
+        // Jan 5, 2027, a date with no time: kept at its UTC midnight.
+        let jan5 = utc_ms(2027, 1, 5).div_euclid(86_400_000) * 86_400_000;
+        let mut s = make_summary("t1", "Stratus Cloud", Some("billing@stratus.example"), "Invoice #INV-100", "Amount due $25.00", utc_ms(2026, 12, 10));
+        let t = s.triage.as_mut().unwrap();
+        (t.due_date_ms, t.due_date_only) = (Some(jan5), true);
+        for offset in [-8 * 3600, 0, 9 * 3600] {
+            let r = ReceiptRecord::from_summary(0, &s, None, &LocalClock::new(utc_ms(2026, 12, 17), offset));
+            assert_eq!(r.due_date_iso.as_deref(), Some("2027-01-05"), "offset {offset}");
+        }
     }
 
     #[test]

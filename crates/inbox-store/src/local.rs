@@ -507,11 +507,14 @@ mod tests {
     struct Profile(PathBuf);
     impl Profile {
         fn new(name: &str) -> Self {
+            // Counted: a Mac's clock can give two threads the same number.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             Self(std::env::temp_dir().join(format!(
-                "inbox-local-{name}-{}-{stamp}",
+                "inbox-local-{name}-{}-{stamp}-{n}",
                 std::process::id()
             )))
         }

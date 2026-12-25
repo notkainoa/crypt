@@ -12,7 +12,7 @@
 
 use crate::ai::heuristic::{
     HeuristicOutcome, TRIAGE_VERSION, ThreadSnapshot, build_short_summary,
-    build_waiting_overdue_action, classify, compute_waiting_overdue, ultra_short_clean_snippet,
+    build_waiting_overdue_action, classify, compute_waiting_overdue, may_nudge, ultra_short_clean_snippet,
 };
 use crate::ai::provider::{
     ChatRole, ChatTurn, CompletionRequest, DEFAULT_TIMEOUT, ProviderError, ProviderTarget,
@@ -20,9 +20,9 @@ use crate::ai::provider::{
 };
 use crate::ai::verify::{
     ReaderActionContext, SHORT_HUMAN_CHARS, apply_injection_fallback, build_verified_action,
-    check_batch_isolation, is_no_reply_or_automated_sender, numbers_copied, resolve_link_index,
+    check_batch_isolation, numbers_copied, resolve_link_index,
     resolve_placement, sanitize_quick_replies, sanitize_reader_actions, sanitize_row_actions,
-    template_label, validate_short_summary, validate_why, verify_thread_summary,
+    says_hushed, template_label, validate_short_summary, validate_why, verify_thread_summary,
 };
 use inbox_api::{
     ActionKind, ActionSlot, AplosJob, DecidedBy, HeroBookingKind, HeroFact, HeroPackageStage,
@@ -904,6 +904,12 @@ fn fallback_outcome(item: &TriageBatchItem, defer_transient: bool) -> TriageItem
     }
 }
 
+/// A model's button that would open a link in mail that guards the account
+/// (`ask_action::guards_account`): never offered, as the deterministic ones aren't.
+fn opens_guarded(kind: ActionKind, snap: &ThreadSnapshot) -> bool {
+    matches!(kind, ActionKind::OpenLink | ActionKind::ReviewDoc) && super::ask_action::guards_account(&snap.subject, &snap.pre.visible_text)
+}
+
 /// Convert and verify one LLM result item against its email's own pre-extracted data.
 fn verify_llm_item(
     item: &TriageBatchItem,
@@ -948,11 +954,13 @@ fn verify_llm_item(
     // across ALL treatments and buckets (falling back cleanly to heuristic if LLM omitted or failed).
     let verify_src = effective_verification_source(snap);
     let is_short_human = snap.is_human && pre.human_chars <= SHORT_HUMAN_CHARS;
+    // What the card keeps quiet for a reason, nothing the AI wrote says either.
+    let may_say = |s: &str| !says_hushed(s, pre.hush, verify_src.as_ref());
     let verified = llm
         .short
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && may_say(s))
         .and_then(|s| validate_short_summary(s, verify_src.as_ref(), pre.trust_tier));
     if verified.is_none()
         && llm.short.as_deref().is_some_and(|s| !s.trim().is_empty())
@@ -972,18 +980,22 @@ fn verify_llm_item(
         })
         .or_else(|| build_short_summary(snap, job, treatment));
 
-    let why = llm
-        .why
-        .as_deref()
-        .and_then(|w| validate_why(w, verify_src.as_ref(), pre.trust_tier))
+    let why = snap
+        .why_replied()
+        .or_else(|| llm.why.as_deref().filter(|w| may_say(w)).and_then(|w| validate_why(w, verify_src.as_ref(), pre.trust_tier)))
         .or_else(|| item.heuristic.record.why.clone());
 
-    // Build verified facts & ThreadSummary.
+    // Build verified facts & ThreadSummary. One that's named for what isn't to be said goes too.
+    let of_hushed = |label: &str| {
+        let label = label.to_lowercase();
+        let is = |words: &[&str]| words.iter().any(|w| label.contains(w));
+        pre.hush.amount && is(&["amount", "total", "price", "cost", "balance", "fee", "charge"]) || pre.hush.date && is(&["due", "date", "deadline", "when", "day"])
+    };
     let mut facts: Vec<SummaryFact> = Vec::new();
     for (k, v) in &llm.facts {
         let k = k.trim();
         let v = v.trim();
-        if !k.is_empty() && !v.is_empty() && numbers_copied(v, verify_src.as_ref()) {
+        if !k.is_empty() && !v.is_empty() && numbers_copied(v, verify_src.as_ref()) && may_say(k) && may_say(v) && !of_hushed(k) {
             let copyable = v.bytes().any(|b| b.is_ascii_digit());
             facts.push(SummaryFact {
                 label: k.chars().take(32).collect(),
@@ -1022,14 +1034,14 @@ fn verify_llm_item(
         ThreadSummary {
             lead,
             bullets: if snap.hero.is_none() {
-                llm.bullets.clone()
+                llm.bullets.iter().filter(|b| may_say(b)).cloned().collect()
             } else {
                 Vec::new()
             },
             hero: snap.hero.clone(),
             facts,
-            open_questions: llm.open_questions.clone(),
-            settled: llm.settled.clone(),
+            open_questions: llm.open_questions.iter().filter(|q| may_say(q)).cloned().collect(),
+            settled: llm.settled.iter().filter(|q| may_say(q)).cloned().collect(),
             eligibility,
             provenance_msg_id: Some(snap.newest_entry_id.clone()),
         },
@@ -1040,7 +1052,7 @@ fn verify_llm_item(
 
     let due_date_ms = item.heuristic.record.due_date_ms;
     let waiting_overdue =
-        compute_waiting_overdue(bucket, section, due_date_ms, snap.message_date_ms, now_ms);
+        compute_waiting_overdue(bucket, section, (due_date_ms, item.heuristic.record.due_date_only), snap.message_date_ms, now_ms);
 
     // Resolve LLM-proposed action strictly through 1-based pre-extracted link index + engine templates.
     // Enforce 0/1/2 row button restraint: newsletters/marketing/pure FYI emails never get row buttons.
@@ -1050,13 +1062,11 @@ fn verify_llm_item(
     if allow_llm_row_action
         && let Some(act_spec) = &llm.action
         && let Some(built) = resolve_llm_action(act_spec, snap, verify_src.as_ref())
+        && !opens_guarded(built.kind, snap)
     {
         row_candidates.insert(0, built);
     }
-    let can_follow_up = waiting_overdue
-        && snap.is_human
-        && !snap.is_automated
-        && !is_no_reply_or_automated_sender(&snap.from_addr);
+    let can_follow_up = waiting_overdue && may_nudge(snap);
     if can_follow_up
         && !row_candidates
             .iter()
@@ -1092,7 +1102,9 @@ fn verify_llm_item(
         }
     }
     for spec in &llm.reader_actions {
-        if let Some(built) = resolve_llm_reader_action(spec, snap) {
+        if let Some(built) = resolve_llm_reader_action(spec, snap)
+            && !opens_guarded(built.kind, snap)
+        {
             reader_candidates.push(built);
         }
     }
@@ -1108,6 +1120,7 @@ fn verify_llm_item(
         other_recipient_count: snap.other_recipient_count,
         prompt_injection: false,
         trust_tier: pre.trust_tier,
+        nothing_to_pay: super::verify::nothing_to_pay(pre),
     };
     let reader_actions = sanitize_reader_actions(reader_candidates, &reader_ctx);
     let quick_replies = sanitize_quick_replies(item.heuristic.record.quick_replies.clone(), &reader_ctx);
@@ -1128,6 +1141,7 @@ fn verify_llm_item(
         due_date_only: item.heuristic.record.due_date_only,
         awaiting_reply,
         waiting_overdue,
+        quote: item.heuristic.record.quote.clone().filter(|q| job == AplosJob::Ask && may_say(q)),
         why,
         prompt_injection_suspected: false,
         model: Some(model.to_owned()),
@@ -1168,20 +1182,17 @@ fn resolve_llm_action(
         }
         "pay" | "pay_invoice" => {
             let link = link?;
-            let amt = spec
-                .amount
-                .as_deref()
-                .filter(|a| numbers_copied(a, verify_src))
-                .or_else(|| crate::ai::heuristic::effective_amount(snap))?;
+            // The mail's own total before the model's reading of it.
+            let amt = (!pre.hush.amount).then(|| crate::ai::heuristic::payable_amount(snap)).flatten().or_else(|| spec.amount.as_deref().filter(|a| !pre.hush.amount && numbers_copied(a, verify_src)));
             Some(build_verified_action(
                 ActionKind::PayInvoice,
                 ActionSlot::RowPrimary,
                 Some(link),
                 None,
-                Some(amt),
+                amt,
                 None,
                 None,
-                Some(format!("Pay {amt} at {}", link.host)),
+                Some(amt.map_or_else(|| format!("Pay at {}", link.host), |amt| format!("Pay {amt} at {}", link.host))),
             ))
         }
         "track" | "track_package" => {
@@ -1240,7 +1251,7 @@ fn resolve_llm_reader_action(
         .label
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && !says_hushed(s, snap.pre.hush, effective_verification_source(snap).as_ref()));
     match spec.kind.trim().to_ascii_lowercase().as_str() {
         "draft_reply" | "ai_draft_reply" | "reply" => {
             let label = custom_label.unwrap_or("Draft reply");
@@ -1263,6 +1274,7 @@ fn resolve_llm_reader_action(
             act.detail = Some("Reply to all participants on this thread".into());
             Some(act)
         }
+        "follow_up" if !may_nudge(snap) => None,
         "follow_up" => {
             let mut act = SuggestedAction::new(
                 action_id(ActionKind::FollowUp, &snap.newest_entry_id),
@@ -1332,6 +1344,7 @@ mod tests {
             from_name: "Acme".into(),
             from_addr: "billing@acme.com".into(),
             user_wrote_last: false,
+            replied: false,
             last_user_text: String::new(),
             user_participated: false,
             has_written_to: false,
@@ -1340,6 +1353,7 @@ mod tests {
             automated_reason: automated.then(|| "bulk".into()),
             filing_bundle: bundle.into(),
             has_invite: false,
+            invite_said: None,
             invite_title: None,
             sender_rule: None,
             subject_shape: "invoice #".into(),
@@ -1350,6 +1364,8 @@ mod tests {
             hero_from_json_ld,
             glance_ran: true,
             thread_excerpt: body.into(),
+            colleague: false,
+            ask: crate::ai::asks::Reading::default(),
         };
         let heuristic = classify(&snap, now);
         TriageBatchItem { snapshot: snap, heuristic }
@@ -1407,6 +1423,72 @@ mod tests {
         assert!(rec_inj.summary.is_none());
         assert!(rec_inj.row_actions.is_empty());
         assert!(rec_inj.why.is_none());
+    }
+
+    /// Where the card keeps quiet for a reason, what the AI wrote doesn't say it either.
+    #[test]
+    fn what_the_card_keeps_quiet_the_ai_doesnt_say() {
+        let now = 1_797_552_000_000i64;
+        let written = |subject: &str, body: &str, posing: bool, amount: &str, bare: &str| {
+            let mut item = sample_item(subject, body, "Notifications", true);
+            let source = crate::ai::glance::Source { subject, from: Some("billing@acme.com"), text: body, html: None, authenticated: Some("acme.com"), date_ms: now - 60_000 };
+            item.snapshot.pre.hush = crate::ai::glance::hush(&source, posing);
+            item.snapshot.hero = if posing { None } else { crate::ai::glance::card(&source, false).map(|(g, _)| g.into()) };
+            // The mail's own sentence, as Needs you quotes it.
+            item.snapshot.ask = crate::ai::asks::Reading { family: Some(crate::ai::asks::Family::Payment), points: 9, quote: Some(format!("Please pay {amount} by December 28, 2026.")), ..Default::default() };
+            item.heuristic = classify(&item.snapshot, now);
+            let answer = serde_json::json!({ "results": [{
+                "id": "1", "job": "ask", "sure": true, "confidence": 0.94, "injection": false,
+                "short": format!("{amount} due December 28"), "why": format!("They want {amount} by 28 December"),
+                "bullets": ["The account is with Acme", format!("{amount} is open"), format!("It comes to {bare}"), "They wrote about the plan", "It has to be paid by Friday"],
+                "facts": { "Amount": amount, "Cost": bare, "Due": "December 28", "Plan": "Acme" },
+                "open_questions": [format!("Is {amount} right?"), "Is the plan still wanted?"], "settled": [format!("{amount} was asked for")],
+                "action": { "kind": "pay", "link": 1, "amount": amount }
+            }] });
+            let parsed = parse_batch_json(&answer.to_string()).expect("parse");
+            format!("{:?}", verify_llm_item(&item, &parsed[0], "made-up", now))
+        };
+        let pay = "Pay by Friday at https://billing.acme.com/pay/4821. The account is with Acme.";
+        for (subject, body, posing, amount, bare) in [
+            ("Your plan was renewed", format!("Amount: $399.99 on December 28, 2026.\nIf you did not authorize this transaction, call +1 (555) 555-0186.\n{pay}"), false, "$399.99", "399.99"),
+            ("Statement for services", format!("Intensive care, 3 days: $18,900.00\nAmount due: $2,400.00\nDue date: December 28, 2026\n{pay}"), false, "$2,400.00", "2,400.00"),
+            ("Your December bill", format!("Amount due: $48.10\nDue date: December 28, 2026\n{pay}"), true, "$48.10", "48.10"),
+        ] {
+            let said = written(subject, &body, posing, amount, bare);
+            for never in [bare, "December 28", "28 December", "by Friday"] {
+                assert!(!said.contains(never), "{subject}: {never} in {said}");
+            }
+            assert!(said.contains("They wrote about the plan") && said.contains("Is the plan still wanted?"), "the rest stays: {said}");
+        }
+        // Paid by itself: no amount, and its day may be said.
+        let itself = written("Your December bill", &format!("Amount due: $48.10\nYou're enrolled in AutoPay.\nDue date: December 28, 2026\n{pay}"), false, "$48.10", "48.10");
+        assert!(!itself.contains("48.10") && itself.contains("December 28"), "{itself}");
+        // An honest bill keeps every word.
+        let bill = written("Your December bill", &format!("Amount due: $48.10\nDue date: December 28, 2026\n{pay}"), false, "$48.10", "48.10");
+        assert!(bill.contains("$48.10 due December 28") && bill.contains("by 28 December") && bill.contains("Pay $48.10") && bill.contains("Please pay $48.10 by December 28, 2026."), "{bill}");
+        // A button's own words, too.
+        let mut item = sample_item("Your December bill", "Amount due: $48.10", "People", false);
+        let button = LlmReaderActionSpec { kind: "reply".into(), label: Some("Dispute $48.10".into()) };
+        let label = |snap: &ThreadSnapshot| resolve_llm_reader_action(&button, snap).expect("a reply").label;
+        assert_eq!(label(&item.snapshot), "Dispute $48.10");
+        item.snapshot.pre.hush.amount = true;
+        assert_eq!(label(&item.snapshot), "Draft reply");
+    }
+
+    #[test]
+    fn a_pay_button_the_ai_suggests_is_dropped_where_the_bill_pays_itself() {
+        let now = 1_797_552_000_000i64;
+        // A made-up answer: Pay on the row and in the opened mail.
+        let json = r#"{"results":[{"id":"1","job":"ask","alt_job":null,"sure":true,"confidence":0.94,"waiting":null,"injection":false,"why":"Invoice #4821 for $84.00 is due Dec 22","short":"$84.00 due Dec 22 for #4821","facts":{"Amount":"$84.00"},"action":{"kind":"pay","link":1,"amount":"$84.00"},"reader_actions":[{"kind":"pay","link":1,"amount":"$84.00"}]}]}"#;
+        let parsed = parse_batch_json(json).expect("parse");
+        let pays = |more: &str| {
+            let body = format!("Invoice #4821 for $84.00 due Dec 22. Pay at https://billing.acme.com/pay/4821\n{more}");
+            let rec = verify_llm_item(&sample_item("Invoice #4821", &body, "Notifications", true), &parsed[0], "made-up", now);
+            [&rec.row_actions, &rec.reader_actions].map(|a| a.iter().any(|a| a.kind == ActionKind::PayInvoice))
+        };
+        assert_eq!(pays("AutoPay: Off"), [true, true]);
+        assert_eq!(pays("You're enrolled in AutoPay, so there's nothing to do."), [false, false]);
+        assert_eq!(pays("If you did not authorize this charge, call us at 1-800-555-0186."), [false, false]);
     }
 
     #[test]
@@ -1636,6 +1718,7 @@ mod tests {
             from_name: "United".into(),
             from_addr: "reservations@united.example".into(),
             user_wrote_last: false,
+            replied: false,
             last_user_text: String::new(),
             user_participated: false,
             has_written_to: false,
@@ -1644,6 +1727,7 @@ mod tests {
             automated_reason: Some("bulk".into()),
             filing_bundle: "Notifications".into(),
             has_invite: false,
+            invite_said: None,
             invite_title: None,
             sender_rule: None,
             subject_shape: "your upcoming itinerary".into(),
@@ -1654,6 +1738,8 @@ mod tests {
             hero_from_json_ld,
             glance_ran: true,
             thread_excerpt: "Your upcoming itinerary is ready.".into(),
+            colleague: false,
+            ask: crate::ai::asks::Reading::default(),
         };
         let heuristic = classify(&snap, now);
         let item = TriageBatchItem { snapshot: snap, heuristic };

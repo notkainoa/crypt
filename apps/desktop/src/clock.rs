@@ -225,6 +225,13 @@ fn zone_name() -> Option<String> {
     None
 }
 
+/// The system's time zone as it is now. The service reads the clock's once, when it starts, and may
+/// run for weeks, across a trip.
+#[cfg(target_os = "macos")]
+pub(crate) fn zone_now() -> jiff::tz::TimeZone {
+    zone_name().and_then(|n| jiff::tz::TimeZone::get(&n).ok()).unwrap_or_else(jiff::tz::TimeZone::system)
+}
+
 /// Sets the zone dates are read in. With no name (Windows, or a system that can't say) it reads
 /// `jiff::tz::TimeZone::system()` again rather than keeping one read before.
 fn apply_zone(name: Option<&str>) {

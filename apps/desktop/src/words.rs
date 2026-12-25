@@ -16,6 +16,14 @@
 use inbox_core::time::LocalClock;
 use inbox_api::{Trouble, TroubleKind};
 
+/// A forward of a message longer than one can carry.
+pub const FORWARD_TOO_LONG: &str = "This message is too long to forward whole. It ends with a line that says so.";
+
+/// The person's own draft in a conversation, longer than the reader holds: where it can be carried
+/// on whole, and where it can't.
+pub const DRAFT_LONG: &str = "This is the start of a long draft. Open it from Drafts to continue it.";
+pub const DRAFT_TOO_LONG: &str = "This is the start of a draft too long to continue here. All of it is in your mail account.";
+
 /// A template with its named values put in: `fill("since {time}", &[("time", "9:40 PM")])`.
 pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
     // One pass over the template: a value that itself reads "{name}" (a label so named) stays
@@ -84,12 +92,16 @@ pub fn trouble(t: &Trouble, clock: &LocalClock, server: &str) -> String {
     let since = clock.list_date(t.since_ms);
     let next = t.next_attempt_ms.filter(|n| *n > clock.now_ms).map(|n| clock.time(n));
     let unreachable = t.reason == Some("serverUnreachable");
+    // A password that worked until now, turned down: tried again before anyone is asked for it.
+    let unsure = t.reason == Some("signInUnsure");
     let template = match (t.kind, next.is_some()) {
+        _ if unsure && next.is_some() => "The server didn't accept the sign-in · trying again at {time}",
+        _ if unsure => "The server didn't accept the sign-in · trying again",
         _ if unreachable && next.is_some() => "Can't reach {server} since {since} · trying again at {time}",
         _ if unreachable => "Can't reach {server} since {since}",
         (TroubleKind::Offline, false) => "Offline since {since}",
         (TroubleKind::Offline, true) => "Offline since {since} · trying again at {time}",
-        (TroubleKind::SignIn, _) => "Needs to be signed in again",
+        (TroubleKind::SignIn, _) => t.reason.and_then(sign_in_state).unwrap_or("Needs to be signed in again"),
         (TroubleKind::Certificate, _) => "The server's certificate isn't trusted",
         (TroubleKind::ServerRefusing, false) => "The server has refused Aplos Mail since {since}",
         (TroubleKind::ServerRefusing, true) => "The server has refused Aplos Mail since {since} · trying again at {time}",
@@ -103,6 +115,53 @@ pub fn trouble(t: &Trouble, clock: &LocalClock, server: &str) -> String {
     };
     fill(template, &[("since", &since), ("time", next.as_deref().unwrap_or("")), ("server", server)])
 }
+
+/// What the person has to put right somewhere else than by signing in again, in the two or three
+/// words there is room for beside an account's name.
+pub fn acts_short(t: &Trouble) -> Option<&'static str> {
+    Some(match (t.kind, t.reason) {
+        (TroubleKind::Certificate, _) => "Server not trusted",
+        (TroubleKind::Storage, _) => "Disk full",
+        (TroubleKind::SignIn, Some("accountLocked")) => "Locked",
+        (TroubleKind::SignIn, Some("imapOff")) => "IMAP is off",
+        (TroubleKind::SignIn, Some("webSignInRequired")) => "Sign in on the web",
+        (TroubleKind::SignIn, Some("passwordsBlocked")) => "Passwords blocked",
+        _ => return None,
+    })
+}
+
+/// A sign-in turned down, where the account must be named and there is little room (the notice in
+/// a narrow window, beside "Sign in again").
+pub fn cant_sign_in(account: &str) -> String {
+    fill("Can't sign in to {account}.", &[("account", account)])
+}
+
+/// Above a list with mail in it whose account has stopped updating (`account`: named where there
+/// are several); `since`: when it last did.
+pub fn not_updating_since(account: Option<&str>, since: &str) -> String {
+    match account {
+        Some(account) => fill("{account} hasn't updated since {since}.", &[("account", account), ("since", since)]),
+        None => fill("Not updating since {since}.", &[("since", since)]),
+    }
+}
+/// The same for more than one of them: beside it, Open Settings.
+pub fn accounts_not_updating(n: usize) -> String {
+    fill("{n} accounts aren't updating.", &[("n", &n.to_string())])
+}
+/// After it, what is wrong.
+pub fn cant_reach(server: &str) -> String {
+    fill("Can't reach {server}.", &[("server", server)])
+}
+/// The whole computer offline, over a list with mail in it: how old the mail is.
+pub fn offline_since(ms: i64, clock: &LocalClock) -> String {
+    let (date, time) = (clock.list_date(ms), clock.time(ms));
+    if date == time {
+        fill("You're offline. Mail here was last updated at {time}.", &[("time", &time)])
+    } else {
+        fill("You're offline. Mail here was last updated on {date}.", &[("date", &date)])
+    }
+}
+pub const INBOX_CLOSED: &str = "The server won't open the inbox.";
 
 /// Offline (the Mac has no network), where a line says why mail isn't here: the band's line
 /// below the sidebar's width (appearance 106), a conversation's bodies not downloaded yet, once
@@ -131,9 +190,13 @@ pub fn newer_version_detail(by: Option<&str>) -> String {
     }
 }
 
-/// What an account's server is called in a sentence: "Gmail", or "the server".
+/// What an account's server is called in a sentence: "Gmail", "Fastmail", or "the server" where
+/// its provider isn't known by name.
 pub fn server_of(a: &inbox_api::Account) -> &'static str {
-    if a.info.kind == "google" { "Gmail" } else { "the server" }
+    if a.info.kind == "google" {
+        return "Gmail";
+    }
+    a.info.address.as_deref().and_then(inbox_api::providers::of_address).map_or("the server", |p| p.name)
 }
 
 /// Whether the person must act (sign in, trust the certificate, free space): the red tone.
@@ -174,6 +237,7 @@ pub fn waiting(reason: &str, next_try_ms: Option<i64>, clock: &LocalClock) -> St
         ("offline", _) => "Waiting to send · offline",
         ("signIn", _) => "Couldn't send · sign in to this account again in Settings › Accounts",
         ("storage", _) => concat!("Couldn't send · there's no space left on ", mac!(), " to keep it"),
+        ("certificate", _) => "Couldn't send · the server's certificate isn't trusted",
         ("serverRefusing", false) => "Waiting to send · the server refused it",
         ("serverRefusing", true) => "Waiting to send · the server refused it · trying again {time}",
         ("rateLimited", false) => "Waiting to send · the server asked Aplos Mail to slow down",
@@ -201,7 +265,7 @@ pub fn retry_when(next_ms: i64, clock: &LocalClock) -> String {
 
 /// Whether a waiting message needs the person (`waiting` says what): the red tone.
 pub fn waiting_acts(reason: &str) -> bool {
-    matches!(reason, "signIn" | "storage")
+    matches!(reason, "signIn" | "storage" | "certificate")
 }
 
 // A send refused for its files (the engine's reasons, `compose::why`), after "Couldn't send.".
@@ -241,6 +305,28 @@ pub fn draft_saved(on_server: bool, through: Option<&str>) -> String {
     }
 }
 
+/// The same said in a notice, of a draft just put away: it names the draft.
+pub fn draft_put_away(on_server: bool, through: Option<&str>) -> String {
+    match draft_saved(on_server, through).strip_prefix("Saved") {
+        Some(rest) => format!("Draft saved{rest}"),
+        None => draft_saved(on_server, through),
+    }
+}
+
+/// Forward as attachment on a row whose messages aren't here yet.
+pub const OPEN_TO_ATTACH: &str = "Open the email first, then forward it as an attachment.";
+
+/// Reply or Forward in a conversation of nothing but the person's own draft.
+pub fn only_a_draft(forward: bool) -> &'static str {
+    if forward { "This is your own draft. There's no mail here to forward yet." } else { "This is your own draft. There's no mail here to reply to yet." }
+}
+
+/// Reply or Forward where nothing shows which email is meant: only the person's own are there, in
+/// folders that don't say they went out.
+pub fn pick_what_to_answer(forward: bool) -> &'static str {
+    if forward { "Press Forward on the email you mean." } else { "Press Reply on the email you mean." }
+}
+
 /// A draft's mark in the Drafts list: one only on this Mac says so beside its date.
 pub fn draft_row_mark(only_here: bool, date: &str) -> String {
     if !only_here || cfg!(target_arch = "wasm32") {
@@ -269,7 +355,14 @@ pub const START_AGAIN: &str = "Start Again";
 /// A draft's place on the account, when something happened to it elsewhere (round 8's sync).
 pub const DRAFT_CHANGED_ELSEWHERE: &str = "This draft was changed elsewhere.";
 pub const DRAFT_DELETED_ELSEWHERE: &str = "This draft was deleted elsewhere. It's still here.";
-pub const DRAFT_SENT_ELSEWHERE: &str = "This message was sent elsewhere, so it can't be sent again here.";
+pub const DRAFT_SENT_ELSEWHERE: &str = "This was already sent from another device or app, so it can't be sent again here.";
+/// The account has no room for the draft (IMAP OVERQUOTA).
+pub const DRAFT_NO_ROOM: &str = concat!("Your mailbox is full, so this draft is saved only on ", mac!(), ".");
+/// A message went, and the account took no copy of it for Sent.
+pub const SENT_NO_ROOM: &str = "Sent, but your mailbox is full, so there's no copy in Sent.";
+pub const SENT_NO_COPY: &str = "Sent, but the server didn't save a copy in Sent.";
+/// The outgoing server says a mailbox is full, and not whose.
+pub const SEND_FULL: &str = "The message wasn't sent: a mailbox is full, the recipient's or yours.";
 pub const DRAFT_TOO_LARGE: &str = concat!("With its files this draft is over 4 MB, so it's kept on ", mac!(), " only, not on the account.");
 /// An address of the person's that From can't use (round 16), short in From's list and in full
 /// where a draft has it.
@@ -321,7 +414,43 @@ pub const SENDER_REFUSED_ONE: &str = "The server doesn't let this account send f
 
 /// Round 18. The engine couldn't make a draft (a reply's original gone, the account without its
 /// address): nothing the person wrote is wrong.
+/// A forward whose original couldn't be read by the service, while it's written: it never goes without it.
+pub const FORWARD_NOT_READ: &str = "The email you're forwarding can't be read right now. It's tried again as you write and when you send.";
+/// A forward sent before its original could be fetched.
+pub const FORWARD_WAITS: &str = "Send it again in a moment: its original can't be read yet.";
+/// Send, on a reply whose email isn't read out yet, so that nobody can see whom it would leave out.
+pub const PEOPLE_COMING: &str = "The people on this email aren't loaded yet. Send it again in a moment.";
+/// Send was pressed, and the app was closed before the message was handed over.
+pub const NOT_SENT_BEFORE_CLOSING: &str = "Aplos Mail was closed before this could be sent. It's in Drafts.";
+/// After a restart: a reply written here and elsewhere too, so that it stands beside the other.
+pub const REPLY_ON_ITS_OWN: &str = "This was written elsewhere too, so there are two drafts. This one will go as a new message.";
+/// The same where the other is no draft any more.
+pub const ANSWERS_NOTHING_NOW: &str = "This will go as a new message, outside its conversation.";
+/// The same as the first where it's still the reply it was.
+pub const WRITTEN_TWICE: &str = "This was written elsewhere too, so there are two drafts.";
+/// After a restart: a message left here unsaved had been sent, from `here` or from another device. `kept`:
+/// what is written here isn't in it, as far as is known.
+pub fn went_before(subject: Option<&str>, here: bool, kept: bool) -> String {
+    let what = subject.map_or_else(|| "A message you had here".to_owned(), |s| format!("“{s}”"));
+    // (Two lines hold it with a subject of some length.)
+    format!("{what} was sent{}.{}", if here { "" } else { " from another device or app" }, if kept { " What you had here is in Drafts." } else { "" })
+}
+/// A message put away that isn't kept anywhere yet.
+pub const DRAFT_NOT_SAVED_YET: &str = "Not saved yet";
+/// A file of the forwarded message that couldn't be had.
+pub fn file_not_fetched(name: &str) -> String {
+    fill("“{name}” couldn't be fetched from the original message. Remove it to send the rest.", &[("name", name)])
+}
+/// Send now that the service couldn't do in time.
+pub const STILL_SCHEDULED: &str = "Couldn't send it now. It's still scheduled.";
 pub const NOT_BEGUN: &str = "This message couldn't be started. Try again.";
+/// A draft on the account that can't be taken up here (its text isn't here, or the account can't be
+/// written to). Nothing of it is taken into another message instead.
+pub const NOT_CONTINUED: &str = "This draft can't be opened here just now. It's still in Drafts.";
+/// The same of one that was sent already: it's back in Drafts.
+pub const NOT_BEGUN_KEPT: &str = "Couldn't send it. It's in Drafts.";
+/// The same of one being written: it stays open.
+pub const NOT_KEPT_YET: &str = "This isn't saved in Drafts yet. Keep it open; it's tried again as you write and when you send.";
 
 /// Round 18. An invitation's answer in its hold: the notice says what it is, with Undo.
 pub fn answer_held(p: &crate::mail::invite::Partstat) -> &'static str {
@@ -333,14 +462,43 @@ pub fn answer_held(p: &crate::mail::invite::Partstat) -> &'static str {
     }
 }
 
+/// The server refused an invitation's answer (its message's subject: "Accepted: Choir on Sunday"):
+/// nothing is in Drafts, and the invitation asks again.
+pub fn answer_refused(subject: &str, why: &str) -> String {
+    match subject.split_once(": ").map_or(subject, |(_, event)| event).trim() {
+        "" => fill("Your answer to an invitation wasn't sent. {why}", &[("why", why)]),
+        event => fill("Your answer to “{event}” wasn't sent. {why}", &[("event", event), ("why", why)]),
+    }
+}
+
+/// An answer the last run asked for that never went: the app was closed before it could be said.
+pub fn answer_lost(event: &str) -> String {
+    match event.trim() {
+        "" => "Your answer to an invitation wasn't sent. Open the invitation to answer it again.".to_owned(),
+        event => fill("Your answer to “{event}” wasn't sent. Open the invitation to answer it again.", &[("event", event)]),
+    }
+}
+pub const ANSWER_SENDING: &str = "Sending your answer…";
+
+/// A draft whose words, or some of them, went out from elsewhere: which of them isn't said, for nobody knows
+/// what was changed since. In the draft, and as Send asks (with Send anyway and Edit beside it).
+pub const MAY_HAVE_GONE: &str = "This may already have been sent.";
+/// The same at the end of its row in Drafts.
+pub const DRAFT_ROW_WENT: &str = "May have been sent";
 /// Round 17. A sent message looks like this one but nothing proves it is (the engine's
 /// MaybeSentElsewhere): the person decides, with Send anyway and Edit beside it.
-pub const MAYBE_SENT: &str = "This may already have been sent elsewhere: a sent message has the same subject and recipients.";
+pub const MAYBE_SENT: &str = "This may already have been sent: a sent message has the same subject and recipients.";
+
+/// It can't go yet, and goes by itself when it can: where it is meanwhile (Sent leads with it).
+pub const NOT_SENT_YET: &str = "Not sent yet. It's waiting in Sent, under On its way.";
+/// Handed over, and nothing says it arrived: it leads Drafts, with Check again. (Not Sent: there it
+/// would be only if it went.)
+pub const SENDING_UNSURE: &str = "Aplos Mail couldn't confirm this was sent. It's in Drafts, where you can check again.";
 
 /// The account's copy was sent elsewhere: the composer closes on it (round 15).
-pub const SENT_ELSEWHERE: &str = "This was already sent elsewhere.";
+pub const SENT_ELSEWHERE: &str = "This was already sent from another device or app.";
 /// … and what was written here after that is kept as a new draft.
-pub const SENT_ELSEWHERE_KEPT: &str = "This was already sent elsewhere. What you wrote here after that is in Drafts.";
+pub const SENT_ELSEWHERE_KEPT: &str = "This was already sent from another device or app. What you wrote here after that is in Drafts.";
 pub const DRAFT_KEPT_OTHER: &str = "Kept this one. The other version is in Drafts.";
 pub const DRAFT_OTHER_MISSING: &str = "The other version isn't here yet. Try again in a moment.";
 
@@ -395,6 +553,46 @@ pub const CLIENT_SAVE_REFUSED: &str = "Aplos Mail couldn't keep this client. Try
 pub const NO_SMTP: &str = "This account has no outgoing mail server.";
 
 pub const READ_ONLY: &str = "Aplos Mail can read this account's mail but not change it.";
+/// The empty inbox of an account whose server won't open it: beside it, Try again.
+pub fn inbox_refused(account: &str) -> String {
+    fill("The server won't open the inbox of {account}. Try again, or ask your mail provider about it.", &[("account", account)])
+}
+/// An empty folder the server won't open.
+pub const FOLDER_REFUSED: &str = "The server won't open this folder, so new mail may be missing here.";
+/// On the row of each mail that came into Needs you then (`sorted_again`).
+pub const MOVED_HERE: &str = "Moved here";
+/// The rules that sort mail changed, and mail moved in or out of Needs you (`SortedAgain`): where it
+/// went, so none of it seems to have vanished.
+pub fn sorted_again(s: &inbox_api::SortedAgain) -> Option<String> {
+    let n = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let left = plural_grouped(n(s.left), "{n} email left Needs you", "{n} emails left Needs you");
+    let to = match s.to_updates {
+        0 => " for other places",
+        all if all == s.left => " for Updates",
+        most if most * 2 > s.left => ", most of them for Updates",
+        _ => ", some of them for Updates",
+    };
+    let moved = match (s.left, s.came) {
+        (0, 0) => return None,
+        (0, came) => plural_grouped(n(came), "{n} email came into Needs you.", "{n} emails came into Needs you."),
+        (_, 0) => format!("{left}{to}."),
+        (_, came) => format!("{left}{to}, and {}.", plural_grouped(n(came), "{n} came in", "{n} came in")),
+    };
+    let more = if s.done { "" } else { " More may move at the next start." };
+    Some(format!("Mail is sorted more carefully now. {moved} Nothing was deleted.{more}"))
+}
+
+/// One with mail in it, at its row in the sidebar.
+pub const NOT_UPDATING: &str = "Not updating. The server won't open this folder.";
+/// What stands at that row, in place of its count.
+pub const NOT_UPDATING_SHORT: &str = "Not updating";
+/// The same in the account's line in Settings.
+pub fn folders_refused(names: &[&str]) -> String {
+    match names {
+        [name] => fill("The server won't open “{name}”, so it isn't updating", &[("name", name)]),
+        many => fill("The server won't open {n} folders, so they aren't updating", &[("n", &many.len().to_string())]),
+    }
+}
 /// Letting Inbox change an IMAP or Microsoft account's mail on its server (ConfigureImapWrites).
 pub const WRITES_WHAT: &str = "What you archive, delete, star, mark read and move here changes on this account's server too.";
 pub const WRITES_ON: &str = "Aplos Mail can change this account's mail now.";
@@ -527,6 +725,61 @@ pub const ARCHIVE: &str = "Mark done";
 /// On a button.
 pub const DONE: &str = "Done";
 pub const MARKED_DONE: &str = "Marked done";
+
+/// The mail a sender's Done or Delete left, by name: "\u{201c}Your tickets for 29 December\u{201d}
+/// stays". More than two: the first of them, and how many more.
+pub fn stays(left: &[String]) -> String {
+    match left {
+        [] => String::new(),
+        [_] => format!("{} stays", left_named(left)),
+        _ => format!("{} stay", left_named(left)),
+    }
+}
+fn left_named(left: &[String]) -> String {
+    // They share the three lines a notice has (parts/notice.rs measures the longest).
+    let most = match left.len() {
+        1 => 44,
+        2 => 20,
+        _ => 32,
+    };
+    let name = |s: &String| {
+        let s = subject(s);
+        let short: String = s.chars().take(most).collect();
+        if short.len() < s.len() { format!("\u{201c}{}\u{2026}\u{201d}", short.trim_end()) } else { format!("\u{201c}{s}\u{201d}") }
+    };
+    match left {
+        [] => String::new(),
+        [one] => name(one),
+        [one, two] => format!("{} and {}", name(one), name(two)),
+        [first, more @ ..] => format!("{} and {} more", name(first), crate::mail::dir::grouped(more.len())),
+    }
+}
+
+/// After what was done to all of a sender's mail: what it left. Nothing where it left none. That they
+/// were kept is said before their names, so a notice cut short never reads as if they went too.
+pub fn and_stays(left: &[String]) -> String {
+    if left.is_empty() { String::new() } else { format!(". Kept: {}.", left_named(left)) }
+}
+
+/// Where `and_stays` starts in a notice, if it's there: what is counted stands before it.
+pub fn stays_at(text: &str) -> Option<usize> {
+    [MARKED_DONE, "Deleted"].iter().any(|w| text.starts_with(w)).then(|| text.find(". Kept: \u{201c}")).flatten()
+}
+
+/// Asked to mark done or delete a sender's mail where all of it stays. The row opens on them, so
+/// several are only counted: their names stand right there.
+pub fn all_stays(left: &[String], delete: bool) -> String {
+    let (nothing, how) = match (left.len(), delete) {
+        (1, false) => ("Nothing marked done", "You can mark it done on its own row."),
+        (_, false) => ("Nothing marked done", "You can mark each one done on its own row."),
+        (1, true) => ("Nothing deleted", "You can delete it on its own row."),
+        (_, true) => ("Nothing deleted", "You can delete each one on its own row."),
+    };
+    match left {
+        [_] => format!("{nothing}: {}. {how}", stays(left)),
+        _ => format!("{nothing}: these {} stay. {how}", crate::mail::dir::grouped(left.len())),
+    }
+}
 /// What setting a reminder says: "Reminder set for 8:00 AM tomorrow" (Superhuman's "Reminder set").
 pub fn reminder_set(when: &str) -> String {
     fill("Reminder set for {when}", &[("when", when)])
@@ -536,10 +789,17 @@ pub const TOMORROW: &str = "Tomorrow";
 pub fn comes_back(when: &str) -> String {
     fill("Comes back {when}", &[("when", when)])
 }
+/// "1 needs you", "29 need you".
+pub fn need_you(n: usize) -> String {
+    plural_grouped(n, "{n} needs you", "{n} need you")
+}
 /// The inbox's first split, or the whole inbox, emptied.
+pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you";
 pub const INBOX_ZERO: &str = "Inbox zero";
 pub const UNARCHIVE: &str = "Move back to inbox";
 pub const REMIND: &str = "Remind me";
+/// Later in the sidebar, pressed while nothing is in it.
+pub const LATER_IS_EMPTY: &str = "Nothing in Later. To put an email there, choose Remind me.";
 pub const REMINDERS: &str = "Reminders";
 pub const NO_REMINDERS_FOLDER: &str = "Reminders need a folder named “Snoozed by Inbox” on this account's server.";
 pub const SPAM: &str = "Mark as spam";
@@ -554,6 +814,11 @@ pub const IN_SPAM: &str = "It's in Spam. Shift+E moves it to Inbox.";
 pub fn not_an_address(name: &str) -> String {
     fill("\u{200e}“{name}” isn't a complete address.", &[("name", name)])
 }
+/// More people than one message can go to.
+pub fn too_many_people(n: usize, most: usize) -> String {
+    fill("A message can go to {most} people at most, and this one has {n}. Send it in parts.", &[("most", &most.to_string()), ("n", &n.to_string())])
+}
+pub const SUBJECT_TOO_LONG: &str = "The subject is too long to send. Move some of it into the message.";
 /// A subject as it's shown: without the characters that would turn its letters round (each
 /// replaced by one as long, so a search's marks still fall where they did), and said to be
 /// missing where there's nothing to read.
@@ -575,6 +840,10 @@ pub fn not_a_time(typed: &str) -> String {
     fill("“{typed}” isn't a time ahead that Aplos Mail can read.", &[("typed", typed)])
 }
 pub const SENDING_DONE: &str = "Sending, marked done";
+/// Several messages refused at about the same time, in one notice.
+pub fn not_sent(count: usize) -> String {
+    fill("{n} messages weren't sent. They're in Drafts, each with the reason.", &[("n", &count.to_string())])
+}
 /// A message's notice as it goes (W5): in its hold, when it goes ("Sends in 8 s", with Undo);
 /// past it, being handed to the server; then the server has it.
 pub fn sends_in(secs: u64) -> String {
@@ -586,19 +855,203 @@ pub fn is_sends_in(said: &str) -> bool {
 }
 pub const SENDING: &str = "Sending…";
 pub const SENT: &str = "Sent";
+/// How many a message goes to, before their names: "54 people".
+pub fn people(n: usize) -> String {
+    plural_grouped(n, "{n} person", "{n} people")
+}
+/// A reply's To when it goes to all of them: "Everyone (3)".
+pub fn everyone(n: usize) -> String {
+    fill("Everyone ({n})", &[("n", &crate::mail::dir::grouped(n))])
+}
+pub const EVERYONE: &str = "Everyone";
+/// Beside the sender's line in a reply's choice.
+pub const WROTE_THIS: &str = "Wrote this email";
+/// Beside it where the sender asked for answers somewhere else.
+pub fn answers_go_to(who: &str) -> String {
+    fill("Answers go to {who}", &[("who", who)])
+}
+/// Beside the people one's own email went to.
+pub const YOU_WROTE_TO: &str = "The people you wrote to";
+/// "Hannah, Devon and Priya", more than four with how many others.
+pub fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] if names.len() <= 4 => format!("{} and {last}", rest.join(", ")),
+        _ => format!("{} and {} others", names[..3].join(", "), crate::mail::dir::grouped(names.len() - 3)),
+    }
+}
+/// Under "Reply to Ana": who else is on the mail and isn't among them. One or two by name, more as a
+/// number: a list of names cut short would hide how many.
+pub fn left_out(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("{one} won't get this."),
+        [one, two] => format!("{one} and {two} won't get this."),
+        more => format!("{} others won't get this.", crate::mail::dir::grouped(more.len())),
+    }
+}
+/// What typed words changed, once the keys rest ("Typing? These keys marked 2 emails done and took the
+/// star off 1 email. …"): each kind of change once, with how many.
+pub fn typed_words(changes: &[Option<inbox_api::MailAction>]) -> String {
+    use inbox_api::MailAction as A;
+    let n = |of: fn(&A) -> bool| changes.iter().flatten().filter(|a| of(a)).count();
+    let kinds: [(usize, &str, &str); 9] = [
+        (n(|a| matches!(a, A::Archive)), "marked 1 email done", "marked {n} emails done"),
+        (n(|a| matches!(a, A::Trash)), "deleted 1 email", "deleted {n} emails"),
+        (n(|a| matches!(a, A::Spam(true))), "marked 1 email as spam", "marked {n} emails as spam"),
+        (n(|a| matches!(a, A::Move { .. } | A::Label { .. } | A::Spam(false))), "moved 1 email", "moved {n} emails"),
+        (n(|a| matches!(a, A::Star(true))), "starred 1 email", "starred {n} emails"),
+        (n(|a| matches!(a, A::Star(false))), "took the star off 1 email", "took the star off {n} emails"),
+        (n(|a| matches!(a, A::Read(true))), "marked 1 email read", "marked {n} emails read"),
+        (n(|a| matches!(a, A::Read(false))), "marked 1 email unread", "marked {n} emails unread"),
+        (changes.iter().filter(|c| c.is_none()).count(), "changed 1 thing more", "changed {n} things more"),
+    ];
+    let mut said: Vec<String> = kinds.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| plural_grouped(*n, one, many)).collect();
+    if let ([only], true) = (said.as_mut_slice(), changes.iter().all(Option::is_none)) {
+        *only = plural_grouped(changes.len(), "changed 1 thing", "changed {n} things");
+    }
+    let did = match said.as_slice() {
+        [] => return String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    format!("Typing? These keys {did}. Press / to search or C to write.")
+}
+/// All of it taken back.
+pub fn took_back(n: usize) -> String {
+    plural_grouped(n, "Took back 1 change", "Took back {n} changes")
+}
+/// Exporting Receipts & Records.
+pub const CSV_SAVED: &str = "Receipts exported";
+pub const CSV_NOT_SAVED: &str = "Couldn't save the file: it may be open in another app";
+pub const CSV_COPIED: &str = "The save window couldn't open, so the receipts are on the clipboard as CSV.";
+/// Sorting by AI stopped for a while: several batches in a row got no answer in time.
+pub const AI_GAVE_UP: &str = "The AI took too long to answer, so mail is sorted without it for now. Try again in Settings › AI.";
+pub const ACCOUNT_OFF: &str = "AI is off for this account. You can turn it on in Settings › AI.";
+/// Why the AI wrote nothing, and what the person can do about it, from the engine's reason
+/// (`AiDraft::problem`). `offline`: this computer is, so it isn't the AI that can't be reached.
+pub fn draft_problem(reason: &str, offline: bool) -> &'static str {
+    match reason {
+        "notConfigured" => "To draft with AI, set it up in Settings › AI.",
+        "auth" => "The AI key was refused. Check it in Settings › AI.",
+        "offline" if offline => "You're offline. Try again when you're connected.",
+        "offline" => "Couldn't reach the AI. Try again, or check its address in Settings › AI.",
+        "rateLimited" => "The AI is busy. Try again in a minute.",
+        "budget" => "Today's AI limit is used up. You can raise it in Settings › AI.",
+        "noReply" => "This sender doesn't take replies, so there's no draft.",
+        "safetyBlocked" => "No draft: this message looks unsafe.",
+        "accountOff" => ACCOUNT_OFF,
+        "emptyContext" => "There's nothing here to draft from yet.",
+        _ => "The AI didn't answer. Try again.",
+    }
+}
 /// Undo on a message in its hold, until its draft is back (S5).
 pub const UNDOING: &str = "Undoing…";
 pub const UNDONE: &str = "Undone";
+/// Undo of a move to another tab or place: where it is again.
+pub fn back_in(place: &str) -> String {
+    fill("Back in {place}", &[("place", place)])
+}
+/// A sender's mail goes to a place from now on, and `moved` more of it with the one it began with, of
+/// `offered`: what happened, also when that's none of them. `rest`: there may be others of theirs,
+/// which weren't.
+pub fn rule_made(sender: &str, place: &str, moved: usize, offered: usize, rest: bool) -> String {
+    let said = fill("{sender}'s mail goes to {place} from now on.", &[("sender", sender), ("place", place)]);
+    let moved = match moved {
+        0 if offered > 0 => " None of their other mail moved.".to_owned(),
+        0 => return said,
+        1 => " 1 more conversation moved.".to_owned(),
+        n => fill(" {n} more conversations moved.", &[("n", &crate::mail::dir::grouped(n))]),
+    };
+    said + &moved + if rest { " Any others stay where they are." } else { "" }
+}
+/// Why a filing or its Undo didn't happen, after what is still so. The engine's "can't do that here"
+/// adds nothing (a service older than the app says it of what it doesn't know).
+fn because(said: String, why: inbox_api::Fault) -> String {
+    match why {
+        inbox_api::Fault::Invalid => said,
+        why => format!("{said} {}", crate::mail::dir::sentence(why)),
+    }
+}
+/// A move to `place` that didn't happen, or (`rule`) only its sender's rule didn't.
+pub fn not_filed(place: &str, rule: bool, why: inbox_api::Fault) -> String {
+    because(fill(if rule { "Couldn't keep this sender's mail in {place}. The email itself was moved." } else { "Couldn't move it to {place}. It's still where it was." }, &[("place", place)]), why)
+}
+/// An Undo of a move to `place` that didn't happen.
+pub fn not_taken_back(place: &str, all: usize, why: inbox_api::Fault) -> String {
+    because(fill(if all > 1 { "Couldn't undo. They're still in {place}." } else { "Couldn't undo. It's still in {place}." }, &[("place", place)]), why)
+}
+/// Undo of a move, when `left` of the `all` it moved have been moved again since.
+pub fn moved_since(left: usize, all: usize) -> String {
+    match (left, all) {
+        (_, 1) => "It has moved again since, so it stays where it is now.".to_owned(),
+        (l, a) if l >= a => "They have moved again since, so they stay where they are now.".to_owned(),
+        (1, a) => fill("1 of {all} has moved again since, so it stays where it is now.", &[("all", &crate::mail::dir::grouped(a))]),
+        (l, a) => fill("{left} of {all} have moved again since, so they stay where they are now.", &[("left", &crate::mail::dir::grouped(l)), ("all", &crate::mail::dir::grouped(a))]),
+    }
+}
+/// Takes a conversation out of Needs you: the pick was wrong.
+pub const NOT_NEEDED: &str = "Doesn't need me";
 /// A suggested recipient with the name of someone the person writes to at another address,
 /// never written to itself: the impostor guard's `Name` sign, where it's offered (W7).
 pub const NOT_USUAL_ADDRESS: &str = "not the address you write to";
+/// A file the mail names that its server doesn't give by itself.
+pub fn file_not_here(name: &str) -> String {
+    fill("{name} can't be opened from here.", &[("name", name)])
+}
+/// A file whose copy couldn't be made to open it.
+pub fn file_not_opened(name: &str) -> String {
+    fill("Couldn't open {name}. Check that this computer has free space, then try again.", &[("name", name)])
+}
+/// Under an opened mail's subject, where no reason says more.
+pub const IN_NEEDS_YOU: &str = "In Needs you";
+/// The row's key, where nobody has just moved to a row by key (a click or the pointer isn't that).
+pub fn move_first(key: &str) -> String {
+    fill("Move to an email with the arrow keys first, then press {key}.", &[("key", key)])
+}
+/// The row's key on a row that has no button.
+pub const NO_BUTTON_HERE: &str = "This email has no button to press.";
 pub const TARGET_GONE: &str = "That conversation isn't here any more.";
+/// Everything in a mailbox was to be changed, and mail came that can't be told from it.
+pub const LIST_MOVED: &str = "Nothing was changed: more mail came in meanwhile. Look at the list, then try again.";
+/// Everything was picked, and mail came that can't be told from it.
+pub const PICK_AGAIN: &str = "More mail came in, so nothing is selected now. Select all again if you still want to.";
+/// Several at once, and none of them changed: they were so already, or had gone.
+pub const NOTHING_CHANGED: &str = "Nothing changed: they had already been changed elsewhere.";
+/// A change to a search result that changed nothing: it was so already, or the mail is elsewhere.
+pub const CHANGED_SINCE: &str = "Nothing was changed. The search results may be out of date. Refresh them and try again.";
+/// After a delete of a search result that is filed in more than the folder it was deleted from.
+pub fn still_in(folders: &str) -> String {
+    fill("Deleted here · still in {folders}", &[("folders", folders)])
+}
+/// Select all, of a search with a word it can't leave out.
+pub fn not_left_out(word: &str) -> String {
+    fill("{word} isn't left out of these results. Select the ones you mean.", &[("word", &format!("\u{201c}{word}\u{201d}"))])
+}
+/// Several moved to a tab or a place; with everything picked, only what the list has read so far.
+pub fn moved_several(dest: &str, n: usize, all: usize) -> String {
+    let count = crate::mail::dir::grouped;
+    if n < all { format!("Moved to {dest}: {} of {}. The rest are still here.", count(n), count(all)) } else { format!("Moved to {dest}: {}", count(n)) }
+}
+/// `still_in`, of several.
+pub fn some_still_in(n: usize) -> String {
+    plural(n, " · {n} is still in another folder", " · {n} are still in other folders")
+}
 pub const REMIND_INBOX: &str = "Reminders are for mail in an inbox.";
 #[cfg(target_os = "macos")]
 pub const IN_TRASH: &str = "It's in Trash. ⇧E moves it to Inbox.";
 #[cfg(not(target_os = "macos"))]
 pub const IN_TRASH: &str = "It's in Trash. Shift+E moves it to Inbox.";
+#[cfg(target_os = "macos")]
+pub const IN_DONE: &str = "It's done already. ⇧E moves it to Inbox.";
+#[cfg(not(target_os = "macos"))]
+pub const IN_DONE: &str = "It's done already. Shift+E moves it to Inbox.";
 pub const NO_SPAM: &str = "This account has no Spam folder.";
+/// What the demo's made-up mail can't do.
+pub const DEMO_SPAM: &str = "This is made-up mail, and it has no Spam folder.";
+pub const DEMO_ANSWER: &str = "This is made-up mail, so there's nobody to send your answer to.";
+pub const DEMO_REMINDER: &str = "This is made-up mail, so nothing can be put off until later.";
 pub const NO_LABELS: &str = "There are no labels here.";
 pub const FOLDERS: &str = "Folders";
 pub const NEXT_TAB: &str = "Next tab";
@@ -781,14 +1234,22 @@ pub fn delete_label_question(name: &str, impact: Option<(usize, usize, usize)>) 
     (title, body)
 }
 
+/// Asked to mark done or delete a conversation as new mail came in it, not on screen yet.
+pub const CAME_MEANWHILE: &str = "New mail has just come in this one, so it stays";
+
+/// The question before many of a sender's mails go to Trash at once, and what of theirs stays.
+pub fn delete_sender_question(name: &str, count: usize, left: &[String]) -> (String, String) {
+    let n = crate::mail::dir::grouped(count);
+    let title = if left.is_empty() { format!("Move all {n} from {name} to Trash?") } else { format!("Move {n} from {name} to Trash?") };
+    let after = "Undo brings them back. Later, your mail service deletes what's in Trash for good.";
+    (title, if left.is_empty() { after.to_owned() } else { format!("{}. {after}", stays(left)) })
+}
+pub const MOVE_TO_TRASH: &str = "Move to Trash";
+
 /// Said in the sidebar's foot while damage to the mail on this Mac waits for a restart to repair it.
 // Adding an account: each step's one sentence, its button and its links.
 /// The address step's first line for a new person: where their mail and sign-ins stay.
-pub const FIRST_WORDS: &str = "Your mail and sign-ins stay on this Mac; there's no Aplos Mail account.";
-/// The address step's link to Crypt's privacy page.
-pub const PRIVACY: &str = "Privacy";
-/// Crypt's privacy page.
-pub const PRIVACY_URL: &str = "https://anoma.ly/crypt/privacy/";
+pub const FIRST_WORDS: &str = concat!("Your mail and sign-ins stay on ", mac!(), "; there's no Aplos Mail account.");
 pub const CONTINUE: &str = "Continue";
 pub const CHECKING: &str = "Checking…";
 pub const OTHER_WAYS: &str = "Other ways to connect";
@@ -873,7 +1334,7 @@ pub const APP_PASSWORD_TWO_STEP: &str = "With two-step sign-in on, use an app pa
 pub const APP_PASSWORD_GMAIL: &str = "Google doesn't let mail apps use your Google password, so Aplos Mail uses an app password you make for it.";
 /// Under Google's link: what to name it there, and what to bring back (16 letters, shown in four
 /// groups; the spaces are left out as it's used).
-pub const GOOGLE_NAME_IT: &str = "Name it Aplos Mail, then paste the 16 letters here.";
+pub const GOOGLE_NAME_IT: &str = "Name it Aplos Mail, then paste the 16-character code here.";
 /// Google's line once its page has been opened from here (it may have been closed since).
 pub const GOOGLE_OPENED: &str = "Make one at Google, then paste it here.";
 /// The app password field's hint for VoiceOver: where the link to make one is.
@@ -885,7 +1346,7 @@ pub const GOOGLE_TWO_STEP: &str = "Making one needs 2-Step Verification turned o
 pub const WORKSPACE_ADMIN: &str = "If Google says it isn't available, your admin may have turned app passwords off: ask them to allow app passwords and IMAP.";
 pub const NOT_AN_ADDRESS: &str = "That isn't a complete address.";
 pub const TWO_ADDRESSES: &str = "That's more than one address. Enter one.";
-pub const YOURE_OFFLINE: &str = "You're offline.";
+pub const YOURE_OFFLINE: &str = "You're offline. Connect to the internet, then try again.";
 pub const NO_SERVER_FOUND: &str = "Couldn't find the mail server for {domain}.";
 /// The address step's line when a typed domain is one letter from a provider's own: almost always a typo.
 pub fn did_you_mean(domain: &str) -> String {
@@ -916,6 +1377,51 @@ pub const OUTGOING_REFUSED: &str = "{server} didn't accept this username and pas
 pub const PASSWORD_REFUSED: &str = "That password wasn't accepted.";
 /// The same where the provider takes an app password: the usual one is the likely mistake.
 pub const PASSWORD_REFUSED_APP: &str = "That password wasn't accepted: it takes an app password, not your usual one.";
+/// Why a mail server couldn't be used, where the engine worked it out (its worker/diagnose.rs),
+/// and what to look at. None for any other reason.
+pub fn server_problem(reason: &str, host: &str) -> Option<String> {
+    let template = match reason {
+        "serverNotFound" => "Couldn't find {host}. Check the server's name, and that you're online.",
+        "portClosed" => "{host} doesn't take mail on this port. Check the port and security.",
+        "noAnswer" => "{host} didn't answer. Try again, or check the server's name and port.",
+        "certificateExpired" => "{host}'s certificate has expired, so your password wasn't sent. Whoever runs the server has to renew it.",
+        "certificateOtherName" => "{host}'s certificate is for another name, so your password wasn't sent. Your mail host can tell you the name to use here.",
+        "certificateUntrusted" => "{host}'s certificate isn't trusted, so your password wasn't sent.",
+        "noStarttls" => "{host} doesn't offer STARTTLS on this port, so your password wasn't sent. Try TLS and port 993.",
+        "notEncrypted" => "Couldn't make a secure connection to {host}, so your password wasn't sent. Check the port and security.",
+        _ => return None,
+    };
+    Some(fill(template, &[("host", host)]))
+}
+/// The same mailbox added twice.
+pub const ALREADY_HERE: &str = "This account is already in Aplos Mail.";
+/// What a mail server said is wrong as it turned a password down (`ProviderFailure::needs_person`),
+/// and what to do about it. None for a reason that isn't about signing in.
+pub fn sign_in_problem(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "appPasswordRequired" => PASSWORD_REFUSED_APP,
+        "webSignInRequired" => "Sign in on your email provider's website first, then try again here.",
+        "passwordsBlocked" => "This server doesn't accept passwords from mail apps, not even app passwords.",
+        "accountLocked" => "Your email provider locked sign-in for this account. Unlock it on their website, then try again.",
+        "imapOff" => "IMAP is turned off for this account. Turn it on in your email settings on the web, or ask your administrator, then try again.",
+        _ => return None,
+    })
+}
+/// The kept password isn't what is wrong: "Try again", not "Sign in again".
+pub fn password_is_fine(t: Option<&Trouble>) -> bool {
+    t.and_then(|t| t.reason).is_some_and(|r| inbox_api::PASSWORD_IS_FINE.contains(&r))
+}
+/// The same as an account's state, in a few words.
+fn sign_in_state(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "appPasswordRequired" => "Needs an app password",
+        "webSignInRequired" => "Sign in on your provider's website first",
+        "passwordsBlocked" => "The server doesn't accept passwords",
+        "imapOff" => "IMAP is turned off for this account",
+        "accountLocked" => "Locked by your email provider",
+        _ => return None,
+    })
+}
 pub const GOOGLE_REFUSED: &str = "Google isn't letting Aplos Mail sign in.";
 // Google sign-in with a client of the person's own.
 pub const CLIENT_NEEDED: &str = "In Google Cloud, turn on the Gmail API and create a Desktop app client, then drop its file here or paste it below.";
@@ -980,7 +1486,7 @@ pub fn ms_problem(reason: &str) -> Option<(&'static str, &'static [MsNext])> {
 
 /// SMTP AUTH turned off for the tenant or mailbox (SendFailure::SubmissionDisabled): reading
 /// works, sending needs an administrator.
-pub const MS_SMTP_OFF: &str = "Your organization has turned off sending from apps for this mailbox. Reading still works. An administrator allows sending from apps for it in the Microsoft 365 admin center, under the user's Mail settings (Manage email apps).";
+pub const MS_SMTP_OFF: &str = "Your organization has turned off sending from apps for this mailbox. Reading still works. Ask your administrator to allow it.";
 /// What comes after a Google setup problem, besides the next ways to connect: Google's page for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientNext {
@@ -1030,6 +1536,8 @@ pub const STORE_REPAIRING: &str = concat!("Aplos Mail is repairing the mail on "
 pub const STORE_REFUSED: &str = concat!("Aplos Mail couldn't repair the mail on ", mac!(), ". Quit and reopen Aplos Mail", mac!(there), " to try again.");
 pub const SIGN_IN_UNFINISHED: &str = "Signing in didn't finish.";
 pub const STORE_UNREADABLE: &str = concat!("Aplos Mail can't read the mail on ", mac!(), ". Quit and reopen Aplos Mail", mac!(there), " to repair it.");
+/// Its service has words this build doesn't know (`inbox_client::UNREADABLE`).
+pub const TOO_OLD: &str = "This version of Aplos Mail is too old to show this mail. Update Aplos Mail, then open it again.";
 pub const STORE_DAMAGED: &str = concat!("Aplos Mail found a problem with the mail on ", mac!(), ". Quit and reopen Aplos Mail", mac!(there), " to repair it.");
 
 
@@ -1301,6 +1809,11 @@ pub fn message_elsewhere(mac: &str) -> String {
 pub fn files_stayed(names: &str, n: usize) -> String {
     fill(form(n, "{names} isn't on this Mac. Attach it again to send it.", "{names} aren't on this Mac. Attach them again to send them."), &[("names", names)])
 }
+/// Files that couldn't follow a message into its new draft (From changed, or edited after it may
+/// have been sent).
+pub fn files_left(names: &str, n: usize) -> String {
+    fill(form(n, "{names} isn't attached any more. Attach it again before you send.", "{names} aren't attached any more. Attach them again before you send."), &[("names", names)])
+}
 /// What this Mac's service refused about the Macs, from its word (docs/api.md, "Adding a Mac").
 pub fn refused(word: &str) -> String {
     match word {
@@ -1311,7 +1824,7 @@ pub fn refused(word: &str) -> String {
         "unreachable" => "Your other Mac can't be reached. Check that it's on, with Aplos Mail open.",
         "answer" => "Your other Mac gave an answer Aplos Mail couldn't use. Update Aplos Mail on both Macs, then try again.",
         "already" => "This Mac is already with that Mac.",
-        "in_another" => "This Mac is already with other Macs. Remove them here to join this one.",
+        "in_another" => "This Mac is already with other Macs. Remove them here to join that one.",
         "problem" => "An account here is in the way. Look at the accounts again, then join.",
         "unsent_work" => "An account here has drafts, unsent mail or changes. Send or discard them first.",
         "not_reachable" => "Your other Macs can't reach this Mac. Turn on your tailnet under Change.",
@@ -1325,13 +1838,13 @@ pub fn refused(word: &str) -> String {
 /// This Mac's key is gone or was made on another computer: it joins again as a new Mac.
 pub const THIS_MAC_AGAIN: &str = "This Mac has to join your other Macs again.";
 /// A Mac whose name isn't known.
-pub const OTHER_MAC: &str = "your other Mac";
+pub const OTHER_MAC: &str = if cfg!(target_os = "macos") { "your other Mac" } else { "your other computer" };
 
 /// A change to all of a mailbox refused by a copy more than a minute behind the Mac that fetches it
 /// (the engine's notInStep). `on`: the Mac the app reads through, when it isn't this one.
 pub fn catching_up(on: Option<&str>, lead: &str) -> String {
     match on {
-        None => fill("This Mac is still catching up with {mac}. Try again in a moment.", &[("mac", lead)]),
+        None => fill(concat!(mac!(This), " is still catching up with {mac}. Try again in a moment."), &[("mac", lead)]),
         Some(on) => fill("{on} is still catching up with {mac}. Try again in a moment.", &[("on", on), ("mac", lead)]),
     }
 }
@@ -1361,7 +1874,7 @@ pub fn no_place(key: char) -> Option<&'static str> {
 // Settings › OpenCode: what leaves this Mac, and how it stands (the model and the free tier's
 // end are values, not words).
 pub const OPENCODE: &str = "OpenCode";
-pub const OPENCODE_NOT_RUNNING: &str = "OpenCode isn't running on this Mac.";
+pub const OPENCODE_NOT_RUNNING: &str = concat!("OpenCode isn't running on ", mac!(), ".");
 pub const OPENCODE_OTHER: &str = "Use another server…";
 pub fn opencode_sorting(model: &str) -> String {
     fill("Sorting new mail with {model}", &[("model", model)])
@@ -1398,6 +1911,27 @@ pub fn followup_back(since: &str) -> String {
 }
 pub const FOLLOWUP_OFF: &str = "It won't come back by itself.";
 pub const FOLLOWUP_FAILED: &str = "Couldn't set that reminder. Try again.";
+/// What the person wrote that they'd do: search's place for it in the command menu, and the notes on
+/// someone's page. They say what was written and when, never that it's still to do.
+pub const PROMISES: &str = "Things you said you'd do";
+pub const YOU_WROTE: &str = "Notes";
+pub const YOU_WROTE_TODAY: &str = "You wrote today:";
+pub const YOU_WROTE_YESTERDAY: &str = "You wrote yesterday:";
+pub fn you_wrote_on(day: &str) -> String {
+    fill("You wrote on {day}:", &[("day", day)])
+}
+pub const YOU_WROTE_FROM: &str = concat!("Read from mail you've sent, on ", mac!(), ". Nothing is sent anywhere.");
+pub const CLEAR_NOTE: &str = "Clear";
+pub const NOTE_CLEARED: &str = "Note cleared";
+pub const NOTE_NOT_CLEARED: &str = "Couldn't clear that note. Try again.";
+pub const NOTE_NOT_BACK: &str = "Couldn't bring that note back. Try again.";
+/// Everything with someone (search's `with:`): the command, and the head's name.
+pub fn everything_with(name: &str) -> String {
+    fill("Everything with {name}", &[("name", name)])
+}
+pub fn files_count(n: usize, more: bool) -> String {
+    if more { fill("{n}+ files", &[("n", &crate::mail::dir::grouped(n))]) } else { plural_grouped(n, "{n} file", "{n} files") }
+}
 /// Mute and block: the commands, their notices, the reader's word and Settings' list.
 pub const MUTE: &str = "Mute";
 pub const UNMUTE: &str = "Unmute";
@@ -1421,9 +1955,11 @@ pub const QUIET_FAILED: &str = "Couldn't change that. Try again.";
 
 // Draft with OpenCode (write.rs): the command, the change line in the composer's foot, and what
 // it says when OpenCode wrote nothing (one sentence; the button beside it is the thing to do).
-pub const WRITE_DRAFT: &str = "Draft with OpenCode";
-pub const WRITE_ASK: &str = "Ask OpenCode for a change";
-pub const WRITE_SAY: &str = "Tell OpenCode what to say";
+pub const WRITE_DRAFT: &str = "Draft with AI";
+/// The same command, typed for, while no AI is set up: what it can do then.
+pub const SET_UP_DRAFTS: &str = "Set up AI to draft replies";
+pub const WRITE_ASK: &str = "Ask the AI for a change";
+pub const WRITE_SAY: &str = "Tell the AI what to say";
 pub const WRITING: &str = "Writing…";
 pub const WRITE_CONNECT: &str = "Connect…";
 pub const TRY_AGAIN: &str = "Try again";
@@ -1433,6 +1969,7 @@ pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> S
         (inbox_api::WriteProblem::Away, _) => "OpenCode didn't answer.".to_owned(),
         (inbox_api::WriteProblem::Limit, Some(time)) => fill("OpenCode's model is at its limit until {time}.", &[("time", time)]),
         (inbox_api::WriteProblem::Limit, None) => "OpenCode's model is at its limit for now.".to_owned(),
+        (inbox_api::WriteProblem::AccountOff, _) => ACCOUNT_OFF.to_owned(),
         (inbox_api::WriteProblem::Empty, _) => "OpenCode didn't write anything.".to_owned(),
     }
 }
@@ -1472,7 +2009,7 @@ pub const OPENCODE_GOES: &str = "While it's connected, parts of your mail go thr
 pub const GOOGLE_FREE_KEY: &str = "With a free key, Google may use what's sent to improve its products, and people may read it. With billing turned on, it doesn't use it that way.";
 /// The menu of OpenCode's models: the one new mail is sorted with.
 pub const OPENCODE_SORTS_WITH: &str = "Sorting new mail with";
-pub const AGENTS_NOTE: &str = "Agents on this Mac can search, read, organize and draft your mail.";
+pub const AGENTS_NOTE: &str = concat!("Agents on ", mac!(), " can search, read, organize and draft your mail.");
 pub const CLAUDE_CODE: &str = "Claude Code";
 pub const COPY_SETUP: &str = "Copy setup";
 pub const COPIED: &str = "Copied";
@@ -1486,8 +2023,8 @@ pub fn last_used(when: &str) -> String {
 pub const MAIL_ACCESS: &str = "Mail access";
 pub const ALL_MAIL: &str = "All mail";
 pub const ACCESS_ACCOUNTS: &str = "Accounts";
-pub const ACCESS_SPLITS: &str = "Inbox splits";
-pub const ACCESS_SPLITS_NOTE: &str = "With a split unchecked, mail outside the inbox is hidden from this agent too.";
+pub const ACCESS_SPLITS: &str = "Inbox tabs";
+pub const ACCESS_SPLITS_NOTE: &str = "With a tab unchecked, mail outside the inbox is hidden from this agent too.";
 pub const ACCESS_HIDDEN_NOTE: &str = "Hidden senders and searches are changed by an agent you allow, or with inboxctl.";
 pub const ACCESS_RESET: &str = "Allow all mail";
 pub const SPLIT_IMPORTANT: &str = "Important";
@@ -1533,6 +2070,15 @@ pub const ONLY_CONVERSATION: &str = "Only this conversation";
 pub const MORNING_BRIEF: &str = "Morning brief";
 /// Settings › Appearance › Layout & motion: the app-wide Reduce motion toggle.
 pub const REDUCE_MOTION: &str = "Reduce motion";
+/// Settings › General › Notifications: scheduled quiet hours and catch-up summary.
+pub const QUIET_HOURS: &str = "Quiet hours";
+pub const QUIET_HOURS_DESC: &str = "No alerts in these hours, except sign-in codes. One at the end says what came in.";
+pub const QUIET_HOURS_SAME_TIME: &str = "Start and end match — alerts stay on.";
+pub const QUIET_HOURS_HOURS: &str = "Hours";
+pub const QUIET_HOURS_DAYS: &str = "Days";
+pub const SETTINGS_QUIET_HOURS: &str = "Settings: Quiet hours";
+pub const TURN_QUIET_HOURS_ON: &str = "Turn quiet hours on";
+pub const TURN_QUIET_HOURS_OFF: &str = "Turn quiet hours off";
 /// Settings › Appearance › View, and what its key, its button and ⌘K say.
 pub const VIEW: &str = "View";
 pub const TO_SPLIT: &str = "Switch to Split view";
@@ -1549,3 +2095,179 @@ pub const SEND_FEEDBACK: &str = "Send feedback";
 /// ⌘K's and Settings': a new GitHub issue, prefilled, in the browser. Help's says where.
 pub const REPORT_ISSUE: &str = "Report an issue";
 pub const REPORT_ISSUE_ON_GITHUB: &str = "Report an issue on GitHub";
+
+/// After a question Send asks of a message that was to go later.
+pub const STILL_LATER: &str = "It still goes at the time you chose.";
+
+/// Pre-send checks (`send_check.rs`): one short sentence per issue, combined into one ask when
+/// several apply. Returns `(shown, spoken)` where `shown` uses the shortcut keycaps and `spoken`
+/// uses screen-reader words.
+pub fn send_check(issues: &[crate::send_check::Issue]) -> (String, String) {
+    use crate::send_check::Issue;
+    let shown_send = send_key_text();
+    let spoken_send = send_key_spoken();
+    let shown_attach = attach_key_hint();
+    let spoken_attach = attach_key_spoken();
+
+    if let [single] = issues {
+        return match single {
+            Issue::NotTheirAddress { said, .. } => (fill("{said} {send} sends it anyway.", &[("said", said), ("send", shown_send)]), fill("{said} {send} sends it anyway.", &[("said", said), ("send", spoken_send)])),
+            Issue::EmptyReply => (
+                fill("This reply is empty. Send it anyway? {send} sends it.", &[("send", shown_send)]),
+                fill("This reply is empty. Send it anyway? {send} sends it.", &[("send", spoken_send)]),
+            ),
+            Issue::EmptyMessage => (
+                fill("This email is empty. Send it anyway? {send} sends it.", &[("send", shown_send)]),
+                fill("This email is empty. Send it anyway? {send} sends it.", &[("send", spoken_send)]),
+            ),
+            Issue::MissingAttachment => (
+                fill("You mention an attachment, but nothing is attached. {attach} attaches a file; {send} sends it as it is.", &[("attach", shown_attach), ("send", shown_send)]),
+                fill("You mention an attachment, but nothing is attached. {attach} attaches a file; {send} sends it as it is.", &[("attach", spoken_attach), ("send", spoken_send)]),
+            ),
+            Issue::UnfilledPlaceholder(tokens) => {
+                let head = unfilled_sentence(tokens);
+                (fill("{head} {send} sends it as it is.", &[("head", &head), ("send", shown_send)]), fill("{head} {send} sends it as it is.", &[("head", &head), ("send", spoken_send)]))
+            }
+            Issue::GreetingMismatch { greeted } => (
+                fill("Your greeting says “{name}”, who isn't a recipient. {send} sends it anyway.", &[("name", greeted), ("send", shown_send)]),
+                fill("Your greeting says “{name}”, who isn't a recipient. {send} sends it anyway.", &[("name", greeted), ("send", spoken_send)]),
+            ),
+            Issue::NearMissDomain { address, suggestion, .. } => (
+                fill("“{address}” looks like a typo for {suggestion}. {send} sends it as it is.", &[("address", address), ("suggestion", suggestion), ("send", shown_send)]),
+                fill("“{address}” looks like a typo for {suggestion}. {send} sends it as it is.", &[("address", address), ("suggestion", suggestion), ("send", spoken_send)]),
+            ),
+            Issue::NoSubject => (
+                fill("No subject. Send anyway? {send} sends it.", &[("send", shown_send)]),
+                fill("No subject. Send anyway? {send} sends it.", &[("send", spoken_send)]),
+            ),
+        };
+    }
+
+    let parts: Vec<String> = issues.iter().map(send_check_sentence).collect();
+    let body = parts.join(" ");
+    let has_attach = issues.iter().any(|i| matches!(i, Issue::MissingAttachment));
+    if has_attach {
+        (
+            fill("{body} {attach} attaches a file; {send} sends it as it is.", &[("body", &body), ("attach", shown_attach), ("send", shown_send)]),
+            fill("{body} {attach} attaches a file; {send} sends it as it is.", &[("body", &body), ("attach", spoken_attach), ("send", spoken_send)]),
+        )
+    } else {
+        (
+            fill("{body} {send} sends it as it is.", &[("body", &body), ("send", shown_send)]),
+            fill("{body} {send} sends it as it is.", &[("body", &body), ("send", spoken_send)]),
+        )
+    }
+}
+
+/// Whom a message really goes to, where its mail was somebody pretending: `who`, the name it came under.
+pub fn not_their_address(sign: &inbox_api::Impostor, who: &str, address: &str) -> Option<String> {
+    match sign {
+        inbox_api::Impostor::Name { .. } => {
+            let whose = who.split_whitespace().next().filter(|w| !w.contains('@')).map_or_else(|| "their".to_owned(), |first| format!("{first}'s"));
+            Some(fill("This isn't {whose} usual address. It goes to {address}.", &[("whose", &whose), ("address", address)]))
+        }
+        inbox_api::Impostor::Lookalike { domain, like } => Some(fill("It goes to {address}. {domain} looks like {like} but isn't.", &[("address", address), ("domain", domain), ("like", like)])),
+        // An honest small shop's server often signs nothing: said over its mail, not asked about here.
+        inbox_api::Impostor::Unverified { .. } => None,
+    }
+}
+
+/// Over what was noticed, once Send (or a time to send at) was pressed and it wasn't sent.
+pub fn not_yet(later: bool) -> &'static str {
+    if later { "Not scheduled yet" } else { "Not sent yet" }
+}
+
+/// One thing noticed before Send, as a line of its own; a missing file's says how to add one.
+pub fn send_check_line(issue: &crate::send_check::Issue) -> String {
+    let said = send_check_sentence(issue);
+    match issue {
+        crate::send_check::Issue::MissingAttachment => fill("{said} {attach} attaches a file.", &[("said", &said), ("attach", attach_key_hint())]),
+        _ => said,
+    }
+}
+
+fn send_check_sentence(issue: &crate::send_check::Issue) -> String {
+    use crate::send_check::Issue;
+    match issue {
+        Issue::NotTheirAddress { said, .. } => said.clone(),
+        Issue::EmptyReply => "This reply is empty.".to_owned(),
+        Issue::EmptyMessage => "This email is empty.".to_owned(),
+        Issue::MissingAttachment => "You mention an attachment, but nothing is attached.".to_owned(),
+        Issue::UnfilledPlaceholder(tokens) => unfilled_sentence(tokens),
+        Issue::GreetingMismatch { greeted } => fill("Your greeting says “{name}”, who isn't a recipient.", &[("name", greeted)]),
+        Issue::NearMissDomain { address, suggestion, .. } => fill("“{address}” looks like a typo for {suggestion}.", &[("address", address), ("suggestion", suggestion)]),
+        Issue::NoSubject => "No subject.".to_owned(),
+    }
+}
+
+fn unfilled_sentence(tokens: &[String]) -> String {
+    match tokens {
+        [] => "Something looks unfilled.".to_owned(),
+        [a] => fill("“{a}” looks unfilled.", &[("a", a)]),
+        [a, b] => fill("“{a}” and “{b}” look unfilled.", &[("a", a), ("b", b)]),
+        [a, rest @ ..] => {
+            let more = plural(rest.len(), "{n} more placeholder", "{n} more placeholders");
+            fill("“{a}” and {more} look unfilled.", &[("a", a), ("more", &more)])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_moved_is_said_whichever_way_it_went() {
+        let said = |left, to_updates, came| sorted_again(&inbox_api::SortedAgain { at_ms: 1, came, left, to_updates, done: true, ..Default::default() });
+        assert_eq!(said(18, 16, 3).as_deref(), Some("Mail is sorted more carefully now. 18 emails left Needs you, most of them for Updates, and 3 came in. Nothing was deleted."));
+        assert_eq!(said(1, 1, 0).as_deref(), Some("Mail is sorted more carefully now. 1 email left Needs you for Updates. Nothing was deleted."));
+        assert_eq!(said(4, 1, 0).as_deref(), Some("Mail is sorted more carefully now. 4 emails left Needs you, some of them for Updates. Nothing was deleted."));
+        assert_eq!(said(2, 0, 1).as_deref(), Some("Mail is sorted more carefully now. 2 emails left Needs you for other places, and 1 came in. Nothing was deleted."));
+        assert_eq!(said(0, 0, 14).as_deref(), Some("Mail is sorted more carefully now. 14 emails came into Needs you. Nothing was deleted."));
+        assert_eq!(said(0, 0, 0), None);
+        let part = inbox_api::SortedAgain { at_ms: 1, came: 0, left: 1, to_updates: 1, done: false, ..Default::default() };
+        assert_eq!(sorted_again(&part).as_deref(), Some("Mail is sorted more carefully now. 1 email left Needs you for Updates. Nothing was deleted. More may move at the next start."));
+    }
+
+    #[test]
+    fn typed_words_say_what_they_changed() {
+        use inbox_api::MailAction as A;
+        assert_eq!(typed_words(&[Some(A::Archive), Some(A::Star(false)), Some(A::Archive)]), "Typing? These keys marked 2 emails done and took the star off 1 email. Press / to search or C to write.");
+        assert_eq!(typed_words(&[Some(A::Trash), None, Some(A::Read(false))]), "Typing? These keys deleted 1 email, marked 1 email unread and changed 1 thing more. Press / to search or C to write.");
+        assert_eq!(typed_words(&[None, None]), "Typing? These keys changed 2 things. Press / to search or C to write.");
+        assert_eq!((took_back(1), took_back(4)), ("Took back 1 change".into(), "Took back 4 changes".into()));
+    }
+
+    #[test]
+    fn who_a_reply_leaves_out_is_named_or_counted() {
+        let of = |names: &[&str]| left_out(&names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
+        assert_eq!(of(&["David Park"]), "David Park won't get this.");
+        assert_eq!(of(&["David Park", "Hana Sato"]), "David Park and Hana Sato won't get this.");
+        assert_eq!(of(&["x"; 3]), "3 others won't get this.");
+        assert_eq!(of(&["x"; 1204]), "1,204 others won't get this.");
+        assert_eq!(of(&[]), "");
+    }
+
+    #[test]
+    fn a_reply_is_offered_where_somebody_reads_it() {
+        use crate::mail::machine::unread_address as unread;
+        for a in ["no-reply@shop.example", "noreply@shop.example", "do_not_reply@bank.example", "MAILER-DAEMON@mail.example", "shipping-noreply+77@parcel.example"] {
+            assert!(unread(a), "{a}");
+        }
+        for a in ["billing@studio.example", "orders@shop.example", "ana.ruiz@postbox.example", "nora.eply@post.example"] {
+            assert!(!unread(a), "{a}");
+        }
+    }
+
+    /// A key that was refused, an AI that can't be reached, one that says nothing and a computer
+    /// that's offline are four different things to do.
+    #[test]
+    fn a_failed_draft_says_what_to_do() {
+        let said: std::collections::BTreeSet<&str> = [("auth", false), ("offline", false), ("offline", true), ("provider", false)].into_iter().map(|(reason, offline)| draft_problem(reason, offline)).collect();
+        assert_eq!(said.len(), 4);
+        assert!(draft_problem("auth", false).contains("key") && draft_problem("auth", false).contains("Settings"));
+        assert!(draft_problem("offline", true).starts_with("You're offline"));
+        // Being offline doesn't hide a refused key.
+        assert_eq!(draft_problem("auth", true), draft_problem("auth", false));
+    }
+}
