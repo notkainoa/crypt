@@ -1131,10 +1131,16 @@ The person answers Accepted, Maybe or Declined, and that goes back to the organi
   refuses a From (`SendFailure::SenderNotAllowed`) leaves the draft as it was. Gmail with an app
   password doesn't refuse one but puts the sign-in address there, so nothing is suggested or taken
   there (`fromRewritten`); any other server whose copy in Sent is from another address than the one
-  chosen is said in `Account.identity_facts` (`passed` false, why "rewritten"). The
+  chosen is said in `Account.identity_facts` (`passed` false, why "rewritten"). One the server turned a message down for is said there too (why
+  "refused"); it can still be sent from, and the first message that goes takes it back. The
   last message says: a later one whose copy is right takes that back. Recent conversations are sorted
   again in portions after the answer; `addresses-to-sort.json` in the profile's folder says what a quit
   cut off, and the next start finishes it.
+- **The same for an account just added**: `Command::LookForAddresses { account, within_ms }`. Its
+  sign-in's connection goes on to read the address lines alone (From, To, Cc, Delivered-To, List-Id) of
+  the newest 200 in Sent, 300 in the inbox and 300 in the archive while its sending server is tried, so
+  they are there about when it is added. Answers what has come in time, nothing included; the app asks once more, later, from
+  the mail here.
 - **Send size** (89960d2): `Account.send_limit` is what fits once encoded: Gmail about 18.2 MB of
   files in a 25 MB message.
 - **Twin drafts** (b33b1de): `SendFailure::MaybeSentElsewhere { entry }` and `Command::SendAnyway(op)`.

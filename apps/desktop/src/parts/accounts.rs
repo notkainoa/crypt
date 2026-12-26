@@ -991,6 +991,9 @@ pub fn form_title(accounts: &Accounts) -> String {
     if accounts.allowing.is_some() || accounts.form.modify.is_some() {
         return "Allow changes".to_owned();
     }
+    if accounts.asking.as_ref().is_some_and(|a| a.shown) {
+        return crate::words::OWN_ADDRESSES_ASK.to_owned();
+    }
     match &accounts.form.reauth {
         Some(name) => format!("Sign in to {name} again"),
         None if accounts.first => "Add your mail".to_owned(),
@@ -1067,6 +1070,35 @@ fn writes_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
     if need.is_none() {
         foot.push(primary::<S>(k, "allow-writes", if busy { "Allowing…" } else { "Allow changes" }, !busy, Action::AllowWrites(account.to_owned())));
     }
+    step(accounts, body, foot)
+}
+
+/// An account just added, and its server says its mail is from or to other addresses too: whether
+/// they're the person's, or Skip. (The sheet's title asks; the first run's page has none.)
+fn own_step<S: Host>(k: &Kit, accounts: &Accounts) -> El {
+    let i = theme::ink(k.dark);
+    let on_page = PAGE_ROOM.get().is_some();
+    let title = on_page.then(|| row().w_full().px(24.0).pb(8.0).child(text(crate::words::OWN_ADDRESSES_ASK).key("own-addresses-ask").role("heading").font(ty::TITLE).color(i.text).wrap().w_full()));
+    let body = col()
+        .key("own-step")
+        .w_full()
+        .pt(step_top(true))
+        .children(title)
+        .child(sentence_row(k, "own-addresses-why", crate::words::OWN_ADDRESSES_WHY, false))
+        .child(col().w_full().px(24.0).pb(4.0).gap(4.0).children(super::own_addresses::rows::<S>(k, &accounts.own)))
+        .child(col().w_full().pb(10.0).child(super::own_addresses::typed::<S>(k, accounts, &accounts.own.account)));
+    let mut foot = vec![];
+    // (While one is typed, the field has the button that adds.)
+    if let Some(why) = &accounts.own.failed {
+        foot.push(sentence_row(k, "own-addresses-failed", why.clone(), true));
+    }
+    if let Some((label, act)) = super::own_addresses::answer(&accounts.own).filter(|_| !accounts.own.typing) {
+        let saving = accounts.own.saving.is_some();
+        foot.push(primary::<S>(k, "own-addresses-add", if saving { "Adding…" } else { &label }, !saving, act));
+    }
+    let icloud = accounts.asking.as_ref().is_some_and(|a| a.icloud).then(|| super::own_addresses::icloud::<S>(k));
+    let skip = button::<S>(k, "own-addresses-skip", crate::words::OWN_ADDRESSES_SKIP, false, false, true, Action::SkipAddresses);
+    foot.extend(links("own-addresses-links", std::iter::once(skip).chain(icloud).collect()));
     step(accounts, body, foot)
 }
 
@@ -1189,6 +1221,9 @@ fn page_key(accounts: &Accounts) -> String {
     if accounts.allowing.is_some() {
         return "writes".to_owned();
     }
+    if accounts.asking.as_ref().is_some_and(|a| a.shown) {
+        return "own-addresses".to_owned();
+    }
     let step = if f.reauth.is_some() && f.kind == Kind::Imap {
         "again"
     } else if f.modify.is_some() || (f.reauth.is_some() && f.step != crate::accounts::Step::Client) {
@@ -1277,6 +1312,9 @@ pub fn form<S: Host>(k: &Kit, accounts: &Accounts) -> El {
     }
     if let Some(account) = &accounts.allowing {
         return writes_step::<S>(k, accounts, account);
+    }
+    if accounts.asking.as_ref().is_some_and(|a| a.shown) {
+        return own_step::<S>(k, accounts);
     }
     let f = &accounts.form;
     let body = col().key("account-form").w_full().pt(step_top(f.step == crate::accounts::Step::Address || (f.reauth.is_some() && f.kind == Kind::Imap)));
@@ -1476,7 +1514,7 @@ fn copy_id<S: Host>(k: &Kit, accounts: &Accounts, id: &str) -> El {
 }
 
 /// A link to a page in the browser: a quiet button in the accent's colour.
-fn link<S: Host>(k: &Kit, key: &str, label: &str, action: Action) -> El {
+pub fn link<S: Host>(k: &Kit, key: &str, label: &str, action: Action) -> El {
     let i = theme::ink(k.dark);
     k.interactive(
         row()

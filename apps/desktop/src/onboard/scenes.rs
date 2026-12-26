@@ -42,7 +42,24 @@ fn code(s: &mut App, text: &str, check: Option<Check>) {
     s.onboard.scene_check = check;
 }
 
+/// An account just added whose server names other addresses: the form's last step.
+pub(crate) fn asking(s: &mut App) {
+    let found = [("demo@fieldnote.example", 142, 58), ("hello@fieldnote.example", 31, 44), ("demo@postbox.example", 9, 12), ("orders@postbox.example", 0, 17)];
+    let account = s.mail.directory().accounts.first().map(|a| a.info.id.clone()).unwrap_or_default();
+    s.accounts.asking = Some(crate::accounts::Asking { account: account.clone(), since: rune::time::Instant::now(), shown: true, icloud: true });
+    s.accounts.own = crate::accounts::OwnAddresses {
+        account,
+        suggested: found.iter().map(|(address, sent, received)| inbox_api::mail::SuggestedAddress { address: (*address).into(), name: String::new(), sent: *sent, received: *received }).map(|s| crate::accounts::Offered::found(s, true)).collect(),
+        ..Default::default()
+    };
+    s.accounts.revision += 1;
+}
+
 pub const SCENES: &[Scene] = &[
+    ("onboard-own-addresses", |s| {
+        at(s, Stage::Other, None, "demo.user@icloud.example");
+        asking(s);
+    }),
     // Shared: the welcome, the demo mail, and the first inbox with the download in its band (round 2:
     // no page waits for it).
     ("onboard-welcome", |s| {

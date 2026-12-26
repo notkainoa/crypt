@@ -284,11 +284,11 @@ fn keys<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// The notice's corners: a float's (theme::depth).
-const RADIUS: f32 = theme::depth::FLOAT;
+pub(super) const RADIUS: f32 = theme::depth::FLOAT;
 
 /// `b` pressed by the pointer, Space or Return. A button hears only Space by itself: Return went on to
 /// the list and opened the mail behind the notice.
-fn pressed<S: Host>(b: El, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+pub(super) fn pressed<S: Host>(b: El, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let press = std::rc::Rc::new(press);
     let by_key = press.clone();
     b.on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -304,7 +304,7 @@ fn pressed<S: Host>(b: El, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
 }
 
 /// The notice's one button: its words, a key beside them where it has one, what it does.
-fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+pub(super) fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let i = theme::ink(k.dark);
     let b = row()
         .key(key)

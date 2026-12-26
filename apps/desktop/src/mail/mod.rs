@@ -5159,8 +5159,8 @@ impl Mail {
         self.revs.dir += 1;
     }
     /// A headless scene's (`Dir::show_addresses`).
-    pub fn show_addresses(&mut self, all: Vec<String>) {
-        self.dir.show_addresses(all);
+    pub fn show_addresses(&mut self, all: Vec<String>, refused: Option<&str>) {
+        self.dir.show_addresses(all, refused);
         self.revs.dir += 1;
     }
     /// A headless scene's (`Dir::show_own`).

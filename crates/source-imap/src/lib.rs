@@ -2,6 +2,7 @@
 pub use inbox_api::provider::Tls;
 /// Round 13: how an account's servers behave (inboxctl provider-facts), read without changing anything.
 pub mod facts;
+mod heads;
 mod mime;
 pub mod sent_draft;
 mod gmail;

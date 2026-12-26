@@ -419,6 +419,9 @@ pub fn from_rewritten(address: &str) -> String {
 }
 /// By From, when an address its server did that to is chosen again.
 pub const FROM_REWRITTEN_BEFORE: &str = "Your mail server put another address on the last message from this one.";
+pub const FROM_REFUSED_BEFORE: &str = "Your mail server refused the last message from this address.";
+/// The same in From's list, beside the address.
+pub const FROM_REFUSED_SHORT: &str = "refused last time";
 pub const SENDER_REFUSED_ONE: &str = "The server doesn't let this account send from its address. Ask whoever runs the server why.";
 
 /// Round 18. The engine couldn't make a draft (a reply's original gone, the account without its
@@ -539,6 +542,8 @@ pub fn identity_check_failed(why: Option<&str>) -> &'static str {
     let w = why.unwrap_or("").to_ascii_lowercase();
     if w == "rewritten" {
         FROM_REWRITTEN_BEFORE
+    } else if w == "refused" {
+        FROM_REFUSED_BEFORE
     } else if w.contains("from's name") {
         "Not usable: the last test message from it arrived with another name."
     } else if w.contains("from") {
@@ -637,14 +642,32 @@ pub const OWN_ADDRESSES_ASK: &str = "Are these yours too?";
 pub const OWN_ADDRESS_YES: &str = "Add";
 pub const OWN_ADDRESS_NOT_SAVED: &str = "Your addresses weren't changed.";
 pub const OWN_ADDRESS_NO: &str = "Not mine";
+pub const OWN_ADDRESSES_WHY: &str = "Aplos Mail found these in your mail. Add yours, and replies go out from the address a message came to.";
+pub const OWN_ADDRESSES_SKIP: &str = "Skip";
+/// Later, in a note over the list that stays until it's answered.
+pub fn own_addresses_later(n: usize, account: &str) -> String {
+    fill(form(n, "{n} more address in {account} may be yours.", "{n} more addresses in {account} may be yours."), &[("n", &n.to_string()), ("account", account)])
+}
+pub const OWN_ADDRESSES_LOOK: &str = "Show";
+pub const OWN_ADDRESSES_PUT_OFF: &str = "Don't ask again";
 /// Why an address is suggested: what of the account's mail it is in.
 pub fn own_address_seen(sent: usize, received: usize) -> String {
     match (sent, received) {
-        (0, r) => plural(r, "{n} message came to it", "{n} messages came to it"),
+        (0, r) => plural(r, "{n} message came to it. Sending may not be allowed.", "{n} messages came to it. Sending may not be allowed."),
         (s, 0) => plural(s, "You sent {n} message from it", "You sent {n} messages from it"),
         (s, r) => fill("You sent {s} from it, {r} came to it", &[("s", &s.to_string()), ("r", &r.to_string())]),
     }
 }
+/// The same when only the newest mail was looked at: no count, for it would be too low.
+pub fn own_address_seen_lately(sent: bool) -> &'static str {
+    if sent { "You've sent mail from it" } else { "Mail came to it. Sending may not be allowed." }
+}
+/// One typed in the step after adding an account.
+pub const OWN_ADDRESS_TYPED: &str = "You typed it";
+/// iCloud alone: Apple's page with the aliases (its Mail settings).
+pub const OWN_ADDRESSES_ICLOUD: &str = "See your aliases on icloud.com";
+/// An iCloud account just added whose mail names no other address, once.
+pub const OWN_ADDRESSES_ICLOUD_NONE: &str = "More iCloud addresses? Add them in Settings \u{203a} Accounts.";
 pub fn own_addresses_add(n: usize) -> String {
     plural(n, "Add {n} address", "Add {n} addresses")
 }

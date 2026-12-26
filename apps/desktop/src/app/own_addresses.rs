@@ -12,7 +12,7 @@ fn on_its_page(name: &str, all: &[&str]) -> (App, String) {
     let mut app = App::new(Saved::default(), Store::memory(), Profile { path, fixture: true, disposable: true }, true, Instant::now());
     app.step(Event::DismissNotice);
     app.step(Event::OpenSettings);
-    app.mail.show_addresses(all.iter().map(|a| (*a).to_owned()).collect());
+    app.mail.show_addresses(all.iter().map(|a| (*a).to_owned()).collect(), None);
     let id = app.mail.directory().accounts[0].info.id.clone();
     app.accounts.detail = Some(id.clone());
     app.accounts.own.account.clone_from(&id);
@@ -24,7 +24,7 @@ fn on_its_page(name: &str, all: &[&str]) -> (App, String) {
 #[test]
 fn only_an_address_they_sent_from_is_ticked_for_them() {
     let (mut app, _) = on_its_page("ticked", &[ICLOUD]);
-    let s = |address: &str, sent| SuggestedAddress { address: address.into(), name: String::new(), sent, received: 9 };
+    let s = |address: &str, sent| crate::accounts::Offered::found(SuggestedAddress { address: address.into(), name: String::new(), sent, received: 9 }, false);
     app.accounts.own.suggested = vec![s(OTHER, 1), s("orders@fieldnote.example", 0)];
     let ticked = |app: &App| app.accounts.own.suggested.iter().map(|x| app.accounts.own.ticked(x)).collect::<Vec<_>>();
     assert_eq!(ticked(&app), [true, false]);
@@ -128,4 +128,81 @@ fn the_warning_is_about_the_one_address_the_server_replaced() {
     assert_eq!(crate::compose::rewritten(app.mail.directory()), []);
     app.mail.directory_mut().accounts[0].identity_facts = vec![fact("rewritten")];
     assert_eq!(crate::compose::rewritten(app.mail.directory()), [(id, OTHER.to_owned(), 5)]);
+}
+
+/// Refused once, it can still be chosen (the provider may allow it by now), and says so.
+#[test]
+fn a_refused_address_says_so_and_stays() {
+    let (mut app, id) = on_its_page("refused", &[ICLOUD, OTHER]);
+    app.mail.directory_mut().accounts[0].identity_facts = vec![inbox_api::mail::IdentityFact { address: OTHER.into(), unusable: None, checked_ms: Some(5), passed: Some(false), why: Some("refused".into()) }];
+    let dir = app.mail.directory();
+    assert!(crate::compose::refused_before(dir, &id, "Jordan@fieldnote.example") && !crate::compose::refused_before(dir, &id, ICLOUD));
+    assert_eq!(crate::compose::unusable(dir, &id, OTHER), None);
+    assert_eq!(crate::compose::rewritten(dir), [], "the server put no other in its place");
+    assert_eq!(crate::words::identity_check_failed(Some("refused")), crate::words::FROM_REFUSED_BEFORE);
+}
+
+/// One line for an iCloud account just added whose mail names no other address; nothing for another
+/// provider's, or for an account that was here before.
+#[test]
+fn only_a_new_icloud_account_without_others_says_where_to_add_them() {
+    let said = |name: &str, server: &str, new: bool| {
+        let (mut app, id) = on_its_page(name, &[ICLOUD]);
+        app.step(Event::CloseOverlay);
+        app.coached = true;
+        super::addresses_note::past_its_codes(&mut app);
+        app.mail.directory_mut().accounts[0].server = Some(server.into());
+        if new {
+            app.added_now.push(id.clone());
+        }
+        app.late_addresses(id, &[]);
+        app.addresses_tick();
+        matches!(app.mail.notice(), crate::mail::Notice::Shown { text, .. } if text == crate::words::OWN_ADDRESSES_ICLOUD_NONE)
+    };
+    assert!(said("none-icloud", "imap.mail.me.com", true));
+    assert!(!said("none-before", "imap.mail.me.com", false));
+    assert!(!said("none-other", "mail.fieldnote.example", true));
+}
+
+/// Google's own list, Gmail with an app password and Microsoft's: never looked at for the note.
+#[test]
+fn the_note_is_for_accounts_that_take_addresses() {
+    let looked = |name: &str, kind: &str, server: &str| {
+        let (mut app, id) = on_its_page(name, &[ICLOUD]);
+        let a = &mut app.mail.directory_mut().accounts[0];
+        (a.info.kind, a.server, a.backfill) = (kind.into(), Some(server.into()), inbox_api::BackfillState::Complete);
+        app.addresses_tick();
+        app.ask_looked.contains_key(&id)
+    };
+    assert!(looked("looks-icloud", "imap", "imap.mail.me.com"));
+    for (name, kind, server) in [("looks-google", "google", "gmail.googleapis.com"), ("looks-gmail", "imap", "imap.gmail.com"), ("looks-ms", "microsoft", "outlook.office365.com")] {
+        assert!(!looked(name, kind, server), "{name}");
+    }
+}
+
+/// Listed for a moment before its outgoing server is saved, a new account isn't taken for one that
+/// can't send: the next list says so, and it's asked about on its sheet.
+#[test]
+fn a_new_account_waits_for_the_list_that_has_its_outgoing_server() {
+    let (mut app, _) = on_its_page("half-listed", &[ICLOUD]);
+    app.step(Event::CloseOverlay);
+    app.step(Event::AddAccount);
+    app.accounts.form.out_server = TextEdit::new("smtp.mail.me.com");
+    app.accounts.added = Some(crate::accounts::Added { known: vec![], google: false, name: None, by_address: false, since: Instant::now(), shown: false });
+    app.mail.directory_mut().accounts[0].rights.can_send = false;
+    app.added_tick();
+    assert!(app.accounts.added.as_ref().is_some_and(|a| !a.shown) && app.accounts.asking.is_none());
+    app.mail.directory_mut().accounts[0].rights.can_send = true;
+    app.added_tick();
+    assert!(app.accounts.asking.is_some());
+}
+
+/// Opened by hand with nothing left to ask, the account's page ends its note.
+#[test]
+fn an_empty_page_ends_the_note() {
+    let (mut app, id) = on_its_page("empty-page", &[ICLOUD]);
+    app.accounts.found.insert(id.clone(), 2);
+    app.accounts.note = Some(id.clone());
+    app.account_answer(Pending::SuggestedAddresses(id), 1, Ok(Answer::SuggestedAddresses(vec![])));
+    assert!(app.accounts.note.is_none() && app.accounts.found.is_empty());
 }

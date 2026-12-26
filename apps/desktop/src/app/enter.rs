@@ -25,6 +25,12 @@ pub(super) fn page(k: &str) -> bool {
     k == list::KEY || k == thread::KEY || leaf == "reader" || leaf == "heading" || leaf == "new-message" || k == crate::parts::compose::SCROLL_KEY || leaf.starts_with("conversation-") || leaf.starts_with("html-")
 }
 
+/// A tick in the question that comes by itself after adding an account: a Return meant for the password
+/// before it changes nothing there. Space does, as on any tick.
+fn unread_tick(s: &App, k: &str) -> bool {
+    s.accounts.asking.is_some() && k.rsplit('/').next().unwrap_or(k).starts_with("own-address-pick-")
+}
+
 /// The key as the page hears it, or `None` when a Return went on to the button the keys are on.
 pub(super) fn heard(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<KeyEvent> {
     let now = tx.clock();
@@ -41,7 +47,7 @@ pub(super) fn heard(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<KeyEvent>
         && tx.focus_visible()
         && !typing(tx)
         && s.composer.moving.is_none()
-        && let Some(on) = tx.focused().filter(|k| !page(k)).map(str::to_owned)
+        && let Some(on) = tx.focused().filter(|k| !page(k) && !unread_tick(s, k)).map(str::to_owned)
     {
         // Held, it presses once.
         if !tx.key_repeat() {
@@ -92,8 +98,9 @@ pub(super) fn on_a_button(s: &mut App, tx: &Tx) {
 /// they went to the list, and Tab began again at the top of the window.
 pub(super) fn back_to_the_button(s: &mut App, tx: &mut Tx) {
     let sheet = sheet_up(s);
-    // The setup sees to its own: its page can change under a sheet, and a button from before it is gone.
-    if s.onboard.setup.is_some() {
+    // The first run's question and setup see to their own: the page can change under a sheet, and a button
+    // from before it is gone.
+    if s.first_run_over_mail() {
         s.from_button = From { sheet, ..From::default() };
         return;
     }

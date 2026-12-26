@@ -144,18 +144,7 @@ impl Store {
         if self.imap_host(a)?.is_none() || !self.has_addresses()? || self.rewrites_from(a)? {
             return Ok(vec![]);
         }
-        let mut known: BTreeSet<String> = self.every_own_address()?;
-        for v in self.db.prepare_cached("SELECT lower(address) FROM account_address WHERE a=?1")?.query_map([a], |r| r.get::<_, String>(0))? {
-            known.insert(v?);
-        }
-        #[derive(Default)]
-        struct Seen {
-            name: String,
-            sent: usize,
-            received: usize,
-            from: BTreeSet<String>,
-        }
-        let mut seen: BTreeMap<String, Seen> = BTreeMap::new();
+        let mut seen = self.tally(a)?;
         // Lists, spam and drafts say nothing of whose an address is.
         let mut st = self.db.prepare_cached(
             "WITH newest AS MATERIALIZED (SELECT e.id,e.author,e.endpoint,e.date_ms FROM conversations c INDEXED BY by_date CROSS JOIN entries e ON (e.a,e.conversation)=(c.a,c.id) WHERE c.a=?1 ORDER BY c.last_ms DESC LIMIT ?2)
@@ -171,43 +160,43 @@ impl Store {
         let mut rows = st.query(params![a, READ])?;
         while let Some(r) = rows.next()? {
             let (author, from, sent, bits): (String, String, bool, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-            if sent {
-                if inbox_mail::plain_address(&from) && !known.contains(&from) {
-                    let s = seen.entry(from.clone()).or_default();
-                    s.sent += 1;
-                    if s.name.is_empty() && !author.trim().eq_ignore_ascii_case(&from) {
-                        s.name = author.trim().to_owned();
-                    }
-                }
-                continue;
-            }
-            let signals = s::Signals::from_bits(bits);
-            if signals.list {
-                continue;
-            }
             let list = |v: Option<String>| -> Vec<String> { v.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default() };
-            let named = list(r.get(4)?);
-            let delivered: BTreeSet<String> = list(r.get(5)?).into_iter().map(|v| v.trim().to_lowercase()).collect();
-            // Written to one address and it isn't a known one of theirs, yet it is in their mailbox;
-            // or the server says itself which of the addresses it delivered to.
-            let only = match named.as_slice() {
-                [one] => Some(one),
-                _ => named.iter().find(|v| delivered.contains(*v)),
+            let head = s::AddressHead {
+                sent,
+                name: if author.trim().eq_ignore_ascii_case(&from) { String::new() } else { author.trim().to_owned() },
+                from,
+                to: list(r.get(4)?),
+                delivered_to: list(r.get(5)?).into_iter().map(|v| v.trim().to_lowercase()).collect(),
+                list: s::Signals::from_bits(bits).list,
             };
-            if let Some(to) = only.filter(|v| inbox_mail::plain_address(v) && !known.contains(*v) && **v != from) {
-                let s = seen.entry(to.clone()).or_default();
-                s.received += 1;
-                if let Some((_, domain)) = from.rsplit_once('@') {
-                    s.from.insert(domain.to_owned());
-                }
-            }
+            seen.see(&head);
         }
         drop(rows);
+        self.likeliest(a, seen)
+    }
+    /// The same from the address lines the server gave of its newest mail, before that mail is here.
+    pub fn suggested_from(&self, a: &str, heads: &[s::AddressHead]) -> Result<Vec<SuggestedAddress>> {
+        if self.imap_host(a)?.is_none() || !self.has_addresses()? || self.rewrites_from(a)? {
+            return Ok(vec![]);
+        }
+        let mut seen = self.tally(a)?;
+        heads.iter().for_each(|h| seen.see(h));
+        self.likeliest(a, seen)
+    }
+    fn tally(&self, a: &str) -> Result<Tally> {
+        let mut known: BTreeSet<String> = self.every_own_address()?;
+        for v in self.db.prepare_cached("SELECT lower(address) FROM account_address WHERE a=?1")?.query_map([a], |r| r.get::<_, String>(0))? {
+            known.insert(v?);
+        }
+        Ok(Tally { known, ..Tally::default() })
+    }
+    fn likeliest(&self, a: &str, t: Tally) -> Result<Vec<SuggestedAddress>> {
         let mut out: Vec<SuggestedAddress> = vec![];
-        for (address, s) in seen {
+        for (address, s) in t.seen {
             // Someone the person writes to is someone else, unless they send from it too.
             let other = s.sent == 0
-                && self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM correspondent WHERE a=?1 AND address=?2 AND written)")?.query_row([a, &address], |r| r.get::<_, bool>(0))?;
+                && (t.written_to.contains(&address)
+                    || self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM correspondent WHERE a=?1 AND address=?2 AND written)")?.query_row([a, &address], |r| r.get::<_, bool>(0))?);
             if s.sent > 0 || (s.from.len() >= SENDERS && !other) {
                 out.push(SuggestedAddress { address, name: s.name, sent: s.sent, received: s.received });
             }
@@ -215,6 +204,56 @@ impl Store {
         out.sort_by(|x, y| (y.sent, y.received, &x.address).cmp(&(x.sent, x.received, &y.address)));
         out.truncate(SUGGESTED);
         Ok(out)
+    }
+}
+/// What an account's mail says of each address that isn't known to be the person's.
+#[derive(Default)]
+struct Tally {
+    known: BTreeSet<String>,
+    seen: BTreeMap<String, Seen>,
+    written_to: BTreeSet<String>,
+}
+#[derive(Default)]
+struct Seen {
+    name: String,
+    sent: usize,
+    received: usize,
+    from: BTreeSet<String>,
+}
+impl Tally {
+    fn see(&mut self, h: &s::AddressHead) {
+        if h.sent {
+            self.written_to.extend(h.to.iter().cloned());
+            if inbox_mail::plain_address(&h.from) && !self.known.contains(&h.from) {
+                let s = self.seen.entry(h.from.clone()).or_default();
+                s.sent += 1;
+                if s.name.is_empty() {
+                    s.name = s::tidy_name(&h.name);
+                }
+            }
+            return;
+        }
+        // Their own mail, kept in the archive with what it answers: whom they write to, too.
+        if self.known.contains(&h.from) {
+            self.written_to.extend(h.to.iter().cloned());
+            return;
+        }
+        if h.list {
+            return;
+        }
+        // Written to one address and it isn't a known one of theirs, yet it is in their mailbox;
+        // or the server says itself which of the addresses it delivered to.
+        let only = match h.to.as_slice() {
+            [one] => Some(one),
+            _ => h.to.iter().find(|v| h.delivered_to.contains(v)),
+        };
+        if let Some(to) = only.filter(|v| inbox_mail::plain_address(v) && !self.known.contains(*v) && **v != h.from) {
+            let s = self.seen.entry(to.clone()).or_default();
+            s.received += 1;
+            if let Some((_, domain)) = h.from.rsplit_once('@') {
+                s.from.insert(domain.to_owned());
+            }
+        }
     }
 }
 #[cfg(test)]

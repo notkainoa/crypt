@@ -86,6 +86,10 @@ mod own_addresses;
 #[cfg(test)]
 mod settings_pages;
 #[cfg(test)]
+mod asked_after_adding;
+#[cfg(test)]
+mod addresses_note;
+#[cfg(test)]
 mod asked;
 // Snippets: the message's offer and Settings › Snippets (parts/snippets.rs).
 mod snippets;
@@ -194,6 +198,17 @@ pub struct App {
     /// When each address's mail was last seen to go out under another (`compose::rewritten`), and when
     /// this start began.
     rewritten_said: std::collections::HashMap<(String, String), i64>,
+    /// Other profiles' `Frame::addresses_asked`, kept as they are; this one's accounts whose mail was
+    /// looked at since the start, with whether all of it was here by then; and when a standing note was
+    /// last answered.
+    asked_other: Vec<(String, String)>,
+    /// The accounts added since the start; and that one of them is iCloud's and its mail names no
+    /// other address, which is still to be said.
+    added_now: Vec<String>,
+    no_aliases_seen: bool,
+    ask_looked: std::collections::HashMap<String, Looked>,
+    note_answered: Option<Instant>,
+    ask_focus: Option<String>,
     began_ms: i64,
     /// The window's width as the view last laid it out (0 before the first frame).
     pub window_width: std::cell::Cell<f32>,
@@ -542,6 +557,12 @@ impl App {
             quiet_back: false,
             refused_said: (Vec::new(), String::new()),
             rewritten_said: std::collections::HashMap::new(),
+            asked_other: Vec::new(),
+            added_now: Vec::new(),
+            no_aliases_seen: false,
+            ask_looked: std::collections::HashMap::new(),
+            note_answered: None,
+            ask_focus: None,
             began_ms: inbox_core::time::now_ms(),
             window_width: std::cell::Cell::new(0.0),
             split_drag: std::cell::Cell::new(None),
@@ -633,6 +654,8 @@ impl App {
             app.coached = frame.coached;
             app.signing_in = frame.signing_in.iter().find(|(p, _)| *p == here).map(|(_, a)| a.clone());
             app.accounts.ms_accounts = frame.microsoft.iter().filter(|(p, _, _)| *p == here).map(|(_, n, id)| (n.clone(), id.clone())).collect();
+            app.accounts.asked = frame.addresses_asked.iter().filter(|(p, _)| *p == here).map(|(_, a)| a.clone()).collect();
+            app.asked_other = frame.addresses_asked.iter().filter(|(p, _)| *p != here).cloned().collect();
             app.ms_other = frame.microsoft.iter().filter(|(p, _, _)| *p != here).cloned().collect();
             let ids = app.accounts.ms_accounts.iter().map(|(n, _)| n.clone()).collect();
             app.mail.set_microsoft(ids);
@@ -753,7 +776,11 @@ impl App {
 
     /// Keeps the frame as the person left it (store::Frame).
     pub fn save_panes(&self) {
-        self.store.save_frame(crate::store::Frame { nav_hidden: self.mail.nav_hidden(), sidebar: self.mail.sidebar_pinned(), sidebar_docked: self.mail.sidebar_docked(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached, sorted_again_read: self.mail.sorted_again_read(), sorted_here_read: self.mail.sorted_here_read(), setting_up: self.onboard.unfinished.then(|| self.profile.path.display().to_string()) });
+        self.store.save_frame(self.panes());
+    }
+
+    fn panes(&self) -> crate::store::Frame {
+        crate::store::Frame { nav_hidden: self.mail.nav_hidden(), sidebar: self.mail.sidebar_pinned(), sidebar_docked: self.mail.sidebar_docked(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached, sorted_again_read: self.mail.sorted_again_read(), sorted_here_read: self.mail.sorted_here_read(), setting_up: self.onboard.unfinished.then(|| self.profile.path.display().to_string()), addresses_asked: self.asked_other.iter().cloned().chain(self.accounts.asked.iter().map(|a| (self.profile.path.display().to_string(), a.clone()))).collect() }
     }
 
     /// A notice that came where none was up isn't drawn until the next frame (`notice_entering`).
@@ -1302,7 +1329,7 @@ impl App {
                     FocusTarget::Find => self.find.focused = true,
                     FocusTarget::ThreadFind => self.mail.thread_find_edit().focused = true,
                     // Behind the setup it can't have them, and asking calls off what the setup asked for.
-                    FocusTarget::List if self.onboard.setup.is_some() => {}
+                    FocusTarget::List if self.first_run_over_mail() => {}
                     FocusTarget::List => {
                         if let Some(tx) = tx.as_deref_mut() {
                             // While searching the results are the list (the inbox under them is
@@ -1608,6 +1635,7 @@ impl App {
             changed = true;
         }
         self.added_tick();
+        self.addresses_tick();
         self.repair_tick();
         // A confirmed removal whose 8 s are up: now it happens.
         if let Some((account, at)) = self.accounts.held_remove.clone()
@@ -2453,7 +2481,7 @@ impl App {
                 // It was here and has been removed since: nothing is left to set up, and the
                 // first run may come back (`onboard_tick`).
                 self.accounts.added = None;
-            } else if added.since.elapsed() > Duration::from_secs(15) {
+            } else if added.since.elapsed() > crate::accounts::LISTED_WITHIN {
                 self.accounts.added = None;
                 self.add_over();
             }
@@ -2461,17 +2489,27 @@ impl App {
         };
         let (id, address, google, by_address, name) = (a.info.id.clone(), a.info.address.clone().filter(|x| !x.is_empty()), added.google, added.by_address, added.name.clone());
         if !added.shown {
+            let look = !google && crate::compose::takes_addresses(a);
+            // The list was read after the account was saved and before its outgoing server was: the
+            // next one, on its way, says whether it sends.
+            if a.info.kind == "imap" && !a.rights.can_send && !self.accounts.form.out_server.text.trim().is_empty() && added.since.elapsed() < crate::accounts::SENDS_WITHIN {
+                return;
+            }
+            // Asked at once only where it can be seen: a sheet closed meanwhile has the note later.
+            let in_sight = self.onboard.on_its_pages() || matches!(self.mail.overlay(), Overlay::AddAccount { .. });
             if let Some(added) = self.accounts.added.as_mut() {
                 added.shown = true;
             }
-            // Its logo goes from the sheet to its name in the accounts column (aside.rs), and
-            // stays there a moment; the sheet leaves on its mail.
-            self.accounts.arrived = Some(crate::accounts::Arrived { account: id.clone(), look: self.accounts.form.look.clone(), since: Instant::now(), placed: false });
-            self.accounts.animate = true;
-            // Added from the first-run page: the keys' coach once its mail is listed (never for an
-            // account added later, or a person who has seen it).
-            self.coach_due |= !self.coached && self.accounts.first;
-            self.add_over();
+            // Its other addresses are asked about before its sheet closes, where its server says them
+            // in a moment.
+            if look {
+                // Added again after it was removed (elsewhere, too): a new question.
+                self.forget_addresses(&id);
+                self.added_now.push(id.clone());
+            }
+            if !(look && in_sight && self.look_for_addresses(&id)) {
+                self.added_shows(&id);
+            }
         }
         if google && by_address && address.is_none() {
             return;
@@ -2502,6 +2540,246 @@ impl App {
         // Refused, the account stays readable and its row in Settings offers Allow changes.
         if read_only {
             let _ = self.submit(Command::ConfigureImapWrites { account: id.clone(), archive: None, trash: None }, Pending::Role(id));
+        }
+    }
+
+    /// The new account's mail in place of the sheet it was added on.
+    fn added_shows(&mut self, id: &str) {
+        // Its logo goes from the sheet to its name in the accounts column (aside.rs), and
+        // stays there a moment; the sheet leaves on its mail.
+        self.accounts.arrived = Some(crate::accounts::Arrived { account: id.to_owned(), look: self.accounts.form.look.clone(), since: Instant::now(), placed: false });
+        self.accounts.animate = true;
+        // Added from the first-run page: the keys' coach once its mail is listed (never for an
+        // account added later, or a person who has seen it).
+        self.coach_due |= !self.coached && self.accounts.first;
+        self.add_over();
+    }
+
+    /// Asks the server of an account just added which addresses its mail is from and to.
+    fn look_for_addresses(&mut self, account: &str) -> bool {
+        let within_ms = crate::accounts::ASK_WITHIN.as_millis() as u32;
+        let asked = self.submit(Command::LookForAddresses { account: account.to_owned(), within_ms }, Pending::LookedForAddresses(account.to_owned())).is_some();
+        if asked {
+            self.accounts.asking = Some(crate::accounts::Asking { account: account.to_owned(), since: Instant::now(), shown: false, icloud: self.mail.directory().account(account).is_some_and(crate::compose::is_icloud) });
+        }
+        asked
+    }
+
+    /// What the server said in time: asked about now, or the account goes on without.
+    fn looked_for_addresses(&mut self, account: String, found: Vec<inbox_api::mail::SuggestedAddress>) {
+        let Some(asking) = self.accounts.asking.as_mut().filter(|x| x.account == account && !x.shown) else { return };
+        if found.is_empty() {
+            return self.asked_addresses(false);
+        }
+        asking.shown = true;
+        self.accounts.own = crate::accounts::OwnAddresses { account, suggested: found.into_iter().map(|s| crate::accounts::Offered::found(s, true)).collect(), ..Default::default() };
+        // The form is done with, the password first.
+        self.accounts.form.forget_password();
+        self.accounts.animate = true;
+        self.accounts.revision += 1;
+        // The keys on the first of them, never on the button: Return pressed twice on the password
+        // would add them unread.
+        // (Nor a ring: where one shows, Return presses, and would untick it.)
+        self.ask_focus = self.first_tick();
+    }
+
+    /// The question's first tick, while it's asked.
+    pub(crate) fn first_tick(&self) -> Option<String> {
+        self.accounts.asking.as_ref().filter(|a| a.shown)?;
+        self.accounts.own.suggested.first().map(|s| format!("own-address-pick-{}", s.address))
+    }
+
+    /// Which addresses are theirs, and which aren't, on the account's page or the step after adding it.
+    fn answer_addresses(&mut self, account: String, yes: Vec<inbox_api::mail::OwnAddress>, no: Vec<String>) {
+        if self.accounts.asking.is_some() {
+            return self.answer_the_step(account, yes, no);
+        }
+        // Gone from the suggestions at once; they are read again as the answer comes.
+        self.accounts.own.suggested.retain(|s| !yes.iter().map(|o| &o.address).chain(&no).any(|v| v.eq_ignore_ascii_case(&s.address)));
+        if !no.is_empty() {
+            self.composer.signature_open = None;
+        }
+        self.addresses_answered(&account);
+        self.change_addresses(account, yes, no);
+    }
+
+    fn change_addresses(&mut self, account: String, confirm: Vec<inbox_api::mail::OwnAddress>, drop: Vec<String>) {
+        if self.submit(Command::ChangeAddresses { account: account.clone(), confirm, drop }, Pending::OwnAddress(account.clone())).is_none() {
+            self.not_done(account, crate::words::OWN_ADDRESS_NOT_SAVED, Fault::Closed);
+        }
+    }
+
+    /// On the step after adding, which stays until the answer is kept: one that can't be is said
+    /// there, with everything as it was. The ones added are the answer; so is the last one let go.
+    fn answer_the_step(&mut self, account: String, yes: Vec<inbox_api::mail::OwnAddress>, no: Vec<String>) {
+        if self.accounts.own.saving.is_some() {
+            return;
+        }
+        let said: Vec<String> = yes.iter().map(|o| &o.address).chain(&no).cloned().collect();
+        let over = !yes.is_empty() || self.accounts.own.suggested.iter().all(|s| said.contains(&s.address));
+        let sent = self.submit(Command::ChangeAddresses { account: account.clone(), confirm: yes, drop: no }, Pending::OwnAddress(account));
+        self.accounts.own.saving = sent.map(|_| (said, over));
+        self.accounts.own.failed = sent.is_none().then(|| not_saved(Fault::Closed));
+        self.accounts.revision += 1;
+    }
+
+    /// The step's answer is kept (or not): whether it was the step's.
+    fn step_answered(&mut self, account: &str, result: &Result<Answer, Fault>) -> bool {
+        if self.accounts.asking.as_ref().is_none_or(|a| a.account != account) {
+            return false;
+        }
+        let own = &mut self.accounts.own;
+        let Some((said, over)) = own.saving.take() else { return false };
+        self.accounts.revision += 1;
+        match result {
+            Err(f) => own.failed = Some(not_saved(*f)),
+            Ok(_) => {
+                own.suggested.retain(|s| !said.contains(&s.address));
+                if over {
+                    self.asked_addresses(true);
+                }
+            }
+        }
+        true
+    }
+
+    /// The step is over: answered or skipped (`answered`: it isn't asked again), or not in time.
+    fn asked_addresses(&mut self, answered: bool) {
+        let Some(asking) = self.accounts.asking.take() else { return };
+        if answered {
+            self.addresses_answered(&asking.account);
+        }
+        self.added_shows(&asking.account);
+    }
+
+    /// Accounts that were never asked about (added before this could ask, or their server didn't say in
+    /// time): their mail is looked at once it's here, again once all of it is, and again as the
+    /// account's addresses change: they can be answered on another computer or in another window too.
+    /// What it names is asked about in a note that stands until it's answered, one account at a time.
+    fn addresses_tick(&mut self) {
+        if let Some(asking) = &self.accounts.asking {
+            // Not in time, or taken off again on another computer.
+            let gone = self.mail.directory().ready && self.mail.directory().account(&asking.account).is_none();
+            if gone || (!asking.shown && asking.since.elapsed() > crate::accounts::ASK_GIVEN_UP) {
+                self.asked_addresses(false);
+            }
+            return;
+        }
+        if !self.mail.directory().ready || self.accounts.added.is_some() {
+            return;
+        }
+        let asked = &self.accounts.asked;
+        let revision = self.mail.directory().revision;
+        let mut look = Vec::new();
+        for a in self.mail.directory().accounts.iter().filter(|a| crate::compose::takes_addresses(a) && !asked.contains(&a.info.id)) {
+            let whole = matches!(a.backfill, inbox_api::BackfillState::Complete);
+            let ready = whole || (matches!(a.sync, inbox_api::SyncState::Idle) && a.last_synced_ms.is_some());
+            let own: Vec<String> = a.identities.iter().map(|i| i.address.to_lowercase()).collect();
+            let again = self.ask_looked.get(&a.info.id).is_none_or(|l| {
+                (whole && !l.whole) || l.own != own || (self.accounts.found.contains_key(&a.info.id) && l.revision != revision && l.at.elapsed() > Looked::AGAIN)
+            });
+            if ready && again {
+                look.push((a.info.id.clone(), Looked { whole, own, revision, at: Instant::now() }));
+            }
+        }
+        for (id, looked) in look {
+            self.ask_looked.insert(id.clone(), looked);
+            let _asked = self.submit(Command::SuggestedAddresses { account: id.clone() }, Pending::LateAddresses(id));
+        }
+        if let Some(on) = &self.accounts.note {
+            // Its account was removed.
+            if self.mail.directory().account(on).is_none() {
+                self.accounts.note = None;
+                self.accounts.revision += 1;
+            }
+            return;
+        }
+        // It comes into a quiet window: no other notice up, and a while after the last one's answer
+        // (no clock wakes it for that: the next thing to happen does).
+        if (self.accounts.found.is_empty() && !self.no_aliases_seen) || !matches!(self.mail.notice(), Notice::None) || self.coach_due || !self.addresses_note_fits() || self.note_answered.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        if std::mem::take(&mut self.no_aliases_seen) {
+            // One line that goes by itself: there is nothing to answer.
+            let now = self.mail.last_now();
+            let fx = self.mail.compose_late_notice(NoticeKind::Info, crate::words::OWN_ADDRESSES_ICLOUD_NONE.to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, now);
+            return self.run(fx, None);
+        }
+        let next = self.mail.directory().accounts.iter().map(|a| &a.info.id).find(|id| self.accounts.found.contains_key(*id)).cloned();
+        if next.is_some() {
+            self.accounts.note = next;
+            self.accounts.revision += 1;
+        }
+    }
+
+    /// Whether the note about addresses has somewhere to stand: over the list alone, never over a mail
+    /// being read or written, a sheet, another page, or beside another card at the foot.
+    pub(crate) fn addresses_note_fits(&self) -> bool {
+        let mail = &self.mail;
+        *mail.overlay() == Overlay::None
+            && !self.onboard.shown
+            && self.onboard.dock_may()
+            && self.coach.is_none()
+            && !crate::shell::list_covered(self)
+            && mail.finder().is_none()
+            && mail.browse_place().is_none()
+            && !mail.sender_overlay()
+            && !crate::parts::signin::toast_visible(mail)
+    }
+
+    fn late_addresses(&mut self, account: String, found: &[inbox_api::mail::SuggestedAddress]) {
+        if self.accounts.asked.contains(&account) {
+            return;
+        }
+        self.accounts.revision += 1;
+        let added = self.added_now.iter().position(|a| *a == account).map(|n| self.added_now.remove(n)).is_some();
+        self.no_aliases_seen |= added && found.is_empty() && self.mail.directory().account(&account).is_some_and(crate::compose::is_icloud);
+        if !found.is_empty() {
+            self.accounts.found.insert(account, found.len());
+        } else {
+            self.nothing_to_ask(&account);
+        }
+    }
+
+    /// Its mail names no address that isn't answered: here, or anywhere else.
+    fn nothing_to_ask(&mut self, account: &str) {
+        if self.ask_looked.get(account).is_some_and(|l| l.whole) {
+            return self.addresses_answered(account);
+        }
+        self.accounts.found.remove(account);
+        if self.accounts.note.as_deref() == Some(account) {
+            self.accounts.note = None;
+            self.accounts.revision += 1;
+        }
+    }
+
+    /// An account removed, or added anew: nothing said of it counts any more, after a restart neither.
+    fn forget_addresses(&mut self, account: &str) {
+        self.ask_looked.remove(account);
+        self.added_now.retain(|a| a != account);
+        self.accounts.found.remove(account);
+        if self.accounts.note.as_deref() == Some(account) {
+            self.accounts.note = None;
+            self.accounts.revision += 1;
+        }
+        if self.accounts.asked.iter().any(|a| a == account) {
+            self.accounts.asked.retain(|a| a != account);
+            self.save_panes();
+        }
+    }
+
+    /// An account isn't asked about again by itself.
+    fn addresses_answered(&mut self, account: &str) {
+        self.added_now.retain(|a| a != account);
+        self.accounts.found.remove(account);
+        if self.accounts.note.as_deref() == Some(account) {
+            self.accounts.note = None;
+            self.note_answered = Some(Instant::now());
+            self.accounts.revision += 1;
+        }
+        if !self.accounts.asked.iter().any(|a| a == account) {
+            self.accounts.asked.push(account.to_owned());
+            self.save_panes();
         }
     }
 
@@ -2711,6 +2989,17 @@ impl App {
     /// the provider's the address is (or no one's), and a new account's logo leaves its name.
     /// What changes here animates (its own frame, after the typing that caused it).
     fn magic_tick(&mut self, now: f64, tx: &mut Tx) {
+        if let Some(first) = self.ask_focus.take() {
+            tx.focus_when_shown(first, false);
+        }
+        // Nothing else may happen in an idle window until an account just added is waited for no longer.
+        if let Some(a) = self.accounts.asking.as_ref().filter(|a| !a.shown) {
+            tx.wake_after(crate::accounts::ASK_GIVEN_UP.saturating_sub(a.since.elapsed()) + Duration::from_millis(20));
+        } else if let Some(a) = self.accounts.added.as_ref().filter(|a| !a.shown) {
+            let waited = a.since.elapsed();
+            let until = if waited < crate::accounts::SENDS_WITHIN { crate::accounts::SENDS_WITHIN } else { crate::accounts::LISTED_WITHIN };
+            tx.wake_after(until.saturating_sub(waited) + Duration::from_millis(20));
+        }
         let due = self.accounts.form.lookup.as_ref().filter(|l| l.request.is_none()).map(|l| (l.address.clone(), l.due));
         if let Some((address, at)) = due {
             if now >= at {
@@ -3027,6 +3316,11 @@ impl App {
     fn overlay_moved(&mut self, before: &Overlay) {
         let form = |o: &Overlay| matches!(o, Overlay::AddAccount { .. });
         let now = self.mail.overlay().clone();
+        // Settings opened over the first run's question (the menu, a link): no answer to it, and the
+        // account's page there has the list now. The note asks later.
+        if now == Overlay::Settings && self.onboard.on_its_pages() && self.accounts.asking.is_some() {
+            self.asked_addresses(false);
+        }
         if now != Overlay::Settings && *before == Overlay::Settings {
             // What was picked there may be another model for OpenCode.
             self.ask_opencode();
@@ -3060,6 +3354,11 @@ impl App {
             self.accounts.revision += 1;
         } else if form(before) && !form(&now) {
             self.accounts.allowing = None;
+            // Closed on the step after adding: that's a Skip; before it came, it's asked later.
+            // Either way the new account shows, and the form is done with.
+            if let Some(asking) = &self.accounts.asking {
+                self.asked_addresses(asking.shown);
+            }
             self.cancel_sign_in();
             if let Some(engine) = self.engine.as_mut() { engine.sign_in_here(false); }
             // Closed: the first run's sheet doesn't open by itself again (saved after the sign-in
@@ -5223,11 +5522,26 @@ impl App {
         if matches!(p, Pending::Repair) {
             return;
         }
+        if let Pending::LookedForAddresses(account) = p {
+            return self.looked_for_addresses(account, if let Ok(Answer::SuggestedAddresses(list)) = result { list } else { Vec::new() });
+        }
+        if let Pending::LateAddresses(account) = p {
+            if let Ok(Answer::SuggestedAddresses(list)) = result {
+                self.late_addresses(account, &list);
+            }
+            return;
+        }
         if let Pending::SuggestedAddresses(account) = p {
             if let Ok(Answer::SuggestedAddresses(list)) = result
                 && self.accounts.own.account == account
             {
-                self.accounts.own.suggested = list;
+                // Asked about on its page now, or nothing is left to ask.
+                if list.is_empty() {
+                    self.nothing_to_ask(&account);
+                } else if self.accounts.detail.as_ref() == Some(&account) {
+                    self.addresses_answered(&account);
+                }
+                self.accounts.own.suggested = list.into_iter().map(|s| crate::accounts::Offered::found(s, false)).collect();
                 self.accounts.revision += 1;
             }
             return;
@@ -5527,6 +5841,8 @@ impl App {
                             let google = kind == crate::accounts::Kind::Google;
                             let name = (kind == crate::accounts::Kind::Imap && unnamed && !typed.is_empty()).then_some(typed);
                             self.accounts.added = Some(crate::accounts::Added { known: std::mem::take(&mut self.accounts.known_at_add), google, name, by_address: google && unnamed, since: Instant::now(), shown: false });
+                            // (Not one added from Settings over the setup, which has begun.)
+                            self.onboard.added_here = self.onboard.on_its_pages();
                             self.added_tick();
                         }
                     }
@@ -5545,7 +5861,9 @@ impl App {
                 if self.accounts.detail.as_ref() == Some(&account) {
                     self.ask_own_addresses(account.clone());
                 }
-                if let Err(f) = result {
+                if !self.step_answered(&account, &result)
+                    && let Err(f) = result
+                {
                     self.not_done(account, crate::words::OWN_ADDRESS_NOT_SAVED, f);
                 }
             }
@@ -5578,6 +5896,7 @@ impl App {
                     self.composer.outbox.relist_drafts();
                     self.not_done(account, "Couldn't remove the account.", f);
                 } else {
+                    self.forget_addresses(&account);
                     // A Microsoft account's registration goes with it.
                     if self.accounts.ms_accounts.iter().any(|(x, _)| *x == account) {
                         self.accounts.ms_accounts.retain(|(x, _)| *x != account);
@@ -5629,6 +5948,25 @@ impl App {
         let fx = self.mail.compose_own_notice(kind, ran.result, None, UndoRef::None, secs, self.mail.last_now());
         self.run(fx, tx);
     }
+}
+
+/// An account's mail was looked at for other addresses of the person's: how things stood then.
+struct Looked {
+    /// All of its mail was here.
+    whole: bool,
+    /// The addresses it had, and the list of accounts that said so.
+    own: Vec<String>,
+    revision: u64,
+    at: Instant,
+}
+impl Looked {
+    /// While it's asked about, what may have been answered elsewhere is looked at this often at most.
+    const AGAIN: Duration = Duration::from_secs(60);
+}
+
+/// The step after adding an account couldn't keep its answer.
+fn not_saved(f: Fault) -> String {
+    format!("{} {}", crate::words::OWN_ADDRESS_NOT_SAVED, crate::mail::dir::sentence(f))
 }
 
 impl Host for App {
@@ -6510,13 +6848,20 @@ impl Host for App {
             self.accounts.revision += 1;
         }
         match action {
-            Action::AnswerAddresses { account, yes, no } => {
-                // Gone from the suggestions at once; they are read again as the answer comes.
-                self.accounts.own.suggested.retain(|s| !yes.iter().map(|o| &o.address).chain(&no).any(|v| v.eq_ignore_ascii_case(&s.address)));
-                if !no.is_empty() {
-                    self.composer.signature_open = None;
+            Action::AnswerAddresses { account, yes, no } => self.answer_addresses(account, yes, no),
+            Action::SkipAddresses => self.asked_addresses(true),
+            Action::PutOffAddresses(account) => {
+                self.addresses_answered(&account);
+                // The keys were on it (never put there by itself): back to the list.
+                if tx.focused().is_some_and(crate::parts::own_addresses::note_holds) {
+                    tx.focus(crate::parts::list::KEY, false);
                 }
-                let _sent = self.submit(Command::ChangeAddresses { account: account.clone(), confirm: yes, drop: no }, Pending::OwnAddress(account));
+            }
+            Action::ShowAddresses(account) => {
+                self.addresses_answered(&account);
+                self.send(Event::OpenSettings, tx);
+                self.settings_section = crate::parts::settings::Section::Accounts;
+                return self.account(Action::OpenDetail(account), tx);
             }
             Action::PickAddress(address) => {
                 if let Some(on) = self.accounts.own.suggested.iter().find(|s| s.address == address).map(|s| self.accounts.own.ticked(s)) {
@@ -6532,10 +6877,23 @@ impl Host for App {
             Action::KeepAddress(account) => {
                 let typed = self.accounts.form.own_address.text.trim().to_owned();
                 self.accounts.own.problem = crate::compose::own_address_problem(self.mail.directory(), &account, &typed);
-                if self.accounts.own.problem.is_none() {
+                if self.accounts.own.problem.is_none() && self.accounts.asking.is_some() {
+                    // On the step after adding: one more of the list, added with the others.
+                    let own = &mut self.accounts.own;
+                    own.typing = false;
+                    let address = match own.suggested.iter().find(|s| s.address.eq_ignore_ascii_case(&typed)) {
+                        Some(s) => s.address.clone(),
+                        None => {
+                            own.suggested.push(crate::accounts::Offered { address: typed.clone(), name: String::new(), source: crate::accounts::Source::Typed });
+                            typed
+                        }
+                    };
+                    own.picked.insert(address, true);
+                    tx.focus_when_shown("own-addresses-add", true);
+                } else if self.accounts.own.problem.is_none() {
                     self.accounts.own.typing = false;
                     let confirm = vec![inbox_api::mail::OwnAddress { address: typed, name: None }];
-                    let _sent = self.submit(Command::ChangeAddresses { account: account.clone(), confirm, drop: vec![] }, Pending::OwnAddress(account));
+                    self.change_addresses(account, confirm, vec![]);
                     tx.focus_when_shown("own-address-add", true);
                 }
             }
@@ -8077,7 +8435,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // The first run's setup is up: its own keys, and none for the mail behind it.
-    if let Some(taken) = s.setup_key(ev, tx) {
+    if let Some(taken) = s.connected_key(ev, tx).or_else(|| s.setup_key(ev, tx)) {
         return taken;
     }
     // Left sidebar navigation (`⌘1`..`⌘9`, `⌘0` on macOS; `Ctrl+1`..`Ctrl+0` elsewhere) and
@@ -8111,7 +8469,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // F6 with nothing focused: the keys to the notice's button. (With something focused the window's
     // panes take F6 before this hears it: the list and the notice listen for themselves.)
-    if crate::parts::notice::reach(&s.mail, ev, tx) {
+    if crate::parts::notice::reach(&s.mail, ev, tx) || crate::parts::own_addresses::reach(&s.accounts, ev, tx) {
         return true;
     }
     #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
@@ -9064,6 +9422,10 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.writes_settle();
     // After a new account's sheet closed: the list, until it has the keys (or something else is
     // opened meanwhile).
+    // (Not while the first run has the window: its pages say what has the keys.)
+    if s.first_run_over_mail() {
+        s.focus_list_tries = 0;
+    }
     if s.focus_list_tries > 0 {
         let k = crate::parts::list::KEY;
         let has = tx.focused().is_some_and(|f| f == k || f.ends_with(&format!("/{k}")) || f.contains(&format!("{k}/")));
@@ -9163,6 +9525,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // its cursor row (its active descendant) on every move (appearance 49).
     if s.mail.ready()
         && *s.mail.overlay() == Overlay::None
+        // (Nor behind the first run's question or setup, as `FocusTarget::List`.)
+        && !s.first_run_over_mail()
         && s.mail.list_focused()
         && !s.mail.searching()
         && s.composer.draft.is_none()
@@ -9170,8 +9534,6 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         && !s.unified_chat.focused
         && tx.focused().is_none()
         && !s.from_button.giving()
-        // (Nor behind the setup, as `FocusTarget::List`.)
-        && s.onboard.setup.is_none()
     {
         // The attachment browser over the list takes it instead (parts/browse.rs).
         tx.focus(if s.mail.browse_place().is_some() { crate::parts::browse::GRID_KEY } else { list::KEY }, false);

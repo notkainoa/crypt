@@ -188,7 +188,7 @@ pub(super) fn parts(b: &BodyStructure<'_>, prefix: &str, out: &mut Vec<s::Part>)
     }
     Ok(())
 }
-fn actors(list: Option<AddressList<'_>>) -> Vec<s::Actor> {
+pub(crate) fn actors(list: Option<AddressList<'_>>) -> Vec<s::Actor> {
     list.into_iter()
         .flat_map(|l| l.mailboxes())
         .map(|m| s::Actor {

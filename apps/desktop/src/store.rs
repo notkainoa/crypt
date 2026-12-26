@@ -92,6 +92,9 @@ pub struct Frame {
     /// next launch, so nobody meets sorted mail without having been asked about AI.
     #[serde(default)]
     pub setting_up: Option<String>,
+    /// Accounts whose other addresses were asked about and answered: (profile, account id).
+    #[serde(default)]
+    pub addresses_asked: Vec<(String, String)>,
 }
 
 impl Default for Frame {
@@ -112,6 +115,7 @@ impl Default for Frame {
             sorted_again_read: 0,
             sorted_here_read: false,
             setting_up: None,
+            addresses_asked: Vec::new(),
         }
     }
 }

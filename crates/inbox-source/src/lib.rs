@@ -524,6 +524,25 @@ pub fn delivery_order(fields: &[(String, String)]) -> DeliveryHeaders {
     }
     DeliveryHeaders { addresses: out, delivered_to: of("Delivered-To").into_iter().take(100).map(str::to_owned).collect() }
 }
+/// Who one message is from and to, as its server gives those lines alone: enough to see which
+/// addresses are the person's, long before their mail is here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddressHead {
+    /// In Sent (else in the inbox or the archive).
+    pub sent: bool,
+    pub from: String,
+    pub name: String,
+    /// To and Cc, and what the server says it delivered to: bare addresses, lowercased.
+    pub to: Vec<String>,
+    pub delivered_to: Vec<String>,
+    /// Through a mailing list.
+    pub list: bool,
+}
+/// A name as it can be kept and shown: on one line, and no longer than names are.
+pub fn tidy_name(name: &str) -> String {
+    let line: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
+}
 /// Round 12: the reasons a message is recorded as one that could not be read (its answer, its
 /// fields or its size), kept as an entry so the app shows it, and read again on a schedule.
 pub const UNREADABLE: [&str; 2] = ["unreadableMessage", "messageTooLarge"];

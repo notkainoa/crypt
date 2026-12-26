@@ -516,8 +516,10 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
         // Round 12: the address new mail starts from, chosen in Inbox (--clear: Gmail's own).
         ["default-from", a, v] => println!("{:?}", cl.ask(e::Command::SetDefaultFrom { account: a.to_string(), address: (*v != "--clear").then(|| v.to_string()) })?),
         // An IMAP account's other addresses: those its mail suggests, one confirmed, one taken off.
-        ["addresses", a] => {
-            if let e::Answer::SuggestedAddresses(v) = cl.ask(e::Command::SuggestedAddresses { account: a.to_string() })? {
+        ["addresses", a, rest @ ..] if rest.is_empty() || rest == ["--ask-server"] => {
+            let account = a.to_string();
+            let ask = if rest.is_empty() { e::Command::SuggestedAddresses { account } } else { e::Command::LookForAddresses { account, within_ms: 15_000 } };
+            if let e::Answer::SuggestedAddresses(v) = cl.ask(ask)? {
                 for s in v {
                     println!("suggested address={} name={:?} sent={} received={}", s.address, s.name, s.sent, s.received);
                 }
