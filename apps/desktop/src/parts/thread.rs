@@ -1369,8 +1369,14 @@ fn not_here<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: R
         );
     }
     let trouble = mail.account_trouble(&key.account);
+    // The provider turns the sign-in down for something else than the password: that, and the same
+    // password is tried again once it's put right.
+    let state = mail.directory().account(&key.account).and_then(|a| a.trouble.as_ref());
+    let fine = trouble == Some(crate::mail::Trouble::SignIn) && crate::words::password_is_fine(state);
+    let why = state.and_then(|t| t.reason).and_then(crate::words::sign_in_problem);
     let said = match fault {
         // What's really in the way, as the account stands.
+        _ if fine && let Some(why) = why => why.to_owned(),
         _ if trouble == Some(crate::mail::Trouble::SignIn) => "Sign in to this account again to download this message.".to_owned(),
         // The Mac is online but the account's server doesn't answer: never "offline".
         // Said once for the conversation, on its first message not here (110): the rest show
@@ -1391,11 +1397,11 @@ fn not_here<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: R
     };
     // Signed out, trying again can't work: signing in can.
     if trouble == Some(crate::mail::Trouble::SignIn) {
-        let google = mail.directory().account(&key.account).filter(|a| a.info.kind == "google").map(|a| a.info.name.clone());
+        let (account, words) = (key.account.clone(), if fine { "Try again" } else { "Sign in again" });
         let sign_in = row()
             .key("sign-in-again")
             .role("button")
-            .label("Sign in again")
+            .label(words)
             .h(28.0)
             .px(8.0)
             .center_y()
@@ -1404,10 +1410,10 @@ fn not_here<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: R
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text("Sign in again").font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| match &google {
-                Some(name) => s.account(crate::accounts::Action::SignInAgain(name.clone()), tx),
-                None => s.send(Event::OpenSettings, tx),
+            .child(text(words).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                let account = account.clone();
+                s.account(if fine { crate::accounts::Action::Sync(account) } else { crate::accounts::Action::SignInAgain(account) }, tx)
             });
         let preview = m.header.preview.trim();
         let said = if preview.is_empty() || start_is_whole(m, preview) { said } else { format!("Only its start is here. {said}") };

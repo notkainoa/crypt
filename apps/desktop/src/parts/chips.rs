@@ -1724,7 +1724,7 @@ mod tests {
         mail.chips_answer(7, "msg-1", vec!["Works for me!".into()]);
         // Its answer is on its way, whatever still holds it: what's left is about the mail itself.
         for state in [crate::mail::SendingState::Holding, crate::mail::SendingState::Waiting, crate::mail::SendingState::Scheduled] {
-            mail.set_sending(vec![crate::mail::Sending { id: 1, thread: Some(key.clone()), to: "Ana".into(), subject: "Re: Saturday?".into(), state, waiting: None, at_ms: None }]);
+            mail.set_sending(vec![crate::mail::Sending { id: 1, thread: Some(key.clone()), to: "Ana".into(), subject: "Re: Saturday?".into(), state, waiting: None, sign_in: None, at_ms: None }]);
             assert_eq!(labels(&mail), ["Open doc"], "{state:?}: the bar's own Reply is there");
         }
         // Undone, they're back.

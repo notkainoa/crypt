@@ -2811,6 +2811,8 @@ pub struct Sending {
     /// Waiting, an account's message: why and when it's tried again (`words::waiting`), and
     /// Try now offered.
     pub waiting: Option<String>,
+    /// The account that has to be signed in again before it goes: that, in place of Try now.
+    pub sign_in: Option<String>,
     /// Scheduled: when it goes (the Scheduled place's rows and their order).
     pub at_ms: Option<i64>,
 }
@@ -5172,6 +5174,20 @@ impl Mail {
     pub fn show_offline(&mut self, synced_ms: i64) {
         self.dir.show_offline(synced_ms);
         self.revs.dir += 1;
+    }
+    /// A headless scene's (`Dir::show_sent`).
+    pub fn show_sent(&mut self) -> Option<String> {
+        self.revs.dir += 1;
+        self.dir.show_sent()
+    }
+    /// A headless scene's: the open conversation's text isn't here.
+    pub fn show_not_here(&mut self) {
+        if let Some(page) = self.reader.page.as_mut() {
+            for m in &mut page.messages {
+                m.content = ContentState::NotLoaded;
+            }
+        }
+        self.revs.reader += 1;
     }
     /// A headless scene's (`Dir::show_trouble`).
     pub fn show_trouble(&mut self, t: inbox_api::Trouble) {

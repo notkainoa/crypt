@@ -52,7 +52,7 @@ pub enum FailureKind {
 pub const SIGN_IN_REASONS: [&str; 5] = ["appPasswordRequired", "passwordsBlocked", "imapOff", "webSignInRequired", "accountLocked"];
 /// Those put right on the provider's own site: the kept password is as good as before, so it is
 /// tried again rather than asked for.
-pub const PASSWORD_IS_FINE: [&str; 3] = ["imapOff", "webSignInRequired", "accountLocked"];
+pub const PASSWORD_IS_FINE: [&str; 4] = ["imapOff", "webSignInRequired", "accountLocked", "passwordsBlocked"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderFailure {
     pub kind: FailureKind,

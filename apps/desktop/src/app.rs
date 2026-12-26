@@ -84,6 +84,8 @@ mod refused;
 #[cfg(test)]
 mod did_you_mean;
 #[cfg(test)]
+mod signin_says;
+#[cfg(test)]
 mod own_addresses;
 #[cfg(test)]
 mod settings_pages;
@@ -2849,11 +2851,18 @@ impl App {
         self.accounts.revision += 1;
     }
 
+    /// The account the form signs in again.
+    fn reauth_account(&self) -> Option<&inbox_api::Account> {
+        self.mail.directory().account(self.accounts.form.reauth_id.as_ref()?)
+    }
+
     /// An IMAP account's new password: the engine signs in with it, and keeps it if that worked.
     fn set_password(&mut self) {
         let f = &mut self.accounts.form;
-        let Some(name) = f.reauth.clone().filter(|_| !f.busy()) else { return };
-        let Some(found) = self.mail.directory().accounts.iter().find(|a| a.info.name == name || a.info.id == name) else { return };
+        if f.busy() {
+            return;
+        }
+        let Some(found) = self.reauth_account() else { return };
         let account = found.info.id.clone();
         // Gmail's or Workspace's (an app password, shown in groups of four): its sixteen letters.
         let google = found.server.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("imap.gmail.com"));
@@ -3411,6 +3420,7 @@ impl App {
                 self.accounts.form = crate::accounts::Form::default();
             }
             self.accounts.form.reauth = None;
+            self.accounts.form.reauth_id = None;
             self.accounts.form.reauth_address = None;
             self.accounts.form.modify = None;
             self.accounts.form.forget_password();
@@ -5139,7 +5149,7 @@ impl App {
                 let waiting = match state {
                     crate::mail::SendingState::MaybeSent => Some(crate::compose::may_have_gone(&o.draft).to_owned()),
                     crate::mail::SendingState::Waiting if let Some(a) = &o.away => Some(crate::words::waiting_from(&a.mac)),
-                    crate::mail::SendingState::Waiting if o.draft.engine => Some(o.why.as_ref().map_or_else(|| "Waiting to send".to_owned(), |(r, n)| crate::words::waiting(r, *n, self.mail.clock()))),
+                    crate::mail::SendingState::Waiting if o.draft.engine => Some(o.waits_for(&self.mail)),
                     crate::mail::SendingState::Holding if let crate::compose::SendState::Relayed { mac } = &o.state => Some(crate::words::sending_from(mac)),
                     // A large message going up: how far.
                     crate::mail::SendingState::Holding if o.progress.is_some() => Some(crate::parts::compose::sending_words(o.progress)),
@@ -5151,11 +5161,12 @@ impl App {
                     },
                     _ => None,
                 };
+                let sign_in = o.sign_in(&self.mail);
                 let at_ms = match o.state {
                     crate::compose::SendState::Scheduled { at_ms } => Some(at_ms),
                     _ => None,
                 };
-                Some(crate::mail::Sending { id: o.id, thread: o.draft.thread_key(), to, subject: o.draft.fields.subject.clone(), state, waiting, at_ms })
+                Some(crate::mail::Sending { id: o.id, thread: o.draft.thread_key(), to, subject: o.draft.fields.subject.clone(), state, waiting, sign_in, at_ms })
             })
             .collect();
         self.mail.set_sending(sending);
@@ -5378,8 +5389,7 @@ impl App {
         crate::web::hold_tab();
         // Signing an account in again with another of the person's clients: the engine moves it
         // (a new consent on Google's page; the account keeps its mail).
-        if let Some(name) = self.accounts.form.reauth.clone()
-            && let Some(account) = self.mail.directory().accounts.iter().find(|a| a.info.name == name || a.info.id == name)
+        if let Some(account) = self.reauth_account()
             && let Some(chosen) = self.accounts.form.client.clone().filter(|c| *c != crate::clients::LEGACY)
             && self.accounts.clients.client_of(account).is_none_or(|own| own.id != chosen)
         {
@@ -5411,7 +5421,7 @@ impl App {
             self.accounts.known_at_add = self.mail.directory().accounts.iter().map(|a| a.info.id.clone()).collect();
             self.accounts.typed_at_add = address.clone();
             self.accounts.ms_adding = Some((address.clone(), app.client_id.clone()));
-            let mut input = crate::microsoft::input(self.accounts.form.reauth.as_deref().unwrap_or(&address), &app, self.profile.fixture);
+            let mut input = crate::microsoft::input(self.accounts.form.reauth_id.as_deref().unwrap_or(&address), &app, self.profile.fixture);
             input.paste = paste;
             match self.submit(Command::Add(AccountInput::Microsoft(input)), Pending::Add) {
                 Some(id) => {
@@ -5499,8 +5509,7 @@ impl App {
         if let Some(c) = &self.accounts.form.client {
             return Some(c.clone());
         }
-        let name = self.accounts.form.reauth.as_ref()?;
-        let a = self.mail.directory().accounts.iter().find(|a| a.info.name == *name || a.info.id == *name)?;
+        let a = self.reauth_account()?;
         if a.google_built_in { return Some(crate::clients::BUILT_IN.to_owned()); }
         self.accounts.clients.client_of(a).map(|c| c.id.clone())
     }
@@ -5749,7 +5758,13 @@ impl App {
             let (d, fits) = match result {
                 Ok(Answer::DiscoveredAccount { discovery, google_clients }) => (discovery, Some(google_clients.into_iter().map(|f| f.client.id).collect::<Vec<_>>())),
                 Ok(Answer::Discovered(d)) => (d, None),
-                // No answer at all: as the engine says offline, from the domain alone.
+                // There was no network to ask.
+                Err(Fault::Offline) => {
+                    self.accounts.form.status = Status::Failed(Fault::Offline);
+                    self.accounts.revision += 1;
+                    return;
+                }
+                // No answer at all: from the domain alone.
                 _ => (inbox_api::Discovery {
                     address: address.clone(),
                     provider: inbox_api::ProviderKind::Unknown,
@@ -6823,10 +6838,10 @@ impl Host for App {
         use crate::servers::Act;
         match &act {
             Act::SignIn(account) => {
-                let name = self.account_name(account);
+                let account = account.clone();
                 if self.accounts.form.busy() { return; }
                 if let Some(engine) = self.engine.as_mut() { engine.sign_in_here(true); }
-                return self.account(Action::SignInAgain(name), tx);
+                return self.account(Action::SignInAgain(account), tx);
             }
             #[cfg(not(target_arch = "wasm32"))]
             Act::NotNow(account) => {
@@ -7071,11 +7086,12 @@ impl Host for App {
                 if self.accounts.form.busy() {
                     return;
                 }
-                if let Some(a) = self.mail.directory().accounts.iter().find(|a| (a.info.name == account || a.info.id == account) && a.info.kind == "microsoft") {
+                let found = self.mail.directory().called(&account).cloned();
+                if let Some(a) = found.as_ref().filter(|a| a.info.kind == "microsoft") {
                     let address = a.info.address.clone().unwrap_or_else(|| a.info.name.clone());
                     let registration = a.microsoft_registration.clone();
                     self.accounts.form = crate::accounts::Form {
-                        kind: crate::accounts::Kind::Microsoft, reauth: Some(a.info.name.clone()),
+                        kind: crate::accounts::Kind::Microsoft, reauth: Some(a.info.name.clone()), reauth_id: Some(a.info.id.clone()),
                         reauth_address: Some(address.clone()), ..Default::default()
                     };
                     self.accounts.form.address.replace_text(address);
@@ -7089,21 +7105,22 @@ impl Host for App {
                     }
                     return;
                 }
-                let found = self.mail.directory().accounts.iter().find(|a| a.info.name == account || a.info.id == account).map(|a| a.info.clone());
+                // Its name is what the title says; what is done goes by its id, for another may have
+                // that name.
+                let (name, id) = found.as_ref().map_or((account.clone(), None), |a| (a.info.name.clone(), Some(a.info.id.clone())));
+                let reauth_address = found.as_ref().and_then(|a| a.info.address.clone());
                 // An account with a password: the password, nothing of Google's.
-                if found.as_ref().is_some_and(|i| i.kind != "google") {
-                    let reauth_address = found.and_then(|i| i.address);
+                if let Some(a) = found.as_ref().filter(|a| a.info.kind != "google") {
                     // Its server, for what is said when that is the trouble.
-                    let server = self.mail.directory().accounts.iter().find(|a| a.info.name == account || a.info.id == account).and_then(|a| a.server.clone()).unwrap_or_default();
-                    self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Imap, reauth: Some(account), reauth_address, server: TextEdit::new(server), step: crate::accounts::Step::Password, ..Default::default() };
+                    let server = TextEdit::new(a.server.clone().unwrap_or_default());
+                    self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Imap, reauth: Some(name), reauth_id: id, reauth_address, server, step: crate::accounts::Step::Password, ..Default::default() };
                     self.send(Event::AddAccount, tx);
                     return;
                 }
                 // Its own client, named on the step (and listed by "Choose another client").
                 self.load_clients();
-                let own = self.mail.directory().accounts.iter().find(|a| a.info.name == account || a.info.id == account).and_then(|a| self.accounts.clients.client_of(a)).map(|c| c.id.clone());
-                let reauth_address = found.and_then(|i| i.address);
-                self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Google, reauth: Some(account), reauth_address, client: own, ..Default::default() };
+                let own = found.as_ref().and_then(|a| self.accounts.clients.client_of(a)).map(|c| c.id.clone());
+                self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Google, reauth: Some(name), reauth_id: id, reauth_address, client: own, ..Default::default() };
                 self.send(Event::AddAccount, tx);
                 self.sign_in();
             }
@@ -7196,17 +7213,19 @@ impl Host for App {
                 self.accounts.revision += 1;
                 return;
             }
-            Action::ChooseClientFor(name) => {
+            Action::ChooseClientFor(account) => {
                 // Signing it in again, the client list open on the step and nothing started: the
                 // person picks, then signs in.
                 if self.accounts.form.busy() {
                     return;
                 }
                 self.load_clients();
-                let own = self.mail.directory().accounts.iter().find(|a| a.info.name == name || a.info.id == name).and_then(|a| self.accounts.clients.client_of(a)).map(|c| c.id.clone());
+                let found = self.mail.directory().called(&account).cloned();
+                let own = found.as_ref().and_then(|a| self.accounts.clients.client_of(a)).map(|c| c.id.clone());
                 let first_other = self.accounts.clients.list.iter().find(|c| Some(&c.id) != own.as_ref()).map(|c| c.id.clone());
-                let reauth_address = self.mail.directory().accounts.iter().find(|a| a.info.name == name || a.info.id == name).and_then(|a| a.info.address.clone());
-                self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Google, reauth: Some(name), reauth_address, client: own, ways_open: true, ..Default::default() };
+                let (name, id) = found.as_ref().map_or((account, None), |a| (a.info.name.clone(), Some(a.info.id.clone())));
+                let reauth_address = found.and_then(|a| a.info.address);
+                self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Google, reauth: Some(name), reauth_id: id, reauth_address, client: own, ways_open: true, ..Default::default() };
                 self.send(Event::AddAccount, tx);
                 // The keys on the first other client: Space picks it, Return signs in with it.
                 let key = first_other.map_or("way-client".to_owned(), |id| format!("use-client-{id}"));
@@ -8501,6 +8520,21 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The first run's setup is up: its own keys, and none for the mail behind it.
     if let Some(taken) = s.connected_key(ev, tx).or_else(|| s.setup_key(ev, tx)) {
         return taken;
+    }
+    // The first run has no mail for a letter to act on. Typed before the address field has the keys
+    // (the page is still coming in, and what is under it may still have them), it is the address's.
+    if s.onboard.shown && s.onboard.setup.is_none() && matches!(s.mail.overlay(), crate::mail::Overlay::None | crate::mail::Overlay::AddAccount { .. }) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && let rune::Key::Text(t) = &ev.key {
+        if s.onboard.stage == crate::onboard::Stage::Welcome && tx.focused().is_none_or(|k| !focus_has_prefix(k, "onboard-")) && !s.accounts.form.busy() {
+            // (No address has a space in it.)
+            if t.trim().is_empty() {
+                return true;
+            }
+            let typed = format!("{}{t}", s.accounts.form.address.text);
+            s.accounts.form.address.replace_text(typed);
+            s.onboard_edited(crate::onboard::kit::Field::Address, tx);
+            crate::onboard::focus_page(&s.onboard, &s.accounts.form, &s.accounts, tx);
+        }
+        return true;
     }
     // Left sidebar navigation (`⌘1`..`⌘9`, `⌘0` on macOS; `Ctrl+1`..`Ctrl+0` elsewhere) and
     // account switching (`⌥⌘1`..`⌥⌘9`, or `Ctrl+Alt+1`..`9` elsewhere).

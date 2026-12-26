@@ -674,6 +674,10 @@ fn token_keys<S: Host>(f: Field, n: usize) -> impl Fn(&mut S, &KeyEvent, &mut Tx
 }
 
 fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, hint: Option<&str>, event: Event) -> El {
+    button_that::<S>(k, key, label, strong, hint, move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
+}
+
+fn button_that<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, hint: Option<&str>, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let i = theme::ink(k.dark);
     let mut b = row()
         .key(key.to_owned())
@@ -694,9 +698,7 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, hint: Option<&
     if let Some(h) = hint.filter(|_| !theme::frame::touch()) {
         b = b.child(keycap::chip(k, h));
     }
-    k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| {
-        s.send(event.clone(), tx)
-    })
+    k.interactive(b).on_press_tx(press)
 }
 
 /// Where a press of Send stands.
@@ -2857,7 +2859,7 @@ pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: Reade
             let people = |list: &[String]| list.iter().map(|t| inbox_api::mail::Person { name: crate::compose::display_name(t).unwrap_or_default(), address: Some(address_of(t).to_owned()) }).collect::<Vec<_>>();
             let (state, problem) = match &o.state {
                 SendState::Held { .. } => (hold_words(mail, o, crate::compose::now_ms()).unwrap_or_else(|| sending_words(o.progress)), false),
-                SendState::Waiting => (o.why.as_ref().map_or_else(|| "Waiting to send".to_owned(), |(r, n)| crate::words::waiting(r, *n, mail.clock())), o.why.as_ref().is_some_and(|(r, _)| crate::words::waiting_acts(r))),
+                SendState::Waiting => (o.waits_for(mail), o.why.as_ref().is_some_and(|(r, _)| crate::words::waiting_acts(r))),
                 SendState::Sent => (mail.clock().time(o.at_ms), false),
                 SendState::Unclear => ("Not sure it was sent.".to_owned(), true),
                 SendState::NotFound => ("Not sure it was sent: it isn't in Sent.".to_owned(), true),
@@ -2887,7 +2889,9 @@ pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: Reade
             if o.state == SendState::Waiting {
                 // Try now when the engine is waiting for something that may be back (4W5: offline,
                 // a server's backoff); the demo's goes by itself.
-                let try_now = o.draft.engine.then(|| button::<S>(k, "try-waiting", "Try now", false, None, Event::TrySend(o.id)));
+                let sign_in = o.sign_in(mail);
+                let try_now = (o.draft.engine && sign_in.is_none()).then(|| button::<S>(k, "try-waiting", "Try now", false, None, Event::TrySend(o.id)));
+                let try_now = sign_in.map(|a| button_that::<S>(k, "sign-in-waiting", "Sign in again", false, None, move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(a.clone()), tx))).or(try_now);
                 under.push(row().gap(4.0).ml(-10.0).children(try_now).child(button::<S>(k, "edit-waiting", "Edit", false, None, Event::UndoSend(o.id))));
             }
             // The engine's "not sure" first looks in Sent; Send again only once it isn't there

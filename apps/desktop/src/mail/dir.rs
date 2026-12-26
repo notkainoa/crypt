@@ -354,6 +354,8 @@ pub struct Dir {
     /// `show_addresses`'s.
     scene_addresses: Vec<String>,
     scene_no_from: Option<String>,
+    /// `show_sent`'s.
+    scene_sent: bool,
     /// `show_one`'s.
     scene_one: bool,
     scene_own: bool,
@@ -437,6 +439,12 @@ impl Dir {
         self.scene_refused = true;
         self.troubled();
     }
+    /// A headless scene's: the first account has a Sent folder (the demo's accounts have none). Its id.
+    pub fn show_sent(&mut self) -> Option<String> {
+        self.scene_sent = true;
+        self.troubled();
+        self.boxes.iter().find(|b| b.role == "sent").map(|b| b.id.clone())
+    }
     /// A headless scene's: the first account is an iCloud one, with these addresses, and its server
     /// refused the last message from `refused`.
     pub fn show_addresses(&mut self, all: Vec<String>, refused: Option<&str>) {
@@ -487,6 +495,14 @@ impl Dir {
             if let Some(b) = self.boxes.iter_mut().find(|b| b.account == id && !b.hidden && Role::of(&b.role) == Role::Other && b.name != inbox_api::SNOOZE_LABEL) {
                 b.refused = true;
             }
+        }
+        if self.scene_sent
+            && let Some(id) = self.accounts.first().map(|a| a.info.id.clone())
+            && let Some(b) = self.boxes.iter_mut().find(|b| b.account == id && matches!(Role::of(&b.role), Role::Archive | Role::All | Role::Sent))
+        {
+            b.role = "sent".into();
+            b.name = "Sent".into();
+            b.leaf = "Sent".into();
         }
         let Some(t) = self.scene_trouble else { return };
         // (The rest are the person's too, and well: the one that stopped is named.)
@@ -541,7 +557,7 @@ impl Dir {
             || (&self.inbox, &self.starred, &self.provider_inbox, &self.provider_starred) != (inbox, starred, provider_inbox, provider_starred)
             || (&self.disk_full, &self.damaged, &self.download_anyway, &self.leaves_replies, &self.network, &self.repairing) != (disk_full, damaged, download_anyway, leaves_replies, network, repairing)
             || self.failed_sign_in != *failed_sign_in;
-        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_addresses: std::mem::take(&mut self.scene_addresses), scene_no_from: self.scene_no_from.take(), scene_offline: self.scene_offline, scene_one: self.scene_one, scene_own: self.scene_own, repair };
+        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_addresses: std::mem::take(&mut self.scene_addresses), scene_no_from: self.scene_no_from.take(), scene_offline: self.scene_offline, scene_one: self.scene_one, scene_sent: self.scene_sent, scene_own: self.scene_own, repair };
         self.progress.retain(|(a, _)| self.accounts.iter().any(|x| x.info.id == *a));
         crate::parts::mark::set_marks(&self.accounts);
         let now = inbox_core::time::since_epoch().as_millis() as i64;
@@ -589,6 +605,12 @@ impl Dir {
 
     pub fn account(&self, id: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.info.id == id)
+    }
+
+    /// By its id, or by its name where no other has that.
+    pub fn called(&self, which: &str) -> Option<&Account> {
+        let mut named = self.accounts.iter().filter(|a| a.info.name == which);
+        self.account(which).or_else(|| named.next().filter(|_| named.next().is_none()))
     }
 
     pub fn rights(&self, account: &str) -> Rights {

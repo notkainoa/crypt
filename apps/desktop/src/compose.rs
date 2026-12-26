@@ -658,6 +658,18 @@ pub struct Away {
 }
 
 impl Outgoing {
+    /// Past its hold and not gone: why, in words.
+    pub fn waits_for(&self, mail: &crate::mail::Mail) -> String {
+        let trouble = mail.directory().account(&self.draft.account).and_then(|a| a.trouble.as_ref());
+        self.why.as_ref().map_or_else(|| "Waiting to send".to_owned(), |(r, n)| crate::words::waiting_with(trouble, r, *n, mail.clock()))
+    }
+    /// The account to sign in again before this goes: trying it now can't help. None where the
+    /// provider turns the sign-in down for something else than the password.
+    pub fn sign_in(&self, mail: &crate::mail::Mail) -> Option<String> {
+        let account = &self.draft.account;
+        let fine = crate::words::password_is_fine(mail.directory().account(account).and_then(|a| a.trouble.as_ref()));
+        (self.state == SendState::Waiting && self.away.is_none() && !fine && self.why.as_ref().is_some_and(|(r, _)| r == "signIn")).then(|| account.clone())
+    }
     /// The engine's id, on whichever Mac has it.
     pub fn engine_id(&self) -> Option<i64> {
         self.engine.or(self.away.as_ref().and_then(|a| a.engine))

@@ -235,7 +235,7 @@ pub fn waiting(reason: &str, next_try_ms: Option<i64>, clock: &LocalClock) -> St
     let template = match (reason, at.is_some()) {
         ("checking", _) => "Checking whether it went",
         ("offline", _) => "Waiting to send · offline",
-        ("signIn", _) => "Couldn't send · sign in to this account again in Settings › Accounts",
+        ("signIn", _) => "Couldn't send · sign in to this account again",
         ("storage", _) => concat!("Couldn't send · there's no space left on ", mac!(), " to keep it"),
         ("certificate", _) => "Couldn't send · the server's certificate isn't trusted",
         ("serverRefusing", false) => "Waiting to send · the server refused it",
@@ -250,6 +250,16 @@ pub fn waiting(reason: &str, next_try_ms: Option<i64>, clock: &LocalClock) -> St
         (_, true) => "Waiting to send · trying again {time}",
     };
     fill(template, &[("time", at.as_deref().unwrap_or(""))])
+}
+
+/// The same for an account whose sign-in is turned down for something else than the password: what,
+/// for signing in again wouldn't help.
+pub fn waiting_with(t: Option<&Trouble>, reason: &str, next_try_ms: Option<i64>, clock: &LocalClock) -> String {
+    if reason == "signIn" && password_is_fine(t) && let Some(what) = t.and_then(|t| t.reason).and_then(sign_in_state) {
+        let what = if what.starts_with("IMAP") { what.to_owned() } else { what[..1].to_lowercase() + &what[1..] };
+        return format!("Couldn't send · {what}");
+    }
+    waiting(reason, next_try_ms, clock)
 }
 
 /// "in 20 s" within 90 s of `clock`'s now, else "at 9:52 PM": when a waiting message or
@@ -1436,9 +1446,10 @@ pub const APP_PASSWORD: &str = "Use an app password, not your usual password.";
 pub const APP_PASSWORD_TWO_STEP: &str = "With two-step sign-in on, use an app password, not your usual password.";
 /// Gmail and Google Workspace by an app password: why, in one sentence.
 pub const APP_PASSWORD_GMAIL: &str = "Google doesn't let mail apps use your Google password, so Aplos Mail uses an app password you make for it.";
-/// Under Google's link: what to name it there, and what to bring back (16 letters, shown in four
+/// Under Google's link: what to name it there, and what to bring back (Google calls it a
+/// 16-character code, as the first run's page does; it is shown in four
 /// groups; the spaces are left out as it's used).
-pub const GOOGLE_NAME_IT: &str = "Name it Aplos Mail, then paste the 16-character code here.";
+pub const GOOGLE_NAME_IT: &str = "Name it Aplos Mail, then paste the 16‑character code here.";
 /// Google's line once its page has been opened from here (it may have been closed since).
 pub const GOOGLE_OPENED: &str = "Make one at Google, then paste it here.";
 /// The app password field's hint for VoiceOver: where the link to make one is.
@@ -1487,7 +1498,15 @@ pub const PASSWORD_REFUSED: &str = "That password wasn't accepted.";
 pub const PASSWORD_REFUSED_APP: &str = "That password wasn't accepted: it takes an app password, not your usual one.";
 /// Why a mail server couldn't be used, where the engine worked it out (its worker/diagnose.rs),
 /// and what to look at. None for any other reason.
-pub fn server_problem(reason: &str, host: &str) -> Option<String> {
+pub fn server_problem(reason: &str, host: &str, known: Option<&str>) -> Option<String> {
+    // A provider's own server, whose name and port are known: nothing of them to check. Several share
+    // one (Yahoo and Cox): the one the form knows (its id), or the server's name.
+    let runs = |p: &&inbox_api::providers::Provider| [p.imap, p.smtp].into_iter().flatten().any(|s| matches!(s.host, inbox_api::providers::Host::Fixed(h) if h.eq_ignore_ascii_case(host)));
+    let mut own = inbox_api::providers::PROVIDERS.iter().filter(runs);
+    let own = known.and_then(inbox_api::providers::by_id).filter(runs).or_else(|| own.next().filter(|_| own.next().is_none()));
+    if let Some(p) = own.filter(|_| reason == "noAnswer") {
+        return Some(fill("{name} didn't answer. Check your connection, or try again in a few minutes.", &[("name", p.name)]));
+    }
     let template = match reason {
         "serverNotFound" => "Couldn't find {host}. Check the server's name, and that you're online.",
         "portClosed" => "{host} doesn't take mail on this port. Check the port and security.",
@@ -1520,7 +1539,7 @@ pub fn password_is_fine(t: Option<&Trouble>) -> bool {
     t.and_then(|t| t.reason).is_some_and(|r| inbox_api::PASSWORD_IS_FINE.contains(&r))
 }
 /// The same as an account's state, in a few words.
-fn sign_in_state(reason: &str) -> Option<&'static str> {
+pub(crate) fn sign_in_state(reason: &str) -> Option<&'static str> {
     Some(match reason {
         "appPasswordRequired" => "Needs an app password",
         "webSignInRequired" => "Sign in on your provider's website first",
@@ -1584,6 +1603,7 @@ pub fn ms_problem(reason: &str) -> Option<(&'static str, &'static [MsNext])> {
         "msRedirectNotRegistered" => ("This registration needs http://localhost as a mobile and desktop redirect.", &[Entra]),
         "msNotPublicClient" => ("This registration needs “Allow public client flows” turned on.", &[Entra]),
         "msDeclined" => ("Aplos Mail wasn't allowed on Microsoft's page.", &[]),
+        "msOtherAccount" => ("That was another Microsoft account. Try again and choose this account on Microsoft's page.", &[]),
         "msImapRefused" => ("Your administrator has to turn on other mail apps for this mailbox.", &[]),
         "msNoBuiltInClient" => ("Aplos Mail can't sign in to Microsoft by itself yet.", &[]),
         "msClientInvalid" => ("Microsoft doesn't know this application ID.", &[Entra]),
