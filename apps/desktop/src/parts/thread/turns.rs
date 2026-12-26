@@ -221,7 +221,7 @@ pub(super) fn hue_of(key: &str) -> f32 {
     (h % 360) as f32
 }
 
-/// A person's face: their picture (mail/faces.rs: Contacts, a brand's logo, BIMI, Gravatar when
+/// A person's face: their picture (mail/faces.rs: Contacts, a brand's logo, Gravatar when
 /// it's on), else their initials on their own colour (theme::face).
 pub(super) fn face(k: &Kit, mail: &Mail, account: &str, address: &str, initials: &str, hue: f32) -> El {
     use crate::mail::faces::Face;

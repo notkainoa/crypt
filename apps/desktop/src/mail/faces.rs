@@ -4,11 +4,13 @@
 //!   this Mac once Settings › Pictures › From Contacts is on and macOS allowed it; macOS is
 //!   asked then, never at launch);
 //! - a brand's own logo for the brand's own domains (the logos the app already draws);
-//! - the domain's BIMI logo (DNS `default._bimi.<domain>`, its SVG), once per domain, never
-//!   for a mailbox provider's domain (its people aren't the provider);
 //! - Gravatar, only when Settings turns it on (off by default: asking tells Gravatar whose
 //!   mail is read);
 //! - else nothing, and the turn draws the person's initials on their colour.
+//!
+//! A sender's own domain is never asked for its logo from here (BIMI): the domain's owner would
+//! learn from the question that, when and from where the mail was looked at, and with one subdomain
+//! per recipient also by whom. If those logos come back, the service gets them, as mail arrives.
 //!
 //! Lookups that leave the app run on a thread of their own, wake the window when they find a picture,
 //! and happen once per address or domain a run. They run only in a window on the person's own
@@ -27,7 +29,7 @@ pub use inbox_mac::ContactsAccess;
 
 /// What stands for a person.
 pub enum Face {
-    /// A picture (Contacts, BIMI, Gravatar, the demo's), decoded, and its size in pixels.
+    /// A picture (Contacts, Gravatar, the demo's), decoded, and its size in pixels.
     Picture(rune::Pixels, [f32; 2]),
     /// A brand's own logo, as the app draws it.
     Brand(Provider),
@@ -37,8 +39,8 @@ pub enum Face {
 
 /// The demo's address book: an invented picture for one of its people.
 const DEMO_PICTURES: [(&str, &[u8]); 1] = [("mira@castellbakehouse.example", include_bytes!("../../assets/demo/mira.jpg"))];
-/// The demo's BIMI logos: an invented one for one of its companies.
-const DEMO_BIMI: [(&str, &str); 1] = [(
+/// The demo's logos: an invented one for one of its companies.
+const DEMO_LOGOS: [(&str, &str); 1] = [(
     "wrenandfox.example",
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#24483a"/><path d="M14 22 L22 44 L28 30 L32 40 L36 30 L42 44 L50 22" fill="none" stroke="#f1e6cc" stroke-width="4.5" stroke-linejoin="round" stroke-linecap="round"/><circle cx="32" cy="17" r="3.2" fill="#e08a45"/></svg>"##,
 )];
@@ -51,7 +53,6 @@ enum Slot {
 
 enum Job {
     Contacts(String),
-    Bimi(String),
     Gravatar(String),
 }
 
@@ -121,14 +122,6 @@ fn brand(domain: &str) -> Option<Provider> {
     }
 }
 
-/// A domain worth asking for its BIMI logo: not a mailbox provider's (its people aren't the
-/// provider) and not a name that can't be on the internet.
-fn bimi_domain(domain: &str) -> bool {
-    const PEOPLE: [&str; 24] = ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "icloud.com", "me.com", "mac.com", "yahoo.com", "ymail.com", "aol.com", "proton.me", "protonmail.com", "pm.me", "gmx.com", "gmx.de", "gmx.net", "web.de", "hey.com", "fastmail.com", "zoho.com", "yandex.ru", "mail.ru"];
-    let tld = domain.rsplit('.').next().unwrap_or_default();
-    domain.contains('.') && !PEOPLE.contains(&domain) && !matches!(tld, "example" | "invalid" | "test" | "localhost" | "local")
-}
-
 fn images<T>(f: impl FnOnce(&rune::ImageCache) -> T) -> Option<T> {
     IMAGES.with_borrow(|c| c.as_ref().map(f))
 }
@@ -176,7 +169,6 @@ fn ask(job: Job) -> Slot {
             while let Ok(job) = rx.recv() {
                 let (key, got) = match job {
                     Job::Contacts(a) => (format!("c:{a}"), inbox_mac::contact_picture(&a).map(|b| (b, false))),
-                    Job::Bimi(d) => (format!("b:{d}"), net::bimi(&d).map(|b| (b, true))),
                     Job::Gravatar(a) => (format!("g:{a}"), net::gravatar(&a).map(|b| (b, false))),
                 };
                 landed(key, got);
@@ -213,15 +205,13 @@ pub fn face(mail: &Mail, account: &str, address: &str) -> Face {
     if let Some(p) = brand(&domain) {
         return Face::Brand(p);
     }
-    // BIMI (the demo's own logos in the demo).
-    let bimi = if demo {
-        DEMO_BIMI.iter().find(|(d, _)| *d == domain).and_then(|(_, svg)| slot(&format!("db:{domain}"), || images(|c| c.svg(svg.as_bytes().to_vec(), 40.0, 2.0)).map_or(Slot::Nothing, Slot::Found)))
-    } else if live() && bimi_domain(&domain) {
-        slot(&format!("b:{domain}"), || ask(Job::Bimi(domain.clone())))
+    // The demo's own logos.
+    let logo = if demo {
+        DEMO_LOGOS.iter().find(|(d, _)| *d == domain).and_then(|(_, svg)| slot(&format!("db:{domain}"), || images(|c| c.svg(svg.as_bytes().to_vec(), 40.0, 2.0)).map_or(Slot::Nothing, Slot::Found)))
     } else {
         None
     };
-    if let Some((px, size)) = bimi {
+    if let Some((px, size)) = logo {
         return Face::Picture(px, size);
     }
     if !demo && settings.gravatar && live()
@@ -232,24 +222,10 @@ pub fn face(mail: &Mail, account: &str, address: &str) -> Face {
     Face::Initials
 }
 
-/// The lookups that leave the app: BIMI's DNS record and logo, Gravatar's picture, over https only
+/// The lookup that leaves the app: Gravatar's picture, over https only
 /// (the remote images' client: public addresses, no redirects off https).
 #[cfg(not(target_arch = "wasm32"))]
 mod net {
-    use std::time::Duration;
-
-    /// The BIMI logo for `domain`: its `default._bimi` record's `l=` (https), an SVG of 32 KB at most.
-    pub fn bimi(domain: &str) -> Option<Vec<u8>> {
-        let record = txt(&format!("default._bimi.{domain}"))?.into_iter().find(|t| t.trim_start().to_ascii_lowercase().starts_with("v=bimi1"))?;
-        let url = record.split(';').map(str::trim).find_map(|p| p.strip_prefix("l=").or_else(|| p.strip_prefix("L=")))?.trim().to_owned();
-        if !url.starts_with("https://") {
-            return None;
-        }
-        let svg = get(&url, 32 * 1024)?;
-        let head = String::from_utf8_lossy(&svg[..svg.len().min(512)]).to_ascii_lowercase();
-        head.contains("<svg").then_some(svg)
-    }
-
     /// Gravatar's picture for `address` (SHA-256 of the address, lowercased), or none (404).
     pub fn gravatar(address: &str) -> Option<Vec<u8>> {
         let hash = ring::digest::digest(&ring::digest::SHA256, address.trim().to_lowercase().as_bytes());
@@ -275,74 +251,10 @@ mod net {
             (!bytes.is_empty()).then_some(bytes)
         })
     }
-
-    /// A TXT record's strings, joined per record: one question over UDP to the system's resolver.
-    fn txt(name: &str) -> Option<Vec<String>> {
-        let conf = std::fs::read_to_string("/etc/resolv.conf").ok()?;
-        let server: std::net::IpAddr = conf.lines().filter_map(|l| l.trim().strip_prefix("nameserver")).find_map(|v| v.trim().parse().ok())?;
-        let id: u16 = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0xFFFF) as u16;
-        let mut q = vec![(id >> 8) as u8, id as u8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-        for label in name.trim_end_matches('.').split('.') {
-            if label.is_empty() || label.len() > 63 {
-                return None;
-            }
-            q.push(label.len() as u8);
-            q.extend_from_slice(label.as_bytes());
-        }
-        q.extend_from_slice(&[0, 0, 16, 0, 1]);
-        let sock = std::net::UdpSocket::bind(if server.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).ok()?;
-        sock.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
-        sock.connect((server, 53)).ok()?;
-        sock.send(&q).ok()?;
-        let mut buf = vec![0u8; 4096];
-        let n = sock.recv(&mut buf).ok()?;
-        let buf = &buf[..n];
-        if buf.len() < 12 || buf[0..2] != q[0..2] || buf[3] & 0x0F != 0 {
-            return None;
-        }
-        let skip = |mut at: usize| -> Option<usize> {
-            loop {
-                let len = *buf.get(at)? as usize;
-                if len == 0 {
-                    return Some(at + 1);
-                }
-                if len & 0xC0 == 0xC0 {
-                    return Some(at + 2);
-                }
-                at += 1 + len;
-            }
-        };
-        let (qd, an) = (u16::from_be_bytes([buf[4], buf[5]]) as usize, u16::from_be_bytes([buf[6], buf[7]]) as usize);
-        let mut at = 12;
-        for _ in 0..qd {
-            at = skip(at)? + 4;
-        }
-        let mut out = Vec::new();
-        for _ in 0..an.min(32) {
-            let h = skip(at)?;
-            let head = buf.get(h..h + 10)?;
-            let (ty, len) = (u16::from_be_bytes([head[0], head[1]]), u16::from_be_bytes([head[8], head[9]]) as usize);
-            let data = buf.get(h + 10..h + 10 + len)?;
-            if ty == 16 {
-                let (mut s, mut i) = (String::new(), 0);
-                while i < data.len() {
-                    let l = data[i] as usize;
-                    s.push_str(&String::from_utf8_lossy(data.get(i + 1..i + 1 + l)?));
-                    i += 1 + l;
-                }
-                out.push(s);
-            }
-            at = h + 10 + len;
-        }
-        Some(out)
-    }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod net {
-    pub fn bimi(_domain: &str) -> Option<Vec<u8>> {
-        None
-    }
     pub fn gravatar(_address: &str) -> Option<Vec<u8>> {
         None
     }
