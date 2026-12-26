@@ -422,7 +422,7 @@ impl Store {
         )?)
     }
     pub fn outgoing_list(&self, a: &str) -> Result<Vec<Outgoing>> {
-        Ok(self.db.prepare(&format!("SELECT {OUT_COLUMNS} FROM submission WHERE a=?1 AND (state IN ('held','submitting','uncertain','unconfirmed') OR id IN (SELECT id FROM submission WHERE a=?1 ORDER BY id DESC LIMIT 128)) ORDER BY id DESC"))?.query_map([a],out_row)?.collect::<rusqlite::Result<_>>()?)
+        Ok(self.db.prepare(&format!("SELECT {OUT_COLUMNS} FROM submission WHERE a=?1 AND (state NOT IN ('accepted','canceled','rejected') OR state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0 OR id IN (SELECT id FROM submission WHERE a=?1 ORDER BY id DESC LIMIT 128)) ORDER BY id DESC"))?.query_map([a],out_row)?.collect::<rusqlite::Result<_>>()?)
     }
     pub fn undo_send(&mut self, id: i64, _now: i64) -> Result<Draft> {
         let tx = self.db.transaction()?;
@@ -1847,6 +1847,42 @@ mod tests {
         assert_eq!(batches, [12, 12, 12, 12, 12, 12, 12, 12, 5]);
         assert_eq!(seen.len(), 101);
         assert_eq!(store.repair_pending(a)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_stays_in_outgoing_list_past_128_sends() -> Result<()> {
+        let (_dir, mut store) = store("scheduled-limit")?;
+        store.init_later()?;
+        store.enable_projection(0)?;
+        let a = "me@x.test";
+        account(&store.db, a)?;
+        let make = |store: &mut Store, n: usize| -> Result<i64> {
+            let mut d = inbox_mail::make_draft(a, &[a.into()], inbox_mail::Mode::New, None)
+                .expect("draft");
+            d.fields.to = vec!["alice@x.test".into()];
+            d.fields.subject = format!("Msg {n}");
+            d.fields.body = format!("Body {n}");
+            d.from = Some(a.into());
+            store.save_new_draft(&d)?;
+            let f = inbox_mail::freeze_at(&d, "Me", a, 1000 + n as i64, 0, &[]).expect("freeze");
+            store.hold(&d, f, "Me", a, 1000 + n as i64, None, 10_000)
+        };
+
+        let scheduled = make(&mut store, 0)?;
+        store.schedule_submission(scheduled, 9_000_000)?;
+        let maybe = make(&mut store, 1)?;
+        store.refuse_maybe_sent(maybe, None)?;
+
+        for i in 2..135 {
+            let id = make(&mut store, i)?;
+            store.send_state(id, "accepted")?;
+        }
+
+        let listed: Vec<i64> = store.outgoing_list(a)?.into_iter().map(|o| o.id).collect();
+        assert!(listed.contains(&scheduled), "scheduled send must remain in outgoing_list past 128 newer sends");
+        assert!(listed.contains(&maybe), "unresolved MaybeSentElsewhere must remain in outgoing_list past 128 newer sends");
+        assert_eq!(store.scheduled_due(9_000_000)?, vec![scheduled]);
         Ok(())
     }
 }
