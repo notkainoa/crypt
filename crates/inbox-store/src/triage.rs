@@ -827,6 +827,33 @@ impl Store {
         Ok(out)
     }
 
+    /// Extracted hero facts (`detail_json.summary.hero`) for a batch of conversation keys.
+    /// Excludes rows flagged for prompt injection.
+    pub fn triage_hero_facts(&self, keys: &[(String, String)]) -> Result<Vec<(inbox_api::Key, HeroFact)>> {
+        if keys.is_empty() || !self.has_table("thread_triage")? {
+            return Ok(vec![]);
+        }
+        let json = serde_json::to_string(keys).map_err(|_| Error::Invalid("conversation keys"))?;
+        let mut st = self.db.prepare_cached(
+            "SELECT t.a, t.conversation, json_extract(t.detail_json, '$.summary.hero')
+             FROM json_each(?1) k
+             CROSS JOIN thread_triage t ON (t.a, t.conversation) = (k.value->>0, k.value->>1)
+             WHERE t.prompt_injection = 0
+               AND t.detail_json IS NOT NULL
+               AND instr(t.detail_json, '\"hero\"') > 0",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map([&json], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+        })? {
+            let (a, conv, hero_json) = row?;
+            if let Some(hero) = hero_json.and_then(|h| serde_json::from_str::<HeroFact>(&h).ok()) {
+                out.push((inbox_api::Key::new(a, conv), hero));
+            }
+        }
+        Ok(out)
+    }
+
     /// Where the projection lists a conversation now (Home section or bucket), if anywhere.
     fn placement(&self, a: &str, c: &str) -> Result<Option<Placement>> {
         let mut st = self.db.prepare_cached(&format!(
@@ -3536,5 +3563,32 @@ mod tests {
     #[ignore = "100,000 messages, for the numbers: run with --ignored --nocapture"]
     fn a_large_settled_mailbox_is_searched_and_counted_from_the_floor_on() {
         floor_steps("floor-large", 100_000);
+    }
+
+    #[test]
+    fn triage_hero_facts_batches_and_skips_prompt_injection() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("aplos-hero-facts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = Store::create(&dir, None, true)?;
+        st.db.execute(
+            "INSERT INTO accounts(id,name,kind,identity_name,endpoint,hue,filing,archivable) VALUES('a','A','imap','Me','me@home.test',0.0,'folders',1)",
+            [],
+        )?;
+        assert!(st.triage_hero_facts(&[])?.is_empty());
+        let ok_detail = r#"{"v":1,"summary":{"hero":{"kind":"total","total_kind":"invoice","amount":"$42.00"}}}"#;
+        let bad_detail = r#"{"v":1,"summary":{"hero":{"kind":"total","total_kind":"invoice","amount":"$99.00"}}}"#;
+        for (cid, inj, detail) in [("c1", 0i64, ok_detail), ("c2", 1, bad_detail), ("c3", 0, r#"{"v":1}"#)] {
+            st.db.execute(
+                "INSERT INTO thread_triage(a,conversation,rev,content_hash,job,bucket,treatment,state,decided_by,prompt_injection,detail_json,updated_ms)
+                 VALUES('a',?1,1,'h','other','home','stay','settled','rules',?2,?3,1000)",
+                params![cid, inj, detail],
+            )?;
+        }
+        let got = st.triage_hero_facts(&[("a".into(), "c1".into()), ("a".into(), "c2".into()), ("a".into(), "c3".into()), ("a".into(), "missing".into())])?;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, inbox_api::Key::new("a", "c1"));
+        assert!(matches!(got[0].1, HeroFact::Total { ref amount, .. } if amount == "$42.00"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

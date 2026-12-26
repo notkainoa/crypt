@@ -1598,6 +1598,32 @@ fn pass3_catchup_scope_rules_draft_tone_recent_search_and_waiting_overdue() {
     assert!(!moved.waiting_overdue);
     let moved_json = serde_json::to_string(&moved).unwrap();
     assert!(!moved_json.contains("waiting_overdue"));
+
+    // Command::TriageHeroFacts and Answer::TriageHeroFacts match the wire contract expected by
+    // mobile clients: {"TriageHeroFacts":{"thread_keys":[...]}} and [[key, hero], ...].
+    let key = Key::new("work", "aplos-stratus-invoice");
+    let cmd = Command::TriageHeroFacts { thread_keys: vec![key.clone()] };
+    assert!(cmd.is_read());
+    assert!(cmd.is_ui_read());
+    assert!(cmd.portable());
+    assert!(!cmd.local_only());
+    assert!(!cmd.server_scoped());
+    assert!(!cmd.agent_forbidden());
+    let cmd_json = serde_json::to_string(&cmd).unwrap();
+    assert!(cmd_json.contains(r#""TriageHeroFacts""#));
+    assert!(cmd_json.contains(r#""thread_keys""#));
+    let hero = HeroFact::Total {
+        kind: HeroTotalKind::Invoice,
+        amount: "$3,420.00".into(),
+        due: None,
+        reference: Some("INV-2026-0941".into()),
+        link: None,
+    };
+    let ans = Answer::TriageHeroFacts(vec![(key, hero)]);
+    let ans_val: serde_json::Value = serde_json::to_value(&ans).unwrap();
+    let pairs = ans_val.get("TriageHeroFacts").and_then(|v| v.as_array()).expect("TriageHeroFacts array");
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].as_array().map(|a| a.len()), Some(2));
 }
 
 /// What is said before sorting by itself is turned on names all that goes, and who gets it.

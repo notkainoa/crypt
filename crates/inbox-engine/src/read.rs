@@ -67,6 +67,9 @@ pub(super) struct Meta {
     pub fresh_notify: tokio::sync::Notify,
     /// Shared with Engine to route FollowUps and NewMail directly to the WAL reader when safe.
     pub read_flags: Arc<ReadFlags>,
+    /// Shared search people/intent cache warmed on the background lane so interactive searches on
+    /// `inbox-queries-ui` don't scan the mailbox cold or hold a duplicate copy in memory.
+    pub people: std::sync::Mutex<inbox_store::intent::Cache>,
 }
 fn path_from(code: u8) -> NetworkPath {
     match code {
@@ -217,11 +220,6 @@ pub(super) fn run(
 ) {
     let mut context = None;
     let mut snaps = list::Snapshots::default();
-    // Search's index of the people in the mail (intent.rs): kept here between searches, caught
-    // up before each, and built or rebuilt whole when the reader has had nothing to do for a
-    // moment, so the first search after a launch doesn't wait for it. Once a moment, not all
-    // through it: with nothing asked since, the reader sleeps until something is.
-    let mut people = inbox_store::intent::Cache::default();
     let mut rested = false;
     let mut urgent: std::collections::VecDeque<(u64, Command)> = std::collections::VecDeque::new();
     let mut normal: std::collections::VecDeque<(u64, Command)> = std::collections::VecDeque::new();
@@ -268,7 +266,18 @@ pub(super) fn run(
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let guard = meta.store.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(st) = guard.as_ref().filter(|_| !meta.store_repairing.load(std::sync::atomic::Ordering::Relaxed)) {
-                        crate::log::ok_or_note("search people index failed", st.snapshot(|st, _| people.rebuild_if_old(st, LocalClock::now().now_ms)));
+                        let now = LocalClock::now().now_ms;
+                        let full = meta.people.lock().unwrap_or_else(|p| p.into_inner()).needs_full_rebuild(now);
+                        if full {
+                            // Build outside the lock so UI searches don't block on a 30-min rebuild.
+                            let mut fresh = inbox_store::intent::Cache::default();
+                            if crate::log::ok_or_note("search people index failed", st.snapshot(|st, _| fresh.rebuild_if_old(st, now))).is_some() {
+                                *meta.people.lock().unwrap_or_else(|p| p.into_inner()) = fresh;
+                            }
+                        } else {
+                            let mut people = meta.people.lock().unwrap_or_else(|p| p.into_inner());
+                            crate::log::ok_or_note("search people index failed", st.snapshot(|st, _| people.rebuild_if_old(st, now)));
+                        }
                         rested = true;
                     }
                     continue;
@@ -355,6 +364,13 @@ pub(super) fn run(
                         Answer::FoundAmong(st.found_among(&p, &keys, clock.now_ms)?)
                     }
                     Command::Summaries { scope, keys } => Answer::Summaries(list::summaries(st, &scope, &keys)?),
+                    Command::TriageHeroFacts { thread_keys } => {
+                        if thread_keys.len() > 512 {
+                            return Err(Fault::Invalid);
+                        }
+                        let pairs: Vec<(String, String)> = thread_keys.into_iter().map(|k| (k.account, k.id)).collect();
+                        Answer::TriageHeroFacts(st.triage_hero_facts(&pairs)?)
+                    }
                     Command::MonthCounts { scope } => {
                         let clock = LocalClock::now();
                         Answer::MonthCounts(st.month_counts(st.list_scope(&scope, clock.now_ms)?, i64::from(clock.offset_s) * 1000)?)
@@ -460,13 +476,18 @@ pub(super) fn run(
                         } else { vec![] };
                         Answer::MessageHits { messages, total, rows, indexing: st.search_backlog()? }
                     }
-                    Command::Search(q) => Answer::Search(list::search(st, &mut people, &q, LocalClock::now())?),
+                    Command::Search(q) => {
+                        let mut people = meta.people.lock().unwrap_or_else(|p| p.into_inner());
+                        Answer::Search(list::search(st, &mut people, &q, LocalClock::now())?)
+                    }
                     Command::SearchMail { text, scope, limit, after } => {
+                        let mut people = meta.people.lock().unwrap_or_else(|p| p.into_inner());
                         Answer::SearchPage(list::search_page(st, &mut snaps, &mut people, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
                     }
                     Command::Know(k) => Answer::Know(crate::knowing::read(st, k)?),
                     // Aplos: the unified sidebar's live search (mail search plus the triage index).
                     Command::AiUnifiedSearch { query, limit } => {
+                        let mut people = meta.people.lock().unwrap_or_else(|p| p.into_inner());
                         Answer::SearchPage(list::unified_search(st, &mut snaps, &mut people, &query, limit, LocalClock::now(), rev)?)
                     }
                     Command::TriageListRules => {

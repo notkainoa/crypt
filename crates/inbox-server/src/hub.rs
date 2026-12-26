@@ -13,7 +13,7 @@ use inbox_api::{
 use inbox_engine::mesh::MeshHandle;
 use inbox_engine::{Asker, Engine, Event, RequestKey};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -587,6 +587,10 @@ struct HubThread {
     /// Aplos: bounded buffer for `Event::AiChat` frames that arrive before the corresponding
     /// `Answer::AiChatStarted` reply registers `chat_runs`, flushed in order upon registration.
     pending_chat_events: BTreeMap<String, (Instant, Vec<inbox_api::AiChatEvent>)>,
+    /// Accounts currently in a remote-visible trouble state (`Retry` or `SignInNeeded`), so the
+    /// next `Idle` notice is forwarded to remote clients to clear their trouble banner while
+    /// routine zero-delta sync chatter (`Syncing { .. }` / `Idle`) is suppressed.
+    remote_troubled: BTreeSet<String>,
 }
 
 struct Client {
@@ -656,6 +660,7 @@ fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, acc
         tap,
         chat_runs: BTreeMap::new(),
         pending_chat_events: BTreeMap::new(),
+        remote_troubled: BTreeSet::new(),
     };
     while let Ok(control) = controls.recv() {
         match control {
@@ -757,7 +762,15 @@ impl HubThread {
                 Event::Notice(notice @ inbox_api::Notice::Triage { .. }) => self.broadcast_ai(ServerMessage::Notice { notice }),
                 Event::TriageProgress(progress) => self.broadcast_ai(ServerMessage::TriageProgress { progress }),
                 Event::AiChat { run_id, event } => self.chat_event(run_id, event),
-                Event::Notice(notice) => self.broadcast(ServerMessage::Notice { notice }),
+                Event::Notice(inbox_api::Notice::Account { account, state, delta }) => {
+                    let skip_remote = suppress_remote_account_notice(&mut self.remote_troubled, &account, &state, &delta);
+                    let notice = inbox_api::Notice::Account { account, state, delta };
+                    if skip_remote {
+                        self.broadcast_local(ServerMessage::Notice { notice });
+                    } else {
+                        self.broadcast(ServerMessage::Notice { notice });
+                    }
+                }
                 Event::RefreshRequired { missed } => self.broadcast(ServerMessage::RefreshRequired { missed }),
                 Event::Authorization(mut authorization) => {
                     let engine = authorization.request;
@@ -1253,6 +1266,18 @@ impl HubThread {
         }
     }
 
+    /// Routine zero-delta sync chatter goes to local windows only; remote clients (phones) would
+    /// otherwise re-fetch Today and every open list on every periodic check with nothing new.
+    fn broadcast_local(&self, message: ServerMessage) {
+        if !self.clients.values().any(|state| state.asking.local()) {
+            return;
+        }
+        let Some(text) = json(&message) else { return };
+        for state in self.clients.values().filter(|state| state.asking.local()) {
+            state.out.broadcast(&text);
+        }
+    }
+
     /// Aplos: to the connections that asked (Command::AiSubscribe) alone.
     fn broadcast_ai(&self, message: ServerMessage) {
         if !self.clients.values().any(|state| state.ai_events) {
@@ -1586,4 +1611,70 @@ fn leave(state: &Mutex<OutboxState>) -> bool {
 /// The frame that tells a client to read again what is shown.
 fn refresh(missed: u64) -> Option<Arc<str>> {
     json(&ServerMessage::RefreshRequired { missed })
+}
+
+/// True when an `Account` notice is routine zero-delta sync chatter (`Syncing { .. }` or `Idle`
+/// without recovering from trouble), so remote clients (phones) don't re-fetch Today and every
+/// open list on every periodic check when nothing changed. Always forwards trouble (`Retry`,
+/// `SignInNeeded`), `Removed`, non-zero mail/flag/label deltas, and the recovery `Idle`.
+fn suppress_remote_account_notice(
+    troubled: &mut BTreeSet<String>,
+    account: &str,
+    state: &inbox_api::SyncState,
+    delta: &inbox_api::Delta,
+) -> bool {
+    let has_changes = delta.added != 0 || delta.removed != 0 || delta.flags != 0 || delta.labels != 0;
+    match state {
+        inbox_api::SyncState::Retry { .. } | inbox_api::SyncState::SignInNeeded => {
+            troubled.insert(account.to_owned());
+            false
+        }
+        inbox_api::SyncState::Removed => {
+            troubled.remove(account);
+            false
+        }
+        inbox_api::SyncState::Syncing { .. } => !has_changes,
+        inbox_api::SyncState::Idle => {
+            let recovered = troubled.remove(account);
+            !has_changes && !recovered
+        }
+    }
+}
+
+#[cfg(test)]
+mod account_notice_tests {
+    use super::suppress_remote_account_notice;
+    use inbox_api::{Delta, Fault, SyncState};
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    #[test]
+    fn suppresses_only_routine_zero_delta_quiet_rounds() {
+        let zero = Delta::default();
+        let mut troubled = BTreeSet::new();
+
+        // Multi-folder quiet round (Syncing pages 0..6, then Idle): all suppressed on remote.
+        for pages in 0..=6 {
+            assert!(suppress_remote_account_notice(&mut troubled, "a", &SyncState::Syncing { pages }, &zero));
+        }
+        assert!(suppress_remote_account_notice(&mut troubled, "a", &SyncState::Idle, &zero));
+
+        // Non-empty mail/flag/label deltas always forward.
+        let added = Delta { added: 1, ..Delta::default() };
+        assert!(!suppress_remote_account_notice(&mut troubled, "a", &SyncState::Syncing { pages: 1 }, &added));
+        assert!(!suppress_remote_account_notice(&mut troubled, "a", &SyncState::Idle, &added));
+
+        // Trouble, removal, and recovery back to Idle always forward.
+        let retry = SyncState::Retry { cause: Fault::Offline, delay: Duration::from_secs(30) };
+        assert!(!suppress_remote_account_notice(&mut troubled, "a", &retry, &zero));
+        // Mid-recovery quiet Syncing still suppressed; Idle clears troubled and forwards once.
+        assert!(suppress_remote_account_notice(&mut troubled, "a", &SyncState::Syncing { pages: 1 }, &zero));
+        assert!(!suppress_remote_account_notice(&mut troubled, "a", &SyncState::Idle, &zero));
+        // Subsequent quiet Idle is suppressed again.
+        assert!(suppress_remote_account_notice(&mut troubled, "a", &SyncState::Idle, &zero));
+
+        assert!(!suppress_remote_account_notice(&mut troubled, "a", &SyncState::SignInNeeded, &zero));
+        assert!(!suppress_remote_account_notice(&mut troubled, "a", &SyncState::Idle, &zero));
+        assert!(!suppress_remote_account_notice(&mut troubled, "a", &SyncState::Removed, &zero));
+    }
 }

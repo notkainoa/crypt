@@ -207,9 +207,13 @@ impl Store {
         self.enrich_cold_outreach(&mut rows)?;
         Ok((rows, last))
     }
+    /// The newest arrival seq recorded so far, or 0 when none exist.
+    pub fn latest_arrival_seq(&self) -> Result<i64> {
+        Ok(self.db.prepare_cached("SELECT coalesce(max(seq),0) FROM arrival")?.query_row([], |r| r.get(0))?)
+    }
     /// The arrivals up to `seq` are looked at.
     pub fn rules_seen(&self, seq: i64) -> Result<()> {
-        self.db.execute("UPDATE autopilot_seen SET seq=max(seq,?1)", [seq])?;
+        self.db.prepare_cached("UPDATE autopilot_seen SET seq=?1 WHERE seq<?1")?.execute([seq])?;
         Ok(())
     }
     /// The conversations in an inbox now (one account's, or every account's), newest first, at
@@ -717,6 +721,27 @@ mod tests {
         // The newest message is the person's, so the facts are of the one before it.
         assert_eq!(mails[0].facts.from_name, "Ann");
         assert!(mails[0].date_ms > mails[1].date_ms);
+        Ok(())
+    }
+
+    #[test]
+    fn rules_seen_skips_noop_write_when_seq_unchanged() -> Result<()> {
+        let p = Profile::new("rules-seen-noop");
+        let store = p.store()?;
+        assert_eq!(store.latest_arrival_seq()?, 0);
+        // Initial seq is 0: marking 0 seen must not write a row.
+        store.rules_seen(0)?;
+        assert_eq!(store.db.changes(), 0);
+        // Advancing seq updates once.
+        store.rules_seen(7)?;
+        assert_eq!(store.db.changes(), 1);
+        // Repeating the same or an older seq must not write again.
+        store.rules_seen(7)?;
+        assert_eq!(store.db.changes(), 0);
+        store.rules_seen(3)?;
+        assert_eq!(store.db.changes(), 0);
+        let cur: i64 = store.db.query_row("SELECT seq FROM autopilot_seen", [], |r| r.get(0))?;
+        assert_eq!(cur, 7);
         Ok(())
     }
 }
