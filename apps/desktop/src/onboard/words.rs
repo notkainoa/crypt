@@ -26,8 +26,8 @@ pub const OUTLOOK_SEEN: &str = "Microsoft will ask you to sign in and allow Aplo
 /// crate::words::MS_NOT_READY_SHORT and MS_WORK_SHORT, shortened to the line's room.
 pub const OUTLOOK_NOT_YET: &str = "This beta can't sign in to Outlook or Hotmail yet.";
 /// This build adds personal Microsoft accounts only (tenant "consumers": source-gmail microsoft.rs's
-/// built-in registration); work and school accounts are Ryan's "coming later" (2026-12-03).
-pub const WORK_SEEN: &str = "Work and school accounts are coming later.";
+/// built-in registration); work and school accounts need their organization's registration.
+pub const WORK_SEEN: &str = crate::words::MS_WORK_SHORT;
 pub const USE_ANOTHER: &str = "Use another address";
 /// Back to the address, from the line at a step's top.
 pub const CHANGE: &str = "Change";
@@ -98,7 +98,7 @@ pub const MAKE_TITLE: &str = "Make the app password";
 pub const MAKE_LINK: &str = "Open Google's app-password page";
 pub const MAKE_REST: [&str; 2] = ["Sign in if Google asks, name it Aplos Mail, then choose Create.", "Copy the 16‑character code and paste it below."];
 /// One line, as the hint it takes the place of (nothing moves).
-pub const REFUSED_LINE: &str = "Gmail didn't accept that code. Make a new one and paste it.";
+pub const REFUSED_LINE: &str = "Google didn't accept that code. Make a new one and paste it.";
 /// The Connect button, as it tries the code with Gmail's servers and once they took it.
 pub const CONNECTING: &str = "Connecting…";
 pub const CONNECTED: &str = "Connected";
@@ -171,17 +171,17 @@ pub const TRY_AGAIN: &str = "Try again";
 
 // Work and school (Microsoft 365): not yet. A Microsoft address that isn't a personal one
 // (crate::microsoft::personal) is a work or school account: Microsoft 365 by its domain's MX
-// (*.mail.protection.outlook.com, source-gmail discover.rs). This build signs in personal
-// accounts only (tenant "consumers"); Ryan, 2026-12-03: "Work and school accounts are coming
-// later".
+// (*.mail.protection.outlook.com, source-gmail discover.rs). The first run signs in personal
+// accounts only (tenant "consumers"); Settings › Accounts has the way for the others, an app
+// registration of the organization's own (crate::words::MS_WORK).
 
-pub const WORK_LATER_TITLE: &str = "Work and school accounts are coming later";
+pub const WORK_LATER_TITLE: &str = "Work accounts need your IT team";
 /// Why no password would do either ("Basic authentication is now disabled in all tenants",
 /// Microsoft Learn), so nobody goes looking for one.
-pub const WORK_LATER: &str = "Microsoft 365 lets mail apps in only through Microsoft's own sign-in, not with a password or an app password. Aplos Mail can't use that sign-in for work and school accounts yet.";
+pub const WORK_LATER: &str = "Microsoft 365 lets mail apps in only through Microsoft's own sign-in, not with a password or an app password. For that, Aplos Mail needs an app registration from your organization's IT team. Once you have one, add this account in Settings › Accounts.";
 /// `ready`: this build signs personal Microsoft addresses in.
 pub fn work_later_other(ready: bool) -> &'static str {
-    if ready { "You can add another address, like a personal Gmail or Outlook.com one." } else { "You can add another address, like a personal Gmail, iCloud or Fastmail one." }
+    if ready { "Until then, start with another address, like a personal Gmail or Outlook.com one." } else { "Until then, start with another address, like a personal Gmail, iCloud or Fastmail one." }
 }
 
 // A browser that can't hand the sign-in back (the form's Paste): crate::words::PASTE_LINE.

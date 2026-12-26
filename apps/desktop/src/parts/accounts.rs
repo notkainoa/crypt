@@ -267,7 +267,7 @@ impl AccountIssue {
     fn button<S: Host>(&self, k: &Kit, key: &str, a: &Account, accounts: &Accounts) -> El {
         let id = &a.info.id;
         match self {
-            Self::SignIn(_) if !crate::words::password_is_fine(a.trouble.as_ref()) => button::<S>(k, key, "Sign in again", true, false, !accounts.form.busy(), Action::SignInAgain(a.info.name.clone())),
+            Self::SignIn(_) if !crate::words::password_is_fine(a.trouble.as_ref()) => button::<S>(k, key, "Sign in again", true, false, !accounts.form.busy(), Action::SignInAgain(a.info.id.clone())),
             Self::SignIn(_) | Self::Sync(..) => {
                 let busy = accounts.busy.contains(id);
                 button::<S>(k, key, if busy { "Trying…" } else { "Try again" }, false, false, !busy, Action::Sync(id.clone()))
@@ -552,7 +552,7 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
         body = body.child(super::settings::setting(k, "signs-in-with", "Signs in with", text(with).font(ty::UI).color(i.muted).truncate()));
     }
     if choose_client(a, accounts) {
-        body = body.child(button::<S>(k, "choose-client", "Choose another client", false, false, !accounts.form.busy(), Action::ChooseClientFor(a.info.name.clone())));
+        body = body.child(button::<S>(k, "choose-client", "Choose another client", false, false, !accounts.form.busy(), Action::ChooseClientFor(a.info.id.clone())));
     }
     body = body.children(super::settings::signatures::<S>(k, mail, composer, Some(&id)));
     body = body.children(super::own_addresses::more::<S>(k, accounts, a));
@@ -828,7 +828,7 @@ fn server_field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, said: &st
         // What the outgoing server did with the account's sign-in.
         Status::Failed(f) if which == Field::OutServer => crate::accounts::outgoing(f).map(|f| match f {
             Fault::AuthRequired => crate::words::fill(crate::words::OUTGOING_REFUSED, &[("server", form.out_server.text.trim())]),
-            f => form_sentence(f, form.out_server.text.trim()),
+            f => form_sentence(f, form.out_server.text.trim(), form.look.as_ref().map(|l| l.id.as_str())),
         }),
         _ => None,
     };
@@ -928,7 +928,7 @@ pub(crate) fn problem(form: &Form, ready: bool) -> Option<String> {
         (Step::Password, f) if crate::accounts::password_refused(f) || crate::accounts::outgoing(f).is_some() => None,
         // (The engine told a server that can't be reached apart from having no network.)
         (Step::Password, Fault::Offline) => Some(crate::words::YOURE_OFFLINE.to_owned()),
-        (Step::Password, f) => Some(form_sentence(f, &form.host())),
+        (Step::Password, f) => Some(form_sentence(f, &form.host(), form.look.as_ref().map(|l| l.id.as_str()))),
         (Step::Google | Step::Client, f) if form.kind == Kind::Microsoft => Some(match f {
             Fault::Provider(p) if let Some((words, _)) = crate::words::ms_problem(p.reason) => words.to_owned(),
             f => google_sentence(f, false, true).replace("Google", "Microsoft"),
@@ -968,13 +968,13 @@ fn google_sentence(f: Fault, again: bool, own: bool) -> &'static str {
 }
 
 /// A connection fault as the form says it, naming the server.
-pub(crate) fn form_sentence(f: Fault, host: &str) -> String {
+pub(crate) fn form_sentence(f: Fault, host: &str, known: Option<&str>) -> String {
     match f {
         Fault::Offline => format!("Couldn't reach {host}."),
         Fault::Certificate => format!("{host}'s certificate isn't trusted, so nothing was sent to it."),
         // Why, where the engine worked it out ("noAnswer": it took the connection and then said
         // nothing, 2R3).
-        Fault::Provider(p) if let Some(words) = crate::words::server_problem(p.reason, host) => words,
+        Fault::Provider(p) if let Some(words) = crate::words::server_problem(p.reason, host, known) => words,
         Fault::Provider(p) if p.reason == "accountAlreadyHere" => crate::words::ALREADY_HERE.to_owned(),
         Fault::Provider(p) if let Some(words) = crate::words::sign_in_problem(p.reason) => words.to_owned(),
         // Nothing tries again by itself while someone is adding an account.
@@ -1710,7 +1710,7 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let server_problem = matches!(f.status, Status::Incomplete(Field::Server | Field::Port | Field::Username | Field::OutServer | Field::OutPort | Field::Name, _))
         || names(f.status) == Some(Field::OutServer)
         || (!known && matches!(f.status, Status::Failed(Fault::ServerRefused | Fault::Certificate)));
-    let silent = !known && matches!(f.status, Status::Failed(Fault::Provider(ref p)) if crate::words::server_problem(p.reason, "").is_some());
+    let silent = !known && matches!(f.status, Status::Failed(Fault::Provider(ref p)) if crate::words::server_problem(p.reason, "", None).is_some());
     let open = f.show_server || server_problem || silent;
     let mut body = body.child(address_line::<S>(k, f));
     // IMAP turned on first where the provider keeps it off: the one thing to do before the password.
@@ -1789,7 +1789,7 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     if let Some(words) = problem(f, true) {
         foot.push(sentence_row(k, "form-status", words, true));
     }
-    foot.push(primary::<S>(k, "add", if f.busy() { crate::words::CHECKING } else { crate::words::CONTINUE }, !f.busy(), Action::Add));
+    foot.push(primary::<S>(k, "add", if f.busy() { crate::words::CHECKING } else { crate::words::CONNECT }, !f.busy(), Action::Add));
     // While it checks with the server, Cancel (2R3); else the server settings, where they were
     // worked out rather than known, and the other ways to connect.
     if f.status == Status::Testing {
@@ -1854,7 +1854,7 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         Status::Finishing | Status::Adding => step(accounts, body.child(waiting(crate::words::SIGNING_IN)), links("sign-in-links", (f.status == Status::Finishing).then(cancel).into_iter().collect()).into_iter().collect()),
         Status::Paste => {
             let input = TextInput::new(&f.redirect)
-                .placeholder("http://localhost…")
+                .placeholder(crate::onboard::words::PASTE_FIELD)
                 .label("Address from your browser")
                 .width(None)
                 .height(36.0)

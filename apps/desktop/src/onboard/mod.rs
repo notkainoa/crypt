@@ -119,7 +119,7 @@ pub enum Stage {
     Browser,
     /// Outlook.com refused the connection: IMAP is off in its settings (msImapRefused).
     OutlookImapOff,
-    /// A work or school address (Microsoft 365): coming later.
+    /// A work or school address (Microsoft 365): it needs a registration from IT.
     WorkLater,
     /// Any other provider: the add account form's steps (`parts::accounts::form_on_page`).
     Other,
@@ -285,6 +285,11 @@ pub struct Onboard {
     /// "Try with demo mail" is offered on the welcome (scenes only: this build can't start the demo
     /// from the first run).
     pub demo_offered: bool,
+    /// How many letters the code field had: more than one at a time is a paste.
+    code_letters: usize,
+    /// And what they were, as a number that says nothing of them: a space more is no other code.
+    code_was: u64,
+    hasher: std::hash::RandomState,
 }
 
 /// When the intro's beats begin after the page first shows: the name, then the lines (once its
@@ -333,6 +338,9 @@ impl Default for Onboard {
             scene_ms_ready: None,
             backfill: None,
             demo_offered: false,
+            code_letters: 0,
+            code_was: 0,
+            hasher: std::hash::RandomState::new(),
         }
     }
 }
@@ -409,7 +417,7 @@ pub fn check_of(form: &Form, connected: bool) -> Check {
     match form.status {
         Status::Testing | Status::Adding => return Check::Checking,
         // Something to put right at the provider, not the code: the same one is tried again.
-        Status::Failed(Fault::Provider(p)) if matches!(p.reason, "imapOff" | "webSignInRequired") => {}
+        Status::Failed(Fault::Provider(p)) if matches!(p.reason, "imapOff" | "webSignInRequired" | "accountLocked" | "passwordsBlocked") => {}
         Status::Failed(f) if crate::accounts::password_refused(f) || crate::accounts::outgoing(f) == Some(Fault::AuthRequired) => return Check::Refused,
         Status::Editing | Status::Looking | Status::Failed(_) | Status::Opening | Status::Browser | Status::Paste | Status::Finishing | Status::Incomplete(_, _) => {}
     }
@@ -442,7 +450,7 @@ pub struct View<'a> {
     /// - a provider with no IMAP: its discovery's note;
     /// - Failed(f): None when `check` is Refused (the field says it); else
     ///   `parts::accounts::problem(form, accounts.google_ready)`, else
-    ///   `parts::accounts::form_sentence(f, &form.host())`;
+    ///   `parts::accounts::form_sentence`;
     /// - Incomplete(_, why): why;
     /// - otherwise None.
     pub problem: Option<String>,
@@ -475,7 +483,7 @@ impl<'a> View<'a> {
         } else {
             match form.status {
                 Status::Failed(_) if check == Check::Refused => None,
-                Status::Failed(f) => crate::parts::accounts::problem(form, s.accounts.google_ready).or_else(|| Some(crate::parts::accounts::form_sentence(f, &form.host()))),
+                Status::Failed(f) => crate::parts::accounts::problem(form, s.accounts.google_ready).or_else(|| Some(crate::parts::accounts::form_sentence(f, &form.host(), form.look.as_ref().map(|l| l.id.as_str())))),
                 Status::Incomplete(_, why) => Some(why.to_owned()),
                 Status::Editing | Status::Looking | Status::Testing | Status::Adding | Status::Opening | Status::Browser | Status::Paste | Status::Finishing => None,
             }
@@ -626,9 +634,18 @@ impl App {
             kit::Field::Address => self.account(Action::Edited(Field::Address), tx),
             kit::Field::Code => {
                 self.account(Action::Edited(Field::Password), tx);
-                // The sixteenth letter starts the check: no press needed.
-                let letters = self.accounts.form.password.text.chars().filter(|c| !c.is_whitespace()).count();
-                if self.onboard.stage == Stage::GmailMake && letters == 16 && !self.accounts.form.busy() {
+                // Pasted whole, as Google makes them (sixteen small letters), it is checked at once:
+                // no press needed. Typed by hand it waits for Connect: the usual password has a
+                // sixteenth letter too, on its way to its end.
+                let text = &self.accounts.form.password.text;
+                let letters = text.chars().filter(|c| !c.is_whitespace()).count();
+                let before = std::mem::replace(&mut self.onboard.code_letters, letters);
+                let is = std::hash::BuildHasher::hash_one(&self.onboard.hasher, zeroize::Zeroizing::new(text.chars().filter(|c| !c.is_whitespace()).collect::<String>()).as_str());
+                let another = std::mem::replace(&mut self.onboard.code_was, is) != is;
+                // (Another one over the one before has as many letters.)
+                let pasted = letters > before + 1 || letters == before && another;
+                let googles = text.chars().all(|c| c.is_whitespace() || c.is_ascii_lowercase());
+                if self.onboard.stage == Stage::GmailMake && letters == 16 && pasted && googles && !self.accounts.form.busy() {
                     self.account(Action::Add, tx);
                 }
             }
@@ -751,6 +768,11 @@ impl App {
             let beat = if now - at >= LINES_AT || crate::shell::turn::reduced() { Intro::Done } else if now - at >= NAME_AT { Intro::Name } else { Intro::Bare };
             if beat != self.onboard.intro {
                 self.onboard.intro = beat;
+                // The field is there now, and the keys go to it: before this there was nothing to
+                // take them.
+                if beat == Intro::Done && self.onboard.stage == Stage::Welcome {
+                    focus_page(&self.onboard, &self.accounts.form, &self.accounts, tx);
+                }
                 self.accounts.revision += 1;
                 tx.animated();
             }
@@ -1016,7 +1038,7 @@ fn check_now(o: &Onboard, form: &Form) -> Check {
 
 /// The page's first control, as the keys take it: the field a step asks for, else its button
 /// (never the window's Settings, when the field that had them goes).
-fn focus_page(o: &Onboard, form: &Form, accounts: &crate::accounts::Accounts, tx: &mut Tx) {
+pub(crate) fn focus_page(o: &Onboard, form: &Form, accounts: &crate::accounts::Accounts, tx: &mut Tx) {
     let key = match o.stage {
         Stage::Welcome => "onboard-field-address",
         Stage::GmailWhy => "onboard-make-one",

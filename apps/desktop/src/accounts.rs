@@ -301,6 +301,8 @@ pub struct Form {
     pub discovery: Option<Discovery>,
     /// Signing an existing account in again: its name, and the form shows no fields.
     pub reauth: Option<String>,
+    /// And its id: another account can have that name.
+    pub reauth_id: Option<String>,
     /// That account's address, for saying which account Google must sign in as (7R5).
     pub reauth_address: Option<String>,
     /// A sign-in that didn't finish the last time Inbox ran: the address step says so once, until
@@ -454,6 +456,7 @@ impl Default for Form {
             step: Step::Address,
             discovery: None,
             reauth: None,
+            reauth_id: None,
             reauth_address: None,
             unfinished: None,
             modify: None,
@@ -609,11 +612,11 @@ impl Form {
 
     /// The Google sign-in's input: the account's name as the engine takes it (the typed name,
     /// else "Google", made unique among `taken`), the client configuration's path and, for a
-    /// fixture profile only, a loopback stand-in for Google's servers. Signing an account in
-    /// again keeps its name, which is how the engine knows it's the same account.
+    /// fixture profile only, a loopback stand-in for Google's servers. An account signed in
+    /// again is named by its id, which is how the engine knows it.
     pub fn google_input(&self, taken: &[String], config: Option<&std::path::Path>, base: Option<String>) -> Result<GoogleInput, (Field, &'static str)> {
         let Some(config) = config else { return Err((Field::Name, NO_GOOGLE)) };
-        let name = match &self.reauth {
+        let name = match self.reauth_id.as_ref().or(self.reauth.as_ref()) {
             Some(name) => name.clone(),
             None => {
                 // The engine takes names as typed, spaces and all.

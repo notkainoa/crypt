@@ -719,6 +719,15 @@ fn small_button(k: &Kit, key: String, words: &str, event: Event) -> El {
 }
 
 fn small_button_for<S: Host>(k: &Kit, key: String, words: &str, event: Event) -> El {
+    small_button_that(k, key, words, move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
+}
+
+/// An email that waits for its account to be signed in again: the way to do that.
+fn sign_in_button(k: &Kit, key: String, account: String) -> El {
+    small_button_that(k, key, "Sign in again", move |s: &mut App, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(account.clone()), tx))
+}
+
+fn small_button_that<S: Host>(k: &Kit, key: String, words: &str, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let i = theme::ink(k.dark);
     let b = row()
         .key(key)
@@ -733,7 +742,7 @@ fn small_button_for<S: Host>(k: &Kit, key: String, words: &str, event: Event) ->
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(text(words.to_owned()).font(weight(ty::UI, 520.0)).color(i.text).a11y_hidden())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
+        .on_press_tx(press);
     k.interactive(theme::craft::press(theme::craft::key(b, k.dark)))
 }
 
@@ -751,7 +760,7 @@ fn sending_rows(s: &App, k: &Kit, holding: bool) -> Vec<El> {
         .map(|o| {
             let (state, problem) = match o.state {
                 St::Holding => (o.waiting.as_deref().unwrap_or("Sending…"), false),
-                St::Waiting => (o.waiting.as_deref().unwrap_or("Waiting to send"), false),
+                St::Waiting => (o.waiting.as_deref().unwrap_or("Waiting to send"), o.sign_in.is_some()),
                 St::Unsure => ("Not sure it was sent", true),
                 St::NotFound => ("Not sure it was sent: it isn't in Sent", true),
                 St::Scheduled => ("", false),
@@ -763,7 +772,7 @@ fn sending_rows(s: &App, k: &Kit, holding: bool) -> Vec<El> {
             match o.state {
                 St::Holding => acts = acts.child(small_button(k, format!("undo-send-{}", o.id), "Undo", Event::UndoSend(o.id))),
                 // Not sent yet, but its hold is over: it can still come back to be edited.
-                St::Waiting => acts = acts.children(o.waiting.is_some().then(|| small_button(k, format!("try-send-{}", o.id), "Try now", Event::TrySend(o.id)))).child(small_button(k, format!("edit-send-{}", o.id), "Edit", Event::UndoSend(o.id))),
+                St::Waiting => acts = acts.children(o.sign_in.clone().map(|a| sign_in_button(k, format!("sign-in-send-{}", o.id), a))).children((o.waiting.is_some() && o.sign_in.is_none()).then(|| small_button(k, format!("try-send-{}", o.id), "Try now", Event::TrySend(o.id)))).child(small_button(k, format!("edit-send-{}", o.id), "Edit", Event::UndoSend(o.id))),
                 St::Unsure => acts = acts.child(small_button(k, format!("check-{}", o.id), "Check again", Event::CheckAgain(o.id))),
                 St::NotFound => acts = acts.child(small_button(k, format!("check-{}", o.id), "Check again", Event::CheckAgain(o.id))).child(small_button(k, format!("again-{}", o.id), "Send again", Event::SendAgain(o.id))),
                 St::Scheduled => {}

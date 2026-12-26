@@ -1,5 +1,5 @@
 //! Outlook.com's pages (personal accounts: Outlook.com, Hotmail, Live), and the work and school
-//! page: the browser's wait, why Microsoft's sign-in, IMAP off, and work and school coming later.
+//! page: the browser's wait, why Microsoft's sign-in, IMAP off, and what a work or school address needs.
 
 use rune::El;
 use rune_kit::Kit;

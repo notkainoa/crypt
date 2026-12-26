@@ -1633,7 +1633,6 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             }
             // What needs the person, with its action right there.
             if needs && !matches!(a.sync, inbox_api::SyncState::Retry { cause: inbox_api::Fault::Certificate, .. }) {
-                let name = a.info.name.clone();
                 // Put right on the provider's site: the kept password is tried again.
                 let fine = crate::words::password_is_fine(a.trouble.as_ref());
                 let said = if fine { "Try again" } else { "Sign in again" };
@@ -1652,7 +1651,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                     .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                     .cursor(rune::Cursor::Pointer)
                     .child(text(said).font(weight(ty::UI, 560.0)).color(i.text).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(if fine { crate::accounts::Action::Sync(id.clone()) } else { crate::accounts::Action::SignInAgain(name.clone()) }, tx));
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(if fine { crate::accounts::Action::Sync(id.clone()) } else { crate::accounts::Action::SignInAgain(id.clone()) }, tx));
                 return col().key("nav-foot-all").w_full().child(foot).child(row().w_full().px(20.0).pb(12.0).child(k.interactive(act)));
             }
         }
@@ -1690,6 +1689,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 let acts = a.trouble.as_ref().and_then(crate::words::acts_short);
                 let (short, problem) = match reach {
                     Reach::Ok => continue,
+                    _ if let Some(what) = acts => (what, true),
                     Reach::SignIn => ("Needs to be signed in again", true),
                     Reach::Paused => ("Paused", false),
                     Reach::Offline | Reach::CantSync => (stopped_word(mail), false),

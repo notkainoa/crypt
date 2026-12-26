@@ -1255,6 +1255,20 @@ pub const SCENES: &[Scene] = &[
         trouble(s, inbox_api::TroubleKind::SignIn, None);
         s.step(Event::DismissNotice);
     }),
+    // An email that can't go before its account is signed in to again, and one that can't be opened.
+    ("sent-waits-for-sign-in", |s| {
+        preset(s, PresetId::Column);
+        trouble(s, inbox_api::TroubleKind::SignIn, None);
+        waits(s, "signIn");
+        s.step(Event::DismissNotice);
+    }),
+    ("reader-not-here-imap-off", |s| {
+        preset(s, PresetId::Column);
+        trouble(s, inbox_api::TroubleKind::SignIn, Some("imapOff"));
+        open_of_first(s);
+        s.step(Event::DismissNotice);
+        s.mail.show_not_here();
+    }),
     ("list-stopped-locked", |s| {
         preset(s, PresetId::Column);
         trouble(s, inbox_api::TroubleKind::SignIn, Some("accountLocked"));
@@ -1386,6 +1400,36 @@ fn with(s: &mut App, address: &str) {
 fn trouble(s: &mut App, kind: inbox_api::TroubleKind, reason: Option<&'static str>) {
     let now = s.mail.clock().now_ms;
     s.mail.show_trouble(inbox_api::Trouble { kind, since_ms: now - 3 * 3_600_000, attempts: 9, next_attempt_ms: None, reason });
+}
+
+/// Opens the newest email of the first account's inbox, the one `trouble` is about.
+pub(crate) fn open_of_first(s: &mut App) {
+    let inbox = s.mail.directory().accounts.first().map(|a| a.info.id.clone()).and_then(|a| s.mail.directory().boxes.iter().find(|b| b.account == a && b.role == "inbox").map(|b| b.id.clone()));
+    if let Some(inbox) = inbox {
+        scope(s, &inbox);
+        let first = s.mail.list().held().iter().find_map(|r| if let Row::Thread(t) | Row::Member { row: t, .. } = r { Some(t.key.clone()) } else { None });
+        if let Some(key) = first {
+            s.step(Event::Activate(Item::Thread(key)));
+        }
+    }
+}
+
+/// Sent, with an email of the first account's on top that waits for `reason`.
+pub(crate) fn waits(s: &mut App, reason: &str) {
+    let Some(account) = s.mail.directory().accounts.first().map(|a| a.info.id.clone()) else { return };
+    let fields = crate::compose::Fields { to: vec!["ana@fieldnote.example".into()], subject: "The signed lease".into(), body: "Signed and attached.".into(), ..Default::default() };
+    let outbox = &mut s.composer.outbox;
+    let d = outbox.begin(&account, false, crate::compose::Mode::New, None, None, fields);
+    let id = outbox.send(&d.id, crate::compose::now_ms());
+    if let Some(o) = outbox.outgoing.iter_mut().find(|o| Some(o.id) == id) {
+        o.draft.engine = true;
+        o.state = crate::compose::SendState::Waiting;
+        o.why = Some((reason.to_owned(), None));
+    }
+    s.sync_drafts();
+    if let Some(sent) = s.mail.show_sent() {
+        scope(s, &sent);
+    }
 }
 
 /// The inbox's tab that lists a conversation whose subject has `words` (Important, then Other),
