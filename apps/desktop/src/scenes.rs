@@ -1324,6 +1324,8 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
         s.step(Event::OpenUnifiedSearch);
     }),
+    // An answer in Ask whose sources were too long to read whole.
+    ("ask-read-in-part", ask_read_in_part),
     ("t3code-settings", |s| {
         preset(s, PresetId::Column);
         s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));
@@ -1371,6 +1373,46 @@ pub const SCENES: &[Scene] = &[
     ("settings-find-holiday", |s| settings_page(s, "settings-front", "vacation responder")),
     ("settings-find-nonsense", |s| settings_page(s, "settings-front", "banana bread recipe")),
 ];
+
+/// Ask with an answer from three conversations, two of them read only in part.
+fn ask_read_in_part(s: &mut App) {
+    preset(s, PresetId::Column);
+    s.step(Event::ToggleAiChat);
+    let citations: Vec<inbox_api::AiCitation> = s
+        .mail
+        .list()
+        .held()
+        .iter()
+        .filter_map(|r| if let Row::Thread(t) = r { Some(t) } else { None })
+        .take(3)
+        .zip(1..)
+        .map(|(t, index)| inbox_api::AiCitation {
+            index,
+            thread_key: t.key.clone(),
+            message_id: None,
+            sender: t.lead.clone(),
+            subject: t.facts.subject.clone(),
+            date_label: format!("Dec {}", 24 - index),
+            quote: t.facts.subject.clone(),
+            read_in_part: index != 2,
+        })
+        .collect();
+    let turn = |id: &str, role, text: &str, citations| inbox_api::AiChatMessage {
+        id: id.into(),
+        role,
+        text: text.into(),
+        citations,
+        ..inbox_api::AiChatMessage::default()
+    };
+    let chat = &mut s.mail.unified_chat;
+    chat.messages = vec![
+        turn("q", inbox_api::AiChatRole::User, "What's still open before Friday?", vec![]),
+        turn("a", inbox_api::AiChatRole::Assistant, "Three things are still open:\n\n- The invoice needs your approval [1].\n- The review is waiting for a time from you [2].\n- The vendor asked who signs the new terms [3].", citations),
+        turn("q2", inbox_api::AiChatRole::User, "Did anyone mention the parking permit?", vec![]),
+        turn("a2", inbox_api::AiChatRole::Assistant, &format!("None of the emails I was shown mention it.\n\n{}", inbox_api::read_in_part_line(3, false)), vec![]),
+    ];
+    chat.rev += 1;
+}
 
 /// A usual day's three: a bill, an approval and an invitation.
 const USUAL: &[&str] = &["INV-2026-0941", "Q3 ", "Conflict viewer design review"];

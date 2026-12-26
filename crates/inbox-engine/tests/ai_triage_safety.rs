@@ -2614,6 +2614,7 @@ fn pass4b_adversarial_chat_injection_cannot_cite_99_target_thread_x_pay_evil_url
             date_label: "Dec 17".into(),
             quote: "Invoice #4821 due Dec 22".into(),
             body_excerpt: "Invoice #4821 due Dec 22".into(),
+            read_in_part: false,
             triage: None,
             injection_suspected: false,
             verified_urls: vec!["https://billing.acme.com/pay/4821".into()],

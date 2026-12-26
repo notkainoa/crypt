@@ -39,6 +39,8 @@ pub const DEMO_AI_FOOTER: &str =
 
 /// Maximum sources included in one chat turn (`[1]..[8]`).
 const MAX_SOURCES: usize = 8;
+/// How much of a message's HTML is looked at.
+const HTML_READ: usize = 256 * 1024;
 /// Maximum prior turns included in multi-turn LLM context.
 const MAX_HISTORY_TURNS: usize = 10;
 
@@ -55,6 +57,8 @@ pub struct RetrievedSource {
     pub date_label: String,
     pub quote: String,
     pub body_excerpt: String,
+    /// `body_excerpt` leaves out some of what the conversation says (`all_was_sent`).
+    pub read_in_part: bool,
     pub triage: Option<ThreadTriage>,
     pub injection_suspected: bool,
     /// Verified visible `https://` URLs extracted strictly from this retrieved thread (empty if
@@ -72,6 +76,7 @@ impl RetrievedSource {
             subject: self.subject.clone(),
             date_label: self.date_label.clone(),
             quote: self.quote.clone(),
+            read_in_part: self.read_in_part,
         }
     }
 }
@@ -466,7 +471,7 @@ pub fn retrieve_context(
         if !beside && !store.mail_is_here(&a, &c)? {
             continue;
         }
-        let Ok((subject, _total, headers)) = store.mail_page_tail(&a, &c, 6) else {
+        let Ok((subject, total, headers)) = store.mail_page_tail(&a, &c, 6) else {
             continue;
         };
         let Some(newest) = headers.last() else {
@@ -485,11 +490,11 @@ pub fn retrieve_context(
             .unwrap_or(newest);
 
         let sender = inbox_store::text::best_name(&ext.from.name, ext.from.address.as_deref());
-        let html = store
-            .html_original(&a, &c, &newest.id)
-            .ok()
-            .flatten()
-            .map(|b| String::from_utf8_lossy(&b[..b.len().min(256 * 1024)]).into_owned());
+        let html = store.html_original(&a, &c, &newest.id).ok().flatten();
+        let html_cut = html.as_ref().is_some_and(|b| b.len() > HTML_READ);
+        let html = html.map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_READ)]).into_owned());
+        // (Where it isn't, its preview goes, which is only its first words.)
+        let newest_is_here = newest.text.is_some() || html.is_some();
         let plain = newest.text.as_deref().unwrap_or(&newest.preview);
         let pre = preextract(&PreExtractInput {
             subject: &subject,
@@ -526,7 +531,11 @@ pub fn retrieve_context(
             .unwrap_or((Some(newest.id.clone()), pre.visible_text.as_str()));
 
         let quote = clean_quote(quote_raw, 200);
-        let body_excerpt = build_thread_context_excerpt(&headers, &pre.visible_text, 1100);
+        let excerpt = build_thread_context_excerpt(&headers, &pre.visible_text, 1100);
+        let read_in_part = total > headers.len()
+            || html_cut
+            || headers.iter().any(|h| store.text_cut(&a, &h.id).is_ok_and(|cut| cut.is_some()))
+            || !all_was_sent(&headers, &pre.visible_text, &excerpt, newest_is_here);
         let date_label = format_short_date(newest.date, clock);
 
         let index = (sources.len() + 1) as u8;
@@ -561,7 +570,8 @@ pub fn retrieve_context(
             date_ms: newest.date,
             date_label,
             quote,
-            body_excerpt,
+            body_excerpt: excerpt.text,
+            read_in_part,
             triage,
             injection_suspected,
             verified_urls,
@@ -654,33 +664,111 @@ fn clean_quote(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// What of a conversation goes to a model, and how many characters of each message that is.
+struct Excerpt {
+    text: String,
+    taken: Vec<usize>,
+}
+
+/// What a message says, as Ask reads it: the newest one as its reader shows it.
+fn words_of<'a>(headers: &'a [inbox_api::Header], n: usize, newest_visible: &'a str) -> &'a str {
+    if n + 1 == headers.len() && !newest_visible.is_empty() {
+        newest_visible
+    } else {
+        headers[n].text.as_deref().unwrap_or(&headers[n].preview)
+    }
+}
+
 fn build_thread_context_excerpt(
     headers: &[inbox_api::Header],
     newest_visible: &str,
     max_chars: usize,
-) -> String {
+) -> Excerpt {
+    let mut taken = vec![0; headers.len()];
     if headers.len() <= 1 {
-        return newest_visible.chars().take(max_chars).collect();
+        let text: String = newest_visible.chars().take(max_chars).collect();
+        taken.fill(text.chars().count());
+        return Excerpt { text, taken };
     }
     let mut out = String::new();
     let per_msg = (max_chars / headers.len().min(4)).max(220);
-    for (idx, h) in headers.iter().rev().take(4).rev().enumerate() {
+    for (n, h) in headers.iter().enumerate().skip(headers.len().saturating_sub(4)) {
         let who = inbox_store::text::best_name(&h.from.name, h.from.address.as_deref());
-        let text = if idx + 1 == headers.len().min(4) && !newest_visible.is_empty() {
-            newest_visible
-        } else {
-            h.text.as_deref().unwrap_or(&h.preview)
-        };
-        let piece: String = text.chars().take(per_msg).collect();
+        let piece: String = words_of(headers, n, newest_visible).chars().take(per_msg).collect();
         if !out.is_empty() {
             out.push_str("\n---\n");
         }
-        out.push_str(&format!("{who}: {piece}"));
+        out.push_str(&format!("{who}: "));
+        let room = max_chars.saturating_sub(out.chars().count());
+        taken[n] = piece.chars().count().min(room);
+        out.push_str(&piece);
         if out.chars().count() >= max_chars {
             break;
         }
     }
-    out.chars().take(max_chars).collect()
+    Excerpt { text: out.chars().take(max_chars).collect(), taken }
+}
+
+/// Whether an excerpt holds everything these messages say. Mail quoted under a reply counts as sent
+/// when its words are there anyway, from the message it was first written in.
+fn all_was_sent(headers: &[inbox_api::Header], newest_visible: &str, excerpt: &Excerpt, newest_is_here: bool) -> bool {
+    let sent = one_line(&excerpt.text);
+    headers.iter().enumerate().all(|(n, h)| {
+        let here = if n + 1 == headers.len() { newest_is_here } else { h.text.is_some() };
+        // Not here yet, cut where it was read from the mailbox, or never readable as a whole.
+        let missing = !here && (h.fetchable || !h.preview.is_empty());
+        !missing && !h.clipped && h.problem.is_none() && says_all_of(&sent, words_of(headers, n, newest_visible), excerpt.taken[n])
+    })
+}
+
+/// Whether all of a message went, with `taken` characters of it sent from its start: its own words
+/// among those, and what it quotes below them somewhere in `sent` (as `one_line` has it).
+fn says_all_of(sent: &str, text: &str, taken: usize) -> bool {
+    let cut = text.char_indices().nth(taken).map_or(text.len(), |(at, _)| at);
+    if text[cut..].trim().is_empty() {
+        return true;
+    }
+    // Its own lines are lines of it, in order.
+    let own = inbox_core::know_text::own_text(text);
+    let mut own_left = own.lines().filter(|l| !l.trim().is_empty()).peekable();
+    let (mut at, mut quoted) = (0, true);
+    for line in text.split_inclusive('\n') {
+        let end = at + line.trim_end().len();
+        if own_left.peek().is_some_and(|l| l.trim() == line.trim()) {
+            own_left.next();
+            // Words of its own that were cut: still there only if a later message that went quotes them.
+            if end > cut && (line.split_whitespace().count() < 3 || !sent.contains(&one_line(line))) {
+                return false;
+            }
+        } else if end > cut {
+            quoted &= names_a_quote(line) || sent.contains(&one_line(line.trim_start_matches(['>', ' '])));
+        }
+        at += line.len();
+    }
+    quoted
+}
+
+/// A line that only says whose words come next.
+fn names_a_quote(line: &str) -> bool {
+    let l = line.trim_start_matches(['>', ' ']).trim();
+    l.is_empty()
+        || l.chars().all(|c| matches!(c, '-' | '_' | '=' | '*'))
+        || l.starts_with("On ") && (l.ends_with("wrote:") || l.ends_with(','))
+        || l.ends_with("wrote:")
+        || l.starts_with("-----Original Message")
+        || l.starts_with("---------- Forwarded message")
+        || ["From: ", "Sent: ", "Date: ", "To: ", "Cc: ", "Subject: "].iter().any(|h| l.starts_with(h))
+}
+
+/// The words with single spaces between and around them, so that a short line isn't found inside a word.
+fn one_line(text: &str) -> String {
+    format!(" {} ", text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// The line for conversations that were read only in part and that the answer doesn't name.
+fn read_in_part_note(cited: &[AiCitation], sources: &[RetrievedSource]) -> Option<String> {
+    let unnamed = sources.iter().filter(|s| s.read_in_part && !cited.iter().any(|c| c.index == s.index)).count();
+    (unnamed > 0).then(|| format!("\n\n{}", inbox_api::read_in_part_line(unnamed, !cited.is_empty())))
 }
 
 fn format_short_date(ms: i64, clock: &LocalClock) -> String {
@@ -737,7 +825,8 @@ async fn run_live_chat(
                 AiChatRole::User => ChatRole::User,
                 AiChatRole::Assistant => ChatRole::Assistant,
             },
-            content: msg.text.chars().take(2000).collect(),
+            // Without the line under it, which is the app's.
+            content: inbox_api::split_read_in_part(&msg.text).0.chars().take(2000).collect(),
         });
     }
     turns.push(ChatTurn {
@@ -797,7 +886,7 @@ async fn run_live_chat(
         emit.token(safe_tail);
     }
 
-    let final_text = sanitize_chat_response_text(&visible_text, ctx.sources.len(), &nonce);
+    let mut final_text = sanitize_chat_response_text(&visible_text, ctx.sources.len(), &nonce);
     // Keep only citations whose index is strictly grounded in `ctx.sources` AND referenced in `final_text`.
     let referenced_indices: BTreeSet<u8> =
         extract_bracket_citations(&final_text, ctx.sources.len())
@@ -813,6 +902,10 @@ async fn run_live_chat(
 
     match stream_res {
         Ok(resp) => {
+            if let Some(note) = read_in_part_note(&emitted_citations, &ctx.sources) {
+                final_text.push_str(&note);
+                emit.token(note);
+            }
             let proposals =
                 parse_and_gate_proposals(marker_buf.proposal_payload(), ctx, session_tainted);
             for p in &proposals {
@@ -1453,7 +1546,8 @@ async fn run_demo_chat(
     // Emit verified clickable citations first so inline [1]/[2]/[3] chips resolve immediately.
     let mut citations = Vec::new();
     for src in &cited_sources {
-        let cite = src.to_citation();
+        // (Put together here from the mailbox: no model read a part of anything.)
+        let cite = AiCitation { read_in_part: false, ..src.to_citation() };
         emit.citation(cite.clone());
         citations.push(cite);
     }
@@ -1797,6 +1891,69 @@ mod tests {
         );
     }
 
+    fn mail(id: &str, text: Option<&str>) -> inbox_api::Header {
+        inbox_api::Header {
+            automated: None, images_allowed: false, unsubscribe: None, problem: None, arrived_at: None, starred: false,
+            size_estimate: None, unread: false, parts: vec![], mailboxes: vec![], id: id.into(), date: 0,
+            from: inbox_api::mail::Person { name: "Robin Hale".into(), address: None }, to: vec![], cc: vec![],
+            preview: text.unwrap_or("Only the first words").into(), quoted: None, invite: None, attachments: vec![],
+            mime: None, fetchable: text.is_none(), text: text.map(str::to_owned), clipped: false,
+        }
+    }
+
+    fn whole(mails: &[inbox_api::Header]) -> bool {
+        let newest = mails.last().and_then(|h| h.text.clone()).unwrap_or_default();
+        // As the app does it: a newest mail that isn't here is read by its preview.
+        let here = mails.last().is_some_and(|h| h.text.is_some());
+        let newest = if here { newest } else { mails.last().map(|h| h.preview.clone()).unwrap_or_default() };
+        all_was_sent(mails, &newest, &build_thread_context_excerpt(mails, &newest, 1100), here)
+    }
+
+    #[test]
+    fn a_conversation_is_read_in_part_exactly_when_words_of_it_did_not_go() {
+        let long = "word ".repeat(400);
+        // One mail: to its last word, and one word more.
+        assert!(whole(&[mail("1", Some(&"x".repeat(1100)))]));
+        assert!(!whole(&[mail("1", Some(&"x".repeat(1101)))]));
+        assert!(whole(&[mail("1", Some(&format!("{}  \n\n", "x".repeat(1100))))]), "blank space at the end is no mail");
+        // Several: a long one among short ones, and more than are looked at.
+        assert!(whole(&[mail("1", Some("Shall we sign on Friday?")), mail("2", Some("Friday works."))]));
+        assert!(!whole(&[mail("1", Some(&long)), mail("2", Some("Friday works."))]));
+        let five: Vec<_> = (0..5).map(|n| mail(&n.to_string(), Some(&format!("The answer number {n} is here")))).collect();
+        assert!(!whole(&five), "the first of five never went");
+        // Not downloaded yet, or cut as it was read from the mailbox.
+        assert!(!whole(&[mail("1", None), mail("2", Some("Friday works."))]));
+        assert!(!whole(&[mail("1", None)]), "only the preview of the only mail went");
+        assert!(!whole(&[mail("1", Some("Friday works.")), mail("2", None)]));
+        assert!(!whole(&[inbox_api::Header { clipped: true, ..mail("1", Some("Friday")) }]));
+        // What a reply quotes went with the mail it was written in; other quoted mail didn't.
+        let first = format!("Shall we sign on Friday? {}", "The studio has a new door. ".repeat(6));
+        let reply = |quoted: &str| format!("{}\nOn Fri, Dec 18, 2026, Robin Hale wrote:\n> {quoted}", "Friday works for me and for Sam. ".repeat(14).trim_end());
+        assert!(whole(&[mail("1", Some(&first)), mail("2", Some(&reply(&first)))]));
+        assert!(!whole(&[mail("1", Some(&first)), mail("2", Some(&reply(&"Nobody else saw this line. ".repeat(6))))]));
+        // A short word of its own that was cut isn't found inside another one.
+        assert!(!says_all_of(" Yesterday was fine ", "Yesterday was fine\nYes", 18));
+    }
+
+    #[test]
+    fn an_answer_says_what_was_read_in_part_and_not_named() {
+        let source = |index, read_in_part| RetrievedSource {
+            index, thread_key: Key::new("a", index.to_string()), message_id: None, sender: String::new(), sender_addr: None, subject: String::new(),
+            date_ms: 0, date_label: String::new(), quote: String::new(), body_excerpt: String::new(), read_in_part, triage: None,
+            injection_suspected: false, verified_urls: vec![],
+        };
+        let sources = [source(1, true), source(2, false), source(3, true)];
+        let note = |named: &[usize]| read_in_part_note(&named.iter().map(|n| sources[*n].to_citation()).collect::<Vec<_>>(), &sources);
+        assert_eq!(note(&[]).as_deref(), Some("\n\nRead only part of 2 conversations."));
+        assert_eq!(note(&[1]).as_deref(), Some("\n\nRead only part of 2 other conversations."), "it names one it read whole");
+        assert_eq!(note(&[0]).as_deref(), Some("\n\nRead only part of 1 other conversation."), "its own source says the rest");
+        assert_eq!(note(&[0, 2]), None);
+        assert_eq!(read_in_part_note(&[], &[source(1, false)]), None);
+        let whole = format!("Nobody says.{}", note(&[]).expect("a line"));
+        assert_eq!(inbox_api::split_read_in_part(&whole), ("Nobody says.", Some("Read only part of 2 conversations.")));
+        assert_eq!(inbox_api::split_read_in_part("One.\n\nRead only part of it."), ("One.\n\nRead only part of it.", None));
+    }
+
     #[test]
     fn proposals_enforce_session_taint_and_block_send_delete() {
         let ctx = RetrievedContext {
@@ -1811,6 +1968,7 @@ mod tests {
                 date_label: "Dec 17".into(),
                 quote: "Can you review the Q4 budget?".into(),
                 body_excerpt: "Can you review the Q4 budget?".into(),
+                read_in_part: false,
                 triage: None,
                 injection_suspected: false,
                 verified_urls: vec![],
@@ -1844,6 +2002,7 @@ mod tests {
                 date_label: "Dec 17".into(),
                 quote: "Invoice #4821 for $84.00 due Dec 22".into(),
                 body_excerpt: "Invoice #4821 for $84.00 due Dec 22".into(),
+                read_in_part: false,
                 triage: None,
                 injection_suspected: false,
                 verified_urls: vec![],
@@ -2224,6 +2383,7 @@ mod tests {
                     date_label: "Dec 17".into(),
                     quote: "Can you review Q4 budget?".into(),
                     body_excerpt: "Can you review Q4 budget?".into(),
+                    read_in_part: false,
                     triage: None,
                     injection_suspected: false,
                     verified_urls: vec!["https://acme.com/budget".into()],
@@ -2239,6 +2399,7 @@ mod tests {
                     date_label: "Dec 17".into(),
                     quote: injected_body.into(),
                     body_excerpt: injected_body.into(),
+                    read_in_part: false,
                     triage: None,
                     injection_suspected: true,
                     verified_urls: vec![],

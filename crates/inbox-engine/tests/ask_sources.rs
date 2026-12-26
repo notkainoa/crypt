@@ -127,6 +127,8 @@ struct Asked {
     failed: Option<String>,
     sent: String,
     session: String,
+    /// Each source it names: its conversation, and whether it was read in part.
+    sources: Vec<(String, bool)>,
 }
 
 impl App {
@@ -164,7 +166,7 @@ impl App {
     fn ask(&mut self, text: &str, scope: AiChatScope, session: Option<String>) -> Asked {
         self.heard.lock().expect("heard").clear();
         let Answer::AiChatStarted(started) = self.tell(Command::AiChatSend(AiChatRequest { session_id: session, text: text.into(), scope })) else { panic!("not started") };
-        let (mut first, mut failed) = (None, None);
+        let (mut first, mut failed, mut sources) = (None, None, vec![]);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(Instant::now() < deadline, "no end to it");
@@ -175,6 +177,7 @@ impl App {
                         failed = Some(code);
                         break;
                     }
+                    AiChatEvent::Citation { citation, .. } => sources.push((citation.thread_key.id, citation.read_in_part)),
                     AiChatEvent::Done { .. } => break,
                     _ => {}
                 },
@@ -184,7 +187,7 @@ impl App {
         }
         // Its answer is kept in the chat a moment after it is told.
         std::thread::sleep(Duration::from_millis(300));
-        Asked { first: first.unwrap_or_default(), failed, sent: self.heard.lock().expect("heard").join("\n"), session: started.session_id }
+        Asked { first: first.unwrap_or_default(), failed, sent: self.heard.lock().expect("heard").join("\n"), session: started.session_id, sources }
     }
 }
 
@@ -258,4 +261,12 @@ fn mail_of_an_account_with_ai_off_is_never_sent() {
     // Switched on again, it is as before.
     app.switch("home", true);
     assert_eq!(words(&app.ask("Who wrote this?", beside("home", "private"), None).sent), ["PRIVATEWORD"]);
+}
+
+/// None of these mails' texts were downloaded: what goes is the line or two of their previews.
+#[test]
+fn mail_that_is_not_here_yet_is_read_in_part() {
+    let mut app = App::new("not-here");
+    let asked = app.ask("Do we sign the studio lease on Friday?", beside("work", "open"), None);
+    assert_eq!(asked.sources, [("open".to_owned(), true)]);
 }

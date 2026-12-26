@@ -1294,6 +1294,7 @@ fn ai_chat_sessions_messages_streaming_settlement_and_cascade_delete() {
         subject: "Booking confirmation".into(),
         date_label: "Dec 1".into(),
         quote: "Departs SFO Dec 20 11:30 AM".into(),
+        read_in_part: false,
     }];
     asst_msg.proposals = vec![AiProposedAction {
         id: "p1".into(),

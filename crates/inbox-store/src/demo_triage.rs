@@ -253,6 +253,7 @@ fn make_demo_citation(
         subject,
         date_label: date_label.to_owned(),
         quote: quote.to_owned(),
+        read_in_part: false,
     }))
 }
 

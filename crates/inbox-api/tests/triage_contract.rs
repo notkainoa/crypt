@@ -913,6 +913,7 @@ fn ai_chat_scope_messages_sessions_and_events_round_trip() {
         subject: "Flight confirmation".into(),
         date_label: "Dec 12".into(),
         quote: "Departs SFO at 10:15 AM".into(),
+        read_in_part: false,
     };
     let proposal = AiProposedAction {
         id: "prop-1".into(),

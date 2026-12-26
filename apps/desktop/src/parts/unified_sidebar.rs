@@ -1775,16 +1775,19 @@ fn citations_strip<S: UnifiedHost>(k: &Kit, mail: &Mail, key_prefix: &str, citat
         return None;
     }
     let i = theme::ink(k.dark);
+    let in_part = citations.iter().filter(|c| c.read_in_part).count();
     let mut strip = col()
         .key(format!("{key_prefix}-sources"))
         .w_full()
         .pt(8.0)
         .gap(6.0)
         .child(
-            text(format!("Sources  {}", citations.len()))
-                .font(ty::META)
-                .color(i.faint)
-                .px(2.0),
+            row()
+                .w_full()
+                .px(2.0)
+                .justify_between()
+                .child(text(format!("Sources  {}", citations.len())).font(ty::META).color(i.faint))
+                .children((in_part > 0).then(|| text(format!("{in_part} read in part")).font(ty::META).color(i.faint))),
         );
     for cite in citations.iter().take(5) {
         let tk = cite.thread_key.clone();
@@ -1811,6 +1814,7 @@ fn citations_strip<S: UnifiedHost>(k: &Kit, mail: &Mail, key_prefix: &str, citat
         } else {
             format!("{} · {}: “{}”", sender_display, cite.date_label, cite.quote)
         };
+        let (help_text, part) = if cite.read_in_part { (format!("Read in part · {help_text}"), ", read in part") } else { (help_text, "") };
         let line1 = row()
             .w_full()
             .gap(8.0)
@@ -1843,7 +1847,7 @@ fn citations_strip<S: UnifiedHost>(k: &Kit, mail: &Mail, key_prefix: &str, citat
         let r = row()
             .key(format!("{key_prefix}-cite-{}", cite.index))
             .role("button")
-            .label(format!("Source {}: {}, {}", cite.index, sender_display, subtitle))
+            .label(format!("Source {}: {}, {}{part}", cite.index, sender_display, subtitle))
             .help(help_text)
             .w_full()
             .px(10.0)
@@ -2002,6 +2006,11 @@ fn proposal_card<S: UnifiedHost>(k: &Kit, state: &UnifiedSidebarState, proposal:
     card
 }
 
+/// What the app says about an answer, under it and as quiet as its sources' heading.
+fn quiet_line(k: &Kit, line: &str) -> El {
+    text(line.to_owned()).font(ty::META).color(theme::ink(k.dark).faint).wrap().w_full().px(2.0)
+}
+
 fn chat_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarState, idx: usize, msg: &AiChatMessage, width_pt: f32) -> El {
     let i = theme::ink(k.dark);
     let key_base = format!("unified-turn-{idx}-{}", msg.id.replace('/', "_"));
@@ -2032,12 +2041,14 @@ fn chat_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarSt
                 .py(4.0)
                 .px(2.0)
                 .gap(6.0);
-            if !msg.text.is_empty() {
-                turn = turn.child(rich_prose::<S>(k, format!("{key_base}-prose"), &msg.text, &msg.citations));
+            let (prose, in_part) = inbox_api::split_read_in_part(&msg.text);
+            if !prose.is_empty() {
+                turn = turn.child(rich_prose::<S>(k, format!("{key_base}-prose"), prose, &msg.citations));
             }
             if let Some(sources) = citations_strip::<S>(k, mail, &key_base, &msg.citations) {
                 turn = turn.child(sources);
             }
+            turn = turn.children(in_part.map(|line| quiet_line(k, line)));
             for prop in &msg.proposals {
                 turn = turn.child(proposal_card::<S>(k, state, prop));
             }
@@ -2129,7 +2140,8 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
     }
 
     // Streaming prose (holding back partial `[1` citation markers!)
-    let visible = sanitize_streaming_text(&state.streaming_text);
+    let (prose, in_part) = inbox_api::split_read_in_part(&state.streaming_text);
+    let visible = sanitize_streaming_text(prose);
     if !visible.is_empty() {
         turn = turn.child(rich_prose::<S>(k, "unified-stream-prose".to_owned(), visible, &state.streaming_citations));
     }
@@ -2137,6 +2149,7 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
     if let Some(sources) = citations_strip::<S>(k, mail, "unified-stream", &state.streaming_citations) {
         turn = turn.child(sources);
     }
+    turn = turn.children(in_part.map(|line| quiet_line(k, line)));
 
     for prop in &state.streaming_proposals {
         turn = turn.child(proposal_card::<S>(k, state, prop));
