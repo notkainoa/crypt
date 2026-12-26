@@ -73,6 +73,19 @@ pub fn open(s: &App, x: &Setup) -> Open {
     }
 }
 
+/// The buttons there are for it, the page's one next step last. None while it's looked for, started or
+/// connected.
+pub fn buttons(s: &App, x: &Setup) -> &'static [&'static str] {
+    match open(s, x) {
+        Open::Looking | Open::Starting | Open::Connecting => &[],
+        Open::Missing | Open::Old => &["setup-open-look", "setup-open-get"],
+        Open::Stopped => &["setup-open-start"],
+        Open::Found => &["setup-open-connect"],
+        Open::On { .. } if sorter(s, x).is_none() => &["setup-open-model"],
+        Open::On { .. } => &["setup-open-model", "setup-turn-on"],
+    }
+}
+
 /// The model it sorts with, by its id, once there is one.
 pub fn sorter(s: &App, x: &Setup) -> Option<String> {
     if x.rehearsal.is_some() {

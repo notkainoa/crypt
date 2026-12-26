@@ -146,7 +146,7 @@ fn head(i: &Ink, key: &str, title: &str, lead: String) -> [El; 2] {
     [
         at(500.0, TITLE_Y, 760.0, 40.0, text(title.to_owned()).font(TITLE).color(i.text).role("heading")).key(format!("{key}-title")).transition(page_kit::rise(1)).enter_delay(page_kit::stagger(0)),
         // The words can change with what's happening: a new sentence takes the old one's place.
-        at(500.0, LEAD_Y, 760.0, 26.0, text(lead.clone()).font(LEAD).color(i.muted).truncate().role("status")).key(format!("{key}-lead-{lead}")).transition(page_kit::rise(2)).enter_delay(page_kit::stagger(1)),
+        at(500.0, LEAD_Y + 11.0, 680.0, 48.0, col().w_full().h_full().child(text(lead.clone()).font(LEAD).color(i.muted).align(rune::Align::Center).wrap().max_lines(2).w_full().role("status"))).key(format!("{key}-lead-{lead}")).transition(page_kit::rise(2)).enter_delay(page_kit::stagger(1)),
     ]
 }
 
@@ -521,7 +521,12 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
                     s.accounts.revision += 1;
                     tx.settle();
                 })
-                .on_submit(|s: &mut App, tx: &mut Tx| s.setup_turn_on(tx))
+                .on_submit(|s: &mut App, tx: &mut Tx| {
+                    // (With nothing typed it's the key saved before that Return would turn on.)
+                    if !s.mail.ai_key_input.text.trim().is_empty() || s.setup_may_press(tx) {
+                        s.setup_turn_on(tx);
+                    }
+                })
                 .build(k)
                 .key("setup-ai-key")
                 .w(364.0);
@@ -551,7 +556,11 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
             "setup-foot-pick",
             vec![
                 button(k, "setup-no-ai", "Not now", false, !busy && may_go_on(s, x), 150.0, |s, tx| s.setup_no_ai(tx)),
-                button(k, "setup-turn-on", "Turn on AI", true, !busy && known(s, x) && picked.is_some_and(|p| ready(s, p)), 200.0, |s, tx| s.setup_turn_on(tx)),
+                button(k, "setup-turn-on", "Turn on AI", true, !busy && known(s, x) && picked.is_some_and(|p| ready(s, p)), 200.0, |s, tx| {
+                    if s.setup_may_press(tx) {
+                        s.setup_turn_on(tx);
+                    }
+                }),
             ],
         ));
         return out;
@@ -560,7 +569,12 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
         Some(p) => (format!("{} is on it", name(p).0), if p != AiProviderId::OpenCode {
             reading(s)
         } else {
-            let what = if new_only(s, x) { NEW_ONLY.to_owned() } else { reading(s) };
+            let what = match (new_only(s, x), x.by_rules == Some(true)) {
+                (true, true) => NEW_ONLY.to_owned(),
+                // An AI was on before, and has had some of what's here.
+                (true, false) => NEW_SOON.to_owned(),
+                (false, _) => reading(s),
+            };
             if writes(s, x) { format!("{what} {ASKED_TOO}") } else { what }
         }),
         None => (concat!("Sorted on ", mac!(), ", without AI").to_owned(), "Simple rules do it, and none of your mail is sent anywhere. You can add AI any time in Settings.".to_owned()),
@@ -572,6 +586,8 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
 
 /// OpenCode's sorting models see only what lands from now on.
 const NEW_ONLY: &str = concat!("New mail goes to it as it lands. What's here already is sorted on ", mac!(), ".");
+
+const NEW_SOON: &str = "New mail goes to it as it lands.";
 
 /// And what else goes there, where OpenCode has a model for drafts (as `AiConfigView::sorting_sends` says it).
 const ASKED_TOO: &str = "Opening a mail that asks you something sends it there too, to suggest replies.";
@@ -618,7 +634,11 @@ fn opencode(s: &App, k: &Kit, i: &Ink, x: &Setup) -> El {
     use crate::words as w;
     let state = open(s, x);
     let on = matches!(state, Open::On { .. });
-    let act = |key: &str, label: &str, solid: bool, event: Event| button(k, key, label, solid, true, if solid { 150.0 } else { 120.0 }, move |s: &mut App, tx: &mut Tx| s.setup_open(event.clone(), tx)).h(34.0);
+    let act = |key: &str, label: &str, solid: bool, event: Event| button(k, key, label, solid, true, if solid { 150.0 } else { 120.0 }, move |s: &mut App, tx: &mut Tx| {
+        if s.setup_may_press(tx) {
+            s.setup_open(event.clone(), tx);
+        }
+    }).h(34.0);
     let line = row().gap(12.0).center_y().child(
         row()
             .gap(8.0)
