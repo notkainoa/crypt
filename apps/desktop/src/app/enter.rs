@@ -84,7 +84,8 @@ pub(super) fn on_a_button(s: &mut App, tx: &Tx) {
     // Not once a sheet is open: more is sent before the next look at it (`back_to_the_button`), and the
     // keys are the sheet's by then.
     if !s.from_button.sheet && !sheet_up(s) {
-        s.from_button.last = tx.focused().filter(|k| tx.focus_visible() && !page(k) && !typing(tx)).map(str::to_owned);
+        // (The setup sees to its own: its page can change under a sheet, and the button go.)
+        s.from_button.last = tx.focused().filter(|k| s.onboard.setup.is_none() && tx.focus_visible() && !page(k) && !typing(tx)).map(str::to_owned);
     }
 }
 

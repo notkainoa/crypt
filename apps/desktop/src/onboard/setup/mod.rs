@@ -153,6 +153,9 @@ pub enum Try {
 /// How long a provider has to answer before the stage says it didn't.
 const ANSWER_IN: f64 = 25.0;
 
+/// A button that went under a sheet, or is off once its key is gone, loses the keys a frame or two later.
+const LOOKS: u8 = 3;
+
 impl Brain {
     pub fn picked(&self) -> Option<AiProviderId> {
         match self {
@@ -216,7 +219,10 @@ pub struct Setup {
     key_rev: u64,
     /// The keys are on the page: not as it opens, nor once a sheet over it has closed.
     has_keys: bool,
-    opened: bool,
+    /// A sheet has been over the page since it last had the keys.
+    sheet: bool,
+    /// It has just closed: how many more looks at whether the button it gave the keys back to is there.
+    looks: u8,
     /// The AI that sorts was turned on by the page's own button, so what the page says of it holds.
     pub from_here: bool,
     failed: Option<String>,
@@ -259,7 +265,8 @@ impl Setup {
             rehearsal: None,
             key_rev: 0,
             has_keys: false,
-            opened: false,
+            sheet: false,
+            looks: 0,
             from_here: false,
             failed: None,
             asked_ai: f64::NEG_INFINITY,
@@ -592,10 +599,13 @@ impl App {
         if *self.mail.overlay() != crate::mail::Overlay::None {
             return;
         }
+        let picked = self.onboard.setup.as_ref().and_then(|x| x.brain.picked());
         let key = match self.onboard.setup.as_ref().map(|x| (x.act, x.brain.on())) {
             Some((Act::Play, _)) if self.onboard.setup.as_ref().is_some_and(|x| x.game.over()) => "setup-next-play",
             Some((Act::Pour, _)) => "setup-next-pour",
-            Some((Act::Sort, false)) => "setup-ai-gemini",
+            // (On another's tile, Return would pick that one instead.)
+            Some((Act::Sort, false)) if picked.is_some_and(AiProviderId::needs_key) => "setup-ai-key",
+            Some((Act::Sort, false)) => &format!("setup-ai-{}", picked.unwrap_or(AiProviderId::Gemini).slug()),
             Some((Act::Sort, true)) => "setup-next-sort",
             Some((Act::Yours, _)) => "setup-next-yours",
             Some((Act::Play, _)) | None => {
@@ -878,15 +888,26 @@ impl App {
             return;
         }
         let over = *self.mail.overlay() != crate::mail::Overlay::None;
-        if let Some(x) = self.onboard.setup.as_mut().filter(|x| x.has_keys == over) {
-            // (Not as the page first opens: nothing has been over it.)
-            let closed = std::mem::replace(&mut x.opened, true) && !over;
+        let Some(x) = &mut self.onboard.setup else { return };
+        x.sheet |= over;
+        if x.has_keys == over {
             x.has_keys = !over;
-            if closed && x.rehearsal.is_none() && !matches!(x.brain, Brain::Trying(_, _, _)) {
-                // Settings has the same field: a key left in it there may be for another provider.
-                self.mail.ai_key_input = rune::TextEdit::new("").secure();
+            if !over && std::mem::take(&mut x.sheet) {
+                // The window gives them back to the button they were on.
+                x.looks = LOOKS;
+                if x.rehearsal.is_none() && !self.mail.ai_key_input.text.is_empty() {
+                    // Settings has the same field: a key left in it there may be for another provider.
+                    // (One being tried was taken from it already.)
+                    self.mail.ai_key_input = rune::TextEdit::new("").secure();
+                    self.setup_changed(tx);
+                }
+            } else if !over {
+                self.setup_focus(tx);
             }
-            if !over {
+        } else if x.looks > 0 && !over {
+            x.looks -= 1;
+            if tx.focused().is_none() {
+                x.looks = 0;
                 self.setup_focus(tx);
             }
         }
