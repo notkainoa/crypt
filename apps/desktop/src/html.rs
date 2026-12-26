@@ -314,6 +314,9 @@ pub struct Html {
     /// never runs twice on the UI thread across ahead probing and interactive open.
     #[cfg(not(target_arch = "wasm32"))]
     probed_urls: HashMap<String, ProbedUrls>,
+    /// What each document kept when it was last prepared (`approx_bytes`), also of those let go: one that
+    /// didn't fit among those ahead isn't prepared again only to be let go again.
+    sizes: HashMap<String, usize>,
     /// A wake is due to let idle documents' tiles go.
     trim_wake: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -336,6 +339,12 @@ const OPEN_DOCS: usize = 16;
 /// same 64 MB as the recently shown ones. A 200 KB long-thread message keeps about 17 MB, so a
 /// thread of them holds three or four at a time, nearest the reader first.
 const KEPT_BYTES: usize = RECENT_BYTES;
+/// What the documents prepared ahead of the reader may keep together, nearest first; the nearest is always
+/// prepared. Sixteen conversations of ordinary mail stay inside it, newsletters with a few pictures each too.
+const AHEAD_BYTES: usize = 256 * 1024 * 1024;
+/// One not prepared yet counts with the real set's median here: what it keeps is known once it's done, and
+/// then those furthest from the reader are let go.
+const AHEAD_PER_HTML_BYTE: usize = 37;
 /// A message not prepared yet is counted at this many bytes kept per byte of its HTML: the
 /// real set's documents keep 37 at the median and 77 at most, a 200 KB long-thread message 85.
 const EST_PER_HTML_BYTE: usize = 80;
@@ -347,6 +356,22 @@ const LONG_CONVERSATION: usize = 4;
 const GROUP_MS: f64 = 50.0;
 /// The painted first screens the documents prepared ahead may keep together.
 const AHEAD_TILE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Which of the documents ahead fit into `AHEAD_BYTES`, nearest first, by what each keeps.
+struct Ahead {
+    bytes: usize,
+    any: bool,
+}
+impl Ahead {
+    fn takes(&mut self, size: usize) -> bool {
+        let fits = !self.any || self.bytes.saturating_add(size) <= AHEAD_BYTES;
+        if fits {
+            self.bytes = self.bytes.saturating_add(size);
+            self.any = true;
+        }
+        fits
+    }
+}
 
 fn recent_limit() -> usize {
     std::env::var("INBOX_HTML_RECENT").ok().and_then(|v| v.parse().ok()).unwrap_or(RECENT)
@@ -581,6 +606,7 @@ impl Html {
             last,
             #[cfg(not(target_arch = "wasm32"))]
             probed_urls: HashMap::new(),
+            sizes: HashMap::new(),
             trim_wake: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -1062,6 +1088,11 @@ impl Html {
             if self.panicked.contains(&done.id) {
                 continue;
             }
+            // (Also of one let go while it was prepared, or it would be prepared for nothing again.)
+            if self.sizes.len() >= HEIGHTS {
+                self.sizes.clear();
+            }
+            self.sizes.insert(done.id.clone(), done.bytes);
             let Some(entry) = self.entries.get_mut(&done.id) else { continue };
             if entry.serial != done.serial {
                 continue;
@@ -1272,13 +1303,14 @@ impl Html {
         // Then the HTML of the conversations next in the direction of travel, prepared ahead:
         // uses already-cached disk images when allowed (zero network requests), so stepping onto
         // prefetched mail draws its images on the very first frame.
+        let mut room = Ahead { bytes: 0, any: false };
         for (id, body, wants) in mail.html_ahead() {
             // (One the app ended on isn't tried before somebody opens it.)
             #[cfg(not(target_arch = "wasm32"))]
             if self.last.not_ahead(&id) {
                 continue;
             }
-            if !current.contains(&id) && !asks.iter().any(|a| a.0 == id) {
+            if !current.contains(&id) && !asks.iter().any(|a| a.0 == id) && room.takes(self.sizes.get(&id).copied().unwrap_or(body.html.len() * AHEAD_PER_HTML_BYTE)) {
                 asks.push((id, body, wants, true));
             }
         }
@@ -2442,5 +2474,28 @@ impl reqwest::dns::Resolve for PublicOnly {
             let addrs: reqwest::dns::Addrs = Box::new(found.into_iter());
             Ok(addrs)
         })
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    const MB: usize = 1024 * 1024;
+
+    fn taken(sizes: &[usize]) -> Vec<bool> {
+        let mut room = Ahead { bytes: 0, any: false };
+        sizes.iter().map(|s| room.takes(*s)).collect()
+    }
+
+    /// Ordinary mail is prepared ahead as ever; of very large messages the nearest alone, and small ones
+    /// behind it as far as there's room.
+    #[test]
+    fn documents_ahead_stay_within_their_memory() {
+        assert!(taken(&[15 * MB; 16]).iter().all(|t| *t));
+        assert!(taken(&[2 * MB; 64]).iter().all(|t| *t));
+        assert_eq!(taken(&[300 * MB, 300 * MB, MB]), [true, false, false]);
+        assert_eq!(taken(&[150 * MB, 150 * MB, 100 * MB, 20 * MB]), [true, false, true, false]);
+        assert_eq!(taken(&[usize::MAX, usize::MAX]), [true, false]);
     }
 }

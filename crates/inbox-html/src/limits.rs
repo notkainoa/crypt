@@ -46,13 +46,15 @@ fn number(doc: &BaseDocument, id: NodeId, name: LocalName) -> usize {
 }
 
 /// Counts what is in the page. A cell's `rowspan` ends with the rows there are below it, as in browsers. On
-/// anything but a cell or a column these numbers mean nothing, and there they go.
-pub(crate) fn hold(doc: &mut HtmlDocument) -> Result<(), TooMany> {
+/// anything but a cell or a column these numbers mean nothing, and there they go. Answers how many columns
+/// its tables claim together, which is at least what they keep.
+pub(crate) fn hold(doc: &mut HtmlDocument) -> Result<usize, TooMany> {
+    let mut columns = 0;
     let mut shorter: Vec<(NodeId, usize)> = Vec::new();
     let mut stray: Vec<(NodeId, LocalName)> = Vec::new();
     {
         let base: &BaseDocument = doc;
-        let (mut elements, mut cells, mut spanned, mut columns) = (0, 0, 0, 0);
+        let (mut elements, mut cells, mut spanned) = (0, 0, 0);
         let mut open: Vec<NodeId> = base.try_root_element().map(|r| r.id).into_iter().collect();
         while let Some(id) = open.pop() {
             let Some(node) = base.get_node(id) else { continue };
@@ -125,7 +127,7 @@ pub(crate) fn hold(doc: &mut HtmlDocument) -> Result<(), TooMany> {
             page.clear_attribute(id, QualName::new(None, ns!(), attr));
         }
     }
-    Ok(())
+    Ok(columns)
 }
 
 #[cfg(test)]
@@ -142,7 +144,7 @@ mod tests {
         for (parts, kept) in [("<col style=width:2px span=10>", 10), ("<col style=width:2px span=1000>", 1000), ("<col style=width:2px span=4000>", 1000), ("<col style=width:2px span=900><col style=width:2px span=900>", 1000), ("<colgroup><col style=width:2px span=700><col style=width:2px span=2><col style=width:2px span=700></colgroup>", 1000)] {
             let html = format!("<table>{parts}<tr><td>one</td></tr></table>");
             let mut doc = HtmlDocument::from_html(&html, DocumentConfig { viewport: Some(Viewport::new(600, 400, 1.0, ColorScheme::Light)), ..Default::default() });
-            assert_eq!(hold(&mut doc), Ok(()));
+            assert!(hold(&mut doc).is_ok());
             doc.resolve(0.0);
             let columns: Vec<usize> = doc.tree().iter().filter_map(|(_, n)| match &n.element_data()?.special_data {
                 SpecialElementData::TableRoot(table) => Some(table.columns.len()),
