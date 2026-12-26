@@ -590,6 +590,8 @@ fn the_mouse_presses_at_once_and_moves_no_keys_to_a_button() {
             at_once(&mut ran, rune::Key::Enter);
             ran.beat();
         }
+        // (The last one, sent on as Space, comes with the next frame: before the next click.)
+        ran.beat();
         untouched(&ran, picked, tile);
     }
     ran.press("setup-turn-on");
@@ -613,4 +615,92 @@ fn settings_opened_just_before_it_gives_the_keys_to_its_button() {
     key(&mut ran, rune::Key::Escape, false);
     key(&mut ran, rune::Key::Enter, false);
     assert_eq!(act(&ran), Some(Act::Sort));
+}
+
+/// A button of OpenCode's that has the keys by the pointer, so without a ring: pressed and dragged off.
+fn on_start_without_a_ring(name: &str) -> Ran {
+    let mut ran = asked_about_opencode(name, inbox_api::OpenCodeHere::Stopped, false);
+    ran.rt.update(|s, tx| s.setup_pick(AiProviderId::OpenCode, tx));
+    ran.wait(0.4);
+    ran.rt.update(|_, tx| tx.focus("setup-open-start", false));
+    ran.wait(1.0);
+    assert_eq!(on(&ran).as_deref(), Some("setup-open-start"));
+    ran
+}
+
+/// The half second is from when the ring shows, not from when the keys came without one.
+#[test]
+fn a_ring_that_has_only_just_come_presses_nothing() {
+    let mut ran = on_start_without_a_ring("setup-new-ring");
+    // An arrow shows the ring, and Return comes with the next frame, and the next.
+    at_once(&mut ran, rune::Key::Down);
+    for _ in 0..4 {
+        ran.beat();
+        at_once(&mut ran, rune::Key::Enter);
+    }
+    ran.beat();
+    untouched(&ran, AiProviderId::OpenCode, "the ring has just come");
+}
+
+/// Without one, a Return shows it and does no more; the next, once it has been seen, presses.
+#[test]
+fn return_without_a_ring_shows_it_and_the_next_one_counts() {
+    let mut ran = on_start_without_a_ring("setup-no-ring");
+    key(&mut ran, rune::Key::Enter, false);
+    untouched(&ran, AiProviderId::OpenCode, "no ring yet");
+    assert_eq!(on(&ran).as_deref(), Some("setup-open-start"));
+    ran.wait(0.6);
+    key(&mut ran, rune::Key::Enter, false);
+    assert!(ran.rt.state.mail.opencode().busy, "started");
+}
+
+/// A click on one that needs a key, with none saved, is there to paste it; with one saved, and by the
+/// keys, the tile keeps them.
+#[test]
+fn a_click_goes_to_the_key_where_none_is_saved() {
+    use inbox_api::KeySource;
+    for (saved, click) in [(false, true), (true, true), (false, false)] {
+        let how = format!("saved {saved}, by a click {click}");
+        let mut ran = asked_about_opencode(&format!("setup-click-{saved}-{click}"), inbox_api::OpenCodeHere::Missing, false);
+        if click {
+            ran.press("setup-ai-anthropic");
+        } else {
+            ran.rt.update(|_, tx| tx.focus("setup-ai-anthropic", true));
+            ran.wait(0.4);
+            key(&mut ran, rune::Key::Enter, false);
+        }
+        untouched(&ran, AiProviderId::Anthropic, &how);
+        // Whether one is saved is the engine's to say: until then the keys go nowhere.
+        ran.wait(0.2);
+        assert_ne!(on(&ran).as_deref(), Some("input"), "{how}: before it's known");
+        let ai = &mut ran.rt.state.mail.ai;
+        ai.saving_config = false;
+        let c = ai.config.as_mut().expect("the settings");
+        (c.provider, c.key_source) = (AiProviderId::Anthropic, if saved { KeySource::Keychain } else { KeySource::None });
+        ran.wait(0.2);
+        assert_eq!(on(&ran).as_deref() == Some("input"), click && !saved, "{how}");
+        untouched(&ran, AiProviderId::Anthropic, &how);
+        if click && !saved {
+            for _ in 0..3 {
+                key(&mut ran, rune::Key::Enter, false);
+            }
+            untouched(&ran, AiProviderId::Anthropic, "Return with nothing in the field");
+        }
+    }
+}
+
+/// The same with the engine's own answers, from another AI's settings to this one's.
+#[test]
+fn a_click_waits_for_what_the_engine_says_of_the_key() {
+    let mut ran = window("setup-click-engine");
+    ran.rt.state.mail.ai.ask(AiReq::KeySet { provider: AiProviderId::OpenAi, key: Zeroizing::new("sk-made-up".into()) });
+    ran.wait(0.5);
+    go(&mut ran, Act::Sort);
+    for (p, field) in [(AiProviderId::Anthropic, true), (AiProviderId::OpenAi, false), (AiProviderId::Gemini, true)] {
+        let tile = format!("setup-ai-{}", p.slug());
+        ran.press(&tile);
+        ran.wait(0.5);
+        assert_eq!(on(&ran).as_deref() == Some("input"), field, "{tile}: {:?}", on(&ran));
+        assert!(!engine(&mut ran).0, "{tile}");
+    }
 }

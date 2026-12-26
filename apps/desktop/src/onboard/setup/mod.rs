@@ -227,8 +227,10 @@ pub struct Setup {
     sheet: bool,
     /// It has just closed: how many more looks at whether the button it gave the keys back to is there.
     looks: u8,
-    /// What has the keys, and since when, as looked at each frame (`setup_may_press`).
+    /// What shows that it has the keys, and since when, as looked at each frame (`setup_may_press`).
     keys_on: Option<(String, f64)>,
+    /// Picked by a click, and whether a key is saved for it isn't known yet: with none, its field is next.
+    clicked: Option<AiProviderId>,
     /// The AI that sorts was turned on by the page's own button, so what the page says of it holds.
     pub from_here: bool,
     failed: Option<String>,
@@ -274,6 +276,7 @@ impl Setup {
             sheet: false,
             looks: 0,
             keys_on: None,
+            clicked: None,
             from_here: false,
             failed: None,
             asked_ai: f64::NEG_INFINITY,
@@ -581,6 +584,11 @@ fn on_the_key(tx: &Tx) -> bool {
     tx.focused().is_some_and(|k| k.contains("setup-ai-key") || k.rsplit('/').next() == Some("input"))
 }
 
+/// What has the keys, where it shows: by its ring, or the caret in the key's field.
+fn shows_keys(tx: &Tx) -> Option<&str> {
+    tx.focused().filter(|_| tx.focus_visible() || on_the_key(tx))
+}
+
 /// A key for `p` is on this Mac already.
 pub fn kept(s: &App, p: AiProviderId) -> bool {
     s.mail.ai.config.as_ref().is_some_and(|c| c.provider == p && c.key_source != KeySource::None)
@@ -653,16 +661,38 @@ impl App {
     }
 
     /// Whether a press may turn AI on, or start something for it. The pointer's may. A key's only on a
-    /// button that has shown it has the keys for a moment: one Return too many, or one meant for what was
-    /// there before, does nothing, and the moment begins again.
-    pub(crate) fn setup_may_press(&mut self, tx: &Tx) -> bool {
+    /// button that has shown for a moment that it has the keys: one Return too many, or one meant for what
+    /// was there before, does nothing but show it, and the moment begins again.
+    pub(crate) fn setup_may_press(&mut self, tx: &mut Tx) -> bool {
         let Some(x) = &mut self.onboard.setup else { return false };
         if !tx.by_keys() {
             return true;
         }
         let now = x.now;
-        let seen = x.keys_on.as_mut().filter(|(k, _)| tx.focused() == Some(k.as_str())).is_some_and(|(_, since)| now - std::mem::replace(since, now) >= SEEN);
-        seen && !tx.key_repeat() && (tx.focus_visible() || on_the_key(tx))
+        if let Some((_, since)) = x.keys_on.as_mut().filter(|(k, _)| shows_keys(tx) == Some(k.as_str())) {
+            return now - std::mem::replace(since, now) >= SEEN && !tx.key_repeat();
+        }
+        if let Some(k) = tx.focused().filter(|_| shows_keys(tx).is_none()).map(str::to_owned) {
+            tx.focus(k, true);
+        }
+        false
+    }
+
+    /// A click on an AI that needs a key goes to its field, to paste it, once it's known that none is
+    /// saved: with one, Return there would turn it on.
+    fn setup_after_click(&mut self, tx: &mut Tx) {
+        let Some(x) = &mut self.onboard.setup else { return };
+        let Some(p) = x.clicked else { return };
+        let known = x.rehearsal.is_some() || !self.mail.ai.saving_config && self.mail.ai.config.as_ref().is_some_and(|c| c.provider == p);
+        if x.act == Act::Sort && x.brain.picked() == Some(p) && !known {
+            return;
+        }
+        x.clicked = None;
+        let there = x.act == Act::Sort && matches!(x.brain, Brain::Pick(Some(q)) if q == p);
+        let elsewhere = tx.focused().is_some_and(|k| k != format!("setup-ai-{}", p.slug()));
+        if there && !elsewhere && !kept(self, p) && *self.mail.overlay() == crate::mail::Overlay::None {
+            tx.focus_when_shown("setup-ai-key", false);
+        }
     }
 
     /// A button that had the keys and goes, as OpenCode is found, started and connected or an AI is asked,
@@ -734,6 +764,7 @@ impl App {
             self.setup_next(tx);
             return;
         }
+        x.clicked = (p.needs_key() && !tx.by_keys()).then_some(p);
         if matches!(&x.brain, Brain::Pick(Some(was)) if *was == p) {
             return;
         }
@@ -992,10 +1023,11 @@ impl App {
         self.setup_try(now, tx);
         self.setup_keep_off(tx);
         if let Some(x) = &mut self.onboard.setup
-            && x.keys_on.as_ref().map(|(k, _)| k.as_str()) != tx.focused()
+            && x.keys_on.as_ref().map(|(k, _)| k.as_str()) != shows_keys(tx)
         {
-            x.keys_on = tx.focused().map(|k| (k.to_owned(), now));
+            x.keys_on = shows_keys(tx).map(|k| (k.to_owned(), now));
         }
+        self.setup_after_click(tx);
         let still = crate::shell::turn::reduced() || self.mail.settings().reduce_motion;
         let here = view::download(self).0;
         let Some(x) = &mut self.onboard.setup else { return };
