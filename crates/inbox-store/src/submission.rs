@@ -754,7 +754,47 @@ pub(super) fn reconcile_copy(
     // Round 12: by the ID the provider answered the send with as well as by Message-ID: Gmail
     // may give a sent message a Message-ID of its own, and the local copy then stayed beside
     // Gmail's for good (two in Sent, the local one refusing every action as unbound).
-    let row:Option<(i64,String,String)>=tx.query_row("SELECT s.id,s.local_entry,local.conversation FROM submission s JOIN entries local ON(local.a,local.id)=(s.a,s.local_entry) JOIN entries server ON server.a=s.a AND server.id=?2 WHERE s.a=?1 AND ((?3!='' AND s.mid=?3) OR s.remote_entry=?2) AND s.state='accepted' AND lower(server.endpoint)=lower(s.sender) AND (s.remote_entry IS NULL OR s.remote_entry=server.id) AND EXISTS(SELECT 1 FROM memberships l JOIN memberships m ON(l.a,l.box)=(m.a,m.box) WHERE l.a=s.a AND l.entry=local.id AND m.entry=server.id)",params![a,entry,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    // When a server rewrites From to another of the account's own addresses, note_from above keeps
+    // the warning; reconciliation still replaces the local :out: copy, while refusing any copy
+    // whose sender is not the account's own (unless matched by the provider's own remote_entry).
+    let has = |table: &str| -> Result<bool> {
+        Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)", [table], |r| r.get(0))?)
+    };
+    let imap_own = if has("imap_accounts")? {
+        " OR EXISTS(SELECT 1 FROM imap_accounts ia WHERE ia.a=s.a AND instr(ia.username,'@')>0 AND lower(ia.username)=lower(server.endpoint))"
+    } else {
+        ""
+    };
+    let send_as_own = if has("send_as")? {
+        " OR EXISTS(SELECT 1 FROM send_as sa WHERE sa.a=s.a AND sa.verified AND lower(sa.address)=lower(server.endpoint))"
+    } else {
+        ""
+    };
+    let addr_own = if has("account_address")? {
+        " OR EXISTS(SELECT 1 FROM account_address aa WHERE aa.a=s.a AND aa.confirmed AND lower(aa.address)=lower(server.endpoint))"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT s.id,s.local_entry,local.conversation
+           FROM submission s
+           JOIN entries local ON(local.a,local.id)=(s.a,s.local_entry)
+           JOIN entries server ON server.a=s.a AND server.id=?2
+          WHERE s.a=?1
+            AND ((?3!='' AND s.mid=?3) OR s.remote_entry=?2)
+            AND s.state='accepted'
+            AND (
+                lower(server.endpoint)=lower(s.sender)
+                OR s.remote_entry=server.id
+                OR EXISTS(SELECT 1 FROM accounts ac WHERE ac.id=s.a AND lower(ac.endpoint)=lower(server.endpoint))
+                {imap_own}{send_as_own}{addr_own}
+            )
+            AND (s.remote_entry IS NULL OR s.remote_entry=server.id)
+            AND EXISTS(SELECT 1 FROM memberships l JOIN memberships m ON(l.a,l.box)=(m.a,m.box) WHERE l.a=s.a AND l.entry=local.id AND m.entry=server.id)"
+    );
+    let row: Option<(i64, String, String)> = tx
+        .query_row(&sql, params![a, entry, mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
     if let Some((id, local, old)) = row {
         // Round 12: a message sent with files keeps the provider's own root part, so reading it
         // gives its real structure, files included (the local copy holds only its text: bound
@@ -1993,6 +2033,138 @@ mod tests {
         let maybe = make(&mut store, 201, over_hour_ago)?;
         store.refuse_maybe_sent(maybe, None)?;
         assert_eq!(store.join_unsent(a, now_ms)?, JoinUnsent::Work);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_copy_replaces_local_when_server_rewrites_from_to_own_address() -> Result<()> {
+        let (_dir, mut store) = store("reconcile-rewritten")?;
+        store.init_later()?;
+        store.enable_projection(0)?;
+        let a = "me@x.test";
+        let sent_box = format!("{a}:s");
+        let alias = "alias@custom.test";
+        account(&store.db, a)?;
+        store.db.execute(
+            "INSERT INTO account_address VALUES(?1,?2,'Me',1,1000)",
+            params![a, alias],
+        )?;
+
+        let make_accepted = |store: &mut Store, mid_hint: &str| -> Result<(i64, String)> {
+            let mut d = inbox_mail::make_draft(a, &[a.into(), alias.into()], inbox_mail::Mode::New, None)
+                .expect("draft");
+            d.fields.to = vec!["alice@x.test".into()];
+            d.fields.subject = format!("Subj {mid_hint}");
+            d.fields.body = "Body".into();
+            d.from = Some(alias.into());
+            store.save_new_draft(&d)?;
+            let f = inbox_mail::freeze_at(&d, "Me", alias, 2000, 0, &[]).expect("freeze");
+            let mid = f.mid.clone();
+            let id = store.hold(&d, f, "Me", alias, 2000, None, 10_000)?;
+            store.send_state(id, "submitting")?;
+            store.accepted(id, None, &format!("t:{mid_hint}"), &sent_box, "provider", 2000)?;
+            Ok((id, mid))
+        };
+
+        // Case 1: Server rewrites From to the account's own primary address.
+        let (sub_own, mid_own) = make_accepted(&mut store, "own")?;
+        store.ingest_target(a, vec![
+            s::Change::Entry(s::Entry {
+                key: "srv:own".into(),
+                conversation: "t:own".into(),
+                date_ms: 2000,
+                author: s::Actor { name: "Me".into(), endpoint: Some(a.into()) },
+                preview: "Body".into(),
+                size_estimate: None,
+                unread: false,
+                starred: false,
+                to: vec![],
+                cc: vec![],
+                collections: vec![sent_box.clone()],
+                parts: vec![],
+                quoted: None,
+                invite: None,
+            }),
+            s::Change::MailHeaders {
+                entry: "srv:own".into(),
+                headers: s::MailHeaders {
+                    unsubscribe: None,
+                    unsubscribe_post: false,
+                    bcc: vec![],
+                    delivery_addresses: Default::default(),
+                    mid: mid_own,
+                    refs: vec![],
+                    reply_to: vec![],
+                    subject: "Subj own".into(),
+                    signals: Default::default(),
+                    authenticated: None,
+                },
+            },
+        ])?;
+
+        // Rewritten-From check MUST still be recorded.
+        let (passed, why): (i64, Option<String>) = store.db.query_row(
+            "SELECT passed, why FROM identity_check WHERE a=?1 AND address=?2",
+            params![a, alias],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((passed, why.as_deref()), (0, Some("rewritten")), "note_from warning must stay");
+
+        // Local :out: placeholder MUST be reconciled and deleted (no duplicate in Sent).
+        let local_left: Option<String> = store.db.query_row(
+            "SELECT local_entry FROM submission WHERE id=?1",
+            [sub_own],
+            |r| r.get(0),
+        )?;
+        assert_eq!(local_left, None, "local_entry must be cleared after server copy arrives");
+        let sent_count: i64 = store.db.query_row(
+            "SELECT count(*) FROM entries WHERE a=?1 AND conversation='t:own'",
+            [a],
+            |r| r.get(0),
+        )?;
+        assert_eq!(sent_count, 1, "only the server Sent copy must remain");
+
+        // Case 2: An unrelated third-party sender with the same Message-ID MUST NOT reconcile.
+        let (sub_spoof, mid_spoof) = make_accepted(&mut store, "spoof")?;
+        store.ingest_target(a, vec![
+            s::Change::Entry(s::Entry {
+                key: "srv:spoof".into(),
+                conversation: "t:spoof".into(),
+                date_ms: 2000,
+                author: s::Actor { name: "Stranger".into(), endpoint: Some("stranger@evil.test".into()) },
+                preview: "Body".into(),
+                size_estimate: None,
+                unread: false,
+                starred: false,
+                to: vec![],
+                cc: vec![],
+                collections: vec![sent_box],
+                parts: vec![],
+                quoted: None,
+                invite: None,
+            }),
+            s::Change::MailHeaders {
+                entry: "srv:spoof".into(),
+                headers: s::MailHeaders {
+                    unsubscribe: None,
+                    unsubscribe_post: false,
+                    bcc: vec![],
+                    delivery_addresses: Default::default(),
+                    mid: mid_spoof,
+                    refs: vec![],
+                    reply_to: vec![],
+                    subject: "Subj spoof".into(),
+                    signals: Default::default(),
+                    authenticated: None,
+                },
+            },
+        ])?;
+        let spoof_local: Option<String> = store.db.query_row(
+            "SELECT local_entry FROM submission WHERE id=?1",
+            [sub_spoof],
+            |r| r.get(0),
+        )?;
+        assert!(spoof_local.is_some(), "unrelated sender must NOT reconcile our local :out: copy");
         Ok(())
     }
 }
