@@ -941,6 +941,7 @@ attach::clean_partial(&o.profile);
         }
     }
     crate::log::ok_or_note("settle stale chat messages", w.store.settle_stale_chat_messages());
+    w.open_keeps_to_no_ai();
     w.aplos_sort_with_new_rules();
     w.aplos_auto_catchup();
     if w.store.triage_counts().ok().is_some_and(|(q, _)| q > 0) {

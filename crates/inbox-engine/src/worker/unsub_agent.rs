@@ -6,6 +6,7 @@
 //! "agent"), which is what later mail from the list is measured against.
 use super::*;
 use inbox_store::unsubscribe::Unsubscribe;
+use std::sync::atomic::Ordering;
 
 mod session;
 
@@ -45,15 +46,18 @@ impl Worker {
         let host = reqwest::Url::parse(&url).ok().and_then(|p| p.host_str().map(str::to_owned)).unwrap_or_default();
         let title = format!("Unsubscribe from {host}");
         let test = self.fixture;
+        let (mine, generation) = (self.open.generation.load(Ordering::SeqCst), self.open.generation.clone());
         crate::log::note("unsubscribe: handed to OpenCode's agent", &host);
         self.jobs.spawn(async move {
             let result = caught("unsubscribe", async {
                 // One-click's own rule for where a message may send anyone (nothing is sent here).
                 source_gmail::one_click_gate(&url, test).await.map_err(Fault::from)?;
-                if !client.answers().await {
+                // Disconnected, or no AI chosen, since it was asked: it goes no further.
+                let connected = || generation.load(Ordering::SeqCst) == mine;
+                if !connected() || !client.answers().await {
                     return Ok(Outcome::Away);
                 }
-                Ok(session::unsubscribe(&client.base, &client.password, &url, &address, &title).await)
+                Ok(session::unsubscribe(&client.base, &client.password, &url, &address, &title, connected).await)
             })
             .await;
             Done::UnsubscribedAgent { id, a, message, run: Run(place), result }

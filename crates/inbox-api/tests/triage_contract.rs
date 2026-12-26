@@ -695,6 +695,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         personal_context: "I lead engineering at Fieldnote.".into(),
         catchup_scope: TriageCatchupScope::Last30Days,
         disabled_accounts: std::collections::BTreeSet::from(["acct-archive".to_owned()]),
+        off: true,
     };
     assert_eq!(round_trip(&custom_cfg), custom_cfg);
 
@@ -706,6 +707,8 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
     assert_eq!(legacy_cfg.personal_context, "");
     assert_eq!(legacy_cfg.catchup_scope, TriageCatchupScope::ActiveAnd14Days);
     assert!(legacy_cfg.disabled_accounts.is_empty());
+    // An AI somebody has on stays on, and one that is on isn't sent as anything new.
+    assert!(!legacy_cfg.off && !serde_json::to_string(&legacy_cfg).unwrap().contains("\"off\""));
     assert_eq!(legacy_cfg.triage_reasoning, ReasoningLevel::Auto);
     assert_eq!(legacy_cfg.chat_reasoning, ReasoningLevel::Auto);
 
@@ -732,6 +735,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         personal_context: Some("Prefer concise replies.".into()),
         catchup_scope: Some(TriageCatchupScope::Last90Days),
         set_account_enabled: Some(("work".into(), false)),
+        off: Some(false),
     };
     assert_eq!(round_trip(&patch), patch);
 

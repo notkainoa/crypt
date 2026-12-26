@@ -5,7 +5,7 @@
 //! `app/chips.rs`, `app/write.rs`, and `app/followup.rs`.
 
 use inbox_api::{
-    ActionKind, ConfirmationPolicy, DraftTone, HomeSection, Key, KeySource, RecentSearchItem, SidebarBucket, SuggestedAction, TriageFile, TriageFiled, TriagePlace,
+    ActionKind, ConfirmationPolicy, DraftTone, HomeSection, Key, RecentSearchItem, SidebarBucket, SuggestedAction, TriageFile, TriageFiled, TriagePlace,
 };
 use rune::{PopupItem, PopupMenu, Tx};
 
@@ -834,7 +834,7 @@ impl App {
                 .ai
                 .config
                 .as_ref()
-                .is_none_or(|c| c.provider.needs_key() && c.key_source == KeySource::None)
+                .is_none_or(|c| !c.can_ask())
     }
 
     /// Handles `Event::ComposeFromNotes { tone }` (`⌘J` / sparkle button in Reply and New Compose).

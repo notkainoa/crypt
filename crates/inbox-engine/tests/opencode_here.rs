@@ -128,6 +128,8 @@ struct StandIn {
     sorters_first: bool,
     /// Everything it was sent to read: path and body.
     asked: Mutex<Vec<(String, String)>>,
+    /// Where every call went.
+    paths: Mutex<Vec<String>>,
     /// Calls that brought the password.
     with_password: AtomicUsize,
     /// Calls of any kind.
@@ -173,6 +175,7 @@ impl StandIn {
         };
         let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
         let known = head.to_ascii_lowercase().contains("authorization: basic");
+        self.paths.lock().expect("paths").push(path.clone());
         self.with_password.fetch_add(usize::from(known), Ordering::SeqCst);
         if !body.is_empty() {
             self.asked.lock().expect("asked").push((path.clone(), body));
@@ -211,6 +214,13 @@ impl StandIn {
                 "/api/model" => format!(r#"{{"data":[{free},{own},{unpriced}]}}"#),
                 _ => format!(r#"{{"data":[{sorter}]}}"#),
             })
+        } else if path == "/api/session" {
+            (200, r#"{"data":{"id":"s1"}}"#.to_owned())
+        } else if path.contains("/api/session/") {
+            if path.ends_with("/wait") {
+                std::thread::sleep(Duration::from_millis(self.thinks.load(Ordering::SeqCst) as u64));
+            }
+            (200, r#"{"data":[]}"#.to_owned())
         } else {
             let decides = path.ends_with("/decisions");
             std::thread::sleep(Duration::from_millis(self.thinks.load(Ordering::SeqCst) as u64));
@@ -371,6 +381,179 @@ impl App {
         std::thread::sleep(Duration::from_millis(300));
     }
 }
+impl App {
+    /// All that goes over the connection to OpenCode, asked for once: what `everything_that_sends_mail`
+    /// asks, and a question and a search that found nothing.
+    fn all_that_uses_the_connection(&mut self) {
+        self.everything_that_sends_mail();
+        let asks = [
+            Command::Know(inbox_api::know::Know::Interpret { text: "mail about lunch on Friday".into() }),
+        ];
+        for ask in asks {
+            let _any = self.try_ask(ask);
+        }
+        if let Answer::Know(inbox_api::know::KnowAnswer::Asked(asked)) = self.ask(Command::Know(inbox_api::know::Know::Ask { question: "When is lunch on Friday?".into() })) {
+            // As the app says it, whatever the answer said of writing.
+            let _any = self.try_ask(Command::Know(inbox_api::know::Know::Write { asked: inbox_api::know::Asked { can_write: true, ..asked } }));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    /// Unsubscribing by its agent, refused for want of a connection. (With one it gets as far as the
+    /// list's page, which isn't there.)
+    fn has_no_agent(&mut self) -> bool {
+        let ask = Command::Unsubscribe { key: Key::new("a", "c1"), message: "e1".into(), how: inbox_api::UnsubscribeHow::Agent };
+        matches!(self.try_ask(ask), Err(Fault::Provider(why)) if why.reason == "openCodeOff")
+    }
+    fn no_ai(&mut self) {
+        assert!(self.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() }).off);
+    }
+}
+
+/// "No AI" and OpenCode: connected before it, nothing goes over the connection, also after a restart,
+/// and what is asked of the rules here still works.
+#[test]
+fn no_ai_ends_a_connection() {
+    if !alone("no_ai_ends_a_connection") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.choose();
+    assert!(app.opencode(CONNECT).on);
+    app.set(AiConfigPatch { chat_model: Some("mine/plain-1".into()), ..AiConfigPatch::default() });
+    drop(app);
+    deliver();
+    let mut app = App::open();
+    app.all_that_uses_the_connection();
+    let asked = it.asked().len();
+    assert!(asked >= 4, "with it on, all of this is asked: {:?}", it.asked());
+    assert!(!app.has_no_agent());
+    app.no_ai();
+    let calls = it.calls.load(Ordering::SeqCst);
+    for restart in [false, true] {
+        if restart {
+            drop(app);
+            app = App::open();
+        }
+        assert!(!app.opencode(Command::OpenCodeStatus).on && app.config().off, "restart: {restart}");
+        app.all_that_uses_the_connection();
+        assert!(app.has_no_agent());
+        assert_eq!(it.calls.load(Ordering::SeqCst), calls, "restart: {restart}, {:?}", &it.asked()[asked..]);
+    }
+    let again = Command::TriageRunInbox { mode: inbox_api::TriageRunMode::RetriageAll, scope: None };
+    app.try_ask(again).expect("the rules here sort again");
+}
+
+/// An agent that is unsubscribing just then is stopped, and what it said doesn't count.
+#[test]
+fn no_ai_stops_the_agent_that_unsubscribes() {
+    if !alone("no_ai_stops_the_agent_that_unsubscribes") {
+        return;
+    }
+    let it = StandIn { thinks: AtomicUsize::new(8000), ..StandIn::default() }.start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    assert!(app.opencode(CONNECT).on);
+    drop(app);
+    deliver();
+    let mut app = App::open();
+    let ask = Command::Unsubscribe { key: Key::new("a", "c1"), message: "e1".into(), how: inbox_api::UnsubscribeHow::Agent };
+    let id = app.engine.submit(ask).expect("submit");
+    let went = |end: &str| it.paths.lock().expect("paths").iter().any(|p| p.ends_with(end));
+    let end = Instant::now() + Duration::from_secs(20);
+    while !went("/wait") {
+        assert!(Instant::now() < end, "the agent never started: {:?}", it.paths.lock().expect("paths"));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.no_ai();
+    let since = Instant::now();
+    let answer = app.until("its answer", |e| match e {
+        Event::Reply { id: got, result } if got == id => Some(result),
+        _ => None,
+    });
+    assert!(answer.is_err() && since.elapsed() < Duration::from_secs(5), "{answer:?} after {:?}", since.elapsed());
+    assert!(went("/interrupt"), "the agent goes on: {:?}", it.paths.lock().expect("paths"));
+}
+
+/// Chosen while the connection is still being made: it doesn't land after it, nor at the next start.
+#[test]
+fn no_ai_ends_a_connection_still_being_made() {
+    if !alone("no_ai_ends_a_connection_still_being_made") {
+        return;
+    }
+    let it = StandIn { warming: AtomicUsize::new(3), ..StandIn::default() }.start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.choose();
+    app.set(AiConfigPatch { chat_model: Some("mine/plain-1".into()), ..AiConfigPatch::default() });
+    let connecting = app.engine.submit(CONNECT).expect("submit");
+    let end = Instant::now() + Duration::from_secs(10);
+    while it.calls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < end, "it never got that far");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.no_ai();
+    let answer = app.until("the connection's answer", |e| match e {
+        Event::Reply { id, result } if id == connecting => Some(result),
+        _ => None,
+    });
+    assert!(!matches!(answer, Ok(Answer::OpenCode(OpenCode { on: true, .. }))), "{answer:?}");
+    drop(app);
+    deliver();
+    let mut app = App::open();
+    assert!(!app.opencode(Command::OpenCodeStatus).on && app.config().off);
+    app.all_that_uses_the_connection();
+    assert!(app.has_no_agent());
+    assert_eq!(it.asked(), []);
+}
+
+/// Connecting under "No AI" is refused, whoever asks: the mark is the person's to take back.
+#[test]
+fn no_ai_refuses_a_connection() {
+    if !alone("no_ai_refuses_a_connection") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.set(AiConfigPatch { provider: Some(AiProviderId::OpenCode), chat_model: Some("mine/plain-1".into()), ..AiConfigPatch::default() });
+    app.no_ai();
+    let typed = Command::ConnectOpenCode { address: Some(format!("http://127.0.0.1:{}", it.port)), password: Some(PASSWORD.to_owned().into()) };
+    for connect in [CONNECT, Command::StartOpenCode, typed] {
+        let answer = app.try_ask(connect);
+        assert!(matches!(&answer, Err(Fault::Provider(why)) if why.reason == "noAi"), "{answer:?}");
+    }
+    assert!(!app.opencode(Command::OpenCodeStatus).on && app.config().off);
+    assert_eq!(it.calls.load(Ordering::SeqCst), 0);
+    // Chosen again, it connects as ever.
+    assert!(!app.choose().off);
+    assert!(app.opencode(CONNECT).on);
+}
+
+/// Both kept, as an earlier version leaves them when OpenCode is connected in it: "No AI" holds.
+#[test]
+fn no_ai_holds_at_a_start_with_a_connection_kept() {
+    if !alone("no_ai_holds_at_a_start_with_a_connection_kept") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.set(AiConfigPatch { provider: Some(AiProviderId::OpenCode), chat_model: Some("mine/plain-1".into()), ..AiConfigPatch::default() });
+    assert!(app.opencode(CONNECT).on);
+    drop(app);
+    deliver();
+    // (`deliver` has waited for the mailbox to be free.)
+    Store::open(&home().join("profile"), true).expect("the mailbox").patch_ai_config(&AiConfigPatch { off: Some(true), ..AiConfigPatch::default() }, 1).expect("kept");
+    let calls = it.calls.load(Ordering::SeqCst);
+    let mut app = App::open();
+    assert!(!app.opencode(Command::OpenCodeStatus).on && app.config().off);
+    app.all_that_uses_the_connection();
+    assert!(app.has_no_agent());
+    assert_eq!(it.calls.load(Ordering::SeqCst), calls, "{:?}", it.asked());
+}
+
 /// A mail that arrived after OpenCode was connected, put into the mailbox while the app is closed.
 fn deliver() {
     deliver_some(1);
@@ -415,6 +598,9 @@ fn deliver_some(many: usize) {
     for n in 1..=many {
         st.cache_message_parts("a", &format!("e{n}"), None, vec![("body".into(), words.as_bytes().to_vec(), Some(words.into()))], None, false).expect("text");
     }
+    // The first has a list to unsubscribe from.
+    let headers = s::MailHeaders { unsubscribe: Some("<https://127.0.0.1:1/unsubscribe>".into()), unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: "<e1@friends.example>".into(), refs: vec![], reply_to: vec![], subject: "Lunch on Friday?".into(), signals: Default::default(), authenticated: None };
+    st.remember_headers("a", "e1", &headers).expect("headers");
     st.checkpoint().expect("checkpoint");
 }
 const CONNECT: Command = Command::ConnectOpenCode { address: None, password: None };

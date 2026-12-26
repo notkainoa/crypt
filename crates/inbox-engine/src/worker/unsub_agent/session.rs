@@ -256,14 +256,19 @@ impl Server<'_> {
     }
 }
 
+/// How often a run looks whether it may go on.
+const LOOK: Duration = Duration::from_millis(200);
+
 /// Unsubscribe `address` from the list at `url` through the agent of the OpenCode server at
-/// `base`; `title` names the session in the person's OpenCode.
+/// `base`; `title` names the session in the person's OpenCode. The agent is stopped once OpenCode isn't
+/// `connected` any more.
 pub(super) async fn unsubscribe(
     base: &str,
     password: &str,
     url: &str,
     address: &str,
     title: &str,
+    connected: impl Fn() -> bool,
 ) -> Said {
     let Some(http) = http() else { return Said::Failed };
     let server = Server {
@@ -276,8 +281,17 @@ pub(super) async fn unsubscribe(
         Err(outcome) => return outcome,
     };
     let mut answer = Said::Failed;
-    if server.ask(&id, &prompt(url, address)).await {
-        if server.idle(&id).await {
+    if connected() && server.ask(&id, &prompt(url, address)).await {
+        let stopped = async {
+            while connected() {
+                tokio::time::sleep(LOOK).await;
+            }
+        };
+        let idle = tokio::select! {
+            idle = server.idle(&id) => idle,
+            () = stopped => false,
+        };
+        if idle {
             answer = server.reply(&id).await.map_or(Said::Failed, |text| said(&text));
         } else {
             server.interrupt(&id).await;

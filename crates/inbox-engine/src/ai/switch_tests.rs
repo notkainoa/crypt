@@ -37,6 +37,8 @@ struct Provider {
     address: String,
     sorted: Arc<AtomicUsize>,
     turned_away: Arc<AtomicUsize>,
+    /// Requests of any kind, a list of models among them.
+    calls: Arc<AtomicUsize>,
 }
 
 impl Provider {
@@ -49,6 +51,8 @@ impl Provider {
         let address = format!("http://{}", listener.local_addr().expect("an address"));
         let (sorted, turned_away) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (yes, no) = (sorted.clone(), turned_away.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let any = calls.clone();
         // Ends with the test's process.
         std::thread::spawn(move || {
             while let Ok((mut socket, _)) = listener.accept() {
@@ -67,6 +71,7 @@ impl Provider {
                 }
                 let text = String::from_utf8_lossy(&request);
                 let good = text.contains(works);
+                any.fetch_add(1, Ordering::SeqCst);
                 if text.contains("/chat/completions") {
                     if good { &yes } else { &no }.fetch_add(1, Ordering::SeqCst);
                 }
@@ -75,10 +80,13 @@ impl Provider {
                 let _sent = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
-        Provider { address, sorted, turned_away }
+        Provider { address, sorted, turned_away, calls }
     }
     fn sorted(&self) -> usize {
         self.sorted.load(Ordering::SeqCst)
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
     fn turned_away(&self) -> usize {
         self.turned_away.load(Ordering::SeqCst)
@@ -155,6 +163,20 @@ impl App {
     fn with(name: &str, address: &str, days: i64, trash: bool, scope: TriageCatchupScope) -> App {
         let folder = Folder(std::env::temp_dir().join(format!("aplos-ai-switch-{name}-{}", std::process::id())));
         seed(&folder.0, days, trash);
+        let mut app = App::open(folder);
+        app.key("sk-one");
+        app.set(AiConfigPatch {
+            provider: Some(AiProviderId::OpenAi),
+            triage_model: Some("model-one".into()),
+            custom_base_url: Some(address.to_owned()),
+            auto_triage: Some(true),
+            catchup_scope: Some(scope),
+            ..AiConfigPatch::default()
+        });
+        app
+    }
+    /// The app on the mailbox in this folder, as it was left.
+    fn open(folder: Folder) -> App {
         let mut options = Options::new(folder.0.clone());
         options.fixture = true;
         options.automatic_sync = false;
@@ -172,17 +194,18 @@ impl App {
                 None => std::thread::sleep(Duration::from_millis(5)),
             }
         }
-        let mut app = App { engine, _folder: folder };
-        app.key("sk-one");
-        app.set(AiConfigPatch {
-            provider: Some(AiProviderId::OpenAi),
-            triage_model: Some("model-one".into()),
-            custom_base_url: Some(address.to_owned()),
-            auto_triage: Some(true),
-            catchup_scope: Some(scope),
-            ..AiConfigPatch::default()
-        });
-        app
+        App { engine, _folder: folder }
+    }
+    /// Quit, and started again on the same mailbox once it is free.
+    fn restarted(self) -> App {
+        let App { engine, _folder: folder } = self;
+        drop(engine);
+        let until = Instant::now() + Duration::from_secs(30);
+        while inbox_store::Store::open(&folder.0, true).is_err() {
+            assert!(Instant::now() < until, "the mailbox stayed in use");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        App::open(folder)
     }
 
     fn ask(&mut self, command: Command) -> Answer {
@@ -250,8 +273,205 @@ fn given_up(name: &str, provider: &Provider, change: impl FnOnce(&mut App)) {
 #[test]
 fn another_provider_gets_the_mail_the_first_gave_up_on() {
     let provider = Provider::start("llama3.2:latest", BUSY);
-    given_up("provider", &provider, |app| app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() }));
+    given_up("provider", &provider, |app| app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), auto_triage: Some(true), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() }));
     assert_eq!((provider.turned_away(), provider.sorted()), (3, 1));
+}
+
+/// "No AI": sorting again and Ask leave the provider alone, though its key is still here, and it is the
+/// same one as before once it is chosen again, which starts nothing by itself.
+#[test]
+fn no_ai_asks_nobody_until_one_is_chosen_again() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("none", &provider.address);
+    app.settled();
+    assert_eq!(provider.sorted(), 1);
+    app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+    let again = || Command::TriageRunInbox { mode: inbox_api::TriageRunMode::RetriageAll, scope: None };
+    app.ask(again());
+    app.settled();
+    app.ask(Command::AiChatSend(inbox_api::AiChatRequest { session_id: None, text: "What did Alex ask?".into(), scope: Default::default() }));
+    // Long enough for a request that was on its way.
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!((provider.sorted(), provider.turned_away()), (1, 0), "asked while there is no AI");
+    let Answer::AiConfig(now) = app.ask(Command::AiConfigGet) else { panic!("no settings") };
+    assert!(now.off && !now.auto_triage && !now.can_ask() && now.key_source == inbox_api::KeySource::Keychain, "{now:?}");
+
+    app.set(AiConfigPatch { provider: Some(AiProviderId::OpenAi), ..AiConfigPatch::default() });
+    let Answer::AiConfig(now) = app.ask(Command::AiConfigGet) else { panic!("no settings") };
+    assert!(now.can_ask() && !now.auto_triage && now.triage_model == "model-one", "{now:?}");
+    assert_eq!(provider.sorted(), 1, "choosing it asks nothing");
+    app.ask(again());
+    // (The mail counts as sorted all along, so its answer is what is waited for.)
+    let until = Instant::now() + Duration::from_secs(30);
+    while provider.sorted() < 2 {
+        assert!(Instant::now() < until, "sorting again asked nobody");
+        app.settled();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The model the one mail was last sorted with, read once the engine has let go of the mailbox.
+fn sorted_by(app: App) -> Option<String> {
+    let App { engine, _folder: folder } = app;
+    drop(engine);
+    for _ in 0..600 {
+        if let Ok(store) = inbox_store::Store::open(&folder.0, true) {
+            return store.triage_record("work", "c1").expect("the record").and_then(|(r, _)| r.model);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the mailbox stayed in use")
+}
+
+/// Waits until the provider has got request `n`: it is being answered now.
+fn asked(provider: &Provider, n: usize) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while provider.sorted() < n {
+        assert!(Instant::now() < until, "request {n} never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// "No AI" while a provider is sorting the mail: its answer isn't used and nothing follows it. The
+/// first round, left alone, shows that the answer would have counted.
+#[test]
+fn no_ai_throws_away_a_sorting_that_is_on_its_way() {
+    const TAKES: Duration = Duration::from_millis(1500);
+    for off in [false, true] {
+        let provider = Provider::slow("", BUSY, TAKES);
+        let mut app = App::start(&format!("on-its-way-{off}"), &provider.address);
+        asked(&provider, 1);
+        if off {
+            app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+        }
+        std::thread::sleep(TAKES + Duration::from_millis(700));
+        app.settled();
+        assert_eq!((provider.sorted(), provider.turned_away()), (1, 0), "off: {off}");
+        assert_eq!(sorted_by(app).is_some(), !off, "off: {off}");
+    }
+}
+
+/// What was cut off still stands in the queue, as asked for by the person. Quit at once and started
+/// again, it goes to nobody, nor once an AI is chosen again. The first round, without "No AI", shows
+/// that it stands there: it is asked again.
+#[test]
+fn what_no_ai_cut_off_is_not_asked_after_a_restart() {
+    const TAKES: Duration = Duration::from_millis(1500);
+    for off in [false, true] {
+        let provider = Provider::slow("", BUSY, TAKES);
+        let mut app = App::start(&format!("cut-off-{off}"), &provider.address);
+        asked(&provider, 1);
+        app.settled();
+        let before = provider.sorted();
+        app.ask(Command::TriageRunInbox { mode: inbox_api::TriageRunMode::RetriageAll, scope: None });
+        asked(&provider, before + 1);
+        if off {
+            app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+        }
+        let mut app = app.restarted();
+        app.key("sk-one");
+        if !off {
+            asked(&provider, before + 2);
+            continue;
+        }
+        std::thread::sleep(TAKES + Duration::from_millis(700));
+        assert_eq!(provider.sorted(), before + 1, "after the restart");
+        app.set(AiConfigPatch { provider: Some(AiProviderId::OpenAi), ..AiConfigPatch::default() });
+        std::thread::sleep(TAKES + Duration::from_millis(700));
+        assert_eq!(provider.sorted(), before + 1, "once an AI is chosen again");
+    }
+}
+
+/// The same while a draft is being written, and an answer in Ask.
+#[test]
+fn no_ai_throws_away_a_draft_and_an_answer_that_are_on_their_way() {
+    let provider = Provider::slow("", BUSY, Duration::from_millis(1500));
+    let mut app = App::start("draft-on-its-way", &provider.address);
+    asked(&provider, 1);
+    app.settled();
+    let before = provider.sorted();
+    let draft = Command::AiDraftReply { thread_key: inbox_api::Key::new("work", "c1"), instruction: None, tone: None };
+    let id = app.engine.submit(draft).expect("taken");
+    asked(&provider, before + 1);
+    app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+    let until = Instant::now() + Duration::from_secs(30);
+    let answer = loop {
+        assert!(Instant::now() < until, "no answer");
+        match app.engine.try_event() {
+            Some(Event::Reply { id: got, result }) if got == id => break result.expect("an answer"),
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    let Answer::AiDraft(draft) = answer else { panic!("no draft") };
+    assert_eq!((draft.text.as_str(), draft.problem.as_deref()), ("", Some("notConfigured")));
+
+    app.set(AiConfigPatch { provider: Some(AiProviderId::OpenAi), ..AiConfigPatch::default() });
+    let before = provider.sorted();
+    let ask = inbox_api::AiChatRequest { session_id: None, text: "What did Alex ask?".into(), scope: Default::default() };
+    let Answer::AiChatStarted(chat) = app.ask(Command::AiChatSend(ask)) else { panic!("no chat") };
+    asked(&provider, before + 1);
+    app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(provider.sorted(), before + 1, "nothing more is asked for it");
+    let Answer::AiChatMessages(said) = app.ask(Command::AiChatLoad { session_id: chat.session_id }) else { panic!("no messages") };
+    let last = said.last().expect("the answer's place");
+    assert_eq!(last.status, inbox_api::AiChatMessageStatus::Cancelled, "{last:?}");
+}
+
+fn config(app: &mut App) -> inbox_api::AiConfigView {
+    let Answer::AiConfig(config) = app.ask(Command::AiConfigGet) else { panic!("no settings") };
+    config
+}
+
+/// Under "No AI" the provider isn't even asked which models it has: its key would go along.
+#[test]
+fn no_ai_asks_for_no_list_of_models() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("no-list", &provider.address);
+    app.settled();
+    let list = |force_refresh| Command::AiFetchModels { provider: AiProviderId::OpenAi, force_refresh };
+    let before = provider.calls();
+    app.ask(list(true));
+    assert_eq!(provider.calls(), before + 1, "with it on, the list is asked for");
+    app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+    for force_refresh in [true, false] {
+        let Answer::AiModels(_) = app.ask(list(force_refresh)) else { panic!("no list") };
+    }
+    assert_eq!(provider.calls(), before + 1);
+}
+
+/// Choosing another provider never starts it sorting, whoever changes the settings. (With the switch
+/// turned on in the same breath it does: that is asked for.)
+#[test]
+fn another_provider_sorts_only_once_it_is_told_to() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("told-to", &provider.address);
+    app.settled();
+    let before = provider.calls();
+    app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
+    assert!(!config(&mut app).auto_triage);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(provider.calls(), before);
+}
+
+/// A switch that was left on for a provider without a key doesn't go off by itself once there is one:
+/// giving a key isn't asking to sort. A new key in place of one it had changes nothing.
+#[test]
+fn a_first_key_doesnt_start_the_sorting() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("first-key", &provider.address);
+    app.settled();
+    app.key("sk-two");
+    assert!(config(&mut app).auto_triage, "another key for the same work");
+    app.ask(Command::AiKeyClear { provider: AiProviderId::OpenAi });
+    app.settled();
+    let before = provider.calls();
+    app.set(AiConfigPatch { auto_triage: Some(true), ..AiConfigPatch::default() });
+    app.key("sk-three");
+    assert!(!config(&mut app).auto_triage);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(provider.calls(), before);
 }
 
 #[test]
@@ -291,7 +511,7 @@ fn a_refused_setting_leaves_the_mail_for_the_next_provider() {
     let took = app.settled();
     assert_eq!(provider.turned_away(), 1);
     assert!(took < Duration::from_secs(10), "the rules' answer took {took:?}");
-    app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
+    app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), auto_triage: Some(true), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
     app.settled();
     assert_eq!((provider.turned_away(), provider.sorted()), (1, 1));
 }

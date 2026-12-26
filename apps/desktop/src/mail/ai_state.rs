@@ -146,7 +146,7 @@ pub struct AiState {
     pub models: BTreeMap<AiProviderId, AiModelsList>,
     /// Providers currently fetching models from the engine.
     pub models_loading: BTreeSet<AiProviderId>,
-    /// Sorting by itself went off with choosing or connecting OpenCode, not by its switch: said
+    /// Sorting by itself went off with choosing another AI or connecting OpenCode, not by its switch: said
     /// until it is on again.
     pub sorting_went_off: bool,
     /// In-flight button guards.
@@ -230,7 +230,7 @@ impl AiState {
     /// Whether there's an AI to ask: one that needs no key, or whose key is here. Unknown till its
     /// settings are read, and then nothing it would do is taken away.
     pub fn can_be_asked(&self) -> bool {
-        self.config.as_ref().is_none_or(|c| !c.provider.needs_key() || c.key_source != inbox_api::KeySource::None)
+        self.config.as_ref().is_none_or(inbox_api::AiConfigView::can_ask)
     }
 
     /// Whether AI sorts new mail by itself. Off (the default), mail it hasn't sorted is only mail:
@@ -612,8 +612,9 @@ impl AiState {
         };
 
         if let Answer::AiConfig(c) = &answer {
-            let by_switch = matches!(&req, AiReq::ConfigSet(p) if p.auto_triage.is_some());
-            let by_choice = matches!(&req, AiReq::ConfigSet(p) if p.provider == Some(AiProviderId::OpenCode)) && self.config.as_ref().is_some_and(|c| c.auto_triage);
+            // Choosing another AI turns it off along the way; the switch, and choosing none, are meant.
+            let by_switch = matches!(&req, AiReq::ConfigSet(p) if p.provider.is_none() && p.auto_triage.is_some() || p.off == Some(true));
+            let by_choice = matches!(&req, AiReq::ConfigSet(p) if p.provider.is_some()) && self.config.as_ref().is_some_and(|c| c.auto_triage);
             self.sorting_went_off = !c.auto_triage && !by_switch && (by_choice || self.sorting_went_off);
         }
         match (req, answer) {
