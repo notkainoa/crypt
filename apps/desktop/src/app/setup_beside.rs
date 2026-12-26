@@ -73,6 +73,7 @@ fn return_goes_on_and_no_key_reaches_the_inbox_behind() {
     assert_eq!((behind(&ran), act(&ran)), (was.clone(), Some(Act::Sort)), "Return is Continue");
     // The key field has the keys: its letters are its own, every chord stays here.
     ran.rt.update(|s, tx| s.setup_pick(AiProviderId::Anthropic, tx));
+    ran.rt.update(|s, tx| s.setup_next(tx));
     ran.wait(0.6);
     assert!(ran.rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("input")), "the field has the keys");
     key(&mut ran, rune::Key::Text("s".into()), false);
@@ -333,18 +334,24 @@ fn settings_closed_as_it_was_gives_the_keys_back_where_they_were() {
         key(ran, rune::Key::Escape, false);
     };
     let field = |ran: &Ran| ran.rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("input"));
-    assert!(field(&ran));
+    let tile = Some("setup-ai-anthropic");
+    ran.rt.update(|s, tx| s.setup_focus(tx));
+    ran.wait(0.4);
+    look(&mut ran);
+    assert_eq!(on(&ran).as_deref(), tile);
+    key(&mut ran, rune::Key::Enter, false);
+    assert!(field(&ran), "Return on it goes to its key");
     look(&mut ran);
     assert!(field(&ran), "the key's field, not {:?}", on(&ran));
     tab_to(&mut ran, "setup-no-ai");
     look(&mut ran);
     assert_eq!(on(&ran).as_deref(), Some("setup-no-ai"));
-    // "Turn on AI" is off once the key typed is gone: the page's own button.
+    // "Turn on AI" is off once the key typed is gone: the AI's tile.
     ran.rt.state.mail.ai_key_input = TextEdit::new("sk-ant-made-up").secure();
     ran.wait(0.1);
     tab_to(&mut ran, "setup-turn-on");
     look(&mut ran);
-    assert!(field(&ran), "the key's field, not {:?}", on(&ran));
+    assert_eq!(on(&ran).as_deref(), tile);
 }
 
 /// The practice over, Continue has the keys, after a sheet over it as well.
@@ -381,4 +388,229 @@ fn a_sign_in_code_waits_for_the_inbox() {
     ran.rt.update(|s, tx| s.setup_done(tx));
     ran.wait(1.0);
     assert!(shown(&ran));
+}
+
+fn found(ran: &mut Ran, here: inbox_api::OpenCodeHere, connected: bool) {
+    let status = serde_json::json!({ "on": connected, "model": null, "models": [], "address": null, "absent": false, "here": here, "problem": null, "resumes_at_ms": null });
+    ran.rt.state.mail.set_opencode(serde_json::from_value(status).expect("a status"));
+    if let Some(c) = ran.rt.state.mail.ai.config.as_mut().filter(|_| connected) {
+        (c.provider, c.triage_model) = (AiProviderId::OpenCode, "opencode/made-up".to_owned());
+    }
+    ran.rt.state.accounts.revision += 1;
+}
+
+/// The question about AI with OpenCode as `here`, where from now on only the test says what's found of it.
+fn asked_about_opencode(name: &str, here: inbox_api::OpenCodeHere, connected: bool) -> Ran {
+    let mut ran = window(name);
+    ran.rt.state.take_engine().expect("an engine").join();
+    found(&mut ran, here, connected);
+    go(&mut ran, Act::Sort);
+    ran
+}
+
+/// A key pressed with nothing between it and the next.
+fn at_once(ran: &mut Ran, key: rune::Key) {
+    ran.rt.key(KeyEvent { key, mods: rune::Mods::default() });
+}
+
+/// Nothing sorts, is being turned on, started or connected, and "Not now" wasn't pressed either.
+fn untouched(ran: &Ran, picked: AiProviderId, how: &str) {
+    assert_eq!(brain(ran), Some(Brain::Pick(Some(picked))), "{how}");
+    assert!(!ran.rt.state.mail.opencode().busy, "{how}: something was started");
+    assert!(!ran.rt.state.mail.ai.config.as_ref().is_some_and(|c| c.auto_triage), "{how}");
+}
+
+/// However many Returns come at once, or Spaces, and an arrow before them: an AI is picked, and no more.
+#[test]
+fn returns_in_a_row_turn_nothing_on() {
+    use inbox_api::OpenCodeHere as Here;
+    for (n, (picked, here, connected)) in [(AiProviderId::Ollama, Here::Missing, false), (AiProviderId::OpenCode, Here::Running, true), (AiProviderId::OpenCode, Here::Stopped, false), (AiProviderId::OpenCode, Here::Running, false)].into_iter().enumerate() {
+        for arrow in [false, true] {
+            let how = format!("{picked:?} {here:?} {connected}, by an arrow: {arrow}");
+            let mut ran = asked_about_opencode(&format!("setup-row-{n}-{arrow}"), here, connected);
+            // The tile before it, and on to it with an arrow; or the tile itself, picked by Return.
+            let of = ran.rt.state.onboard.setup.as_ref().map(|x| x.offered.clone()).expect("the setup");
+            let at = of.iter().position(|p| *p == picked).expect("its tile");
+            ran.rt.update(|_, tx| tx.focus(format!("setup-ai-{}", of[at - usize::from(arrow)].slug()), true));
+            ran.wait(0.8);
+            if arrow {
+                at_once(&mut ran, rune::Key::Right);
+            }
+            for _ in 0..4 {
+                at_once(&mut ran, rune::Key::Enter);
+            }
+            // (`wait` would be a pause long enough to have looked.)
+            for _ in 0..3 {
+                ran.beat();
+            }
+            untouched(&ran, picked, &how);
+            // And with a tenth of a second between them, for as long as it goes on.
+            for n in 0..12 {
+                at_once(&mut ran, if n % 3 == 2 { rune::Key::Text(" ".into()) } else { rune::Key::Enter });
+                ran.beat();
+                untouched(&ran, picked, &how);
+            }
+        }
+    }
+}
+
+/// The arrows go from tile to tile, whatever is picked by it.
+#[test]
+fn the_arrows_stay_on_the_tiles() {
+    let mut ran = asked_about_opencode("setup-arrows", inbox_api::OpenCodeHere::Running, true);
+    tab_to(&mut ran, "setup-ai-gemini");
+    let of = ran.rt.state.onboard.setup.as_ref().map(|x| x.offered.clone()).expect("the setup");
+    for p in &of[1..] {
+        key(&mut ran, rune::Key::Right, false);
+        assert_eq!(on(&ran), Some(format!("setup-ai-{}", p.slug())));
+    }
+}
+
+/// Return meant for what was there before, in the very look in which OpenCode connects.
+#[test]
+fn return_as_it_connects_turns_nothing_on() {
+    use inbox_api::OpenCodeHere as Here;
+    let mut ran = asked_about_opencode("setup-connects", Here::Stopped, false);
+    tab_to(&mut ran, "setup-ai-gemini");
+    ran.rt.update(|_, tx| tx.focus("setup-ai-open_code", true));
+    ran.wait(0.4);
+    key(&mut ran, rune::Key::Enter, false);
+    key(&mut ran, rune::Key::Enter, false);
+    assert_eq!(on(&ran).as_deref(), Some("setup-open-start"));
+    ran.wait(0.6);
+    key(&mut ran, rune::Key::Enter, false);
+    assert!(ran.rt.state.mail.opencode().busy, "started");
+    assert_eq!(on(&ran).as_deref(), Some("setup-ai-open_code"));
+    found(&mut ran, Here::Running, true);
+    at_once(&mut ran, rune::Key::Enter);
+    at_once(&mut ran, rune::Key::Enter);
+    ran.wait(0.2);
+    untouched(&ran, AiProviderId::OpenCode, "as it connects");
+}
+
+/// OpenCode changes by itself: the keys stay where the person has them, and where their button goes
+/// they're on its tile, or nowhere where it has none.
+#[test]
+fn the_keys_never_go_to_a_button_by_themselves() {
+    use inbox_api::OpenCodeHere as Here;
+    let states = [(Here::Stopped, false), (Here::Running, false), (Here::Running, true), (Here::Missing, false), (Here::Old, false), (Here::Stopped, false)];
+    for tile in [true, false] {
+        let mut ran = asked_about_opencode(&format!("setup-by-itself-{tile}"), if tile { Here::Stopped } else { Here::Missing }, false);
+        ran.rt.update(|s, tx| s.setup_pick(AiProviderId::OpenCode, tx));
+        ran.wait(0.4);
+        for stay in ["setup-ai-open_code", "setup-back", "setup-no-ai"].into_iter().skip(usize::from(!tile)) {
+            ran.rt.update(|_, tx| tx.focus(stay, true));
+            for (here, connected) in states {
+                found(&mut ran, here, connected);
+                ran.wait(0.3);
+                assert_eq!(on(&ran).as_deref(), Some(stay), "{here:?} {connected}");
+            }
+        }
+        // From each of its own buttons, as that goes.
+        for (n, (here, connected)) in states.into_iter().enumerate().skip(1) {
+            let (was, was_on) = states[n - 1];
+            found(&mut ran, was, was_on);
+            ran.wait(0.3);
+            ran.rt.update(|s, tx| s.setup_next(tx));
+            ran.wait(0.3);
+            let from = on(&ran);
+            assert!(from.as_deref().is_some_and(|k| k.starts_with("setup-open-") || k == "setup-turn-on"), "{from:?}");
+            found(&mut ran, here, connected);
+            ran.wait(0.3);
+            let to = on(&ran);
+            let stayed = to == from && (was, here) == (Here::Missing, Here::Old);
+            assert!(stayed || to.as_deref() == tile.then_some("setup-ai-open_code"), "{from:?} to {to:?}: {was:?} {here:?}");
+        }
+        untouched(&ran, AiProviderId::OpenCode, "by itself");
+    }
+}
+
+/// The whole way by keys, at a person's pace: pick, Return, look, Return.
+#[test]
+fn by_keys_from_a_missing_opencode_to_turning_it_on() {
+    use inbox_api::OpenCodeHere as Here;
+    let mut ran = asked_about_opencode("setup-by-keys", Here::Missing, false);
+    tab_to(&mut ran, "setup-ai-open_code");
+    let press = |ran: &mut Ran, step: &str| {
+        key(ran, rune::Key::Enter, false);
+        assert_eq!(on(ran).as_deref(), Some(step));
+        assert!(ran.rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some(step)));
+        ran.wait(0.4);
+    };
+    // Picked, it has no tile: the keys are nowhere, and Return brings them to its next step.
+    key(&mut ran, rune::Key::Enter, false);
+    assert_eq!(on(&ran), None);
+    press(&mut ran, "setup-open-get");
+    found(&mut ran, Here::Stopped, false);
+    ran.wait(0.3);
+    press(&mut ran, "setup-open-start");
+    key(&mut ran, rune::Key::Enter, false);
+    assert!(ran.rt.state.mail.opencode().busy, "started");
+    found(&mut ran, Here::Running, false);
+    ran.wait(0.3);
+    press(&mut ran, "setup-open-connect");
+    key(&mut ran, rune::Key::Enter, false);
+    assert!(ran.rt.state.mail.opencode().busy, "connecting");
+    found(&mut ran, Here::Running, true);
+    ran.wait(0.3);
+    press(&mut ran, "setup-turn-on");
+    key(&mut ran, rune::Key::Enter, false);
+    assert!(matches!(brain(&ran), Some(Brain::Trying(AiProviderId::OpenCode, Try::Turning, _))), "{:?}", brain(&ran));
+}
+
+/// With a key saved before, Return in its empty field would turn AI on: not by one too many either.
+#[test]
+fn a_saved_key_is_not_turned_on_by_one_return_too_many() {
+    let mut ran = asked_about_opencode("setup-kept", inbox_api::OpenCodeHere::Missing, false);
+    if let Some(c) = &mut ran.rt.state.mail.ai.config {
+        (c.provider, c.key_source) = (AiProviderId::Gemini, inbox_api::KeySource::Keychain);
+    }
+    ran.rt.update(|_, tx| tx.focus("setup-ai-gemini", true));
+    ran.wait(0.8);
+    for _ in 0..16 {
+        at_once(&mut ran, rune::Key::Enter);
+        ran.beat();
+    }
+    untouched(&ran, AiProviderId::Gemini, "in a row");
+    assert_eq!(on(&ran).as_deref(), Some("input"));
+    ran.wait(0.6);
+    key(&mut ran, rune::Key::Enter, false);
+    assert!(matches!(brain(&ran), Some(Brain::Trying(AiProviderId::Gemini, ..))), "{:?}", brain(&ran));
+}
+
+/// The pointer's press is its own word, and moves the keys to no button: a Return after it does nothing
+/// but show where they go.
+#[test]
+fn the_mouse_presses_at_once_and_moves_no_keys_to_a_button() {
+    let mut ran = asked_about_opencode("setup-mouse", inbox_api::OpenCodeHere::Running, true);
+    for (tile, picked) in [("setup-ai-ollama", AiProviderId::Ollama), ("setup-ai-open_code", AiProviderId::OpenCode)] {
+        ran.press(tile);
+        assert!(on(&ran).is_none_or(|k| k == tile), "{:?}", on(&ran));
+        for _ in 0..8 {
+            at_once(&mut ran, rune::Key::Enter);
+            ran.beat();
+        }
+        untouched(&ran, picked, tile);
+    }
+    ran.press("setup-turn-on");
+    assert!(matches!(brain(&ran), Some(Brain::Trying(AiProviderId::OpenCode, ..))), "{:?}", brain(&ran));
+    assert_ne!(on(&ran).as_deref(), Some("setup-no-ai"));
+}
+
+/// Settings opened while the first run still said "Connected": its button is gone by the time Settings
+/// closes over the setup, and has no claim to the keys.
+#[test]
+fn settings_opened_just_before_it_gives_the_keys_to_its_button() {
+    let mut ran = Ran::new("setup-just-before");
+    ran.rt.on_key = Some(on_key);
+    ran.rt.state.focus_next = Some("nav-settings".to_owned());
+    ran.frames();
+    assert_eq!(on(&ran).as_deref(), Some("nav-settings"), "a button of the page before");
+    key(&mut ran, rune::Key::Command(','), true);
+    assert_eq!(*ran.rt.state.mail.overlay(), Overlay::Settings);
+    ran.rt.state.onboard.resume_setup();
+    ran.wait(1.0);
+    key(&mut ran, rune::Key::Escape, false);
+    key(&mut ran, rune::Key::Enter, false);
+    assert_eq!(act(&ran), Some(Act::Sort));
 }

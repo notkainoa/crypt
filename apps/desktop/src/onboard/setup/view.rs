@@ -521,7 +521,12 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
                     s.accounts.revision += 1;
                     tx.settle();
                 })
-                .on_submit(|s: &mut App, tx: &mut Tx| s.setup_turn_on(tx))
+                .on_submit(|s: &mut App, tx: &mut Tx| {
+                    // (With nothing typed it's the key saved before that Return would turn on.)
+                    if !s.mail.ai_key_input.text.trim().is_empty() || s.setup_may_press(tx) {
+                        s.setup_turn_on(tx);
+                    }
+                })
                 .build(k)
                 .key("setup-ai-key")
                 .w(364.0);
@@ -550,7 +555,11 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
             "setup-foot-pick",
             vec![
                 button(k, "setup-no-ai", "Not now", false, !busy && may_go_on(s, x), 150.0, |s, tx| s.setup_no_ai(tx)),
-                button(k, "setup-turn-on", "Turn on AI", true, !busy && known(s, x) && picked.is_some_and(|p| ready(s, p)), 200.0, |s, tx| s.setup_turn_on(tx)),
+                button(k, "setup-turn-on", "Turn on AI", true, !busy && known(s, x) && picked.is_some_and(|p| ready(s, p)), 200.0, |s, tx| {
+                    if s.setup_may_press(tx) {
+                        s.setup_turn_on(tx);
+                    }
+                }),
             ],
         ));
         return out;
@@ -616,7 +625,11 @@ fn opencode(s: &App, k: &Kit, i: &Ink, x: &Setup) -> El {
     use crate::words as w;
     let state = open(s, x);
     let on = matches!(state, Open::On { .. });
-    let act = |key: &str, label: &str, solid: bool, event: Event| button(k, key, label, solid, true, if solid { 150.0 } else { 120.0 }, move |s: &mut App, tx: &mut Tx| s.setup_open(event.clone(), tx)).h(34.0);
+    let act = |key: &str, label: &str, solid: bool, event: Event| button(k, key, label, solid, true, if solid { 150.0 } else { 120.0 }, move |s: &mut App, tx: &mut Tx| {
+        if s.setup_may_press(tx) {
+            s.setup_open(event.clone(), tx);
+        }
+    }).h(34.0);
     let line = row().gap(12.0).center_y().child(
         row()
             .gap(8.0)

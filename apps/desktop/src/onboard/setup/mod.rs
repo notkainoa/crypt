@@ -156,6 +156,10 @@ const ANSWER_IN: f64 = 25.0;
 /// A button that went under a sheet, or is off once its key is gone, loses the keys a frame or two later.
 const LOOKS: u8 = 3;
 
+/// How long the keys must have been on a button that turns AI on, or starts something for it, before
+/// Return or Space presses it: long enough to have seen where they are.
+const SEEN: f64 = 0.5;
+
 impl Brain {
     pub fn picked(&self) -> Option<AiProviderId> {
         match self {
@@ -223,6 +227,8 @@ pub struct Setup {
     sheet: bool,
     /// It has just closed: how many more looks at whether the button it gave the keys back to is there.
     looks: u8,
+    /// What has the keys, and since when, as looked at each frame (`setup_may_press`).
+    keys_on: Option<(String, f64)>,
     /// The AI that sorts was turned on by the page's own button, so what the page says of it holds.
     pub from_here: bool,
     failed: Option<String>,
@@ -267,6 +273,7 @@ impl Setup {
             has_keys: false,
             sheet: false,
             looks: 0,
+            keys_on: None,
             from_here: false,
             failed: None,
             asked_ai: f64::NEG_INFINITY,
@@ -556,6 +563,24 @@ pub fn ready(s: &App, p: AiProviderId) -> bool {
     !p.needs_key() || !s.mail.ai_key_input.text.trim().is_empty() || kept(s, p)
 }
 
+/// What the AI picked needs next, where there's something to press: its key's field, a button of
+/// OpenCode's, or "Turn on AI".
+fn next_step(s: &App, x: &Setup) -> Option<&'static str> {
+    if matches!(x.brain, Brain::On(..) | Brain::Trying(..)) {
+        return None;
+    }
+    match x.brain.picked()? {
+        AiProviderId::OpenCode => open::buttons(s, x).last().copied(),
+        p if p.needs_key() => Some("setup-ai-key"),
+        _ => Some("setup-turn-on"),
+    }
+}
+
+/// The keys are in the key's field (the page's only one; the field's own key is its part's).
+fn on_the_key(tx: &Tx) -> bool {
+    tx.focused().is_some_and(|k| k.contains("setup-ai-key") || k.rsplit('/').next() == Some("input"))
+}
+
 /// A key for `p` is on this Mac already.
 pub fn kept(s: &App, p: AiProviderId) -> bool {
     s.mail.ai.config.as_ref().is_some_and(|c| c.provider == p && c.key_source != KeySource::None)
@@ -603,8 +628,11 @@ impl App {
         let key = match self.onboard.setup.as_ref().map(|x| (x.act, x.brain.on())) {
             Some((Act::Play, _)) if self.onboard.setup.as_ref().is_some_and(|x| x.game.over()) => "setup-next-play",
             Some((Act::Pour, _)) => "setup-next-pour",
-            // (On another's tile, Return would pick that one instead.)
-            Some((Act::Sort, false)) if picked.is_some_and(AiProviderId::needs_key) => "setup-ai-key",
+            // Its tile (on another's, Return would pick that one instead), or nowhere where it has none.
+            Some((Act::Sort, false)) if picked.is_some_and(|p| self.onboard.setup.as_ref().is_some_and(|x| !x.offered.contains(&p))) => {
+                tx.blur();
+                return;
+            }
             Some((Act::Sort, false)) => &format!("setup-ai-{}", picked.unwrap_or(AiProviderId::Gemini).slug()),
             Some((Act::Sort, true)) => "setup-next-sort",
             Some((Act::Yours, _)) => "setup-next-yours",
@@ -614,6 +642,43 @@ impl App {
             }
         };
         tx.focus_when_shown(key, false);
+    }
+
+    /// Return on the AI that's picked already: the keys go to what it needs next, and it shows. That
+    /// presses nothing.
+    pub(crate) fn setup_next(&self, tx: &mut Tx) {
+        if let Some(step) = self.onboard.setup.as_ref().and_then(|x| next_step(self, x)) {
+            tx.focus_when_shown(step, true);
+        }
+    }
+
+    /// Whether a press may turn AI on, or start something for it. The pointer's may. A key's only on a
+    /// button that has shown it has the keys for a moment: one Return too many, or one meant for what was
+    /// there before, does nothing, and the moment begins again.
+    pub(crate) fn setup_may_press(&mut self, tx: &Tx) -> bool {
+        let Some(x) = &mut self.onboard.setup else { return false };
+        if !tx.by_keys() {
+            return true;
+        }
+        let now = x.now;
+        let seen = x.keys_on.as_mut().filter(|(k, _)| tx.focused() == Some(k.as_str())).is_some_and(|(_, since)| now - std::mem::replace(since, now) >= SEEN);
+        seen && !tx.key_repeat() && (tx.focus_visible() || on_the_key(tx))
+    }
+
+    /// A button that had the keys and goes, as OpenCode is found, started and connected or an AI is asked,
+    /// leaves them on the AI's tile: never on the button that comes in its place, nor on "Not now", where
+    /// the window would hand them.
+    fn setup_keep_off(&self, tx: &mut Tx) {
+        let Some(x) = self.onboard.setup.as_ref().filter(|x| x.act == Act::Sort && !x.brain.on()) else { return };
+        let opencode = x.brain.picked() == Some(AiProviderId::OpenCode);
+        let gone = tx.focused().is_some_and(|k| (k.starts_with("setup-open-") || k == "setup-turn-on") && (matches!(x.brain, Brain::Trying(..)) || opencode && !open::buttons(self, x).contains(&k)));
+        if gone {
+            match x.brain.picked().filter(|p| x.offered.contains(p)) {
+                // (Shown there as it was on the button.)
+                Some(p) => tx.focus_when_shown(format!("setup-ai-{}", p.slug()), tx.focus_visible()),
+                None => tx.blur(),
+            }
+        }
     }
 
     fn setup_changed(&mut self, tx: &mut Tx) {
@@ -662,7 +727,14 @@ impl App {
             return;
         }
         let Some(x) = &mut self.onboard.setup else { return };
-        if x.brain.on() || matches!(x.brain, Brain::Trying(_, _, _)) || matches!(&x.brain, Brain::Pick(Some(was)) if *was == p) {
+        if x.brain.on() || matches!(x.brain, Brain::Trying(_, _, _)) {
+            return;
+        }
+        if x.brain.picked() == Some(p) && tx.by_keys() {
+            self.setup_next(tx);
+            return;
+        }
+        if matches!(&x.brain, Brain::Pick(Some(was)) if *was == p) {
             return;
         }
         if x.brain.picked() != Some(p) {
@@ -684,8 +756,9 @@ impl App {
                 self.ai_ask(AiReq::FetchModels { provider: p, force_refresh: false }, tx);
             }
         }
-        if p.needs_key() {
-            tx.focus_when_shown("setup-ai-key", false);
+        // The keys stay on its tile. The quiet line for one without a tile goes as it's picked.
+        if self.onboard.setup.as_ref().is_some_and(|x| !x.offered.contains(&p)) {
+            tx.blur();
         }
         self.setup_changed(tx);
     }
@@ -716,6 +789,7 @@ impl App {
             None if p == AiProviderId::OpenCode => self.setup_start(p, tx),
             None => x.brain = Brain::Trying(p, Try::Waiting, now),
         }
+        self.setup_keep_off(tx);
         self.setup_changed(tx);
     }
 
@@ -737,6 +811,8 @@ impl App {
             x.played = if event == Event::OpenCodeStart { Open::Starting } else { Open::Connecting };
             x.played_at = x.now;
         }
+        // The button pressed can be gone with this very change.
+        self.setup_keep_off(tx);
         self.setup_changed(tx);
     }
 
@@ -914,6 +990,12 @@ impl App {
         self.setup_ask(now);
         self.setup_follow(now, tx);
         self.setup_try(now, tx);
+        self.setup_keep_off(tx);
+        if let Some(x) = &mut self.onboard.setup
+            && x.keys_on.as_ref().map(|(k, _)| k.as_str()) != tx.focused()
+        {
+            x.keys_on = tx.focused().map(|k| (k.to_owned(), now));
+        }
         let still = crate::shell::turn::reduced() || self.mail.settings().reduce_motion;
         let here = view::download(self).0;
         let Some(x) = &mut self.onboard.setup else { return };
@@ -958,7 +1040,8 @@ impl App {
             self.setup_play(m, tx);
             return Some(true);
         }
-        let typing = tx.focused().is_some_and(|k| k.contains("setup-ai-key"));
+        let typing = on_the_key(tx);
+        let picked = x.act == Act::Sort && !x.brain.on() && x.brain.picked().is_some();
         match &ev.key {
             rune::Key::Command(',') if !ev.mods.shift && !ev.mods.alt => None,
             // Not handled here, and nobody else's business either: the menu bar has them.
@@ -971,7 +1054,11 @@ impl App {
             }
             // Pressed before the page's button was there to have the keys (a key calls off waiting for it).
             rune::Key::Enter if !typing && tx.focused().is_none() => {
-                self.setup_focus(tx);
+                if picked {
+                    self.setup_next(tx);
+                } else {
+                    self.setup_focus(tx);
+                }
                 Some(true)
             }
             _ => Some(true),
