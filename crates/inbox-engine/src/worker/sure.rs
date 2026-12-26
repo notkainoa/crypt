@@ -162,6 +162,18 @@ impl Worker {
     pub(super) fn sure_can(&self, o: &inbox_api::mail::Outgoing) -> bool {
         o.check_to.is_none() && in_doubt(o) && self.path != NetworkPath::Offline && self.store.relayed_here(o.id).is_ok_and(|relayed| self.may_look(&o.account, relayed))
     }
+    /// Why one in doubt can't be looked into from here: this computer is offline, the account has to be signed in to again,
+    /// or its mail server is away or another computer's to ask.
+    pub(super) fn sure_why_not(&self, a: &str) -> Fault {
+        let trouble = self.meta.trouble.read().unwrap_or_else(|p| p.into_inner()).get(a).map(|t| t.kind);
+        if self.path == NetworkPath::Offline {
+            Fault::Offline
+        } else if trouble == Some(TroubleKind::SignIn) {
+            Fault::AuthRequired
+        } else {
+            Fault::Provider(s::ProviderFailure::local(s::FailureKind::Unavailable, "sentNotLooked"))
+        }
+    }
     pub(super) fn sure_look(&mut self, a: &str, ops: Vec<i64>, after: After) -> Result<()> {
         let sent = self.store.sent_box(a)?;
         let mut asked = vec![];

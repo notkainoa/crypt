@@ -1752,6 +1752,10 @@ impl Worker {
                 if !retry && self.sure_can(&s) {
                     return self.sure_look(&s.account, vec![op], sure::After::Say(id, op));
                 }
+                // No answer where nobody can look: it would read as "looked, and it isn't in Sent", and be written again.
+                if !retry && s.check_to.is_none() && sure::in_doubt(&s) {
+                    return Err(self.sure_why_not(&s.account));
+                }
                 if !retry && (s.state == "submitting" || s.filing == "filing") {
                     return Err(Fault::Full);
                 }

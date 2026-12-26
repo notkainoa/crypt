@@ -958,6 +958,32 @@ fn a_sent_copy_that_comes_late_answers_the_question() {
     }
 }
 
+/// Asked where nobody can look, there is no answer: "unconfirmed" would read as "looked, and it isn't in Sent", and the
+/// person would write it once more.
+#[test]
+fn a_question_that_cannot_be_looked_into_is_not_answered() {
+    let folder = Folder::new("cannot-look");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_secs(3_600), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+    let op = app.send("Nobody can look");
+    app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+    assert_eq!(app.check_again(op), "unconfirmed", "looked for, and not there");
+    app.ask(Command::NetworkChanged(NetworkPath::Offline)).expect("no network");
+    assert!(matches!(app.ask(Command::DriveOutgoing(op)), Err(Fault::Offline)));
+    app.ask(Command::NetworkChanged(NetworkPath::Unmetered)).expect("back");
+    // The server takes the password no more.
+    server.ask(json!({"do": "login", "as": "wrong-password"}));
+    let until = Instant::now() + Duration::from_secs(60);
+    while !matches!(app.ask(Command::DriveOutgoing(op)), Err(Fault::AuthRequired)) {
+        assert!(Instant::now() < until, "still answered: {:?}, {:?}", app.ask(Command::DriveOutgoing(op)), app.state());
+        let _round = app.ask(Command::CheckNow(Some(app.account.clone())));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(app.sending(op).0, "unconfirmed", "the question stays");
+}
+
 /// A question an earlier build left open ("this may already have been sent") is answered too: by itself,
 /// or as the person says "Send anyway", which looks first. Only with no copy there does that send it.
 #[test]
