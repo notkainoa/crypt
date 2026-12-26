@@ -101,10 +101,11 @@ impl Worker {
             ),
         );
         let signature = ask.signature;
+        let own = format!("{}\n{}", ask.draft, ask.instruction.unwrap_or_default());
         let mine = self.open.generation.load(Ordering::SeqCst);
         let generation = self.open.generation.clone();
         self.jobs.spawn(async move {
-            let written = caught_or("written draft", generate(&client, &text, &signature, &model), || no_words(WriteProblem::Empty)).await;
+            let written = caught_or("written draft", generate(&client, &text, &own, &signature, &model), || no_words(WriteProblem::Empty)).await;
             // Connected or disconnected since it was asked: its answer is dropped.
             let written = if generation.load(Ordering::SeqCst) == mine {
                 written
@@ -147,7 +148,8 @@ struct ServerError {
 }
 
 /// The words, or why there are none.
-pub(super) async fn generate(c: &opencode::Client, prompt: &str, signature: &str, model: &str) -> Written {
+/// `own`: what the person wrote themselves of what the prompt holds.
+pub(super) async fn generate(c: &opencode::Client, prompt: &str, own: &str, signature: &str, model: &str) -> Written {
     let Some(model) = opencode::model_ref(model) else {
         return no_words(WriteProblem::NoModel);
     };
@@ -187,7 +189,7 @@ pub(super) async fn generate(c: &opencode::Client, prompt: &str, signature: &str
         let Ok(reply) = serde_json::from_slice::<Reply>(&body) else {
             return no_words(WriteProblem::Empty);
         };
-        let text = tidy(&reply.data.text, signature);
+        let text = crate::ai::clean::to_send(&reply.data.text, crate::ai::clean::Tags::Plain, prompt, own).map(|said| tidy(&said, signature)).unwrap_or_default();
         return if text.is_empty() {
             no_words(WriteProblem::Empty)
         } else {

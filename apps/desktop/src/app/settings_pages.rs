@@ -539,6 +539,32 @@ fn a_kept_server_can_be_forgotten() {
     assert!(ran.rt.state.mail.opencode().address.text.is_empty());
 }
 
+/// While Apple Intelligence isn't offered, nothing here speaks of it: no page, whatever is set up, no
+/// search and no command.
+#[test]
+fn what_is_not_offered_is_named_nowhere() {
+    if inbox_api::APPLE_OFFERED {
+        return;
+    }
+    let mut ran = open("hidden");
+    let named = |ran: &Ran| ran.rt.elements().iter().filter(|e| !e.exiting).filter_map(|e| e.text.clone()).find(|t| t.contains("Apple Intelligence"));
+    let key_here = AiConfigView { provider: AiProviderId::Anthropic, key_source: KeySource::Keychain, ..AiConfigView::default() };
+    for config in [AiConfigView { off: true, ..AiConfigView::default() }, key_here, AiConfigView { provider: AiProviderId::Ollama, ..AiConfigView::default() }] {
+        for page in [Section::Front, Section::Sorting, Section::ChooseAi, Section::OtherAi, Section::AiAccounts, Section::AboutYou, Section::AiMore, Section::Phone, Section::About] {
+            ran.rt.state.settings_section = page;
+            with_ai(&mut ran, config.clone());
+            assert_eq!(named(&ran), None, "{page:?} with {:?}", config.provider);
+        }
+    }
+    ran.rt.state.settings_section = Section::Front;
+    for typed in ["apple intelligence", "apple", "local model"] {
+        search(&mut ran, typed);
+        // (The words typed are the person's.)
+        assert!(!has(&ran, "settings-found") || !words(&ran, "settings-found").contains("Apple Intelligence"), "{typed}");
+    }
+    assert!(!AiProviderId::offered().any(|p| p == AiProviderId::AppleIntelligence));
+}
+
 /// That choosing another AI ends the sorting is said before it is chosen, where it is chosen.
 #[test]
 fn what_choosing_another_ends_is_said_before() {

@@ -1039,6 +1039,7 @@ pub fn draft_problem(reason: &str, offline: bool) -> &'static str {
         "notReady" => "Apple Intelligence isn't ready on this Mac. Settings › Sorting and AI says why.",
         "tooLong" => "This is more than Apple Intelligence can read at once, so there's no draft.",
         "refused" => "Apple Intelligence wouldn't write this one.",
+        "repeated" => "This AI couldn't write a draft here. Try again, or choose another AI in Settings › Sorting and AI.",
         "noReply" => "This sender doesn't take replies, so there's no draft.",
         "safetyBlocked" => "No draft: this message looks unsafe.",
         "accountOff" => ACCOUNT_OFF,

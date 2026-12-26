@@ -322,6 +322,54 @@ fn ends(sent: &str) -> Vec<&'static str> {
     ENDS.iter().map(|(_, end)| *end).filter(|end| sent.contains(end)).collect()
 }
 
+/// The mail in what was sent, with its tags.
+fn block(sent: &str) -> &str {
+    &sent[sent.rfind("\n<MAIL_SOURCES_").expect("mail") + 1..]
+}
+/// What is kept of the last answer.
+fn kept(app: &App) -> (String, inbox_api::AiChatMessageStatus) {
+    let st = Store::open(&app.profile.0, false).expect("open");
+    let chat = st.list_chat_sessions(1).expect("chats").remove(0);
+    let last = st.chat_messages(&chat.id).expect("messages").pop().expect("an answer");
+    (last.text, last.status)
+}
+
+/// It repeats the mail it was sent before it answers: the person sees the answer, in the chat and when it
+/// is opened again, with the sources that the answer names.
+#[test]
+fn the_mail_it_repeats_is_never_shown() {
+    for provider in [AiProviderId::OpenAi, AiProviderId::Ollama] {
+        let mut app = App::new(&format!("repeats-{}", provider.slug()), provider, |_, sent| format!("{}\n\nIt is in here {}.", block(sent), number(sent, "Studio lease deposit")));
+        let got = app.ask(QUESTION, AiChatScope::AllMail, None);
+        assert!(got.text.starts_with("It is in here [") && got.failed.is_none(), "{:?} {:?}", got.text, got.failed);
+        assert!(!got.text.contains("MAIL_SOURCES") && !got.text.contains("Paragraph") && !got.text.contains("redacted"), "{}", got.text);
+        assert_eq!(got.citations.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["Studio lease deposit"]);
+        assert_eq!(kept(&app).0.trim(), got.text.trim());
+    }
+}
+
+/// Nothing but the mail, cut off in the middle: the person hears that there is no answer, and what it took counts.
+#[test]
+fn an_answer_that_only_repeats_the_mail_is_none() {
+    let mut app = App::new("only-repeats", AiProviderId::Ollama, |_, sent| block(sent).chars().take(900).collect());
+    let got = app.ask(QUESTION, AiChatScope::AllMail, None);
+    assert_eq!((got.text.as_str(), got.citations.len()), ("", 0));
+    assert!(got.failed.as_deref().is_some_and(|why| why.starts_with("This AI couldn't answer that.")), "{:?}", got.failed);
+    assert_eq!(kept(&app), (String::new(), inbox_api::AiChatMessageStatus::Failed));
+    assert_eq!(app.tokens_today(), 1010);
+}
+
+/// The mail repeated before the wish to read on: it still reads on.
+#[test]
+fn the_wish_to_read_on_counts_after_the_mail_too() {
+    let mut app = App::new("repeats-then-reads", AiProviderId::OpenAi, |before, sent| {
+        if before == 0 { format!("{}\n<READ>[1]</READ>", block(sent)) } else { "It is green.".into() }
+    });
+    let got = app.ask(QUESTION, AiChatScope::AllMail, None);
+    assert_eq!(got.sent.len(), 2);
+    assert!(got.text.starts_with("It is green."), "{}", got.text);
+}
+
 #[test]
 fn it_reads_on_only_in_the_mail_it_was_shown() {
     // It asks for out-of-range and disallowed numbers as well as allowed ones.

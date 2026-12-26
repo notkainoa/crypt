@@ -189,6 +189,9 @@ pub enum ProviderError {
     Refused(&'static str),
     #[error("Malformed provider response: {0}")]
     Malformed(String),
+    /// It only repeated what was sent along.
+    #[error("This AI couldn't answer that. Ask in other words, or choose another AI in Settings › Sorting and AI.")]
+    NoAnswer,
     /// This computer's OpenCode isn't there, or what has its port isn't it.
     #[error("OpenCode isn't running. Start it in Settings › Sorting and AI.")]
     OpenCodeAway,
@@ -210,7 +213,8 @@ impl ProviderError {
             | Self::Http { .. }
             | Self::ModelGone(_)
             | Self::AppleFailed(_)
-            | Self::Malformed(_) => "provider",
+            | Self::Malformed(_)
+            | Self::NoAnswer => "provider",
             Self::NotReady(_) => "notReady",
             Self::TooMuch => "tooLong",
             Self::Refused(_) => "refused",
@@ -222,7 +226,7 @@ impl ProviderError {
     pub fn took_nothing(&self) -> bool {
         match self {
             Self::Network(said) => ["Could not reach ", "Could not connect ", "OpenCode isn't running"].iter().any(|s| said.starts_with(s)),
-            Self::Malformed(_) | Self::Cancelled => false,
+            Self::Malformed(_) | Self::NoAnswer | Self::Cancelled => false,
             _ => true,
         }
     }
@@ -1743,8 +1747,8 @@ pub(crate) fn free_only_inside_opencode(message: &str) -> bool {
 }
 
 /// The one prompt OpenCode takes: what a model is told, then the turns, each marked with a word
-/// that nothing in a mail can guess.
-fn opencode_prompt(req: &CompletionRequest) -> String {
+/// that nothing in a mail can guess: that one too, where there is one.
+fn opencode_prompt(req: &CompletionRequest) -> (String, Option<String>) {
     let mut out = String::from(req.system.trim());
     if req.json_mode {
         out.push_str("\nAnswer with the JSON only, with nothing before or after it.");
@@ -1752,7 +1756,7 @@ fn opencode_prompt(req: &CompletionRequest) -> String {
     if let [only] = req.messages.as_slice() {
         out.push_str("\n\n");
         out.push_str(&only.content);
-        return out;
+        return (out, None);
     }
     let mark = uuid::Uuid::new_v4().simple().to_string();
     out.push_str(&format!("\n\nThe conversation so far, each turn between its <{mark}> marks. Write the assistant's next turn, without a mark.\n"));
@@ -1763,7 +1767,7 @@ fn opencode_prompt(req: &CompletionRequest) -> String {
         };
         out.push_str(&format!("<{mark} {who}>\n{}\n</{mark}>\n", m.content));
     }
-    out
+    (out, Some(mark))
 }
 
 /// An OpenCode that has just started answers before it knows its models: how often it is asked, and
@@ -1805,7 +1809,7 @@ async fn complete_opencode(
     let Some((provider, id)) = req.model.split_once('/') else {
         return Err(ProviderError::ModelGone(target.provider.label()));
     };
-    let prompt = opencode_prompt(req);
+    let (prompt, mark) = opencode_prompt(req);
     // OpenCode doesn't say what these took.
     let tokens_in = estimate_tokens(&prompt);
     let payload = serde_json::to_vec(&OpenCodeRequest { prompt, model: OpenCodeModelRef { id, provider } })
@@ -1838,7 +1842,11 @@ async fn complete_opencode(
     };
     let answer: OpenCodeAnswer = serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed(e.to_string()))?;
     let usage = TokenUsage { tokens_in, tokens_out: estimate_tokens(&answer.data.text) };
-    Ok(CompletionResponse { text: answer.data.text, model: req.model.clone(), usage })
+    let text = match mark {
+        Some(mark) => super::clean::only_turn(&answer.data.text, &mark).ok_or(ProviderError::NoAnswer)?,
+        None => answer.data.text,
+    };
+    Ok(CompletionResponse { text, model: req.model.clone(), usage })
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -3464,7 +3472,10 @@ pub async fn draft_reply(
 
     match complete(target, &req, DEFAULT_TIMEOUT).await {
         Ok(resp) => {
-            let cleaned = tidy_draft(&resp.text);
+            let Some(said) = super::clean::to_send(&resp.text, super::clean::Tags::Marked("thread", &nonce), &req.messages[0].content, input.instruction.as_deref().unwrap_or_default()) else {
+                return (AiDraft { model: Some(resp.model), ..AiDraft::none("repeated") }, resp.usage);
+            };
+            let cleaned = tidy_draft(&said);
             if cleaned.is_empty() {
                 (
                     AiDraft {

@@ -4165,7 +4165,11 @@ pub async fn compose_from_notes(
 
     match crate::ai::provider::complete(target, &req, crate::ai::provider::DEFAULT_TIMEOUT).await {
         Ok(resp) => {
-            let mut text = strip_invisible_unicode(&resp.text, true).trim().to_owned();
+            let text = strip_invisible_unicode(&resp.text, true);
+            let Some(text) = super::clean::to_send(&text, super::clean::Tags::Marked("untrusted_thread", &nonce), &req.messages[0].content, &input.notes) else {
+                return (AiDraft { model: Some(resp.model), ..AiDraft::none("repeated") }, resp.usage);
+            };
+            let mut text = text.trim().to_owned();
             text = strip_llm_preamble(&text);
             text = unwrap_code_fence(&text);
             text = unwrap_outer_quotes(&text);
