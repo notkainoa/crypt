@@ -227,12 +227,13 @@ impl Worker {
         if self.mesh_starting() {
             return Ok(0);
         }
-        let now = submission::now();
+        let clock = inbox_core::LocalClock::now();
+        let now = clock.now_ms;
         let mut n = 0;
         let mut stuck = None;
         let mut accounts = BTreeSet::new();
         for op in self.store.scheduled_due(now)? {
-            if self.store.release_scheduled(op, now)? {
+            if self.store.release_scheduled(op, now, clock.offset_s)? {
                 n += 1;
                 accounts.insert(self.store.outgoing(op)?.account);
             }

@@ -128,11 +128,22 @@ impl Store {
     pub fn next_scheduled(&self) -> Result<Option<i64>> {
         Ok(self.db.query_row("SELECT min(due) FROM submission WHERE state='scheduled'", [], |r| r.get(0))?)
     }
-    /// Its time came: into the ordinary send now. False when another turn already did it (the
-    /// compare-and-set that keeps it from being sent twice).
-    pub fn release_scheduled(&mut self, id: i64, now: i64) -> Result<bool> {
+    /// Its time came: into the ordinary send now, with the message's `Date` header updated to send
+    /// time while keeping `Message-ID` and the body untouched. False when another turn already did
+    /// it (the compare-and-set that keeps it from being sent twice).
+    pub fn release_scheduled(&mut self, id: i64, now: i64, offset_s: i32) -> Result<bool> {
         let tx = self.db.transaction()?;
-        let n = tx.execute("UPDATE submission SET state='held',due=?2,released_ms=?2 WHERE id=?1 AND state='scheduled'", params![id, now])?;
+        let Some(raw): Option<Vec<u8>> = tx
+            .query_row("SELECT raw FROM submission WHERE id=?1 AND state='scheduled'", [id], |r| r.get(0))
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let raw = inbox_mail::redate(&raw, now, offset_s).unwrap_or(raw);
+        let n = tx.execute(
+            "UPDATE submission SET state='held',due=?2,released_ms=?2,raw=?3 WHERE id=?1 AND state='scheduled'",
+            params![id, now, raw],
+        )?;
         if n == 1 {
             Self::publish(&tx, true)?;
         }
@@ -181,6 +192,60 @@ mod tests {
         // Done with, and the mail is in the inbox all the same: somebody brought it back.
         store.db.execute("UPDATE write_job SET state='applied'", [])?;
         assert_eq!(store.snoozes_ended_elsewhere()?.len(), 1);
+        drop(store);
+        let _gone = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn release_scheduled_updates_date_header_and_keeps_mid() -> Result<()> {
+        const A: &str = "me@x.test";
+        let dir = std::env::temp_dir().join(format!("inbox-send-later-date-{}", std::process::id()));
+        let _gone = std::fs::remove_dir_all(&dir);
+        let mut store = Store::create(&dir, None, true)?;
+        store.init_credentials()?;
+        store.init_google()?;
+        store.init_outbox()?;
+        store.init_submissions()?;
+        store.init_later()?;
+        store.enable_projection(0)?;
+        store.db.execute("INSERT INTO accounts VALUES(?1,?1,'google',?1,?1,0,'labels',0)", [A])?;
+
+        // Written on Dec 25, 2026 at 23:30 PST (-08:00) = 2026-12-26T07:30:00Z.
+        let created_ms: i64 = 1_798_270_200_000;
+        // Scheduled for Jan 2, 2027 at 08:00 PST (-08:00) = 2027-01-02T16:00:00Z.
+        let send_ms: i64 = 1_798_905_600_000;
+        let pst: i32 = -8 * 3600;
+
+        let mut d = inbox_mail::make_draft(A, &[A.into()], inbox_mail::Mode::New, None).expect("draft");
+        d.fields.to = vec!["alice@x.test".into()];
+        d.fields.subject = "Happy New Year".into();
+        d.fields.body = "Forwarded:\r\nDate: Mon, 21 Dec 2026 10:00:00 -0800\r\nHello!".into();
+        d.from = Some(A.into());
+        store.save_new_draft(&d)?;
+        let f = inbox_mail::freeze_at(&d, "Me", A, created_ms, pst, &[]).expect("freeze");
+        let original_mid = f.mid.clone();
+        let id = store.hold(&d, f, "Me", A, created_ms, None, 10_000)?;
+        store.schedule_submission(id, send_ms)?;
+
+        assert!(store.release_scheduled(id, send_ms, pst)?);
+        assert!(!store.release_scheduled(id, send_ms, pst)?, "second release must be a no-op");
+
+        let p = store.payload(id)?;
+        let raw = String::from_utf8(p.raw).expect("utf-8");
+        let (head, body) = raw.split_once("\r\n\r\n").expect("header/body split");
+        let date_lines: Vec<&str> = head.lines().filter(|l| l.to_ascii_lowercase().starts_with("date:")).collect();
+        let expected_date = format!("Date: {}", inbox_mail::rfc5322_date(send_ms, pst));
+        assert_eq!(date_lines, vec![expected_date.as_str()], "Date header must reflect release time in 2027");
+        assert!(head.contains(&format!("Message-ID: <{original_mid}>")), "Message-ID header must stay unchanged");
+        assert_eq!(p.status.mid, original_mid, "submission.mid must stay unchanged");
+        assert!(body.contains("Date: Mon, 21 Dec 2026 10:00:00 -0800"), "quoted Date in body must stay untouched");
+
+        // Uncertain lookup window ("Not sure it was sent") must match the release time, not creation time.
+        store.send_state(id, "uncertain")?;
+        let look = store.unclear_look(id)?.expect("unclear_look");
+        assert_eq!(look.after_ms, send_ms - 300_000);
+
         drop(store);
         let _gone = std::fs::remove_dir_all(&dir);
         Ok(())
