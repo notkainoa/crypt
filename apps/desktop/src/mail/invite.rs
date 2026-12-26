@@ -69,6 +69,9 @@ pub struct Attendee {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Recurrence {
+    /// The RRULE as written, which says when the series stops.
+    #[serde(default)]
+    pub rule: String,
     pub words: Option<String>,
 }
 
@@ -149,12 +152,12 @@ impl Facts {
         self.attendees.iter().find(|a| !a.address.is_empty() && mine(&a.address))
     }
 
-    /// Whether it's behind us: its end (or its start) has passed. A series and a time only written
-    /// on a wall aren't told.
+    /// Whether it's behind us: its end (or its start) has passed. A series is once its rule has
+    /// stopped; a time only written on a wall isn't told.
     pub fn over(&self, clock: &LocalClock) -> bool {
         const DAY_MS: i64 = 86_400_000;
-        if self.recurrence.is_some() {
-            return false;
+        if let Some(r) = &self.recurrence {
+            return inbox_api::series_ends(&r.rule).is_some_and(|end| end < clock.now_ms);
         }
         match (&self.start, &self.end) {
             // A whole day is the person's own day, whatever the hour is in Greenwich. Its end is the

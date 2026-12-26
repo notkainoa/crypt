@@ -1515,6 +1515,9 @@ impl Worker {
     /// by, with no links and few of its amounts and dates, so it decides again: whichever download
     /// brought the text, and for the mail that was here before the app was, too.
     pub(super) fn aplos_body_stored(&mut self, key: &Key, message: &str) {
+        if self.fetches(&key.account) {
+            self.read_invitation(key, message);
+        }
         let (a, c) = (&key.account, &key.id);
         if !self.fetches(a) || self.store.triage_input_entry(a, c).ok().flatten().as_deref() != Some(message) {
             return;
@@ -1678,6 +1681,7 @@ impl Worker {
     ///   through `Push::TriageSettle` or `Push::TriageAborted`.
     pub(super) fn triage_tick(&mut self) {
         self.triage.next_tick = None;
+        self.invitations_ended();
         if self.triage.in_flight > 0 {
             if self.triage.active_flag.load(Ordering::Acquire) {
                 return;
@@ -1705,7 +1709,8 @@ impl Worker {
         };
         if queued.is_empty() {
             // V5: schedule next_tick from earliest deferred item if any remain.
-            if let Ok(Some(due_ms)) = self.store.next_triage_due_ms() {
+            let end = self.store.next_invite_end().ok().flatten();
+            if let Some(due_ms) = self.store.next_triage_due_ms().ok().flatten().into_iter().chain(end).min() {
                 let delay_ms = (due_ms - now).clamp(50, 3_600_000) as u64;
                 self.triage.next_tick = Some(Instant::now() + Duration::from_millis(delay_ms));
             } else if self.triage.in_flight_mode.is_some() {

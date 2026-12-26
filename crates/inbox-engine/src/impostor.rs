@@ -200,6 +200,22 @@ pub(crate) fn pay_on_row(store: &Store, a: &str, conversation: &str, actions: &m
     Some(format!("Name also used by {other}"))
 }
 
+/// Takes Accept and Decline off a row whose invitation is over, called off or for somebody else, or
+/// isn't read yet: an answer goes to the organiser at once. `opened`: under the opened mail, which
+/// reads the invitation itself, so only what is known to be past an answer goes.
+pub(crate) fn rsvp_on_row(store: &Store, a: &str, conversation: &str, actions: &mut Vec<SuggestedAction>, now_ms: i64, opened: bool) {
+    let rsvp = |x: &SuggestedAction| matches!(x.kind, ActionKind::RsvpAccept | ActionKind::RsvpDecline | ActionKind::RsvpMaybe);
+    if !actions.iter().any(rsvp) || store.is_demo_account(a).unwrap_or(false) {
+        return;
+    }
+    let open = store.triage_input_entry(a, conversation).ok().flatten().and_then(|m| store.invitation_open(a, &m, now_ms).ok().flatten());
+    // (A copy of another computer's mailbox: that one reads them, and only its own rows know.)
+    let elsewhere = || store.repl_position(a).ok().flatten().is_some();
+    if !open.unwrap_or_else(|| opened || elsewhere()) {
+        actions.retain(|x| !rsvp(x));
+    }
+}
+
 /// The same under the opened mail, where the question that names the site is enough for a new sender.
 pub(crate) fn pay_in_mail(store: &Store, a: &str, conversation: &str, actions: &mut Vec<SuggestedAction>) {
     if pays(actions) && !store.is_demo_account(a).unwrap_or(false) && !matches!(payer(store, a, conversation), Payer::Known | Payer::New) {

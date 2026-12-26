@@ -66,7 +66,60 @@ fn thread_ids(raw: &[u8]) -> (Option<String>, Vec<String>) {
     refs.truncate(32);
     (mid, refs)
 }
+/// What's kept of one, for the row, the opened mail and the answer to go by.
+fn fact(i: &invite::Invitation, own: &[String]) -> inbox_store::invites::InviteFact {
+    let mine = |a: &str| own.iter().any(|o| o.eq_ignore_ascii_case(a.trim()));
+    inbox_store::invites::InviteFact {
+        uid: i.uid.clone(),
+        instance: instance(i),
+        sequence: i.sequence,
+        organizer: i.organizer.as_ref().map(|o| o.address.clone()).unwrap_or_default(),
+        asks: i.asks(&mine),
+        off: i.called_off(),
+        end_ms: i.ends_ms(),
+    }
+}
+/// The app's own reading of an invitation as it comes in: nobody waits for its answer.
+const OWN: u64 = u64::MAX;
+
 impl Worker {
+    /// A mail with a calendar file has come, or its text has: the file is read once, in the background,
+    /// so its row knows whether there's anything to accept. Only recent mail: an old event is over.
+    pub(super) fn read_invitation(&mut self, key: &Key, message: &str) {
+        const RECENT_MS: i64 = 60 * 86_400_000;
+        let now = submission::now();
+        let wanted = || -> inbox_store::Result<bool> {
+            let calendar = self.store.part_facts(&key.account, message)?.iter().any(|(_, f)| matches!(f.mime.as_str(), "text/calendar" | "application/ics") || f.name.to_ascii_lowercase().ends_with(".ics"));
+            Ok(calendar && self.store.invitation_open(&key.account, message, now)?.is_none() && self.store.entry_date(&key.account, message)?.is_some_and(|d| d > now - RECENT_MS))
+        };
+        if wanted().unwrap_or(false) && !self.store.is_demo_account(&key.account).unwrap_or(true) {
+            crate::log::ok_or_note("reading an invitation", self.invitation(OWN, key.clone(), message.to_owned(), None));
+        }
+    }
+    /// Keeps what a mail's invitations say, and sorts every conversation it changes again: its own, and
+    /// one whose event it calls off.
+    fn keep_invitations(&mut self, key: &Key, message: &str, list: &[invite::Invitation]) -> Result<()> {
+        let own = self.store.own_addresses(&key.account)?;
+        let facts: Vec<_> = list.iter().map(|i| fact(i, &own)).collect();
+        let before = self.store.invitation_open(&key.account, message, submission::now())?;
+        self.store.remember_invites(&key.account, message, &facts)?;
+        if before.is_none() {
+            let mut touched = self.store.same_event(&key.account, message)?;
+            touched.extend(self.store.entry_conversation(&key.account, message)?);
+            touched.sort_unstable();
+            touched.dedup();
+            for c in touched {
+                self.aplos_answered(&key.account, &c);
+            }
+        }
+        Ok(())
+    }
+    /// Invitations that have ended since: their mail waits for no answer any more.
+    pub(super) fn invitations_ended(&mut self) {
+        for (a, c) in crate::log::ok_or_note("invitations that ended", self.store.invites_ended(submission::now())).unwrap_or_default() {
+            self.aplos_answered(&a, &c);
+        }
+    }
     /// A send the server refused. An invitation's answer among them never reached the organiser, so
     /// the invitation is to be answered again, or the answer it replaced stands.
     pub(super) fn refuse_submission(&mut self, op: i64, why: &s::SendFailure) -> inbox_store::Result<()> {
@@ -121,8 +174,19 @@ impl Worker {
     }
     pub(super) fn finish_invitations(&mut self, id: u64, key: Key, message: &str, answer: Option<Asked>, result: Result<Read>) {
         let answering = answer.is_some();
+        if let Ok((list, _)) = &result {
+            crate::log::ok_or_note("keeping what an invitation asks", self.keep_invitations(&key, message, list));
+        }
+        if id == OWN {
+            return;
+        }
         let r = result.and_then(|(list, ids)| match answer {
-            None => list.into_iter().map(|i| { let kept = self.store.invite_answer(&key.account, &i.uid, &instance(&i))?; Ok(facts(i, kept)) }).collect::<Result<Vec<_>>>().map(Answer::Invitations),
+            None => list.into_iter().map(|mut i| {
+                // Called off in a mail of its own: said on the invitation as if it were in this one.
+                if self.store.called_off_since(&key.account, message, &i.uid, &instance(&i))? {
+                    i.status = Some("CANCELLED".into());
+                }
+                let kept = self.store.invite_answer(&key.account, &i.uid, &instance(&i))?; Ok(facts(i, kept)) }).collect::<Result<Vec<_>>>().map(Answer::Invitations),
             Some((uid, at, part)) => self.answer_invitation(&key, &list, ids, (&uid, at.as_deref()), part, message),
         });
         let answered = answering && r.is_ok();
@@ -139,6 +203,15 @@ impl Worker {
     fn answer_invitation(&mut self, key: &Key, list: &[invite::Invitation], ids: (Option<String>, Vec<String>), (uid, at): (&str, Option<&str>), part: invite::Partstat, message: &str) -> Result<Answer> {
         let inv = answered(list, uid, at).ok_or(if uid.is_empty() { Fault::Invalid } else { Fault::Stale })?;
         let uid = inv.uid.as_str();
+        // The last word before anything goes out: however the answer was asked for, none is sent to an
+        // organiser whose event is over or called off.
+        let refused = |why| Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, why));
+        if inv.called_off() || self.store.invitation_replaced(&key.account, message, uid, &instance(inv))? {
+            return Err(refused("invitationOff"));
+        }
+        if inv.ends_ms().is_some_and(|end| end <= submission::now()) {
+            return Err(refused("invitationOver"));
+        }
         let own = self.store.own_addresses(&key.account)?;
         let me = inv
             .attendees

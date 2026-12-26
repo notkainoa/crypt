@@ -291,6 +291,9 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
     let impostor = impostor_of(st, &c, now_ms, owners)?;
     let mut triage = a.triage;
     let borrowed = triage.as_mut().and_then(|t| crate::impostor::pay_on_row(st, &c.account, &c.id, &mut t.row_actions));
+    if let Some(t) = triage.as_mut() {
+        crate::impostor::rsvp_on_row(st, &c.account, &c.id, &mut t.row_actions, now_ms, false);
+    }
     let warning = impostor.as_ref().and_then(|i| i.warning(&lead)).or(borrowed);
     let signin = signin_of(st, &c, now_ms, impostor.is_some())?;
     let pinned = st.is_pinned(&c.account, &c.id)?;
