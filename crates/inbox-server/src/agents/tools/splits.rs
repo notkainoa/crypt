@@ -110,7 +110,8 @@ pub(super) async fn page(
     mailbox: &str,
     split: String,
     text_query: String,
-) -> Result<Value, CallError> {
+    seen_stays: Option<bool>,
+) -> Result<(Value, Vec<inbox_api::Shown>), CallError> {
     let read = SplitRead::Page {
         split,
         text: text_query,
@@ -127,16 +128,17 @@ pub(super) async fn page(
             next,
         }) => {
             let keys = rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+            let seen = seen_stays.map(|stays| rows.iter().map(|r| shown(r, stays)).collect()).unwrap_or_default();
             let mut conversations = rows.iter().map(row).collect::<Vec<_>>();
-            if let Err(failure) = triage(served, &mut conversations, &keys).await { return Ok(failure); }
+            if let Err(failure) = triage(served, &mut conversations, &keys).await { return Ok((failure, Vec::new())); }
             annotate(&mut conversations, &keys, &members);
             let mut out = json!({"conversations":conversations,"total":total});
             if args.get("query").is_some() { out["remote"] = super::watchers::local(); }
             when(&mut out, "more", more, json!(true));
             when(&mut out, "next", next.is_some(), json!(next));
-            ok(out)
+            (ok(out), seen)
         }
-        Ok(_) => refusal("Aplos Mail couldn't list this split."),
-        Err(answer) => answer,
+        Ok(_) => (refusal("Aplos Mail couldn't list this split."), Vec::new()),
+        Err(answer) => (answer, Vec::new()),
     })
 }

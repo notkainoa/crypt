@@ -550,6 +550,10 @@ pub enum Command {
         scope: String,
         conversations: Vec<String>,
         action: Option<MailAction>,
+        /// What the caller saw of these conversations (`Shown`): any with newer unread mail is
+        /// left alone (`Failed(cameMeanwhile)`), and Read(true) leaves newer unread replies unread.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
     },
     MailReceipt(i64),
     /// How an action went, over its whole bundle (every account): "Undone for 2,381; 19 had
