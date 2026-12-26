@@ -649,6 +649,7 @@ impl Store {
                 quoted: None,
                 invite: None,
             },
+            false,
         )?;
         tx.execute(
             "UPDATE parts SET original=?3,readable=?4 WHERE a=?1 AND entry=?2 AND id='sent-text'",

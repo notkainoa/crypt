@@ -60,9 +60,10 @@ impl Store {
                m.r/(1.0+max(0,?2-e.date_ms)/31536000000.0) s,
                coalesce((SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category)='People'
              FROM m CROSS JOIN entries e ON e.row_id=m.id CROSS JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-             WHERE e.a IN({visible}) AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',e.a,e.conversation)) AND NOT {}
+             WHERE e.a IN({visible}) AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',e.a,e.conversation)) AND NOT {} AND NOT {}
              ORDER BY s LIMIT {READ}",
-            crate::projection::draft("e")
+            crate::projection::unsent(&self.db, "e")?,
+            crate::projection::put_away(&self.db, "e")?
         );
         type Found = (String, String, String, String, Option<String>, i64, String, String, Option<String>, f64, bool);
         let rows: Vec<Found> = self

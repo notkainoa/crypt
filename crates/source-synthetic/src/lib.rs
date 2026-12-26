@@ -128,6 +128,7 @@ fn mail_headers(t: &m::Thread, idx: usize) -> s::MailHeaders {
         campaign: t.category == m::Category::Promotions,
         reply_token: is_forge,
         mixed: !m.attachments.is_empty(),
+        draft: false,
     };
     // Impostor / homograph phishing threads stay unauthenticated so Crypt's impostor guard fires.
     let authenticated = (!is_impostor_sender(&m.from.email)).then(|| domain.to_owned());

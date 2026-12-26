@@ -264,7 +264,7 @@ impl App {
                 filing: s::Filing::Folders,
                 capabilities: vec![(s::Feature::Archive, s::Support::Native)],
                 stream: "main".into(),
-                collections: vec![s::Collection { key: "a:inbox".into(), name: "Inbox".into(), role: s::Role::Inbox }, s::Collection { key: "a:all".into(), name: "All Mail".into(), role: s::Role::All }],
+                collections: vec![s::Collection { key: "a:inbox".into(), name: "Inbox".into(), role: s::Role::Inbox }, s::Collection { key: "a:all".into(), name: "All Mail".into(), role: s::Role::All }, s::Collection { key: "a:drafts".into(), name: "Drafts".into(), role: s::Role::Drafts }, s::Collection { key: "a:trash".into(), name: "Trash".into(), role: s::Role::Trash }],
                 label_colors: vec![],
             };
             let server = ImapAccount {
@@ -704,6 +704,51 @@ fn deliver_some(many: usize) {
     st.remember_headers("a", "e1", &headers).expect("headers");
     st.checkpoint().expect("checkpoint");
 }
+/// Something done to the mailbox while the app is closed.
+fn kept(f: impl FnOnce(&mut Store)) {
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut st = loop {
+        match Store::open(&home().join("profile"), true) {
+            Ok(st) => break st,
+            Err(e) if Instant::now() > end => panic!("the mailbox stayed busy: {e:?}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    f(&mut st);
+    st.checkpoint().expect("checkpoint");
+}
+/// Answers the person began to the mail `deliver` brought and hasn't sent: one is in Drafts, one they threw
+/// away.
+fn begin_answers() {
+    kept(begin_answers_in);
+}
+fn begin_answers_in(st: &mut Store) {
+    let words = "Dear Alex, UNSENTWORD, I'd rather not say why.";
+    let part = || s::Part { charset: Some("utf-8".into()), cid: None, key: "body".into(), media_type: "text/plain".into(), filename: None, bytes: words.len() as u64, size_estimated: false, downloadable: true };
+    let draft = |key: &str, folder: &str| s::Entry {
+        size_estimate: None,
+        key: key.into(),
+        conversation: "c1".into(),
+        author: s::Actor { name: "Jordan Ellis".into(), endpoint: Some("jordan@work.example".into()) },
+        to: vec![s::Actor { name: "Alex".into(), endpoint: Some("alex@friends.example".into()) }],
+        cc: vec![],
+        date_ms: inbox_core::time::now_ms() + 1_000,
+        preview: words.into(),
+        unread: false,
+        starred: false,
+        collections: vec![folder.into()],
+        parts: vec![part()],
+        quoted: None,
+        invite: None,
+    };
+    st.ingest("a", "main", s::ChangePage { changes: vec![s::Change::Entry(draft("d1", "a:drafts")), s::Change::Entry(draft("d2", "a:trash"))], end: s::PageEnd::Complete("3".into()) }).expect("ingest");
+    for key in ["d1", "d2"] {
+        st.cache_message_parts("a", key, Some(vec![part()]), vec![("body".into(), words.as_bytes().to_vec(), Some(words.into()))], None, false).expect("text");
+    }
+    while st.search_backlog().unwrap_or(0) > 0 {
+        st.index_some().expect("index");
+    }
+}
 const CONNECT: Command = Command::ConnectOpenCode { address: None, password: None };
 
 /// A port nothing listens on.
@@ -1091,6 +1136,100 @@ fn a_list_that_is_not_whole_yet_is_asked_for_again() {
     assert!(list.models.iter().any(|m| m.id == "mine/plain-1"), "{:?}", list.models);
 }
 
+/// What the person wrote and hasn't sent is no mail: none of the ways to OpenCode takes it along.
+#[test]
+fn an_unsent_answer_goes_to_opencode_in_no_way() {
+    if !alone("an_unsent_answer_goes_to_opencode_in_no_way") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.sorting("mine/plain-1");
+    drop(app);
+    deliver();
+    begin_answers();
+    // The draft gave the conversation its subject, before that was held back.
+    kept(|st| {
+        let named = s::Change::Conversation(s::Conversation { key: "c1".into(), title: "UNSENTWORD of the draft".into(), last_ms: inbox_core::time::now_ms() + 1_000, category: "People".into(), team: false });
+        st.ingest("a", "main", s::ChangePage { changes: vec![named], end: s::PageEnd::Complete("4".into()) }).expect("ingest");
+    });
+    let mut app = App::open();
+    app.all_that_uses_the_connection();
+    app.ask(Command::AiComposeFromNotes { thread_key: Some(Key::new("a", "c1")), account: None, notes: "Friday suits me".into(), tone: Default::default(), subject: None, recipient: None });
+    let asked = it.asked();
+    assert!(asked.iter().filter(|(_, body)| body.contains("lunch on Friday")).count() > 3, "the mail itself goes: {asked:?}");
+    assert!(!asked.iter().any(|(_, body)| body.contains("UNSENTWORD")), "{asked:?}");
+}
+
+/// Return in a search that found nothing asks no AI by name. Its words go to OpenCode only as what Aplos
+/// does by itself may: with OpenCode chosen and sorting with it on, the AI on for some account the person
+/// sees, within the day's limit, and not while OpenCode asked for a pause.
+#[test]
+fn a_search_goes_to_opencode_only_by_leave() {
+    if !alone("a_search_goes_to_opencode_only_by_leave") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.sorting("mine/plain-1");
+    let mut search = |app: &mut App| {
+        it.asked.lock().expect("asked").clear();
+        app.ask(Command::Know(inbox_api::know::Know::Interpret { text: "that private appointment in spring".into() }));
+        it.asked().iter().filter(|(_, body)| body.contains("private appointment")).count()
+    };
+    // Hidden beside the person's own account, the demo's has the AI on: it isn't one they see.
+    drop(app);
+    kept(|st| {
+        st.register(&s::Discovery {
+            account: "demo".into(),
+            name: "Demo".into(),
+            source_kind: "synthetic".into(),
+            identity: s::Actor { name: "Demo".into(), endpoint: Some("demo@demo.example".into()) },
+            mark_hue: 0.1,
+            filing: s::Filing::Labels,
+            capabilities: vec![],
+            stream: "main".into(),
+            collections: vec![],
+            label_colors: vec![],
+        })
+        .expect("demo");
+    });
+    let mut app = App::open();
+    assert_eq!(search(&mut app), 1);
+    let used = app.config().daily_tokens_used;
+    assert!(used > 0, "what it took counts");
+    app.set(AiConfigPatch { daily_token_cap: Some(used + 10), ..AiConfigPatch::default() });
+    assert_eq!(search(&mut app), 0, "past the day's limit");
+    assert_eq!(app.config().daily_tokens_used, used, "and nothing stays set aside");
+    app.set(AiConfigPatch { daily_token_cap: Some(100_000), auto_triage: Some(false), ..AiConfigPatch::default() });
+    assert_eq!(search(&mut app), 0, "sorting with AI is off");
+    app.set(AiConfigPatch { auto_triage: Some(true), ..AiConfigPatch::default() });
+    assert_eq!(search(&mut app), 1);
+    // OpenCode said when to ask again.
+    let pause = |until: Option<i64>| {
+        kept(|st| {
+            let mut link = st.opencode().expect("link");
+            link.until_ms = until;
+            st.save_opencode(&link).expect("save");
+        });
+    };
+    drop(app);
+    pause(Some(inbox_core::time::now_ms() + 3_600_000));
+    let mut app = App::open();
+    assert_eq!(search(&mut app), 0, "OpenCode asked for a pause");
+    drop(app);
+    pause(None);
+    let mut app = App::open();
+    let on = |on: bool| AiConfigPatch { set_account_enabled: Some(("a".into(), on)), ..AiConfigPatch::default() };
+    app.set(on(false));
+    assert_eq!(search(&mut app), 0, "the AI is off for the only account");
+    app.set(on(true));
+    app.set(AiConfigPatch { provider: Some(AiProviderId::Gemini), ..AiConfigPatch::default() });
+    assert_eq!(search(&mut app), 0, "another one is chosen");
+}
+
 /// Connected beside another provider, a draft and a question asked of OpenCode go to the model the
 /// person picked for it, and nowhere while they picked none: its own default may cost.
 #[test]
@@ -1128,9 +1267,8 @@ fn beside_another_provider_only_a_picked_model_writes() {
     assert_eq!(writes(&mut app), (1, true));
     assert!(app.opencode(Command::OpenCodeStatus).writes);
     assert_eq!(draft(&mut app).problem, None);
-    app.ask(Command::Know(inbox_api::know::Know::Interpret { text: "mail about lunch on Friday".into() }));
     let asked = it.asked();
-    assert_eq!(asked.len(), 2);
+    assert_eq!(asked.len(), 1);
     assert!(asked.iter().all(|(_, body)| body.contains(r#""model":{"id":"plain-1","providerID":"mine"}"#)), "{asked:?}");
 }
 

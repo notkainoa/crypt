@@ -407,7 +407,7 @@ pub fn retrieve_context(
 
     // 3. Real local `triage_fts` search over AI summaries, facts, and `why`.
     if only.is_none()
-        && let Ok(triage_hits) = store.triage_search(query, MAX_SOURCES)
+        && let Ok(triage_hits) = store.triage_search_live(query, MAX_SOURCES)
     {
         for (a, c, _rank) in triage_hits {
             if let Some(bs) = bucket_scope
@@ -461,13 +461,14 @@ pub fn retrieve_context(
         if accounts_off.contains(&a) {
             continue;
         }
-        // What was sent and received: the person's own unsent words are no mail, and none of a model's
-        // business. A conversation of nothing else is no source.
-        let Ok(unsent) = store.unsent_ids(&a, &c) else { continue };
-        let Ok((subject, _total, mut headers, _more)) = store.message_page_tail(&a, &c, None, 6 + unsent.len()) else {
+        // Deleted mail is read only beside it: a draft can keep its conversation among the others.
+        let beside = matches!(scope, AiChatScope::PinnedThread(k) | AiChatScope::FollowOpen(Some(k)) if (&k.account, &k.id) == (&a, &c));
+        if !beside && !store.mail_is_here(&a, &c)? {
+            continue;
+        }
+        let Ok((subject, _total, headers)) = store.mail_page_tail(&a, &c, 6) else {
             continue;
         };
-        headers.retain(|h| !unsent.contains(&h.id));
         let Some(newest) = headers.last() else {
             continue;
         };
@@ -508,7 +509,7 @@ pub fn retrieve_context(
             message_date_ms: newest.date,
         });
 
-        let mut triage = store.thread_triage(&a, &c).ok().flatten();
+        let mut triage = store.thread_triage_to_send(&a, &c).ok().flatten();
         // Nothing is proposed here that the mail itself doesn't offer.
         if let Some(t) = &mut triage {
             crate::impostor::pay_in_mail(store, &a, &c, &mut t.reader_actions);

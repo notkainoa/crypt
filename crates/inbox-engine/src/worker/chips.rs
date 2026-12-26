@@ -125,10 +125,14 @@ impl Worker {
         Ok(())
     }
     pub(super) fn replies_suggested(&mut self, id: u64, reserved: u64, model: &str, usage: TokenUsage, answer: Answer) {
+        self.settle_by_itself(reserved, model, usage);
+        self.reply(id, Ok(answer));
+    }
+    /// What OpenCode took for something Aplos asked it by itself.
+    pub(super) fn settle_by_itself(&mut self, reserved: u64, model: &str, usage: TokenUsage) {
         let slug = AiProviderId::OpenCode.slug();
         let cost = estimate_cost_microusd(AiProviderId::OpenCode, model, usage.tokens_in, usage.tokens_out);
-        crate::log::ok_or_note("settle suggested replies", self.store.settle_ai_tokens(submission::now(), "background", slug, model, reserved, usage.tokens_in, usage.tokens_out, cost));
-        self.reply(id, Ok(answer));
+        crate::log::ok_or_note("settle OpenCode's tokens", self.store.settle_ai_tokens(submission::now(), "background", slug, model, reserved, usage.tokens_in, usage.tokens_out, cost));
     }
 }
 

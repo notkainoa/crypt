@@ -948,6 +948,7 @@ fn base_record(
         quick_replies: Vec::new(),
         decided_from_entry: None,
         seen_upto: None,
+        old_words: false,
     }
 }
 

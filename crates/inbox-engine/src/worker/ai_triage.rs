@@ -95,6 +95,10 @@ pub(super) struct TriageRunner {
     pub(super) next_tick: Option<Instant>,
     pub(super) next_hold_release: Option<Instant>,
     pub(super) last_progress: Option<Instant>,
+    /// What was counted last, and what for.
+    counted: Option<Counted>,
+    /// A count was told that something has changed since: counted once more when it's quiet.
+    count_due: bool,
     /// Failed tries for each conversation, and until when it's given up on. They say something about
     /// the provider, model, address and key that were asked: another of these starts from none.
     pub(super) failures: BTreeMap<(String, String), (u32, i64)>,
@@ -107,7 +111,54 @@ pub(super) struct TriageRunner {
     thrown_away: u64,
 }
 
+/// Which conversations with new mail are sorted now: every one that was sorted before, or it would keep its
+/// old summary as if that were of the new mail. Of those that weren't, so many: a first sync brings
+/// thousands, and the others are caught up on.
+fn due_again<'a>(keys: impl Iterator<Item = &'a Key>, known: impl Fn(&Key) -> bool) -> Vec<&'a Key> {
+    const NEW: usize = 50;
+    let mut new = 0;
+    keys.filter(|k| {
+        let was_sorted = known(k);
+        new += usize::from(!was_sorted);
+        was_sorted || new <= NEW
+    })
+    .collect()
+}
+
+/// How much mail is sorted, as counted at `at`. With a large mailbox and "Everything" that takes a fifth
+/// of a second in which nothing else is done, so it isn't counted for every notice.
+struct Counted {
+    at: Instant,
+    scope: inbox_api::TriageCatchupScope,
+    accounts_off: BTreeSet<String>,
+    coverage: inbox_store::triage::TriageCoverage,
+}
+/// How fresh the count in a notice has to be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Count {
+    /// Counted now: a run has ended, or it is another question.
+    Now,
+    /// At most `COUNT_INTERVAL` old.
+    Recent,
+    /// Whatever was counted last: a count follows in any case.
+    Last,
+}
+const COUNT_INTERVAL: Duration = Duration::from_secs(5);
+
 impl TriageRunner {
+    /// The last count, where it still will do. Never one of another scope or other accounts.
+    fn count_kept(&self, how: Count, cfg: &StoredAiConfig, now: Instant) -> Option<inbox_store::triage::TriageCoverage> {
+        self.counted
+            .as_ref()
+            .filter(|c| c.scope == cfg.catchup_scope && c.accounts_off == cfg.disabled_accounts)
+            .filter(|c| match how {
+                Count::Now => false,
+                Count::Recent => now.saturating_duration_since(c.at) < COUNT_INTERVAL,
+                Count::Last => true,
+            })
+            .map(|c| c.coverage)
+    }
+
     /// Count one more failed try for a conversation, and answer how many it has had. At
     /// `MAX_THREAD_FAILURES` it keeps the rules' answer for `POISON_COOLDOWN_MS`.
     fn count_failure(&mut self, pair: &(String, String), now: i64) -> u32 {
@@ -266,7 +317,7 @@ impl Worker {
             self.aplos_auto_catchup();
         }
         self.triage_kick();
-        self.emit_triage_progress(true, None);
+        self.tell_triage(Count::Now, None);
         Ok(Answer::AiConfig(self.aplos_config_view()?))
     }
 
@@ -631,7 +682,7 @@ impl Worker {
             crate::ai::reply_drafts::ReplyThreadContext::from_writing_context(&ctx, None);
         reply_ctx.thread_id = Some(key.id.clone());
         reply_ctx.account_id = Some(key.account.clone());
-        if let Ok(Some(triage)) = self.store.thread_triage(&key.account, &key.id) {
+        if let Ok(Some(triage)) = self.store.thread_triage_to_send(&key.account, &key.id) {
             reply_ctx = reply_ctx.with_triage(&triage);
         }
         let demo_req = crate::ai::reply_drafts::ReplyDraftRequest::from_command(
@@ -846,16 +897,19 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn aplos_status(&self) -> Result<Answer> {
+    /// `scopes`: with the counts of all four scopes, which take longest and the window never asks for.
+    pub(super) fn aplos_status(&mut self, scopes: bool) -> Result<Answer> {
         let now = submission::now();
         let (_pending, done) = self.store.triage_counts()?;
         let c = self.store.ai_config()?;
-        let cov = self
-            .store
-            .triage_coverage_for(&c.disabled_accounts, c.catchup_scope, now)?;
-        let scope_counts = self
-            .store
-            .triage_scope_counts(&c.disabled_accounts, now)?;
+        let (cov, scope_counts) = if scopes {
+            let counts = self.store.triage_scope_counts(&c.disabled_accounts, now)?;
+            let cov = self.store.triage_coverage_from(&counts, &c.disabled_accounts, c.catchup_scope, now)?;
+            self.keep_count(&c, cov);
+            (cov, counts)
+        } else {
+            (self.coverage(&c, if self.triage.count_due { Count::Now } else { Count::Recent }), Default::default())
+        };
         let used = self.store.ai_tokens_today(now)?;
         let pause_reason = self.current_triage_pause_reason(&c, used);
         Ok(Answer::TriageStatus(TriageStatus {
@@ -878,6 +932,22 @@ impl Worker {
             scope_counts,
             sorted_again: self.triage.sorted_again.clone(),
         }))
+    }
+
+    /// How much mail is sorted, counted anew where `how` asks for it.
+    fn coverage(&mut self, cfg: &StoredAiConfig, how: Count) -> inbox_store::triage::TriageCoverage {
+        if let Some(mut kept) = self.triage.count_kept(how, cfg, Instant::now()) {
+            kept.pending = self.store.triage_counts().map_or(kept.pending, |(queued, _)| queued);
+            return kept;
+        }
+        let counted = self.store.triage_coverage_for(&cfg.disabled_accounts, cfg.catchup_scope, submission::now()).unwrap_or_default();
+        self.keep_count(cfg, counted);
+        counted
+    }
+
+    fn keep_count(&mut self, cfg: &StoredAiConfig, coverage: inbox_store::triage::TriageCoverage) {
+        self.triage.counted = Some(Counted { at: Instant::now(), scope: cfg.catchup_scope, accounts_off: cfg.disabled_accounts.clone(), coverage });
+        self.triage.count_due = false;
     }
 
     fn current_triage_pause_reason(
@@ -985,7 +1055,7 @@ impl Worker {
                 let keys: Vec<Key> = updated.into_iter().map(|(a, c)| Key::new(a, c)).collect();
                 self.aplos_changed(keys)?;
             }
-            self.emit_triage_progress(true, None);
+            self.tell_triage(Count::Now, None);
             return Ok(Answer::TriageRun(TriageRunOutcome {
                 mode,
                 enqueued: processed,
@@ -1088,7 +1158,7 @@ impl Worker {
         self.triage.retriage_cooldown_until = Some(Instant::now() + RETRIAGE_COOLDOWN);
         self.triage_from_anew();
         self.triage_kick();
-        self.emit_triage_progress(true, None);
+        self.tell_triage(Count::Now, None);
 
         Ok(Answer::TriageRun(TriageRunOutcome {
             mode,
@@ -1454,9 +1524,10 @@ impl Worker {
 
         let mut cleared_waiting: Vec<Key> = Vec::new();
         let mut pairs: Vec<(String, String)> = Vec::new();
-        for k in keys.iter().filter(|k| k.account == account).take(50) {
+        let known = |k: &Key| self.store.triage_record(&k.account, &k.id).is_ok_and(|r| r.is_some());
+        for k in due_again(keys.iter().filter(|k| k.account == account), known) {
             // Feature 3: Auto-clear `Waiting on` immediately when the other party replies (!from_me).
-            if self.newest_message_is_external(&k.account, &k.id, &own) {
+            if heuristic::newest_message_is_external(&self.store, &k.account, &k.id, &own) {
                 // They have written again: the person's reply isn't the last word any more, and what
                 // is asked now is asked at once.
                 let replied = self.store.triage_record(&k.account, &k.id).ok().flatten().is_some_and(|(r, _)| r.why.as_deref() == Some(inbox_api::REPLIED));
@@ -1568,6 +1639,7 @@ impl Worker {
                 // The mail it answers is the same: the words its row reads by don't change under the eyes.
                 if keep_words && (snap.replied || before.decided_from_entry == record.decided_from_entry) && before.short_summary.is_some() {
                     record.short_summary = before.short_summary;
+                    record.old_words = before.old_words;
                 }
                 Some((snap, record))
             }
@@ -1599,23 +1671,6 @@ impl Worker {
         Ok(())
     }
 
-    fn newest_message_is_external(&self, account: &str, conversation: &str, own: &[String]) -> bool {
-        let Ok((_, _, headers, _)) = self.store.message_page_tail(account, conversation, None, 1)
-        else {
-            return false;
-        };
-        let Some(newest) = headers.last() else {
-            return false;
-        };
-        let is_own = !inbox_store::text::relayed(&newest.from.name)
-            && newest
-                .from
-                .address
-                .as_deref()
-                .is_some_and(|a| own.contains(&a.trim().to_ascii_lowercase()));
-        !is_own
-    }
-
     /// Enqueue visible untriaged rows (priority 0) when `RowsInView` updates.
     pub(super) fn aplos_note_in_view(&mut self, account: &str, conversations: &[String]) {
         if !self.fetches(account) || conversations.is_empty() {
@@ -1636,7 +1691,7 @@ impl Worker {
                 Ok(Some((rec, _))) => matches!(rec.state, TriageState::Pending | TriageState::Stale),
                 Err(_) => false,
             };
-            if needs {
+            if needs && self.store.mail_is_here(account, c).unwrap_or(false) {
                 missing.push((account.to_owned(), c.clone()));
             }
         }
@@ -1716,6 +1771,10 @@ impl Worker {
             } else if self.triage.in_flight_mode.is_some() {
                 self.finish_triage_run(None, None);
             }
+            // Quiet again: the last notice may have told an older count.
+            if self.triage.count_due {
+                self.tell_triage(Count::Recent, None);
+            }
             return;
         }
 
@@ -1752,6 +1811,15 @@ impl Worker {
             if !self.fetches(&q.account) {
                 continue;
             }
+            // What the person asked for by name. Priority says nothing here: rows merely on screen
+            // are queued at 0 too, and they are background work.
+            let is_manual = q.reason == "forced" || q.reason == "catchup";
+            let asked = is_manual || q.reason == "asked";
+            // Deleted mail is read only when it is asked for, also where a draft keeps the conversation.
+            if !asked && !self.store.mail_is_here(&q.account, &q.conversation).unwrap_or(false) {
+                to_dequeue.push(pair);
+                continue;
+            }
             let snap = match heuristic::snapshot_thread(&self.store, &q.account, &q.conversation) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
@@ -1773,10 +1841,6 @@ impl Worker {
             let demo_background_skip = secrets::is_demo_env()
                 && !secrets::demo_live_ai_allowed()
                 && q.priority > 0;
-            let is_manual = q.reason == "forced" || q.reason == "catchup";
-            // What the person asked for by name. Priority says nothing here: rows merely on screen
-            // are queued at 0 too, and they are background work.
-            let asked = is_manual || q.reason == "asked";
             let forced_explicit = q.priority == 0 && q.reason == "forced";
             let needs_one = (cfg.auto_triage || asked)
                 && (outcome.needs_llm || forced_explicit)
@@ -1856,7 +1920,8 @@ impl Worker {
                     self.triage.active_flag.store(true, Ordering::Release);
                     let mut cancel = CancelToken::new();
                     self.triage.cancel = Some(cancel.clone());
-                    self.emit_triage_progress(true, None);
+                    // (A count follows when its answer is here.)
+                    self.tell_triage(Count::Last, None);
                     llm_dispatched = true;
 
                     let push = self.push.clone();
@@ -1941,7 +2006,7 @@ impl Worker {
                     self.triage.in_flight_total = 0;
                     self.triage.backoff_until = Some(Instant::now() + Duration::from_secs(60));
                     budget_paused = true;
-                    self.emit_triage_progress(true, Some("budget"));
+                    self.tell_triage(Count::Now, Some("budget"));
                 }
                 Err(e) => {
                     crate::log::note("reserve_ai_tokens failed", e);
@@ -2207,7 +2272,7 @@ impl Worker {
             self.triage.in_flight_mode = None;
             self.triage.in_flight_done = 0;
             self.triage.in_flight_total = 0;
-            self.emit_triage_progress(true, None);
+            self.tell_triage(Count::Now, None);
         } else {
             self.emit_triage_progress(true, None);
             // (Cut off as the app quits, nothing follows. Cut off by "No AI", the rules here sort it now.)
@@ -2223,10 +2288,7 @@ impl Worker {
         pause_reason: Option<&'static str>,
     ) {
         let cfg = self.store.ai_config().unwrap_or_default();
-        let cov = self
-            .store
-            .triage_coverage_for(&cfg.disabled_accounts, cfg.catchup_scope, submission::now())
-            .unwrap_or_default();
+        let cov = self.coverage(&cfg, Count::Now);
         let done = self.triage.in_flight_done;
         let mode = self.triage.in_flight_mode;
         let summary = if done > 0 {
@@ -2252,7 +2314,7 @@ impl Worker {
         self.triage.in_flight_mode = None;
         self.triage.in_flight_done = 0;
         self.triage.in_flight_total = 0;
-        self.emit_triage_progress(true, pause_reason);
+        self.tell_counted(&cfg, cov, pause_reason);
     }
 
     fn commit_single_record(
@@ -2364,26 +2426,33 @@ impl Worker {
         crate::log::ok_or_note("put_sender_rule kind_memory", self.store.put_sender_rule(&rule));
     }
 
+    /// `force`: at once, also right after another notice.
     pub(super) fn emit_triage_progress(&mut self, force: bool, reason: Option<&'static str>) {
-        if !force
-            && self
-                .triage
-                .last_progress
-                .is_some_and(|last| last.elapsed() < PROGRESS_INTERVAL)
-        {
-            return;
+        if force || self.triage.last_progress.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL) {
+            self.tell_triage(Count::Recent, reason);
         }
+    }
+
+    fn tell_triage(&mut self, how: Count, reason: Option<&'static str>) {
+        let cfg = self.store.ai_config().unwrap_or_default();
+        let kept = self.triage.count_kept(how, &cfg, Instant::now()).is_some();
+        let cov = self.coverage(&cfg, how);
+        self.triage.count_due = kept;
+        // Told once more with a count of its own, when nothing more comes.
+        if kept && self.triage.in_flight == 0 {
+            let due = Instant::now() + COUNT_INTERVAL;
+            self.triage.next_tick = Some(self.triage.next_tick.map_or(due, |t| t.min(due)));
+        }
+        self.tell_counted(&cfg, cov, reason);
+    }
+
+    fn tell_counted(&mut self, cfg: &StoredAiConfig, cov: inbox_store::triage::TriageCoverage, reason: Option<&'static str>) {
         self.triage.last_progress = Some(Instant::now());
         let now = submission::now();
         let (_pending, done) = self.store.triage_counts().unwrap_or((0, 0));
-        let cfg = self.store.ai_config().unwrap_or_default();
-        let cov = self
-            .store
-            .triage_coverage_for(&cfg.disabled_accounts, cfg.catchup_scope, now)
-            .unwrap_or_default();
         let rev = self.store.triage_rev().unwrap_or(0);
         let used = self.store.ai_tokens_today(now).unwrap_or(0);
-        let pause_reason = reason.or_else(|| self.current_triage_pause_reason(&cfg, used));
+        let pause_reason = reason.or_else(|| self.current_triage_pause_reason(cfg, used));
         self.event(Event::TriageProgress(TriageProgress {
             active: self.triage.in_flight > 0 || self.triage.active_flag.load(Ordering::Acquire),
             pending: cov.pending,
@@ -2407,6 +2476,33 @@ impl Worker {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Gmail brings up to 256 emails in one round.
+    #[test]
+    fn every_conversation_sorted_before_is_sorted_again_when_mail_comes() {
+        let keys: Vec<Key> = (0..200).map(|n| Key::new("a", format!("c{n}"))).collect();
+        let due = due_again(keys.iter(), |k| k.id.ends_with(['0', '1', '2', '3', '4']));
+        let known = due.iter().filter(|k| k.id.ends_with(['0', '1', '2', '3', '4'])).count();
+        assert_eq!((known, due.len() - known), (100, 50));
+    }
+
+    /// Counting takes long in a large mailbox: not for every notice, and never one of another question.
+    #[test]
+    fn a_count_is_kept_for_a_few_seconds_and_for_its_own_question() {
+        let mut t = TriageRunner::default();
+        let mut cfg = StoredAiConfig::default();
+        let at = Instant::now();
+        assert!([Count::Now, Count::Recent, Count::Last].iter().all(|h| t.count_kept(*h, &cfg, at).is_none()));
+        let coverage = inbox_store::triage::TriageCoverage { total: 40, ..Default::default() };
+        t.counted = Some(Counted { at, scope: cfg.catchup_scope, accounts_off: cfg.disabled_accounts.clone(), coverage });
+        let kept = |t: &TriageRunner, cfg: &StoredAiConfig, how, after| t.count_kept(how, cfg, at + Duration::from_millis(after)).map(|c| c.total);
+        assert_eq!((kept(&t, &cfg, Count::Now, 0), kept(&t, &cfg, Count::Recent, 4_900), kept(&t, &cfg, Count::Recent, 5_000), kept(&t, &cfg, Count::Last, 60_000)), (None, Some(40), None, Some(40)));
+        cfg.disabled_accounts.insert("other".into());
+        assert_eq!(kept(&t, &cfg, Count::Last, 0), None);
+        cfg.disabled_accounts.clear();
+        cfg.catchup_scope = inbox_api::TriageCatchupScope::Everything;
+        assert_eq!(kept(&t, &cfg, Count::Last, 0), None);
+    }
 
     #[test]
     fn a_batch_that_times_out_or_panics_counts_toward_the_limit_and_a_cancelled_one_does_not() {

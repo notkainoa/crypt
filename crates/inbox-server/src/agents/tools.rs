@@ -76,7 +76,7 @@ pub(crate) fn list() -> Vec<Value> {
         ),
         reading(
             "search_messages", "Search individual messages",
-            "Matching messages, newest first, with account, conversation_id, message_id, from, to, cc, date, subject, snippet, unread, split and stored RFC headers. Same query, split aliases and provider option as search_mail. No bodies fetched or mail marked read.",
+            "Matching messages, newest first, with account, conversation_id, message_id, from, to, cc, date, subject, snippet, unread, split and stored RFC headers; draft: true marks the person\u{2019}s own draft, which was not sent. Same query, split aliases and provider option as search_mail. No bodies fetched or mail marked read.",
             search_schema(50, 20),
         ),
         reading(
@@ -90,7 +90,7 @@ pub(crate) fn list() -> Vec<Value> {
         reading(
             "read_conversation",
             "Read conversation",
-            "The newest messages of one conversation, oldest first, each with its people, date, text and files; pass before back to read the preceding page; earlier counts older messages on the first page. Includes the conversation’s current inbox split and custom_splits memberships. The conversation id comes from list_conversations, search_mail or new_mail.",
+            "The newest messages of one conversation, oldest first, each with its people, date, text and files; pass before back to read the preceding page; earlier counts older messages on the first page. A message with draft: true is the person\u{2019}s own draft and was not sent. Includes the conversation’s current inbox split and custom_splits memberships. The conversation id comes from list_conversations, search_mail or new_mail.",
             json!({
                 "type": "object",
                 "properties": {
@@ -407,6 +407,7 @@ fn row(s: &Summary) -> Value {
     });
     when(&mut out, "address", s.facts.sender_address.is_some(), json!(s.facts.sender_address));
     when(&mut out, "messages", s.facts.messages > 1, json!(s.facts.messages));
+    when(&mut out, "has_draft", s.facts.draft, json!(true));
     when(&mut out, "unread", s.facts.unread, json!(true));
     when(&mut out, "starred", s.facts.starred, json!(true));
     when(&mut out, "attachment", s.facts.attachment, json!(true));
@@ -577,6 +578,13 @@ pub(super) async fn read_page(served: &Served, key: &Key, before: Option<&str>) 
     }
 }
 
+/// Says of a message that the person wrote it and hasn't sent it: an agent may read it, and must not take
+/// it for something that was said.
+fn say_unsent(out: &mut Value, unsent: bool) {
+    when(out, "draft", unsent, json!(true));
+    when(out, "status", unsent, json!("draft, not sent"));
+}
+
 /// One message: its people, date, unread, its text (the reader's `header.text`, cut) and files.
 pub(super) fn message(m: &ReaderMessage, max: usize) -> Value {
     let mut out = json!({
@@ -587,6 +595,7 @@ pub(super) fn message(m: &ReaderMessage, max: usize) -> Value {
         "to": m.header.to.iter().map(person).collect::<Vec<_>>(),
         "date": iso(m.header.date),
     });
+    say_unsent(&mut out, m.headers.unsent);
     when(&mut out, "cc", !m.header.cc.is_empty(), json!(m.header.cc.iter().map(person).collect::<Vec<_>>()));
     when(&mut out, "unread", m.header.unread, json!(true));
     when(&mut out, "not_loaded", matches!(m.text, TextState::NotFetched { .. }), json!(true));

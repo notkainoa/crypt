@@ -219,6 +219,11 @@ pub fn flags(items: &[Item<'_>]) -> Option<(u32, bool, bool)> {
         f.contains(&FlagFetch::Flag(Flag::Flagged)),
     ))
 }
+/// Whether the server marks the message as a draft (\\Draft).
+fn marked_draft(items: &[Item<'_>]) -> bool {
+    use imap_next::imap_types::flag::{Flag, FlagFetch};
+    items.iter().any(|x| matches!(x, Item::Flags(v) if v.contains(&FlagFetch::Flag(Flag::Draft))))
+}
 /// Whose word on who sent a message is believed on the server at `host`: that of its own registrable
 /// domain. Gmail's is Google's, only on Gmail's own servers and by exactly that name.
 pub(crate) fn authserv(host: &str) -> Option<String> {
@@ -482,10 +487,10 @@ fn header_inner(
                     .filter_map(|a| a.endpoint.map(|e| if a.name.is_empty() || a.name == e { e } else { format!("{} <{e}>", a.name.replace(['"', '<', '>'], "")) }))
                     .collect(),
                 subject: m.subject().unwrap_or("").into(),
-                signals: s::Signals::read(
-                    s::header_fields(raw).iter().map(|(n, v)| (n.as_str(), v.as_str())),
-                    None,
-                ),
+                signals: s::Signals {
+                    draft: marked_draft(items),
+                    ..s::Signals::read(s::header_fields(raw).iter().map(|(n, v)| (n.as_str(), v.as_str())), None)
+                },
                 authenticated: {
                     let fields = s::header_fields(raw);
                     let results = results_of(authserv, &fields);
@@ -885,6 +890,20 @@ mod tests {
                 data: NString(IString::try_from(raw).ok()),
             },
         ]
+    }
+
+    #[test]
+    fn the_servers_draft_mark_is_kept() {
+        use imap_next::imap_types::flag::{Flag, FlagFetch};
+        for (flags, marked) in [(vec![], false), (vec![FlagFetch::Flag(Flag::Seen)], false), (vec![FlagFetch::Flag(Flag::Seen), FlagFetch::Flag(Flag::Draft)], true)] {
+            let mut items = make_header_items(b"From: me@work.example\r\nSubject: x\r\nList-Id: <l>\r\n\r\n".to_vec());
+            items[1] = Item::Flags(flags);
+            let changes = header(None, "acc", "box", 1, &items).expect("read");
+            let signals = changes.iter().find_map(|c| if let s::Change::MailHeaders { headers, .. } = c { Some(headers.signals) } else { None }).expect("headers");
+            assert!(signals.draft == marked && signals.known && signals.list);
+            assert_eq!(s::Signals::from_bits(signals.bits()), signals);
+            assert_eq!(signals.bits() & s::Signals::DRAFT != 0, marked);
+        }
     }
 
     #[test]

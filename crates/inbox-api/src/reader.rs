@@ -55,6 +55,9 @@ pub struct MessageHeaders {
     /// The message's own subject, where it's kept: a reply can change it.
     #[serde(default)]
     pub subject: Option<String>,
+    /// The person wrote it and hasn't sent it: a draft of another program's, among the conversation's mail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
 }
 /// What the reader can show of a message's text, on or offline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

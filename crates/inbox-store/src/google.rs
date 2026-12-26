@@ -339,13 +339,51 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         if ids.is_empty() { self.member_ids(a, c) } else { Ok(ids) }
     }
-    /// The person's own unsent drafts among a conversation's messages.
-    pub fn unsent_ids(&self, a: &str, c: &str) -> Result<Vec<String>> {
-        Ok(self
+    /// A conversation's subject, how many messages were sent and received in it, and the last `limit` of
+    /// those. What the person wrote and hasn't sent is no mail, nor is what is in Trash or Spam: whatever
+    /// is sorted, or goes to an AI, is read from here. (Scheduled and held mail is in the outbox, never
+    /// among the messages.) Where all of it was put away, what others wrote is still read: the person is
+    /// looking at it there. Not their own words, which may be a draft they threw away. None of a
+    /// conversation of nothing else.
+    pub fn mail_page_tail(&self, a: &str, c: &str, limit: usize) -> Result<(String, usize, Vec<inbox_api::mail::Header>)> {
+        let own = self.own_addresses(a)?;
+        let (unsent, put_away) = (crate::projection::unsent(&self.db, "e")?, crate::projection::put_away(&self.db, "e")?);
+        // Each message: whether it was sent or received, was put away, and is the person's own.
+        let all: Vec<(String, bool, bool, bool)> = self
             .db
-            .prepare(&format!("SELECT e.id FROM entries e WHERE e.a=?1 AND e.conversation=?2 AND {}", crate::projection::draft("e")))?
-            .query_map([a, c], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+            .prepare_cached(&format!("SELECT e.id,NOT {unsent},{put_away},coalesce(e.author,''),coalesce(e.endpoint,'') FROM entries e WHERE e.a=?1 AND e.conversation=?2"))?
+            .query_map([a, c], |r| {
+                let (name, from): (String, String) = (r.get(3)?, r.get(4)?);
+                let mine = !crate::text::relayed(&name) && own.iter().any(|o| o.trim().eq_ignore_ascii_case(from.trim()));
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, mine))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let here = all.iter().any(|(_, mail, away, _)| *mail && !away);
+        let left_out: std::collections::BTreeSet<&str> = all.iter().filter(|(_, mail, away, mine)| !mail || *away && (here || *mine)).map(|(id, ..)| id.as_str()).collect();
+        let (mut subject, _total, mut headers, _more) = self.message_page_tail(a, c, None, limit + left_out.len())?;
+        headers.retain(|h| !left_out.contains(h.id.as_str()));
+        headers.drain(..headers.len().saturating_sub(limit));
+        // Its newest mail's own subject: the conversation may have a draft's, also of one that is gone.
+        // None where there's no mail at all.
+        if headers.is_empty() {
+            subject = String::new();
+        } else if let Some(newest) = headers.last()
+            && let Some(own) = self.db.prepare_cached("SELECT subject FROM compose_headers WHERE a=?1 AND entry=?2")?.query_row([a, &newest.id], |r| r.get::<_, String>(0)).optional()?
+        {
+            subject = if own.trim().is_empty() { "(no subject)".into() } else { own };
+        }
+        Ok((subject, all.len() - left_out.len(), headers))
+    }
+    /// Whether a conversation has mail that was sent or received and is still there: without any, nothing
+    /// of it goes to an AI unless the person asks about it by name.
+    pub fn mail_is_here(&self, a: &str, c: &str) -> Result<bool> {
+        let sql = format!("SELECT {}", crate::projection::mail_is_here(&self.db, "?1", "?2")?);
+        Ok(self.db.prepare_cached(&sql)?.query_row([a, c], |r| r.get(0))?)
+    }
+    /// Whether the person wrote a message and hasn't sent it.
+    pub fn is_unsent(&self, a: &str, entry: &str) -> Result<bool> {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM entries e WHERE e.a=?1 AND e.id=?2 AND {})", crate::projection::unsent(&self.db, "e")?);
+        Ok(self.db.prepare_cached(&sql)?.query_row([a, entry], |r| r.get(0))?)
     }
     pub fn google_manifest(
         &mut self,

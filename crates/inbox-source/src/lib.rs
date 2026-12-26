@@ -403,8 +403,13 @@ pub struct Signals {
     pub reply_token: bool,
     /// The top-level entity is multipart/mixed: the message most likely carries attachments.
     pub mixed: bool,
+    /// Not from the headers: the server marks it as not finished (IMAP's \\Draft), whatever folder it is
+    /// in. False where nobody looked, as for mail synced before this was read.
+    pub draft: bool,
 }
 impl Signals {
+    /// `draft`, among the bits.
+    pub const DRAFT: i64 = 1 << 8;
     /// Read the signals from header (name, value) pairs and the top-level MIME type.
     pub fn read<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>, root_mime: Option<&str>) -> Self {
         let mut s = Self {
@@ -431,7 +436,7 @@ impl Signals {
     /// The header fields a source must fetch for [`Signals::read`].
     pub const FIELDS: [&'static str; 7] = ["List-Id", "List-Unsubscribe", "Precedence", "Auto-Submitted", "X-Auto-Response-Suppress", "Feedback-ID", "Reply-To"];
     pub fn bits(self) -> i64 {
-        [self.known, self.list, self.unsubscribe, self.bulk, self.auto, self.campaign, self.reply_token, self.mixed]
+        [self.known, self.list, self.unsubscribe, self.bulk, self.auto, self.campaign, self.reply_token, self.mixed, self.draft]
             .iter()
             .enumerate()
             .map(|(i, &b)| i64::from(b) << i)
@@ -439,7 +444,7 @@ impl Signals {
     }
     pub fn from_bits(v: i64) -> Self {
         let b = |i: u32| v & (1 << i) != 0;
-        Self { known: b(0), list: b(1), unsubscribe: b(2), bulk: b(3), auto: b(4), campaign: b(5), reply_token: b(6), mixed: b(7) }
+        Self { known: b(0), list: b(1), unsubscribe: b(2), bulk: b(3), auto: b(4), campaign: b(5), reply_token: b(6), mixed: b(7), draft: b(8) }
     }
 }
 /// A per-conversation reply address: "reply+AB12…@host", "reply-…@host" or "…@reply.host",
