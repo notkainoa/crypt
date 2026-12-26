@@ -130,6 +130,15 @@ impl Store {
                      AND (length(CAST(readable AS BLOB))>?3 OR (mime='text/html' AND length(original)>?4)))"
         )?.query_row(params![a, m, TEXT_READ as i64, HTML_READ as i64], |r| r.get(0))?)
     }
+    /// Whether any text or HTML body part of a message was not stored whole: still waiting to be
+    /// fetched, not downloadable, cut off during fetch (`part_cut`), or hit a fetch problem.
+    pub fn text_body_incomplete(&self, a: &str, m: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL AND mime LIKE 'text/%' AND original IS NULL)
+                 OR EXISTS(SELECT 1 FROM part_cut WHERE a=?1 AND entry=?2)
+                 OR EXISTS(SELECT 1 FROM entry_problem WHERE a=?1 AND entry=?2)"
+        )?.query_row([a, m], |r| r.get(0))?)
+    }
     pub fn cache_message_parts(
         &mut self,
         a: &str,

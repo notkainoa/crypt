@@ -182,8 +182,9 @@ pub fn expires_at(date_ms: i64, stops: Stops) -> Option<i64> {
 /// Whether the subject or start of text reads like a security alert, password-change notice, or
 /// new-device login notification (never to be treated as an ephemeral magic sign-in link).
 pub fn is_security_alert(subject: &str, text: &str) -> bool {
-    let subj = lower(cut(subject, 512));
-    let start = lower(cut(text, 2048));
+    let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let subj = fold(&lower(cut(subject, 512)));
+    let start = fold(&lower(cut(text, TEXT_MAX)));
     SECURITY_ALERTS.iter().any(|p| has(&subj, p) || has(&start, p))
 }
 
