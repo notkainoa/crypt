@@ -188,6 +188,8 @@ pub enum PlanProblem {
     NameTaken,
     /// Drafts, unsent mail or pending changes here are in the way.
     UnsentWork,
+    /// A recently sent email is still being copied into Sent on this Mac (first hour).
+    FilingSent,
 }
 /// PUT /api/mesh/reach, and what it answers: where this server listens for the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +373,8 @@ pub const UNREACHABLE: &str = "unreachable";
 /// The 409's error: an account to be used as the other Mac has it has drafts, unsent mail or pending
 /// changes here. Nothing was joined or removed.
 pub const UNSENT_WORK: &str = "unsent_work";
+/// The 409's error: a recently sent email on an account to be replaced is still being put into Sent.
+pub const FILING_SENT: &str = "filing_sent";
 /// The 409's error: an invitation that came by a connection asked from this Mac, whose code its own
 /// person hasn't confirmed.
 pub const UNCONFIRMED: &str = "unconfirmed";

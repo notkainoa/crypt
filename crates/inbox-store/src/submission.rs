@@ -422,7 +422,49 @@ impl Store {
         )?)
     }
     pub fn outgoing_list(&self, a: &str) -> Result<Vec<Outgoing>> {
-        Ok(self.db.prepare(&format!("SELECT {OUT_COLUMNS} FROM submission WHERE a=?1 AND (state NOT IN ('accepted','canceled','rejected') OR state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0 OR id IN (SELECT id FROM submission WHERE a=?1 ORDER BY id DESC LIMIT 128)) ORDER BY id DESC"))?.query_map([a],out_row)?.collect::<rusqlite::Result<_>>()?)
+        Ok(self.db.prepare(&format!("SELECT {OUT_COLUMNS} FROM submission WHERE a=?1 AND (state IN ('held','submitting','uncertain','unconfirmed','scheduled','relayed') OR state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0 OR id IN (SELECT id FROM submission WHERE a=?1 ORDER BY id DESC LIMIT 128)) ORDER BY id DESC"))?.query_map([a],out_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+    /// Whether an account has unsent work or a recently accepted email whose copy is still being
+    /// put into Sent. Stops at the first hit; never parses full draft JSON or scans accepted rows
+    /// unless checking the one-hour Sent-filing window.
+    pub fn join_unsent(&self, a: &str, now_ms: i64) -> Result<JoinUnsent> {
+        let known: bool = self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1)")?
+            .query_row([a], |r| r.get(0))?;
+        if !known {
+            return Ok(JoinUnsent::Work);
+        }
+        let has_draft_or_send: bool = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM compose_draft WHERE a=?1)
+                     OR EXISTS(SELECT 1 FROM submission WHERE a=?1 AND (
+                            state IN ('held','submitting','uncertain','unconfirmed','scheduled','relayed')
+                         OR (state='rejected' AND instr(coalesce(failure,''),'MaybeSentElsewhere')>0)
+                     ))",
+            )?
+            .query_row([a], |r| r.get(0))?;
+        if has_draft_or_send || self.pending_changes(a)? > 0 {
+            return Ok(JoinUnsent::Work);
+        }
+        let cutoff = now_ms.saturating_sub(FILING_SENT_JOIN_GRACE_MS);
+        let max_ts = now_ms.saturating_add(10_000);
+        let filing_recent: bool = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM submission s
+                     LEFT JOIN entries e ON (e.a, e.id) = (s.a, s.local_entry)
+                     WHERE s.a=?1
+                       AND s.state='accepted'
+                       AND s.filing IN ('deciding','pending','filing','uncertain')
+                       AND coalesce(e.date_ms, s.due) > ?2
+                       AND coalesce(e.date_ms, s.due) <= ?3
+                 )",
+            )?
+            .query_row(params![a, cutoff, max_ts], |r| r.get(0))?;
+        Ok(if filing_recent { JoinUnsent::FilingSent } else { JoinUnsent::None })
     }
     pub fn undo_send(&mut self, id: i64, _now: i64) -> Result<Draft> {
         let tx = self.db.transaction()?;
@@ -1010,6 +1052,20 @@ impl Store {
         Ok(())
     }
 }
+
+/// What still stands in the way of replacing an account on this Mac when joining another Mac.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinUnsent {
+    /// Nothing unsent or recently waiting to be filed into Sent.
+    None,
+    /// Drafts, unsent/scheduled/uncertain/questioned mail, or pending mailbox changes.
+    Work,
+    /// An accepted email is still being put into Sent within the first hour after acceptance.
+    FilingSent,
+}
+
+/// How long an unfiled Sent copy blocks joining another Mac (one hour).
+pub const FILING_SENT_JOIN_GRACE_MS: i64 = 3_600_000;
 
 const OUT_COLUMNS: &str =
     "id,a,state,due,mid,filing,check_to,reply,confirmed,thread,draft,sender,failure,scheduled_ms,released_ms,remote_entry";
@@ -1884,6 +1940,59 @@ mod tests {
         assert!(listed.contains(&scheduled), "scheduled send must remain in outgoing_list past 128 newer sends");
         assert!(listed.contains(&maybe), "unresolved MaybeSentElsewhere must remain in outgoing_list past 128 newer sends");
         assert_eq!(store.scheduled_due(9_000_000)?, vec![scheduled]);
+        Ok(())
+    }
+
+    #[test]
+    fn join_unsent_respects_one_hour_filing_grace_and_works_past_128_sends() -> Result<()> {
+        let (_dir, mut store) = store("join-unsent-grace")?;
+        store.init_later()?;
+        store.enable_projection(0)?;
+        let a = "me@x.test";
+        account(&store.db, a)?;
+        let now_ms: i64 = 10_000_000_000;
+        let five_min_ago = now_ms - 5 * 60_000;
+        let over_hour_ago = now_ms - 61 * 60_000;
+
+        let make = |store: &mut Store, n: usize, at: i64| -> Result<i64> {
+            let mut d = inbox_mail::make_draft(a, &[a.into()], inbox_mail::Mode::New, None).expect("draft");
+            d.fields.to = vec!["alice@x.test".into()];
+            d.fields.subject = format!("Msg {n}");
+            d.fields.body = format!("Body {n}");
+            d.from = Some(a.into());
+            store.save_new_draft(&d)?;
+            let f = inbox_mail::freeze_at(&d, "Me", a, at, 0, &[]).expect("freeze");
+            store.hold(&d, f, "Me", a, at, None, 10_000)
+        };
+
+        // Unfiled Sent copy from 5 minutes ago blocks with FilingSent, even past 130 newer sends.
+        let recent_filing = make(&mut store, 0, five_min_ago)?;
+        store.send_state(recent_filing, "accepted")?;
+        store.filing_state(recent_filing, "pending")?;
+        for i in 1..=130 {
+            let id = make(&mut store, i, now_ms - 10_000 + i as i64)?;
+            store.send_state(id, "accepted")?;
+        }
+        assert_eq!(store.join_unsent(a, now_ms)?, JoinUnsent::FilingSent);
+
+        // Once over an hour old, the unfiled Sent copy no longer blocks joining forever.
+        store.db.execute("UPDATE submission SET due=?2 WHERE id=?1", params![recent_filing, over_hour_ago])?;
+        assert_eq!(store.join_unsent(a, now_ms)?, JoinUnsent::None);
+
+        // If the clock was set back so the timestamp is in the future (> now + 10 s), do not block past an hour.
+        store.db.execute("UPDATE submission SET due=?2 WHERE id=?1", params![recent_filing, now_ms + 2 * 3_600_000])?;
+        assert_eq!(store.join_unsent(a, now_ms)?, JoinUnsent::None);
+
+        // A scheduled send and a MaybeSentElsewhere question still block with Work.
+        let sched = make(&mut store, 200, five_min_ago)?;
+        store.schedule_submission(sched, now_ms + 3_600_000)?;
+        assert_eq!(store.join_unsent(a, now_ms)?, JoinUnsent::Work);
+        store.send_state(sched, "canceled")?;
+        assert_eq!(store.join_unsent(a, now_ms)?, JoinUnsent::None);
+
+        let maybe = make(&mut store, 201, over_hour_ago)?;
+        store.refuse_maybe_sent(maybe, None)?;
+        assert_eq!(store.join_unsent(a, now_ms)?, JoinUnsent::Work);
         Ok(())
     }
 }

@@ -1962,6 +1962,7 @@ pub fn refused(word: &str) -> String {
         "in_another" => "This Mac is already with other Macs. Remove them here to join that one.",
         "problem" => "An account here is in the way. Look at the accounts again, then join.",
         "unsent_work" => "An account here has drafts, unsent mail or changes. Send or discard them first.",
+        "filing_sent" => "An email you sent is still being put into Sent. Try again in a few minutes.",
         "not_reachable" => "Your other Macs can't reach this Mac. Turn on your tailnet under Change.",
         "not_saved" => concat!("Aplos Mail couldn't save this on ", mac!(), ". Nothing was changed."),
         "other_computer" | "unreadable" => THIS_MAC_AGAIN,
