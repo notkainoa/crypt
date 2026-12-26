@@ -388,7 +388,7 @@ pub(crate) fn ollama_tags_endpoint(base: &str) -> String {
 
 /// Resolve a live `ProviderTarget` from stored config + keychain/env.
 /// Returns `None` if the selected provider requires an API key and none is available,
-/// or for `OpenCode`, whose address and password are its connection's (`Worker::ai_target`).
+/// while the person chose no AI, or for `OpenCode`, whose address and password are its connection's (`Worker::ai_target`).
 pub fn resolve_target(
     dir: &Path,
     fixture: bool,
@@ -397,6 +397,10 @@ pub fn resolve_target(
     for_chat: bool,
     allow_prompts: bool,
 ) -> Result<Option<ProviderTarget>, ProviderError> {
+    // The person chose no AI: only what names a provider itself (its connection test) reaches one.
+    if config.off && provider_override.is_none() {
+        return Ok(None);
+    }
     let provider = provider_override.unwrap_or(config.provider);
     if provider == AiProviderId::OpenCode {
         return Ok(None);

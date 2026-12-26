@@ -152,6 +152,9 @@ pub struct StoredAiConfig {
     /// Account ids with AI triage disabled.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub disabled_accounts: BTreeSet<String>,
+    /// The person chose no AI (`AiConfigView::off`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +180,7 @@ impl Default for StoredAiConfig {
             personal_context: v.personal_context,
             catchup_scope: v.catchup_scope,
             disabled_accounts: v.disabled_accounts,
+            off: v.off,
         }
     }
 }
@@ -198,6 +202,7 @@ impl StoredAiConfig {
             personal_context: self.personal_context.clone(),
             catchup_scope: self.catchup_scope,
             disabled_accounts: self.disabled_accounts.clone(),
+            off: self.off,
         }
     }
 
@@ -300,6 +305,12 @@ impl StoredAiConfig {
         );
         if let Some(on) = p.auto_triage {
             self.auto_triage = on;
+        }
+        match p.off {
+            Some(true) => (self.off, self.auto_triage) = (true, false),
+            Some(false) => self.off = false,
+            None if p.provider.is_some() || p.auto_triage == Some(true) => self.off = false,
+            None => {}
         }
         if let Some(cap) = p.daily_token_cap {
             self.daily_token_cap = cap;
@@ -3107,6 +3118,62 @@ mod tests {
         assert_eq!(st.chat_sessions(10).unwrap()[0].message_count, 2);
         assert!(st.delete_chat_session("s1").unwrap());
         assert!(st.chat_messages("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn choosing_no_ai_keeps_what_was_set_up_for_when_one_is_chosen_again() {
+        let mut cfg = StoredAiConfig::default();
+        cfg.apply(&AiConfigPatch { provider: Some(AiProviderId::Anthropic), chat_model: Some("claude-opus-4-1".into()), auto_triage: Some(true), ..AiConfigPatch::default() });
+        cfg.apply(&AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+        assert!(cfg.off && !cfg.auto_triage, "nothing is sorted by an AI that is off");
+        assert_eq!((cfg.provider, cfg.chat_model.as_str()), (AiProviderId::Anthropic, "claude-opus-4-1"));
+        // Something else changed meanwhile doesn't turn it on.
+        cfg.apply(&AiConfigPatch { personal_context: Some("I row.".into()), ..AiConfigPatch::default() });
+        assert!(cfg.off);
+        // Kept as written; and settings saved before it was a choice read as on.
+        let kept = serde_json::to_string(&cfg).expect("json");
+        assert!(serde_json::from_str::<StoredAiConfig>(&kept).expect("read").off);
+        let before = kept.replace(",\"off\":true", "");
+        assert!(before != kept && !serde_json::from_str::<StoredAiConfig>(&before).expect("read").off);
+        // Chosen again, the same one too: on, and still not sorting by itself.
+        cfg.apply(&AiConfigPatch { provider: Some(AiProviderId::Anthropic), ..AiConfigPatch::default() });
+        assert!(!cfg.off && !cfg.auto_triage);
+        assert_eq!(cfg.chat_model, "claude-opus-4-1");
+    }
+
+    /// Settings nobody would choose here (an agent's, an earlier version's) are kept as they are by
+    /// this version, and an earlier one still reads what this one writes: "No AI" is a field it
+    /// doesn't know, so there the AI answers again when asked, and still doesn't sort by itself.
+    #[test]
+    fn unusual_ai_settings_go_through_this_version_and_back() {
+        /// `StoredAiConfig` as versions before "No AI" have it.
+        #[derive(serde::Deserialize)]
+        struct Before {
+            provider: AiProviderId,
+            triage_model: String,
+            chat_model: String,
+            custom_base_url: Option<String>,
+            auto_triage: bool,
+            daily_token_cap: u64,
+            keys: std::collections::BTreeMap<String, StoredKey>,
+            #[serde(default)]
+            personal_context: String,
+            #[serde(default)]
+            disabled_accounts: BTreeSet<String>,
+        }
+        let kept = r#"{"provider":"open_ai","triage_model":"a-model-nobody-knows","chat_model":"","triage_reasoning":"high","chat_reasoning":"off","custom_base_url":"http://10.0.0.7:9/v1","auto_triage":true,"daily_token_cap":1,"keys":{"open_ai":{"handle":"h","source":"keychain"},"a_provider_from_later":{"handle":null,"source":"none"}},"personal_context":"Ünïcödé — „ok“","catchup_scope":"everything","disabled_accounts":["gone-account","work"]}"#;
+        let read: StoredAiConfig = serde_json::from_str(kept).expect("read");
+        let same = |a: &str, b: &str| serde_json::from_str::<serde_json::Value>(a).expect("a") == serde_json::from_str::<serde_json::Value>(b).expect("b");
+        assert!(same(&serde_json::to_string(&read).expect("written"), kept), "reading and keeping it changes nothing");
+        assert!(!read.off && read.auto_triage, "an AI that is on stays on");
+
+        let mut off = read.clone();
+        off.apply(&AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+        let back: Before = serde_json::from_str(&serde_json::to_string(&off).expect("written")).expect("an earlier version reads it");
+        assert!(!back.auto_triage);
+        assert_eq!((back.provider, back.triage_model.as_str(), back.daily_token_cap), (AiProviderId::OpenAi, "a-model-nobody-knows", 1));
+        assert_eq!((back.custom_base_url, back.keys, back.personal_context, back.disabled_accounts), (read.custom_base_url, read.keys, read.personal_context, read.disabled_accounts));
+        assert!(back.chat_model.is_empty() || back.chat_model == AiProviderId::OpenAi.default_chat_model());
     }
 
     #[test]

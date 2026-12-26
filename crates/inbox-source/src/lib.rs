@@ -68,6 +68,9 @@ impl ProviderFailure {
         if self.reason == "noSecretService" {
             return "No Secret Service is available; run inboxctl --profile PATH credentials file on the server to store passwords in private files.";
         }
+        if self.reason == "noAi" {
+            return "The person chose No AI in Aplos Mail. Only they can choose one again, in Settings.";
+        }
         match self.kind {
             FailureKind::RateLimited => "The provider asked Aplos Mail to slow down.",
             FailureKind::Permission => "The provider denied permission for this mail request.",

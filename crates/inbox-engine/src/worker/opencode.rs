@@ -1,4 +1,4 @@
-//! Settings › OpenCode: sorting new mail with a model on an OpenCode server (P7). Off until the
+//! Settings › AI: sorting new mail with a model on an OpenCode server (P7). Off until the
 //! person presses Connect; what is read is only new mail (never the backlog, Spam, Trash, Sent
 //! or drafts), and what comes back can only move a message between Important and Other
 //! (inbox_store::verdict). Server away, no answer or an answer of an unknown shape: today's rules
@@ -954,7 +954,8 @@ impl Worker {
     /// How OpenCode stands, looked at now: whether this computer's own server answers, not whether
     /// it once left its registration.
     pub(super) fn open_look(&mut self, id: u64) {
-        if self.open.link.address.is_some() {
+        // (Under "No AI" not even its own server is asked whether it is there.)
+        if self.open.link.address.is_some() || self.no_ai() {
             let status = self.open_status();
             self.reply(id, Ok(Answer::OpenCode(status)));
             return;
@@ -993,6 +994,11 @@ impl Worker {
         self.open_reach(id, address, password, false);
     }
     fn open_reach(&mut self, id: u64, address: Option<String>, password: Option<Zeroizing<String>>, start: bool) {
+        // Under "No AI" nothing is connected, whoever asks: choosing one again is the person's.
+        if self.no_ai() {
+            self.reply(id, Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, "noAi"))));
+            return;
+        }
         let generation = self.open.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.open.line.fetch_add(1, Ordering::SeqCst);
         let optional = password.filter(|p| !p.is_empty());
@@ -1044,9 +1050,9 @@ impl Worker {
         here: Option<OpenCodeHere>,
         result: std::result::Result<(Client, Offered), Failed>,
     ) {
-        if generation != self.open.generation.load(Ordering::SeqCst) {
-            // Connected or disconnected since: nothing of this attempt but its answer, which the
-            // button waits for.
+        if generation != self.open.generation.load(Ordering::SeqCst) || self.no_ai() {
+            // Connected or disconnected since, or no AI chosen: nothing of this attempt but its
+            // answer, which the button waits for.
             let status = self.open_status();
             self.reply(id, Ok(Answer::OpenCode(status)));
             return;
@@ -1124,7 +1130,14 @@ impl Worker {
         self.reply(id, Ok(Answer::OpenCode(status)));
     }
     /// Choosing or connecting OpenCode sends it no mail by itself: sorting new mail with it waits
-    /// for its own switch (Settings › AI, "Sort new mail with AI").
+    /// for its own switch (Settings, "Let the AI sort new mail").
+    /// "No AI" and a connection are both kept, as an earlier version leaves them when OpenCode is
+    /// connected in it: it goes, before anything uses it.
+    pub(super) fn open_keeps_to_no_ai(&mut self) {
+        if self.open.link.on && self.store.ai_config().is_ok_and(|c| c.off) {
+            crate::log::ok_or_note("OpenCode not disconnected", self.open_disconnect());
+        }
+    }
     /// Whether it was on.
     fn open_sends_nothing_yet(&mut self) -> bool {
         let off = AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() };
@@ -1184,7 +1197,8 @@ impl Worker {
     /// mail stays as it is sorted, rather than being sorted by the rules on this computer without
     /// a word. The reason names the sentence the app says.
     pub(super) fn open_cannot_sort_again(&mut self, cfg: &inbox_store::triage::StoredAiConfig) -> Option<&'static str> {
-        if cfg.provider != AiProviderId::OpenCode {
+        // (With no AI chosen the rules here sort, whoever was the provider.)
+        if cfg.off || cfg.provider != AiProviderId::OpenCode {
             None
         } else if !self.open.link.on {
             Some("openCodeSortOff")
@@ -1490,8 +1504,12 @@ impl Worker {
     }
     /// The client to call through: this Mac's own server, when its registered process runs, or a typed
     /// one with its password from the credential store. Read from this computer alone, so it waits
-    /// for nothing; who answers there is asked where it is sent to (`Client::answers`).
+    /// for nothing; who answers there is asked where it is sent to (`Client::answers`). All that is
+    /// sent to OpenCode comes through here, so this is also where "No AI" stops it.
     pub(super) fn ensure_client(&mut self) -> bool {
+        if self.no_ai() {
+            return false;
+        }
         let (base, password, own) = match self.open.link.address.clone() {
             Some(_) if self.open.client.is_some() => return true,
             Some(address) => {

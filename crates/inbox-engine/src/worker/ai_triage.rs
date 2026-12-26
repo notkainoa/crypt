@@ -103,6 +103,8 @@ pub(super) struct TriageRunner {
     unanswered: BTreeSet<(String, String)>,
     /// The last batch that was sent before the provider, model, address or key changed.
     asked_before: u64,
+    /// The last batch that was sent before the person chose no AI: what it answers isn't used.
+    thrown_away: u64,
 }
 
 impl TriageRunner {
@@ -206,8 +208,9 @@ impl Worker {
             return Err(Fault::Invalid);
         }
         let current = self.store.ai_config()?;
-        // Choosing OpenCode sends it nothing by itself (see `open_sends_nothing_yet`).
-        if patch.provider == Some(AiProviderId::OpenCode) && current.provider != AiProviderId::OpenCode && patch.auto_triage.is_none() {
+        // Choosing another provider sends it nothing by itself: sorting new mail is its own switch,
+        // which counts for the one it was turned on for (see `open_sends_nothing_yet` too).
+        if patch.provider.is_some_and(|p| p != current.provider) && patch.auto_triage.is_none() {
             patch.auto_triage = Some(false);
         }
         let mut preview = current.clone();
@@ -218,6 +221,12 @@ impl Worker {
             && provider::resolve_base_url(preview.provider, Some(u)).is_err()
         {
             return Err(Fault::Invalid);
+        }
+        // No AI is none at all: OpenCode, which can be connected beside another one or is being
+        // connected right now, goes too, and what was asked a moment ago isn't waited for.
+        if preview.off && (patch.off == Some(true) || !current.off) {
+            self.open_disconnect()?;
+            self.throw_away_what_was_asked();
         }
         let base_url_changed = patch.clear_custom_base_url
             || patch.custom_base_url.is_some()
@@ -237,6 +246,10 @@ impl Worker {
         if patch.from_now && saved.auto_triage {
             self.open_from_now();
         }
+        if saved.provider != current.provider || saved.off != current.off {
+            // Sorting again with another AI, or none, is no second press of the same.
+            self.triage.retriage_cooldown_until = None;
+        }
         self.open_configured(&saved);
         self.triage_from_anew();
         if asks_another(&current, &saved) {
@@ -249,6 +262,19 @@ impl Worker {
         self.triage_kick();
         self.emit_triage_progress(true, None);
         Ok(Answer::AiConfig(self.aplos_config_view()?))
+    }
+
+    /// The person chose no AI while one was being asked. Its answers aren't used when they come, and
+    /// nothing more is asked for them: the mail is sorted by the rules here, a chat ends where it is,
+    /// and a draft doesn't come (`finish_ai_draft`).
+    fn throw_away_what_was_asked(&mut self) {
+        self.triage.thrown_away = self.triage.batch_epoch;
+        self.triage.asked_before = self.triage.batch_epoch;
+        self.triage.failures.clear();
+        if let Some(cancel) = &self.triage.cancel {
+            cancel.cancel();
+        }
+        self.stop_chats();
     }
 
     /// Sorting asks another provider, model or address from now on, or with another key. Failed tries
@@ -281,6 +307,8 @@ impl Worker {
         key: zeroize::Zeroizing<String>,
     ) -> Result<Answer> {
         let cfg = self.store.ai_config()?;
+        // Its first key: a switch left on without one mustn't start it by itself.
+        let first = cfg.provider == provider && cfg.auto_triage && secrets::effective_key_source(&cfg, provider) == KeySource::None;
         let existing = cfg
             .keys
             .get(provider.slug())
@@ -302,7 +330,9 @@ impl Worker {
             // (What follows makes all of it due.)
             self.aplos_asks_another(false);
         }
-        if cfg.auto_triage && cfg.provider == provider {
+        if first {
+            self.store.patch_ai_config(&AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() }, submission::now())?;
+        } else if cfg.auto_triage && cfg.provider == provider {
             self.aplos_revisit_local();
             self.aplos_auto_catchup();
         }
@@ -339,6 +369,12 @@ impl Worker {
         provider: AiProviderId,
         force_refresh: bool,
     ) -> Result<()> {
+        // Nobody is asked anything under "No AI", nor told a key.
+        if self.no_ai() {
+            let models = if provider == AiProviderId::OpenCode { Vec::new() } else { provider.default_models() };
+            self.reply(id, Ok(Answer::AiModels(AiModelsList { provider, models, source: AiModelsSource::Defaults, fetched_ms: None, error: None })));
+            return Ok(());
+        }
         if !force_refresh
             && let Some((fetched_at, cached)) = self.triage.model_cache.get(&provider)
             && fetched_at.elapsed() < MODEL_CACHE_TTL
@@ -533,6 +569,11 @@ impl Worker {
                 && !secrets::demo_live_ai_allowed())
     }
 
+    /// The person chose no AI at all: nothing is asked of one. (Also where that can't be read.)
+    pub(super) fn no_ai(&self) -> bool {
+        !self.store.ai_config().is_ok_and(|c| !c.off)
+    }
+
     /// The person switched the AI off for this account: none of its mail goes to one, whatever is
     /// asked. (Also where that can't be read.)
     pub(super) fn ai_off_for(&self, account: &str) -> bool {
@@ -662,7 +703,9 @@ impl Worker {
                 ),
             );
         }
-        self.reply(id, Ok(Answer::AiDraft(draft)));
+        // The person chose no AI while it was being written.
+        let unwanted = provider.is_some() && self.store.ai_config().is_ok_and(|c| c.off);
+        self.reply(id, Ok(Answer::AiDraft(if unwanted { AiDraft::none("notConfigured") } else { draft })));
     }
 
     /// List all live learned and user-saved sender routing rules.
@@ -1962,6 +2005,7 @@ impl Worker {
         // Another provider, model, address or key was chosen meanwhile. A model's answer still counts
         // (it's paid for), but a failure or a refusal says nothing about the one asked now.
         let old = epoch <= self.triage.asked_before;
+        let thrown_away = epoch <= self.triage.thrown_away;
         if !old && result.items.iter().any(|i| !i.defer_transient) {
             self.triage.timeouts = 0;
         }
@@ -1984,7 +2028,7 @@ impl Worker {
             let pair = (item.account.clone(), item.conversation.clone());
             self.triage.processing.remove(&pair);
 
-            if old && item.record.model.is_none() && !item.record.prompt_injection_suspected {
+            if thrown_away || old && item.record.model.is_none() && !item.record.prompt_injection_suspected {
                 // It's in the queue still, and due.
                 continue;
             }
@@ -2150,7 +2194,8 @@ impl Worker {
             self.emit_triage_progress(true, None);
         } else {
             self.emit_triage_progress(true, None);
-            if reason != "cancelled" && self.triage.auth_paused.is_none() {
+            // (Cut off as the app quits, nothing follows. Cut off by "No AI", the rules here sort it now.)
+            if (reason != "cancelled" || epoch <= self.triage.thrown_away) && self.triage.auth_paused.is_none() {
                 self.triage_kick();
             }
         }

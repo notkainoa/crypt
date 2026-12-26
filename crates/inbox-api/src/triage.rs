@@ -2282,6 +2282,18 @@ pub struct AiConfigView {
     /// Account ids with AI triage disabled.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub disabled_accounts: std::collections::BTreeSet<String>,
+    /// The person chose no AI, whatever is set up: nothing asks one until they choose one again.
+    /// (Its key, models and the rest stay for then.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+}
+
+impl AiConfigView {
+    /// Whether the provider set up here can be asked: not turned off, and with a key where it
+    /// takes one. (OpenCode's connection is its own: `OpenCode::on`.)
+    pub fn can_ask(&self) -> bool {
+        !self.off && (!self.provider.needs_key() || self.key_source != KeySource::None)
+    }
 }
 
 impl Default for AiConfigView {
@@ -2302,6 +2314,7 @@ impl Default for AiConfigView {
             personal_context: String::new(),
             catchup_scope: TriageCatchupScope::default(),
             disabled_accounts: std::collections::BTreeSet::new(),
+            off: false,
         }
     }
 }
@@ -2338,6 +2351,10 @@ pub struct AiConfigPatch {
     /// Atomically enable (`true`) or disable (`false`) AI triage for one account id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_account_enabled: Option<(String, bool)>,
+    /// No AI at all (`true`), which also turns sorting by itself off. Choosing a provider, or
+    /// turning sorting by itself on, ends it without being said here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<bool>,
 }
 
 /// A provider's connection test.

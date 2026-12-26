@@ -225,6 +225,13 @@ impl Worker {
         Ok(Answer::Configured)
     }
 
+    /// Every answer being written ends where it is, and asks nothing more.
+    pub(super) fn stop_chats(&self) {
+        for (_, stop) in self.chat_runs.values() {
+            stop.cancel();
+        }
+    }
+
     /// Cancel all active chat runs cleanly during engine shutdown.
     pub(super) fn cancel_all_chats(&mut self) {
         for (_, tok) in self.chat_runs.values() {

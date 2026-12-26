@@ -32,7 +32,7 @@ impl Worker {
     /// they sent and their draft go to their OpenCode server, and the words come back in the
     /// answer, never saved and never sent.
     pub(super) fn write_draft(&mut self, id: u64, ask: Ask) -> Result<()> {
-        if !self.open.link.on {
+        if !self.open.link.on || self.no_ai() {
             self.reply(id, Ok(Answer::Written(no_words(WriteProblem::Off))));
             return Ok(());
         }
