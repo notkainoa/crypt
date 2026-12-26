@@ -1375,7 +1375,7 @@ fn total_kind(s: &Source<'_>) -> Option<TotalKind> {
     let settled = {
         let low = cut(s.text, TEXT_MAX).to_ascii_lowercase();
         let paid = ["payment received", "paid in full", "thank you for your payment", "thanks for your payment", "has been paid", "you paid", "total paid", "paid with", "paid by"].iter().any(|word| has_word(&low, word));
-        paid && !["amount due", "balance due", "payment due", "please pay", "unpaid", "overdue"].iter().any(|word| has_word(&low, word))
+        paid && !["amount due", "balance due", "payment due", "total due", "please pay", "unpaid", "overdue"].iter().any(|word| has_word(&low, word))
     };
     let owes = ["payment due", "amount due", "balance due"].iter().any(|word| has_word(&subject, word));
     if !owes && ["receipt", "order confirmed", "payment received", "payment confirmation", "you paid", "paid"].iter().any(|word| has_word(&subject, word)) {
@@ -2466,6 +2466,14 @@ mod tests {
         assert_eq!(kind("Your December invoice", "billing@studio.example", "Total: £18.00\nPlease pay by 28 December."), Some(TotalKind::Invoice));
         assert_eq!(kind("Balance due: £18.00", "receipts@studio.example", "Total: £18.00"), Some(TotalKind::Invoice));
         assert_eq!(kind("December", "billing@studio.example", "Total: £18.00"), Some(TotalKind::Invoice));
+        // An open invoice with "Amount paid $0.00" and "Amount due $42.00" / "Total due $42.00"
+        // (or "$0.00" alone) is NEVER marked paid.
+        let open = source("Invoice #ST-102", Some("billing@stripe.example"), "Amount paid $0.00\nAmount due $42.00", None);
+        assert_eq!(read(&open), Some(Glance::Total(Total { kind: TotalKind::Invoice, amount: "$42.00".into(), due: None, reference: Some("ST-102".into()) })));
+        let open_total_due = source("Invoice #ST-104", Some("billing@stripe.example"), "Amount paid $0.00. Total due $42.00.", None);
+        assert_eq!(read(&open_total_due), Some(Glance::Total(Total { kind: TotalKind::Invoice, amount: "$42.00".into(), due: None, reference: Some("ST-104".into()) })));
+        let zero_only = source("Invoice #ST-103", Some("billing@stripe.example"), "Amount paid $0.00", None);
+        assert_eq!(read(&zero_only), None);
     }
 
     #[test]

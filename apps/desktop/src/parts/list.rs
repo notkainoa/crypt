@@ -958,6 +958,17 @@ fn step_tabs<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool
     if ev.key != rune::Key::Tab || m.cmd || m.alt || m.ctrl || !s.mail().has_tabs() || !s.mail().list_shown() {
         return false;
     }
+    // Only let Tab advance through inner controls (e.g. a Receipts month heading or Export, or a
+    // folded sender's buttons) when keyboard focus is visibly on that inner control (`focus_visible`).
+    // After a pointer click on a heading or button (`!focus_visible`), Tab still steps splits /
+    // category tabs, matching every list before this change.
+    let inner_focused = tx.focused().is_some_and(|f| f != KEY && !f.ends_with(&format!("/{KEY}")));
+    if tx.focus_visible() && inner_focused {
+        return false;
+    }
+    if inner_focused {
+        tx.focus(KEY, false);
+    }
     if crate::shell::turn::stepping(tx) {
         s.send(Event::HoldTabs, tx);
     }
@@ -1179,28 +1190,81 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail, avatars: bool) -> Vec<El> {
     out
 }
 
-/// Builds the sticky `HELD_HEIGHT` (`34pt`) month-heading band for a Receipts & Records section:
-/// opaque `i.page` backing + `HELD_CROWN` (`6pt`) top pad so the first month rests at `y = 0.0`
-/// with 0pt micro-jump when scrolling begins, the interactive `28pt` collapsible month header strip
-/// (chevron, month name, count, right-aligned monthly spend total, and optional inline Export
-/// button), and a `12pt` bottom fade skirt revealed only while stuck (`stuck_reveal`).
-fn receipts_sticky_month_band<S: 'static>(
+thread_local! {
+    /// The receipt month row indices `held_receipt_months` last found, plus the pinned index `current`,
+    /// as `(first, last, count, current)`.
+    static RECEIPTS_HELD_MARK: std::cell::Cell<(Option<usize>, Option<usize>, usize, Option<usize>)> = const { std::cell::Cell::new((None, None, 0, None)) };
+}
+
+/// The virtualized Receipts & Records stack's element key (one per density, text size, split
+/// layout, active category filter, and period so Rune resets measured heights cleanly).
+pub fn receipts_rows_key(mail: &Mail) -> String {
+    let snap = mail.receipts_snapshot();
+    receipts_rows_key_for(&snap, mail)
+}
+
+fn receipts_rows_key_for(snap: &crate::mail::receipts_view::ReceiptsSnapshot, mail: &Mail) -> String {
+    format!("{}-records-{:?}-{:?}", rows_key(mail), snap.view.effective_filter, mail.receipts.period)
+}
+
+/// The month-header row indices in `snap.rows` whose sticky overlays should be held at the top:
+/// the month covering the first visible row, the month immediately before it, and every month in
+/// sight or in the overscan window past it.
+fn held_receipt_months_from(snap: &crate::mail::receipts_view::ReceiptsSnapshot, mail: &Mail) -> Vec<usize> {
+    if !mail.receipts.grouped_by_month || snap.month_rows.is_empty() || snap.rows.is_empty() {
+        return Vec::new();
+    }
+    let seen = mail.receipts_visible();
+    let total = snap.rows.len();
+    let (start, end) = if seen.is_empty() {
+        (0, total.min(32))
+    } else {
+        (seen.start.min(total - 1), seen.end.min(total))
+    };
+    let past = (end + 3 * end.saturating_sub(start).max(8)).min(total);
+    let current_pos = snap.month_rows.partition_point(|&row_i| row_i <= start).checked_sub(1);
+    let first_pos = current_pos.map_or(0, |p| p.saturating_sub(1));
+    let mut out = Vec::new();
+    for &row_i in &snap.month_rows[first_pos..] {
+        if row_i >= past {
+            break;
+        }
+        out.push(row_i);
+    }
+    out
+}
+
+/// Sticky `HELD_HEIGHT` (`34pt`) month-heading overlay for a Receipts & Records section:
+/// opaque `i.page` backing + `HELD_CROWN` (`6pt`) top pad, clickable month strip (fold toggle +
+/// month-0 Export), and `12pt` bottom fade skirt revealed only while stuck.
+///
+/// When `accessible` is true (the currently pinned month and visible/overscanned months below it),
+/// this overlay owns keyboard Tab focus, visible focus rings (never obscured by opaque backing),
+/// and screen-reader semantics, so both nearby and far-down pinned headers stay reachable without
+/// duplicates (the in-flow virtual month row stays passive and `a11y_hidden`). When `accessible`
+/// is false (a predecessor month already being pushed off above the viewport), it stays hidden
+/// from Tab and screen readers.
+fn receipts_sticky_month_band_overlay<S: 'static>(
     k: &Kit,
     month: &crate::mail::receipts_view::MonthGroup,
+    accessible: bool,
+    loading: bool,
     on_toggle: impl Fn(&mut S, crate::mail::receipts_view::YearMonth, &mut rune::Tx) + 'static,
     on_export: Option<impl Fn(&mut S, &mut rune::Tx) + 'static>,
     on_hover_clear: impl Fn(&mut S, rune::PointerEvent, &mut rune::Tx) + 'static,
 ) -> El {
     let i = theme::ink(k.dark);
     let iso = month.month.iso();
-    let strip = crate::mail::receipts_view::month_group_header_strip_with_export::<S>(
+    let strip = crate::mail::receipts_view::month_group_header_strip_overlay::<S>(
         k,
         month,
+        accessible,
+        loading,
         on_toggle,
         on_export,
     );
     let fade_skirt = rune::el()
-        .key(format!("receipts-month-fade-{iso}"))
+        .key(format!("held-rec-fade-{iso}"))
         .pin(Some(0.0), Some(HELD_HEIGHT), Some(0.0), None)
         .h(HELD_FADE_HEIGHT)
         .gradient(i.page, i.page.alpha(0.0))
@@ -1208,8 +1272,8 @@ fn receipts_sticky_month_band<S: 'static>(
         .a11y_hidden()
         .transition(rune::Transition::none())
         .stuck_reveal(HELD_FADE_REVEAL);
-    col()
-        .key(format!("receipts-month-band-{iso}"))
+    let mut band = col()
+        .key(format!("held-rec-band-{iso}"))
         .w_full()
         .h(HELD_HEIGHT)
         .pt(HELD_CROWN)
@@ -1222,60 +1286,87 @@ fn receipts_sticky_month_band<S: 'static>(
         // Swallow presses on the 6pt crown or trailing padding so clicks never open a receipt row
         // scrolling underneath the sticky header.
         .on_press(|_: &mut S| {})
-        .role("group")
-        .on_pointer_move_local(on_hover_clear)
+        .on_pointer_move_local(on_hover_clear);
+    if !accessible {
+        band = band.a11y_hidden();
+    }
+    band
 }
 
-/// Renders the filtered, month-grouped Receipts & Records list inside the email tray card:
-/// sticky collapsible calendar-month headings with quiet right-aligned monthly spend totals and
-/// native text-only receipt rows (`look.avatars == false`).
-fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
-    use crate::mail::receipts_view::{PeriodFilter, ReceiptFilter, ReceiptsView, summaries_from_mail};
+/// Sticky calendar-month bands held over the virtualized Receipts & Records list, mirroring
+/// `held_copies` for day headings: only the few months spanning or near the viewport are built.
+fn held_receipt_copies<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    snap: &crate::mail::receipts_view::ReceiptsSnapshot,
+    rkey: &str,
+    look: RowLook,
+) -> Vec<El> {
+    use crate::mail::receipts_view::VirtualReceiptRow;
 
-    let summaries = summaries_from_mail(mail);
-    let view = ReceiptsView::build(&summaries, &mail.receipts, mail.clock());
-
-    if view.records.is_empty() {
-        let i = theme::ink(k.dark);
-        let words = match (view.effective_filter, mail.receipts.period) {
-            (ReceiptFilter::All, PeriodFilter::AllTime) => "No receipts or records yet.".to_owned(),
-            (ReceiptFilter::All, period) => format!("No receipts in {}.", period.label(view.current_month)),
-            (filter, PeriodFilter::AllTime) => format!("No {} records.", filter.label()),
-            (filter, period) => format!("No {} records in {}.", filter.label(), period.label(view.current_month)),
-        };
-        let emptied = col()
-            .key(KEY)
-            .role("listbox")
-            .label(mail.list_name())
-            .focusable(true)
-            .no_focus_ring()
-            .w_full()
-            .h_full()
-            .center()
-            .pb(80.0)
-            .transition(rune::Transition::none())
-            .child(rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words))
-            .on_key(step_tabs::<S>);
-        return col().key("list-frame").transition(rune::Transition::none()).child_exit(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
+    let month_rows = held_receipt_months_from(snap, mail);
+    if month_rows.is_empty() {
+        RECEIPTS_HELD_MARK.set((None, None, 0, None));
+        return Vec::new();
     }
-
-    column::set_keys_driving(mail.keys_driving());
-    let mut stack = col()
-        .key(format!("{}-records-{:?}-{:?}", rows_key(mail), view.effective_filter, mail.receipts.period))
-        .w_full()
-        .transition(rune::Transition::none())
-        .child_exit(rune::Transition::none())
-        .instant_changes();
-    let month_count = view.months.len();
-    for (m_idx, month) in view.months.iter().enumerate() {
-        let on_export = (m_idx == 0).then_some(|s: &mut S, tx: &mut rune::Tx| {
+    let (Some(column), Some(rows_bottom)) = (
+        rune::memo::layout_with("list-column", |r| r[1]),
+        rune::memo::layout_with(rkey, |r| r[1] + r[3]),
+    ) else {
+        RECEIPTS_HELD_MARK.set((None, None, 0, None));
+        return Vec::new();
+    };
+    let seen_start = mail.receipts_visible().start;
+    let current = month_rows.iter().rposition(|&row_i| row_i <= seen_start);
+    // Record what `view()` actually rendered (including which month is pinned) so `on_visible_rows`
+    // always compares against the real drawn set of held months and accessibility boundaries.
+    RECEIPTS_HELD_MARK.set((month_rows.first().copied(), month_rows.last().copied(), month_rows.len(), current));
+    let strip = |row_i: usize| {
+        snap.row_keys
+            .get(row_i)
+            .and_then(|key| rune::memo::layout_with(key, held_row_top))
+            .map(|y| (y - column).max(0.0))
+    };
+    let tops: Vec<Option<f32>> = month_rows.iter().map(|&row_i| strip(row_i)).collect();
+    let min_row_h = HELD_HEIGHT.min(estimate(look));
+    let mut out = Vec::new();
+    for (n, &row_i) in month_rows.iter().enumerate() {
+        let next = tops.get(n + 1).copied();
+        let bottom = next.flatten().unwrap_or(rows_bottom - column);
+        let top = match tops[n] {
+            Some(y) => y,
+            // When the currently pinned month's in-flow row is unmounted (>2 viewports above),
+            // anchor its sticky container at a lower bound of its real top (`row_i * min_row_h`,
+            // strictly <= real top so `sticky_top(0.0)` stays pinned solidly at y = 0.0, while
+            // Tab focus on the pinned heading scrolls to this month rather than row 0).
+            None if Some(n) == current => ((row_i as f32) * min_row_h).min((bottom - HELD_HEIGHT).max(0.0)),
+            None if current.is_some_and(|c| n < c) && next.flatten().is_some() => 0.0,
+            None => continue,
+        };
+        if bottom - top < HELD_HEIGHT - 0.5 {
+            continue;
+        }
+        let Some(VirtualReceiptRow::Month { month_index, .. }) = snap.rows.get(row_i) else { continue };
+        let Some(month) = snap.view.months.get(*month_index) else { continue };
+        let accessible = current.is_none_or(|c| n >= c);
+        let on_export = (*month_index == 0).then_some(|s: &mut S, tx: &mut rune::Tx| {
             s.send(Event::OpenReceiptsExport, tx);
+            if !tx.focus_visible() {
+                tx.focus(KEY, false);
+            }
         });
-        let band = receipts_sticky_month_band::<S>(
+        let band = receipts_sticky_month_band_overlay::<S>(
             k,
             month,
+            accessible,
+            mail.receipts_loading(),
             |s: &mut S, ym, tx| {
                 s.send(Event::ReceiptsToggleMonth(ym), tx);
+                // Pointer click returns focus to the list (so Tab steps categories); keyboard
+                // Space/Return keeps focus on the heading.
+                if !tx.focus_visible() {
+                    tx.focus(KEY, false);
+                }
             },
             on_export,
             |s: &mut S, _p: rune::PointerEvent, tx: &mut rune::Tx| {
@@ -1286,92 +1377,375 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
                 }
             },
         );
-        let mut section = col()
-            .key(format!("receipts-month-sec-{}", month.month.iso()))
-            .w_full()
+        let mut wrap = col()
+            .key(format!("held-rec-{}", month.month.iso()))
+            .pin(Some(0.0), Some(top), Some(0.0), None)
+            .h(bottom - top)
             .transition(rune::Transition::none())
-            .child_exit(rune::Transition::none())
             .instant_changes()
             .child(band);
-        if !month.collapsed {
-            for &rec_idx in &month.record_indices {
-                let summary_idx = view.records[rec_idx].summary_index;
-                let Some(t) = summaries.get(summary_idx) else {
-                    continue;
-                };
-                let item = Item::Thread(t.key.clone());
-                let state = state_of(mail, Some(&item));
+        if !accessible {
+            wrap = wrap.a11y_hidden();
+        }
+        out.push(wrap);
+    }
+    out
+}
+
+/// Builds one mounted row of the virtualized Receipts & Records list (either a calendar-month
+/// band with optional `RECEIPTS_SECTION_GAP` above it, or a single receipt row), kept by `memo`.
+fn build_receipt_row<S: Host>(
+    k: &Kit,
+    s: &S,
+    snap: &crate::mail::receipts_view::ReceiptsSnapshot,
+    i: usize,
+    look: RowLook,
+) -> El {
+    use crate::mail::receipts_view::VirtualReceiptRow;
+
+    let mail = s.mail();
+    let Some(entry) = snap.rows.get(i) else {
+        return col();
+    };
+    let vkey = snap.row_keys[i].clone();
+    column::set_keys_driving(mail.keys_driving());
+
+    match *entry {
+        VirtualReceiptRow::Month { month_index, gap_above } => {
+            let Some(month) = snap.view.months.get(month_index) else {
+                return col();
+            };
+            let is_first = month_index == 0;
+            let loading = s.mail().receipts_loading();
+            let frame_w = rune::memo::layout_size("list-frame").map(|[w, _]| w.to_bits());
+            let memo_key = (
+                snap.stamp_hash,
+                month.month,
+                month.record_count,
+                month.missing_amount_count,
+                month.collapsed,
+                gap_above,
+                is_first,
+                loading,
+                theme::look(),
+                frame::end().to_bits(),
+                crate::parts::rows::heading_x(false).to_bits(),
+                frame_w,
+            );
+            memo(vkey, memo_key, || {
+                let iso = month.month.iso();
+                let on_export = is_first.then_some(|s: &mut S, tx: &mut rune::Tx| {
+                    s.send(Event::OpenReceiptsExport, tx);
+                });
+                let strip = crate::mail::receipts_view::month_group_header_strip_in_flow_spacer::<S>(
+                    k,
+                    month,
+                    loading,
+                    |s: &mut S, ym, tx| s.send(Event::ReceiptsToggleMonth(ym), tx),
+                    on_export,
+                );
+                // Transparent backing & `a11y_hidden`: `held_receipt_copies` paints the opaque
+                // `i.page` surface on top and owns keyboard focus, focus rings, and screen-reader
+                // semantics (matching `column::header_row` + `held_band` and avoiding duplicate
+                // buttons or focus rings covered by the sticky overlay).
+                let band = col()
+                    .key(format!("receipts-month-band-{iso}"))
+                    .w_full()
+                    .h(HELD_HEIGHT)
+                    .pt(HELD_CROWN)
+                    .a11y_hidden()
+                    .transition(rune::Transition::none())
+                    .instant_changes()
+                    .child(strip)
+                    .on_press(|_: &mut S| {})
+                    .on_pointer_move_local(|s: &mut S, _p: rune::PointerEvent, tx: &mut rune::Tx| {
+                        if s.mail().pointed() && !s.mail().keys_driving() {
+                            s.send(Event::Unhover, tx);
+                        } else {
+                            tx.live_only();
+                        }
+                    });
+                let gap = if gap_above { RECEIPTS_SECTION_GAP } else { 0.0 };
+                col()
+                    .w_full()
+                    .h(HELD_HEIGHT + gap)
+                    .pt(gap)
+                    .a11y_hidden()
+                    .transition(rune::Transition::none())
+                    .instant_changes()
+                    .child(band)
+            })
+        }
+        VirtualReceiptRow::Record { summary_index, pos_in_set, .. } => {
+            let Some(t) = snap.summaries.get(summary_index) else {
+                return col();
+            };
+            let item = Item::Thread(t.key.clone());
+            let cursor_item = mail.cursor();
+            let is_cursor = cursor_item.as_ref() == Some(&item);
+            let picked = mail.is_picked(&t.key);
+            let picking = mail.picking();
+            let under = (is_cursor || mail.gap() == Some(&item)) && (mail.cursor_shown() || picking);
+            let active_list = mail.list_focused() && *mail.overlay() == Overlay::None && (!mail.typing_search() || mail.pointed());
+            let state = match (under, active_list) {
+                (false, _) if picked => RowState::Selected,
+                (false, _) => RowState::Rest,
+                (true, true) => RowState::Focused,
+                (true, false) => RowState::Selected,
+            };
+            let beside = look.split && mail.split_key() == Some(&t.key);
+            let visible_count = snap.drawn.keys.len();
+            let selected_a11y = picked || (is_cursor && !picking);
+            let frame_sig = if look.split {
+                (frame::inset().to_bits(), frame::end().to_bits())
+            } else {
+                (frame::text_x().to_bits(), column::sender_width().to_bits())
+            };
+            let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1, crate::shell::turn::reduced());
+            let room = (column::one_line_room_for(look.avatars) / 24.0).round() as i32;
+            let split_step = (split_row::pane_width() / 24.0).round() as i32;
+            let signin = mail.signin_row_state(&t.key);
+            let triage = (crate::parts::rows::action_pill::stamp(t), crate::parts::rows::action_pill::gate(mail, t), crate::parts::rows::action_pill::tier(look));
+            let faces_rev = crate::mail::faces::revision();
+            let live = (
+                mail.has_draft(&t.key),
+                t.warning.is_some(),
+                mail.came_when_sorted(&t.key),
+                mail.sending_in(&t.key),
+                mail.back_at(&t.key),
+                column::hold_words(mail, &t.key),
+                mail.ai.sorts_new_mail(),
+                mail.clock().hour12,
+            );
+            let memo_key = (
+                snap.stamp_hash,
+                state,
+                beside,
+                look,
+                style,
+                (room, split_step),
+                mail.directory().row_meta_rev,
+                (picking, picked),
+                signin,
+                triage,
+                faces_rev,
+                live,
+            );
+            let mut r = memo(vkey, memo_key, || {
                 column::set_joined(false, false);
-                let mut r = if look.split {
-                    let beside = mail.split_key() == Some(&t.key);
+                if look.split {
                     split_row::thread_row::<S>(k, mail, t, look, state, beside)
                 } else {
                     column::thread_row::<S>(k, mail, t, look, state)
-                };
-                let picked = mail.is_picked(&t.key);
-                let cursor = mail.cursor().as_ref() == Some(&item);
-                r = r.key(crate::mail::receipts_view::receipt_row_key(&t.key)).focus_selected(picked || (cursor && !mail.picking()));
-                if !inbox_html_rune::touch() {
-                    let under = item.clone();
-                    r = r.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut rune::Tx| {
-                        let at = [p.window_x, p.window_y];
-                        if s.mail().hover_at() == Some(at) {
-                            tx.live_only();
-                            return;
-                        }
-                        s.send(Event::Hover(under.clone(), at), tx);
-                        HOVERED_AT.set(SCROLL.with(|s| s.get().y));
-                    });
                 }
-                let key = t.key.clone();
-                let lit = key.clone();
-                let activate = item.clone();
-                r = r
-                    .on_visible(move |s: &mut S, on, tx: &mut rune::Tx| {
-                        s.receipt_seen(&lit, on);
+            })
+            .focus_selected(selected_a11y)
+            .position_in_set(pos_in_set, visible_count);
+            if !inbox_html_rune::touch() {
+                let under_item = item.clone();
+                r = r.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut rune::Tx| {
+                    let at = [p.window_x, p.window_y];
+                    if s.mail().hover_at() == Some(at) {
                         tx.live_only();
-                    })
-                    .on_press_tx(move |s: &mut S, tx| {
-                        let m = tx.mods();
-                        // (As in the other lists: for the row that was pointed at, when the list
-                        // has just moved under the pointer.)
-                        let Some(item) = meant(s.mail(), &activate, tx.clock()) else { return };
-                        s.send(pressed_event(s.mail(), &item, m.shift, m.cmd), tx);
-                    })
-                    .on_secondary_press(move |s: &mut S, p, tx| {
-                        let mail = s.mail();
-                        if mail.picking() && mail.is_picked(&key) {
-                            open_picks_menu::<S>(mail, p.into(), tx);
-                        } else if mail.picking() {
-                            open_alone_menu::<S>(mail, &key, p.into(), tx);
-                        } else {
-                            s.send(Event::Point(Item::Thread(key.clone())), tx);
-                            open_menu::<S>(s.mail(), &key, p.into(), tx);
-                        }
-                    });
-                section = section.child(r);
+                        return;
+                    }
+                    let before = {
+                        let m = s.mail();
+                        (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
+                    };
+                    s.send(Event::Hover(under_item.clone(), at), tx);
+                    HOVERED_AT.set(SCROLL.with(|s| s.get().y));
+                    let after = {
+                        let m = s.mail();
+                        (m.cursor(), m.cursor_shown(), m.keys_driving(), m.list().version)
+                    };
+                    if before == after {
+                        tx.live_only();
+                    }
+                });
             }
-            if m_idx + 1 < month_count {
-                section = section.child(
-                    rune::el()
-                        .key(format!("receipts-month-gap-{}", month.month.iso()))
-                        .w_full()
-                        .h(RECEIPTS_SECTION_GAP)
-                        .a11y_hidden(),
-                );
-            }
+            let key = t.key.clone();
+            let activate = item;
+            r.on_press_tx(move |s: &mut S, tx| {
+                let m = tx.mods();
+                let Some(item) = meant(s.mail(), &activate, tx.clock()) else { return };
+                s.send(pressed_event(s.mail(), &item, m.shift, m.cmd), tx);
+            })
+            .on_secondary_press(move |s: &mut S, p, tx| {
+                let mail = s.mail();
+                if mail.picking() && mail.is_picked(&key) {
+                    open_picks_menu::<S>(mail, p.into(), tx);
+                } else if mail.picking() {
+                    open_alone_menu::<S>(mail, &key, p.into(), tx);
+                } else {
+                    s.send(Event::Point(Item::Thread(key.clone())), tx);
+                    open_menu::<S>(s.mail(), &key, p.into(), tx);
+                }
+            })
         }
-        stack = stack.child(section);
+    }
+}
+
+fn receipts_load_failed_banner<S: Host>(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let retry = k.interactive(theme::craft::press(
+        rune::row()
+            .key("receipts-load-retry")
+            .role("button")
+            .label("Try again")
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(6.0)
+            .border(1.0, i.rule)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(rune::text("Try again").font(crate::theme::ty::META).color(i.text).a11y_hidden())
+            .on_press_tx(|s: &mut S, tx| s.send(Event::ReceiptsRetryLoad, tx)),
+    ));
+    col()
+        .key("receipts-load-failed")
+        .w_full()
+        .child(
+            rune::row()
+                .w_full()
+                .px(crate::parts::rows::heading_x(false))
+                .py(8.0)
+                .gap(10.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    rune::text("Some receipts couldn't be loaded.")
+                        .font(crate::theme::ty::META)
+                        .color(i.muted)
+                        .role("status")
+                        .label("Some receipts couldn't be loaded.")
+                        .truncate()
+                        .min_w(0.0)
+                        .shrink(),
+                )
+                .child(retry),
+        )
+        .child(rune::el().h(1.0).w_full().fill(i.rule).a11y_hidden())
+}
+
+/// Renders the filtered, month-grouped Receipts & Records list inside the email tray card:
+/// virtualized rows (`virtual_rows`) with sticky collapsible calendar-month overlays, quiet
+/// right-aligned monthly spend totals, and native text-only receipt rows (`look.avatars == false`).
+fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
+    use crate::mail::receipts_view::{PeriodFilter, ReceiptFilter};
+
+    let failed_banner = mail.receipts_load_failed().then(|| receipts_load_failed_banner::<S>(k));
+    let snap = mail.receipts_snapshot();
+    let view = &snap.view;
+
+    if view.records.is_empty() {
+        let i = theme::ink(k.dark);
+        let words = if mail.receipts_loading() {
+            "Loading…".to_owned()
+        } else if mail.receipts_load_failed() {
+            String::new()
+        } else {
+            match (view.effective_filter, mail.receipts.period) {
+                (ReceiptFilter::All, PeriodFilter::AllTime) => "No receipts or records yet.".to_owned(),
+                (ReceiptFilter::All, period) => format!("No receipts in {}.", period.label(view.current_month)),
+                (filter, PeriodFilter::AllTime) => format!("No {} records.", filter.label()),
+                (filter, period) => format!("No {} records in {}.", filter.label(), period.label(view.current_month)),
+            }
+        };
+        let mut emptied = col()
+            .key(KEY)
+            .role("listbox")
+            .label(mail.list_name())
+            .focusable(true)
+            .no_focus_ring()
+            .w_full()
+            .h_full()
+            .center()
+            .pb(80.0)
+            .transition(rune::Transition::none())
+            .on_key(step_tabs::<S>);
+        if !words.is_empty() {
+            emptied = emptied.child(rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words));
+        }
+        return col()
+            .key("list-frame")
+            .transition(rune::Transition::none())
+            .child_exit(rune::Transition::none())
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .children(failed_banner)
+            .child(k.scroll_bar(emptied));
     }
 
-    let content = col()
-        .key("list-column")
+    let rkey = receipts_rows_key_for(&snap, mail);
+    let count = snap.rows.len();
+    let kit = k.clone();
+    let keys_snap = std::rc::Rc::clone(&snap);
+    let rows_snap = std::rc::Rc::clone(&snap);
+    let view_row_keys_hash = snap.row_keys_hash;
+    let frame_w = rune::memo::layout_size("list-frame").map(|[w, _]| w.to_bits());
+    let mut rows = col()
+        .key(rkey.clone())
         .w_full()
-        // First month's sticky band owns `HELD_CROWN` (6pt) so it rests at `y = 0.0` matching
-        // `sticky_top(0.0)` with zero vertical micro-jump when scrolling starts.
-        .pb(notice::LIST_ROOM)
+        .transition(rune::Transition::none())
         .child_exit(rune::Transition::none())
-        .child(stack)
+        .instant_changes()
+        .growth(GrowthSpec { spring: rune::Spring::NONE, ..GrowthSpec::default() })
+        .virtual_rows(
+            count,
+            estimate(look),
+            move |_s: &S, i| Cow::Owned(keys_snap.row_keys.get(i).cloned().unwrap_or_default()),
+            move |s: &S, i| build_receipt_row(&kit, s, &rows_snap, i, look),
+        )
+        .virtual_rows_version((
+            snap.stamp_hash,
+            look,
+            (
+                theme::look(),
+                if look.split { frame::inset().to_bits() } else { frame::text_x().to_bits() },
+                if look.split { frame::end().to_bits() } else { column::sender_width().to_bits() },
+                crate::parts::rows::action_pill::tier(look),
+                (split_row::pane_width() / 24.0).round() as i32,
+                frame_w,
+            ),
+            mail.directory().row_meta_rev,
+            mail.pick_rev(),
+            mail.snooze_rev(),
+            mail.signins_rev(),
+            (
+                mail.ai.triage_rev,
+                mail.ai.actions_rev,
+                mail.ai.sorts_new_mail(),
+                mail.settings().ai_row_summaries,
+                mail.settings().ai_row_actions,
+                mail.reading_rev(),
+                mail.clock().hour12,
+            ),
+            crate::mail::faces::revision(),
+            crate::shell::turn::rows_version(),
+        ))
+        .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
+            let cur = s.mail().receipts_snapshot();
+            // Skip writing only when `row_keys` actually changed in the same frame (in which case
+            // Rune's `set_keys` resets `reported_visible` and re-reports the new range). When only
+            // metadata changed (star, read, triage, sent files) with identical `row_keys`, Rune
+            // will not re-report this range, so we must record it now.
+            if cur.row_keys_hash != view_row_keys_hash {
+                return true;
+            }
+            let clamped = r.start.min(cur.rows.len())..r.end.min(cur.rows.len());
+            let seen_start = clamped.start;
+            s.receipts_visible_rows(clamped);
+            let months = held_receipt_months_from(&cur, s.mail());
+            let current = months.iter().rposition(|&row_i| row_i <= seen_start);
+            let mark = (months.first().copied(), months.last().copied(), months.len(), current);
+            RECEIPTS_HELD_MARK.replace(mark) != mark
+        })
         .on_hover_change(|s: &mut S, inside: bool, tx: &mut rune::Tx| {
             if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
                 s.send(Event::Unhover, tx);
@@ -1379,12 +1753,35 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
                 tx.live_only();
             }
         });
+    // When every month is folded there are 0 visible receipts; hide the virtual stack from
+    // AccessKit so Rune does not report `setSize = month_count` while the collapsed month
+    // buttons stay reachable in the sibling `held` overlays.
+    if snap.drawn.keys.is_empty() {
+        rows = rows.a11y_hidden();
+    }
+    let held = held_receipt_copies::<S>(k, mail, &snap, &rkey, look);
+    let content = col()
+        .key("list-column")
+        .w_full()
+        // First month's band owns `HELD_CROWN` (6pt) so it rests at `y = 0.0` matching
+        // `sticky_top(0.0)` with zero vertical micro-jump when scrolling starts.
+        .pb(notice::LIST_ROOM)
+        .child_exit(rune::Transition::none())
+        .child(rows)
+        .children(held);
+    let active_desc = mail
+        .cursor()
+        .map(|c| match c {
+            Item::Thread(key) => crate::mail::receipts_view::receipt_row_key(&key),
+            other => crate::mail::item_key(&other),
+        })
+        .unwrap_or_default();
     let viewport = col()
         .key(KEY)
         .transition(rune::Transition::none())
         .role("listbox")
         .label(mail.list_name())
-        .active_descendant(mail.cursor().map(|c| crate::mail::item_key(&c)).unwrap_or_default())
+        .active_descendant(active_desc)
         .focusable(true)
         .no_focus_ring()
         .w_full()
@@ -1398,7 +1795,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
         .on_key(step_tabs::<S>)
         .child(content)
         .items_center();
-    let top_veil = (!view.months.is_empty()).then(|| {
+    let top_veil = (!view.months.is_empty() && mail.receipts.grouped_by_month).then(|| {
         let i = theme::ink(k.dark);
         rune::el()
             .key("held-top-veil")
@@ -1416,6 +1813,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
+        .children(failed_banner)
         .child(k.scroll_bar(viewport))
         .children(top_veil)
 }
@@ -1427,14 +1825,19 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // Receipts & Records: filtered calendar-month view with quiet monthly spend rollups.
     // Keyed to `band_scope()` (the list actually on screen) so switching into or out of
     // Receipts & Records never morphs stale outgoing rows before the incoming page lands.
-    if crate::mail::receipts_view::is_records_scope(mail.band_scope()) && mail.finder().is_none() && !mail.list().is_empty() {
+    if crate::mail::receipts_view::is_records_scope(mail.band_scope())
+        && mail.finder().is_none()
+        && (!mail.list().is_empty() || mail.receipts_load_failed() || mail.receipts_loading())
+    {
         return receipts_message_list::<S>(k, mail, look);
     }
     // An emptied list says so; one that hasn't arrived yet shows nothing at all.
     // Drafts lists the drafts themselves (shell/column.rs): with one there, Drafts isn't empty
     // to a screen reader either (7N2).
     // The list and its empty line take each other's place in one frame.
-    let empty = mail.ready() && mail.list().is_empty() && !(mail.in_drafts() && !mail.draft_rows().is_empty());
+    let empty = (mail.ready() || mail.list_load_failed() || mail.list_retrying())
+        && mail.list().is_empty()
+        && !(mail.in_drafts() && !mail.draft_rows().is_empty());
     let count = mail.list().total() + usize::from(empty);
     let kit = k.clone();
     // A first inbox on its way says so first (its count never steps back between rounds).
@@ -1447,10 +1850,54 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // (appearance 59).
     if empty {
         let i = theme::ink(k.dark);
-        let words = note.clone().unwrap_or_else(|| format!("Nothing in {}.", mail.list_name()));
+        let words = if mail.list_load_failed() {
+            format!("Couldn't load {}.", mail.list_name())
+        } else if mail.list_retrying() {
+            "Loading…".to_owned()
+        } else {
+            note.clone().unwrap_or_else(|| format!("Nothing in {}.", mail.list_name()))
+        };
         // The inbox's first split emptied (or the whole inbox): Inbox zero gets a moment of its
         // own, where every other emptied place keeps its one quiet line.
-        let said = if note.is_none() && inbox_zero(mail) {
+        let said = if mail.list_load_failed() {
+            let line = rune::text(words.clone())
+                .font(crate::theme::ty::UI)
+                .color(i.muted)
+                .wrap()
+                .align(rune::Align::Center)
+                .max_w(360.0)
+                .role("status")
+                .label(words)
+                .transition(rune::Transition::none());
+            let retry = k.interactive(theme::craft::press(
+                rune::row()
+                    .key("list-load-retry")
+                    .role("button")
+                    .label("Try again")
+                    .h(28.0)
+                    .px(12.0)
+                    .center()
+                    .radius(6.0)
+                    .border(1.0, i.rule)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover_group()
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(rune::text("Try again").font(crate::theme::ty::META).color(i.text).a11y_hidden())
+                    .on_press_tx(|s: &mut S, tx| s.send(Event::ReceiptsRetryLoad, tx)),
+            ));
+            col()
+                .key("list-load-failed")
+                .items_center()
+                .gap(10.0)
+                .px(20.0)
+                .transition(rune::Transition::none())
+                .child(line)
+                .child(retry)
+        } else if mail.list_retrying() {
+            rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words).transition(rune::Transition::none())
+        } else if note.is_none() && inbox_zero(mail) {
             zero::<S>(k, mail)
         } else {
             let line = rune::text(words.clone()).font(crate::theme::ty::UI).color(if stopped.is_some() { i.muted } else { i.faint }).wrap().role("status").label(words);
@@ -1930,6 +2377,7 @@ mod tests {
                     short_label: month.short_label(),
                     collapsed: collapsed.contains(&month),
                     record_count: count,
+                    missing_amount_count: 0,
                     record_indices: (0..count).collect(),
                     totals: vec![CurrencyTotal {
                         currency: "USD".to_owned(),
@@ -1958,9 +2406,11 @@ mod tests {
                 let on_export = (m_idx == 0).then_some(|st: &mut ReceiptsStickState, _tx: &mut rune::Tx| {
                     st.export_clicks += 1;
                 });
-                let band = receipts_sticky_month_band::<ReceiptsStickState>(
+                let band = receipts_sticky_month_band_overlay::<ReceiptsStickState>(
                     &k,
                     month,
+                    true,
+                    false,
                     |st: &mut ReceiptsStickState, ym, _tx| {
                         if !st.collapsed.remove(&ym) {
                             st.collapsed.insert(ym);
@@ -2013,8 +2463,8 @@ mod tests {
         rt.frame(1.0 / 120.0);
 
         // 1. First month header rests pixel-for-pixel at y = 0.0 (0pt jump on initial scroll).
-        let dec0 = find_s(&rt, "receipts-month-band-2026-12");
-        let nov0 = find_s(&rt, "receipts-month-band-2026-11");
+        let dec0 = find_s(&rt, "held-rec-band-2026-12");
+        let nov0 = find_s(&rt, "held-rec-band-2026-11");
         assert!((dec0.rect[1] - 0.0).abs() < 1e-3, "December must rest at y=0.0: {:?}", dec0.rect);
         assert!((dec0.rect[3] - HELD_HEIGHT).abs() < 1e-3, "band height must equal HELD_HEIGHT: {:?}", dec0.rect);
         assert_eq!(dec0.stuck, 0.0);
@@ -2023,7 +2473,7 @@ mod tests {
         for delta in [1.0f32, 3.0, 2.0, 14.0] {
             rt.wheel(200.0, 160.0, -delta);
             rt.frame(1.0 / 120.0);
-            let dec_band = find_s(&rt, "receipts-month-band-2026-12");
+            let dec_band = find_s(&rt, "held-rec-band-2026-12");
             assert!((dec_band.rect[1] - 0.0).abs() < 1e-3, "December jumped during initial scroll: {:?}", dec_band.rect);
         }
 
@@ -2031,8 +2481,8 @@ mod tests {
         let target_mid = nov_initial_y - 14.0;
         rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, target_mid));
         rt.frame(1.0 / 120.0);
-        let dec_mid = find_s(&rt, "receipts-month-band-2026-12");
-        let nov_mid = find_s(&rt, "receipts-month-band-2026-11");
+        let dec_mid = find_s(&rt, "held-rec-band-2026-12");
+        let nov_mid = find_s(&rt, "held-rec-band-2026-11");
         assert!((nov_mid.rect[1] - 14.0).abs() < 1e-2, "November at 14.0: {:?}", nov_mid.rect);
         assert!((dec_mid.rect[1] - (14.0 - HELD_HEIGHT)).abs() < 1e-2, "December pushed smoothly to 14 - HELD_HEIGHT: {:?}", dec_mid.rect);
         assert!(((dec_mid.rect[1] + HELD_HEIGHT) - nov_mid.rect[1]).abs() < 1e-2, "zero gap/overlap during push-off");
@@ -2040,8 +2490,8 @@ mod tests {
         // Exact handoff boundary (next_y = 0.0).
         rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, nov_initial_y));
         rt.frame(1.0 / 120.0);
-        let dec_end = find_s(&rt, "receipts-month-band-2026-12");
-        let nov_end = find_s(&rt, "receipts-month-band-2026-11");
+        let dec_end = find_s(&rt, "held-rec-band-2026-12");
+        let nov_end = find_s(&rt, "held-rec-band-2026-11");
         assert!((dec_end.rect[1] - (-HELD_HEIGHT)).abs() < 1e-2, "December exits at -HELD_HEIGHT: {:?}", dec_end.rect);
         assert!((nov_end.rect[1] - 0.0).abs() < 1e-2, "November locks seamlessly at 0.0: {:?}", nov_end.rect);
 
@@ -2049,19 +2499,19 @@ mod tests {
         let target_back = nov_initial_y - 18.0;
         rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, target_back));
         rt.frame(1.0 / 120.0);
-        let dec_back = find_s(&rt, "receipts-month-band-2026-12");
-        let nov_back = find_s(&rt, "receipts-month-band-2026-11");
+        let dec_back = find_s(&rt, "held-rec-band-2026-12");
+        let nov_back = find_s(&rt, "held-rec-band-2026-11");
         assert!((nov_back.rect[1] - 18.0).abs() < 1e-2, "reverse November at 18.0: {:?}", nov_back.rect);
         assert!((dec_back.rect[1] - (18.0 - HELD_HEIGHT)).abs() < 1e-2, "reverse December at 18 - HELD_HEIGHT: {:?}", dec_back.rect);
 
         // 3. Clicking a sticky month header while stuck over its rows toggles collapse without clicking rows underneath.
         rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, nov_initial_y + 80.0));
         rt.frame(1.0 / 120.0);
-        let nov_stuck = find_s(&rt, "receipts-month-band-2026-11");
+        let nov_stuck = find_s(&rt, "held-rec-band-2026-11");
         assert!((nov_stuck.rect[1] - 0.0).abs() < 1e-2);
         assert!(nov_stuck.stuck > 50.0, "November should be actively stuck");
 
-        let nov_head = find_s(&rt, "receipts-month-head-2026-11");
+        let nov_head = find_s(&rt, "held-rec-head-2026-11");
         let click_x = nov_head.rect[0] + 40.0;
         let click_y = nov_head.rect[1] + nov_head.rect[3] * 0.5;
         rt.pointer_down(click_x, click_y);
@@ -2073,14 +2523,14 @@ mod tests {
         // Scroll back into December while stuck, test inline Export button and toggle collapse/expand.
         rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 90.0));
         rt.frame(1.0 / 120.0);
-        let export_btn = find_s(&rt, "receipts-inline-export-btn");
+        let export_btn = find_s(&rt, "held-rec-export-btn");
         rt.pointer_down(export_btn.rect[0] + export_btn.rect[2] * 0.5, export_btn.rect[1] + export_btn.rect[3] * 0.5);
         rt.pointer_up(export_btn.rect[0] + export_btn.rect[2] * 0.5, export_btn.rect[1] + export_btn.rect[3] * 0.5);
         rt.frame(1.0 / 120.0);
         assert_eq!(rt.state.export_clicks, 1, "clicking inline Export on sticky December header must trigger export");
         assert!(!rt.state.collapsed.contains(&dec), "clicking Export must not collapse December");
 
-        let dec_head = find_s(&rt, "receipts-month-head-2026-12");
+        let dec_head = find_s(&rt, "held-rec-head-2026-12");
         rt.pointer_down(dec_head.rect[0] + 40.0, dec_head.rect[1] + dec_head.rect[3] * 0.5);
         rt.pointer_up(dec_head.rect[0] + 40.0, dec_head.rect[1] + dec_head.rect[3] * 0.5);
         rt.frame(1.0 / 120.0);
@@ -2091,9 +2541,9 @@ mod tests {
         //    push off 1:1 before October locks at y = 0.0.
         rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 0.0));
         rt.frame(1.0 / 120.0);
-        let dec_c = find_s(&rt, "receipts-month-band-2026-12");
-        let nov_c = find_s(&rt, "receipts-month-band-2026-11");
-        let oct_c = find_s(&rt, "receipts-month-band-2026-10");
+        let dec_c = find_s(&rt, "held-rec-band-2026-12");
+        let nov_c = find_s(&rt, "held-rec-band-2026-11");
+        let oct_c = find_s(&rt, "held-rec-band-2026-10");
         assert!((dec_c.rect[1] - 0.0).abs() < 1e-3);
         assert!((nov_c.rect[1] - HELD_HEIGHT).abs() < 1e-3, "collapsed November sits flush under collapsed December: {:?}", nov_c.rect);
         assert!((oct_c.rect[1] - 2.0 * HELD_HEIGHT).abs() < 1e-3, "October sits flush under collapsed November: {:?}", oct_c.rect);
@@ -2101,21 +2551,21 @@ mod tests {
         // Scroll mid-way through collapsed December -> collapsed November push-off.
         rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 12.0));
         rt.frame(1.0 / 120.0);
-        assert!((find_s(&rt, "receipts-month-band-2026-12").rect[1] - (-12.0)).abs() < 1e-2);
-        assert!((find_s(&rt, "receipts-month-band-2026-11").rect[1] - (HELD_HEIGHT - 12.0)).abs() < 1e-2);
-        assert!((find_s(&rt, "receipts-month-band-2026-10").rect[1] - (2.0 * HELD_HEIGHT - 12.0)).abs() < 1e-2);
+        assert!((find_s(&rt, "held-rec-band-2026-12").rect[1] - (-12.0)).abs() < 1e-2);
+        assert!((find_s(&rt, "held-rec-band-2026-11").rect[1] - (HELD_HEIGHT - 12.0)).abs() < 1e-2);
+        assert!((find_s(&rt, "held-rec-band-2026-10").rect[1] - (2.0 * HELD_HEIGHT - 12.0)).abs() < 1e-2);
 
         // Scroll past both collapsed headers into October: October stays pinned at y = 0.0.
         rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 2.0 * HELD_HEIGHT + 60.0));
         rt.frame(1.0 / 120.0);
-        let oct_pinned = find_s(&rt, "receipts-month-band-2026-10");
+        let oct_pinned = find_s(&rt, "held-rec-band-2026-10");
         assert!((oct_pinned.rect[1] - 0.0).abs() < 1e-2, "October stays pinned at 0.0 after collapsed months scroll off: {:?}", oct_pinned.rect);
         assert!(oct_pinned.stuck > 50.0);
 
         // Expand December again via click after scrolling back to top.
         rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 0.0));
         rt.frame(1.0 / 120.0);
-        let dec_head_re = find_s(&rt, "receipts-month-head-2026-12");
+        let dec_head_re = find_s(&rt, "held-rec-head-2026-12");
         rt.pointer_down(dec_head_re.rect[0] + 40.0, dec_head_re.rect[1] + dec_head_re.rect[3] * 0.5);
         rt.pointer_up(dec_head_re.rect[0] + 40.0, dec_head_re.rect[1] + dec_head_re.rect[3] * 0.5);
         rt.frame(1.0 / 120.0);

@@ -114,6 +114,9 @@ const READER_AGAIN: f64 = 0.25;
 /// Rows the first page of a list asks for, then each later page.
 const FIRST_PAGE: usize = 64;
 const PAGE: usize = 100;
+/// Maximum rows asked in one snapshot for Receipts & Records (matches the engine's cap for
+/// `@bucket:records`), so up to 2,000 receipts load in one revision without multi-page staleness.
+const RECORDS_PAGE: usize = 2000;
 /// Rows kept loaded past the end of what's visible at rest, so scrolling rarely meets an empty row.
 const AHEAD: usize = 64;
 /// Read-ahead once the list has scrolled past its top: far enough ahead of Rune's 2-viewport
@@ -145,6 +148,27 @@ const FIRST_QUIET: f64 = 1.5;
 const FIRST_SETTLE: f64 = 6.0;
 /// How long after a read that failed an empty inbox that is still waiting for its mail is read again.
 const FIRST_AGAIN: f64 = 2.0;
+/// Backoff delays (seconds) before retrying a failed page while holding every row or replacing a place.
+/// After all four retries fail (fifth failure), loading ends in an explicit failed state.
+const RECEIPTS_RETRY_DELAYS: [f64; 4] = [1.0, 2.0, 4.0, 8.0];
+/// Maximum time (seconds) an unanswered `Req::Changes` may wait before reading the list anew
+/// (`LoadKind::Buffer`); `Req::View` pages are never timed out.
+const CHANGES_TIMEOUT: f64 = 15.0;
+
+/// Whether waiting can cure a failed list page while holding every row.
+fn receipts_fault_retryable(fault: &Fault) -> bool {
+    matches!(
+        fault,
+        Fault::Offline
+            | Fault::Busy
+            | Fault::Stale
+            | Fault::RateLimited(_)
+            | Fault::Provider(inbox_api::ProviderFailure {
+                kind: inbox_api::FailureKind::Unavailable | inbox_api::FailureKind::RateLimited,
+                ..
+            })
+    )
+}
 /// A download that's over, its mail still being filed: the revision last read, when it will have
 /// been quiet long enough, and when the wait is over whatever happens.
 #[derive(Clone, Copy, Debug)]
@@ -1237,6 +1261,8 @@ pub enum Event {
     OpenReceiptsExport,
     /// Toggle collapse state for a calendar-month group in Receipts & Records.
     ReceiptsToggleMonth(receipts_view::YearMonth),
+    /// Retry loading remaining Receipts & Records pages after a failure.
+    ReceiptsRetryLoad,
 }
 
 /// What the reader's attachment events need of a file.
@@ -1733,6 +1759,12 @@ impl List {
     /// The held rows, in order (row `lo` first).
     pub fn held(&self) -> &[Row] {
         &self.held
+    }
+
+    /// The held rows already published to the virtual list (`lo..published_end`).
+    pub fn published(&self) -> &[Row] {
+        let len = self.published_end.saturating_sub(self.lo).min(self.held.len());
+        &self.held[..len]
     }
 
     /// Where row `i` (here) is in the engine's list: rows after the held ones are `removed`
@@ -3096,8 +3128,8 @@ pub struct Mail {
     pub ergonomics: ai_ergonomics::AiErgonomics,
     /// Aplos: `@bucket:records` filter chips, spend rollups, and quick-copy feedback state.
     pub receipts: receipts_view::ReceiptsState,
-    /// Its rows as last drawn (`receipts_drawn`).
-    receipts_seen: std::cell::RefCell<Option<(receipts_view::DrawnStamp, std::rc::Rc<receipts_view::Drawn>)>>,
+    /// Kept Receipts & Records snapshot (`receipts_snapshot` / `receipts_drawn`).
+    receipts_seen: std::cell::RefCell<Option<(receipts_view::ReceiptsStamp, std::rc::Rc<receipts_view::ReceiptsSnapshot>)>>,
     /// Aplos: AI chat citation grounding, 2s highlight ring timer, and prompt-injection confirmation guard.
     pub chat_grounding: chat_citations::ChatGroundingState,
     /// Dedicated text inputs for Settings › AI (never colliding with OpenCode's fields).
@@ -3279,6 +3311,9 @@ pub struct Mail {
     round: u64,
     load: Option<Load>,
     list_busy: Option<u64>,
+    /// In-flight `Req::Changes` `(round, sent_at)` — tracked separately from `list_busy` so a
+    /// change check never blocks actions and times out into `LoadKind::Buffer` if unanswered.
+    changes_busy: Option<(u64, f64)>,
     want_more: bool,
     visible: Range<usize>,
     latest: u64,
@@ -3430,8 +3465,8 @@ pub struct Mail {
     waiting_drafts: Vec<inbox_api::DraftRow>,
     /// Which rows of Drafts or Scheduled are on screen, by their places (`line_seen`).
     lines_seen: std::collections::HashSet<usize>,
-    /// Which receipts are on screen (`receipt_seen`): they stand under their months, not by place.
-    receipts_lit: std::collections::HashSet<Key>,
+    /// Virtual row index range currently in sight on Receipts & Records (`set_receipts_visible`).
+    receipts_visible: Range<usize>,
     want_draft_rows: bool,
     draft_rows_busy: bool,
     /// Messages on their way, from the outbox.
@@ -3566,6 +3601,16 @@ pub struct Mail {
     act_rev: u64,
     /// A reload for a change, waiting its turn (RELOAD_GAP); when the last one started.
     reload_due: Option<f64>,
+    /// Next retry time, retry count, replace-mode flag, and exhausted-failure state for failed
+    /// list loads (first page of any place, or page 2+ while holding every row).
+    receipts_retry_due: Option<f64>,
+    receipts_retry_count: u8,
+    receipts_load_failed: bool,
+    list_retry_replace: bool,
+    /// Exponential backoff (`RELOAD_GAP` doubling up to 8 s) after a stale page or revision
+    /// mismatch during multi-page reloads so incoming mail doesn't cause a tight retry storm.
+    stale_retries: u8,
+    stale_retry_due: Option<f64>,
     last_reload: f64,
     /// Until when an empty list gathers a first download's first rows (first_gather); whether it
     /// has (once a run).
@@ -3807,6 +3852,7 @@ impl Mail {
             round: 0,
             load: None,
             list_busy: None,
+            changes_busy: None,
             want_more: false,
             visible: 0..0,
             latest: 0,
@@ -3897,7 +3943,7 @@ impl Mail {
             draft_rows: Vec::new(),
             waiting_drafts: Vec::new(),
             lines_seen: Default::default(),
-            receipts_lit: Default::default(),
+            receipts_visible: 0..0,
             want_draft_rows: false,
             draft_rows_busy: false,
             sending: Vec::new(),
@@ -3964,6 +4010,12 @@ impl Mail {
             arrived: 0,
             act_rev: 0,
             reload_due: None,
+            receipts_retry_due: None,
+            receipts_retry_count: 0,
+            receipts_load_failed: false,
+            list_retry_replace: false,
+            stale_retries: 0,
+            stale_retry_due: None,
             first_wait: None,
             gathered: false,
             first_coming: None,
@@ -4415,6 +4467,142 @@ impl Mail {
         }
         self.list.end_batch();
         self.list.version = self.list.version.wrapping_add(1);
+        self.revs.list += 1;
+        n
+    }
+
+    /// Whether a change feed for Receipts & Records can be applied directly without reloading all
+    /// pages from row 0: only the plainest case — every receipt held and published, nothing
+    /// loading or retrying, no unanswered local edits/removals/put_back/actions/undos, none of
+    /// the changed rows picked/open/beside/under the cursor, and every non-`Left` change carrying
+    /// its updated `Summary` in `feed.rows`. In every other case Receipts reloads anew.
+    fn patchable_records(&self, feed: &inbox_api::ChangeFeed) -> bool {
+        if !receipts_view::is_records_scope(self.band_scope())
+            || self.finder.is_some()
+            || self.list.epoch != self.epoch
+            || self.list.lo() != 0
+            || self.list.end() != self.list.total()
+            || self.list.has_unpublished()
+            || self.load.is_some()
+            || self.receipts_retry_due.is_some()
+            || self.receipts_load_failed
+            || self.stale_retry_due.is_some()
+            || !self.local.is_empty()
+            || !self.list.removed.is_empty()
+            || self.list.gone != (0, 0)
+            || !self.put_back.is_empty()
+            || !self.acts.is_empty()
+            || !self.all_acts.is_empty()
+            || self.act_busy
+            || self.undo_busy
+            || !self.undos.is_empty()
+            || !self.undo_after.is_empty()
+        {
+            return false;
+        }
+        let cursor_key = match self.cursor() {
+            Some(Item::Thread(k)) => Some(k),
+            _ => None,
+        };
+        let open_key = self.open_key();
+        let split_key = self.split_key();
+        let shown_key = self.shown_key();
+        let reader_key = self.reader.key.as_ref();
+        feed.changes.iter().all(|c| {
+            !self.is_picked(&c.key)
+                && open_key != Some(&c.key)
+                && split_key != Some(&c.key)
+                && shown_key != Some(&c.key)
+                && reader_key != Some(&c.key)
+                && cursor_key.as_ref() != Some(&c.key)
+                && match c.kind {
+                    inbox_api::RowChangeKind::Left => true,
+                    inbox_api::RowChangeKind::Changed => {
+                        self.list.position(&Item::Thread(c.key.clone())).is_some()
+                            && feed.rows.iter().any(|r| r.key == c.key)
+                    }
+                    inbox_api::RowChangeKind::Appeared | inbox_api::RowChangeKind::Moved => {
+                        feed.rows.iter().any(|r| r.key == c.key)
+                    }
+                }
+        })
+    }
+
+    /// Applies `Appeared`, `Changed`, `Moved`, and `Left` changes directly to a clean, fully held
+    /// Receipts & Records list without re-fetching every page.
+    fn patch_records_rows(&mut self, feed: &inbox_api::ChangeFeed) -> usize {
+        if feed.changes.is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        for c in &feed.changes {
+            match c.kind {
+                inbox_api::RowChangeKind::Left => {
+                    let before = self.list.held.len();
+                    self.list.held.retain(|r| !matches!(r, Row::Thread(s) | Row::Member { row: s, .. } if s.key == c.key));
+                    if self.list.held.len() != before {
+                        n += 1;
+                    }
+                }
+                inbox_api::RowChangeKind::Changed => {
+                    if let Some(row) = feed.rows.iter().find(|r| r.key == c.key)
+                        && let Some(s) = self.list.summary_mut(&c.key)
+                    {
+                        *s = row.clone();
+                        n += 1;
+                    }
+                }
+                inbox_api::RowChangeKind::Appeared | inbox_api::RowChangeKind::Moved => {
+                    if let Some(row) = feed.rows.iter().find(|r| r.key == c.key) {
+                        self.list.held.retain(|r| !matches!(r, Row::Thread(s) | Row::Member { row: s, .. } if s.key == c.key));
+                        let pos = self
+                            .list
+                            .held
+                            .iter()
+                            .position(|r| match r {
+                                Row::Thread(s) | Row::Member { row: s, .. } => s.facts.date < row.facts.date,
+                                _ => false,
+                            })
+                            .unwrap_or(self.list.held.len());
+                        self.list.held.insert(pos, Row::Thread(row.clone()));
+                        n += 1;
+                    }
+                }
+            }
+        }
+        // Drop any orphaned day heading left with no thread rows beneath it.
+        let mut cleaned = Vec::with_capacity(self.list.held.len());
+        let len = self.list.held.len();
+        for (i, r) in self.list.held.drain(..).enumerate() {
+            if matches!(r, Row::Heading { .. }) {
+                let next_is_heading = cleaned.last().is_some_and(|prev| matches!(prev, Row::Heading { .. }));
+                if next_is_heading {
+                    cleaned.pop();
+                }
+                if i + 1 == len {
+                    continue;
+                }
+            }
+            cleaned.push(r);
+        }
+        if cleaned.last().is_some_and(|r| matches!(r, Row::Heading { .. })) {
+            cleaned.pop();
+        }
+        self.list.held = cleaned;
+        self.list.total = self.list.held.len();
+        self.list.engine_rows = self.list.held.len();
+        let mut total_threads = 0usize;
+        let mut unread_threads = 0usize;
+        for r in &self.list.held {
+            if let Row::Thread(s) | Row::Member { row: s, .. } = r {
+                total_threads += 1;
+                if s.facts.unread {
+                    unread_threads += 1;
+                }
+            }
+        }
+        self.list.count = Count { total: total_threads, unread: unread_threads };
+        self.list.reindex();
         self.revs.list += 1;
         n
     }
@@ -5148,6 +5336,55 @@ impl Mail {
 
     // Reading the state.
 
+    /// Replaces the held list directly with synthetic Receipts & Records rows for headless UI tests.
+    #[cfg(test)]
+    pub(crate) fn seed_records_for_test(&mut self, rows: Vec<Summary>, clock: LocalClock) {
+        self.route.scope = dir::bucket_scope(inbox_api::SidebarBucket::ReceiptsRecords);
+        self.clock = clock;
+        self.finder = None;
+        self.load = None;
+        self.receipts_visible = 0..0;
+        self.selection = Selection::Empty;
+        self.keys_driving = false;
+        self.pointed = false;
+        let count = Count { total: rows.len(), unread: rows.iter().filter(|r| r.facts.unread).count() };
+        let page = ListPage {
+            revision: 1,
+            epoch: self.epoch(),
+            title: "Receipts & Records".to_owned(),
+            rows_total: rows.len(),
+            first_ordinal: 0,
+            first_conversation: 0,
+            rows: rows.into_iter().map(Row::Thread).collect(),
+            next: None,
+            count,
+            tabs: Vec::new(),
+            sections: Vec::new(),
+            active_tab: None,
+            clock,
+        };
+        let mut list = List::from_page(page);
+        list.version = self.list.version.wrapping_add(1);
+        self.list = list;
+        self.ready = true;
+    }
+
+    /// Clears cursor and keyboard-driving state so headless tests can simulate returning to a
+    /// scrolled list before `rest_cursor` runs.
+    #[cfg(test)]
+    pub(crate) fn clear_cursor_for_test(&mut self) {
+        self.selection = Selection::Empty;
+        self.keys_driving = false;
+        self.pointed = false;
+    }
+
+    /// Whether the kept `ReceiptsSnapshot` cache is currently populated (for tests verifying
+    /// memory is released when leaving Receipts & Records).
+    #[cfg(test)]
+    pub(crate) fn receipts_cache_populated(&self) -> bool {
+        self.receipts_seen.borrow().is_some()
+    }
+
     pub fn clock(&self) -> &LocalClock {
         &self.clock
     }
@@ -5266,6 +5503,7 @@ impl Mail {
     pub fn idle(&self) -> bool {
         self.load.is_none()
             && self.list_busy.is_none()
+            && self.changes_busy.is_none()
             && !self.want_dir
             && !self.dir_busy
             && self.want_reader.is_none()
@@ -6967,6 +7205,22 @@ impl Mail {
     /// The visible rows, as the list reports them, so pages load ahead of them.
     /// A row in the middle of what's in sight that can be chosen (the range has rows past both edges).
     pub fn middle_in_sight(&self) -> Option<Item> {
+        if self.receipts_drawn().is_some() {
+            if self.receipts_visible.is_empty() {
+                return None;
+            }
+            let snap = self.receipts_snapshot();
+            let lo = self.receipts_visible.start.min(snap.rows.len());
+            let hi = self.receipts_visible.end.min(snap.rows.len());
+            let mid = usize::midpoint(lo, hi);
+            let at_row = |row_i: usize| match snap.rows.get(row_i) {
+                Some(receipts_view::VirtualReceiptRow::Record { summary_index, .. }) => {
+                    snap.summaries.get(*summary_index).map(|s| Item::Thread(s.key.clone()))
+                }
+                _ => None,
+            };
+            return (mid..hi).find_map(at_row).or_else(|| (lo..mid).rev().find_map(at_row));
+        }
         (usize::midpoint(self.visible.start, self.visible.end)..self.visible.end).find_map(|i| self.list.row(i).and_then(row_item))
     }
     pub fn hover_at(&self) -> Option<[f32; 2]> {
@@ -6994,6 +7248,12 @@ impl Mail {
         self.visible.clone()
     }
 
+    pub(super) fn list_retry_blocked(&self) -> bool {
+        self.receipts_retry_due.is_some()
+            || self.receipts_load_failed
+            || self.stale_retry_due.is_some()
+    }
+
     pub fn set_visible(&mut self, range: Range<usize>) {
         // A jump of more than two screens at once (the scroll bar dragged, a fling, End): the
         // date bubble shows while it goes on, and a second after.
@@ -7009,12 +7269,162 @@ impl Mail {
         if self.list.has_unpublished() && self.list.published_end() < self.visible.end + PUBLISH_AHEAD {
             self.evict_and_publish();
         }
-        if self.missing().is_some() {
+        if self.missing().is_some() && !self.list_retry_blocked() {
             self.want_more = true;
         }
         if moved && self.open_key().is_none() {
             self.plan_ahead();
         }
+    }
+
+    /// Whether every page of the current list must be kept in memory without eviction:
+    /// picking everything where the engine can't act in one call, a pending whole-mailbox
+    /// bulk action, or Receipts & Records (whose monthly totals and CSV export cover every row).
+    fn holds_every_row(&self) -> bool {
+        (self.pick_all && !self.one_action())
+            || self.hold_all
+            || (receipts_view::is_records_scope(self.band_scope()) && self.finder.is_none())
+    }
+
+    /// Whether the current list stopped trying to load after repeated or permanent failure.
+    pub fn list_load_failed(&self) -> bool {
+        self.finder.is_none() && self.receipts_load_failed
+    }
+
+    /// Whether the current empty list is waiting on an automatic backoff retry after a failed
+    /// first-page load (so the UI shows loading rather than "Nothing in ...").
+    pub fn list_retrying(&self) -> bool {
+        self.finder.is_none()
+            && !self.receipts_load_failed
+            && (self.receipts_retry_due.is_some()
+                || (self.list.is_empty() && matches!(self.load, Some(Load { kind: LoadKind::Replace, .. }))))
+    }
+
+    /// Whether Receipts & Records stopped trying to load remaining pages after repeated or
+    /// permanent failure (user can press "Try again").
+    pub fn receipts_load_failed(&self) -> bool {
+        receipts_view::is_records_scope(self.band_scope())
+            && self.list_load_failed()
+    }
+
+    /// Whether Receipts & Records is still loading remaining pages (published rows < total rows,
+    /// or waiting on a backoff retry / first page). While true, totals carry a quiet loading cue
+    /// and CSV export waits so no partial export is ever written. Always ends in complete or
+    /// `receipts_load_failed()`.
+    pub fn receipts_loading(&self) -> bool {
+        (receipts_view::is_records_scope(self.band_scope())
+            || receipts_view::is_records_scope(&self.route.scope))
+            && self.finder.is_none()
+            && !self.receipts_load_failed
+            && (self.list.epoch != self.epoch
+                || self.list.lo() > 0
+                || self.list.published_end() < self.list.total()
+                || self.receipts_retry_due.is_some()
+                || (self.list.is_empty() && (self.load.is_some() || self.stale_retry_due.is_some())))
+    }
+
+    fn clear_receipts_load_error(&mut self) {
+        self.receipts_retry_due = None;
+        self.receipts_retry_count = 0;
+        self.list_retry_replace = false;
+        if self.receipts_load_failed {
+            self.receipts_load_failed = false;
+            self.revs.list += 1;
+        }
+    }
+
+    fn clear_stale_backoff(&mut self) {
+        self.stale_retries = 0;
+        self.stale_retry_due = None;
+    }
+
+    fn fail_view_load(&mut self, fault: &Fault) {
+        // The place chosen can't be read: what was held for it goes, and rows read
+        // for another place are never shown, counted, or exported under the new name.
+        // A kept page of the same place (even on a same-place `Replace`) keeps its
+        // rows on screen and retries in the background.
+        self.place_arrived();
+        self.leaving_drafts = false;
+        self.leaving_scheduled = false;
+        let was_load = self.load.take();
+        let was_replace = matches!(was_load, Some(Load { kind: LoadKind::Replace, .. }));
+        let other = self.list.epoch != self.epoch || (was_replace && self.list.is_empty());
+        if other {
+            self.held = None;
+            self.list = List {
+                epoch: self.epoch,
+                title: self.title(),
+                version: self.list.version.wrapping_add(1),
+                base: Some(0),
+                ..List::default()
+            };
+            if !matches!(self.selection, Selection::Reading { .. }) {
+                self.selection = Selection::Empty;
+            }
+            self.clear_picks();
+            self.drop_receipts_cache();
+            self.revs.list += 1;
+        }
+        let should_retry_list = other
+            || (was_load.is_some() && self.first_coming.is_none())
+            || (self.holds_every_row()
+                && (self.missing().is_some() || self.list.is_empty() || was_load.is_some()));
+        if should_retry_list {
+            self.reload_due = None;
+            self.want_more = false;
+            self.list_retry_replace = other;
+            if receipts_fault_retryable(fault) && (self.receipts_retry_count as usize) < RECEIPTS_RETRY_DELAYS.len() {
+                let delay = RECEIPTS_RETRY_DELAYS[self.receipts_retry_count as usize];
+                self.receipts_retry_count += 1;
+                self.receipts_retry_due = Some(self.last_now + delay);
+                self.receipts_load_failed = false;
+            } else {
+                self.receipts_retry_due = None;
+                if other || self.holds_every_row() {
+                    self.receipts_load_failed = true;
+                    self.revs.list += 1;
+                }
+            }
+        }
+        // Only a read ends an empty inbox's wait: without another it would say
+        // it's syncing for good.
+        if self.first_coming.is_some() && self.list.total() == 0 && self.inbox_here() {
+            let at = self.last_now + FIRST_AGAIN;
+            self.reload_due = Some(self.reload_due.map_or(at, |t| t.max(at)));
+        }
+    }
+
+    fn schedule_stale_reload(&mut self) {
+        let was_replace = matches!(self.load, Some(Load { kind: LoadKind::Replace, .. }));
+        let other = self.list.epoch != self.epoch || (was_replace && self.list.is_empty());
+        self.stale_retries = self.stale_retries.saturating_add(1);
+        if other {
+            // While foreign rows (or an empty Replace) are on screen, never drop `load` to None
+            // for a pause: re-ask Replace at once so `arriving()` holds and the old place keeps
+            // its own name. After the 3rd stale answer in a row, handle it like any failed first
+            // page so foreign rows go and the empty new place retries with pauses.
+            if self.stale_retries < 3 {
+                self.start_load(LoadKind::Replace);
+            } else {
+                self.fail_view_load(&Fault::Stale);
+            }
+            return;
+        }
+        // Same place: the first stale answer asks again at once (so scrolling in a busy inbox
+        // never pauses on empty rows); from the second on, pause RELOAD_GAP (0.5 s) doubling to 8 s.
+        if self.stale_retries == 1 {
+            self.start_load(LoadKind::Buffer);
+            return;
+        }
+        let delay = (RELOAD_GAP * f64::from(1u32 << (self.stale_retries - 2).min(4))).min(8.0);
+        self.load = None;
+        self.incoming = None;
+        self.want_more = false;
+        self.stale_retry_due = Some(self.last_now + delay);
+    }
+
+    fn drop_receipts_cache(&self) {
+        *self.receipts_seen.borrow_mut() = None;
     }
 
     /// The rows the view and its read-ahead need that aren't held: where to ask from, and how
@@ -7023,10 +7433,23 @@ impl Mail {
     fn missing(&self) -> Option<(usize, usize)> {
         let total = self.list.total();
         // The demo can't act on a whole mailbox in one engine action, so picking everything
-        // there holds every row (a few hundred) for the action to go through one by one.
-        if (self.pick_all && !self.one_action()) || self.hold_all {
+        // there holds every row (a few hundred) for the action to go through one by one;
+        // Receipts & Records holds every row so totals and CSV export cover the whole bucket.
+        if self.holds_every_row() {
+            let chunk = if receipts_view::is_records_scope(self.band_scope()) && self.finder.is_none() {
+                RECORDS_PAGE
+            } else {
+                2 * PAGE
+            };
             let (lo, end) = (self.list.lo(), self.list.end());
-            return if end < total { Some((end, 2 * PAGE)) } else if lo > 0 { let s = lo.saturating_sub(2 * PAGE); Some((s, lo - s)) } else { None };
+            return if end < total {
+                Some((end, (total - end).min(chunk)))
+            } else if lo > 0 {
+                let s = lo.saturating_sub(chunk);
+                Some((s, lo - s))
+            } else {
+                None
+            };
         }
         if total == 0 {
             return None;
@@ -7050,10 +7473,10 @@ impl Mail {
         Some((need.start, (need.end - need.start).clamp(1, 2 * PAGE)))
     }
 
-    /// Lets go of rows far from the view (not while every page is being picked) and publishes
+    /// Lets go of rows far from the view (not while every page is being held) and publishes
     /// the current held rows to the virtual list in a single `version` bump.
     fn evict_and_publish(&mut self) {
-        if !((self.pick_all && !self.one_action()) || self.hold_all || self.list.total() == 0) {
+        if !(self.holds_every_row() || self.list.total() == 0) {
             let mut keep = self.visible.start.saturating_sub(KEEP)..self.visible.end + KEEP;
             if let Some(at) = self.cursor().and_then(|c| self.list.position(&c)) {
                 keep = keep.start.min(at.saturating_sub(32))..keep.end.max(at + 32);
@@ -7181,17 +7604,53 @@ impl Mail {
             self.load = None;
             self.want_more = false;
         } else {
+            // An unanswered `Req::Changes` whose round was superseded is dropped; one that times
+            // out after `CHANGES_TIMEOUT` reads anew (`LoadKind::Buffer`, ignoring any late answer).
+            // `Req::View` pages are never timed out.
+            if self.changes_busy.is_some_and(|(r, _)| r != self.round) {
+                self.changes_busy = None;
+            } else if self.changes_busy.is_some_and(|(_, at)| self.last_now - at >= CHANGES_TIMEOUT) {
+                self.changes_busy = None;
+                self.start_load(LoadKind::Buffer);
+            }
             // A change's reload, when it's due (at most every RELOAD_GAP during a sync).
             // Not while a whole-mailbox action is on its way: the rows it took out here would come
             // back for a moment (review 6). Its answer reads the list again.
-            if self.load.is_none() && self.list_busy.is_none() && self.all_acts.is_empty() && self.reload_due.is_some_and(|t| self.last_now >= t) && !self.first_gather() {
+            if self.load.is_none() && self.list_busy.is_none() && self.changes_busy.is_none() && self.stale_retry_due.is_none() && self.receipts_retry_due.is_none() && self.all_acts.is_empty() && self.reload_due.is_some_and(|t| self.last_now >= t) && !self.first_gather() {
                 self.reload_due = None;
                 self.last_reload = self.last_now;
                 // First what changed (ListChanges): changes all below the rows held (older mail
-                // downloading) leave the window as it is; anything else reloads it.
-                if self.finder.is_none() && !self.bundled_here() && !self.splits_here() && !self.is_aplos_bucket() && self.route.stack.is_none() && self.list.revision > 0 && self.list.held().iter().any(|r| matches!(r, Row::Thread(_))) {
-                    self.list_busy = Some(self.round);
+                // downloading) leave the window as it is; anything else reloads it. Receipts &
+                // Records uses `Req::Changes` too so new mail doesn't restart thousands of rows.
+                let use_changes = !self.is_aplos_bucket() || receipts_view::is_records_scope(self.band_scope());
+                if self.finder.is_none() && !self.bundled_here() && !self.splits_here() && use_changes && self.route.stack.is_none() && self.list.revision > 0 && self.list.held().iter().any(|r| matches!(r, Row::Thread(_))) {
+                    self.changes_busy = Some((self.round, self.last_now));
                     out.push(Req::Changes { round: self.round, scope: self.scope_string(), since: self.list.revision });
+                } else {
+                    self.start_load(LoadKind::Buffer);
+                }
+            }
+            if self.load.is_none()
+                && self.list_busy.is_none()
+                && self.stale_retry_due.is_some_and(|t| self.last_now >= t)
+            {
+                self.stale_retry_due = None;
+                self.reload_due = None;
+                if self.list.epoch != self.epoch {
+                    self.start_load(LoadKind::Replace);
+                } else {
+                    self.start_load(LoadKind::Buffer);
+                }
+            }
+            if self.load.is_none()
+                && self.list_busy.is_none()
+                && self.receipts_retry_due.is_some_and(|t| self.last_now >= t)
+            {
+                self.receipts_retry_due = None;
+                if self.list_retry_replace || self.list.is_empty() || self.list.epoch != self.epoch {
+                    self.start_load(LoadKind::Replace);
+                } else if self.holds_every_row() && self.missing().is_some() {
+                    self.want_more = true;
                 } else {
                     self.start_load(LoadKind::Buffer);
                 }
@@ -7199,8 +7658,16 @@ impl Mail {
             let replace_ready = matches!(self.load, Some(Load { kind: LoadKind::Replace, round }) if self.list_busy != Some(round));
             if self.list_busy.is_none() || replace_ready {
                 if let Some(load) = self.load {
+                    let in_records_route = receipts_view::is_records_scope(&self.route.scope) && self.finder.is_none();
                     let (after, at, limit) = match &self.incoming {
-                        Some(inc) => (inc.next.clone().or_else(|| Some(inc.cursor_at(inc.end()))), Some(inc.revision), PAGE),
+                        Some(inc) => {
+                            let lim = if in_records_route {
+                                inc.total().saturating_sub(inc.end()).clamp(1, RECORDS_PAGE)
+                            } else {
+                                PAGE
+                            };
+                            (inc.next.clone().or_else(|| Some(inc.cursor_at(inc.end()))), Some(inc.revision), lim)
+                        }
                         // A refresh reads from the view's read-ahead down, at the revision the
                         // engine said (a wrong one is Stale, and it reads from the top).
                         // After a move: from the first row in view, found by its date in this server's list.
@@ -7212,6 +7679,7 @@ impl Mail {
                             let start_idx = self.list.engine_index(self.refresh_start());
                             (Some(format!("offset:{start_idx}")), None, PAGE)
                         }
+                        None if in_records_route => (None, None, RECORDS_PAGE),
                         None => (None, None, if load.kind == LoadKind::Buffer { self.refresh_target(None).clamp(FIRST_PAGE, PAGE) } else { FIRST_PAGE }),
                     };
                     self.list_busy = Some(load.round);
@@ -7563,8 +8031,8 @@ impl Mail {
                 }
             }
             Req::Changes { round, .. } => {
-                if self.list_busy == Some(round) {
-                    self.list_busy = None;
+                if self.changes_busy.is_some_and(|(r, _)| r == round) {
+                    self.changes_busy = None;
                 }
                 self.schedule_reload();
             }
@@ -7836,6 +8304,7 @@ impl Mail {
         if self.reload_due.is_some() {
             self.reload_due = Some(self.last_now);
         }
+        self.stale_retry_due = None;
     }
 
     /// The engine lost notices, or what dates read changed (a new day, zone, region or hour
@@ -8237,9 +8706,25 @@ impl Mail {
                         };
                         // Redrawn when the places changed, or when the empty list's words do (still
                         // syncing, or Inbox zero): that follows the first download, not the page alone.
+                        let was_offline = self.dir.network == inbox_api::NetworkPath::Offline;
                         let waited = (self.first_pending().map(str::to_owned), self.first_settle.is_some());
                         let changed = self.dir.replace(page);
                         self.follow_first();
+                        if was_offline
+                            && self.dir.network != inbox_api::NetworkPath::Offline
+                            && (self.receipts_load_failed || self.receipts_retry_due.is_some())
+                        {
+                            let need_replace = self.list_retry_replace || self.list.is_empty() || self.list.epoch != self.epoch;
+                            self.clear_receipts_load_error();
+                            self.clear_stale_backoff();
+                            if need_replace {
+                                self.start_load(LoadKind::Replace);
+                            } else if self.holds_every_row() && self.missing().is_some() {
+                                self.want_more = true;
+                            } else {
+                                self.start_load(LoadKind::Buffer);
+                            }
+                        }
                         if changed || waited != (self.first_pending().map(str::to_owned), self.first_settle.is_some()) {
                             self.revs.dir += 1;
                         }
@@ -8342,10 +8827,28 @@ impl Mail {
                 }
             }
             Req::Changes { round, .. } => {
-                if self.list_busy == Some(round) {
-                    self.list_busy = None;
+                if self.changes_busy.is_some_and(|(r, _)| r == round) {
+                    self.changes_busy = None;
                 }
                 if round != self.round || self.load.is_some() {
+                    return fx;
+                }
+                if receipts_view::is_records_scope(self.band_scope()) && self.finder.is_none() {
+                    if let Ok(Answer::Changes(Some(feed))) = &result
+                        && self.patchable_records(feed)
+                    {
+                        let n = self.patch_records_rows(feed);
+                        self.list.revision = feed.revision.max(self.list.revision);
+                        self.patched += 1;
+                        if std::env::var_os("INBOX_METRICS").is_some() {
+                            eprintln!("inbox: {n} receipt rows patched via Changes, no reload ({} so far)", self.patched);
+                        }
+                        if self.list.revision < self.latest {
+                            self.schedule_reload();
+                        }
+                    } else {
+                        self.start_load(LoadKind::Buffer);
+                    }
                     return fx;
                 }
                 match result {
@@ -8415,10 +8918,11 @@ impl Mail {
                 }
                 match result {
                     Ok(Answer::View(page)) => {
+                        self.clear_receipts_load_error();
                         self.accept_page(query, page, &mut fx);
                         self.reveal_found(&mut fx);
                         self.pick_page();
-                        if (self.pick_all || self.hold_all) && self.missing().is_some() {
+                        if (self.pick_all || self.holds_every_row()) && self.missing().is_some() {
                             self.want_more = true;
                         }
                         self.bulk_if_held(now, &mut fx);
@@ -8427,25 +8931,21 @@ impl Mail {
                         if query.after.as_deref().is_some_and(|a| a.starts_with("offset:")) {
                             self.buffer_from_top = true;
                         }
-                        self.start_load(LoadKind::Buffer);
+                        self.schedule_stale_reload();
                     }
                     Err(Fault::Full) => {
                         if self.load.is_none() {
                             self.want_more = true;
                         }
                     }
+                    Err(fault) => {
+                        self.fail_view_load(&fault);
+                    }
                     _ => {
-                        // The place chosen can't be read: what was held for it goes.
                         self.place_arrived();
                         self.leaving_drafts = false;
                         self.leaving_scheduled = false;
                         self.load = None;
-                        // Only a read ends an empty inbox's wait: without another it would say
-                        // it's syncing for good.
-                        if self.first_coming.is_some() && self.list.total() == 0 && self.inbox_here() {
-                            let at = self.last_now + FIRST_AGAIN;
-                            self.reload_due = Some(self.reload_due.map_or(at, |t| t.max(at)));
-                        }
                     }
                 }
             }
@@ -9865,6 +10365,7 @@ impl Mail {
         // Read again from the start, it's still the one they asked for.
         self.asked = std::mem::take(&mut self.reload_asked) || (self.asked && self.load.is_some());
         self.round += 1;
+        self.changes_busy = None;
         self.incoming = None;
         self.want_more = false;
         // A new place has nothing to do with where a move left the person.
@@ -9878,6 +10379,9 @@ impl Mail {
 
     /// How many rows a refresh reloads before it replaces the list on screen.
     fn refresh_target(&self, total: Option<usize>) -> usize {
+        if receipts_view::is_records_scope(self.band_scope()) && self.finder.is_none() {
+            return total.unwrap_or_else(|| self.list.total().max(FIRST_PAGE));
+        }
         // What's in view and its read-ahead; when scrolled, keep within one PAGE of refresh_start()
         // so refreshes complete in a single round-trip even under continuous background writes.
         let want = if self.refresh_start() > 0 {
@@ -9892,7 +10396,11 @@ impl Mail {
     /// Where a refresh starts: just above the viewport when scrolled so one PAGE covers the
     /// viewport plus read-ahead below.
     fn refresh_start(&self) -> usize {
-        if self.buffer_from_top { 0 } else { self.visible.start.saturating_sub(16).min(self.list.total()) }
+        if self.buffer_from_top || (receipts_view::is_records_scope(self.band_scope()) && self.finder.is_none()) {
+            0
+        } else {
+            self.visible.start.saturating_sub(16).min(self.list.total())
+        }
     }
 
     /// When the list is next read again for a change (reloads during a sync come at most every
@@ -9901,9 +10409,20 @@ impl Mail {
         // Gathering a first download's rows: not before that's over (the sync's end wakes it
         // sooner).
         let wait = self.first_wait.filter(|_| self.first_gather());
-        let reload = self.reload_due.map(|t| wait.map_or(t, |w| t.max(w)));
+        let reload = self
+            .reload_due
+            .filter(|_| self.stale_retry_due.is_none() && self.receipts_retry_due.is_none())
+            .map(|t| wait.map_or(t, |w| t.max(w)));
         let shown = self.waits.as_ref().map(|_| self.hand().unwrap_or(self.last_now));
-        reload.into_iter().chain(shown).chain(self.rises_now().then_some(self.last_now)).reduce(f64::min)
+        let changes_timeout = self.changes_busy.map(|(_, at)| at + CHANGES_TIMEOUT);
+        reload
+            .into_iter()
+            .chain(self.stale_retry_due)
+            .chain(self.receipts_retry_due)
+            .chain(changes_timeout)
+            .chain(shown)
+            .chain(self.rises_now().then_some(self.last_now))
+            .reduce(f64::min)
     }
 
     /// The app's window went to the back, or came to the front.
@@ -9930,6 +10449,9 @@ impl Mail {
     /// The list read again, whole: on screen now, or once the pointer isn't on a row that would
     /// move.
     fn bring(&mut self, list: List, fx: &mut Effects) {
+        if !self.holds_every_row() || (list.lo() == 0 && list.end() == list.total()) {
+            self.clear_stale_backoff();
+        }
         if self.asked || self.hand().is_none() {
             return self.land(list, true, fx);
         }
@@ -10101,6 +10623,7 @@ impl Mail {
             if let Some(inc) = &mut self.incoming {
                 mark_sent_files(&mut inc.held, &self.sent_files);
             }
+            self.list.version = self.list.version.wrapping_add(1);
             self.revs.list += 1;
         }
     }
@@ -10143,16 +10666,19 @@ impl Mail {
         match self.load {
             Some(Load { kind: LoadKind::Replace, .. }) if first => {
                 self.clock = page.clock;
-                let list = List::from_page(page);
+                let mut list = List::from_page(page);
+                list.epoch = self.epoch;
                 self.land(list, false, fx);
             }
             Some(Load { kind: LoadKind::Buffer, .. }) => {
                 if first {
                     self.clock = page.clock;
-                    self.incoming = Some(List::from_page_at(page, at));
+                    let mut inc = List::from_page_at(page, at);
+                    inc.epoch = self.epoch;
+                    self.incoming = Some(inc);
                 } else if let Some(inc) = &mut self.incoming {
                     if page.revision != inc.revision || page.rows_total != inc.total() {
-                        self.start_load(LoadKind::Buffer);
+                        self.schedule_stale_reload();
                         return;
                     }
                     let start = inc.end();
@@ -10172,7 +10698,7 @@ impl Mail {
                 // person's archives (4B1: comparing with those restarted the load for ever, and
                 // the queued archives waited on it).
                 if page.revision != self.list.revision || page.rows_total != self.list.engine_rows {
-                    self.start_load(LoadKind::Buffer);
+                    self.schedule_stale_reload();
                     return;
                 }
                 let start = self.list.local_index(at);
@@ -10185,18 +10711,28 @@ impl Mail {
                 // So does a read an Open made in the engine, from a page read before it.
                 mark_open_reads(&mut self.list, page.revision, &self.open_reads, &self.local);
                 // Buffer appended pages fetched well ahead of the viewport so Rune doesn't rebuild
-                // every virtual row key on each 100-row page; flush before overscan reaches them.
+                // every virtual row key on each page. While Receipts & Records loads background
+                // pages, publish only when the last page lands or the viewport nears the published
+                // end so thousands of receipts rebuild the view only a handful of times.
+                let in_records = receipts_view::is_records_scope(self.band_scope()) && self.finder.is_none();
+                let near_published = if in_records {
+                    !self.receipts_visible.is_empty() && self.list.published_end() < self.receipts_visible.end + PUBLISH_AHEAD
+                } else {
+                    self.list.published_end() < self.visible.end + PUBLISH_AHEAD
+                };
                 let flush = !buffered
                     || self.pick_all
                     || self.hold_all
-                    || self.list.published_end() < self.visible.end + PUBLISH_AHEAD
+                    || near_published
                     || self.list.end() >= self.list.total()
-                    || self.list.end().saturating_sub(self.list.published_end()) >= PUBLISH_BATCH;
+                    || (!in_records && self.list.end().saturating_sub(self.list.published_end()) >= PUBLISH_BATCH);
                 if flush {
                     self.evict_and_publish();
                 }
                 if self.missing().is_some() {
                     self.want_more = true;
+                } else {
+                    self.clear_stale_backoff();
                 }
             }
         }
@@ -10215,6 +10751,10 @@ impl Mail {
         // Whatever lands while a place is on its way is that place's (a read it started, or the
         // buffer one that took over from it): the old place's reads are dropped when it's chosen.
         self.place_arrived();
+        if !receipts_view::is_records_scope(self.band_scope()) || self.finder.is_some() {
+            self.drop_receipts_cache();
+            self.clear_receipts_load_error();
+        }
         if self.drawer_until.is_some() {
             self.drawer_closes(fx);
         }
@@ -10428,6 +10968,9 @@ impl Mail {
             self.show_notice_for(NoticeKind::Elsewhere, words, subject, next.map_or(UndoRef::None, UndoRef::GoOn), NOTICE_SECS * 2.0, now, fx);
         }
         self.load = None;
+        if !self.holds_every_row() || self.missing().is_none() {
+            self.clear_stale_backoff();
+        }
         if news {
             self.revs.list += 1;
         }
@@ -10435,7 +10978,7 @@ impl Mail {
         if self.list.revision < self.latest {
             self.schedule_reload();
         }
-        if self.missing().is_some() {
+        if self.missing().is_some() && !self.list_retry_blocked() {
             self.want_more = true;
         }
         // What an undo brings back isn't in a list read before the engine had taken it back: the
@@ -11615,14 +12158,23 @@ impl Mail {
         match event {
             Event::Move(delta) => {
                 self.stepped_at = now;
+                if self.list_shown() && self.cursor().is_none() && self.visible_in_sight_unloaded(delta) {
+                    self.want_more = true;
+                    return fx;
+                }
                 let shown = self.cursor_shown();
                 if !self.keys_driving {
                     self.keys_driving = true;
                     self.revs.list += 1;
                     // The cursor wasn't shown (list.rs state_of): the first J or K shows it where
                     // it is in the list, rather than one row past a row never seen filled. One the
-                    // pointer showed is seen: J goes on from the row under it.
-                    if !shown && self.list_shown() && matches!(self.selection, Selection::Cursor(_)) && delta.abs() == 1 && self.gap.is_none() {
+                    // pointer showed is seen: J goes on from the row under it. Only when a live
+                    // cursor actually exists (`cursor().is_some()`); if that row is out of sight
+                    // (e.g. after folding a tall month or restoring scroll), reveal it now.
+                    if !shown && self.list_shown() && self.cursor().is_some() && delta.abs() == 1 && self.gap.is_none() {
+                        if let Some(key) = self.hidden_row() {
+                            fx.push(Effect::Reveal(key));
+                        }
                         return fx;
                     }
                 }
@@ -13614,7 +14166,20 @@ impl Mail {
             Event::Files(act) => fx = self.browse_step(act, now),
             Event::ToggleShortcuts => self.set_overlay(if self.overlay == Overlay::Shortcuts { Overlay::None } else { Overlay::Shortcuts }),
             Event::OpenReceiptsExport => self.set_overlay(Overlay::ReceiptsExport),
-            Event::ReceiptsToggleMonth(month) => self.receipts_show(|r| r.toggle_month(month)),
+            Event::ReceiptsToggleMonth(month) => self.receipts_toggle_month(month),
+            Event::ReceiptsRetryLoad => {
+                let need_replace = self.list_retry_replace || self.list.is_empty() || self.list.epoch != self.epoch;
+                self.clear_receipts_load_error();
+                self.clear_stale_backoff();
+                self.revs.list += 1;
+                if need_replace {
+                    self.start_load(LoadKind::Replace);
+                } else if self.holds_every_row() && self.missing().is_some() {
+                    self.want_more = true;
+                } else {
+                    self.start_load(LoadKind::Buffer);
+                }
+            }
             Event::SendFeedback => fx.push(Effect::SendFeedback),
             Event::ReportIssue => fx.push(Effect::ReportIssue),
             Event::ForwardAttachment => fx.extend(crate::native::forward_attachment::step(self, now)),
@@ -13864,7 +14429,12 @@ impl Mail {
     fn navigate(&mut self) {
         self.epoch += 1;
         self.lines_seen.clear();
-        self.receipts_lit.clear();
+        self.receipts_visible = 0..0;
+        self.clear_receipts_load_error();
+        self.clear_stale_backoff();
+        if !receipts_view::is_records_scope(&self.route.scope) {
+            self.drop_receipts_cache();
+        }
         // Tab held down: the tabs step on and the list is read once the key stops, as one
         // swap rather than one behind each repeat (acceptance O5; Tick starts it).
         if self.last_now < self.tab_hold && self.splits_here() {
@@ -13979,7 +14549,11 @@ impl Mail {
                 self.load = None;
                 self.incoming = None;
                 self.list_busy = None;
+                self.changes_busy = None;
+                self.reload_due = None;
                 self.want_more = false;
+                self.clear_receipts_load_error();
+                self.clear_stale_backoff();
                 self.visible = 0..20;
                 self.buffer_from_top = true;
                 let keep_open = matches!(self.selection, Selection::Reading { .. }) && (!self.plain() || self.leave_on_land.is_some());
@@ -13987,7 +14561,9 @@ impl Mail {
                     self.set_selection(Selection::Empty);
                 }
                 let page = self.signins_list_page();
-                self.land(List::from_page(page), false, fx);
+                let mut list = List::from_page(page);
+                list.epoch = self.epoch;
+                self.land(list, false, fx);
                 self.tell_scope();
                 fx.push(Effect::Focus(FocusTarget::List));
                 return;
@@ -14016,7 +14592,11 @@ impl Mail {
             self.load = None;
             self.incoming = None;
             self.list_busy = None;
+            self.changes_busy = None;
+            self.reload_due = None;
             self.want_more = false;
+            self.clear_receipts_load_error();
+            self.clear_stale_backoff();
             self.visible = 0..20;
             self.buffer_from_top = true;
             let keep_open = matches!(self.selection, Selection::Reading { .. }) && (!self.plain() || self.leave_on_land.is_some());
@@ -14024,7 +14604,8 @@ impl Mail {
                 self.set_selection(Selection::Empty);
             }
             self.clock = cached.clock;
-            let list = List::from_page(cached);
+            let mut list = List::from_page(cached);
+            list.epoch = self.epoch;
             self.land(list, false, fx);
             self.tell_scope();
             if stale {
@@ -14217,7 +14798,12 @@ impl Mail {
         }
         if self.receipts_drawn().is_some() {
             let Item::Thread(key) = &item else { return None };
-            return (!self.receipts_lit.is_empty() && !self.receipts_lit.contains(key)).then(|| item_key(&item));
+            if self.receipts_visible.is_empty() {
+                return None;
+            }
+            let snap = self.receipts_snapshot();
+            let at = snap.row_index_of(key)?;
+            return (!self.receipts_visible.contains(&at)).then(|| item_key(&item));
         }
         if self.visible.is_empty() {
             return None;
@@ -14451,8 +15037,27 @@ impl Mail {
         }
         let at = self.cursor().and_then(|c| items.iter().position(|i| *i == c));
         let next = match at {
-            None if delta > 0 => 0,
-            None => items.len() - 1,
+            None => {
+                if self.visible_in_sight_unloaded(delta) {
+                    self.want_more = true;
+                    return;
+                }
+                if let Some(in_sight) = self.item_in_sight(delta)
+                    && let Some(pos) = items.iter().position(|i| *i == in_sight)
+                {
+                    pos
+                } else if self.finder.is_none()
+                    && (self.visible.start > 0 || self.receipts_visible.start > 0)
+                    && self.missing().is_some()
+                {
+                    self.want_more = true;
+                    return;
+                } else if delta > 0 {
+                    0
+                } else {
+                    items.len() - 1
+                }
+            }
             Some(at) => (at as i64 + i64::from(delta)).clamp(0, items.len() as i64 - 1) as usize,
         };
         let item = items[next].clone();
@@ -14503,6 +15108,80 @@ impl Mail {
     pub fn set_key_repeat(&mut self, _repeat: bool, now: f64) -> Option<f64> {
         self.key_at = now;
         self.reader.held_open.then_some(now + LAND_SECS + 0.02)
+    }
+
+    /// Whether the currently visible range in a scrolled list hasn't loaded yet (`missing()` is
+    /// still fetching it): neither `rest_cursor` nor `J`/`K` without a cursor may jump away.
+    pub(super) fn visible_in_sight_unloaded(&self, delta: i32) -> bool {
+        if self.finder.is_some() {
+            return false;
+        }
+        if self.receipts_drawn().is_some() {
+            if self.receipts_visible.is_empty() {
+                return false;
+            }
+            let snap = self.receipts_snapshot();
+            let lo = self.receipts_visible.start;
+            let hi = self.receipts_visible.end;
+            let need_missing = if delta >= 0 {
+                lo >= snap.rows.len()
+            } else {
+                hi > snap.rows.len() && lo > 0
+            };
+            return need_missing && self.missing().is_some();
+        }
+        if self.visible.is_empty() {
+            return false;
+        }
+        let total = self.list.total();
+        let lo = self.visible.start.min(total);
+        let hi = self.visible.end.min(total);
+        if lo >= hi {
+            return false;
+        }
+        let edge_unloaded = if delta >= 0 {
+            lo < self.list.lo() || lo >= self.list.end()
+        } else {
+            hi <= self.list.lo() || hi > self.list.end()
+        };
+        let none_loaded = !(lo..hi).any(|i| self.list.row(i).and_then(row_item).is_some());
+        (edge_unloaded || none_loaded) && self.missing().is_some()
+    }
+
+    /// First (`delta >= 0`) or last (`delta < 0`) selectable item currently in sight, if any.
+    pub(super) fn item_in_sight(&self, delta: i32) -> Option<Item> {
+        if self.finder.is_some() {
+            return None;
+        }
+        if self.receipts_drawn().is_some() {
+            if self.receipts_visible.is_empty() {
+                return None;
+            }
+            let snap = self.receipts_snapshot();
+            let lo = self.receipts_visible.start.min(snap.rows.len());
+            let hi = self.receipts_visible.end.min(snap.rows.len());
+            let mut pick = |row_i: usize| match snap.rows.get(row_i) {
+                Some(receipts_view::VirtualReceiptRow::Record { summary_index, .. }) => {
+                    snap.summaries.get(*summary_index).map(|s| Item::Thread(s.key.clone()))
+                }
+                _ => None,
+            };
+            return if delta >= 0 {
+                (lo..hi).find_map(&mut pick)
+            } else {
+                (lo..hi).rev().find_map(&mut pick)
+            };
+        }
+        if self.visible.is_empty() {
+            return None;
+        }
+        let lo = self.visible.start;
+        let hi = self.visible.end.min(self.list.total());
+        if delta >= 0 {
+            (lo..hi).find_map(|i| self.list.row(i).and_then(row_item))
+        } else {
+            (lo..hi).rev().find_map(|i| self.list.row(i).and_then(row_item))
+        }
     }
 
 

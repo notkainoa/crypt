@@ -632,14 +632,14 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
 /// `Tax/Legal`), matching Home's `list_tabs` anatomy pixel-for-pixel so there is zero nested card
 /// inside the email tray.
 fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
-    use crate::mail::receipts_view::{ReceiptsView, is_records_scope, summaries_from_mail};
+    use crate::mail::receipts_view::is_records_scope;
     // Keyed to `band_scope()` (the list actually on screen) so switching into or out of
     // Receipts & Records never flashes a phantom single-pill title or fights `turn::band_strip`.
     if !is_records_scope(mail.band_scope()) || mail.finder().is_some() {
         return None;
     }
-    let summaries = summaries_from_mail(mail);
-    let view = ReceiptsView::build(&summaries, &mail.receipts, mail.clock());
+    let snap = mail.receipts_snapshot();
+    let view = &snap.view;
     let active_filter = view.effective_filter;
     let i = theme::ink(k.dark);
     let in_search = mail.finder().is_some_and(|f| f.split.is_none());

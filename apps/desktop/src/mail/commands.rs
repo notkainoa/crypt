@@ -998,6 +998,13 @@ pub fn build_for(s: &Mail, typed: Typed) -> Vec<Command> {
     if s.finder().is_none() && !s.browsing() && s.list().total() > 0 && !s.bundled_here() {
         out.push(cmd(GoTo, w::asking("Go to date"), Event::CommandsWith(DATE_VERB.into()), NO_KEYS));
     }
+    if s.finder().is_none()
+        && !s.browsing()
+        && super::receipts_view::is_records_scope(s.band_scope())
+        && !s.list().is_empty()
+    {
+        out.push(cmd(GoTo, "Export receipts…", Event::OpenReceiptsExport, NO_KEYS));
+    }
     // The sidebar's Mark All as Read, by the keys too (review 9), for the mailbox in view. Not
     // while the attachment browser covers it: it would mark mail the person can't see.
     if s.finder().is_none() && !s.browsing() && s.directory().unread(&s.route().scope) > 0 {
@@ -1596,6 +1603,7 @@ pub(crate) fn alias(event: &Event) -> &'static str {
         Event::AddAccount => "sign in log in login connect gmail google outlook microsoft icloud imap",
         Event::TogglePin(_) => "tab",
         Event::ToggleShortcuts => "keys hotkeys help cheat sheet",
+        Event::OpenReceiptsExport => "export csv spend summary download receipts records",
         Event::SendFeedback => "github public bug report problem feedback help idea suggestion",
         Event::ReportIssue => "github public bug problem help crash broken issue",
         Event::Clean(super::clean::Act::Open) => "cleanup tidy senders newsletters unsubscribe",
