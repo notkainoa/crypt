@@ -437,11 +437,13 @@ pub(crate) fn kind(mime: &str, name: &str) -> (String, &'static Icon) {
 /// its file (fetched first, with progress and a way to stop), has Save…, says why a file can't
 /// be had, shows a fetched image's picture, and drags a fetched file out to other apps. A long
 /// list shows its first few and a row for the rest.
-fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
+///
+/// A message read as its text (`as_text`) also lists the drawings that belong in it: only its own page shows those.
+fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, as_text: bool) -> Option<El> {
     // An invitation shown above as its facts isn't listed again as a file: the facts open it.
     let invited = mail.invitation(m).is_some();
     // A signature part isn't a file a person wants (the details say "Signed").
-    let mut files: Vec<_> = m.header.attachments.iter().filter(|a| !a.inline && !(invited && is_calendar(&a.mime, &a.name)) && files::signature_part(&a.name, &a.mime).is_none()).collect();
+    let mut files: Vec<_> = m.header.attachments.iter().filter(|a| listed(a, as_text) && !(invited && is_calendar(&a.mime, &a.name)) && files::signature_part(&a.name, &a.mime).is_none()).collect();
     // In the order they were attached: part "10" after part "9" ("f10" after "f9").
     files.sort_by_cached_key(|a| files::part_order(&a.id));
     if files.is_empty() {
@@ -800,9 +802,15 @@ pub fn file_rect(part: &str) -> Option<[f32; 4]> {
 }
 const PROGRESS_W: f32 = 160.0;
 
+/// Whether a part is listed as a file: one that the message shows in place isn't, unless it's a drawing and
+/// the message is read as its text, where it would be missing without a word.
+pub(super) fn listed(a: &inbox_api::mail::FileInfo, as_text: bool) -> bool {
+    !a.inline || as_text && files::drawing(&a.mime)
+}
+
 /// Whether a message has a file row to show (inline pictures and signature parts have none).
 fn listed_files(h: &inbox_api::Header) -> bool {
-    h.attachments.iter().any(|a| !a.inline && files::signature_part(&a.name, &a.mime).is_none())
+    h.attachments.iter().any(|a| listed(a, true) && files::signature_part(&a.name, &a.mime).is_none())
 }
 
 fn is_calendar(mime: &str, name: &str) -> bool {
@@ -3493,7 +3501,7 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
         }
     }
     FIND.with_borrow_mut(|f| *f = None);
-    body = body.children(attachments::<S>(k, mail, m));
+    body = body.children(attachments::<S>(k, mail, m, !in_html));
     // Where it was drawn, so earlier messages arriving above don't move it (`message_top`).
     let mut c = col()
         .key(format!("m-{}", h.id))
@@ -5186,6 +5194,34 @@ mod tests {
         assert_eq!(row_kind("message/rfc822", "note.eml", None).0, "Forwarded message");
         // A sender's own type names no program: what's pressed goes by the name and the bytes.
         assert_eq!(row_kind("application/x-executable", "report.pdf", None).0, "PDF");
+    }
+
+    #[test]
+    fn a_drawing_that_the_text_cant_show_is_listed_as_a_file() {
+        let part = |mime: &str, inline: bool| inbox_api::mail::FileInfo {
+            id: "2".into(),
+            name: "plan".into(),
+            size: 40_000,
+            mime: mime.into(),
+            downloadable: true,
+            inline,
+            cached: false,
+            detected: None,
+            size_estimated: false,
+            too_large: false,
+            calendar: None,
+            message: None,
+            original_name: None,
+        };
+        let (drawing, photo) = (part("image/svg+xml", true), part("image/png", true));
+        assert!(listed(&drawing, true) && !listed(&drawing, false), "its own page shows it in place");
+        assert!(!listed(&photo, true) && !listed(&photo, false));
+        assert!(listed(&part("image/svg+xml", false), false) && listed(&part("application/pdf", false), true));
+        // Among the photos it would be an empty tile.
+        let mut message = sample_message("m", "Ana", "ana@example.com");
+        message.header.attachments = vec![drawing, photo];
+        let shown: Vec<&str> = turns::photos(&message).iter().map(|a| a.mime.as_str()).collect();
+        assert_eq!(shown, ["image/png"]);
     }
 
     #[test]

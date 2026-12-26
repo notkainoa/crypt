@@ -111,11 +111,8 @@ pub struct Files {
     serial: u64,
     /// Messages showing every one of a long list of files.
     all: HashSet<String>,
-    images: Option<rune::ImageCache>,
     /// Fetched images, and inline `cid:` ones for the prose reader, at the size they're drawn.
     pictures: RefCell<Pictures>,
-    /// Inline `cid:` drawings (SVG), which Rune makes at the size it's told.
-    drawings: RefCell<HashMap<String, rune::Image>>,
 }
 
 /// A message with more files than this shows the first `FEW` and a row for the rest.
@@ -127,7 +124,6 @@ pub(super) const THUMB_MAX: u64 = 24 * 1024 * 1024;
 impl Files {
     /// Where pictures decode, `waker` waking the window as each lands.
     pub fn set_images(&mut self, waker: rune::Waker) {
-        self.images = Some(rune::ImageCache::new(waker.clone()));
         self.pictures.get_mut().set_images(rune::ImageCache::new(waker.clone()), waker);
     }
     /// Whether any part of message `message` is being fetched for the person.
@@ -265,7 +261,7 @@ impl Files {
     /// Moves when a picture finishes decoding, so a view that keeps its rows (the attachment
     /// browser's, the reader's page) knows to draw them again.
     pub fn pictures_ready(&self) -> usize {
-        self.pictures.borrow_mut().revision() + self.drawings.borrow().values().filter(|i| i.is_ready()).count()
+        self.pictures.borrow_mut().revision()
     }
     /// Whether a picture finished decoding since this was last asked: it needs a frame.
     pub fn picture_landed(&self) -> bool {
@@ -289,29 +285,17 @@ impl Files {
         }
         self.pictures.borrow_mut().ask(Name::File(path.to_owned()), None, room)
     }
-    /// An inline `cid:` image decoded from in-memory bytes, as `photo` gives a file's.
+    /// An inline `cid:` image decoded from in-memory bytes, as `photo` gives a file's. Not a drawing (SVG):
+    /// those are only drawn by the message's own page, within its limits.
     pub fn inline_image(&self, key: &str, mime: &str, bytes: &[u8], room: [f32; 2]) -> Option<(rune::Pixels, [f32; 2])> {
         if bytes.is_empty() || bytes.len() as u64 > THUMB_MAX {
             return None;
         }
         let m = mime.to_ascii_lowercase();
-        if !m.starts_with("image/svg") {
-            if !matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp") {
-                return None;
-            }
-            return self.pictures.borrow_mut().ask(Name::Inline(key.to_owned()), Some(bytes), room);
-        }
-        let images = self.images.as_ref()?;
-        let mut drawings = self.drawings.borrow_mut();
-        if drawings.len() >= DRAWINGS_KEPT && !drawings.contains_key(key) {
-            drawings.clear();
-        }
-        let img = drawings.entry(key.to_owned()).or_insert_with(|| images.svg(bytes.to_vec(), 240.0, 2.0));
-        if !img.is_ready() {
+        if !matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp") || !super::pictures::is_photo(bytes) {
             return None;
         }
-        let [w, h] = img.size()?;
-        (w > 0 && h > 0).then(|| (img.pixels().clone(), [w as f32, h as f32]))
+        self.pictures.borrow_mut().ask(Name::Inline(key.to_owned()), Some(bytes), room)
     }
 }
 
@@ -496,8 +480,12 @@ pub fn signature_part(name: &str, mime: &str) -> Option<&'static str> {
     }
 }
 
-/// A drawing sent as a picture is made this large (points, at 2x): Rune reads it, and only
-/// drawings go by a size.
+/// A drawing (SVG), which the app itself doesn't show outside a message's own page (`Files::inline_image`).
+pub fn drawing(mime: &str) -> bool {
+    mime.get(..9).is_some_and(|t| t.eq_ignore_ascii_case("image/svg"))
+}
+
+/// The size a browser is asked for a file's picture at (points, at 2x).
 pub const PHOTO_PT: f32 = 680.0;
 /// Photos from people are fetched by themselves (the variations) up to this size each.
 pub const PHOTO_MAX: u64 = 16 * 1024 * 1024;
@@ -532,8 +520,6 @@ fn shortcut_inner(name: &str, mime: &str) -> bool {
         ["application/x-url", "text/x-url", "application/internet-shortcut", "application/x-mswinurl", "wwwserver/redirection"].iter().any(|w| t.starts_with(w))
     }
 }
-/// Inline drawings kept at once; past it they're made again as shown.
-const DRAWINGS_KEPT: usize = 48;
 
 /// Forwarded messages and invitations up to this size are fetched as their message shows, so
 /// the engine can say what they are (`FileInfo.calendar`, `FileInfo.message`).

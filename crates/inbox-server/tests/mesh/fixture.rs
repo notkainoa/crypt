@@ -573,6 +573,7 @@ impl Spec {
             mesh: core,
             streams: Arc::default(),
             site: web::Site::find(),
+            pictures: inbox_store::image_cache::ImageDiskCache::open(&self.dir),
             images: None,
             port,
             version: "lab".into(),

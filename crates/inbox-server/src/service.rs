@@ -172,6 +172,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
         streams: Arc::default(),
         site: web::Site::find(),
         images: image::client().ok(),
+        pictures: inbox_store::image_cache::ImageDiskCache::open(&profile),
         port,
         version,
         stop,

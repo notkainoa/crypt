@@ -1137,6 +1137,7 @@ mod tests {
             mesh,
             streams: Arc::default(),
             site: crate::web::Site::find(),
+            pictures: inbox_store::image_cache::ImageDiskCache::open(profile),
             images: None,
             port: 1,
             version: "lab".to_owned(),

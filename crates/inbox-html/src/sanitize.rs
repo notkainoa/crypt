@@ -12,6 +12,21 @@ use markup5ever::{QualName, local_name, ns};
 /// level, and mail 5,000 deep overflowed the worker's stack (which aborts the app).
 pub(crate) const MAX_DEPTH: usize = 400;
 
+/// The most inline drawings kept in one message.
+const MAX_INLINE_DRAWINGS: usize = 40;
+/// The most elements in one inline drawing.
+const MAX_INLINE_ELEMENTS: usize = 400;
+/// The most bytes of attributes and text together in one inline drawing.
+const MAX_INLINE_BYTES: usize = 32 * 1024;
+/// The most letters in one inline drawing.
+const MAX_INLINE_LETTERS: usize = 500;
+/// The most elements across all inline drawings in one message.
+const MAX_INLINE_TOTAL_ELEMENTS: usize = 4_000;
+/// The most bytes of attributes and text together across all inline drawings in one message.
+const MAX_INLINE_TOTAL_BYTES: usize = 256 * 1024;
+/// The most letters across all inline drawings in one message.
+const MAX_INLINE_TOTAL_LETTERS: usize = 2_000;
+
 /// Removed with everything in them: what runs, embeds, navigates, submits or plays.
 const DROP: &[&str] = &[
     "script", "noscript", "template", "iframe", "frame", "frameset", "object", "embed", "applet", "param", "portal", "video", "audio", "source", "track", "canvas",
@@ -298,9 +313,9 @@ pub(crate) fn clean_css(css: &str) -> String {
                 let inner = css[i + 4..i + 4 + close].trim().trim_matches(['"', '\'']).trim();
                 let inner_lower = inner.to_ascii_lowercase();
                 // A picture from the web only as a background; anything else (a cursor, a mask, a
-                // font, a list's bullet, generated content) only when it's written in or attached.
+                // list's bullet, generated content) only when it's written in or attached. No fonts.
                 let background = property.background_at(&lower, i);
-                let local = inner_lower.starts_with("data:image/") || inner_lower.starts_with("cid:") || inner_lower.starts_with("data:font/") || inner_lower.starts_with("data:application/font");
+                let local = inner_lower.starts_with("data:image/") || inner_lower.starts_with("cid:");
                 if local || (background && safe_picture(inner)) {
                     out.push_str(&css[i..i + 4 + close + 1]);
                 } else {
@@ -490,7 +505,151 @@ pub(crate) fn clean(doc: &mut HtmlDocument, media: Media) -> Cleaned {
         }
     }
     drop(m);
+    cleaned.elements += limit_inline_drawings(doc);
     cleaned
+}
+
+/// An inline drawing's description when it isn't kept: `aria-label`, else its own `<title>`, else none. Not more
+/// of it than a line or two.
+fn drawing_description(base: &BaseDocument, id: NodeId) -> Option<String> {
+    let short = |s: &str| if s.chars().count() > 200 { s.chars().take(199).chain(['…']).collect() } else { s.to_owned() };
+    let node = base.get_node(id)?;
+    let bidi = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if let Some(label) = node
+        .element_data()
+        .and_then(|el| el.attr(markup5ever::LocalName::from("aria-label")))
+        .map(|s| s.replace(bidi, ""))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(short(&label));
+    }
+    for &child in &node.children {
+        if base
+            .get_node(child)
+            .and_then(|n| n.element_data())
+            .is_some_and(|el| el.name.local == local_name!("title"))
+        {
+            let title = text_of(base, child).trim().to_owned();
+            if !title.is_empty() {
+                return Some(short(&title));
+            }
+        }
+    }
+    None
+}
+
+/// Counts one inline drawing's elements, attribute and text bytes, and letters, ending early past
+/// its limits. Nested drawings count with the outer one.
+fn measure_inline_drawing(
+    base: &BaseDocument,
+    svg_id: NodeId,
+    max_elements: usize,
+    max_bytes: usize,
+    max_letters: usize,
+) -> Option<(usize, usize, usize)> {
+    let (mut elements, mut bytes, mut letters) = (0usize, 0usize, 0usize);
+    let mut was_letter = false;
+    let mut stack = vec![(svg_id, false)];
+    while let Some((id, in_text)) = stack.pop() {
+        let Some(node) = base.get_node(id) else { continue };
+        if let Some(el) = node.element_data() {
+            elements += 1;
+            if elements > max_elements {
+                return None;
+            }
+            for a in el.attrs() {
+                bytes = bytes.saturating_add(a.name.local.len()).saturating_add(a.value.len());
+                if bytes > max_bytes {
+                    return None;
+                }
+            }
+            if el.name.local == local_name!("text") {
+                was_letter = false;
+            }
+            let child_in_text = in_text || matches!(el.name.local, local_name!("text") | local_name!("tspan"));
+            for &c in node.children.iter().rev() {
+                stack.push((c, child_in_text));
+            }
+        } else if let Some(t) = node.text_data() {
+            bytes = bytes.saturating_add(t.content.len());
+            if bytes > max_bytes {
+                return None;
+            }
+            if in_text {
+                for c in t.content.chars() {
+                    if matches!(c, ' ' | '\t' | '\n' | '\r') {
+                        if was_letter {
+                            was_letter = false;
+                            continue;
+                        }
+                    } else {
+                        was_letter = true;
+                    }
+                    letters += 1;
+                    if letters > max_letters {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some((elements, bytes, letters))
+}
+
+/// Keeps inline drawings within per-drawing and whole-message limits in document order. Any past a
+/// limit is removed, leaving its description as text if it has one.
+fn limit_inline_drawings(doc: &mut HtmlDocument) -> usize {
+    let mut over: Vec<(NodeId, Option<String>)> = Vec::new();
+    {
+        let base: &BaseDocument = doc;
+        let Some(root) = base.try_root_element() else { return 0 };
+        let (mut drawings, mut elements, mut bytes, mut letters) = (0usize, 0usize, 0usize, 0usize);
+        let mut stack = vec![root.id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = base.get_node(id) else { continue };
+            if node.element_data().is_some_and(|el| el.name.local == local_name!("svg")) {
+                let measured = (drawings < MAX_INLINE_DRAWINGS).then(|| {
+                    measure_inline_drawing(
+                        base,
+                        id,
+                        MAX_INLINE_ELEMENTS.min(MAX_INLINE_TOTAL_ELEMENTS - elements),
+                        MAX_INLINE_BYTES.min(MAX_INLINE_TOTAL_BYTES - bytes),
+                        MAX_INLINE_LETTERS.min(MAX_INLINE_TOTAL_LETTERS - letters),
+                    )
+                }).flatten();
+                if let Some((e, b, l)) = measured {
+                    drawings += 1;
+                    elements += e;
+                    bytes += b;
+                    letters += l;
+                } else {
+                    over.push((id, drawing_description(base, id)));
+                }
+                continue;
+            }
+            for &c in node.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+    if over.is_empty() {
+        return 0;
+    }
+    let mut removed = 0;
+    let mut m = doc.mutate();
+    for (id, desc) in over {
+        if m.doc.get_node(id).is_some() && m.node_has_parent(id) {
+            if let Some(text) = desc {
+                let t = m.create_text_node(&text);
+                m.insert_nodes_before(id, &[t]);
+            }
+            drop_children_bottom_up(&mut m, id, false);
+            m.remove_and_drop_node(id);
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Drop deep descendants of `root` in bottom-up chunks of at most 64 levels so Blitz's recursive

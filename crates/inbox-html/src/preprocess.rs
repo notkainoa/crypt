@@ -2204,9 +2204,9 @@ fn export_message_with_limit(raw_html: &[u8], inline_parts: &[InlinePart], optio
     }
 
     let csp_meta = if remote {
-        "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'\">\n"
+        "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">\n"
     } else {
-        "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'\">\n"
+        "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">\n"
     };
     let header = options.header.as_ref().map(|h| export_header(h, !remote && has_remote_pictures(s))).unwrap_or_default();
     // The reader's own type where the mail sets none (a browser's default is Times); the mail's
@@ -2484,5 +2484,14 @@ mod tests {
         let capped = export_message_with_limit(html, &inline, &ExportOptions::default(), 64);
         assert_eq!(capped.matches("data:image/png;base64,").count(), 1);
         assert!(capped.contains("Some pictures were left out"));
+    }
+
+    #[test]
+    fn exported_policy_names_no_fonts() {
+        for remote_images in [false, true] {
+            let page = export_message(b"<p>Hello</p>", &[], &ExportOptions { remote_images, ..ExportOptions::default() });
+            assert!(page.contains("Content-Security-Policy"), "{page}");
+            assert!(!page.contains("font-src"), "{page}");
+        }
     }
 }

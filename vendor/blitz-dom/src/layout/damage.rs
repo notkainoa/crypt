@@ -605,7 +605,7 @@ impl BaseDocument {
                         Some(ImageResourceData {
                             url: new_url.clone(),
                             status: Status::Ok,
-                            image: cached_image.clone(),
+                            image: cached_image.for_layer(),
                         })
                     } else if let Some(waiting_list) = self.pending_images.get_mut(url_str) {
                         // Image is already being fetched, queue this node

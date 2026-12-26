@@ -914,6 +914,17 @@ pub enum ImageData {
     None,
 }
 
+impl ImageData {
+    /// What a background or mask layer may paint: drawings aren't painted as layers.
+    pub(crate) fn for_layer(&self) -> Self {
+        match self {
+            #[cfg(feature = "svg")]
+            Self::Svg(_) => Self::None,
+            other => other.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Ok,

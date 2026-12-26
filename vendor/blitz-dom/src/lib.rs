@@ -78,6 +78,11 @@ pub use stylo_taffy::CopyStyleGetters;
 pub use stylo_to_kurbo::resolve_2d_transform;
 
 pub mod net;
+#[cfg(feature = "svg")]
+pub mod drawing_fonts;
+#[cfg(feature = "svg")]
+pub mod drawings;
+pub mod pictures;
 pub mod util;
 
 #[cfg(feature = "accessibility")]

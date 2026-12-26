@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 /// Text shown, at most (the rest is a press of Return away).
 pub const TEXT_MAX: u64 = 64 * 1024;
+/// A picture's file, at most: larger ones show as their name and size.
+const PICTURE_MAX: u64 = 64 * 1024 * 1024;
 /// The longest side a picture is decoded at, in points (at 2x).
 pub const PICTURE_PT: f32 = 1400.0;
 
@@ -121,6 +123,10 @@ fn load(file: &File) -> Shows {
         return Shows::Other;
     }
     let picture = matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp") || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
+    // By its first bytes too.
+    if picture && !read_start(&file.path).is_some_and(|bytes| crate::mail::pictures::rune_may_read(&bytes)) {
+        return Shows::Other;
+    }
     if picture && let Some(img) = IMAGES.with_borrow(|c| c.as_ref().map(|c| c.file(&file.path, PICTURE_PT, 2.0))) {
         return Shows::Picture(img);
     }
@@ -129,6 +135,19 @@ fn load(file: &File) -> Shows {
         return Shows::Text { text, cut };
     }
     Shows::Other
+}
+
+/// The start of a picture, with all that comes before its pixels; None when the file is larger than is shown.
+/// (Read as the window draws, so no more of it.)
+fn read_start(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > PICTURE_MAX {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// The start of a text file, as UTF-8 (a stray byte becomes U+FFFD), cut at a character.

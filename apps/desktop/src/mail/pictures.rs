@@ -278,6 +278,27 @@ fn drawn(natural: [u32; 2], room: [u32; 2]) -> [u32; 2] {
     natural.map(|n| ((n as f32 * by).ceil() + ROUNDING).min(n as f32) as u32)
 }
 
+/// Whether these bytes are a photo, going by how they start and not by what the sender called them: PNG, JPEG,
+/// GIF, WebP or BMP. Nothing else of a sender's goes to Rune.
+pub fn is_photo(bytes: &[u8]) -> bool {
+    // (A WebP says its size more than once: always the same one.)
+    let riff = |b: &[u8]| b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") && inbox_html::image_size(b).is_some();
+    [&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM"].iter().any(|start| bytes.starts_with(start)) || riff(bytes)
+}
+
+/// Whether Rune may read this whole file by itself: a photo, whose colour profile stays within our limits.
+pub fn rune_may_read(bytes: &[u8]) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let profile = {
+        let mut limits = shrink::limits();
+        limits.max_alloc = Some(16 * 1024 * 1024);
+        shrink::profile_fits(bytes, limits)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let profile = true;
+    is_photo(bytes) && profile
+}
+
 /// In a browser its own codecs decode, and Rune keeps what they give.
 #[cfg(target_arch = "wasm32")]
 mod desk {
@@ -483,7 +504,7 @@ mod desk {
                     let Ok(kept) = image.wait() else { return Shown::nothing() };
                     Shown { image: Some(image), natural, kept, cost: levels(kept), soft }
                 }
-                // An animation, or a kind left to Rune: decoded by it, and kept whole as ever.
+                // An animation: decoded by Rune, and kept whole as ever.
                 Shrunk::Whole => {
                     let bytes: Arc<[u8]> = bytes.into();
                     let image = self.images.load(bytes.clone());
@@ -522,19 +543,18 @@ mod shrink {
     pub enum Shrunk {
         /// Straight-alpha RGBA at `size`, of a picture of `natural` size.
         Small { natural: [u32; 2], size: [u32; 2], rgba: Vec<u8> },
-        /// Not for here: an animation, or a format only Rune reads.
+        /// Not for here: an animation, for Rune to play.
         Whole,
         Broken,
     }
 
     /// `soft`: no larger than `SOFT` a side, and an animation as its first picture.
     pub fn shrink(bytes: &[u8], room: [u32; 2], soft: bool) -> Shrunk {
-        let format = image::guess_format(bytes);
-        // An icon with a PNG in it, whose colour profile is unpacked without a limit, by Rune and here.
-        let known = matches!(format, Ok(ImageFormat::Jpeg | ImageFormat::Bmp | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif));
-        if !known && bytes.windows(4).any(|w| w == b"iCCP") {
+        // (Only photos, by their first bytes.)
+        if !super::is_photo(bytes) {
             return Shrunk::Broken;
         }
+        let format = image::guess_format(bytes);
         let still = soft || match format {
             Ok(ImageFormat::Jpeg | ImageFormat::Bmp) => true,
             Ok(ImageFormat::Png) => !png_moves(bytes, limits()),
@@ -627,8 +647,20 @@ mod shrink {
     /// ours is shown as a still.
     pub fn png_moves(bytes: &[u8], limits: image::Limits) -> bool {
         let Ok(mut png) = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits) else { return false };
-        let cut = bytes.windows(4).any(|w| w == b"iCCP") && !matches!(png.icc_profile(), Ok(Some(_)));
-        !cut && png.is_apng().unwrap_or(false)
+        !cut(bytes, &mut png) && png.is_apng().unwrap_or(false)
+    }
+
+    /// Whether it has a colour profile that is past the limit it was opened with.
+    fn cut(bytes: &[u8], png: &mut image::codecs::png::PngDecoder<Cursor<&[u8]>>) -> bool {
+        bytes.windows(4).any(|w| w == b"iCCP") && !matches!(png.icc_profile(), Ok(Some(_)))
+    }
+
+    /// Whether a picture's colour profile unpacks within the limit (only a PNG's is packed).
+    pub fn profile_fits(bytes: &[u8], limits: image::Limits) -> bool {
+        if !matches!(image::guess_format(bytes), Ok(ImageFormat::Png)) {
+            return true;
+        }
+        image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits).is_ok_and(|mut png| !cut(bytes, &mut png))
     }
 
     /// A still picture as it's meant to be seen.
@@ -1349,7 +1381,7 @@ mod tests {
     fn an_icon_with_a_colour_profile_isnt_left_to_rune() {
         let icon = |png: Vec<u8>| [&b"icns"[..], &(png.len() as u32 + 16).to_be_bytes(), b"icp4", &(png.len() as u32 + 8).to_be_bytes(), &png].concat();
         assert!(matches!(shrink(&icon(png_with(&[(b"iCCP", profile(9))])), [10, 10], false), Shrunk::Broken));
-        assert!(matches!(shrink(&icon(png_with(&[])), [10, 10], false), Shrunk::Whole));
+        assert!(matches!(shrink(&icon(png_with(&[])), [10, 10], false), Shrunk::Broken), "nor one without: only photos are");
     }
 
     #[test]

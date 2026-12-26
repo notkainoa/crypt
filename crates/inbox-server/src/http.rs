@@ -78,6 +78,8 @@ pub struct Served {
     pub site: web::Site,
     /// The reader's public-only fetcher for /api/image; None when no client could be made.
     pub images: Option<reqwest::Client>,
+    /// The reader's own store of pictures, asked before a sender's server is.
+    pub pictures: inbox_store::image_cache::ImageDiskCache,
     pub port: u16,
     pub version: String,
     /// Set when the service should stop (POST /api/service/stop).
@@ -893,10 +895,14 @@ async fn image_get(State(served): State<Arc<Served>>, method: Method, headers: H
     let Some(url) = query.get("url") else {
         return empty(StatusCode::NOT_FOUND);
     };
-    let Some(client) = served.images.as_ref() else {
-        return empty(StatusCode::NOT_FOUND);
+    let (store, wanted) = (served.pictures.clone(), url.clone());
+    let kept = tokio::task::spawn_blocking(move || image::stored(&store, &wanted)).await.ok().flatten();
+    let found = match (kept, served.images.as_ref()) {
+        (Some(kept), _) => kept,
+        (None, Some(client)) => image::fetch(client, url).await,
+        (None, None) => return empty(StatusCode::NOT_FOUND),
     };
-    match image::fetch(client, url).await {
+    match found {
         Ok(fetched) => {
             let image::Fetched { content_type, bytes } = fetched;
             let Ok(kind) = HeaderValue::from_str(&content_type) else {

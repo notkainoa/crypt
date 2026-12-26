@@ -77,7 +77,11 @@ impl Store {
                     .get_ref(2)?
                     .as_blob()
                     .map_err(|_| Error::Invalid("invalid image"))?;
-                if bytes.len() > 8 * 1024 * 1024 || bytes.len() + size > 16 * 1024 * 1024 {
+                if bytes.len() > 8 * 1024 * 1024
+                    || bytes.len() + size > 16 * 1024 * 1024
+                    || !inbox_domain::pictures::is_picture(bytes)
+                    || inbox_domain::pictures::too_large_to_serve(bytes)
+                {
                     continue;
                 }
                 size += bytes.len();
@@ -966,6 +970,72 @@ mod tests {
         // Oversized single message maps to Provider(responseLimit), not Fault::Invalid.
         let big = Fault::from(Error::Invalid("body exceeds message limit"));
         assert!(matches!(big, Fault::Provider(pf) if pf.kind == FailureKind::Limit && pf.reason == "responseLimit"));
+        Ok(())
+    }
+
+    #[test]
+    fn html_bundle_keeps_attached_png_and_skips_text_called_a_picture() -> Result<()> {
+        let p = TempProfile::new("bundle-pictures");
+        let mut store = p.open()?;
+        add_google_account(&store, "g")?;
+        add_gmail_entry(&mut store, "g", "c-pic", "e-pic", 1_000, false, false)?;
+        let html = b"<p><img src=\"cid:logo\"><img src=\"cid:note\"></p>";
+        let png = [b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".as_slice(), &16u32.to_be_bytes(), &16u32.to_be_bytes()].concat();
+        let parts = vec![
+            Part { key: "gpart:0".into(), media_type: "text/html".into(), filename: None, bytes: html.len() as u64, size_estimated: false, downloadable: true, charset: Some("UTF-8".into()), cid: None },
+            Part { key: "gpart:1".into(), media_type: "image/png".into(), filename: Some("logo.png".into()), bytes: png.len() as u64, size_estimated: false, downloadable: true, charset: None, cid: Some("logo".into()) },
+            Part { key: "gpart:2".into(), media_type: "image/png".into(), filename: Some("note.txt".into()), bytes: 11, size_estimated: false, downloadable: true, charset: None, cid: Some("note".into()) },
+        ];
+        store.cache_message_parts(
+            "g",
+            "e-pic",
+            Some(parts),
+            vec![
+                ("gpart:0".into(), html.to_vec(), Some(String::from_utf8_lossy(html).into_owned())),
+                ("gpart:1".into(), png.clone(), None),
+                ("gpart:2".into(), b"plain words".to_vec(), None),
+            ],
+            None,
+            false,
+        )?;
+        let bundle = store.html_bundle("g", "c-pic", "e-pic", true)?.ok_or(Error::Invalid("missing bundle"))?;
+        assert_eq!(bundle.inline_images.len(), 1);
+        assert_eq!(bundle.inline_images[0].content_id, "logo");
+        assert_eq!(bundle.inline_images[0].bytes, png);
+        Ok(())
+    }
+
+    #[test]
+    fn html_bundle_keeps_phone_photo_and_skips_oversized_raster() -> Result<()> {
+        let p = TempProfile::new("bundle-phone-photo");
+        let mut store = p.open()?;
+        add_google_account(&store, "g")?;
+        add_gmail_entry(&mut store, "g", "c-photo", "e-photo", 1_000, false, false)?;
+        let html = b"<p><img src=\"cid:phone\"><img src=\"cid:huge\"></p>";
+        let header = |w: u32, h: u32| [b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".as_slice(), &w.to_be_bytes(), &h.to_be_bytes()].concat();
+        let phone = header(5712, 4284);
+        let huge = header(9000, 9000);
+        let parts = vec![
+            Part { key: "gpart:0".into(), media_type: "text/html".into(), filename: None, bytes: html.len() as u64, size_estimated: false, downloadable: true, charset: Some("UTF-8".into()), cid: None },
+            Part { key: "gpart:1".into(), media_type: "image/png".into(), filename: Some("phone.png".into()), bytes: phone.len() as u64, size_estimated: false, downloadable: true, charset: None, cid: Some("phone".into()) },
+            Part { key: "gpart:2".into(), media_type: "image/png".into(), filename: Some("huge.png".into()), bytes: huge.len() as u64, size_estimated: false, downloadable: true, charset: None, cid: Some("huge".into()) },
+        ];
+        store.cache_message_parts(
+            "g",
+            "e-photo",
+            Some(parts),
+            vec![
+                ("gpart:0".into(), html.to_vec(), Some(String::from_utf8_lossy(html).into_owned())),
+                ("gpart:1".into(), phone.clone(), None),
+                ("gpart:2".into(), huge, None),
+            ],
+            None,
+            false,
+        )?;
+        let bundle = store.html_bundle("g", "c-photo", "e-photo", true)?.ok_or(Error::Invalid("missing bundle"))?;
+        assert_eq!(bundle.inline_images.len(), 1);
+        assert_eq!(bundle.inline_images[0].content_id, "phone");
+        assert_eq!(bundle.inline_images[0].bytes, phone);
         Ok(())
     }
 }
