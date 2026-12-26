@@ -189,16 +189,32 @@ pub(super) fn answer(s: &mut App, id: u64, result: &Result<Answer, Fault>) -> bo
 fn place(files: &[PathBuf], to: &Path, single: bool) -> Result<usize, String> {
     let put = |from: &Path, at: &Path| -> Result<(), String> {
         #[cfg(not(windows))]
-        {
+        let copied = {
             if at.exists() {
                 // The Save panel asked before replacing.
                 std::fs::remove_file(at).map_err(|e| e.to_string())?;
             }
-            std::fs::rename(from, at).or_else(|_| std::fs::copy(from, at).map(|_| ())).map_err(|e| e.to_string())
-        }
+            match std::fs::rename(from, at) {
+                Ok(()) => false,
+                Err(_) => {
+                    std::fs::copy(from, at).map_err(|e| e.to_string())?;
+                    true
+                }
+            }
+        };
         // Windows won't rename over a file another process holds open; `atomic_replace` retries.
         #[cfg(windows)]
-        inbox_platform::atomic_replace(from, at).or_else(|_| std::fs::copy(from, at).map(|_| ())).map_err(|e| e.to_string())
+        let copied = match inbox_platform::atomic_replace(from, at) {
+            Ok(()) => false,
+            Err(_) => {
+                std::fs::copy(from, at).map_err(|e| e.to_string())?;
+                true
+            }
+        };
+        if copied {
+            inbox_platform::mark_downloaded(at);
+        }
+        Ok(())
     };
     match files {
         [] => Err("The message couldn't be downloaded. Try again in a moment.".to_owned()),

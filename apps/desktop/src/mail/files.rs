@@ -752,16 +752,7 @@ pub fn named_copy(cached: &Path, name: &str, detected: Option<&str>) -> Option<P
 
 /// Marked as having come from elsewhere, as the system's browser marks a download.
 pub fn quarantine(file: &Path) {
-    #[cfg(target_os = "macos")]
-    {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _marked = std::process::Command::new("/usr/bin/xattr").arg("-w").arg("com.apple.quarantine").arg(format!("0081;{stamp:x};Aplos Mail;")).arg(file).status();
-    }
-    // Windows' equivalent: the Zone.Identifier stream, so the system checks it before it runs.
-    #[cfg(target_os = "windows")]
     inbox_platform::mark_downloaded(file);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = file;
 }
 
 /// Where a file fetched from another Mac is put: a folder of its own, under a plain name.

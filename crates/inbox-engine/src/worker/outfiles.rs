@@ -417,6 +417,8 @@ impl Worker {
                                 Ok(mut f) => {
                                     use std::io::Write;
                                     f.write_all(&bytes).map_err(|_| Fault::Storage)?;
+                                    drop(f);
+                                    inbox_platform::mark_downloaded(&p);
                                     break p;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
