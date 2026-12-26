@@ -100,7 +100,7 @@ pub(super) fn commands() -> Vec<Spec> {
         spec(
             "attach_file",
             "Copy an absolute local file path onto a draft. The name and MIME type default to the file's.",
-            Tier::Organize,
+            Tier::Manage,
             file_schema(true, true),
             Tool::Attach,
         ),
@@ -168,15 +168,31 @@ pub(super) fn local_path(path: &str, profile: &Path, directory: bool) -> Result<
     Ok(resolved)
 }
 
-fn attachment(args: &Value, draft: &str, profile: &Path) -> Result<Command, Value> {
+pub(super) fn file_denied(caller: &Caller) -> Value {
+    refusal(format!(
+        "Attaching files from this computer is off for {}. Send the bytes instead (at most 2 MiB), or let this agent manage Aplos Mail in Settings.",
+        caller.name
+    ))
+}
+
+fn attachment(args: &Value, draft: &str, agents: &Agents, caller: &Caller) -> Result<Command, Value> {
     let name = args["name"].as_str();
     let mime = args["mime"].as_str().map(str::to_owned);
     if let Some(path) = args["path"].as_str() {
+        if !agents.clients.allows(&caller.client, Tier::Manage) {
+            return Err(file_denied(caller));
+        }
+        if !caller.scope.is_open() {
+            return Err(refusal(format!(
+                "Attaching files from this computer isn't available to {} while its access to mail is limited. Send the bytes instead (at most 2 MiB).",
+                caller.name
+            )));
+        }
         if args.get("bytes").is_some() {
             return Err(refusal("Specify path or bytes, not both."));
         }
         let default = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("attachment");
-        let path = local_path(path, profile, false)?;
+        let path = local_path(path, &agents.profile, false)?;
         Ok(Command::AttachFile {
             draft: draft.into(),
             path,
@@ -260,8 +276,15 @@ impl Tool {
             return Ok(super::setup::engine_answer(&answer));
         }
         if self == Self::Attach {
-            let answer = request(served, attachment(args, id, &agents.profile)?).await?;
+            let answer = request(served, attachment(args, id, agents, caller)?).await?;
             return Ok(super::setup::engine_answer(&answer));
+        }
+
+        // Validate all attachments (tier, scope, path, base64/size) before creating a draft so
+        // a refused attachment never leaves a half-created draft behind.
+        let mut prepared = Vec::new();
+        for file in args["attachments"].as_array().into_iter().flatten() {
+            prepared.push(attachment(file, "", agents, caller)?);
         }
 
         let mut compose = args.clone();
@@ -291,8 +314,12 @@ impl Tool {
             .as_i64()
             .ok_or_else(|| refusal("No draft revision returned."))?;
         let finish = async {
-            for file in args["attachments"].as_array().into_iter().flatten() {
-                let answer = request(served, attachment(file, id, &agents.profile)?).await?;
+            for mut cmd in prepared {
+                match &mut cmd {
+                    Command::AttachFile { draft, .. } | Command::AttachBytes { draft, .. } => *draft = id.into(),
+                    _ => {}
+                }
+                let answer = request(served, cmd).await?;
                 let Answer::Attached { draft, .. } = answer else {
                     return Err(refusal("Attachment was not copied."));
                 };
@@ -340,5 +367,40 @@ impl Tool {
             }
             failure
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_file_requires_manage_tier_and_local_path_allows_temp_dir() {
+        let cmds = commands();
+        let attach_file = cmds.iter().find(|s| s.name == "attach_file").expect("attach_file");
+        assert_eq!(attach_file.tier, Tier::Manage);
+
+        let dir = std::env::temp_dir().join(format!("aplos-compose-test-{}", std::process::id()));
+        let profile = dir.join("profile");
+        let _ = std::fs::create_dir_all(&profile);
+        let ok_file = dir.join("export.txt");
+        let profile_file = profile.join("secret.txt");
+        std::fs::write(&ok_file, b"ok").expect("write temp file");
+        std::fs::write(&profile_file, b"secret").expect("write profile file");
+        assert!(local_path(ok_file.to_str().unwrap(), &profile, false).is_ok());
+        assert!(local_path(profile_file.to_str().unwrap(), &profile, false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_denied_names_attaching_and_bytes_alternative() {
+        let caller = Caller {
+            client: "agent".into(),
+            row: "agent".into(),
+            name: "Agent".into(),
+            scope: inbox_core::scope::Scope::default(),
+        };
+        let msg = file_denied(&caller)["content"][0]["text"].as_str().unwrap_or_default().to_owned();
+        assert!(msg.contains("Attaching files") && msg.contains("bytes"), "{msg}");
     }
 }

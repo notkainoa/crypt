@@ -338,7 +338,11 @@ pub(super) fn matches_schema(value: &Value, schema: &Value) -> bool {
 
 pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec: &Spec, arguments: &Value) -> Result<Value, CallError> {
     if !agents.clients.allows(&caller.client, spec.tier) {
-        return Ok(super::setup::denied(caller, spec.tier));
+        return Ok(if spec.name == "attach_file" {
+            super::compose::file_denied(caller)
+        } else {
+            super::setup::denied(caller, spec.tier)
+        });
     }
     if spec.confirm && arguments["confirm"] != true {
         return Ok(refusal("Set confirm to true to make this change. Nothing was changed."));

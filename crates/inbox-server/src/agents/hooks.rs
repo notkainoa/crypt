@@ -571,6 +571,9 @@ fn upsert_hook(served: &Served, agents: &Agents, caller: &Caller, arguments: &Va
         }
     }
     let mut hook = serde_json::from_value::<Hook>(arguments.clone()).map_err(|error| CallError::Invalid(format!("That isn't a hook: {error}.")))?;
+    if !caller.scope.is_open() && matches!(hook.run, Target::Command(_)) {
+        return Ok(refusal("A limited agent cannot install command hooks."));
+    }
     // The client it was written by, so it hears only of the mail that client may see.
     hook.by = Some(caller.row.clone());
     let mut loaded = match loaded_for_change(agents) {
