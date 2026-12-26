@@ -30,6 +30,9 @@ pub struct InvitationFacts {
     /// a series and its moved dates share one uid.
     #[serde(default)]
     pub instance: String,
+    /// A newer email calls it off or asks anew for it: this one can't be answered.
+    #[serde(default)]
+    pub replaced: bool,
 }
 /// Round 13: an invitation's answer as kept: what, when, the SEQUENCE it answered, the reply
 /// while it is still held (DiscardHeldSend takes it back), and for a later version of the

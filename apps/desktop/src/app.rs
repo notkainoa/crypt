@@ -7086,8 +7086,9 @@ impl Host for App {
                 if self.accounts.form.busy() {
                     return;
                 }
-                let found = self.mail.directory().called(&account).cloned();
-                if let Some(a) = found.as_ref().filter(|a| a.info.kind == "microsoft") {
+                // Gone since, or one of two with that name: nothing is begun for an account nobody named.
+                let Some(a) = self.mail.directory().called(&account).cloned() else { return };
+                if a.info.kind == "microsoft" {
                     let address = a.info.address.clone().unwrap_or_else(|| a.info.name.clone());
                     let registration = a.microsoft_registration.clone();
                     self.accounts.form = crate::accounts::Form {
@@ -7107,10 +7108,10 @@ impl Host for App {
                 }
                 // Its name is what the title says; what is done goes by its id, for another may have
                 // that name.
-                let (name, id) = found.as_ref().map_or((account.clone(), None), |a| (a.info.name.clone(), Some(a.info.id.clone())));
-                let reauth_address = found.as_ref().and_then(|a| a.info.address.clone());
+                let (name, id) = (a.info.name.clone(), Some(a.info.id.clone()));
+                let reauth_address = a.info.address.clone();
                 // An account with a password: the password, nothing of Google's.
-                if let Some(a) = found.as_ref().filter(|a| a.info.kind != "google") {
+                if a.info.kind != "google" {
                     // Its server, for what is said when that is the trouble.
                     let server = TextEdit::new(a.server.clone().unwrap_or_default());
                     self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Imap, reauth: Some(name), reauth_id: id, reauth_address, server, step: crate::accounts::Step::Password, ..Default::default() };
@@ -7119,7 +7120,7 @@ impl Host for App {
                 }
                 // Its own client, named on the step (and listed by "Choose another client").
                 self.load_clients();
-                let own = found.as_ref().and_then(|a| self.accounts.clients.client_of(a)).map(|c| c.id.clone());
+                let own = self.accounts.clients.client_of(&a).map(|c| c.id.clone());
                 self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Google, reauth: Some(name), reauth_id: id, reauth_address, client: own, ..Default::default() };
                 self.send(Event::AddAccount, tx);
                 self.sign_in();
@@ -7219,12 +7220,11 @@ impl Host for App {
                 if self.accounts.form.busy() {
                     return;
                 }
+                let Some(a) = self.mail.directory().called(&account).cloned() else { return };
                 self.load_clients();
-                let found = self.mail.directory().called(&account).cloned();
-                let own = found.as_ref().and_then(|a| self.accounts.clients.client_of(a)).map(|c| c.id.clone());
+                let own = self.accounts.clients.client_of(&a).map(|c| c.id.clone());
                 let first_other = self.accounts.clients.list.iter().find(|c| Some(&c.id) != own.as_ref()).map(|c| c.id.clone());
-                let (name, id) = found.as_ref().map_or((account, None), |a| (a.info.name.clone(), Some(a.info.id.clone())));
-                let reauth_address = found.and_then(|a| a.info.address);
+                let (name, id, reauth_address) = (a.info.name, Some(a.info.id), a.info.address);
                 self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Google, reauth: Some(name), reauth_id: id, reauth_address, client: own, ways_open: true, ..Default::default() };
                 self.send(Event::AddAccount, tx);
                 // The keys on the first other client: Space picks it, Return signs in with it.

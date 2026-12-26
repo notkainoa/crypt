@@ -287,13 +287,18 @@ fn arrived(cl: &mut Client, store: &std::path::Path, to: &str, from_addr: &str, 
         .map(|r| (r.entry, r.conversation, r.from_address, Some(mid.to_owned()), Some(r.refs), r.subject))
         .collect())
 }
+/// The account a check is for, by the mailbox's own rule: its id, or a name no other has. A check sends
+/// real mail and clears it away again, so never by a guess.
+pub(super) fn account(st: &inbox_store::Store, which: &str) -> Result<Option<e::AccountInfo>> {
+    let Some(id) = st.find_account(which)? else { return Ok(None) };
+    Ok(st.catalog()?.accounts.into_iter().find(|x| x.id == id))
+}
 pub(super) fn run(cl: &mut Client, a: &str, b: &str, allow: bool) -> Result<()> {
     if !allow {
         return Err("delivery-check sends real mail between two of your accounts: add --allow-send (sending is allowed for this run only)".into());
     }
-    let catalog = inbox_store::Store::open(&cl.path, false)?.catalog()?;
-    let find = |n: &str| catalog.accounts.iter().find(|x| x.name == n || x.id == n).cloned();
-    let (Some(x), Some(y)) = (find(a), find(b)) else { return Err("both accounts must be in this profile".into()) };
+    let st = inbox_store::Store::open(&cl.path, false)?;
+    let (Some(x), Some(y)) = (account(&st, a)?, account(&st, b)?) else { return Err("both accounts must be in this profile".into()) };
     if !matches!(x.kind.as_str(), "google" | "imap") || !matches!(y.kind.as_str(), "google" | "imap") {
         return Err("mail accounts (Gmail or IMAP) of this profile".into());
     }

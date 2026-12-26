@@ -1437,6 +1437,75 @@ mod tests {
         assert_eq!(offered(now - 3_600_000), (false, false));
     }
 
+    /// A file with more than one event: Accept in the list means the one that is still open. With two of
+    /// them nothing goes, and the mail, open by then, says so; its own buttons answer the one it shows.
+    #[test]
+    fn of_several_events_the_open_one_is_answered() {
+        use crate::mail::{Notice, Req, invite::Partstat};
+        const HOUR: i64 = 3_600_000;
+        let now = 1_700_000_000_000;
+        let key = Key::new("acct", "invite-3");
+        // What is sent for a press in the list, and then for one on the mail's own button.
+        let answered = |events: &[(&str, i64, bool)]| {
+            let mut mail = make_test_mail(&key, inbox_api::ThreadTriage::default());
+            let when = |ms: i64| serde_json::json!({ "utc_ms": ms, "zone": "UTC", "wall": "2023-11-14T20:00", "floating": false, "date_only": false });
+            let facts = events.iter().map(|(uid, end, replaced)| {
+                let facts = serde_json::json!({ "replaced": replaced, "local_start": null, "local_end": null, "answer": null, "invitation": {
+                    "method": "Request", "uid": uid, "sequence": 0, "kind": "New", "summary": "Kick-off", "location": "", "description": "", "start": when(end - HOUR), "end": when(*end), "all_day": false,
+                    "organizer": { "name": "Ben", "address": "ben@example.com" }, "attendees": [{ "name": "Me", "address": "me@example.com", "role": "REQ-PARTICIPANT", "partstat": "NeedsAction", "rsvp": true }],
+                    "recurrence": null, "recurrence_id": null, "status": null, "url": null, "vtimezones": [] } });
+                serde_json::from_value::<inbox_api::InvitationFacts>(facts).expect("an invitation")
+            });
+            let _ = mail.answer(Req::Invitation { key: key.clone(), message: "msg-1".into() }, Ok(inbox_api::Answer::Invitations(facts.collect())), 2.0);
+            let sent = |mail: &mut Mail| mail.pump().into_iter().find_map(|r| if let Req::RespondInvitation { uid, .. } = r { Some(uid) } else { None });
+            let _ = mail.step(Event::AnswerInvitationAt(Partstat::Accepted), 3.0);
+            let from_the_list = sent(&mut mail);
+            let said = matches!(mail.notice(), Notice::Shown { text, .. } if text == crate::words::SEVERAL_EVENTS);
+            let _ = mail.step(Event::AnswerInvitation("msg-1".into(), Partstat::Accepted), 4.0);
+            (from_the_list, said, sent(&mut mail))
+        };
+        let uid = |uid: &str| Some(uid.to_owned());
+        assert_eq!(answered(&[("past@x", now - HOUR, false), ("open@x", now + HOUR, false)]), (uid("open@x"), false, None));
+        assert_eq!(answered(&[("one@x", now + HOUR, false), ("two@x", now + 2 * HOUR, false)]), (None, true, uid("one@x")));
+        assert_eq!(answered(&[("one@x", now + HOUR, false), ("one@x", now + HOUR, false)]), (uid("one@x"), false, None), "in its text and as a file");
+        assert_eq!(answered(&[("old@x", now + HOUR, true), ("open@x", now + HOUR, false)]), (uid("open@x"), false, None), "a newer email asks anew for the first");
+    }
+
+    /// An email further on in the conversation calls the event off. That counts from who sent the
+    /// invitation, or organises it: anybody who was sent the event can write such a file.
+    #[test]
+    fn only_who_invited_calls_an_event_off() {
+        use crate::mail::Req;
+        let now = 1_700_000_000_000_i64;
+        let key = Key::new("acct", "invite-4");
+        let sent_after = |from: &str| {
+            let mut mail = make_test_mail(&key, inbox_api::ThreadTriage::default());
+            let mut page = mail.reader().page.clone().expect("an open mail");
+            page.messages[0].header.from.address = Some("ben@example.com".into());
+            page.messages[0].from_me = false;
+            let mut later = page.messages[0].clone();
+            (later.header.id, later.header.from.address) = ("msg-2".into(), Some(from.to_owned()));
+            page.messages.push(later);
+            (page.total, page.revision) = (2, page.revision + 1);
+            let _ = mail.answer(Req::Reader { key: key.clone(), after: None }, Ok(inbox_api::Answer::Reader(page)), 1.0);
+            for (id, method, kind) in [("msg-1", "Request", "New"), ("msg-2", "Cancel", "Cancellation")] {
+                let when = |ms: i64| serde_json::json!({ "utc_ms": ms, "zone": "UTC", "wall": "2023-11-14T20:00", "floating": false, "date_only": false });
+                let facts = serde_json::json!({ "local_start": null, "local_end": null, "answer": null, "invitation": {
+                    "method": method, "uid": "kick@x", "sequence": 0, "kind": kind, "summary": "Kick-off", "location": "", "description": "", "start": when(now + 3_600_000), "end": when(now + 7_200_000), "all_day": false,
+                    "organizer": { "name": "Ben", "address": "ben@example.com" }, "attendees": [{ "name": "Me", "address": "me@example.com", "role": "REQ-PARTICIPANT", "partstat": "NeedsAction", "rsvp": true }],
+                    "recurrence": null, "recurrence_id": null, "status": null, "url": null, "vtimezones": [] } });
+                let facts: inbox_api::InvitationFacts = serde_json::from_value(facts).expect("an invitation");
+                let _ = mail.answer(Req::Invitation { key: key.clone(), message: id.into() }, Ok(inbox_api::Answer::Invitations(vec![facts])), 2.0);
+            }
+            let page = mail.reader().page.as_ref().expect("an open mail");
+            let first = &page.messages[0];
+            let since = mail.invitation_since(first, &mail.invitation(first).expect("an invitation"));
+            since
+        };
+        assert_eq!(sent_after("ben@example.com"), Some(crate::mail::invite::Kind::Cancellation));
+        assert_eq!(sent_after("mallory@example.net"), None);
+    }
+
     #[test]
     fn trigger_shortcut_dispatches_ai_actions_and_quick_replies_in_visible_order() {
         let key = Key::new("acct-ai-shortcuts", "thread-ai-1");

@@ -117,6 +117,7 @@ impl Worker {
     }
 
     pub(super) fn arrival_body_stored(&mut self, seq: i64, key: &Key, msg: &str) {
+        self.read_invitation(key, msg);
         let Some(images) =
             crate::log::ok_or_note("arrival images unavailable", self.arrival_images(key, msg))
         else {

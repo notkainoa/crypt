@@ -40,7 +40,9 @@ pub use fold::*;
 pub use inbox_core::model::MailboxId;
 pub use inbox_core::program;
 pub use inbox_core::{LocalClock, MailScope, PresetId, Route, Tab};
-pub use inbox_mail::{invite::series_ends, links, trackers};
+pub use inbox_mail::{links, trackers};
+/// When an event is over: one rule for the app and the engine.
+pub use inbox_mail::invite::{Point as EventPoint, over_ms as event_over_ms};
 /// Round 12: an answer to an invitation (Accepted, Tentative, Declined).
 pub use inbox_mail::invite::Partstat as InvitationAnswer;
 pub use inbox_mail::{AttachState, Draft, DraftAttachment, DraftServer, Fields as DraftFields, Mode as ComposeMode, TOO_LONG};

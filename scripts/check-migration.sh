@@ -220,6 +220,57 @@ shape_of() { case "$1" in 4) echo "$SHAPE_4" ;; 6) echo "$SHAPE_6" ;; 7) echo "$
 
 in_list() { case " $(echo $2) " in *" $1 "*) return 0 ;; esac; return 1; }
 
+# Going back to a backup: what waits to be sent in it, and what becomes of each. Plain SQL, printed by
+# --install-plan and run by the person; crates/inbox-store/tests/going_back.rs runs it as it stands here.
+# A backup from before a table has none of what the table is for.
+going_back_tables() {
+    for t in "relay_origin(mid,a)" "invite_answer(a,uid,instance,held)"; do
+        [ "$(sqlite3 "$1" "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='${t%%(*}'")" = 1 ] || echo "CREATE TEMP TABLE $t;"
+    done
+}
+# "other": another computer gave it to this one to send. "answer": the answer to an invitation, which is
+# given again from the invitation. "check": the app's own test of sending, never sent later.
+going_back_waiting() { cat <<'SQL'
+CREATE TEMP TABLE going_back AS SELECT s.id,s.due,s.draft,coalesce((SELECT name FROM accounts WHERE id=s.a),s.a) AS account,CASE
+  WHEN EXISTS(SELECT 1 FROM relay_origin r WHERE r.mid=s.mid AND r.a=s.a) THEN 'other'
+  WHEN s.check_to IS NOT NULL OR json_extract(s.draft,'$.action')='DeliveryDiagnostic' THEN 'check'
+  WHEN EXISTS(SELECT 1 FROM json_each(s.draft,'$.attachments') f WHERE json_extract(f.value,'$.name')='reply.ics'
+    AND instr(replace(lower(json_extract(f.value,'$.mime')),' ',''),'text/calendar;method=reply')>0) THEN 'answer'
+  ELSE 'draft' END AS what
+  FROM submission s WHERE s.state IN ('held','scheduled');
+SQL
+}
+going_back_list() { cat <<'SQL'
+SELECT strftime('%Y-%m-%d %H:%M',due/1000,'unixepoch','localtime') AS time,account,
+  coalesce(nullif(trim(json_extract(draft,'$.fields.subject')),''),'(no subject)') AS subject,
+  CASE what WHEN 'draft' THEN 'becomes a draft'
+    WHEN 'answer' THEN 'not sent: answer the invitation again'
+    ELSE 'not sent from here: written on another computer, which is told that it may have gone' END AS now
+  FROM going_back WHERE what<>'check' ORDER BY due;
+SQL
+}
+# A draft says that it may have gone (`went`), so Send asks first; a build that doesn't know the word
+# leaves it alone. An answer kept beside the invitation goes with its email, and the one before it stands again
+# (`forget_answer` in crates/inbox-store/src/identity.rs).
+going_back_change() { cat <<'SQL'
+BEGIN IMMEDIATE;
+INSERT OR IGNORE INTO compose_draft SELECT json_extract(draft,'$.id'),json_extract(draft,'$.account'),json_extract(draft,'$.revision'),json_set(draft,'$.went',coalesce(json_extract(draft,'$.went'),'')) FROM going_back WHERE what='draft';
+UPDATE submission SET state='unconfirmed' WHERE id IN (SELECT id FROM going_back WHERE what='other');
+UPDATE submission SET state='canceled' WHERE id IN (SELECT id FROM going_back WHERE what<>'other');
+CREATE TEMP TABLE unsaid AS SELECT a,uid,instance FROM invite_answer WHERE held IN (SELECT id FROM going_back WHERE what='answer');
+DELETE FROM invite_answer WHERE held IN (SELECT id FROM going_back WHERE what='answer');
+UPDATE invite_answer SET instance=substr(instance,1,length(instance)-length(' before'))
+  WHERE EXISTS(SELECT 1 FROM unsaid u WHERE u.a=invite_answer.a AND u.uid=invite_answer.uid AND u.instance||' before'=invite_answer.instance);
+COMMIT;
+SQL
+}
+
+# The last line of the steps: seen, the change above was made (sqlite3 -bail stops at the first error).
+going_back_left() { cat <<'SQL'
+SELECT count(*)||' emails still wait to go out by themselves. At 0, open the older build now. Without this line, or at any other number, leave it closed.' FROM submission WHERE state IN ('held','scheduled');
+SQL
+}
+
 # Refuse while the app, inboxctl or anything else has the profile open: a copy taken then could
 # be torn, and the check must not race a writer.
 open_by=$(lsof -t -- "$db" "$db-wal" "$src/owner.lock" 2>/dev/null | sort -u | tr '\n' ' ' || true)
@@ -234,26 +285,56 @@ if [ "$plan" = yes ]; then
     stamp=$(date +%Y-%m-%d-%H%M)
     backup="$data/profile-backup-$stamp-schema$version"
     sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
-    echo "# Install plan for $src (schema $version, oldest reader $reader)."
-    [ -z "$open_by" ] || echo "# The profile is open now (process ${open_by% }): quit Crypt and any inboxctl first."
+    # The comments are pasted along with the steps, and the Mac's Terminal (zsh) doesn't know "#" when
+    # something is typed: an apostrophe would open a quotation there, and swallow the steps after it. So
+    # each part begins by teaching it, and no comment has a sign that means something to a shell
+    # (crates/inbox-store/tests/going_back.rs looks).
+    plain="[ -z \"\$ZSH_VERSION\" ] || setopt interactivecomments"
+    echo "$plain"
+    echo "# Install plan for the profile below, schema $version, oldest reader $reader."
+    [ -z "$open_by" ] || echo "# The profile is open now, by process ${open_by% }. Quit the app and any inboxctl first."
     echo "# Nothing below has been run. Copy and run each block yourself, in order."
     echo
-    echo "# 1. Quit Crypt and make sure nothing holds the profile (no output from lsof):"
-    echo "osascript -e 'quit app id \"me.kainoa.aplos\"'"
-    echo "lsof -- $(sq "$db") $(sq "$src/owner.lock")"
+    # The app's window goes when it is quit; its background service stays, and goes on fetching and
+    # sending. (Asked again and again, as install-app.sh does: its keeper may start one just then.)
+    let_go() {
+        echo "osascript -e 'quit app id \"me.kainoa.aplos\"'"
+        echo "for i in \$(seq 1 100); do pkill -TERM -f '^/Applications/Aplos Mail[.]app/Contents/MacOS/inbox .*--serve' || break; sleep 0.1; done"
+    }
+    # What follows is done only once nothing has the mailbox open.
+    held="[ -n \"\$(lsof -t -- $(sq "$db") $(sq "$src/owner.lock") $(sq "$src/service.lock") $(sq "$src/service.keeper.lock") 2>/dev/null)\" ]"
+    stop="echo 'STOP: something still has the mailbox open. Nothing was changed. Begin this block again.'"
+    echo "# 1. Quit the app, and its background service, which goes on without a window:"
+    let_go
     echo
-    echo "# 2. Back the profile up, whole, beside it (the mail, drafts and the write-ahead log):"
-    echo "ditto $(sq "$src") $(sq "$backup")"
-    echo "sqlite3 $(sq "$backup/inbox.sqlite") 'PRAGMA integrity_check'   # must print: ok"
+    echo "# 2. Back the profile up, whole, beside it. The second command must print: ok"
+    echo "if $held; then $stop; else ditto $(sq "$src") $(sq "$backup"); fi"
+    echo "sqlite3 $(sq "$backup/inbox.sqlite") 'PRAGMA integrity_check'"
     echo
     echo "# 3. Check the new build against it, then install it:"
     echo "scripts/check-migration.sh $(sq "$src") $(sq "${2:-/path/to/new/Crypt.app}")"
     echo
-    echo "# To go back to the build you had (only if you need to): quit Crypt, set the opened"
-    echo "# profile aside (it's kept, never deleted), put the backup in its place, open the older build."
-    echo "osascript -e 'quit app id \"me.kainoa.aplos\"'"
-    echo "mv $(sq "$src") $(sq "$data/profile-after-$stamp")"
-    echo "ditto $(sq "$backup") $(sq "$src")"
+    echo "$plain"
+    echo "# To go back to the build you had, only if you need to: quit the app and its service, set the"
+    echo "# opened profile aside, where it is kept, and put the backup in its place."
+    let_go
+    echo "if $held; then $stop; else mv $(sq "$src") $(sq "$data/profile-after-$stamp") && ditto $(sq "$backup") $(sq "$src"); fi"
+    # (Only on the copy put back: never on the mailbox in use, had the step above stopped.)
+    back="[ -d $(sq "$data/profile-after-$stamp") ] &&"
+    # The copy knows nothing of what was sent or cancelled after it: every message that waits in it
+    # (Send later) would go out as the older build opens it, sent a second time or though cancelled.
+    # The older build can't be taught that, so its copy is (going_back_*, above).
+    echo "# Not yet the older build: what waited to go in the backup would go out now, also what was sent or"
+    echo "# cancelled since. First the list, which changes nothing. Save it: planned times are lost."
+    echo "$back sqlite3 -bail -header $(sq "$src/inbox.sqlite") <<'SQL'"
+    going_back_tables "$peek/inbox.sqlite"; going_back_waiting; going_back_list
+    echo "SQL"
+    echo "# Then none of it goes by itself. Look in Sent before you send one of the drafts."
+    echo "$back sqlite3 -bail $(sq "$src/inbox.sqlite") <<'SQL'"
+    going_back_tables "$peek/inbox.sqlite"; going_back_waiting; going_back_change; going_back_left
+    echo "SQL"
+    echo "# With linked Macs: look in Sent before you send an email again that was written on another of"
+    echo "# them, and connect a Mac anew if it does not follow any more."
     echo "# Mail that arrived after the backup is fetched again from the server. Drafts written"
     echo "# after it are in the set-aside profile, not in the restored one."
     exit 0

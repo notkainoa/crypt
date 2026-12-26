@@ -85,6 +85,8 @@ pub struct When {
     pub wall: String,
     pub floating: bool,
     pub date_only: bool,
+    /// In a zone the engine doesn't know: `utc_ms` can be half a day off.
+    pub unknown_zone: bool,
 }
 
 /// One invitation a message carries.
@@ -107,6 +109,8 @@ pub struct Facts {
     pub recurrence: Option<Recurrence>,
     pub recurrence_id: Option<When>,
     pub status: Option<String>,
+    /// A newer email calls it off or asks anew for it (`InvitationFacts.replaced`).
+    pub replaced: bool,
 }
 
 impl Facts {
@@ -152,20 +156,11 @@ impl Facts {
         self.attendees.iter().find(|a| !a.address.is_empty() && mine(&a.address))
     }
 
-    /// Whether it's behind us: its end (or its start) has passed. A series is once its rule has
-    /// stopped; a time only written on a wall isn't told.
+    /// Whether it's behind us, by the same rule as the engine's before it sends an answer.
     pub fn over(&self, clock: &LocalClock) -> bool {
-        const DAY_MS: i64 = 86_400_000;
-        if let Some(r) = &self.recurrence {
-            return inbox_api::series_ends(&r.rule).is_some_and(|end| end < clock.now_ms);
-        }
-        match (&self.start, &self.end) {
-            // A whole day is the person's own day, whatever the hour is in Greenwich. Its end is the
-            // day after it (RFC 5545, 3.6.1); without one it's a day long.
-            (_, Some(end)) if end.date_only && end.utc_ms != 0 => clock.today() >= end.utc_ms.div_euclid(DAY_MS),
-            (Some(start), None) if start.date_only && start.utc_ms != 0 => clock.today() > start.utc_ms.div_euclid(DAY_MS),
-            (start, end) => end.as_ref().or(start.as_ref()).is_some_and(|w| !w.floating && !w.date_only && w.utc_ms != 0 && w.utc_ms < clock.now_ms),
-        }
+        let point = |w: &When| inbox_api::EventPoint { utc_ms: w.utc_ms, date_only: w.date_only, floating: w.floating, unknown_zone: w.unknown_zone };
+        inbox_api::event_over_ms(self.start.as_ref().map(point), self.end.as_ref().map(point), self.recurrence.as_ref().map(|r| r.rule.as_str()), &|_| i64::from(clock.offset_s) * 1000)
+            .is_some_and(|end| end <= clock.now_ms)
     }
 
     /// Whether the person can answer it here: a request (new or changed) that names them, not

@@ -81,6 +81,99 @@ async fn evidence(w: &mut wire::Wire, set: &str) -> Result<Vec<(u32, String)>> {
     })
     .collect())
 }
+fn numbers(v: &[UidElement]) -> Vec<u32> {
+    v.iter().flat_map(|e| match e {
+        UidElement::Single(n) => n.get()..=n.get(),
+        UidElement::Range(a, b) => a.get().min(b.get())..=a.get().max(b.get()),
+    }).collect()
+}
+/// How many numbers they are, without writing them out: a range can claim four thousand million.
+fn how_many(v: &[UidElement]) -> u64 {
+    v.iter().map(|e| if let UidElement::Range(a, b) = e { u64::from(a.get().abs_diff(b.get())) + 1 } else { 1 }).sum()
+}
+/// The originals of one answer about copies, each with its copy. None where it contradicts itself: it
+/// names more originals than copies, one of either twice, or far more (`most`) than were asked for. A
+/// range may run over numbers nobody asked for, whose messages are long gone: those don't count.
+fn pairs(source: &[UidElement], destination: &[UidElement], asked: &[u32], most: u64) -> Option<Vec<(u32, u32)>> {
+    let once = |v: &[u32]| v.iter().collect::<std::collections::BTreeSet<_>>().len() == v.len();
+    if how_many(destination) > most {
+        return None;
+    }
+    let to = numbers(destination);
+    let from: Vec<u32> = if how_many(source) == to.len() as u64 {
+        numbers(source)
+    } else {
+        // (One more than there are copies is too many: the same range can be named a million times.)
+        source.iter().flat_map(|e| {
+            let (a, b) = match e {
+                UidElement::Single(n) => (n.get(), n.get()),
+                UidElement::Range(a, b) => (a.get().min(b.get()), a.get().max(b.get())),
+            };
+            asked[asked.partition_point(|u| *u < a)..].iter().copied().take_while(move |u| *u <= b)
+        }).take(to.len() + 1).collect()
+    };
+    (from.len() == to.len() && once(&from) && once(&to)).then(|| from.into_iter().zip(to).collect())
+}
+/// What the server says of its copies (COPYUID, RFC 4315): for each of the messages it says it
+/// copied, of those asked for, the UIDVALIDITY and UID of its copy. It can say so in more than one
+/// answer, and the same twice. If one contradicts itself, or two each other (one original with two
+/// copies, or one copy for two originals), nothing is known of any. By this alone an original is taken
+/// away and its copy found again.
+fn copies(codes: &[Code<'_>], asked: &[u32]) -> BTreeMap<u32, (u32, u32)> {
+    let most = (asked.len() as u64 * 2).max(1024);
+    let mut asked = asked.to_vec();
+    asked.sort_unstable();
+    asked.dedup();
+    let mut out = BTreeMap::new();
+    let mut taken = BTreeMap::new();
+    for c in codes {
+        if let Code::CopyUid { uid_validity, source, destination } = c {
+            let Some(pairs) = pairs(source.0.as_ref(), destination.0.as_ref(), &asked, most) else { return BTreeMap::new() };
+            for (old, new) in pairs {
+                let new = (uid_validity.get(), new);
+                if *out.entry(old).or_insert(new) != new || *taken.entry(new).or_insert(old) != old {
+                    return BTreeMap::new();
+                }
+            }
+        }
+    }
+    out.retain(|old, _| asked.binary_search(old).is_ok());
+    out
+}
+/// Takes away originals whose copies the server has named: marked as deleted, then removed, they alone.
+/// "Busy, try again later" is asked again here, for up to four seconds each: left for the next try, the
+/// mail is in both places till then, and for good where its folder is numbered anew meanwhile or another
+/// device moves the copy on. (Only as the command's own answer. After a warning the answer is still to
+/// come: asked again, each command would take the one before it's answer for its own.)
+async fn take_away(w: &mut wire::Wire, set: imap_next::imap_types::sequence::SequenceSet) -> Result<()> {
+    for step in 0..2 {
+        let mut wait = std::time::Duration::from_millis(250);
+        loop {
+            let body = if step == 0 {
+                CommandBody::store(set.clone(), StoreType::Add, StoreResponse::Silent, vec![Flag::Deleted], true).map_err(|_| Error::Protocol)?
+            } else {
+                CommandBody::ExpungeUid { sequence_set: set.clone() }
+            };
+            match w.command(body).await {
+                Err(Error::Provider(p)) if p.kind == s::FailureKind::Unavailable && w.answered && wait <= std::time::Duration::from_secs(2) => {
+                    tokio::time::sleep(wait).await;
+                    wait *= 2;
+                }
+                // Refused for good (no more room, or no right to, are said in ways of their own): they
+                // stay, and without the mark, or the next program that tidies up would take them away.
+                Err(why) if step == 1 && (matches!(why, Error::Refused) || w.answered && matches!(&why, Error::Provider(p) if matches!(p.kind, s::FailureKind::Permission | s::FailureKind::InvalidRequest | s::FailureKind::Refused))) => {
+                    w.command(CommandBody::store(set, StoreType::Remove, StoreResponse::Silent, vec![Flag::Deleted], true).map_err(|_| Error::Protocol)?).await?;
+                    return Err(why);
+                }
+                done => {
+                    done?;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 impl Imap {
     pub async fn ensure_snooze_folder(&mut self) -> Result<()> {
         let name = inbox_api::SNOOZE_LABEL;
@@ -155,7 +248,42 @@ impl Imap {
             .ok_or(Error::Unsupported)?;
         Ok(format!("{}:{first}:{sig}", generation(&r)?))
     }
-    pub(super) async fn recover_move(
+    /// Where a move that was cut off has left its message. With an answer after which nobody looks again
+    /// the original stays, and not with our mark "deleted" on it: the next program that tidies up would
+    /// take it away, which nobody would see coming. If the connection goes just then, the move is looked
+    /// into once more, and so is this.
+    pub(super) async fn recover_move(&self, key: &str, dest: &str, witness: &str) -> Result<s::MoveLocation> {
+        use s::FailureKind::{InvalidRequest, Permission, Refused};
+        let found = self.find_moved(key, dest, witness).await;
+        let given_up = match &found {
+            Ok(at) => matches!(at, s::MoveLocation::Ambiguous),
+            Err(Error::Provider(p)) => matches!(p.kind, Permission | InvalidRequest | Refused),
+            Err(e) => matches!(e, Error::Gone | Error::InvalidCheckpoint | Error::Refused | Error::Unsupported),
+        };
+        if given_up {
+            self.unmark(key).await?;
+        }
+        found
+    }
+    /// Takes the mark "deleted" off a message whose move is given up. Only where it can be ours: a server
+    /// that moves by itself is never asked to set one, nor is it set in All Mail. (One that another
+    /// program set after ours can't be told from it. Before the copy, theirs came off as well.)
+    async fn unmark(&self, key: &str) -> Result<()> {
+        let (from, g, uid) = self.locate(key)?;
+        let has = |c: &str| self.caps.iter().any(|s| s == c);
+        if !self.writes || from.all_mail || has("MOVE") || !has("UIDPLUS") {
+            return Ok(());
+        }
+        let mut st = self.state.lock().await;
+        let r = select(&mut st.wire, from).await?;
+        // (Numbered anew: which one it is now isn't known.)
+        if generation(&r)? != g || !writable(&r) || !permanent(&r, &Flag::Deleted) || st.wire.search_uids(&format!("UID SEARCH UID {uid} DELETED")).await?.is_empty() {
+            return Ok(());
+        }
+        st.wire.command(CommandBody::store(uid, StoreType::Remove, StoreResponse::Silent, vec![Flag::Deleted], true).map_err(|_| Error::Protocol)?).await?;
+        Ok(())
+    }
+    async fn find_moved(
         &self,
         key: &str,
         dest: &str,
@@ -227,12 +355,16 @@ impl Imap {
             // Without MOVE it is a copy, then the source taken away: cut short between the two,
             // the message is in both places. The rest of it is done now.
             (true, [(n, _)]) if self.writes && !self.caps.iter().any(|c| c == "MOVE") && self.caps.iter().any(|c| c == "UIDPLUS") => {
+                // But for a copy that is marked as deleted, by the person at another device maybe: it goes
+                // at the next tidying, and then the original is all there is.
+                if st.wire.search_uids(&format!("UID SEARCH UID {n} UNDELETED")).await?.is_empty() {
+                    return Ok(Ambiguous);
+                }
                 let r = select(&mut st.wire, from).await?;
                 if generation(&r)? != g || !writable(&r) || !permanent(&r, &Flag::Deleted) {
                     return Ok(Ambiguous);
                 }
-                st.wire.command(CommandBody::store(uid, StoreType::Add, StoreResponse::Silent, vec![Flag::Deleted], true).map_err(|_| Error::Protocol)?).await?;
-                st.wire.command(CommandBody::ExpungeUid { sequence_set: uid.try_into().map_err(|_| Error::Protocol)? }).await?;
+                take_away(&mut st.wire, uid.try_into().map_err(|_| Error::Protocol)?).await?;
                 Destination(format!("{dest}:{dest_gen}:{n}"))
             }
             _ => Ambiguous,
@@ -450,12 +582,6 @@ impl Imap {
                     // Spam take it out, by a move of the server's own.
                     let stays = folder.all_mail && !(has("MOVE") && matches!(dest.role, s::Role::Trash | s::Role::Junk));
                     let mailbox = || to_name.clone().try_into().map_err(|_| Error::Protocol);
-                    let expand = |v: &[UidElement]| -> Vec<u32> {
-                        v.iter().flat_map(|e| match e {
-                            UidElement::Single(n) => n.get()..=n.get(),
-                            UidElement::Range(a, b) => a.get().min(b.get())..=a.get().max(b.get()),
-                        }).collect()
-                    };
                     // The source must be able to go before a copy is made.
                     if !stays && !has("MOVE") && !permanent(&r, &Flag::Deleted) {
                         return Err(Error::Unsupported);
@@ -469,26 +595,21 @@ impl Imap {
                         // Round 12: COPY, then only what the server says it copied (COPYUID names
                         // the source UID) is flagged deleted and expunged by UID: a copy not
                         // confirmed leaves its source where it was (Uncertain), never removed.
+                        // (Without a mark "deleted" of another program's: the copy would have it too, and
+                        // go at the next tidying.)
+                        st.wire.command(CommandBody::store(set.clone(), StoreType::Remove, StoreResponse::Silent, vec![Flag::Deleted], true).map_err(|_| Error::Protocol)?).await?;
                         let c = st.wire.command(CommandBody::Copy { sequence_set: set.clone(), mailbox: mailbox()?, uid: true }).await?;
-                        let copied: std::collections::BTreeSet<u32> = c.codes.iter().filter_map(|x| if let Code::CopyUid { source, .. } = x { Some(expand(source.0.as_ref())) } else { None }).flatten().filter(|u| todo.contains(u)).collect();
+                        let copied = copies(&c.codes, &todo);
                         if !copied.is_empty() {
-                            let done: imap_next::imap_types::sequence::SequenceSet = copied.iter().map(u32::to_string).collect::<Vec<_>>().join(",").as_str().try_into().map_err(|_| Error::Protocol)?;
-                            st.wire.command(CommandBody::store(done.clone(), StoreType::Add, StoreResponse::Silent, vec![Flag::Deleted], true).map_err(|_| Error::Protocol)?).await?;
-                            st.wire.command(CommandBody::ExpungeUid { sequence_set: done }).await?;
+                            let done: imap_next::imap_types::sequence::SequenceSet = copied.keys().map(u32::to_string).collect::<Vec<_>>().join(",").as_str().try_into().map_err(|_| Error::Protocol)?;
+                            take_away(&mut st.wire, done).await?;
                         }
                         c
                     };
-                    let mut moved: BTreeMap<u32, String> = BTreeMap::new();
-                    for c in &reply.codes {
-                        if let Code::CopyUid { uid_validity, source, destination } = c {
-                            for (old, new) in expand(source.0.as_ref()).into_iter().zip(expand(destination.0.as_ref())) {
-                                moved.insert(old, format!("{to}:{uid_validity}:{new}"));
-                            }
-                        }
-                    }
+                    let mut moved = copies(&reply.codes, &todo);
                     for u in &todo {
                         out.insert(by_uid[u].clone(), match moved.remove(u) {
-                            Some(k) => (s::Outcome::Changed, Some(k)),
+                            Some((generation, new)) => (s::Outcome::Changed, Some(format!("{to}:{generation}:{new}"))),
                             // MOVE without COPYUID: moved, its new UID unknown (found again by
                             // its witness). So too a copy that leaves nothing to take away.
                             None if has("MOVE") || stays => (s::Outcome::Uncertain, None),
@@ -707,5 +828,59 @@ impl Imap {
                 replacement,
             }],
         })
+    }
+}
+
+#[cfg(test)]
+mod copies_tests {
+    use super::*;
+    use imap_next::imap_types::extensions::uidplus::UidSet;
+    use std::num::NonZeroU32;
+
+    fn said(from: Vec<UidElement>, to: Vec<UidElement>) -> Vec<Code<'static>> {
+        let set = |v: Vec<UidElement>| UidSet(v.try_into().expect("not empty"));
+        vec![Code::CopyUid { uid_validity: n(7), source: set(from), destination: set(to) }]
+    }
+    fn n(v: u32) -> NonZeroU32 {
+        NonZeroU32::new(v).expect("a number")
+    }
+    /// Taken away is only what the server names one copy for, each its own.
+    #[test]
+    fn a_copy_is_known_only_where_each_has_one() {
+        use UidElement::{Range, Single};
+        let good = said(vec![Single(n(3)), Range(n(5), n(6))], vec![Range(n(20), n(22))]);
+        assert_eq!(copies(&good, &[3, 5, 6]), BTreeMap::from([(3, (7, 20)), (5, (7, 21)), (6, (7, 22))]));
+        assert_eq!(copies(&good, &[5]), BTreeMap::from([(5, (7, 21))]), "only what was asked for");
+        assert_eq!(copies(&said(vec![Single(n(3))], vec![Single(n(20))]), &[3, 4]), BTreeMap::from([(3, (7, 20))]), "one of two was copied");
+        assert_eq!(copies(&said(vec![Range(n(3), n(5))], vec![Range(n(20), n(21))]), &[3, 5]), BTreeMap::from([(3, (7, 20)), (5, (7, 21))]), "4 was gone long ago");
+        assert!(copies(&said(vec![Range(n(3), n(5))], vec![Single(n(20))]), &[3, 4, 5]).is_empty(), "too few copies");
+        assert!(copies(&said(vec![Single(n(3)), Single(n(4))], vec![Single(n(20)), Single(n(20))]), &[3, 4]).is_empty(), "one copy for two");
+        assert!(copies(&[Code::ReadWrite], &[3]).is_empty(), "nothing said");
+        assert!(copies(&said(vec![Single(n(3)), Single(n(3))], vec![Single(n(20)), Single(n(21))]), &[3, 4]).is_empty(), "one original twice");
+    }
+    /// The server can say it in more than one answer. Two that don't agree prove nothing, of any mail.
+    #[test]
+    fn answers_that_contradict_each_other_prove_nothing() {
+        use UidElement::Single;
+        let one = |old: u32, new: u32| said(vec![Single(n(old))], vec![Single(n(new))]).remove(0);
+        assert_eq!(copies(&[one(3, 20), one(4, 21)], &[3, 4]), BTreeMap::from([(3, (7, 20)), (4, (7, 21))]), "one answer for each");
+        assert_eq!(copies(&[one(3, 20), one(3, 20)], &[3, 4]), BTreeMap::from([(3, (7, 20))]), "said twice");
+        assert!(copies(&[one(3, 20), one(4, 20)], &[3, 4]).is_empty(), "one copy for two");
+        assert!(copies(&[one(3, 20), one(9, 20)], &[3, 4]).is_empty(), "also where the other wasn't asked for");
+        assert!(copies(&[one(3, 20), one(3, 21)], &[3, 4]).is_empty(), "two copies of one");
+        let bad = said(vec![Single(n(4)), Single(n(5))], vec![Single(n(22))]).remove(0);
+        assert!(copies(&[one(3, 20), bad], &[3, 4, 5]).is_empty(), "one that contradicts itself");
+    }
+    /// UID ranges are counted directly instead of expanding every UID into memory, and
+    /// inconsistent copy responses are rejected.
+    #[test]
+    fn copy_ranges_are_counted_without_expanding() {
+        use UidElement::{Range, Single};
+        // (Longer than what is still written out, `most`.)
+        let wide = || Range(n(1), n(5_000));
+        assert!(copies(&said(vec![Single(n(3))], vec![wide()]), &[3]).is_empty());
+        assert!(copies(&said(vec![wide()], vec![wide()]), &[3]).is_empty());
+        assert!(copies(&said(vec![wide()], vec![Single(n(20))]), &[3, 4]).is_empty(), "one copy for two");
+        assert_eq!(copies(&said(vec![wide()], vec![Range(n(20), n(21))]), &[4, 3]), BTreeMap::from([(3, (7, 20)), (4, (7, 21))]));
     }
 }

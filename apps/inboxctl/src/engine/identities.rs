@@ -98,11 +98,11 @@ pub(super) fn run(cl: &mut Client, args: &[&str]) -> Result<()> {
         return Err("delivery-check sends real mail as your addresses: add --allow-send (sending is allowed for this run only)".into());
     }
     let names = accounts_named(args);
-    let catalog = inbox_store::Store::open(&cl.path, false)?.catalog()?;
-    let find = |n: &str| catalog.accounts.iter().find(|x| x.name == n || x.id == n).cloned();
-    let Some(x) = names.first().and_then(|n| find(n)) else { return Err("delivery-check ACCOUNT [OTHER] --from ADDRESS --to ADDRESS --allow-send, or ACCOUNT --identities [--all-pairs] --allow-send".into()) };
+    let st = inbox_store::Store::open(&cl.path, false)?;
+    let find = |n: &str| super::delivery::account(&st, n);
+    let Some(x) = names.first().map(|n| find(n)).transpose()?.flatten() else { return Err("delivery-check ACCOUNT [OTHER] --from ADDRESS --to ADDRESS --allow-send, or ACCOUNT --identities [--all-pairs] --allow-send".into()) };
     let y = match names.get(1) {
-        Some(n) => find(n).ok_or("both accounts must be in this profile")?,
+        Some(n) => find(n)?.ok_or("both accounts must be in this profile")?,
         None => x.clone(),
     };
     if x.kind != "google" || y.kind != "google" {

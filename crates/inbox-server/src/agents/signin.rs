@@ -193,7 +193,7 @@ async fn add_account(served: &Served, agents: &Agents, caller: &Caller, argument
 /// An account already signed in with Google, by this name or id; or why the accounts couldn't be read.
 async fn signed_in_with_google(served: &Served, name: &str) -> Result<bool, Fault> {
     match super::ask(served, Command::Directory).await? {
-        Answer::Directory(page) => Ok(page.accounts.iter().any(|a| a.info.kind == "google" && (a.info.name == name || a.info.id == name))),
+        Answer::Directory(page) => Ok(inbox_api::account_called(&page.accounts, name).is_some_and(|a| a.info.kind == "google")),
         _ => Err(Fault::Invalid),
     }
 }

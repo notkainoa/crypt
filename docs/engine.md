@@ -1125,7 +1125,9 @@ The person answers Accepted, Maybe or Declined, and that goes back to the organi
   60 days is read once, in the background, as the mail or its text comes. Accept stands on a row only
   while there is something to accept: not on an event that is over, called off (in a mail of its own
   too) or for somebody else, nor before its file is read. As an answer is sent it is checked once
-  more (`invitationOver`, `invitationOff`). On a copy of another computer's mailbox nothing is read,
+  more (`invitationOver`, `invitationOff`). When an event is over is one rule for the app and the engine
+  (`inbox_mail::invite::over_ms`), by the person's own clock. A mail with several open events is
+  answered from the mail only (`invitationSeveral`). On a copy of another computer's mailbox nothing is read,
   and the row is as it was. The table is derived: older builds ignore it, and it fills again.
 - **An IMAP account's other addresses** (schema 30, `account_address`): no server lists an account's
   aliases or custom-domain addresses, so the person says which are theirs.

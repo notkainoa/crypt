@@ -932,6 +932,7 @@ fn invite<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: Rea
         (Some(Kind::Cancellation), _) => Some("Canceled since, so there's nothing to answer."),
         (Some(Kind::Update), _) if answering => Some("Changed since: answer the newer invitation below."),
         (_, Kind::Cancellation) => Some("This event won't take place, so there's nothing to answer."),
+        _ if answering && f.replaced => Some("Changed since: look for a newer email about it."),
         _ if answering && given.is_none() && f.over(mail.clock()) => Some("This event is over."),
         _ => None,
     };
