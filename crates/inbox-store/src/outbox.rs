@@ -213,6 +213,7 @@ impl Store {
         &mut self,
         scope: &str,
         items: &[(String, String, MailAction)],
+        seen: &[inbox_api::Shown],
         now: i64,
     ) -> Result<Vec<Result<Option<i64>>>> {
         let mut meta: std::collections::HashMap<String, (WriteRights, bool)> = std::collections::HashMap::new();
@@ -223,17 +224,38 @@ impl Store {
                 meta.insert(a.clone(), (rights, google));
             }
         }
+        // For Read(true), exclude unread replies that arrived after what the caller saw.
+        let mut unseen_for_read: std::collections::HashMap<(String, String), Vec<String>> = std::collections::HashMap::new();
+        for (a, thread, act) in items {
+            if matches!(act, MailAction::Read(true))
+                && let Some(s) = seen.iter().find(|s| s.key.account == *a && s.key.id == *thread)
+            {
+                let came = self.unseen_mail(s)?;
+                if !came.is_empty() {
+                    unseen_for_read.insert((a.clone(), thread.clone()), came);
+                }
+            }
+        }
         let mut tx = self.db.transaction()?;
         let mut outcomes = Vec::with_capacity(items.len());
         let mut groups = std::collections::BTreeMap::new();
         for (a, thread, act) in items {
-            let ids = match Self::action_targets_in(&tx, scope, act, a, thread) {
+            let mut ids = match Self::action_targets_in(&tx, scope, act, a, thread) {
                 Ok(ids) => ids,
                 Err(e) => {
                     outcomes.push(Err(e));
                     continue;
                 }
             };
+            if matches!(act, MailAction::Read(true))
+                && let Some(came) = unseen_for_read.get(&(a.clone(), thread.clone()))
+            {
+                ids.retain(|id| !came.contains(id));
+                if ids.is_empty() {
+                    outcomes.push(Ok(None));
+                    continue;
+                }
+            }
             let (rights, google) = &meta[a];
             let sp = tx.savepoint()?;
             let op = match groups.get(a) {

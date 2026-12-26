@@ -350,7 +350,7 @@ fn box_row(b: &BoxInfo) -> Value {
 async fn conversations(served: &Served, agents: &Agents, args: &Value) -> Result<Value, CallError> {
     let mailbox = text(args, "mailbox")?.unwrap_or_else(|| "@inboxes".into());
     if let Some(split) = text(args, "split")? {
-        return splits::page(served, agents, args, &mailbox, split, String::new()).await;
+        return splits::page(served, agents, args, &mailbox, split, String::new(), None).await.map(|(v, _)| v);
     }
     let unread_only = flag(args, "unread_only")?;
     // Runway's All view has neither stacks nor day headings, so a limit counts conversations.
@@ -415,8 +415,28 @@ fn row(s: &Summary) -> Value {
     out
 }
 
+/// Snapshot of a conversation row with its exact millisecond date for `SubmitMailBatch` (`seen`).
+pub(super) fn shown(s: &Summary, stays: bool) -> inbox_api::Shown {
+    inbox_api::Shown {
+        key: s.key.clone(),
+        messages: Some(s.facts.messages),
+        date_ms: s.facts.date,
+        stays,
+    }
+}
+
 /// Conversations a search finds in this Mac's index, newest first.
 pub(super) async fn search(served: &Served, agents: &Agents, args: &Value, messages: bool) -> Result<Value, CallError> {
+    search_inner(served, agents, args, messages, None).await.map(|(v, _)| v)
+}
+
+/// Same local conversation search as `search`, also returning exact millisecond `Shown`
+/// snapshots directly from each `Summary` for batch unseen-reply checks.
+pub(super) async fn search_seen(served: &Served, agents: &Agents, args: &Value, stays: bool) -> Result<(Value, Vec<inbox_api::Shown>), CallError> {
+    search_inner(served, agents, args, false, Some(stays)).await
+}
+
+async fn search_inner(served: &Served, agents: &Agents, args: &Value, messages: bool, seen_stays: Option<bool>) -> Result<(Value, Vec<inbox_api::Shown>), CallError> {
     let query = required(args, "query")?;
     if query.chars().count() > 500 {
         return Err(CallError::Invalid("query must be 500 characters or fewer.".into()));
@@ -431,11 +451,11 @@ pub(super) async fn search(served: &Served, agents: &Agents, args: &Value, messa
         (Some(account), None) if split_search.is_some() => {
             let directory = match ask(served, Command::Directory).await {
                 Ok(Answer::Directory(page)) => page,
-                Err(f) => return Ok(refusal(fault_words(&f))),
-                _ => return Ok(refusal("Aplos Mail couldn't read the mailboxes.")),
+                Err(f) => return Ok((refusal(fault_words(&f)), Vec::new())),
+                _ => return Ok((refusal("Aplos Mail couldn't read the mailboxes."), Vec::new())),
             };
             let Some(inbox) = directory.boxes.iter().find(|b| b.account == account && b.role == "inbox") else {
-                return Ok(refusal("This account has no inbox mailbox."));
+                return Ok((refusal("This account has no inbox mailbox."), Vec::new()));
             };
             inbox.id.clone()
         }
@@ -448,22 +468,22 @@ pub(super) async fn search(served: &Served, agents: &Agents, args: &Value, messa
     let cursor = text(args, "cursor")?;
     let automatic = args.get("remote").is_none();
     if remote || automatic && cursor.as_deref().is_some_and(|s| s.starts_with("remote:")) {
-        return watchers::search(served, agents, args, mailbox, words, split, messages, true).await;
+        return watchers::search(served, agents, args, mailbox, words, split, messages, true, seen_stays).await;
     }
-    let local = if messages {
-        watchers::search(served, agents, args, mailbox.clone(), words.clone(), split.clone(), true, false).await?
+    let (local, seen) = if messages {
+        watchers::search(served, agents, args, mailbox.clone(), words.clone(), split.clone(), true, false, seen_stays).await?
     } else if let Some(id) = &split {
-        splits::page(served, agents, args, &mailbox, id.clone(), words.clone()).await?
+        splits::page(served, agents, args, &mailbox, id.clone(), words.clone(), seen_stays).await?
     } else {
-        search_conversations(served, agents, args, mailbox.clone(), words.clone()).await?
+        search_conversations(served, agents, args, mailbox.clone(), words.clone(), seen_stays).await?
     };
-    let Some(content) = local.get("structuredContent") else { return Ok(local) };
+    let Some(content) = local.get("structuredContent") else { return Ok((local, seen)) };
     // Preserve local paging/ranking when the index can answer. A provider cursor
     // remembers how its first page was obtained, even if indexing has since finished.
     if automatic && cursor.is_none() && !words.is_empty() && (content["total"] == 0 || content["indexing"].as_u64().unwrap_or(0) > 0) {
-        return watchers::search(served, agents, args, mailbox, words, split, messages, true).await;
+        return watchers::search(served, agents, args, mailbox, words, split, messages, true, seen_stays).await;
     }
-    Ok(local)
+    Ok((local, seen))
 }
 
 /// The words a query, or the saved tab it names, means to leave out and can't ("-acme").
@@ -479,25 +499,26 @@ pub(super) async fn lost_words(agents: &Agents, query: &str, split: Option<&str>
     lost
 }
 
-async fn search_conversations(served: &Served, agents: &Agents, args: &Value, mailbox: String, query: String) -> Result<Value, CallError> {
+async fn search_conversations(served: &Served, agents: &Agents, args: &Value, mailbox: String, query: String, seen_stays: Option<bool>) -> Result<(Value, Vec<inbox_api::Shown>), CallError> {
     let limit = number(args, "limit", 1, 200, 30)?;
     let after = text(args, "cursor")?;
     let page = match ask(served, Command::SearchMail { text: query, scope: mailbox, limit, after }).await {
         Ok(Answer::SearchPage(page)) => page,
-        Ok(_) => return Ok(refusal("Aplos Mail couldn't search the mail.")),
-        Err(fault) => return Ok(refusal(fault_words(&fault))),
+        Ok(_) => return Ok((refusal("Aplos Mail couldn't search the mail."), Vec::new())),
+        Err(fault) => return Ok((refusal(fault_words(&fault)), Vec::new())),
     };
     let summaries = page.hits.iter().skip(page.top).map(|h| &h.row);
+    let seen = seen_stays.map(|stays| summaries.clone().map(|s| shown(s, stays)).collect()).unwrap_or_default();
     let mut conversations = summaries.clone().map(row).collect::<Vec<_>>();
     if let Err(answer) = splits::label(served, agents, &mut conversations, summaries.map(|r| r.key.clone()).collect()).await {
-        return Ok(answer);
+        return Ok((answer, Vec::new()));
     }
     let mut out = json!({ "conversations": conversations, "total": page.total, "remote":watchers::local() });
     when(&mut out, "more", page.more, json!(true));
     when(&mut out, "next", page.next.is_some(), json!(page.next));
     when(&mut out, "rejected", !page.rejected.is_empty(), json!(page.rejected));
     when(&mut out, "indexing", page.indexing > 0, json!(page.indexing));
-    Ok(ok(out))
+    Ok((ok(out), seen))
 }
 
 /// A conversation's newest page, oldest first within it, fetching text that isn't here yet.

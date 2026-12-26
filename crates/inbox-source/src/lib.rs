@@ -71,6 +71,9 @@ impl ProviderFailure {
         if self.reason == "noAi" {
             return "The person chose No AI in Aplos Mail. Only they can choose one again, in Settings.";
         }
+        if self.reason == "cameMeanwhile" {
+            return "A new reply came in, so this conversation stayed.";
+        }
         match self.kind {
             FailureKind::RateLimited => "The provider asked Aplos Mail to slow down.",
             FailureKind::Permission => "The provider denied permission for this mail request.",

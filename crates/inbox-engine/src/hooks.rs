@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(intent(&off), None);
         let all = Command::SubmitMailAll { scope: "@inboxes".into(), revision: 1, action: MailAction::Archive, except: vec![] };
         assert_eq!(intent(&all), None);
-        let preview = Command::SubmitMailBatch { preview: true, scope: "@live".into(), conversations: vec!["c1".into()], action: Some(MailAction::Archive) };
+        let preview = Command::SubmitMailBatch { preview: true, scope: "@live".into(), conversations: vec!["c1".into()], action: Some(MailAction::Archive), seen: vec![] };
         assert_eq!(intent(&preview), None);
         assert_eq!(intent(&Command::Directory), None);
     }

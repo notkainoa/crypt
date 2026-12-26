@@ -148,7 +148,7 @@ pub fn command(req: &Req) -> Command {
         Req::Summary { op, parts: true } => Command::BulkParts(op),
         Req::SearchMail { text, scope, after } => Command::SearchMail { limit: if after.is_none() { crate::mail::FIND_FIRST } else { crate::mail::FIND_PAGE }, text, scope, after },
         // Only the preview: it reads the rows and changes nothing.
-        Req::FoundRows { keys } => Command::SubmitMailBatch { preview: true, scope: "@live".into(), conversations: keys.into_iter().map(|k| k.id).collect(), action: None },
+        Req::FoundRows { keys } => Command::SubmitMailBatch { preview: true, scope: "@live".into(), conversations: keys.into_iter().map(|k| k.id).collect(), action: None, seen: vec![] },
         Req::Named { words } => Command::SearchMail { text: crate::mail::person::from_query(&words), scope: "@live".into(), limit: 16, after: None },
         Req::DraftRows { account } => Command::DraftRows { account, limit: 300 },
         Req::CloseReader => Command::CloseReader,

@@ -14,7 +14,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "update_conversations",
             "title": "Change conversations",
-            "description": "Changes conversations: mark them done, put them back in the inbox, mark them read or unread, star or unstar them, trash them, mark them as spam or not, add or remove a label, or move them. For “here” or “get me to zero”, read current_view and list that mailbox and split first. Pass either 1–200 explicit ids or a local search query (up to 500 matches, optionally scoped). Query previews have count and up to ten rows; limit caps both preview count and application. One undo_id takes back the entire batch; count is the number changed (zero means no undo).",
+            "description": "Changes conversations: mark them done, put them back in the inbox, mark them read or unread, star or unstar them, trash them, mark them as spam or not, add or remove a label, or move them. For “here” or “get me to zero”, read current_view and list that mailbox and split first. Pass either 1–200 explicit ids or a local search query (up to 500 matches, optionally scoped). Query updates skip any conversation that got a newer unread reply since the search; passing conversation ids alone does not check for newer replies. Query previews have count and up to ten rows; limit caps both preview count and application. One undo_id takes back the entire batch; count is the number changed (zero means no undo).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -176,7 +176,7 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
             return Ok(refusal(format!("Aplos Mail can't leave words out of a search yet, so {} would be found too. No mail was changed. Search without it and pass the ids you mean as conversations.", lost.join(", "))));
         }
     }
-    let conversations = if query.is_some() {
+    let (conversations, seen) = if query.is_some() {
         let limit = super::tools::number(arguments, "limit", 1, 500, 500)?;
         let mut search_args = json!({"query":query, "remote":false});
         for key in ["account", "mailbox", "split"] {
@@ -188,9 +188,11 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
             }
         }
         let mut ids = Vec::new();
+        let mut seen = Vec::new();
+        let stays = matches!(same, Some(MailAction::Read(_) | MailAction::Star(_)));
         loop {
             search_args["limit"] = json!(if dry_run { limit.min(10) } else { (limit - ids.len()).min(200) });
-            let result = super::tools::search(served, agents, &search_args, false).await?;
+            let (result, page_seen) = super::tools::search_seen(served, agents, &search_args, stays).await?;
             let page = &result["structuredContent"];
             let Some(rows) = page["conversations"].as_array() else { return Ok(result); };
             if page["rejected"].as_array().is_some_and(|r| !r.is_empty()) {
@@ -209,10 +211,11 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
                 let id = row["id"].as_str().ok_or_else(|| CallError::Invalid("Missing conversation id.".into()))?;
                 ids.push(id.to_owned());
             }
+            seen.extend(page_seen);
             if ids.len() >= limit || page["next"].is_null() { break; }
             search_args["cursor"] = page["next"].clone();
         }
-        ids
+        (ids, seen)
     } else {
         if ["split","account","mailbox","limit"].iter().any(|k| args.contains_key(*k)) {
             return Err(CallError::Invalid("split, account, mailbox and limit select a query.".into()));
@@ -221,7 +224,7 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
         if !(1..=200).contains(&ids.len()) || ids.iter().any(|id| id.trim().is_empty()) {
             return Err(CallError::Invalid("Provide 1 to 200 nonempty conversation ids.".into()));
         }
-        ids
+        (ids, Vec::new())
     };
     if conversations.is_empty() { return Ok(ok(json!({"count":0,"undo_id":null}))); }
     // The list the action is taken from: where those conversations were shown.
@@ -239,6 +242,7 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
                 scope: "@live".to_owned(),
                 conversations: conversations.clone(),
                 action: None,
+                seen: vec![],
             },
         )
         .await
@@ -279,6 +283,7 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
             scope: scope.to_owned(),
             conversations: conversations.clone(),
             action: same,
+            seen,
         },
     )
     .await
@@ -526,6 +531,210 @@ fn integer(args: &Map<String, Value>, name: &str) -> Result<Option<i64>, CallErr
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_i64().map(Some).ok_or_else(|| CallError::Invalid(format!("{name} must be a whole number."))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_source::{Actor, Change, ChangePage, Collection, Conversation, Discovery, Entry, Feature, Filing, PageEnd, Role, Support};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn query_seen_snapshot_preserves_milliseconds_and_came_meanwhile_sentence() {
+        // Point 2: cameMeanwhile has its own clear sentence.
+        let failure = inbox_source::ProviderFailure::local(
+            inbox_source::FailureKind::InvalidRequest,
+            "cameMeanwhile",
+        );
+        assert_eq!(
+            failure.sentence(),
+            "A new reply came in, so this conversation stayed."
+        );
+        assert!(
+            fault_words(&Fault::Provider(failure)).contains("A new reply came in, so this conversation stayed.")
+        );
+
+        // Point 1: a Gmail-style timestamp with sub-second milliseconds (.750) must NOT be
+        // truncated to whole seconds in the `seen` snapshot captured by `tools::search_seen`,
+        // or an already-seen unread message is falsely flagged by `unseen_mail` once another
+        // (read/sent) message bumps message_count, and Read(true) leaves already-seen mail unread.
+        let dir = std::env::temp_dir().join(format!(
+            "aplos-writes-ms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t_ms: i64 = 1_760_000_000_750;
+        let msg = |key: &str, date_ms: i64, unread: bool, box_id: &str| {
+            Change::Entry(Entry {
+                key: key.into(),
+                conversation: "c1".into(),
+                author: Actor { name: "Ana".into(), endpoint: Some("ana@example.test".into()) },
+                to: vec![Actor { name: "Me".into(), endpoint: Some("me@example.test".into()) }],
+                cc: vec![],
+                preview: "Hello".into(),
+                date_ms,
+                unread,
+                starred: false,
+                collections: vec![box_id.into()],
+                parts: vec![],
+                quoted: None,
+                size_estimate: Some(100),
+                invite: None,
+            })
+        };
+        {
+            let mut store = inbox_store::Store::create(&dir, None, true).unwrap();
+            store.init_credentials().unwrap();
+            store.init_google().unwrap();
+            store.init_outbox().unwrap();
+            store.init_submissions().unwrap();
+            store.init_attachments().unwrap();
+            store.init_search().unwrap();
+            store.init_local_journal().unwrap();
+            store.enable_projection(0).unwrap();
+            let inbox = Collection { key: "a:inbox".into(), name: "Inbox".into(), role: Role::Inbox };
+            let sent = Collection { key: "a:sent".into(), name: "Sent".into(), role: Role::Sent };
+            let discovery = Discovery {
+                account: "a".into(),
+                name: "Mail".into(),
+                source_kind: "google".into(),
+                identity: Actor { name: "Me".into(), endpoint: Some("me@example.test".into()) },
+                mark_hue: 0.4,
+                filing: Filing::Labels,
+                capabilities: vec![(Feature::Archive, Support::Native), (Feature::Read, Support::Native)],
+                stream: "seed".into(),
+                collections: vec![inbox.clone(), sent.clone()],
+                label_colors: vec![],
+            };
+            store.register(&discovery).unwrap();
+            store
+                .ingest(
+                    "a",
+                    "seed",
+                    ChangePage {
+                        changes: vec![
+                            Change::Collection(inbox),
+                            Change::Collection(sent),
+                            Change::Conversation(Conversation {
+                                key: "c1".into(),
+                                title: "Subsecond test".into(),
+                                last_ms: t_ms,
+                                category: "People".into(),
+                                team: false,
+                            }),
+                            msg("e1", t_ms, true, "a:inbox"),
+                        ],
+                        end: PageEnd::Complete("1".into()),
+                    },
+                )
+                .unwrap();
+        }
+
+        // Start a real in-process Served + Agents and call `tools::search_seen` (what
+        // `update_conversations` uses for query-based batches).
+        let handle = tokio::runtime::Handle::current();
+        let place = crate::mesh::reach::Place::Lab(crate::mesh::reach::Lab { machine: "lab".into(), name: "Lab".into(), ..crate::mesh::reach::Lab::default() });
+        let mesh = crate::mesh::Core::open(&dir, "lab", false, place, handle.clone()).await;
+        let mut options = inbox_engine::Options::new(&dir);
+        options.fixture = true;
+        options.demo = false;
+        options.automatic_sync = false;
+        options.prefetch = false;
+        let hub = crate::hub::Hub::start(options, handle.clone()).unwrap();
+        let auth = std::sync::Arc::new(crate::auth::Auth::open(&dir).unwrap());
+        let remote = crate::tunnel::Remote::new(handle, 1, dir.clone());
+        let guard = std::sync::Arc::new(crate::guard::Guard::new(auth.clone(), "secret".to_owned(), 1, remote.status()).unwrap());
+        let served = std::sync::Arc::new(Served {
+            hub,
+            auth,
+            pairing: crate::pairing::Pairing::new(),
+            remote,
+            guard,
+            mesh,
+            streams: std::sync::Arc::default(),
+            site: crate::web::Site::find(),
+            images: None,
+            pictures: inbox_store::image_cache::ImageDiskCache::open(&dir),
+            port: 1,
+            version: "lab".to_owned(),
+            stop: tokio::sync::watch::channel(false).0,
+        });
+        for _ in 0..200 {
+            if matches!(ask(&served, Command::Directory).await, Ok(Answer::Directory(_))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let agents = Agents {
+            profile: dir.clone(),
+            clients: crate::agents::clients::Clients::open(&dir),
+            sessions: crate::agents::mcp::Sessions::default(),
+            desktop: crate::agents::native_controls::Desktop::default(),
+            preferences: crate::agents::desktop_preferences::Preferences::open(&dir),
+            owned: crate::agents::scope::Owned::default(),
+            hooks: crate::agents::hooks::Shared::open(&dir),
+        };
+
+        let (_, seen_list) = crate::agents::tools::search_seen(
+            &served,
+            &agents,
+            &json!({"query": "Subsecond", "remote": false}),
+            false,
+        )
+        .await
+        .ok()
+        .expect("search_seen");
+        let seen = seen_list.into_iter().find(|s| s.key.id == "c1").expect("seen snapshot for c1");
+        assert_eq!(seen.date_ms, t_ms, "seen snapshot must preserve exact millisecond timestamp");
+        assert_eq!(seen.messages, Some(1));
+        served.hub.stop(Duration::from_secs(5)).await;
+
+        // Verify against Store: a read/sent message joining does NOT falsely flag e1 as unseen,
+        // and when a newer unread reply e2 arrives, Read(true) marks e1 read and leaves e2 unread.
+        let mut store = inbox_store::Store::open(&dir, true).unwrap();
+        store
+            .ingest(
+                "a",
+                "seed",
+                ChangePage {
+                    changes: vec![msg("e-sent", t_ms - 500, false, "a:sent")],
+                    end: PageEnd::Complete("2".into()),
+                },
+            )
+            .unwrap();
+        let unseen = store.unseen_mail(&seen).unwrap();
+        assert!(
+            unseen.is_empty(),
+            "already-seen unread message at sub-second ms must NOT be falsely flagged as unseen: {unseen:?}"
+        );
+
+        store
+            .ingest(
+                "a",
+                "seed",
+                ChangePage {
+                    changes: vec![msg("e2", t_ms + 5_000, true, "a:inbox")],
+                    end: PageEnd::Complete("3".into()),
+                },
+            )
+            .unwrap();
+        let mut seen_read = seen.clone();
+        seen_read.stays = true;
+        let targets = store
+            .targets_seen("@inboxes", &MailAction::Read(true), "a", "c1", &[seen_read])
+            .unwrap();
+        assert_eq!(
+            targets,
+            Some(vec!["e1".to_owned()]),
+            "Read(true) must mark seen e1 read and leave newer e2 unread"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

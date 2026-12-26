@@ -3108,14 +3108,15 @@ impl Worker {
                 scope,
                 conversations,
                 action,
+                seen,
             } => {
                 if conversations.is_empty() || conversations.len() > 500 {
                     return Err(Fault::Invalid);
                 }
                 let owners = self.store.thread_owners(&conversations)?;
                 if preview {
-                    let mut seen = BTreeSet::new();
-                    let hits = conversations.iter().filter(|id| seen.insert(*id)).filter_map(|id| {
+                    let mut uniq = BTreeSet::new();
+                    let hits = conversations.iter().filter(|id| uniq.insert(*id)).filter_map(|id| {
                         owners.get(id).map(|a| inbox_store::search::Hit { account: a.clone(), conversation: id.clone() })
                     }).take(10).collect::<Vec<_>>();
                     let rows = crate::list::hit_rows(&self.store, &hits)?;
@@ -3123,6 +3124,7 @@ impl Worker {
                     return Ok(());
                 }
                 self.space_ok()?;
+                let arrived: BTreeSet<Key> = self.store.came_since(&seen)?.into_iter().collect();
                 let mut outcomes: Vec<Option<MailBatchOutcome>> = vec![None; conversations.len()];
                 let mut valid_indices: Vec<usize> = Vec::with_capacity(conversations.len());
                 let mut valid_items: Vec<(String, String, MailAction)> = Vec::with_capacity(conversations.len());
@@ -3133,6 +3135,10 @@ impl Worker {
                         outcomes[idx] = Some(MailBatchOutcome::NotFound);
                         continue;
                     };
+                    if arrived.contains(&Key::new(account.clone(), id.clone())) {
+                        outcomes[idx] = Some(MailBatchOutcome::Failed(came_meanwhile()));
+                        continue;
+                    }
                     if !rights_ok.contains_key(&account) {
                         rights_ok.insert(account.clone(), self.require_mail_writes(&account));
                     }
@@ -3163,7 +3169,7 @@ impl Worker {
                 }
                 if !valid_items.is_empty() {
                     let now = jiff::Timestamp::now().as_millisecond();
-                    let results = self.store.queue_mail_batch(&scope, &valid_items, now)?;
+                    let results = self.store.queue_mail_batch(&scope, &valid_items, &seen, now)?;
                     let mut touched_accounts = BTreeSet::new();
                     let mut touched_keys = Vec::new();
                     // Those that wait in Later, too, under the same Undo.

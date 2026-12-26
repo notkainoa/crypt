@@ -987,6 +987,7 @@ mod adaptive_tests {
                 scope: "@inboxes".into(),
                 conversations: batch_ids,
                 action: Some(MailAction::Archive),
+                seen: vec![],
             },
         );
         match res {
@@ -1041,6 +1042,103 @@ mod adaptive_tests {
             other => panic!("expected Recommendations, got {other:?}"),
         };
         assert!(recs.is_empty(), "bulk wipe created false recs: {recs:?}");
+
+        assert!(e.stop_within(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn submit_mail_batch_leaves_conversations_with_unseen_replies_alone() {
+        let prof = Profile::new("batch-came-meanwhile");
+        let now = LocalClock::now().now_ms;
+        let t0 = now - 60_000;
+        let t1 = now - 10_000;
+        {
+            let mut st = seed_writable_google_account(&prof.0);
+            // Two inbox conversations: c1 will get a newer unread reply, c2 stays as seen.
+            ingest(&mut st, "c1", "e1", "Ana", "ana@example.test", "People", t0, true, None);
+            ingest(&mut st, "c2", "e2", "Ben", "ben@example.test", "People", t0, true, None);
+            // Newer unread reply arrives on c1 after caller saw 1 message at t0.
+            ingest(&mut st, "c1", "e1-reply", "Ana", "ana@example.test", "People", t1, true, None);
+            st.checkpoint().expect("checkpoint");
+        }
+
+        let mut e = start_engine(&prof.0);
+        let seen = vec![
+            inbox_api::Shown {
+                key: Key::new("acct1", "c1"),
+                messages: Some(1),
+                date_ms: t0,
+                stays: false,
+            },
+            inbox_api::Shown {
+                key: Key::new("acct1", "c2"),
+                messages: Some(1),
+                date_ms: t0,
+                stays: false,
+            },
+        ];
+
+        // 1. Batch Archive: c1 must be refused with `cameMeanwhile`, while c2 archives cleanly.
+        let res = ask(
+            &mut e,
+            Command::SubmitMailBatch {
+                preview: false,
+                scope: "@inboxes".into(),
+                conversations: vec!["c1".into(), "c2".into()],
+                action: Some(MailAction::Archive),
+                seen,
+            },
+        );
+        match res {
+            Answer::MailBatch(outcomes) => {
+                assert_eq!(outcomes.len(), 2);
+                assert!(
+                    matches!(&outcomes[0], MailBatchOutcome::Failed(Fault::Provider(p)) if p.reason == "cameMeanwhile"),
+                    "conversation with unseen reply must be refused with cameMeanwhile, got {:?}",
+                    outcomes[0]
+                );
+                assert!(
+                    matches!(outcomes[1], MailBatchOutcome::Done(_)),
+                    "untouched conversation must still archive cleanly, got {:?}",
+                    outcomes[1]
+                );
+            }
+            other => panic!("expected MailBatch, got {other:?}"),
+        }
+
+        // 2. Batch Read(true) with `stays: true`: marks original e1 read but leaves newer unread
+        //    reply e1-reply unread.
+        let seen_read = vec![inbox_api::Shown {
+            key: Key::new("acct1", "c1"),
+            messages: Some(1),
+            date_ms: t0,
+            stays: true,
+        }];
+        let res_read = ask(
+            &mut e,
+            Command::SubmitMailBatch {
+                preview: false,
+                scope: "@inboxes".into(),
+                conversations: vec!["c1".into()],
+                action: Some(MailAction::Read(true)),
+                seen: seen_read,
+            },
+        );
+        assert!(matches!(res_read, Answer::MailBatch(ref v) if matches!(v.as_slice(), [MailBatchOutcome::Done(_)])));
+        let page = match ask(
+            &mut e,
+            Command::Reader {
+                key: Key::new("acct1", "c1"),
+                after: None,
+            },
+        ) {
+            Answer::Reader(p) => p,
+            other => panic!("expected Reader, got {other:?}"),
+        };
+        let orig = page.messages.iter().find(|m| m.header.id == "e1").expect("e1");
+        let reply = page.messages.iter().find(|m| m.header.id == "e1-reply").expect("e1-reply");
+        assert!(!orig.header.unread, "seen message should be marked read");
+        assert!(reply.header.unread, "newer unread reply must stay unread");
 
         assert!(e.stop_within(Duration::from_secs(10)));
     }

@@ -47,7 +47,8 @@ pub(super) async fn search(
     split: Option<String>,
     messages: bool,
     remote: bool,
-) -> Result<Value, CallError> {
+    seen_stays: Option<bool>,
+) -> Result<(Value, Vec<inbox_api::Shown>), CallError> {
     let limit = if messages { number(args, "limit", 1, 50, 20)? } else { number(args, "limit", 1, 200, 30)? };
     let mut hash = DefaultHasher::new();
     (&scope, &words, &split, messages, remote).hash(&mut hash);
@@ -94,7 +95,7 @@ pub(super) async fn search(
     let saved = if split.is_some() {
         match agents.preferences.splits().await {
             Ok(v) => v,
-            Err(e) => return Ok(refusal(e)),
+            Err(e) => return Ok((refusal(e), Vec::new())),
         }
     } else {
         vec![]
@@ -116,8 +117,8 @@ pub(super) async fn search(
             total,
             rows,
         }) => (messages, indexing, total, rows),
-        Ok(_) => return Ok(refusal("Aplos Mail couldn't read the matching messages.")),
-        Err(f) => return Ok(refusal(fault_words(&f))),
+        Ok(_) => return Ok((refusal("Aplos Mail couldn't read the matching messages."), Vec::new())),
+        Err(f) => return Ok((refusal(fault_words(&f)), Vec::new())),
     };
     let has_more = hits.len() > limit;
     hits.truncate(limit);
@@ -132,6 +133,7 @@ pub(super) async fn search(
     });
     let mut keys = Vec::new();
     let mut values = Vec::new();
+    let mut seen = Vec::new();
     for hit in hits {
         let key = Key::new(&hit.account, &hit.conversation_id);
         let value = if messages {
@@ -142,6 +144,9 @@ pub(super) async fn search(
             value["date"] = json!(iso(hit.date_ms));
             value
         } else if let Some(summary) = rows.iter().find(|s| s.key == key) {
+            if let Some(stays) = seen_stays {
+                seen.push(shown(summary, stays));
+            }
             row(summary)
         } else {
             continue;
@@ -150,7 +155,7 @@ pub(super) async fn search(
         values.push(value);
     }
     if let Err(failure) = splits::label(served, agents, &mut values, keys).await {
-        return Ok(failure);
+        return Ok((failure, Vec::new()));
     }
     let mut out = json!({"total":total,"remote":report});
     out[if messages {
@@ -160,5 +165,5 @@ pub(super) async fn search(
     }] = json!(values);
     when(&mut out, "next", has_more, json!(next));
     when(&mut out, "indexing", indexing > 0, json!(indexing));
-    Ok(ok(out))
+    Ok((ok(out), seen))
 }
