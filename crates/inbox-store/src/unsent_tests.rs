@@ -207,8 +207,10 @@ fn an_answer_from_before_does_not_go_again() -> Result<()> {
     say_in(&mut m, "s", "answered", AiChatRole::Assistant)?;
     // And every start after it.
     m.st.init_triage()?;
-    let ids = |v: Vec<AiChatMessage>| v.into_iter().map(|m| m.id).collect::<Vec<_>>();
-    assert_eq!(ids(m.st.chat_messages_to_send("s")?), ["asked-before", "asked", "answered"]);
-    assert_eq!(m.st.chat_messages("s")?.len(), 4, "the person still sees them all");
+    let words = |v: Vec<AiChatMessage>| v.into_iter().map(|m| (m.text, m.stays_here)).collect::<Vec<_>>();
+    let as_said = |old: &str| [("asked-before", false), (old, true), ("asked", false), ("answered", false)].map(|(t, s)| (t.to_owned(), s));
+    // Its turn stays, so no question follows another.
+    assert_eq!(words(m.st.chat_messages_to_send("s")?), as_said("(Earlier answer left out.)"));
+    assert_eq!(words(m.st.chat_messages("s")?), as_said("answered-before"), "the person still sees them all");
     Ok(())
 }

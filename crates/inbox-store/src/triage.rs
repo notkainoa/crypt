@@ -1204,6 +1204,21 @@ impl Store {
         Ok(())
     }
 
+    /// Give back what was set aside for something that asked no provider after all.
+    pub fn release_ai_tokens(&mut self, now_ms: i64, lane: &str, reserved: u64) -> Result<()> {
+        let reserved = i64::try_from(reserved).unwrap_or(i64::MAX);
+        self.db.execute("UPDATE triage_usage SET reserved=max(0,reserved-?3) WHERE day=?1 AND lane=?2 AND provider='' AND model=''", params![usage_day(now_ms), lane, reserved])?;
+        Ok(())
+    }
+
+    /// Give back what was still set aside when the engine last stopped: nobody asks for it any more.
+    pub fn release_stale_ai_tokens(&mut self) -> Result<()> {
+        if self.has_table("triage_usage")? {
+            self.db.execute("UPDATE triage_usage SET reserved=0 WHERE reserved!=0", [])?;
+        }
+        Ok(())
+    }
+
     /// Tokens spent today (reservations included), every lane.
     pub fn ai_tokens_today(&self, now_ms: i64) -> Result<u64> {
         if !self.has_table("triage_usage")? {
@@ -1896,9 +1911,10 @@ impl Store {
         if !self.has_table("ai_chat_messages")? {
             return Ok(vec![]);
         }
-        let mut st = self.db.prepare_cached("SELECT id,session_id,role,text,scope_json,citations_json,proposals_json,status,model,created_ms FROM ai_chat_messages WHERE session_id=?1 ORDER BY seq")?;
+        let upto: i64 = self.db.prepare_cached(&format!("SELECT coalesce(max(CAST(substr(name,{}) AS INTEGER)),0) FROM draft_migration WHERE name LIKE '{OLD_ANSWERS}%'", OLD_ANSWERS.len() + 1))?.query_row([], |r| r.get(0))?;
+        let mut st = self.db.prepare_cached("SELECT id,session_id,role,text,scope_json,citations_json,proposals_json,status,model,created_ms,role='assistant' AND created_ms<=?2 FROM ai_chat_messages WHERE session_id=?1 ORDER BY seq")?;
         Ok(st
-            .query_map([session_id], |r| {
+            .query_map(params![session_id, upto], |r| {
                 Ok(AiChatMessage {
                     id: r.get(0)?,
                     session_id: r.get(1)?,
@@ -1910,17 +1926,17 @@ impl Store {
                     status: AiChatMessageStatus::from_slug(&r.get::<_, String>(7)?),
                     model: r.get(8)?,
                     created_ms: r.get(9)?,
+                    stays_here: r.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// `chat_messages` for an AI that is asked again in the same chat: without the answers an earlier
-    /// build wrote, which may quote a draft it read as mail. What the person wrote always goes.
+    /// `chat_messages` for an AI that is asked again in the same chat: without the words of the answers an
+    /// earlier build wrote, which may quote a draft it read as mail. What the person wrote always goes.
     pub fn chat_messages_to_send(&self, session_id: &str) -> Result<Vec<AiChatMessage>> {
         let mut said = self.chat_messages(session_id)?;
-        let upto: i64 = self.db.prepare_cached(&format!("SELECT coalesce(max(CAST(substr(name,{}) AS INTEGER)),0) FROM draft_migration WHERE name LIKE '{OLD_ANSWERS}%'", OLD_ANSWERS.len() + 1))?.query_row([], |r| r.get(0))?;
-        said.retain(|m| m.role == AiChatRole::User || m.created_ms > upto);
+        said.iter_mut().filter(|m| m.stays_here).for_each(AiChatMessage::left_out);
         Ok(said)
     }
 

@@ -936,6 +936,7 @@ fn ai_chat_scope_messages_sessions_and_events_round_trip() {
         status: AiChatMessageStatus::Done,
         created_ms: 1_760_000_123_000,
         model: Some("gemini-2.5-pro".into()),
+        stays_here: false,
     };
     assert_eq!(round_trip(&msg), msg);
 

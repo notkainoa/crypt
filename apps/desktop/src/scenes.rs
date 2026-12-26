@@ -1326,6 +1326,16 @@ pub const SCENES: &[Scene] = &[
     }),
     // An answer in Ask whose sources were too long to read whole.
     ("ask-read-in-part", ask_read_in_part),
+    // Ask while it reads on in mail it was shown the start of.
+    ("ask-reading-on", |s| {
+        ask_read_in_part(s);
+        let chat = &mut s.mail.unified_chat;
+        chat.messages.truncate(1);
+        chat.awaiting_run_start = true;
+        chat.streaming_steps = vec!["Searching your mail".into(), "Reading 3 matching conversations".into(), "Reading the rest of 2 emails".into()];
+        chat.streaming_step = chat.streaming_steps.last().cloned();
+        chat.rev += 1;
+    }),
     ("t3code-settings", |s| {
         preset(s, PresetId::Column);
         s.step(Event::SetTheme(inbox_core::ThemeId::of(inbox_core::Theme::T3Code)));

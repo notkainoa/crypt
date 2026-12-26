@@ -385,6 +385,123 @@ fn strip_quoted_and_sig(text: &str) -> String {
 
 /// Single-pass O(n) HTML scanner separating visible text + visible `<a>` links from hidden text.
 fn strip_html_visible_and_links(html: &str) -> (String, String, Vec<(String, String)>) {
+    strip_html(html, &[])
+}
+
+/// What an HTML mail shows its reader, and what it holds beside that: hidden by an element's own style
+/// or attributes, or by the mail's stylesheet.
+pub(crate) fn shown_and_hidden(html: &str) -> (String, String) {
+    let (shown, hidden, _) = strip_html(html, &hiding_rules(html));
+    (shown, hidden)
+}
+
+/// A stylesheet's rule that hides what it is for: the last part of its selector, as `p.note#x[y]`.
+struct Hides {
+    selector: String,
+    tag: String,
+    classes: Vec<String>,
+    id: Option<String>,
+    attrs: Vec<String>,
+}
+
+impl Hides {
+    /// None for one that says nothing of its own (`:hover` and the like only show for a moment).
+    fn new(selector: &str) -> Option<Self> {
+        let last = selector.split([' ', '>', '+', '~', '\n', '\t']).rfind(|p| !p.is_empty())?;
+        if last.contains(':') {
+            return None;
+        }
+        let mut of = Self { selector: selector.split_whitespace().collect::<Vec<_>>().join(" "), tag: String::new(), classes: vec![], id: None, attrs: vec![] };
+        let mut rest = last;
+        let word = |s: &str| s.find(['.', '#', '[']).unwrap_or(s.len());
+        let end = word(rest);
+        of.tag = rest[..end].trim_matches('*').to_ascii_lowercase();
+        rest = &rest[end..];
+        while let Some(kind) = rest.chars().next() {
+            rest = &rest[kind.len_utf8()..];
+            let end = if kind == '[' { rest.find(']').unwrap_or(rest.len()) } else { word(rest) };
+            let name = rest[..end].to_owned();
+            rest = rest[end..].trim_start_matches(']');
+            match kind {
+                '.' => of.classes.push(name),
+                '#' => of.id = Some(name),
+                _ => of.attrs.push(name.split(['=', '~', '^', '$', '*', '|']).next().unwrap_or_default().trim().to_owned()),
+            }
+        }
+        Some(of)
+    }
+
+    fn is_for(&self, tag: &str, attrs: &str) -> bool {
+        let class = extract_attr(attrs, "class").unwrap_or_default();
+        (self.tag.is_empty() || self.tag == tag)
+            && self.classes.iter().all(|c| class.split_whitespace().any(|h| h.eq_ignore_ascii_case(c)))
+            && self.id.as_ref().is_none_or(|id| extract_attr(attrs, "id").is_some_and(|h| h.trim().eq_ignore_ascii_case(id)))
+            && self.attrs.iter().all(|a| has_attr_name(attrs, a) || extract_attr(attrs, a).is_some())
+    }
+}
+
+/// The rules of a mail's stylesheets that hide something, on a screen as wide as a computer's.
+fn hiding_rules(html: &str) -> Vec<Hides> {
+    let mut rules = Vec::new();
+    let low = html.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(open) = low[at..].find("<style").map(|i| at + i) {
+        let Some(start) = low[open..].find('>').map(|i| open + i + 1) else { break };
+        let end = low[start..].find("</style").map_or(html.len(), |i| start + i);
+        let mut css = String::with_capacity(end - start);
+        let mut rest = &html[start..end];
+        while let Some(i) = rest.find("/*") {
+            css.push_str(&rest[..i]);
+            rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
+        }
+        css.push_str(rest);
+        read_rules(&css, &mut rules, 0);
+        at = end.max(open + 6);
+    }
+    rules
+}
+
+fn read_rules(css: &str, rules: &mut Vec<Hides>, depth: usize) {
+    let mut rest = css;
+    while let Some(open) = rest.find('{') {
+        // What stands before: `<!--`, and `@import ...;` and the like, have no block of their own.
+        let head = rest[..open].rsplit([';', '}']).next().unwrap_or_default().trim().trim_start_matches("<!--").trim();
+        let mut level = 1;
+        let end = rest[open + 1..].char_indices().find_map(|(i, ch)| {
+            level += match ch { '{' => 1, '}' => -1, _ => 0 };
+            (level == 0).then_some(open + 1 + i)
+        });
+        let body = &rest[open + 1..end.unwrap_or(rest.len())];
+        if head.starts_with('@') {
+            if depth < 4 && on_a_computer(&head.to_ascii_lowercase()) {
+                read_rules(body, rules, depth + 1);
+            }
+        } else {
+            let hides = style_is_hidden(body);
+            let shows = body.to_ascii_lowercase().split(';').any(|d| d.split_once(':').is_some_and(|(k, v)| k.trim() == "display" && !v.trim().starts_with("none")));
+            for of in head.split(',').filter_map(Hides::new) {
+                if hides && rules.len() < 2_000 {
+                    rules.push(of);
+                } else if shows {
+                    rules.retain(|r| r.selector != of.selector);
+                }
+            }
+        }
+        let Some(end) = end else { break };
+        rest = &rest[end + 1..];
+    }
+}
+
+/// Whether an `@media` (or `@supports`) block counts where the mail is read on a computer.
+fn on_a_computer(head: &str) -> bool {
+    let width = |of: &str| head.match_indices(of).filter_map(|(i, _)| head[i + of.len()..].trim_start_matches([':', ' ']).split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()).collect::<Vec<_>>();
+    if !head.starts_with("@media") {
+        return head.starts_with("@supports") || head.starts_with("@layer");
+    }
+    !(head.contains("print") && !head.contains("not print") || width("max-width").into_iter().chain(width("max-device-width")).any(|w| w < 700) || width("min-width").into_iter().any(|w| w > 900))
+}
+
+fn strip_html(html: &str, hiding: &[Hides]) -> (String, String, Vec<(String, String)>) {
     let mut visible = String::with_capacity(html.len() / 2);
     let mut hidden = String::new();
     let mut anchors: Vec<(String, String)> = Vec::new();
@@ -473,7 +590,7 @@ fn strip_html_visible_and_links(html: &str) -> (String, String, Vec<(String, Str
                     name.as_str(),
                     "br" | "hr" | "img" | "meta" | "link" | "input" | "area" | "col" | "wbr"
                 );
-            let node_hidden = tag_is_hidden(attr_str);
+            let node_hidden = tag_is_hidden(attr_str) || hiding.iter().any(|r| r.is_for(&name, attr_str));
             if node_hidden && !void_tag {
                 hidden_stack.push(name.clone());
             }
@@ -1618,6 +1735,29 @@ mod tests {
     use super::*;
 
     /// A day somebody asks for something by is one, whatever they promise in the same breath.
+    #[test]
+    fn a_mails_stylesheet_hides_as_its_own_styles_do() {
+        let of = |css: &str, body: &str| shown_and_hidden(&format!("<html><head><style>{css}</style></head><body><p>Seen.</p>{body}</body></html>"));
+        for (css, body) in [
+            (".x{display:none}", "<p class=\"a x\">Hidden.</p>"),
+            (".x{visibility:hidden}", "<p class=\"x\">Hidden.</p>"),
+            ("", "<p style=\"display:none\">Hidden.</p>"),
+        ] {
+            let (shown, hidden) = of(css, body);
+            assert_eq!((shown.trim(), hidden.trim()), ("Seen.", "Hidden."), "{css}");
+        }
+        for (css, body) in [
+            ("@media (max-width: 480px){.x{display:none}}", "<p class=x>Here.</p>"),
+            ("@media print{.x{display:none}}", "<p class=x>Here.</p>"),
+            (".x{display:none} .x{display:block}", "<p class=x>Here.</p>"),
+            (".x{display:none}", "<p class=xy>Here.</p>"),
+            ("a:hover{display:none}", "<a href=#>Here.</a>"),
+            (".x{display:none", "<p class=y>Here.</p>"),
+        ] {
+            assert!(of(css, body).0.contains("Here."), "{css}");
+        }
+    }
+
     #[test]
     fn a_deadline_stays_one_beside_a_promise() {
         let sent = 1_797_552_000_000i64;

@@ -2543,6 +2543,21 @@ pub struct AiChatMessage {
     pub created_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// An answer from before drafts were left out, which may quote one: it isn't sent to an AI again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays_here: bool,
+}
+
+impl AiChatMessage {
+    /// An earlier answer that isn't sent again. Its turn stays, so that the AI sees one was given: two
+    /// questions in a row make no sense to it, and some servers refuse them.
+    pub fn left_out(&mut self) {
+        if !self.text.trim().is_empty() {
+            self.text = "(Earlier answer left out.)".into();
+        }
+        self.citations.clear();
+        self.proposals.clear();
+    }
 }
 
 /// A kept chat, for the session menu.
