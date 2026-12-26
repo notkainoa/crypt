@@ -1318,9 +1318,9 @@ fn a_picked_one_that_is_open_stays_with_a_reply_nobody_has_seen() {
 #[test]
 fn the_notice_says_what_stayed_of_those_picked() {
     let keys = ["done", "second", "third"].map(|id| Key::new("acct-1", id));
-    // (Its time has a number in it as well.)
+    // (A time that starts with the number of those picked, "20:13" or "2:13 PM": the count isn't put in there.)
     let clock = listed("b-inbox", "folders").clock;
-    let at = clock.now_ms + 7_200_000;
+    let at = (1..25).map(|h| clock.now_ms + h * 3_600_000).find(|at| clock.when(*at).starts_with('2')).expect("an evening");
     let reminder = format!("{} \u{b7} 1 has new mail, so it stays", crate::words::reminder_set(&clock.when(at)));
     for (n, what, says) in [
         (2, pick::Bulk::Archive, "Marked done: 1 of 2 \u{b7} 1 has new mail, so it stays"),
