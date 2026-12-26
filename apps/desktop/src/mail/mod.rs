@@ -1204,6 +1204,8 @@ pub enum Event {
     RunRowAction { key: Key, action: inbox_api::SuggestedAction },
     /// "Got it" on the line that says mail was sorted again.
     SortedAgainRead,
+    /// That mail is sorted without AI has been read (`Mail::sorted_here_line`).
+    SortedHereRead,
     /// Dismiss a suggested AI action pill on a conversation.
     DismissAiAction { key: Key, action_id: String },
     /// Re-triage one specific conversation (single-flight guarded in `App::send`).
@@ -3106,6 +3108,7 @@ pub struct Mail {
     /// Pending `ActionKind::Unsubscribe` action ids awaiting `UnsubscribeNow` confirmation (`message_id -> action_id`).
     pub pending_unsub_ai_action: HashMap<String, String>,
     sorted_again_read: i64,
+    sorted_here_read: bool,
     /// The row the person moved to by key, if that was the last thing done: it is what is meant.
     moved_to: Option<Item>,
     /// The engine's image senders once it has answered (`set_image_senders`).
@@ -3722,6 +3725,7 @@ impl Mail {
             ai_personal_context: rune::TextEdit::new(""),
             pending_unsub_ai_action: HashMap::new(),
             sorted_again_read: 0,
+            sorted_here_read: false,
             moved_to: None,
             image_senders: None,
             watched_threads: std::collections::HashSet::new(),
@@ -5807,6 +5811,18 @@ impl Mail {
         let s = self.ai.status.as_ref()?.sorted_again.as_ref()?;
         let due = s.at_ms != self.sorted_again_read && self.clock.now_ms < s.at_ms + inbox_core::time::DAY_MS;
         (due && self.splits_here() && self.finder.is_none() && self.settings().ai_home_sorting).then(|| crate::words::sorted_again(s)).flatten()
+    }
+    /// Who sorts the mail where no AI does, over the inbox's tabs until the person has read it: they
+    /// see mail sorted and may never have added an AI. Said once the engine has said AI is off.
+    pub fn sorted_here_line(&self) -> Option<&'static str> {
+        let off = self.ai.config.as_ref().is_some_and(|c| !c.auto_triage);
+        (off && !self.sorted_here_read && self.splits_here() && self.finder.is_none() && self.settings().ai_home_sorting).then_some(crate::words::SORTED_HERE)
+    }
+    pub fn sorted_here_read(&self) -> bool {
+        self.sorted_here_read
+    }
+    pub fn set_sorted_here_read(&mut self, read: bool) {
+        self.sorted_here_read = read;
     }
     /// Whether this is one of the mails that line says came into Needs you: its row says so too, for
     /// as long as the line is up.
@@ -11642,6 +11658,11 @@ impl Mail {
                     self.revs.list += 1;
                     fx.push(Effect::SavePanes);
                 }
+            }
+            Event::SortedHereRead => {
+                self.sorted_here_read = true;
+                self.revs.list += 1;
+                fx.push(Effect::SavePanes);
             }
             Event::LaterIsEmpty => fx.extend(self.compose_notice(NoticeKind::Info, crate::words::LATER_IS_EMPTY.to_owned(), None, UndoRef::None, NOTICE_SECS, now)),
             Event::NoticeHover(on) => fx.extend(self.hold_notice(Some(on), None, now)),

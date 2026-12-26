@@ -316,3 +316,17 @@ pub static KEY: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="5.5" cy="9.5" r="3" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M7.75 7.25L13 2M11 4L12.75 5.75M9.5 5.5L11 7" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// One way in, two out: OpenRouter, whose own artwork the app doesn't carry.
+pub static ROUTES: Icon = Icon {
+    name: "inbox-routes",
+    view: 16.0,
+    body: r#"<path d="M1.5 8H4.5C8 8 7.5 3.5 11 3.5H14M4.5 8C8 8 7.5 12.5 11 12.5H14M12 1.5L14 3.5L12 5.5M12 10.5L14 12.5L12 14.5" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// A laptop: Ollama, which runs on this Mac and whose own artwork the app doesn't carry.
+pub static LAPTOP: Icon = Icon {
+    name: "inbox-laptop",
+    view: 16.0,
+    body: r#"<path d="M3.5 3H12.5V10.5H3.5ZM1.5 13H14.5" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

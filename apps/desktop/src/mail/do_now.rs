@@ -1146,6 +1146,22 @@ mod tests {
         assert_eq!(mail.sorted_again_line(), None);
     }
 
+    /// Mail sorted with no AI added says who sorted it, until it's read, and never once an AI does.
+    #[test]
+    fn mail_sorted_without_ai_says_so_until_it_is_read() {
+        let mut mail = Mail::new(Settings::default(), test_clock(), &HashMap::new());
+        landed(&mut mail, vec![make_summary("a", "Hello", NOW_MS - HOUR_MS, None, false, None, vec![])], false, 1.0);
+        let with = |auto_triage: bool| Some(inbox_api::AiConfigView { auto_triage, ..Default::default() });
+        assert_eq!(mail.sorted_here_line(), None, "the engine hasn't said yet");
+        mail.ai.config = with(true);
+        assert_eq!(mail.sorted_here_line(), None);
+        mail.ai.config = with(false);
+        assert!(mail.sorted_here_line().is_some_and(|w| w.contains("without AI")));
+        let fx = mail.step(Event::SortedHereRead, 2.0);
+        assert!(fx.contains(&crate::mail::Effect::SavePanes), "kept for the next start");
+        assert_eq!(mail.sorted_here_line(), None);
+    }
+
     #[test]
     fn a_row_on_screen_never_leaves_the_pointer_for_do_now() {
         let mut mail = Mail::new(Settings::default(), test_clock(), &HashMap::new());

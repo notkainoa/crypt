@@ -85,6 +85,13 @@ pub struct Frame {
     /// The last change of the sorting rules the person has read of (`SortedAgain::at_ms`).
     #[serde(default)]
     pub sorted_again_read: i64,
+    /// The person has read that their mail is sorted without AI (`Mail::sorted_here_line`).
+    #[serde(default)]
+    pub sorted_here_read: bool,
+    /// The profile whose setup was begun and not finished (`onboard/setup`): it's up again at the
+    /// next launch, so nobody meets sorted mail without having been asked about AI.
+    #[serde(default)]
+    pub setting_up: Option<String>,
 }
 
 impl Default for Frame {
@@ -103,8 +110,17 @@ impl Default for Frame {
             agent_unsubscribe: false,
             coached: false,
             sorted_again_read: 0,
+            sorted_here_read: false,
+            setting_up: None,
         }
     }
+}
+
+/// Whether the setup of the profile at `path` was begun and not finished (`Frame::setting_up`), read
+/// before the window exists so it opens at the setup's size.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn setting_up(app_id: &str, path: &std::path::Path) -> bool {
+    Prefs::open(app_id).get::<Frame>(FRAME).and_then(|f| f.setting_up).is_some_and(|p| p == path.display().to_string())
 }
 
 /// The settings kept, or the defaults. Kept before themes (no `theme`): they open in the default
