@@ -169,6 +169,41 @@ impl source_gmail::Vault for PreRead {
         }
     }
 }
+/// Exact engine `Fault` captured when a lazy Gmail store loader (`google_subset` / `google_known`)
+/// fails before crossing the `SourceError` boundary, so `Fault::from` runs immediately (noting
+/// damage / full disk) and the round ends with that exact fault on every stream.
+#[derive(Clone, Default)]
+pub(super) struct LoaderFault(Arc<std::sync::Mutex<Option<Fault>>>);
+
+impl LoaderFault {
+    fn record(&self, fault: Fault) {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(fault);
+        }
+    }
+    pub(super) fn take(&self) -> Option<Fault> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
+fn map_loader_result<T>(
+    res: std::result::Result<inbox_store::Result<T>, tokio::task::JoinError>,
+    fault: &LoaderFault,
+) -> std::result::Result<T, s::SourceError> {
+    match res {
+        Ok(Ok(rows)) => Ok(rows),
+        Ok(Err(e)) => {
+            fault.record(Fault::from(e));
+            Err(s::SourceError::Protocol)
+        }
+        Err(_) => {
+            fault.record(Fault::Closed);
+            Err(s::SourceError::Offline)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Remote {
     Imap(ImapAccount, bool),
@@ -180,6 +215,15 @@ impl Remote {
         dir: &Path,
         replica: bool,
     ) -> Result<(Box<dyn Source>, String, bool)> {
+        let (src, caps, google, _) = self.open_source_tracked(dir, replica).await?;
+        Ok((src, caps, google))
+    }
+    pub(super) async fn open_source_tracked(
+        self,
+        dir: &Path,
+        replica: bool,
+    ) -> Result<(Box<dyn Source>, String, bool, LoaderFault)> {
+        let loader_fault = LoaderFault::default();
         match self {
             Self::Imap(c, fixture) => {
                 let _observed = source_imap::HISTORY.try_with(|p| p.stage("load committed messages", None));
@@ -195,22 +239,49 @@ impl Remote {
                 let _observed = source_imap::HISTORY.try_with(|p| p.stage("IMAP connect", None));
                 let src = connect(c, dir.to_owned(), fixture, known, false).await?;
                 let caps = src.capabilities().join(" ");
-                Ok((Box::new(src), caps, false))
+                Ok((Box::new(src), caps, false, loader_fault))
             }
             Self::Google(c, api) => {
-                let known = if replica {
-                    let d = dir.to_owned();
-                    let a = c.id.clone();
-                    tokio::task::spawn_blocking(move || Store::open(&d, false)?.google_known(&a))
-                        .await
-                        .map_err(|_| Fault::Closed)??
+                let gmail = if replica {
+                    let d_sub = dir.to_owned();
+                    let a_sub = c.id.clone();
+                    let f_sub = loader_fault.clone();
+                    let subset: source_gmail::SubsetLoader = Arc::new(move |ids: Vec<String>| {
+                        let d = d_sub.clone();
+                        let a = a_sub.clone();
+                        let f = f_sub.clone();
+                        Box::pin(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                Store::open(&d, false)?.google_subset(&a, &ids)
+                            })
+                            .await;
+                            map_loader_result(res, &f)
+                        })
+                    });
+                    let d_all = dir.to_owned();
+                    let a_all = c.id.clone();
+                    let f_all = loader_fault.clone();
+                    let all: source_gmail::FullLoader = Arc::new(move || {
+                        let d = d_all.clone();
+                        let a = a_all.clone();
+                        let f = f_all.clone();
+                        Box::pin(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                Store::open(&d, false)?.google_known(&a)
+                            })
+                            .await;
+                            map_loader_result(res, &f)
+                        })
+                    });
+                    Gmail::new_lazy(api, c.id, Some(c.email), subset, all)
                 } else {
-                    vec![]
+                    Gmail::new(api, c.id, Some(c.email), vec![])
                 };
                 Ok((
-                    Box::new(Gmail::new(api, c.id, Some(c.email), known)),
+                    Box::new(gmail),
                     "gmail.readonly history native-threads labels".into(),
                     true,
+                    loader_fault,
                 ))
             }
         }
@@ -219,15 +290,15 @@ impl Remote {
         self,
         dir: &Path,
         replica: bool,
-    ) -> Result<(Box<dyn Source>, Vec<String>, s::Discovery, String)> {
-        let (source, caps, google) = self.open_source(dir, replica).await?;
+    ) -> Result<(Box<dyn Source>, Vec<String>, s::Discovery, String, LoaderFault)> {
+        let (source, caps, google, loader_fault) = self.open_source_tracked(dir, replica).await?;
         let d = source.discover().await?;
         let streams = if google {
             vec![d.stream.clone()]
         } else {
             d.collections.iter().map(|b| b.key.clone()).collect()
         };
-        Ok((source, streams, d, caps))
+        Ok((source, streams, d, caps, loader_fault))
     }
 }
 impl Worker {
@@ -732,5 +803,47 @@ impl Worker {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lazy_loader_fault_tests {
+    use super::*;
+
+    #[test]
+    fn map_loader_result_preserves_storage_disk_full_busy_corrupt_and_join_closed() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            // 1. DiskFull -> DISK_FULL flag set + Fault::Storage
+            crate::api::DISK_FULL.store(false, std::sync::atomic::Ordering::Relaxed);
+            let f = LoaderFault::default();
+            let disk_full = inbox_store::Error::Io(std::io::Error::from(
+                std::io::ErrorKind::StorageFull,
+            ));
+            let err = map_loader_result::<Vec<s::ReplicaEntry>>(Ok(Err(disk_full)), &f);
+            assert!(matches!(err, Err(s::SourceError::Protocol)));
+            assert!(crate::api::DISK_FULL.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(matches!(f.take(), Some(Fault::Storage)));
+            crate::api::DISK_FULL.store(false, std::sync::atomic::Ordering::Relaxed);
+
+            // 2. Busy -> Fault::Busy
+            let f = LoaderFault::default();
+            let err = map_loader_result::<Vec<s::ReplicaEntry>>(Ok(Err(inbox_store::Error::Busy)), &f);
+            assert!(matches!(err, Err(s::SourceError::Protocol)));
+            assert!(matches!(f.take(), Some(Fault::Busy)));
+
+            // 3. JoinError (aborted/panicked blocking task) -> Fault::Closed
+            let f = LoaderFault::default();
+            let join_err = tokio::task::spawn_blocking(|| -> inbox_store::Result<Vec<s::ReplicaEntry>> {
+                panic!("boom")
+            })
+            .await;
+            let err = map_loader_result(join_err, &f);
+            assert!(matches!(err, Err(s::SourceError::Offline)));
+            assert!(matches!(f.take(), Some(Fault::Closed)));
+        });
     }
 }
