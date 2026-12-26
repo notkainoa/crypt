@@ -1238,6 +1238,39 @@ pub fn smtp_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&raw[end + 2..]);
     Some(out)
 }
+/// Rewrite the RFC 5322 `Date` header in a frozen message to `now_ms`/`offset_s`, keeping
+/// `Message-ID`, every other header, and all body bytes untouched.
+pub fn redate(raw: &[u8], now_ms: i64, offset_s: i32) -> Option<Vec<u8>> {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let date = format!("Date: {}", rfc5322_date(now_ms, offset_s));
+    let mut out = Vec::with_capacity(raw.len() + 64);
+    let mut skip = false;
+    let mut wrote = false;
+    for line in std::str::from_utf8(&raw[..end]).ok()?.split("\r\n") {
+        if !line.starts_with([' ', '\t']) {
+            if line.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("date:")) {
+                skip = true;
+                if !wrote {
+                    out.extend_from_slice(date.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                    wrote = true;
+                }
+                continue;
+            }
+            skip = false;
+        }
+        if !skip {
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    if !wrote {
+        out.extend_from_slice(date.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(&raw[end + 2..]);
+    Some(out)
+}
 pub fn imap_thread(a: &str, mid: &str) -> String {
     format!("{a}:t:{}", URL_SAFE_NO_PAD.encode(mid))
 }
@@ -1805,5 +1838,20 @@ mod own_address_tests {
         for bad in ["", "a", "a@b", "@b.example", "a@.example", "a@b.example.", "<a@b.example>", "Ana <a@b.example>", "a@b.example,c@d.example", "a b@c.example", "a@b@c.example", "a@b.example\r\nBcc: c@d.example", "\"a\"@b.example"] {
             assert!(!plain_address(bad), "{bad}");
         }
+    }
+    #[test]
+    fn redate_rewrites_folded_date_header_and_keeps_binary_body_and_mid() {
+        let mut raw = b"From: Me <me@x.test>\r\nDate: Fri, 25 Dec 2026\r\n 23:30:00 -0800\r\nMessage-ID: <keep@x.test>\r\n\r\nDate: old-in-body\r\n".to_vec();
+        raw.extend_from_slice(&[0xff, 0x00, 0xfe]);
+        let send_ms: i64 = 1_798_905_600_000;
+        let pst: i32 = -8 * 3600;
+        let out = redate(&raw, send_ms, pst).expect("redate");
+        let end = out.windows(4).position(|w| w == b"\r\n\r\n").expect("sep");
+        let head = std::str::from_utf8(&out[..end]).expect("utf8 head");
+        let expected = format!("Date: {}", rfc5322_date(send_ms, pst));
+        assert!(head.contains(&expected), "head missing new date: {head}");
+        assert!(!head.contains("25 Dec 2026"), "old folded date leaked: {head}");
+        assert!(head.contains("Message-ID: <keep@x.test>"));
+        assert_eq!(&out[end + 4..], b"Date: old-in-body\r\n\xff\x00\xfe");
     }
 }
