@@ -2163,8 +2163,9 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
 
     // Calm inline error state (e.g. provider not configured)
     if let Some((code, message)) = &state.streaming_error {
-        let not_configured = code == "notConfigured";
-        let err_text = if not_configured {
+        // Nothing went wrong: it is for Settings.
+        let not_configured = matches!(code.as_str(), "notConfigured" | "appleDoesNotAnswer");
+        let err_text = if code == "notConfigured" {
             "Connect an AI provider in Settings › Sorting and AI to ask about your mail.".to_owned()
         } else if message.is_empty() {
             "Couldn't complete the answer.".to_owned()

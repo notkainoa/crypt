@@ -420,6 +420,7 @@ pub fn name(p: AiProviderId) -> (&'static str, &'static str) {
         AiProviderId::OpenRouter => ("OpenRouter", "Many models"),
         AiProviderId::Ollama => ("Ollama", concat!("On ", mac!())),
         AiProviderId::OpenCode => ("OpenCode", "Its models"),
+        AiProviderId::AppleIntelligence => ("Apple Intelligence", concat!("On ", mac!())),
     }
 }
 
@@ -437,7 +438,7 @@ fn logo(k: &Kit, p: AiProviderId, size: f32) -> El {
         AiProviderId::OpenAi => &crate::logos::OPENAI,
         AiProviderId::OpenCode => if k.dark { &crate::logos::OPENCODE_DARK } else { &crate::logos::OPENCODE },
         AiProviderId::OpenRouter => &icons::ROUTES,
-        AiProviderId::Ollama => &icons::LAPTOP,
+        AiProviderId::Ollama | AiProviderId::AppleIntelligence => &icons::LAPTOP,
     };
     icon(art, size).color(i.text).a11y_hidden()
 }

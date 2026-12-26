@@ -202,6 +202,10 @@ impl App {
     }
     /// Quit, and started again on the same mailbox once it is free.
     fn restarted(self) -> App {
+        App::open(self.closed())
+    }
+    /// Quit: the mailbox, once it is free.
+    fn closed(self) -> Folder {
         let App { engine, _folder: folder } = self;
         drop(engine);
         let until = Instant::now() + Duration::from_secs(30);
@@ -209,7 +213,7 @@ impl App {
             assert!(Instant::now() < until, "the mailbox stayed in use");
             std::thread::sleep(Duration::from_millis(50));
         }
-        App::open(folder)
+        folder
     }
 
     fn ask(&mut self, command: Command) -> Answer {
@@ -249,6 +253,21 @@ impl App {
                 return began.elapsed();
             }
             assert!(began.elapsed() < Duration::from_secs(90), "never sorted: {status:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Until Apple Intelligence was asked and is away, with the mail still in the queue.
+    #[cfg(target_os = "macos")]
+    fn waits_for_apple(&mut self) {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let Answer::TriageStatus(status) = self.ask(Command::TriageStatus) else { panic!("no status") };
+            if status.reason.as_deref() == Some("notReady") && !status.active {
+                assert_eq!(status.pending_count, 1, "it waits");
+                return;
+            }
+            assert!(Instant::now() < until, "never said why: {status:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -446,6 +465,34 @@ fn no_ai_throws_away_a_draft_and_an_answer_that_are_on_their_way() {
     let Answer::AiChatMessages(said) = app.ask(Command::AiChatLoad { session_id: chat.session_id }) else { panic!("no messages") };
     let last = said.last().expect("the answer's place");
     assert_eq!(last.status, inbox_api::AiChatMessageStatus::Cancelled, "{last:?}");
+}
+
+/// Without a connection a model on this computer still writes, as it still answers in Ask. A company's
+/// isn't asked, and the draft says why.
+#[test]
+fn without_a_connection_a_model_on_this_computer_still_writes() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("offline-writes", &provider.address);
+    app.settled();
+    app.set(AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() });
+    app.ask(Command::NetworkChanged(inbox_api::NetworkPath::Offline));
+    let written = |app: &mut App, by: AiProviderId| {
+        app.set(AiConfigPatch { provider: Some(by), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
+        let before = provider.sorted();
+        let key = inbox_api::Key::new("work", "c1");
+        let reply = Command::AiDraftReply { thread_key: key.clone(), instruction: None, tone: None };
+        let notes = Command::AiComposeFromNotes { thread_key: Some(key), account: None, notes: "yes, by thursday".into(), tone: inbox_api::DraftTone::Natural, subject: None, recipient: None };
+        let drafts = [reply, notes].map(|how| {
+            let Answer::AiDraft(d) = app.ask(how) else { panic!("no draft") };
+            (!d.text.is_empty(), d.problem)
+        });
+        (drafts, provider.sorted() - before)
+    };
+    let (yes, no) = ((true, None), (false, Some("offline".to_owned())));
+    assert_eq!(written(&mut app, AiProviderId::OpenAi), ([no.clone(), no], 0));
+    assert_eq!(written(&mut app, AiProviderId::Ollama), ([yes.clone(), yes.clone()], 2));
+    #[cfg(target_os = "macos")]
+    assert_eq!(written(&mut app, AiProviderId::AppleIntelligence), ([yes.clone(), yes], 0));
 }
 
 /// As a paired phone asks.
@@ -711,6 +758,145 @@ fn a_refused_setting_leaves_the_mail_for_the_next_provider() {
     app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), auto_triage: Some(true), triage_model: Some("llama3.2:latest".into()), custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
     app.settled();
     assert_eq!((provider.turned_away(), provider.sorted()), (1, 1));
+}
+
+/// What a paired phone hears of Apple Intelligence: what macOS says now, that nobody but this Mac reads,
+/// and nothing of sorting. Nor can it turn sorting on.
+#[test]
+fn a_phone_hears_what_apple_intelligence_can_do() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("apple-phone", &provider.address);
+    app.set(AiConfigPatch { provider: Some(AiProviderId::AppleIntelligence), ..AiConfigPatch::default() });
+    let c = seen(&mut app);
+    // (The stand-in is still downloading. Off a Mac it's never there.)
+    assert_eq!((c.ready, c.writes, c.reader.as_ref()), (Some(false), Some(false), Some(&inbox_api::MailReader::ThisMac)), "{c:?}");
+    if !inbox_api::APPLE_SORTS {
+        assert_eq!((c.phone_may_change, c.what_is_sent.as_ref()), (true, None), "{c:?}");
+        let on = AiConfigPatch { auto_triage: Some(true), shown_company: Some("ThisMac".into()), ..AiConfigPatch::default() };
+        assert_eq!(why(phone(&mut app, on)), "aiNotReady");
+    }
+}
+
+/// A question isn't put to Apple Intelligence, nor to anybody else: Ask says why, and a phone hears it.
+#[test]
+fn apple_intelligence_is_asked_nothing_about_the_mail() {
+    if inbox_api::APPLE_ANSWERS {
+        return;
+    }
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("apple-answers-not", &provider.address);
+    app.settled();
+    assert_eq!(seen(&mut app).answers, None);
+    app.set(AiConfigPatch { provider: Some(AiProviderId::AppleIntelligence), ..AiConfigPatch::default() });
+    assert_eq!(seen(&mut app).answers, Some(false));
+    let before = provider.calls();
+    let ask = inbox_api::AiChatRequest { session_id: None, text: "What did Alex ask?".into(), scope: Default::default() };
+    let Answer::AiChatStarted(chat) = app.ask(Command::AiChatSend(ask)) else { panic!("no chat") };
+    let until = Instant::now() + Duration::from_secs(20);
+    let said = loop {
+        assert!(Instant::now() < until, "it said nothing");
+        match app.engine.try_event() {
+            Some(Event::AiChat { run_id, event }) if run_id == chat.run_id => break event,
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    assert!(matches!(&said, inbox_api::AiChatEvent::Error { code, message, .. } if code == "appleDoesNotAnswer" && message == inbox_api::APPLE_ANSWERS_NOT), "{said:?}");
+    assert_eq!(provider.calls(), before, "nobody else was asked");
+    app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+    assert_eq!(seen(&mut app).answers, None);
+}
+
+/// Until it has been judged, Apple Intelligence gets no mail to sort: sorting goes off as it is chosen,
+/// can't be put on, and asking for it is refused with the reason. What was sorted stays.
+#[test]
+fn apple_intelligence_is_given_no_mail_to_sort() {
+    if inbox_api::APPLE_SORTS {
+        return;
+    }
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("apple-sorts-not", &provider.address);
+    app.settled();
+    let on = |app: &mut App, patch: AiConfigPatch| {
+        let Answer::AiConfig(c) = app.ask(Command::AiConfigSet(patch)) else { panic!("no settings") };
+        (c.provider, c.auto_triage)
+    };
+    let apple = AiProviderId::AppleIntelligence;
+    assert_eq!(on(&mut app, AiConfigPatch { provider: Some(apple), ..AiConfigPatch::default() }), (apple, false));
+    assert_eq!(on(&mut app, AiConfigPatch { auto_triage: Some(true), ..AiConfigPatch::default() }), (apple, false));
+    let asks = [
+        Command::TriageRetriage { thread_keys: vec![inbox_api::Key::new("work", "c1")], force: true },
+        Command::TriageRunInbox { mode: inbox_api::TriageRunMode::RetriageAll, scope: None },
+    ];
+    for ask in asks {
+        let id = app.engine.submit(ask).expect("taken");
+        let until = Instant::now() + Duration::from_secs(20);
+        let said = loop {
+            assert!(Instant::now() < until, "no answer");
+            match app.engine.try_event() {
+                Some(Event::Reply { id: got, result }) if got == id => break result,
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        assert!(matches!(&said, Err(inbox_api::Fault::Provider(p)) if p.reason == "appleDoesNotSort"), "{said:?}");
+    }
+    app.settled();
+    let folder = app.closed();
+    let mut store = inbox_store::Store::open(&folder.0, true).expect("the mailbox");
+    let (record, _) = store.triage_record("work", "c1").expect("read").expect("sorted");
+    assert_eq!(record.model.as_deref(), Some("made-up"), "as the provider before left it");
+    // An older build turned sorting on for it, under Ollama's name: off again as this one starts.
+    store.patch_ai_config(&AiConfigPatch { auto_triage: Some(true), ..AiConfigPatch::default() }, 1).expect("the settings");
+    drop(store);
+    let mut app = App::open(folder);
+    assert!(!config(&mut app).auto_triage);
+    // With no AI chosen the rules sort again, as with any provider that was there before.
+    app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+    app.ask(Command::TriageRetriage { thread_keys: vec![inbox_api::Key::new("work", "c1")], force: true });
+    app.settled();
+    let folder = app.closed();
+    let kept = inbox_store::Store::open(&folder.0, false).expect("the mailbox").ai_config().expect("the settings");
+    assert!(kept.off && !kept.auto_triage, "{kept:?}");
+}
+
+/// Mail waits for Apple Intelligence while it's away: in the queue, through a restart, with what an AI
+/// said before left as it is. It is sorted once it's back. No other provider is asked meanwhile.
+#[cfg(target_os = "macos")]
+#[test]
+fn mail_waits_for_apple_intelligence_and_keeps_the_answer_it_has() {
+    // This program once more, where it may sort (`APPLE_SORTS`).
+    const SORTS: &str = "INBOX_APPLE_SORTS";
+    if std::env::var_os(SORTS).is_none() {
+        let name = "ai::switch_tests::mail_waits_for_apple_intelligence_and_keeps_the_answer_it_has";
+        let done = std::process::Command::new(std::env::current_exe().expect("this program")).args(["--exact", name, "--nocapture"]).env(SORTS, "1").status().expect("run");
+        assert!(done.success());
+        return;
+    }
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("apple-away", &provider.address);
+    app.settled();
+    assert_eq!(provider.sorted(), 1);
+    // The stand-in reads this in the question: switched off.
+    let context = |words: &str| AiConfigPatch { provider: Some(AiProviderId::AppleIntelligence), personal_context: Some(words.into()), ..AiConfigPatch::default() };
+    app.set(context("SAY-OFF"));
+    app.ask(Command::TriageRetriage { thread_keys: vec![inbox_api::Key::new("work", "c1")], force: true });
+    app.waits_for_apple();
+    let folder = app.closed();
+    let decided_by = |folder: &Folder| {
+        let store = inbox_store::Store::open(&folder.0, false).expect("the mailbox");
+        let (record, _) = store.triage_record("work", "c1").expect("read").expect("sorted");
+        (record.model.expect("by a model"), store.triage_counts().expect("counts").0)
+    };
+    assert_eq!(decided_by(&folder), ("made-up".to_owned(), 1), "its answer, and still in the queue");
+    // The app is started again, and asks at once, not when the wait from before is over.
+    let mut app = App::open(folder);
+    app.waits_for_apple();
+    app.set(context(""));
+    app.settled();
+    let folder = app.closed();
+    assert_eq!(decided_by(&folder), (inbox_api::APPLE_MODEL.to_owned(), 0));
+    assert_eq!((provider.sorted(), provider.turned_away()), (1, 0), "nobody else was asked");
 }
 
 fn model(name: &str) -> AiConfigPatch {

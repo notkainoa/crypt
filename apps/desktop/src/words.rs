@@ -1014,6 +1014,14 @@ pub fn took_back(n: usize) -> String {
 pub const CSV_SAVED: &str = "Receipts exported";
 pub const CSV_NOT_SAVED: &str = "Couldn't save the file: it may be open in another app";
 pub const CSV_COPIED: &str = "The save window couldn't open, so the receipts are on the clipboard as CSV.";
+/// Under Apple Intelligence in Settings › AI: free, but small.
+pub const APPLE_READS_LITTLE: &str = "It reads about one email at a time, so a long conversation may not fit.";
+/// Under "Let the AI sort new mail", while Apple Intelligence may not (`APPLE_SORTS`).
+pub const APPLE_SORTS_NOT: &str = if inbox_api::APPLE_ANSWERS {
+    "Apple Intelligence doesn't sort mail yet. It answers your questions and writes drafts."
+} else {
+    "Apple Intelligence doesn't sort mail yet. It writes drafts."
+};
 /// Sorting by AI stopped for a while: several batches in a row got no answer in time.
 pub const AI_GAVE_UP: &str = "The AI took too long to answer, so mail is sorted without it for now. Try again in Settings › Sorting and AI.";
 pub const ACCOUNT_OFF: &str = "AI is off for this account. You can turn it on in Settings › Sorting and AI.";
@@ -1028,6 +1036,9 @@ pub fn draft_problem(reason: &str, offline: bool) -> &'static str {
         "offline" => "Couldn't reach the AI. Try again, or check its address in Settings › Sorting and AI.",
         "rateLimited" => "The AI is busy. Try again in a minute.",
         "budget" => "Today's AI limit is used up. You can raise it in Settings › Sorting and AI.",
+        "notReady" => "Apple Intelligence isn't ready on this Mac. Settings › Sorting and AI says why.",
+        "tooLong" => "This is more than Apple Intelligence can read at once, so there's no draft.",
+        "refused" => "Apple Intelligence wouldn't write this one.",
         "noReply" => "This sender doesn't take replies, so there's no draft.",
         "safetyBlocked" => "No draft: this message looks unsafe.",
         "accountOff" => ACCOUNT_OFF,

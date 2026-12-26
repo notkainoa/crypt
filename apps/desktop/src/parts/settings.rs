@@ -6,7 +6,7 @@
 //! their focused single-column sheet in `sheet()` and `delete_dialog()`.
 
 use inbox_api::{
-    AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, AiTaskTier, KeySource,
+    AiConfigPatch, AiConfigView, AiModelInfo, AiModelsSource, AiProviderId, AiTaskTier, AppleAiState, KeySource,
     ReasoningLevel, SidebarBucket, TriageCatchupScope, TriageRunMode, curated_latest_models,
     reasoning_description,
 };
@@ -941,6 +941,74 @@ fn ai_button<S: AiSettingsHost>(
     k.interactive(b).on_press_tx(on_press)
 }
 
+/// Apple Intelligence's one row: whether this Mac can use it, and the button that helps with that.
+fn apple_row<S: AiSettingsHost>(k: &Kit, mail: &Mail, testing: bool, loading: bool, notice: Option<(String, bool)>) -> El {
+    let i = theme::ink(k.dark);
+    let provider = AiProviderId::AppleIntelligence;
+    // The model list says it: a live one is ready, and otherwise its error is the reason.
+    let list = mail.ai.models.get(&provider);
+    // (A test that found it away knows better than a list from before.)
+    let tested = mail.ai.test.as_ref().filter(|t| t.provider == provider && !t.ok).and_then(|t| AppleAiState::from_sentence(&t.message));
+    let state = tested.or_else(|| list.and_then(|l| match (&l.error, l.source) {
+        (None, AiModelsSource::Live | AiModelsSource::Cached) => Some(AppleAiState::Ready),
+        (Some(why), _) => AppleAiState::from_sentence(why),
+        (None, AiModelsSource::Defaults) => None,
+    }));
+    let line = match (state, list.and_then(|l| l.error.as_deref())) {
+        (Some(state), _) => state.sentence().to_owned(),
+        (None, Some(why)) => why.to_owned(),
+        (None, None) => "Checking whether this Mac can use it…".to_owned(),
+    };
+    let never = matches!(state, Some(AppleAiState::NotThisMac | AppleAiState::NotInThisBuild));
+    let mut buttons = row().gap(6.0).center_y().flex_wrap();
+    if state.is_some_and(AppleAiState::is_for_system_settings) {
+        buttons = buttons.child(ai_button::<S>(k, "ai-apple-settings", "Open System Settings", false, false, false, |_s, _tx| {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::native::open_apple_intelligence();
+        }));
+    }
+    buttons = buttons.child(if state == Some(AppleAiState::Ready) {
+        ai_button::<S>(k, "ai-apple-test", if testing { "Testing…" } else { "Test" }, false, false, testing, move |s, tx| {
+            AI_UI.with(|u| u.borrow_mut().key_notice = None);
+            s.ai_ask(AiReq::TestProvider { provider }, tx);
+        })
+    } else if never {
+        el()
+    } else {
+        ai_button::<S>(k, "ai-apple-check", if loading { "Checking…" } else { "Check again" }, false, false, loading, move |s, tx| {
+            s.ai_clear_status();
+            s.ai_ask(AiReq::FetchModels { provider, force_refresh: true }, tx);
+        })
+    });
+    col()
+        .key("ai-apple-row")
+        .w_full()
+        .px(18.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .flex_wrap()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(220.0)
+                        .gap(2.0)
+                        .child(text(line).key("ai-apple-state").role("status").font(ty::CONTROL).color(i.text).wrap())
+                        // Not where it can never be used.
+                        .children((!never).then(|| text(crate::words::APPLE_READS_LITTLE).font(ty::META).color(i.muted).wrap())),
+                )
+                .child(buttons),
+        )
+        // (What the row says already isn't said again under it.)
+        .children(if tested.is_some() { None } else { ai_status_banner(k, mail, provider, notice) })
+}
+
 fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Option<(String, bool)>) -> Option<El> {
     let i = theme::ink(k.dark);
     if let Some((msg, is_err)) = key_notice {
@@ -1638,6 +1706,8 @@ fn ai_parts<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> AiParts 
             ollama_col = ollama_col.child(banner);
         }
         provider_rows.push(ollama_col);
+    } else if provider == AiProviderId::AppleIntelligence {
+        provider_rows.push(apple_row::<S>(k, mail, testing_here, loading_models, key_notice.clone()));
     }
 
     // OpenCode's connection, where the others have their key. Also while it is connected beside
@@ -1653,8 +1723,8 @@ fn ai_parts<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> AiParts 
     // Not while OpenCode does the work and this one has no key: two cards then each said which model
     // sorts the mail, and this one asked for a key nothing needed.
     let idle = opencode_on && provider.needs_key() && cfg.key_source == KeySource::None;
-    // OpenCode's come with its connection.
-    if !idle && (!by_opencode || opencode_on) {
+    // OpenCode's come with its connection. Apple Intelligence has one model and nothing to set.
+    if provider != AiProviderId::AppleIntelligence && !idle && (!by_opencode || opencode_on) {
         let fetched = mail.ai.models.get(&provider);
         let fallback_models;
         let model_slice: &[AiModelInfo] = match fetched {
@@ -2220,7 +2290,8 @@ fn ai_parts<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> AiParts 
             }
         },
     );
-    parts.limit = Some(
+    // (Apple Intelligence is free and has none.)
+    parts.limit = (provider != AiProviderId::AppleIntelligence).then(|| {
         col()
             .key("ai-usage-meter")
             .w_full()
@@ -2245,14 +2316,16 @@ fn ai_parts<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> AiParts 
                     )
                     .child(cap_menu),
             )
-            .child(meter(k, "ai-usage", bar_w, frac, frac >= 0.95)),
-    );
+            .child(meter(k, "ai-usage", bar_w, frac, frac >= 0.95))
+    });
 
     // ── Card 5: Per-Account AI Toggle ────────────────────────────────────────────────────────
     if !mail.directory().accounts.is_empty() {
         let mut acct_rows = Vec::with_capacity(mail.directory().accounts.len());
         let sorts = |on: bool| match (on, cfg.auto_triage) {
             (false, _) => "The AI leaves it alone",
+            _ if !provider.answers_questions() => "The AI reads it when you ask for a draft",
+            _ if !provider.sorts_mail() => "The AI reads it when you ask",
             (true, true) => "The AI sorts it",
             (true, false) => "The AI sorts it when you ask",
         };
@@ -2282,10 +2355,10 @@ fn ai_parts<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> AiParts 
                         .color(if enabled { i.text } else { i.faint })
                         .a11y_hidden(),
                 )
-                .children((enabled || pages::may_turn_on(mail)).then(|| toggle_switch::<S>(
+                .children((enabled || pages::may_turn_on_account(mail)).then(|| toggle_switch::<S>(
                     k,
                     &format!("ai-account-{}", acct_id),
-                    &format!("Sort {title} with AI"),
+                    &if provider.sorts_mail() { format!("Sort {title} with AI") } else { format!("Let the AI read {title}") },
                     enabled,
                     move |s, next_enabled, tx| {
                         let patch = AiConfigPatch {

@@ -185,6 +185,13 @@ fn reveal(path: &Path) {
     inbox_platform::reveal_file(path);
 }
 
+/// Opens System Settings where Apple Intelligence is switched on. (Rune opens only web and mail
+/// addresses.)
+pub fn open_apple_intelligence() {
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(|| std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Siri-Settings.extension").status());
+}
+
 /// Opens the system's storage settings, where the person frees space.
 fn open_storage(dir: &Path) {
     #[cfg(target_os = "macos")]

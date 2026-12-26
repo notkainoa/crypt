@@ -188,7 +188,54 @@ impl Default for StoredAiConfig {
     }
 }
 
+/// Where the models chosen for Ollama are kept while Apple Intelligence is written down under its name.
+const OLLAMA_BEFORE: &str = "ollama_before_apple";
+
 impl StoredAiConfig {
+    /// These settings as they are written down. A build from before Apple Intelligence can't read its
+    /// name, and would take the defaults for all of them: Gemini, and no account with AI off. So it is
+    /// written as Ollama on this Mac with a model only Aplos knows (`APPLE_MODEL`): that build keeps
+    /// the rest, and asks nobody but this Mac.
+    fn as_kept(&self) -> Self {
+        let mut kept = self.clone();
+        if kept.provider == AiProviderId::AppleIntelligence {
+            kept.provider = AiProviderId::Ollama;
+            (kept.triage_model, kept.chat_model) = (APPLE_MODEL.to_owned(), APPLE_MODEL.to_owned());
+            kept.custom_base_url = None;
+            // That build takes the name for Ollama's own model, and forgets the one chosen for it.
+            if let Some(own) = kept.provider_models.get(AiProviderId::Ollama.slug()).cloned() {
+                kept.provider_models.insert(OLLAMA_BEFORE.to_owned(), own);
+            }
+        }
+        kept
+    }
+
+    /// Back from `as_kept`, also once such a build has written them again.
+    fn from_kept(mut self) -> Self {
+        if self.provider == AiProviderId::Ollama && self.triage_model == APPLE_MODEL && self.chat_model == APPLE_MODEL {
+            self.provider = AiProviderId::AppleIntelligence;
+            self.custom_base_url = None;
+        }
+        let before = self.provider_models.remove(OLLAMA_BEFORE);
+        let ollama = AiProviderId::Ollama.slug();
+        if self.provider_models.get(ollama).is_some_and(|m| m.triage_model == APPLE_MODEL || m.chat_model == APPLE_MODEL) {
+            self.provider_models.remove(ollama);
+            self.provider_models.extend(before.map(|own| (ollama.to_owned(), own)));
+        }
+        self
+    }
+
+    /// How many tokens a day the provider in use may take: Apple Intelligence is free, so any number.
+    pub fn cap_today(&self) -> u64 {
+        if self.provider == AiProviderId::AppleIntelligence { u64::MAX } else { self.daily_token_cap }
+    }
+
+    /// What to set aside of the day's tokens for a request of about `estimate`: nothing for Apple
+    /// Intelligence, whose requests must not stand in the way of a paid provider's.
+    pub fn to_reserve(&self, estimate: u64) -> u64 {
+        if self.provider == AiProviderId::AppleIntelligence { 0 } else { estimate }
+    }
+
     /// The view any client may read, with today's spend.
     pub fn view(&self, daily_tokens_used: u64) -> AiConfigView {
         AiConfigView {
@@ -209,6 +256,7 @@ impl StoredAiConfig {
             // (The engine's to say.)
             ready: None,
             writes: None,
+            answers: None,
             phone_may_change: false,
             reader: None,
             what_is_sent: None,
@@ -1194,7 +1242,7 @@ impl Store {
     pub fn reserve_ai_tokens(&mut self, now_ms: i64, lane: &str, tokens: u64, cap: u64) -> Result<bool> {
         let day = usage_day(now_ms);
         let tx = self.db.transaction()?;
-        let spent: i64 = tx.query_row("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1", [day], |r| r.get(0))?;
+        let spent: i64 = tx.query_row("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1 AND provider<>'apple_intelligence'", [day], |r| r.get(0))?;
         let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
         if spent.saturating_add(tokens) > i64::try_from(cap).unwrap_or(i64::MAX) {
             return Ok(false);
@@ -1239,12 +1287,13 @@ impl Store {
         Ok(())
     }
 
-    /// Tokens spent today (reservations included), every lane.
+    /// Tokens spent today (reservations included), every lane. Not Apple Intelligence's: they are free,
+    /// and would use up the limit meant for a provider that is paid.
     pub fn ai_tokens_today(&self, now_ms: i64) -> Result<u64> {
         if !self.has_table("triage_usage")? {
             return Ok(0);
         }
-        let n: i64 = self.db.prepare_cached("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1")?.query_row([usage_day(now_ms)], |r| r.get(0))?;
+        let n: i64 = self.db.prepare_cached("SELECT coalesce(sum(tokens_in+tokens_out+reserved),0) FROM triage_usage WHERE day=?1 AND provider<>'apple_intelligence'")?.query_row([usage_day(now_ms)], |r| r.get(0))?;
         Ok(n.max(0) as u64)
     }
 
@@ -1256,14 +1305,14 @@ impl Store {
             return Ok(StoredAiConfig::default());
         }
         let json: Option<String> = self.db.prepare_cached("SELECT config_json FROM ai_provider_config WHERE id=?1")?.query_row([AI_CONFIG_ROW_ID], |r| r.get(0)).optional()?;
-        let mut c: StoredAiConfig = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        let mut c = json.and_then(|j| serde_json::from_str::<StoredAiConfig>(&j).ok()).unwrap_or_default().from_kept();
         c.replace_retired_defaults();
         Ok(c)
     }
 
     /// Keep the AI settings.
     pub fn put_ai_config(&mut self, config: &StoredAiConfig, now_ms: i64) -> Result<()> {
-        let json = serde_json::to_string(config).map_err(|_| Error::Invalid("ai config"))?;
+        let json = serde_json::to_string(&config.as_kept()).map_err(|_| Error::Invalid("ai config"))?;
         self.db.execute("INSERT INTO ai_provider_config(id,config_json,updated_ms) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json,updated_ms=excluded.updated_ms", params![AI_CONFIG_ROW_ID, json, now_ms])?;
         Ok(())
     }
@@ -1379,6 +1428,14 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Everything queued is due now, whatever it was waiting for.
+    pub fn make_triage_due(&mut self, now_ms: i64) -> Result<usize> {
+        if !self.has_table("triage_queue")? {
+            return Ok(0);
+        }
+        Ok(self.db.execute("UPDATE triage_queue SET not_before_ms=?1 WHERE not_before_ms>?1", params![now_ms])?)
     }
 
     /// Try a queued conversation again later (`not_before_ms`), counting the attempt.
@@ -3231,6 +3288,38 @@ mod tests {
         assert!(st.sender_rule("acct1", "me.too@example.com", "").unwrap().is_none());
     }
 
+    /// A build from before Apple Intelligence reads these settings too, after going back to it.
+    #[test]
+    fn an_older_build_keeps_the_settings_when_apple_intelligence_was_chosen() {
+        let (_d, mut st) = store("apple-kept");
+        st.set_ai_key_source(AiProviderId::Gemini, Some("0b6c3f8e-3c4f-4c41-9d0a-6a4e0f1b2c3d".into()), KeySource::Keychain, 1).unwrap();
+        let ollama = AiConfigPatch { provider: Some(AiProviderId::Ollama), triage_model: Some("qwen2.5:7b".into()), custom_base_url: Some("https://ollama.example.com".into()), ..AiConfigPatch::default() };
+        st.patch_ai_config(&ollama, 2).unwrap();
+        let apple = AiConfigPatch { provider: Some(AiProviderId::AppleIntelligence), auto_triage: Some(true), set_account_enabled: Some(("private".into(), false)), ..AiConfigPatch::default() };
+        let chosen = st.patch_ai_config(&apple, 3).unwrap();
+        assert_eq!(chosen.provider, AiProviderId::AppleIntelligence);
+        assert_eq!(st.ai_config().unwrap(), chosen, "read back as chosen");
+        let kept: serde_json::Value = serde_json::from_str(&st.db.query_row("SELECT config_json FROM ai_provider_config", [], |r| r.get::<_, String>(0)).unwrap()).unwrap();
+        // Only names every earlier build knows, no address, and the rest as it was.
+        assert_eq!((kept["provider"].as_str(), kept["triage_model"].as_str(), kept["chat_model"].as_str()), (Some("ollama"), Some(APPLE_MODEL), Some(APPLE_MODEL)));
+        assert!(kept["custom_base_url"].is_null());
+        assert_eq!(kept["disabled_accounts"], serde_json::json!(["private"]));
+        assert_eq!(kept["keys"]["gemini"]["source"], "keychain");
+        // That build changes something: it writes the name down as Ollama's own model too, and may turn
+        // sorting on. (By hand here; the engine puts sorting right as it starts.)
+        let mut theirs: StoredAiConfig = serde_json::from_value(kept.clone()).unwrap();
+        theirs.apply(&AiConfigPatch { daily_token_cap: Some(91_000), ..AiConfigPatch::default() });
+        theirs.provider_models.insert("ollama".into(), StoredProviderModels { triage_model: APPLE_MODEL.into(), chat_model: APPLE_MODEL.into(), own_server: false });
+        st.db.execute("UPDATE ai_provider_config SET config_json=?1 WHERE id=?2", params![serde_json::to_string(&theirs).unwrap(), AI_CONFIG_ROW_ID]).unwrap();
+        let again = st.ai_config().unwrap();
+        assert_eq!((again.provider, again.daily_token_cap), (AiProviderId::AppleIntelligence, 91_000));
+        // Ollama itself, chosen after that, has its own model again and not that name.
+        let back = st.patch_ai_config(&AiConfigPatch { provider: Some(AiProviderId::Ollama), ..AiConfigPatch::default() }, 4).unwrap();
+        assert_eq!((back.provider, back.triage_model.as_str()), (AiProviderId::Ollama, "qwen2.5:7b"));
+        assert_eq!(st.ai_config().unwrap().provider, AiProviderId::Ollama);
+        assert_eq!(AiProviderId::Ollama.normalize_model(APPLE_MODEL, false), AiProviderId::Ollama.default_triage_model());
+    }
+
     #[test]
     fn spend_config_queue_and_chat() {
         let (_d, mut st) = store("ledger");
@@ -3239,6 +3328,12 @@ mod tests {
         assert!(!st.reserve_ai_tokens(t, "background", 100, 150).unwrap(), "past the cap");
         st.settle_ai_tokens(t, "background", "gemini", "flash", 100, 30, 10, 5).unwrap();
         assert_eq!(st.ai_tokens_today(t).unwrap(), 40);
+        // Apple Intelligence is free: it uses up nothing, and nothing stops it.
+        st.settle_ai_tokens(t, "background", "apple_intelligence", "apple-on-device", 0, 9_000, 500, 0).unwrap();
+        assert_eq!(st.ai_tokens_today(t).unwrap(), 40);
+        assert!(st.reserve_ai_tokens(t, "background", 100, 150).unwrap());
+        st.settle_ai_tokens(t, "background", "apple_intelligence", "apple-on-device", 100, 9_000, 500, 0).unwrap();
+        assert_eq!(StoredAiConfig { provider: AiProviderId::AppleIntelligence, ..StoredAiConfig::default() }.cap_today(), u64::MAX);
         let c = st.patch_ai_config(&AiConfigPatch { provider: Some(AiProviderId::Anthropic), daily_token_cap: Some(9), ..AiConfigPatch::default() }, t).unwrap();
         assert_eq!((c.triage_model.as_str(), c.daily_token_cap), (AiProviderId::Anthropic.default_triage_model(), 9));
         let c = st.set_ai_key_source(AiProviderId::Anthropic, Some("0b6c3f8e-3c4f-4c41-9d0a-6a4e0f1b2c3d".into()), KeySource::Keychain, t).unwrap();

@@ -645,6 +645,8 @@ enum Done {
         id: u64,
         result: AiProviderTestResult,
     },
+    /// macOS said whether Apple Intelligence can be asked, for a phone's `AiConfigGet`.
+    AppleState { id: u64, state: inbox_api::AppleAiState },
     /// Aplos provider model catalog fetch completed off-actor.
     AiModelsFetched {
         id: u64,
@@ -998,6 +1000,7 @@ attach::clean_partial(&o.profile);
     w.open_keeps_to_no_ai();
     crate::log::ok_or_note("release stale AI tokens", w.store.release_stale_ai_tokens());
     w.aplos_sort_with_new_rules();
+    w.ask_apple_after_start();
     w.aplos_auto_catchup();
     if w.store.triage_counts().ok().is_some_and(|(q, _)| q > 0) {
         w.triage_kick();
@@ -5999,6 +6002,7 @@ impl Worker {
             Done::RuleRead { id, generation, local, merged } => self.finish_rule_read(id, generation, local, merged),
             Done::UnsubscribedAgent { id, a, message, run, generation, result } => self.unsub_agent_done(id, a, message, run, generation, result),
             Done::AiTested { id, result } => self.reply(id, Ok(Answer::AiTestResult(result))),
+            Done::AppleState { id, state } => self.finish_apple_state(id, state),
             Done::AiModelsFetched { id, provider, list } => {
                 self.finish_ai_models(id, provider, list);
             }

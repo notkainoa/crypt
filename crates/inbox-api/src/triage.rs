@@ -1261,10 +1261,21 @@ pub enum AiProviderId {
     Ollama,
     #[serde(alias = "opencode")]
     OpenCode,
+    /// Apple's own model on this Mac (`ai::apple`): no key, no cost, nothing leaves the Mac.
+    AppleIntelligence,
 }
 
 impl AiProviderId {
-    pub const ALL: [AiProviderId; 6] = [AiProviderId::Gemini, AiProviderId::Anthropic, AiProviderId::OpenAi, AiProviderId::OpenRouter, AiProviderId::Ollama, AiProviderId::OpenCode];
+    pub const ALL: [AiProviderId; 7] = [AiProviderId::Gemini, AiProviderId::Anthropic, AiProviderId::OpenAi, AiProviderId::OpenRouter, AiProviderId::Ollama, AiProviderId::OpenCode, AiProviderId::AppleIntelligence];
+
+    /// The providers to choose from here: Apple Intelligence only on a Mac, and only while it is offered.
+    pub fn offered() -> impl Iterator<Item = AiProviderId> {
+        Self::ALL.into_iter().filter(|p| *p != AiProviderId::AppleIntelligence || APPLE_OFFERED && cfg!(target_os = "macos"))
+    }
+    /// Whether it answers on this computer, so it can be asked while there is no internet.
+    pub fn answers_here(self) -> bool {
+        matches!(self, AiProviderId::Ollama | AiProviderId::OpenCode | AiProviderId::AppleIntelligence)
+    }
 
     pub fn slug(self) -> &'static str {
         match self {
@@ -1274,6 +1285,7 @@ impl AiProviderId {
             AiProviderId::OpenRouter => "open_router",
             AiProviderId::Ollama => "ollama",
             AiProviderId::OpenCode => "open_code",
+            AiProviderId::AppleIntelligence => "apple_intelligence",
         }
     }
     pub fn from_slug(slug: &str) -> Option<Self> {
@@ -1284,6 +1296,7 @@ impl AiProviderId {
             "open_router" | "openrouter" => AiProviderId::OpenRouter,
             "ollama" => AiProviderId::Ollama,
             "open_code" | "opencode" => AiProviderId::OpenCode,
+            "apple_intelligence" => AiProviderId::AppleIntelligence,
             _ => return None,
         })
     }
@@ -1296,11 +1309,21 @@ impl AiProviderId {
             AiProviderId::Ollama if cfg!(target_os = "macos") => "Ollama (on this Mac)",
             AiProviderId::Ollama => "Ollama (on this computer)",
             AiProviderId::OpenCode => "OpenCode",
+            AiProviderId::AppleIntelligence => "Apple Intelligence (on this Mac)",
         }
     }
-    /// Whether it needs an API key (Ollama runs locally; OpenCode signs in its own way).
+    /// Whether it may sort mail and write the one-line summaries.
+    pub fn sorts_mail(self) -> bool {
+        self != AiProviderId::AppleIntelligence || APPLE_SORTS
+    }
+    /// Whether it answers questions about the mail.
+    pub fn answers_questions(self) -> bool {
+        self != AiProviderId::AppleIntelligence || APPLE_ANSWERS
+    }
+    /// Whether it needs an API key (Ollama and Apple Intelligence run locally; OpenCode signs in its
+    /// own way).
     pub fn needs_key(self) -> bool {
-        !matches!(self, AiProviderId::Ollama | AiProviderId::OpenCode)
+        !self.answers_here()
     }
     /// The environment variable a key may come from instead of the keychain.
     pub fn env_var(self) -> Option<&'static str> {
@@ -1309,7 +1332,7 @@ impl AiProviderId {
             AiProviderId::Anthropic => Some("ANTHROPIC_API_KEY"),
             AiProviderId::OpenAi => Some("OPENAI_API_KEY"),
             AiProviderId::OpenRouter => Some("OPENROUTER_API_KEY"),
-            AiProviderId::Ollama | AiProviderId::OpenCode => None,
+            AiProviderId::Ollama | AiProviderId::OpenCode | AiProviderId::AppleIntelligence => None,
         }
     }
     /// The fast triage model a new configuration starts with.
@@ -1321,6 +1344,7 @@ impl AiProviderId {
             AiProviderId::OpenRouter => "anthropic/claude-haiku-5.5",
             AiProviderId::Ollama => "llama3.2",
             AiProviderId::OpenCode => "",
+            AiProviderId::AppleIntelligence => APPLE_MODEL,
         }
     }
     /// The capable chat model a new configuration starts with.
@@ -1332,6 +1356,7 @@ impl AiProviderId {
             AiProviderId::OpenRouter => "anthropic/claude-sonnet-5.6",
             AiProviderId::Ollama => "llama3.2",
             AiProviderId::OpenCode => "",
+            AiProviderId::AppleIntelligence => APPLE_MODEL,
         }
     }
     /// The model to use instead of `model`, when that is one Aplos itself used to start this task
@@ -1393,6 +1418,7 @@ impl AiProviderId {
                 model("mistral", "Mistral", false, false),
             ],
             AiProviderId::OpenCode => Vec::new(),
+            AiProviderId::AppleIntelligence => vec![model(APPLE_MODEL, "Apple's model on this Mac", true, true)],
         }
     }
     /// Whether `model` is a safe, plausible model id for this provider (rejects path/query
@@ -1440,9 +1466,11 @@ impl AiProviderId {
                     return false;
                 }
                 const CLOUD: &[&str] = &["claude-", "gpt-4", "gpt-5", "gpt-6", "gemini-", "o1-", "o3-", "o4-"];
-                !CLOUD.iter().any(|p| lower.starts_with(p))
+                // (Apple Intelligence is written down under this name: `StoredAiConfig::as_kept`.)
+                model != APPLE_MODEL && !CLOUD.iter().any(|p| lower.starts_with(p))
             }
             AiProviderId::OpenCode => true,
+            AiProviderId::AppleIntelligence => model == APPLE_MODEL,
         }
     }
     /// Trims `model`; returns it when valid for this provider, otherwise the provider's default.
@@ -1455,6 +1483,74 @@ impl AiProviderId {
         } else {
             self.default_triage_model().to_owned()
         }
+    }
+}
+
+/// Whether Apple Intelligence can be chosen at all. This is the one switch for it: off, nothing in the app
+/// or on a phone speaks of it, the engine takes no such choice, and one made before counts as no AI.
+/// Off since its drafts were judged over made-up mail: too few could be sent, and some promised or
+/// mistook something in the person's name.
+pub const APPLE_OFFERED: bool = false;
+
+/// Whether Apple Intelligence sorts mail. Off until somebody has judged how well it does: this is the
+/// one switch for it. Off, it is there for drafts (and questions, `APPLE_ANSWERS`), the engine gives it no mail to sort
+/// whatever is asked, and Settings says so.
+pub const APPLE_SORTS: bool = false;
+
+/// Whether Apple Intelligence answers questions about the mail. Off: judged over made-up mail, it made up
+/// what no mail says. This is the one switch for it: the engine asks it nothing, and Ask, Settings and a
+/// phone say so.
+pub const APPLE_ANSWERS: bool = false;
+/// What Ask says then.
+pub const APPLE_ANSWERS_NOT: &str = "Apple Intelligence writes drafts, but it can't answer questions about your mail yet. Choose another AI in Settings.";
+
+/// Apple Intelligence has one model and no name for it.
+pub const APPLE_MODEL: &str = "apple-on-device";
+
+/// Whether Apple Intelligence can be asked on this Mac, and if not, why. In `AiModelsList` it is the
+/// `error` of a list with no live model (`sentence`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppleAiState {
+    Ready,
+    /// Switched on, and macOS is still getting the model.
+    Downloading,
+    SwitchedOff,
+    /// Apple's chip, but a macOS from before it.
+    NeedsNewerMacos,
+    NotThisMac,
+    /// This build of the app came without the helper that asks it.
+    NotInThisBuild,
+    /// The helper is there and says nothing.
+    HelperFailed,
+    /// macOS says no without a reason this app knows.
+    NotReady,
+}
+
+impl AppleAiState {
+    pub const ALL: [AppleAiState; 8] = [AppleAiState::Ready, AppleAiState::Downloading, AppleAiState::SwitchedOff, AppleAiState::NeedsNewerMacos, AppleAiState::NotThisMac, AppleAiState::NotInThisBuild, AppleAiState::HelperFailed, AppleAiState::NotReady];
+
+    pub fn sentence(self) -> &'static str {
+        match self {
+            AppleAiState::Ready => "Ready. It runs on this Mac, so no mail leaves it.",
+            AppleAiState::Downloading => "macOS is still downloading Apple Intelligence. Keep the Mac plugged in and online; this can take a while.",
+            AppleAiState::SwitchedOff => "Apple Intelligence is switched off. Turn it on in System Settings › Apple Intelligence & Siri.",
+            AppleAiState::NeedsNewerMacos => "Apple Intelligence needs macOS 26 or later. Update this Mac to use it.",
+            AppleAiState::NotThisMac => "This Mac can't run Apple Intelligence. It needs an Apple chip (M1 or later).",
+            AppleAiState::NotInThisBuild => "This copy of Aplos Mail was built without Apple Intelligence.",
+            AppleAiState::HelperFailed => "Aplos Mail couldn't ask Apple Intelligence. Check again, or restart the app.",
+            AppleAiState::NotReady => "macOS says Apple Intelligence isn't ready. Check System Settings › Apple Intelligence & Siri.",
+        }
+    }
+    pub fn from_sentence(sentence: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.sentence() == sentence)
+    }
+    /// Whether waiting can't change it: not while this app runs on this Mac.
+    pub fn is_for_good(self) -> bool {
+        matches!(self, AppleAiState::NotThisMac | AppleAiState::NeedsNewerMacos | AppleAiState::NotInThisBuild)
+    }
+    /// Whether System Settings is where it's put right.
+    pub fn is_for_system_settings(self) -> bool {
+        matches!(self, AppleAiState::SwitchedOff | AppleAiState::Downloading | AppleAiState::NotReady)
     }
 }
 
@@ -2192,7 +2288,7 @@ pub fn curated_latest_models(
     all_models: &[AiModelInfo],
     currently_selected: &[&str],
 ) -> (Vec<AiModelInfo>, Vec<AiModelInfo>) {
-    if matches!(provider, AiProviderId::Ollama | AiProviderId::OpenCode) || all_models.len() <= 1 {
+    if provider.answers_here() || all_models.len() <= 1 {
         return (all_models.to_vec(), Vec::new());
     }
 
@@ -2204,7 +2300,7 @@ pub fn curated_latest_models(
             AiProviderId::Gemini => classify_gemini_model(&m.id, m.created_at),
             AiProviderId::OpenAi => classify_openai_model(&m.id, m.created_at),
             AiProviderId::OpenRouter => classify_openrouter_model(&m.id, m.created_at),
-            AiProviderId::Ollama | AiProviderId::OpenCode => unreachable!(),
+            AiProviderId::Ollama | AiProviderId::OpenCode | AiProviderId::AppleIntelligence => unreachable!(),
         };
         match best_by_family.get(&family) {
             Some((best_idx, best_rank)) => {
@@ -2291,13 +2387,16 @@ pub struct AiConfigView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
     /// Whether the chosen provider can sort now, the same question the switch goes by; None: nobody looked.
-    /// This and the four below are for a paired phone and said to it alone. Only looked at, never tried: nothing starts, signs in or
+    /// This and the five below are for a paired phone and said to it alone. Only looked at, never tried: nothing starts, signs in or
     /// is sent because a phone reads these settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<bool>,
     /// Whether it can write now, as Polish and drafts need. (One of OpenCode's models that only sort can't.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writes: Option<bool>,
+    /// Whether it answers questions about the mail (Ask). Only said where it doesn't, though it may write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<bool>,
     /// A paired phone may turn sorting by itself on and off, and accounts in and out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub phone_may_change: bool,
@@ -2337,6 +2436,7 @@ impl AiConfigView {
             off,
             ready,
             writes,
+            answers,
             phone_may_change,
             reader,
             what_is_sent,
@@ -2358,6 +2458,7 @@ impl AiConfigView {
             off,
             ready,
             writes,
+            answers,
             phone_may_change,
             reader,
             what_is_sent,
@@ -2372,7 +2473,7 @@ impl AiConfigView {
         }
         let own = self.custom_base_url.as_deref().map(host).filter(|h| !h.is_empty());
         match (self.provider, own) {
-            (AiProviderId::Ollama, None) => MailReader::ThisMac,
+            (AiProviderId::AppleIntelligence, _) | (AiProviderId::Ollama, None) => MailReader::ThisMac,
             (AiProviderId::Ollama, Some(h)) if h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) => MailReader::ThisMac,
             (_, Some(h)) => MailReader::Host(h.to_owned()),
             (AiProviderId::Gemini, None) => MailReader::Company("Google".to_owned()),
@@ -2468,6 +2569,7 @@ impl Default for AiConfigView {
             off: false,
             ready: None,
             writes: None,
+            answers: None,
             phone_may_change: false,
             reader: None,
             what_is_sent: None,

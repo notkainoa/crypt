@@ -173,7 +173,9 @@ fn no_key_is_a_problem() {
 }
 #[test]
 fn being_offline_is_a_problem() {
-    says(drafts("offline", "imap", NetworkPath::Offline, local(nowhere())), "offline");
+    // A company's model: one on this computer is asked all the same (`ai::switch_tests`).
+    let config = AiConfigPatch { provider: Some(AiProviderId::OpenAi), ..local(nowhere()) };
+    says(drafts("offline", "imap", NetworkPath::Offline, config), "offline");
 }
 #[test]
 fn a_spent_budget_is_a_problem() {
@@ -194,4 +196,36 @@ fn the_demo_still_writes_without_a_model() {
     for d in drafts("demo", "synthetic", NetworkPath::Offline, AiConfigPatch::default()) {
         assert!(!d.text.is_empty() && d.problem.is_none(), "{d:?}");
     }
+}
+
+/// While Apple Intelligence isn't offered (`APPLE_OFFERED`), nobody can choose it, and where an earlier
+/// version had it chosen there is no AI.
+#[test]
+fn a_choice_that_is_not_offered_is_no_ai() {
+    if inbox_api::APPLE_OFFERED {
+        return;
+    }
+    let apple = AiConfigPatch { provider: Some(AiProviderId::AppleIntelligence), ..AiConfigPatch::default() };
+    let profile = Profile::new("not-offered");
+    seed(&profile.0, "imap");
+    Store::open(&profile.0, true).expect("open").patch_ai_config(&apple, 1).expect("chosen before");
+    let mut opts = Options::new(profile.0.clone());
+    opts.fixture = true;
+    opts.automatic_sync = false;
+    opts.demo = false;
+    opts.prefetch = false;
+    let mut engine = Engine::start(opts, || {}).expect("engine start");
+    let Answer::AiConfig(now) = ask(&mut engine, Command::AiConfigGet) else { panic!("no settings") };
+    assert!(now.off && now.provider != AiProviderId::AppleIntelligence, "{now:?}");
+    let id = engine.submit(Command::AiConfigSet(apple)).expect("submit");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let said = loop {
+        assert!(Instant::now() < deadline, "no answer");
+        match engine.try_event() {
+            Some(Event::Reply { id: rid, result }) if rid == id => break result,
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    assert!(matches!(said, Err(inbox_api::Fault::Invalid)), "{said:?}");
 }

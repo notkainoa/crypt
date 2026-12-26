@@ -316,6 +316,11 @@ fn sorted_on(mail: &Mail) -> &'static str {
 pub(super) fn may_turn_on(mail: &Mail) -> bool {
     another_macs(mail).is_none_or(|c| c.ready == Some(true))
 }
+/// Whether an account can be let in from here: another Mac takes that for what its AI does, and one that
+/// may not sort still writes.
+pub(super) fn may_turn_on_account(mail: &Mail) -> bool {
+    may_turn_on(mail) || another_macs(mail).is_some_and(|c| !c.provider.sorts_mail() && c.writes == Some(true))
+}
 /// A change to sorting as whoever keeps the settings takes it: another Mac's with who gets the mail, as it
 /// is said here, and what is new it knows itself.
 pub(super) fn for_whom(mail: &Mail, patch: AiConfigPatch) -> AiConfigPatch {
@@ -331,6 +336,12 @@ fn drafts_only(mail: &Mail) -> bool {
     ai_in_use(mail) == Some(AiProviderId::OpenCode) && mail.ai.config.as_ref().is_some_and(|c| c.provider != AiProviderId::OpenCode)
 }
 
+/// The chosen AI may not sort mail (Apple Intelligence, for now), whether or not it can be asked at the
+/// moment: nothing here offers that it does.
+fn sorts_never(mail: &Mail) -> bool {
+    mail.ai.config.as_ref().is_some_and(|c| !c.off && !c.provider.sorts_mail())
+}
+
 /// How many accounts the AI may not read, of how many there are.
 fn left_out(mail: &Mail) -> (usize, usize) {
     let all = &mail.directory().accounts;
@@ -343,7 +354,7 @@ fn all_left_out(mail: &Mail) -> bool {
 }
 
 fn sorts_by_itself(mail: &Mail) -> bool {
-    ai_in_use(mail).is_some() && may_turn_on(mail) && mail.ai.sorts_new_mail() && !drafts_only(mail) && !all_left_out(mail)
+    ai_in_use(mail).is_some() && may_turn_on(mail) && mail.ai.sorts_new_mail() && !drafts_only(mail) && !sorts_never(mail) && !all_left_out(mail)
 }
 
 /// How people know it.
@@ -352,6 +363,7 @@ fn ai_name(p: AiProviderId) -> &'static str {
         AiProviderId::Anthropic => "Claude",
         AiProviderId::OpenAi => "ChatGPT",
         AiProviderId::Ollama => "Ollama",
+        AiProviderId::AppleIntelligence => "Apple Intelligence",
         p => p.label(),
     }
 }
@@ -399,6 +411,7 @@ fn who_sorts(c: &Ctx) -> (String, String) {
     }
     match (sorts_by_itself(c.mail), sent_to(c.mail, p)) {
         (true, _) => (format!("{name} sorts your mail."), format!("{} What you move yourself stays where you put it.", sorting_sends(c.mail))),
+        _ if !p.answers_questions() => (here, format!("{name} only writes drafts when you ask for one, on {on} alone. It can't answer questions about your mail yet.")),
         (false, None) => (here, format!("{name} only helps when you ask, on {on} alone.")),
         (false, Some(who)) => (here, format!("{name} only helps when you ask, and what you ask about is sent to {who}.")),
     }
@@ -692,6 +705,9 @@ fn signed(mail: &Mail) -> usize {
 fn is_here(c: &Ctx, id: &str) -> bool {
     let native = !cfg!(target_arch = "wasm32");
     match id {
+        // Apple Intelligence has one model and no limit, and while it may not sort, nothing to sort again.
+        "ai-limit" | "ai-models" | "ai-thinking" if ai_in_use(c.mail) == Some(AiProviderId::AppleIntelligence) => false,
+        "sort-again" | "how-far" if sorts_never(c.mail) => false,
         "badge" => native && !cfg!(target_os = "linux"),
         "notify" | "code-card" | "quiet-hours" | "keep-running" => native,
         "contact-photos" => HAS_CONTACTS,
@@ -757,6 +773,7 @@ fn item<S: AiSettingsHost>(c: &Ctx, id: &str, found: bool) -> Option<El> {
         }
         "ai" => page(found.then_some("Claude, ChatGPT, Gemini, OpenCode and others, or none."), if drafts_only(mail) { "OpenCode, for drafts only" } else { ai_in_use(mail).map_or("No AI", ai_name) }.to_owned()),
         "ai-sort" if drafts_only(mail) => row(Some("OpenCode can, once it is your AI."), act::<S>(k, "ai-use-opencode", name, "Choose OpenCode", pick(|s: &mut S, tx| choose_ai(s, AiProviderId::OpenCode, tx)))),
+        "ai-sort" if sorts_never(mail) => row(Some(crate::words::APPLE_SORTS_NOT), el()),
         "ai-sort" => no_ai().unwrap_or_else(|| {
             let on = mail.ai.sorts_new_mail();
             // All that it sends is read before it is turned on; once it is, the page says it at the top.
@@ -956,6 +973,7 @@ fn front<S: AiSettingsHost>(c: &Ctx) -> El {
         _ if let Some(why) = paused(mail) => (why.to_owned(), true),
         (Some(p), true) => (format!("{} sorts new mail", ai_name(p)), false),
         (Some(p), _) if all_left_out(mail) => (format!("Aplos sorts. {} may not read your mail.", ai_name(p)), false),
+        (Some(p), false) if !p.answers_questions() => (format!("Aplos sorts. {} writes drafts.", ai_name(p)), false),
         (Some(p), false) => (format!("Aplos sorts. {} helps when you ask.", ai_name(p)), false),
         (None, _) if mail.ai.config.is_none() => (concat!("Aplos sorts on ", mac!()).to_owned(), false),
         (None, _) if another_macs(mail).is_some_and(|c| !c.off) => (format!("Aplos sorts on {THERE}. No AI is ready there."), false),
@@ -1041,6 +1059,9 @@ fn about_ai(p: AiProviderId) -> &'static str {
         AiProviderId::OpenRouter => "One key for the models of many companies.",
         AiProviderId::Ollama => concat!("Runs on ", mac!(), ". Free, and your mail stays here."),
         AiProviderId::OpenCode => "Uses the OpenCode you already have, and its models.",
+        AiProviderId::AppleIntelligence if p.sorts_mail() => "Apple's own, on this Mac. Free, with no key, and your mail stays here.",
+        AiProviderId::AppleIntelligence if p.answers_questions() => "Apple's own, on this Mac. Free, with no key. For questions and drafts: it doesn't sort mail yet.",
+        AiProviderId::AppleIntelligence => "On this Mac, free, with no key. It only writes drafts. Good for short replies. Read them before you send.",
     }
 }
 
@@ -1082,7 +1103,7 @@ fn ai_choice<S: AiSettingsHost>(k: &Kit, key: &str, name: &str, about: &str, on:
 fn ai_choices<S: AiSettingsHost>(c: &Ctx, others: bool) -> Vec<El> {
     let (k, mail) = (c.k, c.mail);
     let now = marked_ai(mail);
-    let listed: Vec<AiProviderId> = AiProviderId::ALL.into_iter().filter(|&p| at_hand(p) != others && !(cfg!(target_arch = "wasm32") && p == AiProviderId::OpenCode)).collect();
+    let listed: Vec<AiProviderId> = AiProviderId::offered().filter(|&p| at_hand(p) != others && !(cfg!(target_arch = "wasm32") && p == AiProviderId::OpenCode)).collect();
     let n = listed.len() + usize::from(!others);
     let mut rows = Vec::new();
     if !others {
@@ -1094,7 +1115,7 @@ fn ai_choices<S: AiSettingsHost>(c: &Ctx, others: bool) -> Vec<El> {
     }
     if !others {
         let other = now.filter(|&p| !at_hand(p));
-        let about = "Gemini, Claude, ChatGPT, OpenRouter or Ollama. Most need a key.";
+        let about = if AiProviderId::offered().any(|p| p == AiProviderId::AppleIntelligence) { "Gemini, Claude, ChatGPT, OpenRouter, Ollama or Apple Intelligence. Most need a key." } else { "Gemini, Claude, ChatGPT, OpenRouter or Ollama. Most need a key." };
         rows.push(ai_choice::<S>(k, "other", other.map_or("Another AI", ai_name), if other.is_some() { "Its key, and others to choose from." } else { about }, other.is_some(), true, (0, 1), pick(|s: &mut S, tx| go(s, &Go::To(Section::OtherAi), tx))));
     }
     let mut out = vec![group_card(k, if others { "ai-choices" } else { "ai-provider" }, None, None, rows).role("radiogroup").label("AI")];
@@ -1139,7 +1160,7 @@ fn sorting<S: AiSettingsHost>(c: &Ctx) -> El {
         out = out.child(small_head(k, "Let an AI help")).children(ai_choices::<S>(c, false));
     } else {
         let mut rows: Vec<El> = ["ai", "ai-sort"].iter().filter_map(|id| item::<S>(c, id, false)).collect();
-        if mail.ai.sorting_went_off {
+        if mail.ai.sorting_went_off && !sorts_never(mail) {
             let i = theme::ink(k.dark);
             rows.push(row().key("ai-sorting-off").w_full().px(18.0).py(12.0).child(text(crate::words::SORTING_WENT_OFF).role("status").font(ty::META).color(i.text).wrap().w_full()));
         }
@@ -1149,7 +1170,7 @@ fn sorting<S: AiSettingsHost>(c: &Ctx) -> El {
         out = out.child(group_card(k, "sorting-ai", None, None, rows));
     }
     out = out.children(card::<S>(c, "sorting-rules", &["rules"]));
-    if ai_in_use(mail).is_some() {
+    if ai_in_use(mail).is_some() && !sorts_never(mail) {
         out = out.child(group_card(k, "sorting-more", None, None, vec![open_line::<S>(k, &Section::AiMore.line_key(), "More", None, "Models, daily limit, sort again".to_owned(), Go::To(Section::AiMore))]));
     }
     out

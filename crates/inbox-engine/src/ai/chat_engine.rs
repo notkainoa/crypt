@@ -65,7 +65,8 @@ pub enum Room {
     #[default]
     Least,
     /// Ollama reads 4,000 tokens on most computers unless it's set up for more, and doesn't say how
-    /// many: never more in all than the starts of eight conversations.
+    /// many: never more in all than the starts of eight conversations. Apple Intelligence reads as much,
+    /// and says when it's too much (`fit_for_apple`).
     Small,
     /// One conversation as far as it goes, the passages that fit the question, and reading on.
     More,
@@ -77,7 +78,7 @@ impl Room {
         use inbox_api::AiProviderId as P;
         match provider {
             P::Gemini | P::Anthropic | P::OpenAi | P::OpenRouter | P::OpenCode if more => Self::More,
-            P::Ollama => Self::Small,
+            P::Ollama | P::AppleIntelligence => Self::Small,
             _ => Self::Least,
         }
     }
@@ -1064,12 +1065,9 @@ pub fn history_tokens(history: &[AiChatMessage]) -> u64 {
     turns_before(history).map(|t| estimate_tokens(&t.content)).sum()
 }
 
-async fn ask_once(params: &mut ChatRunParams, emit: &mut Emitter, ctx: &RetrievedContext, target: &ProviderTarget, may_read_on: bool) -> Told {
-    if params.cancel.is_cancelled() {
-        return Told { result: Err(ProviderError::Cancelled), text: String::new(), citations: vec![], proposals: String::new(), read_on: None, usage: TokenUsage::default() };
-    }
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let system = build_chat_system_prompt(&nonce, &params.clock, ctx.sources.len(), may_read_on);
+/// The whole question for the model: the rules, the conversation so far and the mail that matched.
+fn chat_request(params: &ChatRunParams, ctx: &RetrievedContext, nonce: &str, target: &ProviderTarget, may_read_on: bool, with_history: bool) -> CompletionRequest {
+    let system = build_chat_system_prompt(nonce, &params.clock, ctx.sources.len(), may_read_on);
 
     // Build multi-turn conversation history + current turn with nonce-fenced sources.
     let skip_last_user = params
@@ -1077,13 +1075,13 @@ async fn ask_once(params: &mut ChatRunParams, emit: &mut Emitter, ctx: &Retrieve
         .last()
         .is_some_and(|m| m.role == AiChatRole::User && m.text.trim() == params.query.trim());
     let before = &params.history[..params.history.len() - usize::from(skip_last_user)];
-    let mut turns: Vec<ChatTurn> = turns_before(before).collect();
+    let mut turns: Vec<ChatTurn> = if with_history { turns_before(before).collect() } else { Vec::new() };
     turns.push(ChatTurn {
         role: ChatRole::User,
-        content: build_chat_user_turn(&params.query, &params.scope, ctx, &nonce),
+        content: build_chat_user_turn(&params.query, &params.scope, ctx, nonce),
     });
 
-    let req = CompletionRequest {
+    CompletionRequest {
         system,
         messages: turns,
         model: target.model.clone(),
@@ -1091,7 +1089,73 @@ async fn ask_once(params: &mut ChatRunParams, emit: &mut Emitter, ctx: &Retrieve
         max_tokens: 1024,
         json_mode: false,
         reasoning: Some(target.reasoning),
-    };
+    }
+}
+
+/// The mail that matched, as much of it as Apple Intelligence reads at once: first without what was said
+/// before in this chat, then without the conversations that matched least, then with less of the last one,
+/// read again as `read_on` reads more of one, and marked as read in part. Answers what is left, and whether the earlier turns were left out; None
+/// when AI was switched off meanwhile for an account whose mail is among it. (Finding out takes a while.)
+async fn fit_for_apple(params: &mut ChatRunParams, ctx: &RetrievedContext, target: &ProviderTarget) -> Result<Option<(RetrievedContext, bool)>, ProviderError> {
+    /// So many characters of the last one; with less there's too little to answer from.
+    const LESS: [usize; 4] = [4_400, 2_200, EXCERPT, EXCERPT / 2];
+    let mut less = LESS.into_iter();
+    let mut left = ctx.clone();
+    let (mut with_history, mut has_history) = (true, false);
+    loop {
+        let dir = params.dir.clone();
+        let accounts_off = tokio::task::spawn_blocking(move || Store::open(&dir, false)?.ai_config().map(|c| c.disabled_accounts)).await;
+        let Ok(Ok(accounts_off)) = accounts_off else { return Err(ProviderError::AppleFailed("Could not read local mailbox")) };
+        if left.sources.iter().any(|s| accounts_off.contains(&s.thread_key.account)) {
+            return Ok(None);
+        }
+        let only = only_conversation(&params.query, &params.scope).cloned();
+        params.history.iter_mut().filter(|m| !may_go_again(m, only.as_ref(), &accounts_off)).for_each(AiChatMessage::left_out);
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let mut req = chat_request(params, &left, &nonce, target, false, with_history);
+        // The last turn is the question itself.
+        has_history |= req.messages.len() > 1;
+        // The question goes with another mark, which may count for a few tokens more.
+        req.max_tokens += 64;
+        if crate::ai::apple::fits(&req, &mut params.cancel).await? {
+            return Ok(Some((left, has_history && !with_history)));
+        }
+        if with_history && has_history {
+            with_history = false;
+        } else if left.sources.len() > 1 {
+            left.sources.pop();
+        } else if let Some(only) = left.sources.first()
+            && let Some(most) = less.find(|n| *n < only.body_excerpt.chars().count())
+        {
+            let (dir, query, clock, was) = (params.dir.clone(), params.query.clone(), params.clock, only.clone());
+            let beside = matches!(&params.scope, AiChatScope::PinnedThread(k) | AiChatScope::FollowOpen(Some(k)) if *k == was.thread_key);
+            let read = tokio::task::spawn_blocking(move || {
+                let store = Store::open(&dir, false).ok()?;
+                // (Without the place that fits the question best, which comes on top of the length.)
+                source_or_broken(&was.thread_key, &store, || read_source(&store, &query, &was.thread_key, was.index, None, Much::UpTo(most), Room::Least, beside, &clock)).flatten()
+            });
+            let Ok(Some(shorter)) = read.await else { return Err(ProviderError::AppleFailed("This conversation couldn't be read again. Ask once more.")) };
+            left.sources[0] = shorter;
+        } else {
+            return Err(ProviderError::TooMuch);
+        }
+    }
+}
+
+/// What an answer from Apple Intelligence was made without, said under it.
+fn left_out_note(read: usize, matching: usize, history_left_out: bool) -> Option<String> {
+    let mail = (read < matching).then(|| format!("read {read} of the {matching} conversations that matched"));
+    let chat = history_left_out.then(|| "didn't reread what was said earlier in this chat".to_owned());
+    let what = [mail, chat].into_iter().flatten().collect::<Vec<_>>().join(" and ");
+    (!what.is_empty()).then(|| format!("\n\n*Apple Intelligence can't take in much at once: for this answer it {what}.*"))
+}
+
+async fn ask_once(params: &mut ChatRunParams, emit: &mut Emitter, ctx: &RetrievedContext, target: &ProviderTarget, may_read_on: bool, with_history: bool) -> Told {
+    if params.cancel.is_cancelled() {
+        return Told { result: Err(ProviderError::Cancelled), text: String::new(), citations: vec![], proposals: String::new(), read_on: None, usage: TokenUsage::default() };
+    }
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let req = chat_request(params, ctx, &nonce, target, may_read_on, with_history);
 
     let mut citations: Vec<AiCitation> = Vec::new();
     let mut visible = String::new();
@@ -1149,19 +1213,41 @@ async fn run_live_chat(
     target: &ProviderTarget,
 ) -> ChatRunSettlement {
     let mut ctx = ctx.clone();
+    let matching = ctx.sources.len();
+    let mut with_history = true;
+    if target.provider == inbox_api::AiProviderId::AppleIntelligence {
+        match fit_for_apple(params, &ctx, target).await {
+            Ok(Some((left, history_left_out))) => (ctx, with_history) = (left, !history_left_out),
+            Ok(None) => {
+                emit.error(ACCOUNT_OFF, "AI was just turned off for this mail's account, so nothing was sent.");
+                return settled_msg(params, String::new(), vec![], vec![], AiChatMessageStatus::Failed, Some(target.model.clone()), TokenUsage::default(), Some(target.provider));
+            }
+            Err(e) => {
+                let status = if matches!(e, ProviderError::Cancelled) {
+                    emit.cancelled();
+                    AiChatMessageStatus::Cancelled
+                } else {
+                    emit.error(e.code(), e.to_string());
+                    AiChatMessageStatus::Failed
+                };
+                return settled_msg(params, String::new(), vec![], vec![], status, Some(target.model.clone()), TokenUsage::default(), Some(target.provider));
+            }
+        }
+    }
     if !ctx.sources.is_empty() {
         emit.step(format!(
             "Reading {} matching conversation{}",
-            ctx.sources.len(),
-            if ctx.sources.len() == 1 { "" } else { "s" }
+            if ctx.sources.len() < matching { format!("{} of {matching}", ctx.sources.len()) } else { matching.to_string() },
+            if matching == 1 { "" } else { "s" }
         ));
     }
+    let left_out = left_out_note(ctx.sources.len(), matching, !with_history);
 
     // Beside one conversation all that fits went already.
     let may_read_on = params.room == Room::More
         && only_conversation(&params.query, &params.scope).is_none()
         && ctx.sources.iter().any(|s| s.read_in_part && !s.injection_suspected);
-    let mut told = ask_once(params, emit, &ctx, target, may_read_on).await;
+    let mut told = ask_once(params, emit, &ctx, target, may_read_on, with_history).await;
     let mut spent = told.usage;
     if told.result.is_ok()
         && let Some(picked) = told.read_on.clone()
@@ -1187,7 +1273,7 @@ async fn run_live_chat(
         if n > 0 {
             emit.step(format!("Reading {} of {n} email{}", if whole { "the rest" } else { "more" }, if n == 1 { "" } else { "s" }));
         }
-        told = ask_once(params, emit, &ctx, target, false).await;
+        told = ask_once(params, emit, &ctx, target, false, with_history).await;
         spent = TokenUsage { tokens_in: spent.tokens_in + told.usage.tokens_in, tokens_out: spent.tokens_out + told.usage.tokens_out };
     }
     let ctx = &ctx;
@@ -1195,6 +1281,11 @@ async fn run_live_chat(
 
     match result {
         Ok(resp) => {
+            // (Above the line under it, which an app looks for at the very end.)
+            if let Some(note) = left_out {
+                final_text.push_str(&note);
+                emit.token(note);
+            }
             if let Some(note) = read_in_part_note(&citations, ctx) {
                 final_text.push_str(&note);
                 emit.token(note);
@@ -2840,6 +2931,70 @@ mod tests {
             })
             .collect();
         assert!(!all_tokens.contains("<PROPOSALS>"));
+    }
+
+    /// What doesn't fit is left out whole, and the answer says so.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn apple_intelligence_says_what_it_did_not_read() {
+        let tmp = TempStoreDir::new("apple-ask");
+        let clock = LocalClock::new(1_797_552_000_000, 0);
+        seed_test_mailbox(&tmp.0, clock.now_ms);
+        let params = |scope: AiChatScope, query: &str, history: Vec<AiChatMessage>| {
+            let (events, _heard) = mpsc::channel();
+            ChatRunParams {
+                dir: tmp.0.clone(),
+                run_id: "run-apple".into(),
+                session_id: "sess-apple".into(),
+                assistant_msg_id: "msg-apple".into(),
+                query: query.into(),
+                scope,
+                history,
+                room: Room::Small,
+                target: Some(ProviderTarget {
+                    own_process: None,
+                    provider: inbox_api::AiProviderId::AppleIntelligence,
+                    model: inbox_api::APPLE_MODEL.into(),
+                    base_url: String::new(),
+                    api_key: None,
+                    reasoning: inbox_api::EffectiveReasoning::Medium,
+                }),
+                clock: clock.clone(),
+                events,
+                wake: Arc::new(|| {}),
+                cancel: CancelToken::new(),
+            }
+        };
+        let ask_in = |scope: AiChatScope, query: &str, history: Vec<AiChatMessage>| run_chat(params(scope, query, history));
+        let ask = |query: &str, history| ask_in(AiChatScope::AllMail, query, history);
+        // The stand-in has no room for a second conversation, nor for what was said before.
+        let before = AiChatMessage { role: AiChatRole::User, text: "something said earlier".into(), status: AiChatMessageStatus::Done, ..AiChatMessage::default() };
+        let said = ask("Summarize my inbox", vec![before]).await.message;
+        assert_eq!(said.status, AiChatMessageStatus::Done);
+        assert!(said.text.starts_with("It is due Dec 22 [1]."), "{}", said.text);
+        assert!(said.text.contains("read 1 of the ") && said.text.contains("conversations that matched and didn't reread what was said earlier"), "{}", said.text);
+        let none = ask("SAY-OFF", vec![]).await.message;
+        assert_eq!((none.status, none.text.as_str()), (AiChatMessageStatus::Failed, ""));
+        assert_eq!(left_out_note(3, 3, false), None);
+        // One conversation that is too long: read again up to a length that fits, and said to be read in
+        // part. (The stand-in finds it too long while the words at its end are there.)
+        let long = format!("The parcel comes on Friday. {}SAY-LONG", "It is a heavy one. ".repeat(150));
+        let mut st = Store::open(&tmp.0, true).expect("the mailbox");
+        let part = inbox_source::Part { charset: Some("utf-8".into()), cid: None, key: "p1".into(), media_type: "text/plain".into(), filename: None, bytes: long.len() as u64, size_estimated: false, downloadable: true };
+        st.cache_message_parts("acct1", "e-ship", Some(vec![part]), vec![("p1".into(), long.as_bytes().to_vec(), Some(long.clone()))], None, false).expect("a longer mail");
+        drop(st);
+        let part = ask_in(AiChatScope::PinnedThread(Key::new("acct1", "c-ship")), "What do they say?", vec![]).await.message;
+        assert_eq!(part.status, AiChatMessageStatus::Done);
+        assert!(part.citations.iter().all(|c| c.read_in_part) && !part.citations.is_empty(), "{part:?}");
+        // AI goes off for the account after its mail was found: nothing of it is asked about.
+        let mut st = Store::open(&tmp.0, true).expect("the mailbox");
+        let found = retrieve_context(&st, "Summarize my inbox", &AiChatScope::AllMail, &clock, Room::Small).expect("the mail");
+        assert!(!found.sources.is_empty());
+        st.patch_ai_config(&inbox_api::AiConfigPatch { set_account_enabled: Some(("acct1".into(), false)), ..Default::default() }, clock.now_ms).expect("the settings");
+        drop(st);
+        let mut late = params(AiChatScope::AllMail, "Summarize my inbox", vec![]);
+        let target = late.target.clone().expect("Apple Intelligence");
+        assert!(matches!(fit_for_apple(&mut late, &found, &target).await, Ok(None)));
     }
 
     #[test]

@@ -999,6 +999,7 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Provider(p) if p.reason == "noAi" => "No AI is chosen, so nothing connects to OpenCode. Choose it in Settings › Sorting and AI first.",
         Fault::Provider(p) if p.reason == "openCodeSortOff" => "Nothing was sorted: OpenCode isn't connected. Connect it in Settings › Sorting and AI.",
         Fault::Provider(p) if p.reason == "openCodeSortAway" => "Nothing was sorted: OpenCode isn't running. Start it in Settings › Sorting and AI.",
+        Fault::Provider(p) if p.reason == "appleDoesNotSort" => "Nothing was sorted: Apple Intelligence doesn't sort mail yet. To sort with AI, choose another provider in Settings › Sorting and AI.",
         Fault::Provider(p) => provider_sentence(p.kind),
         Fault::Credentials => concat!("Aplos Mail couldn't open ", mac!(keychain), ". Unlock it, then try again."),
         Fault::ReadOnly => crate::words::READ_ONLY,

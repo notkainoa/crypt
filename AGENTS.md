@@ -61,6 +61,8 @@ cargo build -p inbox-desktop
 
 - **AI is opt-in.** Auto-triage starts off, and while it is off nothing reaches an AI provider except what the user asks for (Re-triage, Catch up, Ask, a draft).
 - **Expired sign-in codes and links auto-archive by default**, and Settings must keep the switch that turns it off.
+- **Apple Intelligence is hidden for now** (`APPLE_OFFERED` in `inbox-api`), because its answers, and its drafts, were judged not good enough; the code stays. `APPLE_ANSWERS` and `APPLE_SORTS` are its other two switches, each off until judged.
+- **Once offered, Apple Intelligence is a choice**, never preselected, though it is free and private. When it can't answer (off, still downloading, mail too long), the app says so and the rules sort: never another provider instead.
 - **No Google client is built in.** Gmail is added with an app password, or with the person's own Google client.
 
 ## Known Gaps

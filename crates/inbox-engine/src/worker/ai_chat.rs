@@ -21,6 +21,7 @@ fn nobody_to_ask(why: &str) -> &'static str {
     match why {
         "offline" => "You're offline, so the AI can't be asked. Try again when you're connected.",
         "notConfigured" => "Connect an AI in Settings › Sorting and AI to ask about your mail.",
+        "appleDoesNotAnswer" => inbox_api::APPLE_ANSWERS_NOT,
         "openCodeAway" => "OpenCode isn't running. Start it in Settings › Sorting and AI.",
         "budget" => "Today's AI limit is used up. You can raise it in Settings › Sorting and AI.",
         "auth" => "The AI key was refused. Check it in Settings › Sorting and AI.",
@@ -44,8 +45,10 @@ impl Worker {
         // replying `AiChatStarted`, so any store error returns cleanly with zero leaked runs and
         // zero double-reply.
         let cfg = self.store.ai_config()?;
-        let live_target = if self.path == NetworkPath::Offline
-            && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode)
+        let live_target = if !cfg.off && !crate::ai::apple::may_answer(cfg.provider) {
+            Err("appleDoesNotAnswer")
+        } else if self.path == NetworkPath::Offline
+            && !cfg.provider.answers_here()
         {
             Err("offline")
         } else {
@@ -65,11 +68,9 @@ impl Worker {
                 // What was said before in the chat goes along, also with the second request.
                 let before = req.session_id.as_deref().filter(|s| !s.trim().is_empty()).map(|s| self.store.chat_messages_to_send(s)).transpose()?.unwrap_or_default();
                 let before = chat_engine::history_tokens(&before);
-                let est = provider::estimate_tokens(text).saturating_add(2_500).saturating_add(before);
+                let est = cfg.to_reserve(provider::estimate_tokens(text).saturating_add(2_500).saturating_add(before));
                 // Interactive lane gets a 25% headroom reserve above the daily background cap.
-                let interactive_cap = cfg
-                    .daily_token_cap
-                    .saturating_add(cfg.daily_token_cap / 4);
+                let interactive_cap = cfg.cap_today().saturating_add(cfg.cap_today() / 4);
                 // Set aside for reading more, where who answers takes that in; without it, the least.
                 let most = est.saturating_add(chat_engine::MORE_TOKENS).saturating_add(before);
                 if chat_engine::Room::of(t.provider, true) == chat_engine::Room::More
