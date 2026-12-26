@@ -13,7 +13,7 @@ const READ: &[&str] = &[
     "ListDrafts", "Attachment", "DraftRows", "Outgoing", "ListOutgoing", "MailReceipt", "MailSummary", "BulkParts", "SentCounts", "SuggestedAddresses", "LookForAddresses", "Directory", "View", "InboxSplits", "StackPreview", "Search", "SearchMail", "SearchMessages", "WatchEvents", "SearchServer", "Locate", "Reader", "ListChanges",
     "FindInConversation", "Summaries", "FoundAmong", "ConversationTriage", "MonthCounts", "ReaderTail", "ReaderEarlier", "ReaderWithBodies", "Hydrate", "RichBody", "Body", "NewMail", "Probe", "Open",
     // Aplos reads (the settings' view never holds a key).
-    "AiConfigGet", "TriageStatus", "TriageListRules", "AiChatSessions", "AiChatLoad", "AiUnifiedSearch", "AiRecentSearches",
+    "AiConfigGet", "TriageStatus", "TriageListRules", "TriageHeroFacts", "AiChatSessions", "AiChatLoad", "AiUnifiedSearch", "AiRecentSearches",
 ];
 
 /// Changes undo takes back, drafts, and what only steers this Mac's own work.

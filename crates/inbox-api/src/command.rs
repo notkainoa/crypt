@@ -1019,6 +1019,9 @@ pub enum Command {
     AiUnifiedSearch { query: String, limit: usize },
     /// Persisted `Last searched` threads for the Search/Ask sidebar. Answers `AiRecentSearches`.
     AiRecentSearches,
+    /// Aplos: read the extracted hero facts (flight, booking, parcel, bill) of up to 512
+    /// conversations in one batch without fetching bodies. Answers `TriageHeroFacts`.
+    TriageHeroFacts { thread_keys: Vec<Key> },
     /// Record a searched/opened thread in the persisted `Last searched` list. Answers `Configured`.
     AiRecordRecentSearch(crate::triage::RecentSearchItem),
 }
@@ -1149,6 +1152,7 @@ impl Command {
             | Self::ListChanges { .. }
             | Self::FindInConversation { .. }
             | Self::Summaries { .. }
+            | Self::TriageHeroFacts { .. }
             | Self::FoundAmong { .. }
             | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
@@ -1252,6 +1256,7 @@ impl Command {
             | Self::Files { .. }
             | Self::Directory
             | Self::Summaries { .. }
+            | Self::TriageHeroFacts { .. }
             | Self::FoundAmong { .. }
             | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
@@ -1581,6 +1586,7 @@ impl Command {
             | Self::Locate(_)
             | Self::FindInConversation { .. }
             | Self::Summaries { .. }
+            | Self::TriageHeroFacts { .. }
             | Self::FoundAmong { .. }
             | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
@@ -1674,6 +1680,7 @@ impl Command {
                 | Self::RichBody { passive: false, .. }
                 | Self::Body { .. }
                 | Self::AiUnifiedSearch { .. }
+                | Self::TriageHeroFacts { .. }
         ) || matches!(self, Self::View(q) | Self::StackPreview { view: q, .. } if !q.passive)
     }
     /// Only reads what is here: the engine's read pool answers it, apart from its worker.
@@ -1694,6 +1701,7 @@ impl Command {
             | Self::ReaderEarlier { .. }
             | Self::ListChanges { .. }
             | Self::Summaries { .. }
+            | Self::TriageHeroFacts { .. }
             | Self::FoundAmong { .. }
             | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }

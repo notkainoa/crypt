@@ -38,8 +38,7 @@ pub(crate) fn ahead(st: &Store, slots: &[Slot], asks: impl Fn(&Slot) -> bool, cl
             *at = (*at).max(s.date);
         }
     }
-    let paid = paid(st, &recent, &facts)?;
-    let told_again = told_again(st, &recent, &facts)?;
+    let (paid, told_again) = paid_and_told_again(st, &recent, &facts)?;
     Ok(recent
         .into_iter()
         .filter_map(|s| {
@@ -120,22 +119,36 @@ fn place(s: &Slot) -> Option<String> {
     s.address.rsplit_once('@').map(|(_, host)| inbox_domain::registrable(host).unwrap_or_else(|| host.to_owned()))
 }
 
-/// The parcels among `mail` that a later mail from the same place tells of, wherever that one is by
-/// now: only the last word on a parcel is still to come, and "delivered" is the end of it.
-fn told_again(st: &Store, mail: &[&Slot], facts: &HashMap<Key2, inbox_store::fold::DayFacts>) -> Result<HashSet<Key2>> {
+/// Run one `later_from` pass for both paid-bill and parcel-update checks instead of scanning the
+/// last 400 days twice.
+fn paid_and_told_again(
+    st: &Store,
+    mail: &[&Slot],
+    facts: &HashMap<Key2, inbox_store::fold::DayFacts>,
+) -> Result<(HashSet<Key2>, HashSet<Key2>)> {
+    let hero = |s: &Slot| facts.get(&s.key).and_then(|f| f.hero.as_ref());
+    let bills: Vec<(&Slot, String)> = mail.iter().filter(|s| is_bill(s, hero(s))).filter_map(|s| Some((*s, place(s)?))).collect();
     let parcels: Vec<(&Slot, &HeroFact, String)> = mail
         .iter()
         .filter_map(|s| Some((*s, facts.get(&s.key)?.hero.as_ref()?, place(s)?)))
         .filter(|(_, h, _)| matches!(h, HeroFact::Package { stage, .. } if *stage != Stage::Delivered))
         .collect();
-    let Some(since) = parcels.iter().map(|(s, _, _)| s.date).min() else { return Ok(HashSet::new()) };
-    let later = st.later_from(&parcels.iter().map(|(_, _, d)| d.clone()).collect::<BTreeSet<_>>(), since)?;
+    let since = bills.iter().map(|(s, _)| s.date).chain(parcels.iter().map(|(s, _, _)| s.date)).min();
+    let Some(since) = since else { return Ok((HashSet::new(), HashSet::new())) };
+    let domains: BTreeSet<String> = bills.iter().map(|(_, d)| d.clone()).chain(parcels.iter().map(|(_, _, d)| d.clone())).collect();
+    let later = st.later_from(&domains, since)?;
+    Ok((paid_with(&bills, facts, &later), told_again_with(&parcels, &later)))
+}
+
+/// The parcels among `mail` that a later mail from the same place tells of, wherever that one is by
+/// now: only the last word on a parcel is still to come, and "delivered" is the end of it.
+fn told_again_with(parcels: &[(&Slot, &HeroFact, String)], later: &[inbox_store::fold::Later]) -> HashSet<Key2> {
     let here = |a: &Slot, d: &str| parcels.iter().filter(|(s, _, at)| at == d && s.key.0 == a.key.0).count();
-    Ok(parcels
+    parcels
         .iter()
         .filter(|(s, h, d)| later.iter().filter(|l| l.account == s.key.0 && l.domain == *d && l.date > s.date).any(|l| same_parcel(s, h, l, here(s, d) == 1)))
         .map(|(s, _, _)| s.key.clone())
-        .collect())
+        .collect()
 }
 
 /// Whether `later` is about the parcel of `s`: they share a number. One that says "delivered" and
@@ -165,14 +178,11 @@ fn references(text: &str) -> BTreeSet<String> {
 /// The bills among `mail` that a later mail from the same place says are paid: a receipt, or thanks
 /// for the payment, with the same reference or the same amount. Without either it can't be told
 /// which bill it is about, and none is taken for paid.
-fn paid(st: &Store, mail: &[&Slot], facts: &HashMap<Key2, inbox_store::fold::DayFacts>) -> Result<HashSet<Key2>> {
+fn paid_with(bills: &[(&Slot, String)], facts: &HashMap<Key2, inbox_store::fold::DayFacts>, later: &[inbox_store::fold::Later]) -> HashSet<Key2> {
     let hero = |s: &Slot| facts.get(&s.key).and_then(|f| f.hero.as_ref());
-    let bills: Vec<(&Slot, String)> = mail.iter().filter(|s| is_bill(s, hero(s))).filter_map(|s| Some((*s, place(s)?))).collect();
-    let Some(since) = bills.iter().map(|(s, _)| s.date).min() else { return Ok(HashSet::new()) };
-    let later = st.later_from(&bills.iter().map(|(_, d)| d.clone()).collect::<BTreeSet<_>>(), since)?;
     let figures = |t: &str| -> String { t.chars().filter(char::is_ascii_digit).collect() };
-    Ok(bills
-        .into_iter()
+    bills
+        .iter()
         .filter(|(s, domain)| {
             let (amount, reference) = match hero(s) {
                 Some(HeroFact::Total { amount, reference, .. }) => (Some(amount.clone()), reference.clone()),
@@ -193,7 +203,7 @@ fn paid(st: &Store, mail: &[&Slot], facts: &HashMap<Key2, inbox_store::fold::Day
             })
         })
         .map(|(s, _)| s.key.clone())
-        .collect())
+        .collect()
 }
 
 /// A parcel that names no day itself, sent off and not there yet.

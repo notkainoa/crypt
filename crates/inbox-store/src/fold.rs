@@ -10,7 +10,7 @@ use crate::{
     projection::{Facet, ListScope},
 };
 use inbox_api::{Ahead, Coming, Count, FoldMember, Key, SenderFold};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A sender is folded from this many conversations; fewer show as they are.
 pub const FOLD_FROM: usize = 2;
@@ -273,17 +273,28 @@ impl Store {
         for a in &accounts {
             own.extend(self.own_addresses(&a.id)?.into_iter().map(|v| v.trim().to_lowercase()));
         }
-        let own = serde_json::to_string(&own).map_err(|_| crate::Error::Invalid("own addresses"))?;
+        let own_json = serde_json::to_string(&own).map_err(|_| crate::Error::Invalid("own addresses"))?;
         let accounts = serde_json::to_string(&accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>()).map_err(|_| crate::Error::Invalid("accounts"))?;
         let pinned: bool = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='pinned_conversation')")?.query_row([], |r| r.get(0))?;
         let pinned = if pinned { "EXISTS(SELECT 1 FROM pinned_conversation pc WHERE (pc.a,pc.conversation)=(x.a,x.id))" } else { "0" };
+        // Pre-load open draft thread keys once (usually a handful) instead of scanning compose_draft
+        // with json_extract per conversation in scope.
+        let drafts: HashSet<Key2> = self
+            .db
+            .prepare_cached("SELECT a, json_extract(data,'$.thread') FROM compose_draft WHERE json_extract(data,'$.thread') IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let own_check = if own.is_empty() {
+            "0"
+        } else {
+            "EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(x.a,x.id) AND lower(trim(e.endpoint)) IN (SELECT value FROM json_each(?3)))"
+        };
         let kinds = facets.map(|f| f.iter().map(|f| f.kind.as_str()).collect::<BTreeSet<_>>());
         let kinds = serde_json::to_string(&kinds).map_err(|_| crate::Error::Invalid("kinds"))?;
         let sql = format!(
             "SELECT x.a,x.id,x.date,x.u,c.title,lower(trim(coalesce(last.endpoint,''))),last.author,substr(coalesce(nullif(last.preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(last.a,last.id)),''),1,400),
                x.f OR {pinned} OR coalesce((SELECT bundle FROM filing_override fo WHERE (fo.a,fo.conversation)=(x.a,x.id)),(SELECT bundle FROM filing f WHERE (f.a,f.id)=(x.a,x.id)),c.category)='People'
-               OR EXISTS(SELECT 1 FROM compose_draft d WHERE d.a=x.a AND json_extract(d.data,'$.thread')=x.id)
-               OR EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(x.a,x.id) AND lower(trim(e.endpoint)) IN (SELECT value FROM json_each(?3)))
+               OR {own_check}
              FROM {} x JOIN conversations c ON (c.a,c.id)=(x.a,x.id) JOIN entries last ON last.row_id={}
              WHERE x.a IN (SELECT value FROM json_each(?4)) AND (?5='null' OR x.kind IN (SELECT value FROM json_each(?5)))
              ORDER BY x.date DESC,x.a,x.id",
@@ -293,18 +304,20 @@ impl Store {
         Ok(self
             .db
             .prepare_cached(&sql)?
-            .query_map(rusqlite::params![sc.id, sc.since, own, accounts, kinds], |r| {
+            .query_map(rusqlite::params![sc.id, sc.since, own_json, accounts, kinds], |r| {
+                let key: Key2 = (r.get(0)?, r.get(1)?);
                 let address: String = r.get(5)?;
                 let author: String = r.get(6)?;
                 let preview: Option<String> = r.get(7)?;
+                let has_draft = drafts.contains(&key);
                 Ok(Slot {
-                    key: (r.get(0)?, r.get(1)?),
+                    key,
                     date: r.get(2)?,
                     unread: r.get(3)?,
                     subject: r.get(4)?,
                     name: crate::text::best_name(&author, Some(&address)),
                     // "Someone via Group": the address is the group's and says nothing of who wrote.
-                    alone: r.get::<_, bool>(8)? || address.is_empty() || crate::text::relayed(&author),
+                    alone: r.get::<_, bool>(8)? || has_draft || address.is_empty() || crate::text::relayed(&author),
                     address,
                     ahead: None,
                     preview: crate::text::preview(&preview.unwrap_or_default(), 300),
@@ -316,24 +329,105 @@ impl Store {
     /// What came since `since_ms` from any address at these domains, and what the sorting read out of
     /// it: whether a bill has been paid since it was sent.
     pub fn later_from(&self, domains: &BTreeSet<String>, since_ms: i64) -> Result<Vec<Later>> {
+        use rusqlite::OptionalExtension;
         if domains.is_empty() || !self.has_table("thread_triage")? {
             return Ok(vec![]);
         }
-        let domains = serde_json::to_string(domains).map_err(|_| crate::Error::Invalid("domains"))?;
-        Ok(self
-            .db
-            .prepare_cached(
-                "SELECT e.a,d.value,e.date_ms,c.title,substr(coalesce(nullif(e.preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(e.a,e.id)),''),1,400),CASE WHEN instr(t.detail_json,'\"hero\":{')>0 THEN json_extract(t.detail_json,'$.summary.hero') END
-                 FROM conversations c JOIN entries e ON (e.a,e.conversation)=(c.a,c.id)
-                 JOIN json_each(?1) d ON lower(trim(e.endpoint)) LIKE '%@'||d.value OR lower(trim(e.endpoint)) LIKE '%.'||d.value
-                 LEFT JOIN thread_triage t ON (t.a,t.conversation)=(c.a,c.id)
-                 WHERE c.last_ms>=?2 AND e.date_ms>?2",
-            )?
-            .query_map(rusqlite::params![domains, since_ms], |r| {
-                let hero: Option<String> = r.get(5)?;
-                Ok(Later { account: r.get(0)?, domain: r.get(1)?, date: r.get(2)?, subject: r.get(3)?, preview: r.get(4)?, hero: hero.and_then(|h| serde_json::from_str(&h).ok()) })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        // Fallback to SQL LIKE only if a caller passes LIKE wildcards in a domain string.
+        if domains.iter().any(|d| d.contains('%') || d.contains('_')) {
+            let domains = serde_json::to_string(domains).map_err(|_| crate::Error::Invalid("domains"))?;
+            return Ok(self
+                .db
+                .prepare_cached(
+                    "SELECT e.a,d.value,e.date_ms,c.title,substr(coalesce(nullif(e.preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(e.a,e.id)),''),1,400),CASE WHEN instr(t.detail_json,'\"hero\":{')>0 THEN json_extract(t.detail_json,'$.summary.hero') END
+                     FROM conversations c JOIN entries e ON (e.a,e.conversation)=(c.a,c.id)
+                     JOIN json_each(?1) d ON lower(trim(e.endpoint)) LIKE '%@'||d.value OR lower(trim(e.endpoint)) LIKE '%.'||d.value
+                     LEFT JOIN thread_triage t ON (t.a,t.conversation)=(c.a,c.id)
+                     WHERE c.last_ms>=?2 AND e.date_ms>?2",
+                )?
+                .query_map(rusqlite::params![domains, since_ms], |r| {
+                    let hero: Option<String> = r.get(5)?;
+                    Ok(Later { account: r.get(0)?, domain: r.get(1)?, date: r.get(2)?, subject: r.get(3)?, preview: r.get(4)?, hero: hero.and_then(|h| serde_json::from_str(&h).ok()) })
+                })?
+                .collect::<rusqlite::Result<_>>()?);
+        }
+        // Index-backed single scan over recent conversations & entries, matching domain suffixes in
+        // Rust in O(labels) per entry instead of a cartesian json_each × LIKE join in SQL.
+        let mut by_lower: HashMap<String, Vec<&str>> = HashMap::with_capacity(domains.len());
+        for d in domains {
+            by_lower.entry(d.to_ascii_lowercase()).or_default().push(d.as_str());
+        }
+        let has_snippet = self.has_table("imap_snippet")?;
+        let mut q = self.db.prepare_cached(
+            "SELECT e.a,e.conversation,e.id,e.date_ms,e.endpoint,c.title,e.preview
+             FROM conversations c INDEXED BY by_date
+             JOIN entries e ON (e.a,e.conversation)=(c.a,c.id)
+             WHERE c.last_ms>=?1 AND e.date_ms>?1 AND e.endpoint IS NOT NULL",
+        )?;
+        let mut snippet_q = if has_snippet {
+            Some(self.db.prepare_cached("SELECT text FROM imap_snippet WHERE a=?1 AND entry=?2")?)
+        } else {
+            None
+        };
+        let mut hero_q = self.db.prepare_cached(
+            "SELECT CASE WHEN instr(detail_json,'\"hero\":{')>0 THEN json_extract(detail_json,'$.summary.hero') END
+             FROM thread_triage WHERE a=?1 AND conversation=?2",
+        )?;
+        let mut heroes: HashMap<Key2, Option<inbox_api::HeroFact>> = HashMap::new();
+        let mut out = Vec::new();
+        let mut matched: Vec<&str> = Vec::new();
+        let mut rows = q.query([since_ms])?;
+        while let Some(r) = rows.next()? {
+            let endpoint: String = r.get(4)?;
+            let norm = endpoint.trim().to_ascii_lowercase();
+            matched.clear();
+            for (i, &b) in norm.as_bytes().iter().enumerate() {
+                if (b == b'@' || b == b'.')
+                    && let Some(vals) = by_lower.get(&norm[i + 1..])
+                {
+                    for &v in vals {
+                        if !matched.contains(&v) {
+                            matched.push(v);
+                        }
+                    }
+                }
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            let account: String = r.get(0)?;
+            let conv: String = r.get(1)?;
+            let entry_id: String = r.get(2)?;
+            let date: i64 = r.get(3)?;
+            let subject: String = r.get(5)?;
+            let raw_preview: String = r.get(6)?;
+            let preview_full = if raw_preview.is_empty() {
+                if let Some(sq) = snippet_q.as_mut() {
+                    sq.query_row(rusqlite::params![&account, &entry_id], |sr| sr.get::<_, String>(0)).optional()?.unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else {
+                raw_preview
+            };
+            let preview: String = preview_full.chars().take(400).collect();
+            let key = (account.clone(), conv);
+            let hero = if let Some(cached) = heroes.get(&key) {
+                cached.clone()
+            } else {
+                let parsed = hero_q
+                    .query_row(rusqlite::params![&key.0, &key.1], |hr| hr.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+                    .and_then(|h| serde_json::from_str(&h).ok());
+                heroes.insert(key, parsed.clone());
+                parsed
+            };
+            for &domain in &matched {
+                out.push(Later { account: account.clone(), domain: domain.to_owned(), date, subject: subject.clone(), preview: preview.clone(), hero: hero.clone() });
+            }
+        }
+        Ok(out)
     }
     /// Every conversation in the inboxes, whatever its age, as folding sees it.
     pub fn inbox_slots(&self) -> Result<Vec<Slot>> {
@@ -538,5 +632,46 @@ mod tests {
         // No name at all: the address stands in, and two of them have nothing in common.
         assert_eq!(shape(&folded(&[("a@quill.com", "a@quill.com"), ("b@quill.com", "b@quill.com")])), ["-", "-"]);
         assert_eq!(shape(&folded(&[("", ""), ("", "")])), ["-", "-"], "no address, no sender");
+    }
+
+    #[test]
+    fn later_from_matches_exact_and_subdomains_without_false_suffixes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("aplos-later-from-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::create(&dir, None, true)?;
+        store.enable_projection(0)?;
+        store.db.execute(
+            "INSERT INTO accounts(id,name,kind,identity_name,endpoint,hue,filing,archivable) VALUES('a','A','imap','Me','me@home.test',0.0,'folders',1)",
+            [],
+        )?;
+        for (cid, eid, ep, dt, title, preview) in [
+            ("c1", "e1", "billing@oakbank.example", 2000i64, "Paid", "Thanks"),
+            ("c2", "e2", "alerts@mail.oakbank.example", 2100, "Subdomain", ""),
+            ("c3", "e3", "scam@fakeoakbank.example", 2200, "False suffix", "Nope"),
+            ("c4", "e4", "old@oakbank.example", 1000, "At cutoff", "Old"),
+        ] {
+            store.db.execute(
+                "INSERT INTO conversations(a,id,title,last_ms,category,team) VALUES('a',?1,?2,?3,'Updates',0)",
+                rusqlite::params![cid, title, dt],
+            )?;
+            store.db.execute(
+                "INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) VALUES('a',?1,?2,'Sender',?3,?4,?5,0,0)",
+                rusqlite::params![eid, cid, ep, dt, preview],
+            )?;
+        }
+        store.db.execute("INSERT INTO imap_snippet(a,entry,text) VALUES('a','e2','From snippet')", [])?;
+        let domains = BTreeSet::from(["oakbank.example".to_owned(), "mail.oakbank.example".to_owned()]);
+        let mut got = store.later_from(&domains, 1000)?;
+        got.sort_by(|x, y| (x.date, &x.domain).cmp(&(y.date, &y.domain)));
+        assert_eq!(
+            got.iter().map(|l| (l.domain.as_str(), l.date, l.preview.as_str())).collect::<Vec<_>>(),
+            vec![
+                ("oakbank.example", 2000, "Thanks"),
+                ("mail.oakbank.example", 2100, "From snippet"),
+                ("oakbank.example", 2100, "From snippet"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

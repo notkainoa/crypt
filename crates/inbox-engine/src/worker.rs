@@ -2430,6 +2430,7 @@ impl Worker {
             | Command::ReaderEarlier { .. }
             | Command::ListChanges { .. }
             | Command::Summaries { .. }
+            | Command::TriageHeroFacts { .. }
             | Command::FoundAmong { .. }
             | Command::ConversationTriage { .. }
             | Command::MonthCounts { .. }

@@ -75,6 +75,8 @@ pub enum Answer {
     /// Round 13: SignInClients's answer: Google's clients, then Microsoft's registrations.
     SignInClients(Vec<SignInClient>),
     Summaries(Vec<Summary>),
+    /// TriageHeroFacts's answer: extracted hero facts per requested conversation key.
+    TriageHeroFacts(Vec<(Key, crate::triage::HeroFact)>),
     /// FoundAmong's answer; None when a message of one of them isn't in the search index yet, so that
     /// it can't be told.
     FoundAmong(Option<Vec<Key>>),

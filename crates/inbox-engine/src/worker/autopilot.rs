@@ -211,7 +211,7 @@ impl Worker {
         let mut rules = self.store.rules()?;
         rules.retain(|r| r.on);
         if rules.is_empty() {
-            let (_, last) = self.store.rule_arrivals(1)?;
+            let last = self.store.latest_arrival_seq()?;
             self.store.rules_seen(last)?;
             return Ok(());
         }

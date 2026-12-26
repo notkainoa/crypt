@@ -931,7 +931,7 @@ impl Store {
     pub fn match_context(&self, a: &str, conversation: &str, words: &[String], body_words: &[String], own: &std::collections::BTreeSet<String>) -> Result<(Vec<(String, String, Vec<(usize, usize)>, bool)>, Option<(String, Vec<(usize, usize)>)>)> {
         let mut people: Vec<(String, String, Vec<(usize, usize)>, bool)> = vec![];
         if !words.is_empty() {
-            let mut q = self.db.prepare(
+            let mut q = self.db.prepare_cached(
                 "SELECT author,endpoint,1 w FROM entries WHERE a=?1 AND conversation=?2 AND endpoint IS NOT NULL
                  UNION SELECT r.name,r.endpoint,0 w FROM entries e CROSS JOIN recipients r ON (r.a,r.entry)=(e.a,e.id) WHERE e.a=?1 AND e.conversation=?2 AND r.endpoint IS NOT NULL ORDER BY 3 DESC,2,1 LIMIT 200",
             )?;
@@ -959,13 +959,13 @@ impl Store {
             // bodies: enough to say why a result matched without reading whole threads.
             let previews: Vec<String> = self
                 .db
-                .prepare("SELECT preview FROM entries WHERE a=?1 AND conversation=?2 ORDER BY date_ms DESC LIMIT 12")?
+                .prepare_cached("SELECT preview FROM entries WHERE a=?1 AND conversation=?2 ORDER BY date_ms DESC LIMIT 12")?
                 .query_map([a, conversation], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let bodies = || -> Result<Vec<String>> {
                 Ok(self
                     .db
-                    .prepare("SELECT (SELECT substr(readable,1,8192) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC LIMIT 1) FROM entries e WHERE e.a=?1 AND e.conversation=?2 ORDER BY e.date_ms DESC LIMIT 4")?
+                    .prepare_cached("SELECT (SELECT substr(readable,1,8192) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC LIMIT 1) FROM entries e WHERE e.a=?1 AND e.conversation=?2 ORDER BY e.date_ms DESC LIMIT 4")?
                     .query_map([a, conversation], |r| r.get::<_, Option<String>>(0))?
                     .filter_map(|v| v.transpose())
                     .collect::<rusqlite::Result<_>>()?)

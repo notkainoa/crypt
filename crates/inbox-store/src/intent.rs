@@ -208,6 +208,10 @@ impl Cache {
         self.build(st, own, top, now_ms)?;
         Ok(true)
     }
+    /// Whether `rebuild_if_old` would throw away and rebuild the index from scratch.
+    pub fn needs_full_rebuild(&self, now_ms: i64) -> bool {
+        !self.built || now_ms.saturating_sub(self.built_ms) >= 30 * 60 * 1000
+    }
     /// Built at least once.
     pub fn ready(&self) -> bool {
         self.built
@@ -785,17 +789,101 @@ fn inside(t: &str, w: &str) -> bool {
 /// Edit distance between two words (insertions, deletions, substitutions, and two neighbours
 /// swapped counted as one), compared by character, if it is at most `max`; None when it's more.
 pub fn distance(a: &str, b: &str, max: usize) -> Option<usize> {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+    if a.is_ascii() && b.is_ascii() {
+        return distance_bytes(a.as_bytes(), b.as_bytes(), max);
+    }
+    let mut a_buf = ['\0'; 64];
+    let mut b_buf = ['\0'; 64];
+    let mut a_vec = Vec::new();
+    let mut b_vec = Vec::new();
+    let a_slice: &[char] = if a.len() <= 64 {
+        let mut n = 0;
+        for c in a.chars() {
+            a_buf[n] = c;
+            n += 1;
+        }
+        &a_buf[..n]
+    } else {
+        a_vec.extend(a.chars());
+        &a_vec
+    };
+    let b_slice: &[char] = if b.len() <= 64 {
+        let mut n = 0;
+        for c in b.chars() {
+            b_buf[n] = c;
+            n += 1;
+        }
+        &b_buf[..n]
+    } else {
+        b_vec.extend(b.chars());
+        &b_vec
+    };
+    distance_slice(a_slice, b_slice, max)
+}
+
+fn distance_bytes(a: &[u8], b: &[u8], max: usize) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > max {
+        return None;
+    }
+    // Lower bound: each edit eliminates at most one distinct character from a\b and one from b\a.
+    let mut ma = 0u128;
+    for &c in a {
+        ma |= 1u128 << c;
+    }
+    let mut mb = 0u128;
+    for &c in b {
+        mb |= 1u128 << c;
+    }
+    if ((ma & !mb).count_ones() as usize).max((mb & !ma).count_ones() as usize) > max {
+        return None;
+    }
+    distance_slice(a, b, max)
+}
+
+fn distance_slice<T: Eq>(a: &[T], b: &[T], max: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > max {
         return None;
     }
     let m = b.len();
-    let mut prev2: Vec<usize> = vec![];
+    if m < 64 {
+        let mut prev2 = [0usize; 64];
+        let mut prev = [0usize; 64];
+        let mut cur = [0usize; 64];
+        for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
+            *slot = j;
+        }
+        let mut prev_min = 0usize;
+        for i in 1..=a.len() {
+            cur[0] = i;
+            let mut cur_min = i;
+            for j in 1..=m {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                let mut d = (prev[j - 1] + cost).min(prev[j] + 1).min(cur[j - 1] + 1);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    d = d.min(prev2[j - 2] + 1);
+                }
+                cur[j] = d;
+                if d < cur_min {
+                    cur_min = d;
+                }
+            }
+            if cur_min > max && prev_min >= max {
+                return None;
+            }
+            prev2[..=m].copy_from_slice(&prev[..=m]);
+            prev[..=m].copy_from_slice(&cur[..=m]);
+            prev_min = cur_min;
+        }
+        let d = prev[m];
+        return (d <= max).then_some(d);
+    }
+    let mut prev2: Vec<usize> = vec![0; m + 1];
     let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur: Vec<usize> = vec![0; m + 1];
+    let mut prev_min = 0usize;
     for i in 1..=a.len() {
-        let mut cur = vec![0; m + 1];
         cur[0] = i;
+        let mut cur_min = i;
         for j in 1..=m {
             let cost = usize::from(a[i - 1] != b[j - 1]);
             let mut d = (prev[j - 1] + cost).min(prev[j] + 1).min(cur[j - 1] + 1);
@@ -803,13 +891,18 @@ pub fn distance(a: &str, b: &str, max: usize) -> Option<usize> {
                 d = d.min(prev2[j - 2] + 1);
             }
             cur[j] = d;
+            if d < cur_min {
+                cur_min = d;
+            }
         }
         // Every later cell grows from this row, or from the one before it by a swap (one more):
         // past max in this row and at max or more in that one, the distance can only be more.
-        if cur.iter().min().is_some_and(|&v| v > max) && prev.iter().min().is_some_and(|&v| v >= max) {
+        if cur_min > max && prev_min >= max {
             return None;
         }
-        prev2 = std::mem::replace(&mut prev, cur);
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+        prev_min = cur_min;
     }
     let d = prev[m];
     (d <= max).then_some(d)
@@ -928,7 +1021,7 @@ impl Store {
         let s = stem(&word);
         if s.chars().count() >= 3 {
             let upper = format!("{s}\u{10ffff}");
-            let mut q = self.db.prepare("SELECT term, doc FROM temp.search_vocab WHERE term>=?1 AND term<?2 ORDER BY term LIMIT 500")?;
+            let mut q = self.db.prepare_cached("SELECT term, doc FROM temp.search_vocab WHERE term>=?1 AND term<?2 ORDER BY term LIMIT 500")?;
             for row in q.query_map(params![s, upper], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (term, doc) = row?;
                 if term != word && stem(&term) == s {
@@ -936,24 +1029,29 @@ impl Store {
                 }
             }
         }
-        let rare: bool = self.db.query_row(
-            "SELECT count(*) FROM (SELECT 1 FROM mail_fts WHERE mail_fts MATCH ?1 LIMIT 3)",
-            [format!("\"{}\"{}", word.replace('"', ""), if prefix { "*" } else { "" })],
-            |r| r.get::<_, usize>(0),
-        )? < 3;
+        let rare: bool = self
+            .db
+            .prepare_cached("SELECT count(*) FROM (SELECT 1 FROM mail_fts WHERE mail_fts MATCH ?1 LIMIT 3)")?
+            .query_row([format!("\"{}\"{}", word.replace('"', ""), if prefix { "*" } else { "" })], |r| r.get::<_, usize>(0))?
+            < 3;
         if rare {
             let first = word.chars().next().unwrap_or(' ');
             let upper = format!("{first}\u{10ffff}");
-            let mut q = self.db.prepare("SELECT term, doc FROM temp.search_vocab WHERE term>=?1 AND term<?2 ORDER BY term LIMIT 20000")?;
+            let max_typos = typos(n);
+            let mut q = self.db.prepare_cached("SELECT term, doc FROM temp.search_vocab WHERE term>=?1 AND term<?2 ORDER BY term LIMIT 20000")?;
             for row in q.query_map(params![first.to_string(), upper], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (term, doc) = row?;
                 if term == word {
                     continue;
                 }
                 let near = if prefix {
-                    !term.starts_with(word.as_str()) && (n - 1..=n + 1).any(|k| distance(&word, prefix_of(&term, k), typos(n)).is_some())
+                    !term.starts_with(word.as_str())
+                        && (n - 1..=n + 1).any(|k| {
+                            let pref = if term.is_ascii() { &term[..k.min(term.len())] } else { prefix_of(&term, k) };
+                            distance(&word, pref, max_typos).is_some()
+                        })
                 } else {
-                    distance(&word, &term, typos(n)).is_some_and(|d| d >= 1)
+                    distance(&word, &term, max_typos).is_some_and(|d| d >= 1)
                 };
                 if near {
                     found.push((term, Variant::Typo, doc));
@@ -980,5 +1078,56 @@ impl Store {
         out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         out.truncate(8);
         Ok(out.into_iter().map(|(term, variant, _)| (term, variant)).collect())
+    }
+}
+
+#[cfg(test)]
+mod distance_tests {
+    use super::distance;
+
+    fn reference_distance(a: &str, b: &str, max: usize) -> Option<usize> {
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        if a.len().abs_diff(b.len()) > max {
+            return None;
+        }
+        let m = b.len();
+        let mut prev2: Vec<usize> = vec![];
+        let mut prev: Vec<usize> = (0..=m).collect();
+        for i in 1..=a.len() {
+            let mut cur = vec![0; m + 1];
+            cur[0] = i;
+            for j in 1..=m {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                let mut d = (prev[j - 1] + cost).min(prev[j] + 1).min(cur[j - 1] + 1);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    d = d.min(prev2[j - 2] + 1);
+                }
+                cur[j] = d;
+            }
+            if cur.iter().min().is_some_and(|&v| v > max) && prev.iter().min().is_some_and(|&v| v >= max) {
+                return None;
+            }
+            prev2 = std::mem::replace(&mut prev, cur);
+        }
+        let d = prev[m];
+        (d <= max).then_some(d)
+    }
+
+    #[test]
+    fn fast_distance_matches_reference() {
+        let words = [
+            "", "a", "ab", "ba", "abc", "acb", "axc", "invoice", "invoiec", "invoce", "invoices",
+            "café", "cafe", "cafè", "naïve", "東京", "京都",
+            "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789",
+            "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456798",
+        ];
+        for a in words {
+            for b in words {
+                for max in 0..=3 {
+                    assert_eq!(distance(a, b, max), reference_distance(a, b, max), "({a:?}, {b:?}, {max})");
+                }
+            }
+        }
     }
 }
