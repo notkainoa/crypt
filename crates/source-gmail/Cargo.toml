@@ -24,7 +24,6 @@ base64 = "=0.22.1"
 url = "=2.5.9"
 httpdate = "=1.0.3"
 mail-parser = { version = "=1.0.2", features = ["full_encoding"] }
-html2text = "=0.17.4"
 tokio = { version = "=1.54.1", features = ["net", "time", "sync", "io-util", "macros"] }
 uuid = { version = "=1.29.3", features = ["v4"] }
 zeroize = "=1.9.2"

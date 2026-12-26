@@ -59,6 +59,7 @@ impl Store {
             |r| r.get(0),
         )?;
         let body = match text {
+            Some(t) if t == s::html::UNREADABLE_TEXT => return Err(Error::Invalid("draft text unreadable")),
             Some(t) => t,
             None if unfetched == 0 => String::new(),
             None => return Err(Error::Invalid("hydrate original first")),
@@ -144,5 +145,39 @@ impl Store {
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_draft_refuses_unreadable_fallback_text() {
+        let dir = std::env::temp_dir().join(format!("aplos-continued-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = Store::create(&dir, None, true).expect("store");
+        store.init_credentials().expect("creds");
+        store.init_google().expect("google");
+        store.init_outbox().expect("outbox");
+        store.init_submissions().expect("submissions");
+        store.init_attachments().expect("attachments");
+        store.db.execute("INSERT INTO accounts VALUES('a','A','imap','Me','me@example.test',180,'folders',0)", []).expect("account");
+        store.db.execute("INSERT INTO collections(a,id,name,role) VALUES('a','d','Drafts','drafts')", []).expect("box");
+        store.db.execute("INSERT INTO conversations(a,id,title,last_ms,category,team) VALUES('a','c1','Draft',1,'People',0)", []).expect("conv");
+        store.db.execute("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred) VALUES('a','e1','c1','Me','me@example.test',1,'',0,0)", []).expect("entry");
+        store.db.execute("INSERT INTO memberships(a,entry,box) VALUES('a','e1','d')", []).expect("member");
+        store.db.execute("INSERT INTO parts(a,entry,id,mime,size,downloadable,readable) VALUES('a','e1','1','text/html',10,1,?1)", [s::html::UNREADABLE_TEXT]).expect("part");
+
+        let err = store.provider_draft("a", "e1").err().expect("must refuse unreadable draft");
+        assert!(matches!(err, Error::Invalid("draft text unreadable")), "got {err:?}");
+
+        store.db.execute("UPDATE parts SET readable='Real draft words' WHERE a='a' AND entry='e1'", []).expect("update");
+        let ok = store.provider_draft("a", "e1").expect("normal draft opens");
+        assert_eq!(ok.fields.body, "Real draft words");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
