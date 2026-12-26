@@ -1048,6 +1048,7 @@ mod tests {
             subject: "Receipt #3F92".into(),
             date_label: "Nov 12".into(),
             quote: "$42.00 paid".into(),
+            read_in_part: false,
         };
         assert!(st.apply_chat_event("run-42", &AiChatEvent::Citation { seq: 1, citation: cite.clone() }));
         assert!(st.apply_chat_event("run-42", &AiChatEvent::Token { seq: 2, text: "Paid $42.00 [1].".into() }));

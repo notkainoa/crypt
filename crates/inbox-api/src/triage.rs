@@ -2449,6 +2449,27 @@ pub struct AiCitation {
     pub date_label: String,
     /// A short verbatim passage, for the hover.
     pub quote: String,
+    /// The answer was made from only some of this conversation's words. Counted, not the model's claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_in_part: bool,
+}
+
+/// The line under an answer about conversations it was made from in part and doesn't name as a source
+/// (those say it themselves, `AiCitation::read_in_part`): the text's last paragraph, plain words.
+/// `named`: whether the answer names any source.
+pub fn read_in_part_line(conversations: usize, named: bool) -> String {
+    let other = if named { "other " } else { "" };
+    format!("Read only part of {conversations} {other}conversation{}.", if conversations == 1 { "" } else { "s" })
+}
+
+/// An answer's own text, and the `read_in_part_line` under it, for an app to show it quietly.
+pub fn split_read_in_part(text: &str) -> (&str, Option<&str>) {
+    let Some((own, line)) = text.rsplit_once("\n\n") else { return (text, None) };
+    let count = line.strip_prefix("Read only part of ").and_then(|r| r.split_once(' ')).and_then(|(n, _)| n.parse().ok());
+    match count {
+        Some(n) if [true, false].iter().any(|named| read_in_part_line(n, *named) == line) => (own, Some(line)),
+        _ => (text, None),
+    }
 }
 
 /// An action the assistant proposes; nothing happens until the person confirms it.

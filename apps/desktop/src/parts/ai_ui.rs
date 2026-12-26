@@ -2174,6 +2174,7 @@ mod tests {
             subject: "Q4 Stripe invoice".into(),
             date_label: "Nov 14".into(),
             quote: "Please approve before 4 PM".into(),
+            read_in_part: false,
         };
         let data = CitationData::from_api(&api);
         assert_eq!(data.badge_text(), "[2]");

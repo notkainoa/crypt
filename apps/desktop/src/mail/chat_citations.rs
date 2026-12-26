@@ -3543,6 +3543,7 @@ mod tests {
             subject: "Q4 Stripe Invoice".to_owned(),
             date_label: "Nov 14".to_owned(),
             quote: "Total due is $4,200.".to_owned(),
+            read_in_part: false,
         };
         assert_eq!(
             session.apply_chat_event(&AiChatEvent::Citation {
@@ -3656,6 +3657,7 @@ mod tests {
                 subject: "Invoice #401".to_owned(),
                 date_label: "Nov 14".to_owned(),
                 quote: "Total $4,200".to_owned(),
+                read_in_part: false,
             },
         });
         session.apply_chat_event(&AiChatEvent::Token {
