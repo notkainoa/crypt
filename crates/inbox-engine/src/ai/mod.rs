@@ -12,6 +12,7 @@ pub mod kind_memory;
 pub mod preextract;
 pub mod provider;
 pub mod reply_drafts;
+pub mod row_line;
 pub mod secrets;
 pub mod triage_prompt;
 pub mod verify;

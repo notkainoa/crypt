@@ -9,6 +9,10 @@ pub mod split_row;
 
 use inbox_core::{Density, RowTemplate};
 use inbox_api::Summary;
+use inbox_engine::ai::row_line;
+pub use inbox_engine::ai::row_line::{snippet, without_relay};
+pub(super) use inbox_engine::ai::row_line::own_words;
+pub(crate) use inbox_engine::ai::row_line::guessed_here;
 use rune::{El, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
@@ -442,206 +446,7 @@ pub enum Lead<'a> {
 /// Pending, failed, absent or off: nothing, and the row is exactly what it was. Never a
 /// placeholder, a shimmer or an error.
 pub fn summary_of<'a>(mail: &crate::mail::Mail, s: &'a Summary, _searching: bool) -> Option<&'a str> {
-    if s.impostor.is_some() || mail.in_sent() || !mail.settings().ai_row_summaries || !action_pill::says(s) {
-        return None;
-    }
-    let row = s.triage.as_ref()?;
-    let words = row.short_summary.as_deref().map(str::trim).filter(|w| !w.is_empty())?;
-    // The message's own first words, cut short, aren't a summary of it: the subject leads instead,
-    // with more of the message after it.
-    if copies(without_sender(words, &s.facts.sender), &s.facts.preview) {
-        return None;
-    }
-    // With AI off the only lines are this computer's guesses: it says a fact it read, or nothing.
-    if !mail.ai.sorts_new_mail() && guessed_here(row) && !states_a_fact(words, s) {
-        return None;
-    }
-    // Nothing but the name in it, or the name and an ellipsis: the subject says more.
-    Some(without_masthead(without_sender(words, &s.facts.sender), &s.facts.sender)).filter(|w| w.chars().any(char::is_alphanumeric))
-}
-
-/// Whether no model had a part in a row's line: this computer wrote it from the message.
-pub(crate) fn guessed_here(row: &inbox_api::ThreadTriageRow) -> bool {
-    use inbox_api::DecidedBy;
-    matches!(row.decided_by, DecidedBy::Facts | DecidedBy::Heuristic | DecidedBy::KindMemory)
-}
-
-/// Whether a line this computer wrote says something it read as a fact: a code, a parcel, a trip or
-/// a booking, what a receipt was paid, or an invoice with its date. Any other is a sentence lifted
-/// from the message ("Perfect") or an amount that may mean something else ("$2,820 payment due" on a
-/// budget being discussed), and the subject says more.
-fn states_a_fact(words: &str, s: &Summary) -> bool {
-    use crate::mail::glance::Glance;
-    match crate::mail::smart::of_row(s) {
-        Some(Glance::Code(_)) => words.starts_with("Code "),
-        Some(Glance::Package(_) | Glance::Flight(_) | Glance::Booking(_)) => true,
-        Some(Glance::Total(_)) => words.contains(" paid") || words.contains("invoice due "),
-        None => false,
-    }
-}
-
-/// Whether `words` are only the start of the message (`preview`), word for word, whether or not they
-/// were cut short.
-fn copies(words: &str, preview: &str) -> bool {
-    let words: Vec<&str> = words.trim_end_matches(['…', '.', ' ']).split_whitespace().collect();
-    let mut from = preview.split_whitespace();
-    // The last word may have lost its end or its comma.
-    !words.is_empty() && words.iter().enumerate().all(|(n, w)| from.next().is_some_and(|p| p == *w || n + 1 == words.len() && p.starts_with(w.trim_end_matches([',', ';', ':']))))
-}
-
-/// A preview without the subject at its start, which the row has just said ("On leaving things
-/// unfinished  On leaving things unfinished There is a drawer…"); empty when it says no more. Whole
-/// where the subject only begins a sentence ("Lunch on Friday" under "Lunch").
-fn without_subject<'a>(words: &'a str, subject: &str) -> &'a str {
-    let subject = subject.trim();
-    if subject.is_empty() || !words.get(..subject.len()).is_some_and(|w| w.eq_ignore_ascii_case(subject)) {
-        return words;
-    }
-    let rest = &words[subject.len()..];
-    let left = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '?' | ':' | '·' | '|' | '-' | '–' | '—'));
-    let marked = subject.ends_with(['.', '!', '?', ':', '…']);
-    let goes_on = rest.starts_with(char::is_alphanumeric) || left.starts_with(char::is_lowercase) || (!marked && !left.is_empty() && !subject.contains(char::is_whitespace));
-    if goes_on { words } else { left }
-}
-
-/// What a message's first words (`preview`) add to a row that shows its sender and subject already:
-/// the words without a newsletter's masthead, and without the sender's name and the subject where the
-/// message's own heading says them again. Nothing, when that's all they are.
-pub(super) fn own_words<'a>(preview: &'a str, sender: &str, subject: &str) -> &'a str {
-    let words = without_masthead(without_letterhead(without_tail(preview.trim(), sender), sender), sender);
-    let told = without_subject(words, subject);
-    if told.len() < words.len() {
-        return told;
-    }
-    // A shop's mail starts with its name over the subject: "Kiln Hardware New in: hand tools…".
-    let sender = without_relay(sender).trim();
-    let after = words.get(..sender.len()).filter(|w| !sender.is_empty() && w.eq_ignore_ascii_case(sender)).map(|_| words[sender.len()..].trim_start());
-    after.map(|a| (a, without_subject(a, subject))).filter(|(a, told)| told.len() < a.len()).map_or(words, |(_, told)| told)
-}
-
-/// A mail's first words without what isn't its own: from a signature on, a quoted answer or a mail
-/// passed on, and a line drawn or "View in browser" before it all begins.
-fn without_tail<'a>(words: &'a str, sender: &str) -> &'a str {
-    // Where the mail's own words end. (Each a mark of its own, never one inside a word.)
-    const ENDS: [&str; 7] = ["Sent from my ", "Get Outlook for ", "Begin forwarded message", "---------- Forwarded message", "-----Original Message-----", "Forwarded message From:", "________________"];
-    let starts = |at: usize| at == 0 || words[..at].ends_with(char::is_whitespace);
-    // "-- " and "> " are also written in a sentence: a signature's or a quote's when one has ended
-    // before it, or the sender's own name follows.
-    let over = |at: usize| words[..at].trim_end().is_empty() || words[..at].trim_end().ends_with(['.', '!', '?', ':', '>']);
-    let name = sender.split_whitespace().next().unwrap_or_default();
-    let signed = |at: usize| over(at) || !name.is_empty() && words[at + 2..].trim_start().starts_with(name);
-    let marks = ENDS.iter().flat_map(|e| words.match_indices(e)).map(|(at, _)| at).filter(|at| *at > 0 || !words.starts_with('_'));
-    let quotes = words.match_indices("> ").map(|(at, _)| at).filter(|at| over(*at));
-    let signatures = words.match_indices("-- ").map(|(at, _)| at).filter(|at| signed(*at));
-    let mut end = marks.chain(quotes).chain(signatures).filter(|at| starts(*at)).min().unwrap_or(words.len());
-    // "On Wed, Dec 9, 2026 at 5:02 PM Ana Ruiz <ana@…> wrote:"
-    if let Some(wrote) = words[..end].find(" wrote:") {
-        let on = words[..wrote].rfind("On ").filter(|at| starts(*at) && wrote - at < 160 && words[*at..wrote].contains(|c: char| c.is_ascii_digit()));
-        end = on.unwrap_or(end);
-    }
-    let drawn = |c: char| c.is_whitespace() || matches!(c, '=' | '_' | '-' | '*' | '~' | '#' | '|' | '\u{2014}' | '\u{2013}' | '\u{2500}'..='\u{257f}');
-    let mut own = words[..end].trim();
-    loop {
-        // A line of them, not the dash or the number sign before a word.
-        let ruled = own.chars().take_while(|c| drawn(*c)).filter(|c| !c.is_whitespace()).count() >= 3;
-        let mut rest = if ruled { own.trim_start_matches(drawn) } else { own };
-        for say in ["View this email in your browser", "View in your browser", "View in browser", "View online"] {
-            if rest.get(..say.len()).is_some_and(|w| w.eq_ignore_ascii_case(say)) {
-                rest = rest[say.len()..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '|' | '.' | '\u{b7}'));
-            }
-        }
-        if rest.len() == own.len() {
-            return own;
-        }
-        own = rest;
-    }
-}
-
-/// Without a letterhead in capitals over the mail ("HARBOR TRUST CARD SERVICES \u{2014} PAYMENT CONFIRMATION
-/// Thank you\u{2026}"): only one that begins as the sender's name does, so a notice that shouts keeps its
-/// words. Whole where nothing else follows.
-fn without_letterhead<'a>(words: &'a str, sender: &str) -> &'a str {
-    let letters = |w: &str| w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    let name = without_relay(sender).split_whitespace().next().map(letters).unwrap_or_default();
-    if name.chars().count() < 4 || !words.split_whitespace().next().is_some_and(|w| letters(w) == name) {
-        return words;
-    }
-    let shouts = |w: &str| !w.chars().any(char::is_lowercase);
-    let said: Vec<&str> = words.split_whitespace().take_while(|w| shouts(w)).collect();
-    // The first word of what follows can be one letter ("A payment\u{2026}"), or a number.
-    let head = said.iter().rposition(|w| w.chars().filter(|c| c.is_alphabetic()).count() > 1).map_or(0, |at| at + 1);
-    if head < 2 {
-        return words;
-    }
-    let last = said[head - 1];
-    let end = last.as_ptr() as usize - words.as_ptr() as usize + last.len();
-    let rest = words[end..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '|' | ':' | '\u{b7}' | '\u{2014}' | '\u{2013}'));
-    if rest.is_empty() { words } else { rest }
-}
-
-/// A summary without the sender's name and colon at its start ("Pagewell: Your site…"): the row
-/// says who it's from right above. Whole when the name isn't the sender's, or no colon follows it.
-fn without_sender<'a>(words: &'a str, sender: &str) -> &'a str {
-    let sender = without_relay(sender).trim();
-    let n = sender.len();
-    if n == 0 || !words.get(..n).is_some_and(|w| w.eq_ignore_ascii_case(sender)) {
-        return words;
-    }
-    let rest = &words[n..];
-    match rest.strip_prefix(':') {
-        Some(rest) => rest.trim_start(),
-        // The name alone says nothing; the name in a sentence is the sentence's.
-        None if rest.trim().is_empty() => "",
-        None => words,
-    }
-}
-
-/// A newsletter's summary without its masthead ("Morning Tide Issue 140 · November 24, 2026 Good
-/// morning…"): the row has the name above and the date at its end, so it starts with what the issue
-/// is about. Whole unless the sender's name, an issue's number and a mark or a date all stand there,
-/// so a sentence about an issue ("Fieldnotes Issue 48 covers…") stays one. Empty when it's all there is.
-fn without_masthead<'a>(words: &'a str, sender: &str) -> &'a str {
-    const MARKS: [char; 6] = ['·', '|', ':', '-', '–', '—'];
-    let sender = without_relay(sender).trim();
-    let Some(rest) = words.get(..sender.len()).filter(|w| !sender.is_empty() && w.eq_ignore_ascii_case(sender)).map(|_| &words[sender.len()..]) else { return words };
-    let after_marks = |s: &'a str| s.trim_start_matches(|c: char| c.is_whitespace() || MARKS.contains(&c));
-    // The next word, and what follows it.
-    let word = |s: &'a str| {
-        let s = s.trim_start();
-        s.split_at(s.find(char::is_whitespace).unwrap_or(s.len()))
-    };
-    let number = |w: &str, most: usize| {
-        let w = w.trim_start_matches('#').trim_end_matches([',', '.', ':']);
-        !w.is_empty() && w.len() <= most && w.bytes().all(|b| b.is_ascii_digit())
-    };
-    let (first, tail) = word(after_marks(rest));
-    let tail = match first.trim_end_matches('.').to_ascii_lowercase().as_str() {
-        "issue" | "no" | "vol" | "edition" => {
-            let (n, tail) = word(tail);
-            // The mark may stand against the number: "Issue 140: …".
-            if !number(n, 5) {
-                return words;
-            }
-            if n.ends_with(':') { &words[words.len() - tail.len() - 1..] } else { tail }
-        }
-        _ if first.starts_with('#') && number(first, 6) => tail,
-        _ => return words,
-    };
-    let marked = tail.trim_start().starts_with(MARKS);
-    let tail = after_marks(tail);
-    // Its date, in either order: "November 24, 2026", "24 November 2026".
-    let month = |w: &str| w.len() >= 3 && w.get(..3).is_some_and(|m| ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].contains(&m.to_ascii_lowercase().as_str()));
-    let (a, after_a) = word(tail);
-    let (b, after_b) = word(after_a);
-    let dated = (month(a) && number(b, 2)) || (number(a, 2) && month(b));
-    let tail = if dated {
-        let (year, after) = word(after_b);
-        if year.len() >= 4 && number(year, 4) { after } else { after_b }
-    } else {
-        tail
-    };
-    let left = after_marks(tail);
-    if marked || dated { left } else { words }
+    row_line::line(s, mail.settings().ai_row_summaries && !mail.in_sent(), mail.ai.sorts_new_mail(), crate::mail::smart::of_row)
 }
 
 /// A row's lead (`summary_of`): whenever `ai_row_summaries` is enabled and a triaged row has a
@@ -729,12 +534,6 @@ fn is_stop_word(w: &str) -> bool {
     matches!(w, "the" | "and" | "for" | "with" | "from" | "your" | "you" | "this" | "that" | "has" | "have" | "are" | "was" | "will" | "about" | "into")
 }
 
-/// The text a row shows after the subject: what the newest message's start adds to it (`own_words`),
-/// or nothing while the engine hasn't read it (an IMAP message before its text arrives).
-pub fn snippet(s: &Summary) -> &str {
-    own_words(&s.facts.preview, &s.facts.sender, &s.facts.subject)
-}
-
 /// A row that hasn't arrived yet: an empty slot at the row's height, so nothing moves when it
 /// lands (pages load well ahead of the scroll, so it's rarely seen).
 pub fn placeholder(height: f32) -> El {
@@ -776,16 +575,6 @@ fn person(p: &inbox_api::Participant) -> String {
         return short_address(p.address.as_deref().unwrap_or(&p.name));
     }
     without_relay(&p.name).to_owned()
-}
-
-/// The sender's own name, not a relay's rewrite of it ("Ana Ruiz via Team Forum" → "Ana Ruiz";
-/// "via TeslaNav" → "TeslaNav"): the relay stays in the message's details (appearance 84).
-pub fn without_relay(name: &str) -> &str {
-    let name = name.trim();
-    match name.find(" via ") {
-        Some(i) if i > 0 => name[..i].trim(),
-        _ => name.strip_prefix("via ").map(str::trim).unwrap_or(name),
-    }
 }
 
 /// Who a conversation's row names, and the first one's whole address for its tooltip: the
@@ -830,6 +619,7 @@ pub fn who(s: &Summary) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inbox_engine::ai::row_line::{copies, without_masthead, without_sender, without_subject};
 
     #[test]
     fn a_subject_may_start_with_any_character() {

@@ -31,7 +31,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use inbox_api::{ActionEmphasis, ActionKind, ActionSlot, ConfirmationPolicy, Key, SuggestedAction, Summary, TriageState};
+use inbox_api::{ActionEmphasis, ActionKind, ActionSlot, ConfirmationPolicy, Key, SuggestedAction, Summary};
 use rune::{El, Icon, TextStyle, Tx, icon, row, text};
 use rune_kit::Kit;
 
@@ -178,13 +178,7 @@ fn clip(label: &str) -> String {
     if label.chars().count() <= LABEL_MAX { label.to_owned() } else { label.chars().take(LABEL_MAX - 1).collect::<String>() + "…" }
 }
 
-/// Whether the engine's triage of a row is one the list says (decided, seeded, or kept stale
-/// until decided again).
-pub fn says(t: &Summary) -> bool {
-    t.triage
-        .as_ref()
-        .is_some_and(|r| matches!(r.state, TriageState::Ready | TriageState::Seeded | TriageState::Stale))
-}
+pub use inbox_engine::ai::row_line::says;
 
 /// Whether the list may say anything of the AI on this row: not a message that looks like
 /// someone it isn't, not while multi-picking, and not on touch (where rows are scrolled with a
@@ -800,6 +794,7 @@ pub fn pill_height(look: RowLook) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inbox_api::TriageState;
 
     fn action(id: &str, kind: ActionKind, slot: ActionSlot, label: &str) -> SuggestedAction {
         SuggestedAction::new(id, kind, slot, label)

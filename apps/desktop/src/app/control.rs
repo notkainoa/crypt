@@ -11,8 +11,8 @@ use super::*;
 use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
-const KEYS: [&str; 30] = [
-    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "fold_senders", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "reduce_motion", "view_layout", "row_lines", "split_width", "quiet_hours",
+const KEYS: [&str; 31] = [
+    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "fold_senders", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "reduce_motion", "view_layout", "row_lines", "split_width", "quiet_hours", "ai_row_summaries",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -75,6 +75,7 @@ impl Known {
         values.insert("row_lines".to_owned(), json(settings.row_lines));
         values.insert("split_width".to_owned(), json(settings.split_width));
         values.insert("quiet_hours".to_owned(), json(settings.quiet_hours));
+        values.insert("ai_row_summaries".to_owned(), json(settings.ai_row_summaries));
         Known {
             values,
             settings: s.mail.revisions().settings,
@@ -271,6 +272,13 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         && crate::mail::smart::done_after_copy() != v
     {
         s.send(Event::Glance(crate::mail::smart::Act::DoneAfterCopy(v)), tx);
+        changed = true;
+    }
+    if !holds("ai_row_summaries")
+        && let Some(v) = values.get("ai_row_summaries").and_then(Value::as_bool)
+        && s.mail.settings().ai_row_summaries != v
+    {
+        s.send(Event::SetAiRowSummaries(v), tx);
         changed = true;
     }
     if !holds("fold_senders")
