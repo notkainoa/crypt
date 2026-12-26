@@ -299,18 +299,26 @@ pub(super) fn classify_ephemeral_signin_in(
     }
     let has_code = inbox_core::signin::device_code(&cand.subject, body).is_some()
         || crate::ai::glance::written_code(&cand.subject, body).is_some();
-    let original = || {
-        let html = store.html_original(&cand.account, &cand.conversation, &cand.entry).ok().flatten();
-        html.map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]).into_owned())
+    let original = || -> Option<(String, bool)> {
+        match store.html_original(&cand.account, &cand.conversation, &cand.entry) {
+            Ok(Some(b)) => Some((
+                String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]).into_owned(),
+                b.len() > HTML_MAX,
+            )),
+            Ok(None) => None,
+            // HTML larger than the reader cap or unreadable for this email: treat as cut off
+            // so this message stays in the inbox without stopping the sweep for other emails.
+            Err(_) => Some((String::new(), true)),
+        }
     };
-    let mut html_text: Option<String> = None;
+    let mut html_read: Option<(String, bool)> = None;
     let has_link = if has_code {
         false
     } else if inbox_core::signin::is_security_alert(&cand.subject, body) {
         false
     } else {
-        html_text = original();
-        inbox_core::signin::link(html_text.as_deref(), body, cand.from_addr.as_deref()).is_some()
+        html_read = original();
+        inbox_core::signin::link(html_read.as_ref().map(|(h, _)| h.as_str()), body, cand.from_addr.as_deref()).is_some()
     };
     if !has_code && !has_link {
         return Ok(None);
@@ -319,19 +327,29 @@ pub(super) fn classify_ephemeral_signin_in(
     if crate::read::newest_impostor(store, &cand.account, &cand.conversation, &own)?.is_some() {
         return Ok(None);
     }
+    // Its HTML may hold a security warning or a longer lifetime that a short plain part left out.
+    let html_read = match html_read {
+        Some(h) => Some(h),
+        None => original(),
+    };
+    let (html, clipped) = match &html_read {
+        Some((h, c)) => (Some(h.as_str()), *c),
+        None => (None, false),
+    };
+    let html_plain = html.map(inbox_core::html_to_text);
+    if html_plain.as_deref().is_some_and(|t| inbox_core::signin::is_security_alert(&cand.subject, t)) {
+        return Ok(None);
+    }
     // Its text isn't here yet: it may say anything of when it stops working. (An IMAP mail has no
     // preview either until it is.)
     let mut stops = if cand.text.is_empty() { Stops::Unsaid } else { inbox_core::signin::life(&cand.text).stops };
-    if stops == Stops::Unclear {
-        return Ok(Some(stops));
-    }
-    // Its HTML may say what its text leaves out.
-    let html = html_text.or_else(original);
-    if let Some(html) = html.as_deref() {
-        stops = stops.or_longer(inbox_core::signin::life(&inbox_core::html_to_text(html)).stops);
+    if stops != Stops::Unclear && let Some(plain) = html_plain.as_deref() {
+        stops = stops.or_longer(inbox_core::signin::life(plain).stops);
     }
     let unread = cand.text.is_empty() && html.is_none();
-    if unread || (stops == Stops::Unsaid && !store.missing_parts(&cand.account, &cand.conversation, &cand.entry)?.is_empty()) {
+    let incomplete = store.text_body_incomplete(&cand.account, &cand.entry).unwrap_or(true);
+    // When part of the body hasn't come yet, cannot be downloaded, or was cut off, stay in the inbox rather than guess.
+    if unread || clipped || incomplete {
         stops = Stops::Unclear;
     }
     // Mail that only asks to log in for something, or has a code for something else, stays.
@@ -2157,5 +2175,174 @@ mod wishlist_tests {
             engine.stop_within(std::time::Duration::from_secs(2));
             assert_eq!(in_inbox(), ids, "every one is still in the inbox");
         }
+    }
+
+    /// A security warning whose short plain part says only "Sign in" (or whose HTML has not arrived
+    /// yet, or begins with a long header before the warning) stays in the inbox.
+    #[test]
+    fn security_alert_in_html_is_not_auto_archived() {
+        use inbox_core::signin::Stops;
+        const HOUR: i64 = 3_600_000;
+        let tmp = TempProfile::new("signin-html-alert");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+
+        let stub = "Sign in to Acme to review.";
+        let alert_html = "<p>WARNING: New sign-in from Moscow, Russia. Your password was changed.</p><p><a href=\"https://acme.example/login?t=1\">Sign in</a></p>";
+        let code_plain = "Your sign-in code is 482913. It expires in 10 minutes.";
+        let code_alert_html = format!("<p>{}</p><p>Unauthorized access was detected on your account.</p>", "Header boilerplate. ".repeat(140));
+
+        let mut changes = Vec::new();
+        for (id, subj, plain, html_len) in [
+            ("link", "Sign in to Acme", stub, alert_html.len()),
+            ("code", "Your Acme verification code", code_plain, code_alert_html.len()),
+        ] {
+            let mut made = make_entry("demo", &format!("c_{id}"), &format!("e_{id}"), "Acme", "security@acme.example", "me@demo.test", subj, plain, now - HOUR, "Notifications");
+            let Some(inbox_source::Change::Entry(e)) = made.last_mut() else { panic!("an entry") };
+            e.parts[0].bytes = plain.len() as u64;
+            e.parts.push(inbox_source::Part {
+                charset: None,
+                cid: None,
+                key: "2".into(),
+                media_type: "text/html".into(),
+                filename: None,
+                bytes: html_len as u64,
+                size_estimated: false,
+                downloadable: true,
+            });
+            changes.extend(made);
+        }
+        store.ingest("demo", "seed", inbox_source::ChangePage { changes, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+        let classify = |store: &Store, id: &str| {
+            let found = store.expired_signin_candidates(now, now - 2 * HOUR).expect("candidates");
+            let cand = found.iter().find(|c| c.conversation == format!("c_{id}")).expect("in inbox");
+            super::classify_ephemeral_signin_in(store, cand).expect("read")
+        };
+
+        // Plain part arrived with a 10-minute expiry, but HTML has not arrived yet: must stay (Unclear).
+        store.cache_message_parts("demo", "e_code", None, vec![("1".into(), code_plain.as_bytes().to_vec(), Some(code_plain.into()))], None, false).expect("plain");
+        assert_eq!(classify(&store, "code"), Some(Stops::Unclear), "missing HTML must prevent auto-archive");
+
+        // Once HTML arrives with a security warning past 2 KiB of header text, it is not a sign-in at all.
+        store.cache_message_parts("demo", "e_code", None, vec![("2".into(), code_alert_html.as_bytes().to_vec(), Some(inbox_core::html_to_text(&code_alert_html)))], None, false).expect("html");
+        assert_eq!(classify(&store, "code"), None, "security warning deep in HTML must not auto-archive");
+
+        // Multipart/alternative with short plain stub and security warning in HTML: must not auto-archive.
+        store.cache_message_parts("demo", "e_link", None, vec![
+            ("1".into(), stub.as_bytes().to_vec(), Some(stub.into())),
+            ("2".into(), alert_html.as_bytes().to_vec(), Some(inbox_core::html_to_text(alert_html))),
+        ], None, false).expect("parts");
+        assert_eq!(classify(&store, "link"), None, "security warning in HTML must override plain stub");
+
+        drop(store);
+        let mut engine = start_engine(&tmp.0);
+        let _swept = ask(&mut engine, Command::SweepExpiredSignin);
+        let left = inbox_thread_ids(&mut engine);
+        engine.stop_within(std::time::Duration::from_secs(2));
+        assert!(left.contains(&"c_link".to_owned()), "HTML security alert link mail stayed in inbox");
+        assert!(left.contains(&"c_code".to_owned()), "HTML security alert code mail stayed in inbox");
+    }
+
+    /// Security warnings and incomplete bodies must stay in the inbox:
+    /// - line breaks splitting a warning phrase in HTML (`Security<br>Alert`, `New<br>sign-in`)
+    ///   or wrapped plain text,
+    /// - a cut-off HTML body (`part_cut`) or non-downloadable HTML part beside a short plain expiry,
+    /// - an unreadable oversized HTML body beside a real expired code email (the unreadable one stays,
+    ///   while the real expired code with both text and HTML still archives).
+    #[test]
+    fn security_alert_guards_line_breaks_cut_bodies_and_keeps_expired_codes() {
+        use inbox_core::signin::Stops;
+        const HOUR: i64 = 3_600_000;
+        let tmp = TempProfile::new("signin-html-followup");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+
+        let stub = "Sign in to Acme to review.";
+        let wrap_html = "<h2>Security<br>Alert</h2><p>New<br>sign-in from another city.</p><p><a href=\"https://acme.example/login?t=1\">Sign in</a></p>";
+        let wrap_plain = "We noticed a new\nsign-in to your account.\nhttps://acme.example/login?t=2";
+        let code_plain = "Your sign-in code is 482913. It expires in 10 minutes.";
+        let cut_html_prefix = "<p>Your sign-in code is 482913.</p>";
+        let real_expired_plain = "Your sign-in code is 739104. It expires in 10 minutes.";
+        let real_expired_html = "<p>Your sign-in code is <b>739104</b>. It expires in 10 minutes.</p>";
+        // 4.5 MiB of ISO-8859-1 high bytes fits under the 8 MiB raw part limit, then expands past
+        // the 8 MiB decoded reader limit so `html_original` returns an error.
+        let oversize_latin1 = vec![0xE9u8; 4_500_000];
+
+        let mut changes = Vec::new();
+        let add = |changes: &mut Vec<inbox_source::Change>, id: &str, subj: &str, plain: &str, date: i64, html_part: Option<(u64, bool, Option<&str>)>| {
+            let mut made = make_entry("demo", &format!("c_{id}"), &format!("e_{id}"), "Acme", "security@acme.example", "me@demo.test", subj, plain, date, "Notifications");
+            let Some(inbox_source::Change::Entry(e)) = made.last_mut() else { panic!("an entry") };
+            e.parts[0].bytes = plain.len() as u64;
+            if let Some((bytes, downloadable, charset)) = html_part {
+                e.parts.push(inbox_source::Part {
+                    charset: charset.map(str::to_owned),
+                    cid: None,
+                    key: "2".into(),
+                    media_type: "text/html".into(),
+                    filename: None,
+                    bytes,
+                    size_estimated: false,
+                    downloadable,
+                });
+            }
+            changes.extend(made);
+        };
+
+        add(&mut changes, "wrap_html", "Sign in to Acme", stub, now - HOUR, Some((wrap_html.len() as u64, true, None)));
+        add(&mut changes, "wrap_plain", "Sign in to Acme", wrap_plain, now - HOUR, None);
+        add(&mut changes, "cut", "Your Acme verification code", code_plain, now - HOUR, Some((cut_html_prefix.len() as u64, true, None)));
+        add(&mut changes, "nodl", "Your Acme verification code", code_plain, now - HOUR, Some((2048, false, None)));
+        add(&mut changes, "oversize", "Your Acme verification code", code_plain, now - HOUR, Some((oversize_latin1.len() as u64, true, Some("iso-8859-1"))));
+        add(&mut changes, "expired", "Your Acme verification code", real_expired_plain, now - HOUR, Some((real_expired_html.len() as u64, true, None)));
+
+        store.ingest("demo", "seed", inbox_source::ChangePage { changes, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+
+        store.cache_message_parts("demo", "e_wrap_html", None, vec![
+            ("1".into(), stub.as_bytes().to_vec(), Some(stub.into())),
+            ("2".into(), wrap_html.as_bytes().to_vec(), Some(inbox_core::html_to_text(wrap_html))),
+        ], None, false).expect("wrap_html");
+        store.cache_message_parts("demo", "e_wrap_plain", None, vec![
+            ("1".into(), wrap_plain.as_bytes().to_vec(), Some(wrap_plain.into())),
+        ], None, false).expect("wrap_plain");
+        store.cache_message_parts_cut("demo", "e_cut", None, vec![
+            ("1".into(), code_plain.as_bytes().to_vec(), Some(code_plain.into())),
+            ("2".into(), cut_html_prefix.as_bytes().to_vec(), Some(inbox_core::html_to_text(cut_html_prefix))),
+        ], None, false, &["2".to_owned()]).expect("cut");
+        store.cache_message_parts("demo", "e_nodl", None, vec![
+            ("1".into(), code_plain.as_bytes().to_vec(), Some(code_plain.into())),
+        ], None, false).expect("nodl");
+        store.cache_message_parts("demo", "e_oversize", None, vec![
+            ("1".into(), code_plain.as_bytes().to_vec(), Some(code_plain.into())),
+            ("2".into(), oversize_latin1, Some("decoded".into())),
+        ], None, false).expect("oversize");
+        store.cache_message_parts("demo", "e_expired", None, vec![
+            ("1".into(), real_expired_plain.as_bytes().to_vec(), Some(real_expired_plain.into())),
+            ("2".into(), real_expired_html.as_bytes().to_vec(), Some(inbox_core::html_to_text(real_expired_html))),
+        ], None, false).expect("expired");
+
+        let classify = |store: &Store, id: &str| {
+            let found = store.expired_signin_candidates(now, now - 2 * HOUR).expect("candidates");
+            let cand = found.iter().find(|c| c.conversation == format!("c_{id}")).expect("in inbox");
+            super::classify_ephemeral_signin_in(store, cand).expect("read")
+        };
+
+        assert_eq!(classify(&store, "wrap_html"), None, "HTML alert split across <br> must not auto-archive");
+        assert_eq!(classify(&store, "wrap_plain"), None, "wrapped plain-text alert must not auto-archive");
+        assert_eq!(classify(&store, "cut"), Some(Stops::Unclear), "cut-off HTML body must stay in inbox");
+        assert_eq!(classify(&store, "nodl"), Some(Stops::Unclear), "non-downloadable HTML body must stay in inbox");
+        assert_eq!(classify(&store, "oversize"), Some(Stops::Unclear), "unreadable oversized HTML body must stay in inbox");
+        assert_eq!(classify(&store, "expired"), Some(Stops::After(600_000)), "real expired code with text and HTML still expires");
+
+        drop(store);
+        let mut engine = start_engine(&tmp.0);
+        let _swept = ask(&mut engine, Command::SweepExpiredSignin);
+        let left = inbox_thread_ids(&mut engine);
+        engine.stop_within(std::time::Duration::from_secs(2));
+        for keep in ["c_wrap_html", "c_wrap_plain", "c_cut", "c_nodl", "c_oversize"] {
+            assert!(left.contains(&keep.to_owned()), "{keep} must remain in inbox");
+        }
+        assert!(!left.contains(&"c_expired".to_owned()), "real expired sign-in code with text and HTML must still auto-archive");
     }
 }
