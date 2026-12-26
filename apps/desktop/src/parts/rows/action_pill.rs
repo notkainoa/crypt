@@ -1042,7 +1042,7 @@ mod tests {
         fact_row.signin = Some(inbox_api::SignInFacts {
             link: Some("https://harbor.example/s/xyz".into()),
             expires: Some(now + 12 * 60_000),
-            device_code: false,
+            ..inbox_api::SignInFacts::default()
         });
         let fact_plan = plan(&mail, &fact_row, look, false);
         assert_eq!(fact_plan.for_state(RowState::Rest).pills.len(), 1);
@@ -1172,7 +1172,7 @@ mod tests {
         expired_fact.signin = Some(inbox_api::SignInFacts {
             link: None,
             expires: Some(now - 60_000),
-            device_code: false,
+            ..inbox_api::SignInFacts::default()
         });
         assert!(plan(&mail, &expired_fact, look, false).for_state(RowState::Rest).is_empty());
 

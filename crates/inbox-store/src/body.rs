@@ -3,6 +3,9 @@ use inbox_source::Part;
 use rusqlite::{OptionalExtension, Transaction, params};
 pub use inbox_api::mail::{HtmlBody, InlineImage};
 pub type CachedPart = (String, Vec<u8>, Option<String>);
+/// The most bytes of a message's text, and of its HTML, that are read for what it says (its code).
+pub const TEXT_READ: usize = 64 * 1024;
+pub const HTML_READ: usize = 512 * 1024;
 impl Store {
     pub(crate) fn init_body(&self) -> Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS part_cut(a TEXT,entry TEXT,part TEXT,PRIMARY KEY(a,entry,part),FOREIGN KEY(a,entry,part) REFERENCES parts(a,entry,id) ON UPDATE CASCADE ON DELETE CASCADE) WITHOUT ROWID;")?;
@@ -113,6 +116,19 @@ impl Store {
         let Some(body) = self.html_bundle(a, thread, m, false)? else { return Ok(true) };
         let references = inbox_mail::html_body::references(&body.html);
         Ok(!missing.iter().any(|cid| references.contains(cid)))
+    }
+    /// Whether all of a message's own words are here and are read whole: every part of its text and its
+    /// HTML, none of them cut or longer than what is read of one (`TEXT_READ`, `HTML_READ`). (What
+    /// `arrival_body_complete` asks besides, its pictures, says nothing.)
+    pub fn words_are_here(&self, a: &str, m: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL AND mime LIKE 'text/%' AND original IS NOT NULL)
+                 AND NOT EXISTS(SELECT 1 FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL AND mime LIKE 'text/%' AND downloadable AND original IS NULL)
+                 AND NOT EXISTS(SELECT 1 FROM part_cut WHERE a=?1 AND entry=?2)
+                 AND NOT EXISTS(SELECT 1 FROM entry_problem WHERE a=?1 AND entry=?2)
+                 AND NOT EXISTS(SELECT 1 FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL AND mime LIKE 'text/%'
+                     AND (length(CAST(readable AS BLOB))>?3 OR (mime='text/html' AND length(original)>?4)))"
+        )?.query_row(params![a, m, TEXT_READ as i64, HTML_READ as i64], |r| r.get(0))?)
     }
     pub fn cache_message_parts(
         &mut self,

@@ -929,9 +929,7 @@ pub(crate) fn newest_impostor(store: &Store, a: &str, c: &str, owners: &[String]
 /// The sign-in a conversation's newest message holds (inbox_core::signin): its link, from its
 /// original HTML or its text, and when it says it stops working (date: the message's). None when
 /// it holds neither. Of one that asks for a device code only that.
-pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, subject: &str, date: i64) -> inbox_store::Result<Option<SignInFacts>> {
-    /// The most of a message's HTML read for its link.
-    const HTML_MAX: usize = 512 * 1024;
+pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, subject: &str, preview: &str, date: i64) -> inbox_store::Result<Option<SignInFacts>> {
     let Some(m) = store.newest_message(a, c)? else { return Ok(None) };
     let text = m.text.as_deref().unwrap_or(&m.preview);
     // HTML the reader itself would refuse (over its limit, unreadable) gives no link; the row
@@ -950,7 +948,41 @@ pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, subject: &str, date
         _ => life.told,
     };
     let expires = told.map(|ms| date + ms);
-    Ok((link.is_some() || expires.is_some()).then_some(SignInFacts { link, expires, device_code: false }))
+    let code_to_copy = completed_code(store, a, c, &m, subject, preview)?;
+    Ok((link.is_some() || expires.is_some() || code_to_copy.is_some()).then_some(SignInFacts { link, expires, device_code: false, code_to_copy }))
+}
+/// The most of a message's HTML read for its link and its code.
+const HTML_MAX: usize = 512 * 1024;
+/// Whether a message is read whole: its text and its HTML (as `Store::html_original` gave it). Everything
+/// that offers a code asks this.
+pub(crate) fn is_whole<T, E>(store: &Store, a: &str, id: &str, html: &std::result::Result<T, E>) -> inbox_store::Result<bool> {
+    Ok(html.is_ok() && store.words_are_here(a, id)?)
+}
+/// The code a row or a notification offers: what its own subject and preview show of one, completed from all
+/// of the message (`glance::completed`).
+fn completed_code(store: &Store, a: &str, c: &str, m: &inbox_store::projection::NewestMessage, subject: &str, preview: &str) -> inbox_store::Result<Option<String>> {
+    if crate::ai::glance::code(subject, preview).is_none() {
+        return Ok(None);
+    }
+    Ok(whole_words(store, a, c, &m.id, m.text.as_deref())?.and_then(|(text, html)| crate::ai::glance::completed(subject, preview, &text, html.as_deref())))
+}
+/// The code an open message offers.
+fn open_code(store: &Store, a: &str, c: &str, id: &str, subject: &str, text: Option<&str>) -> inbox_store::Result<Option<String>> {
+    Ok(whole_words(store, a, c, id, text)?.and_then(|(text, html)| crate::ai::glance::code_to_copy(subject, &text, html.as_deref())))
+}
+/// A message's text and HTML, and only once it is whole: its start can end inside a number, and what isn't
+/// here yet can hold another, or say that it's a device's.
+fn whole_words(store: &Store, a: &str, c: &str, id: &str, text: Option<&str>) -> inbox_store::Result<Option<(String, Option<String>)>> {
+    let html = store.html_original(a, c, id);
+    if !is_whole(store, a, id, &html)? {
+        return Ok(None);
+    }
+    let html = html.ok().flatten().map(|h| String::from_utf8_lossy(&h).into_owned());
+    let text = text.unwrap_or_default();
+    // A plain part can be there and empty.
+    let of_html = html.as_deref().filter(|_| text.trim().is_empty()).map(inbox_core::html_to_text);
+    let text = of_html.unwrap_or_else(|| text.to_owned());
+    Ok((text.len() <= crate::ai::glance::TEXT_MAX).then_some((text, html)))
 }
 #[allow(clippy::too_many_arguments)]
 fn reader_page(
@@ -1005,7 +1037,13 @@ fn reader_page(
             }).collect();
             let (header, from_raw, impostor) = guarded(store, &key.account, header, &owners);
             let headers = store.message_headers(&key.account, &header.id)?;
+            // The title can say it alone ("482913 is your Harbor login code"), or the HTML where the plain part
+            // is empty.
+            let said = header.text.as_deref();
+            let speaks = crate::list::says_code(&title) || said.is_some_and(|t| crate::list::says_code(t) || t.trim().is_empty());
+            let code_to_copy = if speaks { open_code(store, &key.account, &key.id, &header.id, &title, said)? } else { None };
             Ok(ReaderMessage {
+                code_to_copy,
                 headers,
                 text,
                 from_me: !inbox_store::text::relayed(&from_raw)
@@ -1064,6 +1102,7 @@ const NEWSLETTERS: usize = 400;
 /// so no notification, hook or count ever has mail they take out of the inbox.
 pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPage> {
     let limit = limit.clamp(1, 500);
+    let now_ms = inbox_api::LocalClock::now().now_ms;
     let mut cursor = after;
     let mut own: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut items = vec![];
@@ -1082,14 +1121,22 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPa
             if mine {
                 continue;
             }
+            let preview = inbox_store::text::preview(&v.preview, 200);
+            // Asked as the row asks it: of mail that just came and could hold one.
+            let code_to_copy = if crate::list::may_hold_a_code(&v.subject, &v.preview, v.date_ms, now_ms) {
+                st.message_start(&v.account, v.entry.clone())?.map_or(Ok(None), |m| completed_code(st, &v.account, &v.conversation, &m, &v.subject, &preview))?
+            } else {
+                None
+            };
             items.push(Arrival {
+                code_to_copy,
                 seq: v.seq,
                 from: inbox_store::text::best_name(&v.author, v.endpoint.as_deref()),
                 address: v.endpoint,
                 key: Key::new(v.account, v.conversation),
                 message: v.entry,
                 subject: v.subject,
-                preview: inbox_store::text::preview(&v.preview, 200),
+                preview,
                 arrived_ms: v.at_ms,
                 date_ms: v.date_ms,
                 watched: v.watched,

@@ -7677,6 +7677,7 @@ impl Mail {
         self.screen_changed(c.list || c.whole_account);
         self.suggest_changed(c.list || c.whole_account);
         self.found_changed(&c);
+        self.signins_changed(&c);
         // Search's results hold still while mail arrives or changes; Refresh catches up.
         if let Some(f) = &mut self.finder
             && !f.answered.is_empty()

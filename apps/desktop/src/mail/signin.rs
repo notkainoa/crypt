@@ -90,6 +90,7 @@ fn row_stamp(t: &Summary) -> u64 {
             if let Some(link) = &s.link {
                 mix(link.as_bytes());
             }
+            mix(s.code_to_copy.as_deref().unwrap_or("").as_bytes());
             if let Some(exp) = s.expires {
                 mix(&exp.to_le_bytes());
             }
@@ -157,7 +158,7 @@ impl SignIns {
     }
 }
 
-/// A row's sign-in, read from its subject, its start and the engine's facts; None on mail the
+/// A row's sign-in, read from its subject, its start and the engine's facts (its code from those alone); None on mail the
 /// impostor guard flags, on mail that asks for a device code and on everything that isn't one.
 pub fn of_row(t: &Summary) -> Option<SignIn> {
     let f = &t.facts;
@@ -172,7 +173,7 @@ pub fn of_row(t: &Summary) -> Option<SignIn> {
     let ends = words::ends(f.date, expires);
     let service = words::service(&f.subject, &f.sender);
     let make = |kind, code, link| Some(SignIn { kind, service: service.clone(), code, link, ends, stated: expires == Some(ends) });
-    if let Some(code) = super::glance::code(&f.subject, &f.preview) {
+    if let Some(code) = facts.code_to_copy {
         return make(Kind::Code, Some(code), None);
     }
     if facts.link.is_some() || words::says_link(&f.subject) {
@@ -613,6 +614,21 @@ impl Mail {
         Some(Req::SignIns)
     }
 
+    /// Mail changed. A text that came a moment after its row brings its code along, whatever list is open,
+    /// and the directory doesn't move for it: the page is asked again where it could have one now.
+    pub(super) fn signins_changed(&mut self, c: &super::Changed) {
+        let now = self.signin_now();
+        let waits = |t: &Summary| {
+            (c.threads.contains(&t.key) || c.whole_account && c.accounts.contains(&t.key.account))
+                && (-words::AHEAD_MS..words::LONGEST_MS).contains(&now.saturating_sub(t.facts.date))
+                && t.signin.as_ref().is_none_or(|s| s.code_to_copy.is_none())
+                && words::intent(&t.facts.subject, &t.facts.preview)
+        };
+        if c.list && !c.directory && self.signins.page.iter().any(waits) {
+            self.signins.asked = None;
+        }
+    }
+
     /// The ask never went (the engine away): asked again at the next pump.
     pub(super) fn signin_unsent(&mut self) {
         self.signins.busy = false;
@@ -675,5 +691,39 @@ fn debug_arrival_key(active: &[Found]) -> Option<Key> {
         "code" => active.iter().find(|f| f.sign.code.is_some()).or_else(|| active.first()).map(|f| f.key.clone()),
         "link" => active.iter().find(|f| f.sign.code.is_none()).or_else(|| active.first()).map(|f| f.key.clone()),
         _ => active.first().map(|f| f.key.clone()),
+    }
+}
+
+#[cfg(test)]
+mod late_text_tests {
+    use super::*;
+    use crate::parts::signin::tests::{code_summary, feed_signins, test_mail};
+
+    /// With Starred or a folder open nothing else asks for the list Sign-ins are read from.
+    #[test]
+    fn a_text_that_comes_late_brings_its_code_to_sign_ins() {
+        let mut mail = test_mail();
+        mail.ready = true;
+        let mut row = code_summary("s-1", "Harbor", "482913", 60_000, true);
+        row.signin = None;
+        let whole = Summary { signin: code_summary("s-1", "Harbor", "482913", 60_000, true).signin, ..row.clone() };
+        let _ = mail.signin_request();
+        feed_signins(&mut mail, vec![row.clone()]);
+        assert!(mail.signins().is_empty() && mail.signin_request().is_none(), "asked once for this directory");
+        let changed = |key: &Key| crate::mail::Changed { revision: 2, accounts: vec!["acct".into()], threads: vec![key.clone()], directory: false, list: true, reader: true, whole_account: false };
+        mail.changed(changed(&Key::new("acct", "another")));
+        assert!(mail.signin_request().is_none(), "another mail's text");
+        // An ordinary mail's text brings none.
+        let mut plain = row.clone();
+        (plain.key.id, plain.facts.subject, plain.facts.preview) = ("s-2".into(), "Lunch".into(), "Friday at one?".into());
+        mail.signins.page.push(plain.clone());
+        mail.changed(changed(&plain.key));
+        assert!(mail.signin_request().is_none());
+        mail.changed(changed(&row.key));
+        assert!(matches!(mail.signin_request(), Some(Req::SignIns)));
+        feed_signins(&mut mail, vec![whole]);
+        assert_eq!(mail.signins().iter().filter_map(|f| f.sign.code.clone()).collect::<Vec<_>>(), ["482913"]);
+        mail.changed(changed(&row.key));
+        assert!(mail.signin_request().is_none(), "it has its code");
     }
 }

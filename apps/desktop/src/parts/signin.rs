@@ -538,7 +538,7 @@ pub(crate) mod tests {
         ("Please verify your device", "Verification code: 482913. A sign in from a new device. Request 4F2A-9B1C", "482913"),
     ];
 
-    fn code_summary(id: &str, service: &str, code: &str, age_ms: i64, unread: bool) -> Summary {
+    pub(crate) fn code_summary(id: &str, service: &str, code: &str, age_ms: i64, unread: bool) -> Summary {
         Summary {
             key: inbox_api::Key::new("acct", id),
             facts: Card {
@@ -568,7 +568,7 @@ pub(crate) mod tests {
             fresh: true,
             impostor: None,
             warning: None,
-            signin: Some(SignInFacts { link: None, expires: Some(NOW_MS - age_ms + 10 * 60_000), device_code: false }),
+            signin: Some(SignInFacts { expires: Some(NOW_MS - age_ms + 10 * 60_000), code_to_copy: Some(code.into()), ..SignInFacts::default() }),
             pinned: false,
             watched: false,
             reply_all: false,
@@ -606,7 +606,7 @@ pub(crate) mod tests {
             fresh: true,
             impostor: None,
             warning: None,
-            signin: Some(SignInFacts { link: Some(url.into()), expires: Some(NOW_MS - age_ms + 15 * 60_000), device_code: false }),
+            signin: Some(SignInFacts { link: Some(url.into()), expires: Some(NOW_MS - age_ms + 15 * 60_000), ..SignInFacts::default() }),
             pinned: false,
             watched: false,
             reply_all: false,
@@ -738,7 +738,7 @@ pub(crate) mod tests {
         mail
     }
 
-    fn feed_signins(mail: &mut Mail, summaries: Vec<Summary>) {
+    pub(crate) fn feed_signins(mail: &mut Mail, summaries: Vec<Summary>) {
         let clock = *mail.clock();
         let rows: Vec<Row> = summaries.into_iter().map(Row::Thread).collect();
         let page = ListPage {
@@ -765,7 +765,7 @@ pub(crate) mod tests {
         let row = |subject: &str, preview: &str| {
             let mut s = code_summary("s-1", "Harbor", "482913", 60_000, true);
             (s.facts.subject, s.facts.preview) = (subject.into(), preview.into());
-            s.signin = Some(SignInFacts { link: Some("https://harbor.example/device".into()), expires: None, device_code: false });
+            s.signin = Some(SignInFacts { link: Some("https://harbor.example/device".into()), expires: None, ..SignInFacts::default() });
             s
         };
         for (subject, preview) in DEVICE_MAIL {
@@ -782,9 +782,29 @@ pub(crate) mod tests {
             assert!(crate::mail::signin::of_row(&s).is_none() && !matches!(crate::mail::smart::of_row(&s), Some(crate::mail::glance::Glance::Code(_))), "{subject} / {preview}");
         }
         for (subject, preview, code) in CODE_MAIL {
-            let s = row(subject, preview);
+            let mut s = row(subject, preview);
+            // Read from all of the message, or not at all: the preview alone can end inside the number.
+            assert_eq!(crate::mail::signin::of_row(&s).and_then(|s| s.code), None, "{subject} / {preview}");
+            assert!(!matches!(crate::mail::smart::of_row(&s), Some(crate::mail::glance::Glance::Code(_))), "{subject} / {preview}");
+            s.signin = Some(SignInFacts { code_to_copy: crate::mail::glance::code(subject, preview), ..SignInFacts::default() });
             assert_eq!(crate::mail::signin::of_row(&s).and_then(|s| s.code).as_deref(), Some(*code), "{subject} / {preview}");
+            assert!(matches!(crate::mail::smart::of_row(&s), Some(crate::mail::glance::Glance::Code(c)) if c.code == *code), "{subject} / {preview}");
         }
+    }
+
+    /// The text comes a moment after the row: Copy comes with it, and says the whole number.
+    #[test]
+    fn a_code_shows_once_all_of_its_message_is_here() {
+        let mut mail = test_mail();
+        let mut row = code_summary("s-1", "Harbor", "482913", 60_000, true);
+        (row.facts.subject, row.facts.preview, row.signin) = ("Your Harbor sign-in code".into(), "Your verification code is 4829".into(), None);
+        assert_eq!(crate::mail::glance::code(&row.facts.subject, &row.facts.preview).as_deref(), Some("4829"), "half a number, or this tests nothing");
+        feed_signins(&mut mail, vec![row.clone()]);
+        assert!(mail.signins().is_empty() && crate::mail::smart::fresh_code(&mail, &row).is_none());
+        row.signin = Some(SignInFacts { code_to_copy: Some("482913".into()), ..SignInFacts::default() });
+        feed_signins(&mut mail, vec![row.clone()]);
+        assert_eq!(mail.signins().iter().map(|f| f.sign.code.as_deref()).collect::<Vec<_>>(), [Some("482913")]);
+        assert_eq!(crate::mail::smart::fresh_code(&mail, &row).as_deref(), Some("482913"));
     }
 
     #[test]
@@ -864,7 +884,7 @@ pub(crate) mod tests {
             let mut mail = test_mail();
             let mut row = code_summary("s-1", "Kestrel Bank", "705218", 90_000, true);
             row.facts.preview = format!("Use verification code 705218 to sign in.{says}");
-            row.signin = None;
+            row.signin = Some(SignInFacts { code_to_copy: Some("705218".into()), ..SignInFacts::default() });
             feed_signins(&mut mail, vec![row]);
             assert_eq!(mail.signins()[0].sign.stated, stated);
             let mut now = mail.clock().now_ms;

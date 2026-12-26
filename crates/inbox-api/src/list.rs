@@ -224,6 +224,10 @@ pub struct SignInFacts {
     /// code or link of it is offered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_code: bool,
+    /// Its sign-in code, to copy: read from all of its words, and never while only their start is here
+    /// (a preview can end in the middle of a number).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_to_copy: Option<String>,
 }
 /// Where a search matched, as UTF-8 byte ranges into the row's own strings, for highlighting.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,6 +483,10 @@ pub struct Arrival {
     /// The conversation is watched by the user: always post a notification.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watched: bool,
+    /// This message's own code, as `SignInFacts::code_to_copy`: the list can still have the
+    /// conversation's last one, or be from before the text came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_to_copy: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArrivalPage {

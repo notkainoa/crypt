@@ -2742,7 +2742,7 @@ fn pass4b_summary_punchiness_row_restraint_and_noreply_reader_guardrails() {
             prompt_injection: false,
             trust_tier: 3,
             nothing_to_pay: false,
-            device_code: false,
+            no_code: false,
         };
         let cleaned = sanitize_reader_actions(
             vec![
