@@ -34,7 +34,7 @@ impl Worker {
             n += list.len();
             self.jobs.spawn(async move {
                 let entries = list.clone();
-                let result = Lane::new(Priority::Prefetch)
+                let result = caught("mail", Lane::new(Priority::Prefetch)
                     .run(async move {
                         let (src, _, _) = remote.open_source(&dir, false).await?;
                         let mut out: Reread = vec![];
@@ -44,8 +44,8 @@ impl Worker {
                         }
                         let _closed = src.close().await;
                         Ok::<_, Fault>(out)
-                    })
-                    .await;
+                    }))
+                .await;
                 Done::Reread { a, entries, result }
             });
         }

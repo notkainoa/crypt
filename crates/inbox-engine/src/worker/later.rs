@@ -45,7 +45,7 @@ impl Worker {
         let a = a.to_owned();
         let dir = self.dir.clone();
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("folders", async {
                 let mut src = connect(c, dir, fixture, vec![], false).await?;
                 let catalog = if create {
                     src.ensure_snooze_folder().await?;
@@ -55,7 +55,8 @@ impl Worker {
                 };
                 // SELECT learns the actual rights, including folders added after setup.
                 Ok((catalog, src.writable_folders().await?))
-            }.await;
+            })
+            .await;
             Done::ImapSnoozeFolder { a, epoch, result }
         });
         Ok(())

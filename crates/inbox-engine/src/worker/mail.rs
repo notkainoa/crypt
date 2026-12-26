@@ -322,11 +322,11 @@ impl Worker {
         let remote = self.remote(&key.account)?;
         let dir = self.dir.clone();
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("look", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 let (_, server, _) = inspect(&*src, &entry).await?.ok_or(Fault::Stale)?;
                 Ok(Answer::GoogleStar { local, server })
-            }
+            })
             .await;
             Done::Probe {
                 id,
@@ -396,12 +396,12 @@ impl Worker {
         w.limit = limit;
         w.state = SyncState::Syncing { pages: 0 };
         w.job = Some(self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
+            let result = caught("change", Lane::new(Priority::Interactive)
                 .run(async {
                     let (src, _, _) = remote.open_source(&dir, false).await?;
                     perform(&*src, &j, epoch, send).await
-                })
-                .await;
+                }))
+            .await;
             Done::Write {
                 job: j,
                 epoch,

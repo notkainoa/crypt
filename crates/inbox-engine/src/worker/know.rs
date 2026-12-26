@@ -23,7 +23,7 @@ impl Worker {
                 let mine = self.open.generation.load(Ordering::SeqCst);
                 let generation = self.open.generation.clone();
                 self.jobs.spawn(async move {
-                    let reply = opencode::write_text(&client, &prompt, &model).await;
+                    let reply = caught_or("answer", opencode::write_text(&client, &prompt, &model), || None).await;
                     // Connected or disconnected since it was asked: the mail's own answer.
                     let reply = if generation.load(Ordering::SeqCst) == mine { reply } else { None };
                     Done::Asked { id, asked, reply }
@@ -41,7 +41,7 @@ impl Worker {
                 let mine = self.open.generation.load(Ordering::SeqCst);
                 let generation = self.open.generation.clone();
                 self.jobs.spawn(async move {
-                    let reply = opencode::write_text(&client, &prompt, &model).await;
+                    let reply = caught_or("answer", opencode::write_text(&client, &prompt, &model), || None).await;
                     // Connected or disconnected since it was asked: no reading, as when not connected.
                     if generation.load(Ordering::SeqCst) != mine {
                         return Done::FinishedCheck {
@@ -49,7 +49,7 @@ impl Worker {
                             result: Ok(Answer::Know(KnowAnswer::Interpreted { text, query: None, read: false })),
                         };
                     }
-                    let query = reply.as_deref().and_then(|r| crate::knowing::interpreted(&text, r));
+                    let query = caught_or("answer", async { reply.as_deref().and_then(|r| crate::knowing::interpreted(&text, r)) }, || None).await;
                     Done::Interpreted { id, text, query }
                 });
             }

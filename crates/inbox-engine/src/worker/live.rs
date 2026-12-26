@@ -149,11 +149,11 @@ impl Worker {
         let account = a.to_owned();
         let told = self.accounts.get(a).and_then(|w| w.stood);
         let job = self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("wait", async {
                 let imap = connect(c, dir.clone(), fixture, vec![], false).await?;
                 let seen = Store::open(&dir, false)?.progress(&account, imap.inbox_key().ok_or(Fault::Invalid)?)?;
                 Ok(imap.idle_inbox(IDLE_MAX, &seen, told).await?)
-            }
+            })
             .await;
             Done::Idle { a: account, result }
         });

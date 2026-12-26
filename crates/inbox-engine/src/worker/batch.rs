@@ -104,7 +104,8 @@ impl Worker {
         let a1 = a.to_owned();
         let check = undo || waited;
         w.job = Some(self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
+            let result = caught("change", async {
+                Lane::new(Priority::Interactive)
                 .run(async {
                     let mut sorted = Sorted { send: vec![], done: vec![], already: vec![], elsewhere: vec![] };
                     if check {
@@ -147,7 +148,9 @@ impl Worker {
                     Ok(sorted)
                 })
                 .await
-                .map_err(|e: s::SourceError| Fault::from(e));
+                .map_err(|e: s::SourceError| Fault::from(e))
+            })
+            .await;
             Done::Batch { a: a1, epoch, result }
         }));
         self.notify_account(a);
@@ -186,7 +189,7 @@ impl Worker {
         let a1 = a.to_owned();
         let push = self.push.clone();
         w.job = Some(self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
+            let result = caught("change", Lane::new(Priority::Interactive)
                 .run(async {
                     let (src, _, _) = remote.open_source(&dir, false).await?;
                     if jobs[0].verb == "move" {
@@ -220,8 +223,8 @@ impl Worker {
                         settled.push((j, state, t.replacement));
                     }
                     Ok::<_, Fault>(settled)
-                })
-                .await;
+                }))
+            .await;
             Done::ImapBatch { a: a1, epoch, result }
         }));
         self.notify_account(a);

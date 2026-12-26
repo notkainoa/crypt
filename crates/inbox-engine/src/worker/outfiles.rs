@@ -131,7 +131,8 @@ impl Worker {
         let dir = self.dir.clone();
         let mime = mime_for(&name, mime.as_deref());
         self.jobs.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
+            let result = caught("draft", async {
+                tokio::task::spawn_blocking(move || {
                 let t = match from {
                     Ok(p) => blobs::take(&dir, std::fs::File::open(&p).map_err(|_| inbox_store::Error::Invalid("fileUnreadable"))?, Some(size), sha()),
                     Err(b) => blobs::take(&dir, b.as_slice(), Some(size), sha()),
@@ -142,7 +143,9 @@ impl Worker {
             })
             .await
             .map_err(|_| Fault::Closed)
-            .and_then(|r| r.map_err(store_fault));
+            .and_then(|r| r.map_err(store_fault))
+            })
+            .await;
             Done::Attached { id, draft, result }
         });
         Ok(())
@@ -256,7 +259,8 @@ impl Worker {
     fn copy_when_fetched(&mut self, rx: oneshot::Receiver<Result<Answer>>, draft: String, att_id: String) {
         let dir = self.dir.clone();
         self.jobs.spawn(async move {
-            let result = match rx.await.unwrap_or(Err(Fault::Closed)) {
+            let result = caught("draft", async {
+                match rx.await.unwrap_or(Err(Fault::Closed)) {
                 Ok(Answer::Attachment(f)) => tokio::task::spawn_blocking(move || {
                     let file = std::fs::File::open(&f.path).map_err(|_| inbox_store::Error::Invalid("fileUnreadable"))?;
                     let t = blobs::take(&dir, file, Some(f.bytes), sha())?;
@@ -267,7 +271,9 @@ impl Worker {
                 .and_then(|r| r.map_err(store_fault)),
                 Ok(_) => Err(Fault::Invalid),
                 Err(f) => Err(f),
-            };
+            }
+            })
+            .await;
             Done::PartAttached { draft, att: att_id, result }
         });
     }
@@ -396,7 +402,7 @@ impl Worker {
         let remote = self.remote(&key.account)?;
         let state_dir = self.dir.clone();
         self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
+            let result = caught("check", Lane::new(Priority::Interactive)
                 .run(async {
                     let (src, _, _) = remote.open_source(&state_dir, false).await?;
                     let mut out = vec![];
@@ -420,8 +426,8 @@ impl Worker {
                         out.push(path);
                     }
                     Ok(out)
-                })
-                .await;
+                }))
+            .await;
             Done::FinishedCheck { request: id, result: result.map(Answer::Files) }
         });
         Ok(())

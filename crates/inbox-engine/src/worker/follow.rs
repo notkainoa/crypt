@@ -152,7 +152,7 @@ impl Worker {
         let (lead, account) = (lead.clone(), a.to_owned());
         let job = self.jobs.spawn(async move {
             let result =
-                tokio::time::timeout(PATIENCE, peers.changes(&lead, &account, after, seed, WAIT))
+                tokio::time::timeout(PATIENCE, caught_or("server", peers.changes(&lead, &account, after, seed, WAIT), || Err(PeerError::Invalid)))
                     .await
                     .unwrap_or(Err(PeerError::Unreachable));
             Done::Mesh(roles::Came::Page(Came::Page {
@@ -620,7 +620,7 @@ impl Worker {
         )?;
         let (key, msg) = (key.clone(), msg.to_owned());
         self.jobs.spawn(async move {
-            let asked = peers.body(&lead, &key.account, &msg, &part, true);
+            let asked = caught_or("server", peers.body(&lead, &key.account, &msg, &part, true), || Err(PeerError::Invalid));
             let result = tokio::time::timeout(OPENING, asked)
                 .await
                 .unwrap_or(Err(PeerError::Unreachable))
@@ -753,7 +753,7 @@ impl Worker {
         self.jobs.spawn(async move {
             let result = tokio::time::timeout(
                 Duration::from_secs(300),
-                peers.body(&lead, &key.account, &message, &part, true),
+                caught_or("server", peers.body(&lead, &key.account, &message, &part, true), || Err(PeerError::Invalid)),
             )
             .await
             .unwrap_or(Err(PeerError::Unreachable));

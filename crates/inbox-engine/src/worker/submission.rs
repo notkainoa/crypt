@@ -272,7 +272,7 @@ impl Worker {
         let public = remote && !fixture;
         let epoch = self.accounts[&a].epoch;
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("signIn", async {
                 let at = match public {
                     true => network::public_addresses(&settings.host, settings.port).await?.first().map(|v| v.ip()),
                     false => None,
@@ -291,7 +291,7 @@ impl Worker {
                 let imap = connect(c, dir, fixture, vec![], false).await?;
                 imap.validate_sent(&settings.sent, settings.filing == SentFiling::Append).await?;
                 Ok(size)
-            }
+            })
             .await;
             Done::SmtpTest {
                 id,
@@ -432,9 +432,9 @@ impl Worker {
         w.limit = limit;
         w.state = SyncState::Syncing { pages: 0 };
         w.job = Some(self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
-                .run(deliver(remote, settings, p, &sent, dir, fixture, &*progress, &cancel, copies, look, &sendoff))
-                .await;
+            let result = caught("send", Lane::new(Priority::Interactive)
+                .run(deliver(remote, settings, p, &sent, dir, fixture, &*progress, &cancel, copies, look, &sendoff)))
+            .await;
             Done::Delivery {
                 a,
                 epoch,
@@ -980,7 +980,7 @@ impl Worker {
         let (sent_mid, remote) = (p.status.mid, p.status.remote_entry);
         let epochs = (self.accounts[&a].epoch, self.accounts[&b].epoch);
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("check", async {
                 let (src_a, _, _) = ra.open_source(&dir, false).await?;
                 let (src_b, _, _) = rb.open_source(&dir, false).await?;
                 // Round 12 (real Gmail replaces the Message-ID it is sent with on some
@@ -992,7 +992,7 @@ impl Worker {
                 };
                 let (x, y) = tokio::try_join!(src_a.find_mail(&mid, &sa), src_b.find_mail(&mid, &sb))?;
                 Ok::<_, Fault>((x, y, mid))
-            }
+            })
             .await;
             Done::CheckMail {
                 id,

@@ -429,13 +429,12 @@ impl Worker {
         let key_opt = connected_key.or(resolved_key.map(|k| k.secret));
         self.jobs.spawn(async move {
             let key_ref = key_opt.as_deref().map(String::as_str);
-            if let Some(c) = connected && !c.answers().await {
+            if let Some(c) = connected && !caught_or("models", c.answers(), || false).await {
                 let error = Some(provider::ProviderError::OpenCodeAway.to_string());
                 return Done::AiModelsFetched { id, provider, list: AiModelsList { provider, models: Vec::new(), source: AiModelsSource::Defaults, fetched_ms: None, error } };
             }
-            let list = match provider::fetch_models(provider, &base_url, key_ref, &opencode_cached)
-                .await
-            {
+            let models = caught_or("models", provider::fetch_models(provider, &base_url, key_ref, &opencode_cached), || Ok(Vec::new())).await;
+            let list = match models {
                 Ok(models) if !models.is_empty() => AiModelsList {
                     provider,
                     models,
@@ -519,7 +518,8 @@ impl Worker {
             }
         };
         self.jobs.spawn(async move {
-            let result = provider::test_provider(provider, target.as_ref()).await;
+            let failed = || AiProviderTestResult { provider, ok: false, model: None, latency_ms: None, message: broke().to_string() };
+            let result = caught_or("model test", provider::test_provider(provider, target.as_ref()), failed).await;
             Done::AiTested { id, result }
         });
         Ok(())
@@ -617,7 +617,7 @@ impl Worker {
         let provider_id = target.as_ref().ok().map(|t| t.provider);
         self.jobs.spawn(async move {
             let (draft, usage) = match target {
-                Ok(t) => provider::draft_reply(Some(&t), &input).await,
+                Ok(t) => caught_or("written draft", provider::draft_reply(Some(&t), &input), || (AiDraft::none("provider"), TokenUsage::default())).await,
                 Err(_) if input.demo_fallback => (
                     crate::ai::reply_drafts::generate_demo_draft(&demo_req),
                     TokenUsage::default(),
@@ -774,7 +774,7 @@ impl Worker {
         let provider_id = writer.map(|t| t.provider);
         self.jobs.spawn(async move {
             let (draft, usage) = match target {
-                Some(Ok(t)) => crate::ai::reply_drafts::compose_from_notes(&t, &input).await,
+                Some(Ok(t)) => caught_or("written draft", crate::ai::reply_drafts::compose_from_notes(&t, &input), || (AiDraft::none("provider"), TokenUsage::default())).await,
                 Some(Err(problem)) => (AiDraft::none(problem), TokenUsage::default()),
                 None => (
                     crate::ai::reply_drafts::compose_from_notes_fallback(&input),

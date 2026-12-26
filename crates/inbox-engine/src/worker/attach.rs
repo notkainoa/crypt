@@ -154,7 +154,7 @@ impl Worker {
         let tx = self.transfers.clone();
         self.progress(id, 0, Some(total), TransferStage::Fetching);
         let handle = self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
+            let result = caught("attachment", Lane::new(Priority::Interactive)
                 .run(async {
                     let source: Box<dyn s::Source> = match (remote, demo) {
                         (Some(remote), _) => remote.open_source(&dir, false).await?.0,
@@ -198,8 +198,8 @@ impl Worker {
                     }
                     std::fs::rename(&partial, dir.join("attachments").join(&file)).map_err(|_| Fault::Storage)?;
                     Ok(Fetched { file, bytes: sink.n, detected: sniff(&sink.head, &mime).map(str::to_owned) })
-                })
-                .await;
+                }))
+            .await;
             Done::Attachment { id, job, result }
         });
         self.fetching.insert(id, (handle, partial_path));

@@ -41,6 +41,8 @@ fn alone(name: &str) -> bool {
         .env("OPENCODE_TEST_PATH", std::env::var_os("PATH").unwrap_or_default())
         // Whatever is installed on this computer, in the folders it is always looked for in too.
         .env("INBOX_TEST_OPENCODE_BIN", home.join("bin"))
+        // Which jobs break, for the test that writes it.
+        .env("INBOX_TEST_JOBS_BREAK", home.join("breaks"))
         .env_remove("SHELL")
         .envs((name == "a_script_that_needs_the_shells_path_starts").then_some(("SHELL", "/bin/bash")))
         .status()
@@ -952,6 +954,42 @@ fn what_still_waits_stops_with_the_switch() {
     app.opencode(Command::DisconnectOpenCode);
     std::thread::sleep(Duration::from_millis(1300));
     assert_eq!(it.asked().len(), 4, "went on after Disconnect");
+}
+
+/// A mail whose reading breaks has no answer: it isn't asked about again and again (each time may cost), not
+/// even when a whole turn of them breaks, after which the next one comes at once.
+#[test]
+fn mail_whose_reading_breaks_is_not_asked_about_over_and_over() {
+    if !alone("mail_whose_reading_breaks_is_not_asked_about_over_and_over") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.sorting("mine/plain-1");
+    drop(app);
+    deliver_some(8);
+    let breaks = home().join("breaks");
+    std::fs::write(&breaks, "read by OpenCode 100").expect("breaks");
+    // (None while it is being written.)
+    let left = || std::fs::read_to_string(&breaks).ok().and_then(|t| t.rsplit(' ').next()?.parse::<u32>().ok());
+    let app = App::open();
+    let end = Instant::now() + Duration::from_secs(15);
+    while left().is_none_or(|n| n > 92) {
+        assert!(Instant::now() < end, "not all eight were tried: {:?}", left());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(left(), Some(92), "asked about again");
+    drop(app);
+    // The next start tries once more.
+    std::fs::write(&breaks, "").expect("breaks");
+    let _app = App::open();
+    let end = Instant::now() + Duration::from_secs(15);
+    while it.asked().len() < 8 {
+        assert!(Instant::now() < end, "only {} read", it.asked().len());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A made-up mail server (tests/mailserver/chaos.py), told what to do line by line.
